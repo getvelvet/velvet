@@ -181,4 +181,94 @@ class TvPolishTest {
         assertNull(EpisodeRatings.valid(JSONObject("""{"rating":null}""")))
         assertNull(EpisodeRatings.valid(JSONObject("""{}""")))
     }
+
+    // ---- Mark Watched / Unwatched (`mark_watched` → `POST /api/v1/watched`) ---------------------
+
+    @Test
+    fun markWatchedParsesMovieSeasonAndEpisodeCommands() {
+        assertEquals(
+            EngineCommand.MarkWatched("movie:693134", "movie", "Dune: Part Two", "title", true),
+            EngineCommand.parse(
+                """{"cmd":"mark_watched","media_id":"movie:693134","kind":"movie","title":"Dune: Part Two","scope":"title","watched":true}""",
+            ),
+        )
+        assertEquals(
+            EngineCommand.MarkWatched("series:777", "series", "Severance", "season", false, season = 1),
+            EngineCommand.parse(
+                """{"cmd":"mark_watched","media_id":"series:777","kind":"series","title":"Severance","scope":"season","watched":false,"season":1}""",
+            ),
+        )
+        assertEquals(
+            EngineCommand.MarkWatched("al:117", "anime", "Frieren", "episode", true, season = 2, episode = 4, workId = 117L),
+            EngineCommand.parse(
+                """{"cmd":"mark_watched","media_id":"al:117","kind":"anime","title":"Frieren","scope":"episode","watched":true,"season":2,"episode":4,"work_id":117}""",
+            ),
+        )
+        // A title mark drops stray season / episode numbers; a missing kind comes from the id.
+        assertEquals(
+            EngineCommand.MarkWatched("anime:21", "anime", "", "title", false),
+            EngineCommand.parse("""{"cmd":"mark_watched","media_id":"anime:21","scope":"title","watched":false,"season":3,"episode":9}"""),
+        )
+    }
+
+    @Test
+    fun markWatchedRejectsCommandsTheBrainCannotActOn() {
+        val bad = listOf(
+            """{"cmd":"mark_watched","kind":"movie","scope":"title","watched":true}""",
+            """{"cmd":"mark_watched","media_id":"movie:1","scope":"title"}""",
+            """{"cmd":"mark_watched","media_id":"movie:1","scope":"title","watched":"yes"}""",
+            """{"cmd":"mark_watched","media_id":"movie:1","scope":"show","watched":true}""",
+            """{"cmd":"mark_watched","media_id":"series:7","scope":"season","watched":true}""",
+            """{"cmd":"mark_watched","media_id":"series:7","scope":"episode","watched":true,"season":1}""",
+        )
+        for (json in bad) assertNull(json, EngineCommand.parse(json))
+    }
+
+    @Test
+    fun markWatchedRequestBodyMatchesTheBrainContract() {
+        val movie = EngineCommand.MarkWatched("movie:693134", "movie", "Dune: Part Two", "title", true)
+        val m = movie.requestBody()
+        assertEquals(setOf("media_id", "kind", "title", "watched", "scope"), m.keySet())
+        assertEquals("movie:693134", m.getString("media_id"))
+        assertEquals("movie", m.getString("kind"))
+        assertEquals("Dune: Part Two", m.getString("title"))
+        assertTrue(m.getBoolean("watched"))
+        assertEquals("title", m.getString("scope"))
+
+        val ep = EngineCommand.MarkWatched("al:117", "anime", "Frieren", "episode", false, season = 2, episode = 4, workId = 117L)
+        val e = ep.requestBody()
+        assertEquals(setOf("media_id", "kind", "title", "watched", "scope", "season", "episode", "work_id"), e.keySet())
+        assertFalse(e.getBoolean("watched"))
+        assertEquals(2, e.getInt("season"))
+        assertEquals(4, e.getInt("episode"))
+        assertEquals(117L, e.getLong("work_id"))
+        // The shell's Franchise Spine part work overrides the root; a non-positive id is dropped.
+        assertEquals(905L, ep.requestBody(905L).getLong("work_id"))
+        assertFalse(ep.requestBody(0L).has("work_id"))
+    }
+
+    @Test
+    fun markWatchedNoticesVerdictsAndReplies() {
+        assertEquals("Marked as watched", EngineCommand.MarkWatched("movie:1", "movie", "", "title", true).notice)
+        assertEquals("Marked as watched", EngineCommand.MarkWatched("series:7", "series", "", "episode", true, 1, 2).notice)
+        assertEquals("Marked season watched", EngineCommand.MarkWatched("series:7", "series", "", "season", true, 1).notice)
+        assertEquals("Marked unwatched", EngineCommand.MarkWatched("movie:1", "movie", "", "title", false).notice)
+        assertEquals("Marked season unwatched", EngineCommand.MarkWatched("series:7", "series", "", "season", false, 1).notice)
+
+        val cmd = EngineCommand.MarkWatched("series:7", "series", "S", "episode", false, season = 1, episode = 3)
+        val verdict = JSONObject(EnginePayloads.markWatchedResult(cmd, ok = false))
+        assertEquals("mark_watched", verdict.getString("action"))
+        assertFalse(verdict.getBoolean("ok"))
+        assertEquals("series:7", verdict.getString("media_id"))
+        assertEquals("episode", verdict.getString("scope"))
+        assertFalse(verdict.getBoolean("watched"))
+        assertEquals(1, verdict.getInt("season"))
+        assertEquals(3, verdict.getInt("episode"))
+        val titleVerdict = JSONObject(EnginePayloads.markWatchedResult(EngineCommand.MarkWatched("movie:1", "movie", "", "title", true), ok = true))
+        assertTrue(titleVerdict.getBoolean("ok"))
+        assertFalse(titleVerdict.has("season"))
+
+        assertEquals(MarkWatchedReply(ok = true, watched = true, updated = 3), MarkWatchedReply.parse("""{"ok":true,"watched":true,"updated":3}"""))
+        assertEquals(MarkWatchedReply(ok = false, watched = false, updated = 0), MarkWatchedReply.parse("""{}"""))
+    }
 }

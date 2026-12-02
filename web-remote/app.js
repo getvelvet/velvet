@@ -57,6 +57,11 @@
     resumeAt: null,
     rotate: 0,
     subId: -1,
+    subTouched: false, // the viewer chose subtitles by hand: never auto-pick over that
+    subAuto: false, // the preferred-language pick already ran for this session
+    audioBusy: false, // an audio switch is on its way to the brain
+    hudTimer: 0, // hides the full-screen controls while the picture plays
+    fsScrubbing: false,
     sending: false,
     busy: false,
     wakeLock: null,
@@ -77,6 +82,7 @@
   const WATCHED_PERCENT = 90; // mirrors the TV's WATCHED_PERCENT_TV
   const SLEEP_STEPS = ["off", 15, 30, 45, "episode"];
   const ROTATE_STEPS = [0, 90, 270];
+  const FS_HUD_MS = 3500; // full-screen controls fade this long after the last touch while playing
   const MAX_VIEWERS = 8;
   const GUEST_DETAIL = "Nothing tonight is saved to history. Ends when the TV sleeps.";
   /** Players that take a stream URL; `platforms: null` runs everywhere. */
@@ -679,6 +685,14 @@
     if (!event || typeof event !== "object") return;
     if (event.type === "playhead_moved") {
       onPlayheadMoved(event);
+      return;
+    }
+    if (event.type === "watch_progress" || event.type === "progress_updated") {
+      applyProgressEvent(event);
+      return;
+    }
+    if (event.type === "watched_changed") {
+      applyWatchedChanged(event);
       return;
     }
     if (event.type === "household_prefs") {
@@ -2651,6 +2665,11 @@
     overview.hidden = !title.overview;
     const posterSlot = $("title-poster");
     posterSlot.replaceChildren(...posterNode(title, "poster", { width: 92, height: 138 }).childNodes);
+    // A film part-way through shows how far, as its poster does on a shelf.
+    if (title.kind === "movie" && !title.watched && Number.isFinite(title.progressPct) && title.progressPct > 1) {
+      posterSlot.append(progressBar(title.progressPct));
+    }
+    renderTitleWatched();
     const backdrop = $("title-backdrop");
     const url = artworkUrl(title.backdrop);
     const hero = $("title-hero");
@@ -2730,6 +2749,7 @@
     );
     syncNoTv();
     $("title-episodes").hidden = title.kind === "movie";
+    $("season-watched").hidden = true;
     $("season-pills").replaceChildren();
     $("episode-list").replaceChildren();
     $("episodes-more").hidden = true;
@@ -2908,6 +2928,7 @@
       pill.type = "button";
       pill.setAttribute("role", "radio");
       pill.dataset.key = season.key;
+      markSeasonPillWatched(pill, season);
       const checked = season.key === detail.seasonKey;
       pill.setAttribute("aria-checked", String(checked));
       pill.tabIndex = checked ? 0 : -1;
@@ -2936,6 +2957,7 @@
     detail.episodes = [];
     detail.unitsNext = null;
     markSeasonPills();
+    $("season-watched").hidden = true;
     $("episode-list").replaceChildren();
     $("episodes-more").hidden = true;
     $("episodes-retry").hidden = true;
@@ -2964,12 +2986,10 @@
         if (!stillCurrent()) return;
         appendEpisodes(episodes.map((ep) => episodeFromSeries(ep, detail.title.mediaId)).filter(Boolean));
       } else {
-        if (season.kind === "movie") {
-          if (!stillCurrent()) return;
-          appendEpisodes([episodeFromUnit({ unit: 1, title: season.label, is_aired: true }, season)].filter(Boolean));
-          return;
-        }
         await loadUnits(season, 1, preloadedUnits, stillCurrent, signal);
+        if (season.kind === "movie" && stillCurrent() && detail.episodes.length === 0) {
+          appendEpisodes([episodeFromUnit({ unit: 1, title: season.label, is_aired: true }, season)].filter(Boolean));
+        }
       }
     } catch {
       if (!stillCurrent() || signal.aborted) return;
@@ -3003,6 +3023,7 @@
     const list = $("episode-list");
     list.append(...episodes.map(episodeRow));
     setText($("episodes-status"), detail.episodes.length ? "" : "No episodes yet.");
+    renderSeasonWatched();
     // A thrown episode link lands selected, ready for Play or a print.
     const hinted = detail.hint.episode !== null && detail.episodes.find((ep) =>
       ep.target.episode === detail.hint.episode && (detail.mode !== "series" || ep.target.season === detail.hint.season));
@@ -3121,14 +3142,8 @@
     returnToRemote();
   }
 
-  function episodeRow(ep) {
-    const row = element("li", "episode");
-    row.dataset.key = ep.key;
-    if (ep.watched) row.dataset.watched = "true";
-    if (!ep.aired) row.dataset.upcoming = "true";
-    const play = element("button", "episode-play");
-    play.type = "button";
-    const text = element("span", "episode-text");
+  /** The row's text: tag and title, the meta line, the overview and how far it got. */
+  function episodeTextNodes(ep) {
     const head = element("span", "episode-head");
     head.append(element("span", "episode-tag", ep.tag), element("span", "episode-title", ep.title));
     const meta = [
@@ -3137,10 +3152,30 @@
       ep.aired ? null : ep.airDate ? `Airs ${ep.airDate}` : "Not aired yet",
       ep.watched ? "Watched" : null,
     ].filter(Boolean).join(" · ");
-    text.append(head);
-    if (meta) text.append(element("span", "episode-meta", meta));
-    if (ep.overview) text.append(element("span", "episode-overview", ep.overview));
-    if (Number.isFinite(ep.progressPct) && ep.progressPct > 1 && !ep.watched) text.append(progressBar(ep.progressPct));
+    const nodes = [head];
+    if (meta) nodes.push(element("span", "episode-meta", meta));
+    if (ep.overview) nodes.push(element("span", "episode-overview", ep.overview));
+    if (Number.isFinite(ep.progressPct) && ep.progressPct > 1 && !ep.watched) nodes.push(progressBar(ep.progressPct));
+    return nodes;
+  }
+
+  // Each row's live parts, so a watched toggle updates it in place and focus stays put.
+  const episodeParts = new WeakMap();
+
+  function syncEpisodeCheck(check, ep) {
+    check.dataset.watched = String(Boolean(ep.watched));
+    check.setAttribute("aria-label", `Mark ${ep.tag} ${ep.watched ? "unwatched" : "watched"}`);
+  }
+
+  function episodeRow(ep) {
+    const row = element("li", "episode");
+    row.dataset.key = ep.key;
+    if (ep.watched) row.dataset.watched = "true";
+    if (!ep.aired) row.dataset.upcoming = "true";
+    const play = element("button", "episode-play");
+    play.type = "button";
+    const text = element("span", "episode-text");
+    text.append(...episodeTextNodes(ep));
     play.append(svgIcon("i-play", "episode-play-icon"), text);
     tvLabel(play, { lead: `${ep.tag} ${ep.title}. `, aria: true });
     play.disabled = !ep.aired;
@@ -3163,7 +3198,321 @@
       openPrints(ep);
     });
     row.append(play, prints);
+    let check = null;
+    // Only an episode that has aired can have been watched.
+    if (ep.aired) {
+      check = element("button", "icon-button quiet episode-watched");
+      check.type = "button";
+      check.append(svgIcon("i-check"));
+      syncEpisodeCheck(check, ep);
+      check.addEventListener("click", () => toggleEpisodeWatched(ep));
+      row.append(check);
+    }
+    episodeParts.set(row, { text, check });
     return row;
+  }
+
+  function episodeRowFor(ep) {
+    return [...$("episode-list").children].find((row) => row.dataset.key === ep.key) || null;
+  }
+
+  function refreshEpisodeRow(ep) {
+    const row = episodeRowFor(ep);
+    const parts = row && episodeParts.get(row);
+    if (!parts) return;
+    if (ep.watched) row.dataset.watched = "true";
+    else delete row.dataset.watched;
+    parts.text.replaceChildren(...episodeTextNodes(ep));
+    if (parts.check) syncEpisodeCheck(parts.check, ep);
+  }
+
+  /* ---------- Mark watched: a film, an episode or a whole season, from the phone ---------- */
+
+  const WATCH_FIELDS = ["watched", "hasProgress", "progressPct", "progressSecs", "durationSecs", "progressDurationSecs"];
+  const snapshotWatch = (thing) => Object.fromEntries(WATCH_FIELDS.filter((k) => Object.hasOwn(thing, k)).map((k) => [k, thing[k]]));
+
+  /** Watched means finished; unwatched starts over. Either way the old playhead is gone. */
+  function setWatchedState(thing, watched) {
+    thing.watched = watched;
+    thing.hasProgress = true;
+    thing.progressPct = watched ? 100 : null;
+    thing.progressSecs = null;
+  }
+
+  function postWatched(body) {
+    return apiJson("/api/v1/watched", { method: "POST", body, includeSetupToken: false, timeoutMs: 8000 });
+  }
+
+  /** Films get a Mark watched button beside Choose Source; series mark by episode or season. */
+  function renderTitleWatched() {
+    const button = $("title-watched");
+    const title = detail.title;
+    const shown = Boolean(title) && detail.mode === "movie";
+    button.hidden = !shown;
+    if (!shown) return;
+    const watched = title.watched === true;
+    button.dataset.watched = String(watched);
+    setText($("title-watched-label"), watched ? "Watched ✓" : "Mark watched");
+    setAttr(button, "aria-label", watched ? `Watched. Mark ${title.title} unwatched` : `Mark ${title.title} watched`);
+  }
+
+  async function toggleTitleWatched() {
+    const title = detail.title;
+    if (!title || detail.mode !== "movie") return;
+    const watched = title.watched !== true;
+    const before = snapshotWatch(title);
+    haptic();
+    setWatchedState(title, watched);
+    renderTitleHeader(title);
+    try {
+      await postWatched({
+        media_id: title.mediaId,
+        kind: "movie",
+        title: title.title,
+        watched,
+        scope: "title",
+        ...(title.workId ? { work_id: title.workId } : {}),
+      });
+      toast(watched ? "Marked as watched" : "Marked unwatched");
+      loadContinue();
+    } catch {
+      // Only put it back if this film is still the one on screen and nobody changed it since.
+      if (detail.title === title && title.watched === watched) {
+        Object.assign(title, before);
+        renderTitleHeader(title);
+      }
+      toast("Couldn’t update watched");
+    }
+  }
+
+  /** The season (or anime part) on screen, when it is one that has episodes to mark. */
+  function markableSeason() {
+    if (detail.mode === "movie") return null;
+    const season = detail.seasons.find((s) => s.key === detail.seasonKey);
+    if (!season || season.kind === "movie") return null;
+    return season;
+  }
+
+  const airedEpisodes = () => detail.episodes.filter((ep) => ep.aired && Number.isInteger(ep.target?.episode));
+
+  function markSeasonPillWatched(pill, season) {
+    if (season.allWatched) pill.dataset.watched = "true";
+    else delete pill.dataset.watched;
+    pill.setAttribute("aria-label", season.allWatched ? `${season.label}, watched` : season.label);
+  }
+
+  /** "Mark season watched", or "unwatched" once every aired episode loaded here is watched. */
+  function renderSeasonWatched() {
+    const button = $("season-watched");
+    const season = markableSeason();
+    const aired = airedEpisodes();
+    if (!season || !aired.length) {
+      button.hidden = true;
+      return;
+    }
+    const all = aired.every((ep) => ep.watched);
+    season.allWatched = all;
+    button.hidden = false;
+    button.dataset.watched = String(all);
+    setText(button, all ? "Mark season unwatched" : "Mark season watched");
+    setAttr(button, "aria-label", `Mark ${season.label} ${all ? "unwatched" : "watched"}`);
+    const pill = [...$("season-pills").children].find((node) => node.dataset.key === season.key);
+    if (pill) markSeasonPillWatched(pill, season);
+  }
+
+  function episodeWatchedBody(ep, watched) {
+    const target = ep.target;
+    const film = !Number.isInteger(target.episode);
+    return {
+      media_id: target.mediaId,
+      kind: target.kind,
+      title: cleanString(target.title) || detail.title?.title || ep.title,
+      watched,
+      scope: film ? "title" : "episode",
+      ...(film ? {} : { season: target.season, episode: target.episode }),
+      ...(target.workId ? { work_id: target.workId } : {}),
+    };
+  }
+
+  async function toggleEpisodeWatched(ep) {
+    const watched = !ep.watched;
+    const before = snapshotWatch(ep);
+    const gen = detail.gen;
+    haptic();
+    setWatchedState(ep, watched);
+    refreshEpisodeRow(ep);
+    renderSeasonWatched();
+    try {
+      await postWatched(episodeWatchedBody(ep, watched));
+      toast(watched ? "Marked as watched" : "Marked unwatched");
+      loadContinue();
+      refreshDetailNextUp(gen);
+    } catch {
+      if (gen === detail.gen && ep.watched === watched) {
+        Object.assign(ep, before);
+        refreshEpisodeRow(ep);
+        renderSeasonWatched();
+      }
+      toast("Couldn’t update watched");
+    }
+  }
+
+  async function toggleSeasonWatched() {
+    const season = markableSeason();
+    const aired = airedEpisodes();
+    if (!season || !aired.length) return;
+    const watched = !aired.every((ep) => ep.watched);
+    const work = detail.mode === "work";
+    // When an anime cour has unloaded pages beyond what is on screen, omit the
+    // explicit episode slice so the brain marks or unmarks the entire cour.
+    const partialCour = work && detail.unitsNext !== null;
+    const body = {
+      media_id: work ? season.mediaId : detail.title.mediaId,
+      kind: work ? "anime" : "series",
+      title: detail.title.title,
+      watched,
+      scope: "season",
+      season: work ? aired[0].target.season ?? 1 : season.season,
+      ...(partialCour ? {} : { episodes: aired.map((ep) => ({ season: ep.target.season, episode: ep.target.episode, title: ep.title })) }),
+      ...(work && season.workId ? { work_id: season.workId } : {}),
+    };
+    const before = aired.map((ep) => [ep, snapshotWatch(ep)]);
+    const gen = detail.gen;
+    const seasonGen = detail.seasonGen;
+    haptic();
+    for (const ep of aired) {
+      setWatchedState(ep, watched);
+      refreshEpisodeRow(ep);
+    }
+    renderSeasonWatched();
+    try {
+      await postWatched(body);
+      toast(watched ? `${season.label} marked as watched` : `${season.label} marked unwatched`);
+      loadContinue();
+      refreshDetailNextUp(gen);
+    } catch {
+      if (gen === detail.gen && seasonGen === detail.seasonGen) {
+        for (const [ep, snapshot] of before) {
+          Object.assign(ep, snapshot);
+          refreshEpisodeRow(ep);
+        }
+        renderSeasonWatched();
+      }
+      toast("Couldn’t update watched");
+    }
+  }
+
+  /**
+   * Quietly refresh only the main Play / Resume CTA after a watched toggle so it
+   * reflects the new Up Next episode without resetting the selected season.
+   */
+  async function refreshDetailNextUp(gen) {
+    if (!titleSheet.open || gen !== detail.gen || !detail.title || detail.mode === "movie") return;
+    try {
+      if (detail.mode === "series") {
+        const tmdbId = tmdbIdOf(detail.title.mediaId);
+        if (!tmdbId) return;
+        const res = await getJson(`/api/v1/series/${tmdbId}`);
+        if (gen !== detail.gen || !titleSheet.open) return;
+        const nextUp = res?.next_up;
+        if (detail.hint.episode === null && Number.isInteger(nextUp?.season) && Number.isInteger(nextUp?.episode)) {
+          const tag = formatEpisodeTag(nextUp.season, nextUp.episode);
+          setPlayCta(
+            { mediaId: detail.title.mediaId, season: nextUp.season, episode: nextUp.episode, kind: "series", progress: nextUpProgress(nextUp) },
+            { prefix: nextUp.is_resume ? "Resume" : "Play", suffix: ` · ${tag}` },
+          );
+        }
+      } else if (detail.mode === "work") {
+        const work = await getJson(`/api/v1/works/by-media/${encodeURIComponent(detail.title.mediaId)}`);
+        if (gen !== detail.gen || !titleSheet.open) return;
+        const next = work?.next_up;
+        const nextPart = detail.seasons.find((s) => s.workId === next?.work_id);
+        if (nextPart && positiveInt(next?.unit)) {
+          const film = nextPart.kind === "movie";
+          setPlayCta(
+            film
+              ? { mediaId: nextPart.mediaId, season: null, episode: null, kind: "movie", workId: nextPart.workId, title: nextPart.title, year: nextPart.year, progress: nextUpProgress(next) }
+              : { mediaId: nextPart.mediaId, season: 1, episode: next.unit, kind: "anime", workId: nextPart.workId, unit: next.unit, progress: nextUpProgress(next) },
+            { prefix: next.is_resume ? "Resume" : "Play", suffix: film ? "" : ` · ${partEpisodeTag(nextPart, next.unit)}` },
+          );
+        }
+      }
+    } catch {
+      // Best-effort refresh; keep the current button if the brain is busy.
+    }
+  }
+
+  /**
+   * Scoped watched invalidation from another phone or TV: refresh Continue Watching
+   * and, if Title Detail is open on the same title/cour, refresh the active season and Up Next.
+   */
+  function applyWatchedChanged(event) {
+    loadContinue();
+    if (!titleSheet.open || !detail.title) return;
+    const mediaId = cleanString(event.media_id);
+    const workId = positiveInt(event.work_id);
+    const activeSeason = markableSeason();
+    const matchesMovie = detail.mode === "movie" && mediaId && mediaId === detail.title.mediaId;
+    if (matchesMovie) {
+      const watched = Boolean(event.watched);
+      detail.title.watched = watched;
+      detail.title.progressPct = watched ? 100 : 0;
+      detail.title.progressSecs = 0;
+      renderTitleHeader(detail.title);
+      return;
+    }
+    const matchesTitle = (mediaId && mediaId === detail.title.mediaId)
+      || (mediaId && activeSeason?.mediaId === mediaId)
+      || (workId && detail.seasons.some((s) => s.workId === workId));
+    if (!matchesTitle) return;
+    if (event.scope === "season" && detail.seasonKey) {
+      selectSeason(detail.seasonKey);
+    }
+    refreshDetailNextUp(detail.gen);
+  }
+
+  /**
+   * Progress from the TV or another phone (`watch_progress` / `progress_updated`): an open
+   * Title Detail follows it, the film's button and every matching episode row.
+   */
+  function applyProgressEvent(event) {
+    const p = event.progress && typeof event.progress === "object" ? event.progress : event;
+    const mediaId = cleanString(p.media_id);
+    if (!mediaId || !titleSheet.open || !detail.title) return;
+    const fresh = progressFrom(p);
+    const apply = (thing) => {
+      thing.hasProgress = true;
+      thing.watched = fresh.watched;
+      thing.progressPct = fresh.progressPct;
+      thing.progressSecs = fresh.progressSecs;
+      if (fresh.durationSecs !== null) thing.durationSecs = fresh.durationSecs;
+    };
+    const units = Array.isArray(p.episodes) && p.episodes.length
+      ? p.episodes.map((e) => ({ season: Number.isInteger(e?.season) ? e.season : p.season, episode: e?.episode }))
+      : [{ season: p.season, episode: p.episode }];
+    const title = detail.title;
+    if (detail.mode === "movie" && mediaId === title.mediaId && !Number.isInteger(p.episode)) {
+      title.watched = fresh.watched;
+      title.progressPct = fresh.progressPct;
+      title.progressSecs = fresh.progressSecs;
+      if (fresh.durationSecs !== null) title.progressDurationSecs = fresh.durationSecs;
+      renderTitleHeader(title);
+      return;
+    }
+    let changed = false;
+    for (const ep of detail.episodes) {
+      const target = ep.target;
+      if (target.mediaId !== mediaId) continue;
+      const film = !Number.isInteger(target.episode);
+      const hit = film
+        ? !Number.isInteger(p.episode)
+        : units.some((u) => u.episode === target.episode && (u.season ?? target.season) === target.season);
+      if (!hit) continue;
+      apply(ep);
+      refreshEpisodeRow(ep);
+      changed = true;
+    }
+    if (changed) renderSeasonWatched();
   }
 
   function selectEpisode(ep) {
@@ -3374,6 +3723,8 @@
   $("resume-sheet").addEventListener("close", () => {
     resumeAsk = null;
   });
+  $("title-watched").addEventListener("click", () => toggleTitleWatched());
+  $("season-watched").addEventListener("click", () => toggleSeasonWatched());
   $("title-sources").addEventListener("click", () => {
     haptic();
     openPrints();
@@ -4070,6 +4421,8 @@
     resumePlanFor,
     toggleFullscreen,
     fullscreenSupported,
+    langKey, preferredSubtitle, audioTrackLabel, audioTrackShort, activeAudioTrack, audioChipValue,
+    episodeWatchedBody,
     detailView: () => ({ selectedKey: detail.selectedKey, printsKey: detail.printsKey }),
     householdView: () => ({ lightsOut: household.lightsOut, rev: household.rev, pending: household.pending }),
   };
@@ -7203,9 +7556,95 @@
     return Boolean(session) && kindFor(session.media_id, session.season) === "movie";
   }
 
-  /** Why the Night mix chip is off: the direct lane plays the file as is. */
+  /** Why Late-night audio is off: the direct lane plays the file as is. */
   function nightMixNote(session) {
-    return session?.lane === "direct" ? "Night mix isn’t available in direct playback" : "Night mix isn’t available for this print";
+    return session?.lane === "direct" ? "Late-night audio isn’t available in direct playback" : "Late-night audio isn’t available for this print";
+  }
+
+  /** ISO 639-2 (and a few B/T pairs) to 639-1, so "eng", "en" and "en-US" all match. */
+  const LANG_TWO = {
+    eng: "en", jpn: "ja", spa: "es", fre: "fr", fra: "fr", ger: "de", deu: "de", ita: "it", por: "pt",
+    rus: "ru", chi: "zh", zho: "zh", kor: "ko", ara: "ar", hin: "hi", dut: "nl", nld: "nl", swe: "sv",
+    nor: "no", nob: "no", nno: "no", dan: "da", fin: "fi", pol: "pl", tur: "tr", gre: "el", ell: "el",
+    heb: "he", tha: "th", vie: "vi", ind: "id", cze: "cs", ces: "cs", hun: "hu", rum: "ro", ron: "ro",
+    ukr: "uk", may: "ms", msa: "ms", per: "fa", fas: "fa", tam: "ta", tel: "te", ben: "bn", cat: "ca",
+    hrv: "hr", srp: "sr", slo: "sk", slk: "sk", slv: "sl", bul: "bg", ice: "is", isl: "is", fil: "tl", tgl: "tl",
+  };
+  const LANG_NAMES = { english: "en", japanese: "ja", spanish: "es", french: "fr", german: "de", italian: "it", portuguese: "pt", russian: "ru", chinese: "zh", korean: "ko" };
+
+  /** One comparable key for a subtitle or audio language: "en" for "eng", "en-US" or "English". */
+  function langKey(value) {
+    const raw = cleanString(value)?.toLowerCase();
+    if (!raw) return null;
+    if (LANG_NAMES[raw]) return LANG_NAMES[raw];
+    const primary = raw.split(/[-_]/)[0];
+    return LANG_TWO[primary] || primary;
+  }
+
+  /** "English" for "en"/"eng", or null when this browser can't name it. */
+  function languageName(value) {
+    const key = langKey(value);
+    if (!key || key.length > 3) return null;
+    try {
+      const name = new Intl.DisplayNames(["en"], { type: "language" }).of(key);
+      return name && name.toLowerCase() !== key ? name : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * The subtitle a catch turns on by itself: the TV's language, a full track before a forced
+   * one (forced tracks only carry the foreign lines), or null when nothing matches.
+   */
+  function preferredSubtitle(subtitles, lang) {
+    const key = langKey(lang);
+    if (!key || !Array.isArray(subtitles)) return null;
+    const matches = subtitles.filter((sub) => sub && langKey(sub.lang) === key);
+    return matches.find((sub) => sub.forced !== true) || matches[0] || null;
+  }
+
+  const AUDIO_CODECS = { ac3: "AC-3", eac3: "E-AC-3", dts: "DTS", truehd: "TrueHD", aac: "AAC", flac: "FLAC", opus: "Opus", mp3: "MP3", pcm: "PCM" };
+
+  /** "English · AC-3 5.1": the brain's own label, else one built from what the track says. */
+  function audioTrackLabel(track) {
+    if (!track || typeof track !== "object") return "";
+    const label = cleanString(track.label);
+    if (label) return label;
+    const codec = cleanString(track.codec);
+    const channels = Number.isInteger(track.channels) && track.channels > 0
+      ? track.channels === 1 ? "Mono" : track.channels === 2 ? "Stereo" : `${track.channels - 1}.1`
+      : null;
+    const format = [codec ? AUDIO_CODECS[codec.toLowerCase()] || codec.toUpperCase() : null, channels].filter(Boolean).join(" ");
+    const lang = languageName(track.lang) || cleanString(track.lang)?.toUpperCase() || null;
+    return [lang || (Number.isInteger(track.index) ? `Track ${track.index + 1}` : "Audio"), format || null].filter(Boolean).join(" · ");
+  }
+
+  /** The chip's one word: "English" from "English · AC-3 5.1". */
+  function audioTrackShort(track) {
+    const label = audioTrackLabel(track);
+    return label.split(" · ")[0] || label;
+  }
+
+  /** The tracks a session can switch between, in the brain's order. */
+  function audioTracksOf(session) {
+    return (Array.isArray(session?.audio_tracks) ? session.audio_tracks : [])
+      .filter((track) => track && Number.isInteger(track.index) && track.index >= 0);
+  }
+
+  /** The track playing now: the session's `audio_index`, else the file's default, else the first. */
+  function activeAudioTrack(session) {
+    const tracks = audioTracksOf(session);
+    if (!tracks.length) return null;
+    const index = Number.isInteger(session?.audio_index) ? session.audio_index : null;
+    return tracks.find((t) => t.index === index) || tracks.find((t) => t.is_default === true) || tracks[0];
+  }
+
+  /** What the Audio chip says: the track's language, or Late-night / Standard without a list. */
+  function audioChipValue(session) {
+    const track = activeAudioTrack(session);
+    if (track) return audioTrackShort(track);
+    return session?.night_mix ? "Late-night" : "Standard";
   }
 
   /** The brain's reaper runs every few seconds: resume this long before idle teardown can. */
@@ -7914,11 +8353,44 @@
   async function refreshSessionInfo(session) {
     try {
       const info = await getJson(watchPath(session));
-      if (watch.session?.sid !== session.sid || !Array.isArray(info?.subtitles)) return;
-      watch.session.subtitles = info.subtitles;
-      addSubtitleTracks(watch.session);
+      if (watch.session?.sid !== session.sid || !info || typeof info !== "object") return;
+      // The audio list and the TV's subtitle language ride along with the subtitles.
+      if (Array.isArray(info.audio_tracks) && info.audio_tracks.length) watch.session.audio_tracks = info.audio_tracks;
+      if (Number.isInteger(info.audio_index) && !Number.isInteger(watch.session.audio_index)) watch.session.audio_index = info.audio_index;
+      if (cleanString(info.preferred_subtitle_lang)) watch.session.preferred_subtitle_lang = info.preferred_subtitle_lang;
+      const fresh = Array.isArray(info.subtitles);
+      if (fresh) watch.session.subtitles = info.subtitles;
+      const picked = autoPickSubtitle(watch.session);
+      if (fresh) addSubtitleTracks(watch.session);
+      else if (picked) applySubs();
       renderWatch();
     } catch { /* subtitles stay as they are */ }
+  }
+
+  /**
+   * The first time a catch learns its subtitles, it turns on the one the TV was showing (by
+   * language), unless the viewer already chose here.
+   */
+  function autoPickSubtitle(session) {
+    if (watch.subTouched || watch.subAuto || !session.subtitles?.length) return false;
+    watch.subAuto = true;
+    const pick = preferredSubtitle(session.subtitles, session.preferred_subtitle_lang);
+    if (!pick) return false;
+    watch.subId = pick.id;
+    return true;
+  }
+
+  /** A brain reply over the session it answers: lists it left out stay as they were. */
+  function mergeSession(session, next) {
+    return {
+      ...session,
+      ...next,
+      subtitles: next.subtitles?.length ? next.subtitles : session.subtitles,
+      audio_tracks: next.audio_tracks?.length ? next.audio_tracks : session.audio_tracks,
+      preferred_subtitle_lang: cleanString(next.preferred_subtitle_lang) || session.preferred_subtitle_lang || null,
+      artwork: session.artwork,
+      audience: session.audience,
+    };
   }
 
   function setMediaSession(session) {
@@ -8084,6 +8556,9 @@
     watch.seq = 0;
     watch.resumeAt = null;
     watch.subId = -1;
+    watch.subTouched = false;
+    watch.subAuto = false;
+    watch.audioBusy = false;
     watch.sleep = { step: "off", until: 0, bookmark: null, timer: 0 };
     watch.pausedAt = 0;
     // The phone keeps the audience it inherited, even past 4 AM and after the TV sleeps.
@@ -8261,6 +8736,9 @@
     watch.rotate = 0;
     watch.sending = false;
     watch.sleep = { step: "off", until: 0, bookmark: null, timer: 0 };
+    watch.fsScrubbing = false;
+    for (const id of ["watch-audio-sheet", "watch-subs-sheet"]) if ($(id).open) $(id).close();
+    setHud(false);
     setHold("");
     $("watch").dataset.rotate = "0";
     render();
@@ -8459,7 +8937,7 @@
         failWatch(media);
         return;
       }
-      watch.session = { ...session, ...next, subtitles: next.subtitles?.length ? next.subtitles : session.subtitles, artwork: session.artwork, audience: session.audience };
+      watch.session = mergeSession(session, next);
       attachSession(watch.session, { at, autoplay: resume.autoplay, recoveryUsed });
     } catch {
       if (watch.session === session && watchMedia === media && !resume.next) failWatch(media);
@@ -8471,45 +8949,215 @@
     }
   }
 
-  function cycleSubs() {
-    const tracks = watch.session?.subtitles || [];
-    if (!tracks.length) {
+  /* The Subtitles and Audio pickers: sheets inside the stage, so they open in full screen too. */
+
+  function watchSheetOpen() {
+    return Boolean($("watch-audio-sheet").open || $("watch-subs-sheet").open);
+  }
+
+  function openWatchSheet(dialog) {
+    openSheet(dialog);
+    showHud({ pin: true });
+    dialog.querySelector?.('[aria-checked="true"]')?.focus?.();
+  }
+
+  /** One radio row: a label, a quiet detail, an optional tag and the check for the active one. */
+  function watchOption({ label, detail = "", tag = "", checked, onPick }) {
+    const row = element("button", "watch-option");
+    row.type = "button";
+    row.setAttribute("role", "radio");
+    row.setAttribute("aria-checked", String(checked));
+    row.tabIndex = checked ? 0 : -1;
+    const copy = element("span", "watch-option-copy");
+    const head = element("span", "watch-option-label", label);
+    if (tag) head.append(element("span", "watch-option-tag", tag));
+    copy.append(head);
+    if (detail) copy.append(element("span", "watch-option-detail", detail));
+    row.append(copy, svgIcon("i-check", "watch-option-check"));
+    row.addEventListener("click", (event) => {
+      event?.stopPropagation?.();
+      onPick();
+    });
+    return row;
+  }
+
+  function subtitleOptionDetail(sub) {
+    const name = languageName(sub.lang);
+    return name && name.toLowerCase() !== String(sub.label || "").toLowerCase() ? name : "";
+  }
+
+  function renderSubsSheet() {
+    const subs = watch.session?.subtitles || [];
+    const rows = [
+      watchOption({ label: "Off", checked: !subs.some((t) => t.id === watch.subId), onPick: () => chooseSubtitle(-1) }),
+      ...subs.map((sub) => watchOption({
+        label: sub.label || languageName(sub.lang) || "Subtitles",
+        detail: subtitleOptionDetail(sub),
+        tag: sub.forced === true ? "(Forced)" : "",
+        checked: sub.id === watch.subId,
+        onPick: () => chooseSubtitle(sub.id),
+      })),
+    ];
+    $("watch-subs-list").replaceChildren(...rows);
+  }
+
+  function openSubsSheet() {
+    if (!watch.session) return;
+    if (!watch.session.subtitles?.length) {
       toast("No subtitles for this one yet");
       return;
     }
-    const ids = [-1, ...tracks.map((t) => t.id)];
-    watch.subId = ids[(ids.indexOf(watch.subId) + 1) % ids.length];
+    haptic();
+    renderSubsSheet();
+    openWatchSheet($("watch-subs-sheet"));
+  }
+
+  function chooseSubtitle(id) {
+    watch.subId = id;
+    watch.subTouched = true;
     applySubs();
     haptic();
+    $("watch-subs-sheet").close?.();
     renderWatch();
   }
 
-  async function cycleAudio() {
+  /** Audio can change when the lane supports switching (remux / night_mix_available), never raw Direct MP4. */
+  function audioTracksSwitchable(session) {
+    return (Boolean(session?.night_mix_available) || session?.lane === "remux") && audioTracksOf(session).length > 0;
+  }
+
+  function audioChoices(session) {
+    return Boolean(session?.night_mix_available) || (session?.lane === "remux" && audioTracksOf(session).length > 1);
+  }
+
+  function renderAudioSheet() {
+    const session = watch.session;
+    const tracks = audioTracksSwitchable(session) ? audioTracksOf(session) : [];
+    const active = activeAudioTrack(session);
+    $("watch-audio-tracks-section").hidden = tracks.length === 0;
+    $("watch-audio-tracks").replaceChildren(...tracks.map((track) => watchOption({
+      label: audioTrackLabel(track),
+      checked: track === active,
+      onPick: () => chooseAudioTrack(track),
+    })));
+    const nightOk = Boolean(session?.night_mix_available);
+    $("watch-night-section").hidden = !nightOk;
+    const night = $("watch-night");
+    setAttr(night, "aria-checked", String(Boolean(session?.night_mix)));
+    night.disabled = watch.audioBusy;
+    const note = $("watch-audio-note");
+    note.hidden = nightOk;
+    if (!nightOk) setText(note, nightMixNote(session));
+  }
+
+  function openAudioSheet() {
     const session = watch.session;
     if (!session) return;
-    if (!session.night_mix_available) {
+    if (!audioChoices(session)) {
       toast(nightMixNote(session));
       return;
     }
+    haptic();
+    renderAudioSheet();
+    openWatchSheet($("watch-audio-sheet"));
+  }
+
+  function chooseAudioTrack(track) {
+    const session = watch.session;
+    $("watch-audio-sheet").close?.();
+    if (!session || track === activeAudioTrack(session)) return;
+    haptic();
+    switchAudio({ audio_index: track.index }, (next) => `Audio: ${audioTrackLabel(activeAudioTrack(next) || track)}`);
+  }
+
+  function toggleNightMix() {
+    const session = watch.session;
+    if (!session?.night_mix_available) return;
+    haptic();
     const night = !session.night_mix;
+    switchAudio({ night }, () => (night ? "Late-night audio on" : "Late-night audio off"));
+  }
+
+  /**
+   * One audio change: the brain restarts the stream with it at the viewer's place (an event
+   * playlist's new offset_secs maps its zero), and the player reattaches there.
+   */
+  async function switchAudio(change, describe) {
+    const session = watch.session;
+    if (!session || watch.audioBusy) return;
     const at = titleTime();
     const wasPlaying = watchVideo.paused === false;
+    watch.audioBusy = true;
+    renderAudioSheet();
     try {
-      // An event playlist restarts the new mix here; the reply's offset_secs maps its zero.
       const next = await apiJson(watchPath(session, "/audio"), {
         method: "POST",
-        body: { night, position_secs: at },
+        body: { ...change, position_secs: at },
         includeSetupToken: false,
         timeoutMs: 8000,
       });
       if (watch.session !== session || !next?.sid) return;
       watch.pausedAt = 0;
-      watch.session = { ...session, ...next, subtitles: next.subtitles?.length ? next.subtitles : session.subtitles, artwork: session.artwork, audience: session.audience };
+      const merged = mergeSession(session, next);
+      if (Number.isInteger(change.audio_index) && !Number.isInteger(next.audio_index)) merged.audio_index = change.audio_index;
+      if (typeof change.night === "boolean" && typeof next.night_mix !== "boolean") merged.night_mix = change.night;
+      watch.session = merged;
       attachSession(watch.session, { at, autoplay: wasPlaying });
-      toast(night ? "Night mix on" : "Night mix off");
+      toast(describe(watch.session));
     } catch {
       toast("Couldn’t switch the audio");
+    } finally {
+      watch.audioBusy = false;
+      if (watch.session) renderAudioSheet();
     }
+  }
+
+  /* The full-screen controls: a tap shows them; playing, they fade after a moment. */
+
+  function stageFullscreen() {
+    const stage = $("watch-stage");
+    return Boolean(stage) && (document.fullscreenElement === stage || document.webkitFullscreenElement === stage);
+  }
+
+  /** Paused, mid-scrub or with a picker open, the controls stay up. */
+  function hudPinned() {
+    return watchVideo.paused !== false || watch.fsScrubbing || watchSheetOpen();
+  }
+
+  function setHud(visible) {
+    const stage = $("watch-stage");
+    const overlay = $("watch-fs-overlay");
+    stage.dataset.fsHud = String(visible);
+    setAttr(overlay, "aria-hidden", String(!visible));
+    overlay.inert = !visible;
+    if (!visible) {
+      clearTimeout(watch.hudTimer);
+      watch.hudTimer = 0;
+      // Hidden controls never keep focus; the stage itself takes it.
+      if (overlay.contains?.(document.activeElement)) document.activeElement?.blur?.();
+    }
+  }
+
+  function scheduleHudHide() {
+    clearTimeout(watch.hudTimer);
+    watch.hudTimer = 0;
+    if ($("watch-stage").dataset.fsHud !== "true" || hudPinned()) return;
+    watch.hudTimer = setTimeout(() => {
+      watch.hudTimer = 0;
+      if (!hudPinned()) setHud(false);
+    }, FS_HUD_MS);
+  }
+
+  function showHud({ pin = false } = {}) {
+    if (!stageFullscreen()) return;
+    setHud(true);
+    if (pin) clearTimeout(watch.hudTimer);
+    else scheduleHudHide();
+  }
+
+  function toggleHud() {
+    if ($("watch-stage").dataset.fsHud === "true") setHud(false);
+    else showHud();
   }
 
   function setRotation(degrees) {
@@ -8586,6 +9234,9 @@
   /** Every way a screen can leave full screen keeps the button honest and frees the rotation lock. */
   function onFullscreenChange() {
     if (!isFullscreen()) unlockOrientation();
+    // In: the controls show for a moment, so the way out is visible. Out: they're gone.
+    if (stageFullscreen()) showHud();
+    else setHud(false);
     renderWatch();
   }
 
@@ -8614,6 +9265,17 @@
     setAttr(watchScrub, "aria-valuetext", `${clock(shown)} of ${clock(duration)}`);
     setText($("watch-position"), clock(watch.scrubbing ? Number(watchScrub.value) : position));
     setText($("watch-duration"), duration > 0 ? clock(duration) : "");
+    const fsScrub = $("watch-fs-scrub");
+    if (!watch.fsScrubbing) {
+      const max = String(Math.max(1, Math.round(duration)));
+      if (fsScrub.max !== max) fsScrub.max = max;
+      fsScrub.value = String(Math.round(position));
+    }
+    const fsShown = watch.fsScrubbing ? Number(fsScrub.value) || 0 : position;
+    fsScrub.style.setProperty("--fill", duration > 0 ? `${Math.min(100, (fsShown / duration) * 100)}%` : "0%");
+    setAttr(fsScrub, "aria-valuetext", `${clock(fsShown)} of ${clock(duration)}`);
+    setText($("watch-fs-pos"), clock(fsShown));
+    setText($("watch-fs-dur"), duration > 0 ? clock(duration) : "");
     const playing = watchVideo.paused === false;
     setText($("watch-ends"), playing && duration > position ? `Ends at ${timeFmt.format(new Date(Date.now() + (duration - position) * 1000))}` : "");
     setText($("watch-sleep-value"), sleepChipValue(watch.sleep, Date.now(), isMovieSession(watch.session)));
@@ -8676,11 +9338,19 @@
     setText($("watch-subs-value"), subsValue);
     setAttr($("watch-subs"), "aria-label", `Subtitles: ${subsValue}`);
     setAttr($("watch-subs"), "aria-disabled", String(!subs.length));
-    const nightOk = Boolean(session?.night_mix_available);
-    const audioValue = session?.night_mix ? "Night mix" : "Original";
+    const audioValue = audioChipValue(session);
+    const audioOk = audioChoices(session);
+    const nightState = session?.night_mix_available ? `. Late-night audio ${session?.night_mix ? "on" : "off"}` : "";
     setText($("watch-audio-value"), audioValue);
-    setAttr($("watch-audio"), "aria-disabled", String(!nightOk));
-    setAttr($("watch-audio"), "aria-label", nightOk ? `Audio: ${audioValue}. Night mix ${session?.night_mix ? "on" : "off"}` : `Audio: original. ${nightMixNote(session)}`);
+    setAttr($("watch-audio"), "aria-disabled", String(!audioOk));
+    setAttr($("watch-audio"), "aria-label", audioOk ? `Audio: ${audioValue}${nightState}` : `Audio: ${audioValue}. ${nightMixNote(session)}`);
+    setAttr($("watch-fs-audio"), "aria-label", `Audio: ${audioValue}`);
+    setAttr($("watch-fs-subs"), "aria-label", `Subtitles: ${subsValue}`);
+    setText($("watch-fs-title"), session?.title || watch.opening?.title || "");
+    setText($("watch-fs-subtitle"), session?.subtitle || watch.opening?.subtitle || "");
+    setAttr($("watch-fs-play-icon"), "href", paused ? "#i-play" : "#i-pause");
+    setAttr($("watch-fs-play"), "aria-label", playLabel);
+    for (const id of ["watch-fs-play", "watch-fs-back", "watch-fs-forward", "watch-fs-scrub"]) $(id).disabled = !session || handoff;
     const rotateValue = rotateLabel(watch.rotate);
     setText($("watch-rotate-value"), rotateValue);
     setAttr($("watch-rotate"), "aria-label", `Rotate the picture: ${rotateValue}`);
@@ -8842,10 +9512,46 @@
   };
   $("watch-play").addEventListener("click", togglePlay);
   $("watch-disc").addEventListener("click", togglePlay);
-  // A tap on the picture itself plays or pauses, upright or turned; its buttons keep their own jobs.
+  // A tap on the picture itself plays or pauses, upright or turned; its buttons keep their own
+  // jobs. In full screen the tap shows or hides the controls instead.
   $("watch-stage").addEventListener("click", (event) => {
-    if (event?.target?.closest?.("button")) return;
+    const target = event?.target;
+    if (target?.closest?.("button") || target?.closest?.("input, dialog")) return;
+    if (stageFullscreen()) {
+      toggleHud();
+      return;
+    }
     togglePlay();
+  });
+  // The pickers sit inside the stage: their taps are theirs, never a play or pause underneath.
+  for (const id of ["watch-audio-sheet", "watch-subs-sheet"]) {
+    const sheet = $(id);
+    sheet.addEventListener("click", (event) => event?.stopPropagation?.());
+    sheet.addEventListener("close", () => scheduleHudHide());
+  }
+  // Any touch on the full-screen controls keeps them up a little longer.
+  const pokeHud = (action) => (event) => {
+    event?.stopPropagation?.();
+    action();
+    if (stageFullscreen() && !watchSheetOpen()) scheduleHudHide();
+  };
+  $("watch-fs-exit").addEventListener("click", pokeHud(() => { haptic(); exitFullscreen(); }));
+  $("watch-fs-play").addEventListener("click", pokeHud(togglePlay));
+  $("watch-fs-back").addEventListener("click", pokeHud(() => { haptic(); seekBy(-15); }));
+  $("watch-fs-forward").addEventListener("click", pokeHud(() => { haptic(); seekBy(15); }));
+  $("watch-fs-subs").addEventListener("click", (event) => { event?.stopPropagation?.(); openSubsSheet(); });
+  $("watch-fs-audio").addEventListener("click", (event) => { event?.stopPropagation?.(); openAudioSheet(); });
+  $("watch-night").addEventListener("click", (event) => { event?.stopPropagation?.(); toggleNightMix(); });
+  const fsScrub = $("watch-fs-scrub");
+  fsScrub.addEventListener("input", () => {
+    watch.fsScrubbing = true;
+    clearTimeout(watch.hudTimer);
+    renderWatchTimes();
+  });
+  fsScrub.addEventListener("change", () => {
+    watch.fsScrubbing = false;
+    seekTitle(Number(fsScrub.value) || 0);
+    scheduleHudHide();
   });
   $("watch-fullscreen").addEventListener("click", () => toggleFullscreen());
   for (const type of ["fullscreenchange", "webkitfullscreenchange"]) document.addEventListener(type, onFullscreenChange);
@@ -8855,8 +9561,8 @@
   $("watch-forward").addEventListener("click", () => { haptic(); seekBy(15); });
   $("watch-stop").addEventListener("click", () => { haptic(); stopWatching(); });
   $("watch-sleep").addEventListener("click", cycleSleep);
-  $("watch-subs").addEventListener("click", cycleSubs);
-  $("watch-audio").addEventListener("click", cycleAudio);
+  $("watch-subs").addEventListener("click", openSubsSheet);
+  $("watch-audio").addEventListener("click", openAudioSheet);
   $("watch-rotate").addEventListener("click", () => setRotation(rotateNext(watch.rotate)));
   $("watch-upright").addEventListener("click", () => setRotation(0));
   $("watch-resume").addEventListener("click", resumeFromTimer);
@@ -8922,6 +9628,7 @@
     acquireWakeLock();
     renderWatch();
     awaitWatchFrame();
+    scheduleHudHide();
   });
   watchVideo.addEventListener("pause", () => {
     if (watchVideo.paused) setPlayIntent(false);
@@ -8929,6 +9636,8 @@
     releaseWakeLock();
     if (watch.skipPauseReport) watch.skipPauseReport = false;
     else reportProgress();
+    // Paused in full screen, the controls come up and stay.
+    if (stageFullscreen()) showHud({ pin: true });
     renderWatch();
   });
   watchVideo.addEventListener("ended", () => {
@@ -9005,6 +9714,7 @@
       createFeeder,
       fireSleep,
       get watchState() { return watch; },
+      refreshSessionInfo,
       get searchView() { return { query: searchView.query, ids: searchView.items.map((i) => i.id), hops: searchView.hops.map((h) => h.name) }; },
       mergeSearchResults,
       connectionChips,

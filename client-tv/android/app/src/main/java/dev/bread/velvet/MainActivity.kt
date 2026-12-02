@@ -1926,6 +1926,7 @@ class MainActivity :
             }
             is EngineCommand.RemoveHistory -> removeHistory(command)
             is EngineCommand.RestoreHistory -> restoreHistory(command)
+            is EngineCommand.MarkWatched -> markWatched(command)
             is EngineCommand.LoadConnections -> loadConnections(command.mediaId)
             is EngineCommand.OpenConnection -> openConnection(command)
             is EngineCommand.SetLightsOut -> setLightsOutFromTv(command.mins)
@@ -2151,6 +2152,7 @@ class MainActivity :
             is RemoteCommand.HistoryRemoved -> handleExternalHistoryRemoved(command.mediaId)
             is RemoteCommand.PlayheadMoved -> onPlayheadMoved(command)
             is RemoteCommand.ProgressUpdated -> onProgressBroadcast(command.progress)
+            is RemoteCommand.WatchedChanged -> onWatchedChanged(command)
             is RemoteCommand.HouseholdPrefs -> adoptHouseholdLightsOut(command.lightsOutMins, command.rev, fromEvent = true)
             is RemoteCommand.Control -> {
                 touchOsd()
@@ -2249,6 +2251,31 @@ class MainActivity :
             }
         }
         MediaIds.lookup(mediaIndex, mediaId)?.put("progress", progress)
+    }
+
+    /**
+     * Another screen marked or unmarked a title, episode, or season: invalidate cached detail
+     * responses and refresh Home + any open matching series while idle.
+     */
+    private fun onWatchedChanged(event: RemoteCommand.WatchedChanged) {
+        val tmdbId = if (MediaIds.isNativeWork(event.mediaId)) null else MediaRef.parse(event.mediaId).tmdbId
+        val kind = event.kind ?: if (MediaIds.isNativeWork(event.mediaId)) "anime" else "series"
+        responses.invalidate(ResponseCache.titleTag(kind, tmdbId, event.mediaId))
+        if (event.scope == "season") episodeProgress.forget(tmdbId)
+        val snapshot = playback.snapshot()
+        if (snapshot.mode == VelvetPlaybackController.Mode.MEDIA) return
+        brain.refreshHome()
+        val shown = shownSeries ?: return
+        val shownMediaId = shown.mediaId
+        if (shownMediaId != null && MediaIds.isNativeWork(shownMediaId)) {
+            val spineContains = event.workId != null &&
+                workSpineByMediaId[shownMediaId]?.values?.contains(event.workId) == true
+            if (MediaIds.normalize(shownMediaId) == MediaIds.normalize(event.mediaId) || spineContains) {
+                refreshShownWorkSeries(shownMediaId, event.workId)
+            }
+        } else if (tmdbId != null && shown.tmdbId == tmdbId) {
+            refreshShownSeriesIfMatching(kind, tmdbId)
+        }
     }
 
     /** Play, unless this TV yielded what it shows: then start it again where the other screen is. */
@@ -2659,37 +2686,44 @@ class MainActivity :
     private fun refreshShownSeries(played: PlayContext) {
         val shown = shownSeries
         if (played.isNativeWork && shown != null && shown.tmdbId == 0L && shown.mediaId == played.mediaId) {
-            val refresh = ++seriesRefreshGeneration
-            val series = seriesGeneration
-            val season = seasonGeneration
-            fun isCurrent() = refresh == seriesRefreshGeneration && series == seriesGeneration &&
-                season == seasonGeneration && shownSeries?.mediaId == shown.mediaId
-            val rootWorkId = workDetailCache[played.mediaId]?.optJSONObject("item")?.longOrNull("work_id")
-                ?: played.effectiveWireWorkId
-            brain.fetchWorkDetail(played.mediaId, rootWorkId) { result ->
-                if (!isCurrent()) return@fetchWorkDetail
-                val payload = result.getOrNull() ?: return@fetchWorkDetail
-                rememberWorkSpine(played.mediaId, payload.json)
-                val onScreen = shownSeries?.season
-                if (onScreen == null || onScreen == payload.json.intOrNull("active_season")) {
-                    engine?.setSeriesJson(payload.raw)
-                    return@fetchWorkDetail
-                }
-                val partWorkId = workSpineByMediaId[played.mediaId]?.get(onScreen) ?: return@fetchWorkDetail
-                val partName = workPartName(played.mediaId, onScreen)
-                brain.fetchWorkSeason(partWorkId, onScreen, played.mediaId, partName) { seasonRes ->
-                    if (!isCurrent()) return@fetchWorkSeason
-                    seasonRes.getOrNull()?.let { sp ->
-                        sp.json.optJSONArray("episodes")?.let { eps ->
-                            workSeasonEpisodesCache[played.mediaId to onScreen] = eps
-                        }
-                        engine?.setSeriesJson(sp.raw)
-                    }
-                }
-            }
+            refreshShownWorkSeries(played.mediaId, played.effectiveWireWorkId)
             return
         }
         refreshShownSeriesIfMatching(played.kind, EpisodeProgress.tmdbIdOf(played))
+    }
+
+    /** Re-fetches the Franchise Spine on screen (and the part the viewer is on) from the Brain. */
+    private fun refreshShownWorkSeries(mediaId: String, fallbackWorkId: Long?) {
+        val shown = shownSeries ?: return
+        if (shown.tmdbId != 0L || shown.mediaId != mediaId) return
+        val refresh = ++seriesRefreshGeneration
+        val series = seriesGeneration
+        val season = seasonGeneration
+        fun isCurrent() = refresh == seriesRefreshGeneration && series == seriesGeneration &&
+            season == seasonGeneration && shownSeries?.mediaId == shown.mediaId
+        val rootWorkId = workDetailCache[mediaId]?.optJSONObject("item")?.longOrNull("work_id")
+            ?: fallbackWorkId
+        brain.fetchWorkDetail(mediaId, rootWorkId) { result ->
+            if (!isCurrent()) return@fetchWorkDetail
+            val payload = result.getOrNull() ?: return@fetchWorkDetail
+            rememberWorkSpine(mediaId, payload.json)
+            val onScreen = shownSeries?.season
+            if (onScreen == null || onScreen == payload.json.intOrNull("active_season")) {
+                engine?.setSeriesJson(payload.raw)
+                return@fetchWorkDetail
+            }
+            val partWorkId = workSpineByMediaId[mediaId]?.get(onScreen) ?: return@fetchWorkDetail
+            val partName = workPartName(mediaId, onScreen)
+            brain.fetchWorkSeason(partWorkId, onScreen, mediaId, partName) { seasonRes ->
+                if (!isCurrent()) return@fetchWorkSeason
+                seasonRes.getOrNull()?.let { sp ->
+                    sp.json.optJSONArray("episodes")?.let { eps ->
+                        workSeasonEpisodesCache[mediaId to onScreen] = eps
+                    }
+                    engine?.setSeriesJson(sp.raw)
+                }
+            }
+        }
     }
 
     private fun refreshShownSeriesIfMatching(kind: String, tmdbId: Long?) {
@@ -2838,6 +2872,91 @@ class MainActivity :
                 }
             }
         }
+    }
+
+    // ---- Mark Watched / Unwatched ----------------------------------------------------------
+
+    /**
+     * The engine already flipped the badges; this tells the Brain (`POST /api/v1/watched`) and
+     * then re-syncs Home and the series on screen from it. A refused or unreachable post rolls
+     * the engine's optimistic mark back and says so calmly.
+     */
+    private fun markWatched(command: EngineCommand.MarkWatched) {
+        showNotice(command.notice)
+        // Each Franchise Spine part is its own work with its own media_id, kind, and season-1
+        // wire numbering (film parts mark as scope="title"). Reuse the same binding playback uses.
+        val wireCommand = if (command.scope != "title" && MediaIds.isNativeWork(command.mediaId)) {
+            val bound = buildPlayContext(
+                command.mediaId,
+                MediaIds.lookup(mediaIndex, command.mediaId),
+                command.season,
+                command.episode,
+                seasonIsSpine = true,
+            )
+            val partWorkId = bound.effectiveWireWorkId
+                ?: command.season?.let { workSpineByMediaId[command.mediaId]?.get(it) }
+                ?: command.workId
+            val wireKind = bound.effectiveWireKind
+            val isFilm = wireKind == "movie"
+            command.copy(
+                mediaId = bound.effectiveWireMediaId,
+                kind = wireKind,
+                title = bound.effectiveWireTitle.ifEmpty { command.title },
+                scope = if (isFilm) "title" else command.scope,
+                season = if (isFilm) null else 1,
+                episode = if (isFilm || command.scope != "episode") null else command.episode,
+                workId = partWorkId,
+            )
+        } else {
+            command
+        }
+        val generation = historyGeneration
+        brain.postMarkWatched(wireCommand, wireCommand.workId) { result ->
+            if (generation != historyGeneration) return@postMarkWatched
+            result.onSuccess {
+                applyLocalMark(command)
+                engine?.setHistoryActionJson(EnginePayloads.markWatchedResult(command, ok = true))
+            }.onFailure { err ->
+                Log.w(TAG, "Mark watched (${command.scope}) failed for ${command.mediaId}: ${err.message}")
+                engine?.setHistoryActionJson(EnginePayloads.markWatchedResult(command, ok = false))
+                showNotice("Couldn’t save that to your Velvet Brain — nothing changed")
+            }
+            // Either way, Watched pills, season counts and Home come back from the Brain itself.
+            brain.refreshHome()
+            if (command.kind != "movie") {
+                if (MediaIds.isNativeWork(command.mediaId)) {
+                    refreshShownWorkSeries(command.mediaId, command.workId)
+                } else {
+                    refreshShownSeriesIfMatching(command.kind, MediaRef.parse(command.mediaId).tmdbId)
+                }
+            }
+        }
+    }
+
+    /** Local indexes follow a confirmed mark so a later Play / Resume never sees stale progress. */
+    private fun applyLocalMark(command: EngineCommand.MarkWatched) {
+        val echo = JSONObject()
+            .put("percent", if (command.watched) 100.0 else 0.0)
+            .put("position_secs", 0.0)
+            .put("watched", command.watched)
+            .put("last_played", java.time.Instant.now().toString())
+        val tmdbId = if (MediaIds.isNativeWork(command.mediaId)) null else MediaRef.parse(command.mediaId).tmdbId
+        when (command.scope) {
+            "title" -> if (command.watched) restoreLocalProgress(command.mediaId, echo) else clearLocalProgress(command.mediaId)
+            "episode" -> {
+                echo.put("season", command.season).put("episode", command.episode)
+                episodeProgress.remember(tmdbId, command.season, command.episode, echo)
+                if (MediaIds.isNativeWork(command.mediaId) && command.season != null) {
+                    workSeasonEpisodesCache[command.mediaId to command.season]
+                        ?.objects()
+                        ?.firstOrNull { it.optInt("episode", -1) == command.episode }
+                        ?.let { if (command.watched) it.put("progress", echo) else it.remove("progress") }
+                }
+            }
+            // The Brain just rewrote the whole season; its next answer is the truth.
+            else -> episodeProgress.forget(tmdbId)
+        }
+        responses.invalidate(ResponseCache.titleTag(command.kind, tmdbId, command.mediaId))
     }
 
     private fun restoreHistory(command: EngineCommand.RestoreHistory) {

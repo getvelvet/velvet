@@ -607,10 +607,11 @@ test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watchin
 
     var abuf: [6]types.DetailAction = undefined;
     const acts = app.detailActions(&abuf);
-    try std.testing.expectEqual(@as(usize, 5), acts.len);
+    try std.testing.expectEqual(@as(usize, 6), acts.len);
     try std.testing.expectEqual(types.DetailAction.play_from_beginning, acts[2]);
     try std.testing.expectEqual(types.DetailAction.trailer_audio, acts[3]);
-    try std.testing.expectEqual(types.DetailAction.remove_history, acts[4]);
+    try std.testing.expectEqual(types.DetailAction.mark_watched, acts[4]);
+    try std.testing.expectEqual(types.DetailAction.remove_history, acts[5]);
 
     // Shell reports the trailer surface live -> stage punches through
     app.setPlaybackState(false, false, 12.0, 138.0, "", "TRAILER");
@@ -4410,7 +4411,8 @@ test "6-action Detail D-pad navigation isolates full-width Remove row below 2-co
     try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
     app.closeDetail();
 
-    // Case 2: 4 playback buttons + Remove (in-progress movie with trailer): Down from right col (3) lands on 4, Up -> 2
+    // Case 2: 5 playback buttons + Remove (in-progress movie with trailer): Down from right col (3) drops onto the lone
+    // Mark Watched (4), then the Remove row (5); Up from Remove -> the last playback row (4)
     var mov_item = types.MediaItem{
         .id = @constCast("movie:50"),
         .ids = .{ .tmdb = 50 },
@@ -4422,13 +4424,15 @@ test "6-action Detail D-pad navigation isolates full-width Remove row below 2-co
     };
     app.openDetail(&mov_item);
     drainCmds(&app);
-    try std.testing.expectEqual(@as(usize, 5), app.detailActions(&abuf).len);
+    try std.testing.expectEqual(@as(usize, 6), app.detailActions(&abuf).len);
     app.onDpad(.right); // 1
     app.onDpad(.down); // 3 (trailer_audio)
-    app.onDpad(.down); // 4 (remove_history)
+    app.onDpad(.down); // 4 (mark_watched, lone on the last playback row)
     try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
-    app.onDpad(.up); // returns to last playback row (2)
-    try std.testing.expectEqual(@as(usize, 2), app.detail_action_idx);
+    app.onDpad(.down); // 5 (remove_history)
+    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    app.onDpad(.up); // returns to last playback row (4)
+    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
     app.closeDetail();
 
     // Case 3: Unwatched movie without progress has NO remove_history action
@@ -4440,7 +4444,8 @@ test "6-action Detail D-pad navigation isolates full-width Remove row below 2-co
     };
     app.openDetail(&unwatched);
     const uw_acts = app.detailActions(&abuf);
-    try std.testing.expectEqual(@as(usize, 2), uw_acts.len);
+    try std.testing.expectEqual(@as(usize, 3), uw_acts.len);
+    try std.testing.expectEqual(types.DetailAction.mark_watched, uw_acts[2]);
     try std.testing.expect(uw_acts[uw_acts.len - 1] != .remove_history);
 }
 
@@ -4458,16 +4463,17 @@ test "Detail remove/undo re-targets action index on in-progress items, handles e
     try app.setHomeJson(MULTI_SECTION_JSON);
     drainCmds(&app);
 
-    // Open Detail on Continue Watching movie:1 (in-progress 40%, has trailer -> 5 actions)
+    // Open Detail on Continue Watching movie:1 (in-progress 40%, has trailer -> 6 actions)
     app.onDpad(.long_select);
     drainCmds(&app);
     var abuf: [6]types.DetailAction = undefined;
-    try std.testing.expectEqual(@as(usize, 5), app.detailActions(&abuf).len);
+    try std.testing.expectEqual(@as(usize, 6), app.detailActions(&abuf).len);
 
-    // Move focus to index 4 (.remove_history)
+    // Move focus to index 5 (.remove_history)
     app.onDpad(.down); // 2 (play_from_beginning)
-    app.onDpad(.down); // 4 (remove_history)
-    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
+    app.onDpad(.down); // 4 (mark_watched)
+    app.onDpad(.down); // 5 (remove_history)
+    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
 
     // Select Remove -> .removing + emit remove_history; second OK is ignored while in-flight
     app.onDpad(.select);
@@ -4482,7 +4488,7 @@ test "Detail remove/undo re-targets action index on in-progress items, handles e
     try std.testing.expectEqual(@as(?state.DetailHistoryError, .remove_failed), app.detail_history_error);
     try std.testing.expect(app.detail_item.?.hasResume());
 
-    // Retry Remove -> succeed -> .play_from_beginning disappears (len 5 -> 4), focus re-targets to 3 (.remove_history = Undo!)
+    // Retry Remove -> succeed -> .play_from_beginning disappears (len 6 -> 5), focus re-targets to 4 (.remove_history = Undo!)
     app.onDpad(.select);
     drainCmds(&app);
     try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"movie:1\",\"removal_id\":\"rm-42\",\"removed_rows\":1}");
@@ -4491,8 +4497,8 @@ test "Detail remove/undo re-targets action index on in-progress items, handles e
     try std.testing.expectEqualStrings("rm-42", app.detailHistoryRemovalId());
     try std.testing.expect(app.detail_item.?.progress == null);
     const after_rm = app.detailActions(&abuf);
-    try std.testing.expectEqual(@as(usize, 4), after_rm.len);
-    try std.testing.expectEqual(@as(usize, 3), app.detail_action_idx);
+    try std.testing.expectEqual(@as(usize, 5), after_rm.len);
+    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
     try std.testing.expectEqual(types.DetailAction.remove_history, after_rm[app.detail_action_idx]);
     // movie:1 was also spliced out of Continue Watching rail in self.home
     try std.testing.expectEqual(@as(usize, 0), app.home.?.rails[0].items.len);
@@ -4507,7 +4513,7 @@ test "Detail remove/undo re-targets action index on in-progress items, handles e
     try std.testing.expectEqual(state.DetailHistoryState.removed, app.detail_history_state);
     try std.testing.expectEqual(@as(?state.DetailHistoryError, .restore_failed), app.detail_history_error);
 
-    // Retry Undo -> succeed with latest_progress: null -> falls back to saved progress, focus re-targets back to 4!
+    // Retry Undo -> succeed with latest_progress: null -> falls back to saved progress, focus re-targets back to 5!
     app.onDpad(.select);
     drainCmds(&app);
     try app.setHistoryActionJson("{\"action\":\"restore\",\"ok\":true,\"media_id\":\"movie:1\",\"removal_id\":\"rm-42\",\"restored_rows\":1,\"latest_progress\":null}");
@@ -4515,8 +4521,8 @@ test "Detail remove/undo re-targets action index on in-progress items, handles e
     try std.testing.expectEqual(@as(?state.DetailHistoryError, null), app.detail_history_error);
     try std.testing.expect(app.detail_item.?.hasResume());
     const after_undo = app.detailActions(&abuf);
-    try std.testing.expectEqual(@as(usize, 5), after_undo.len);
-    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
+    try std.testing.expectEqual(@as(usize, 6), after_undo.len);
+    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
     try std.testing.expectEqual(types.DetailAction.remove_history, after_undo[app.detail_action_idx]);
 
     // Timeout guard for .removing -> .idle + .remove_failed

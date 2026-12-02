@@ -1047,6 +1047,21 @@ class VelvetBrainClient(
         post(api, "/api/v1/history/remove", body, parse = ::JSONObject, done = onResult)
     }
 
+    /**
+     * `POST /api/v1/watched`: marks a title, a season or one episode watched / unwatched.
+     * [workId] overrides the command's (the shell resolves a Franchise Spine part's work).
+     * A reply with `ok: false` is reported as a failure. [done] runs on the main thread.
+     */
+    fun postMarkWatched(
+        command: EngineCommand.MarkWatched,
+        workId: Long? = command.workId,
+        done: (Result<MarkWatchedReply>) -> Unit,
+    ) {
+        post(api, "/api/v1/watched", command.requestBody(workId), parse = MarkWatchedReply::parse) { result ->
+            done(result.mapCatching { reply -> if (reply.ok) reply else throw IOException("Brain refused the mark") })
+        }
+    }
+
     fun restoreHistory(removalId: String, onResult: (Result<JSONObject>) -> Unit) {
         val body = JSONObject().put("removal_id", removalId)
         post(api, "/api/v1/history/restore", body, parse = ::JSONObject, done = onResult)

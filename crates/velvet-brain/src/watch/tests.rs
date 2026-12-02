@@ -38,7 +38,8 @@ async fn fixture(dir: &Path) -> Option<PathBuf> {
             "-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
             "-pix_fmt", "yuv420p",
             "-c:a:0", "aac", "-ac:a:0", "1", "-metadata:s:a:0", "title=Commentary", "-disposition:a:0", "default+comment",
-            "-c:a:1", "ac3", "-ac:a:1", "6", "-b:a:1", "192k", "-disposition:a:1", "default",
+            "-metadata:s:a:0", "language=ita",
+            "-c:a:1", "ac3", "-ac:a:1", "6", "-b:a:1", "192k", "-disposition:a:1", "default", "-metadata:s:a:1", "language=eng",
         ])
         .arg(&out)
         .status()
@@ -274,6 +275,19 @@ async fn no_cues_falls_back_to_an_honest_growing_playlist_from_the_catch_point()
     let init = rig.service.event_file(&session, generation, None).await.unwrap();
     assert!(regular_file(&init));
     assert_eq!(rig.service.event_file(&session, generation + 1, Some(0)).await, Err(WatchError::NotFound));
+    let audio_language = |init: &Path| {
+        let bytes = std::fs::read(init).unwrap();
+        let track = find_boxes(&bytes, b"mdhd")[1];
+        let at = if track[0] == 1 { 32 } else { 20 };
+        let packed = u16::from_be_bytes(track[at..at + 2].try_into().unwrap());
+        [(packed >> 10) & 31, (packed >> 5) & 31, packed & 31].map(|c| c as u8 + b'`')
+    };
+    assert_eq!(&audio_language(&init), b"eng");
+    assert!(rig.service.set_audio(&session, None, Some(0), Some(12.0)).await.unwrap());
+    let (restarted, _) = rig.service.event_dir(&session).await.unwrap();
+    assert_ne!(restarted, generation);
+    let init = rig.service.event_file(&session, restarted, None).await.unwrap();
+    assert_eq!(&audio_language(&init), b"ita", "the new fMP4 carries the selected source track");
     rig.service.shutdown().await;
     let _ = std::fs::remove_dir_all(&rig.data);
 }
@@ -406,6 +420,201 @@ printf 'i' > "$d/init.mp4"
 printf 's' > "$d/0.m4s"
 printf '#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4.0,\n0.m4s\n' > "$last"
 exec sleep 30"#;
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn catch_and_audio_routes_preserve_track_choices_and_restart_remuxes() {
+    use crate::preflight::model::{AudioCodec, AudioTrack, ContainerFacts, VideoCodec};
+    use serde_json::json;
+    use velvet_proto::{CommitResponse, DeviceProfile, NowPlayingState, PlanResponse, RemoteEvent, WatchLane};
+
+    let rig = fake("audio-route", EVENT_FFMPEG);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let config = crate::config::BrainConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: rig.data.clone(),
+        plugins_dir: rig.data.join("plugins"),
+        secrets_path: rig.data.join("secrets.toml"),
+        ..Default::default()
+    };
+    let mut state = crate::BrainState::new(config, velvet_plugins::SecretConfig::default()).await.unwrap();
+    state.watch = rig.service.clone();
+    state.subtitles = Arc::new(crate::subtitles::SubtitleService::for_test(base.clone()));
+    let item = serde_json::from_value(json!({
+        "id": "movie:438631", "ids": {"imdb": "tt1160419"}, "kind": "movie",
+        "title": "Dune", "overview": "", "genres": [], "palette": velvet_proto::AdaptivePalette::default()
+    })).unwrap();
+    state.db.upsert_catalog_item(&item).await.unwrap();
+    let state = Arc::new(state);
+    let track = |index, lang: &str, codec, channels, is_default| AudioTrack {
+        track_idx: index as u32 + 2,
+        stream_index: Some(index),
+        codec,
+        channels: Some(channels),
+        lang: Some(lang.into()),
+        title: None,
+        is_default,
+        is_commentary: false,
+    };
+    let facts = lanes::SourceFacts::from_container(&ContainerFacts {
+        container: Container::Mkv,
+        vcodec: Some(VideoCodec::Avc),
+        audio_tracks: vec![
+            track(0, "ita", AudioCodec::Ac3, 6, true),
+            track(1, "eng", AudioCodec::Aac, 2, false),
+            track(4, "eng", AudioCodec::Ac3, 6, false),
+        ],
+        ..Default::default()
+    }, None);
+    assert_eq!(facts.main_audio.unwrap().index, 1, "the cached default is AAC");
+    let source = SourceRecord::new(
+        "tv-play".into(), "http://127.0.0.1:9/dune.mkv".into(), Vec::new(), None, None, None, None,
+        (Some("movie:438631".into()), None, None),
+    );
+    state.watch.remember_source(source.clone());
+    state.watch.remember_probe(&source.source_id, ProbedSource { facts: facts.clone(), keyframes_ms: None });
+    let (tv, _rx) = state.hub.connect().unwrap();
+    state.hub.handle_event(tv, RemoteEvent::RegisterDevice { profile: DeviceProfile::fire_tv_aftdct31("tv") });
+    state.hub.handle_event(tv, RemoteEvent::DeviceState {
+        device_id: "tv".into(),
+        device_name: "TV".into(),
+        screen: "player".into(),
+        telemetry: None,
+        now_playing: Some(NowPlayingState {
+            media_id: "movie:438631".into(),
+            title: "Dune".into(),
+            subtitle: None,
+            position_secs: 17.0,
+            duration_secs: 90.0,
+            paused: false,
+            stream_badge: String::new(),
+            playback_id: Some(source.source_id.clone()),
+            next_episode: None,
+            skip_offer: None,
+            audio_track: Some("English · AC-3 5.1".into()),
+            subtitle_track: Some("Italian · SDH".into()),
+            season: None,
+            episode: None,
+        }),
+    });
+    let mut subtitles = vec![json!({"id": "en", "lang": "eng", "url": format!("{base}/captions/english.srt")})];
+    for i in 0..7 {
+        subtitles.push(json!({"id": format!("it-{i}"), "lang": "ita", "url": format!("{base}/captions/italian-{i}.srt")}));
+    }
+    subtitles.push(json!({"id": "it-forced", "lang": "ita", "url": format!("{base}/captions/italian-forced.srt")}));
+    let app = Router::new()
+        .merge(crate::plans::routes())
+        .merge(routes::control_routes())
+        .merge(routes::media_routes())
+        .route("/subtitles/movie/tt1160419.json", get(move || {
+            let found = subtitles.clone();
+            async move { axum::Json(json!({"subtitles": found})) }
+        }))
+        .route("/captions/{file}", get(|axum::extract::Path(file): axum::extract::Path<String>| async move {
+            format!("1\n00:00:15,000 --> 00:00:17,000\n{file}\n")
+        }))
+        .with_state(state.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    let url = |path: &str| format!("{base}{path}");
+    let plan = client.post(url("/api/v1/plans")).json(&json!({
+        "intent": "catch", "from": "tv", "screen": {"native_hls": true, "audio_decode": ["ac3"]}
+    })).send().await.unwrap().error_for_status().unwrap().json::<PlanResponse>().await.unwrap();
+    let commit = client.post(url(&format!("/api/v1/plans/{}/commit", plan.plan_id))).json(&json!({}))
+        .send().await.unwrap().error_for_status().unwrap().json::<CommitResponse>().await.unwrap();
+    let watch = commit.watch.unwrap();
+    assert_eq!(watch.lane, WatchLane::Remux);
+    assert_eq!(watch.audio_index, Some(4));
+    assert_eq!(watch.preferred_subtitle_lang.as_deref(), Some("it"));
+    assert_eq!(
+        watch.audio_tracks.iter().map(|track| (track.index, track.label.as_str())).collect::<Vec<_>>(),
+        [(0, "Italian · AC-3 5.1"), (1, "English · AAC Stereo"), (4, "English · AC-3 5.1")]
+    );
+    assert!(watch.mime.as_deref().unwrap().contains("ac-3"));
+    let previous_url = watch.url.as_deref().unwrap();
+    let fetch_playlist = |path: &str| client.get(url(path)).send();
+    let playlist = fetch_playlist(previous_url).await.unwrap().error_for_status().unwrap().text().await.unwrap();
+    assert!(playlist.contains("ev/1/0.m4s?"));
+    assert!(playlist.contains("&v=1"));
+    assert!(rig.spawns()[0].contains("-map 0:a:4 -c:v copy -c:a copy"));
+
+    let audio_path = url(&format!("/api/v1/watch/{}/audio", watch.sid));
+    let post_audio = |body| client.post(&audio_path).json(&body).send();
+    let invalid = post_audio(json!({"audio_index": 2, "night": true})).await.unwrap();
+    assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+    let session = state.watch.session(&watch.sid).unwrap();
+    assert_eq!(session.wire(), watch, "an invalid ordinal leaves both track and mix unchanged");
+    assert_eq!(rig.service.running_children().await, 1);
+
+    let with_subtitles = client.get(url(&format!("/api/v1/watch/{}", watch.sid))).send().await.unwrap()
+        .error_for_status().unwrap().json::<WatchSession>().await.unwrap();
+    assert_eq!(with_subtitles.subtitles.len(), 9, "English survives the provider's per-search cap");
+    let english = &with_subtitles.subtitles[7];
+    assert_eq!((english.id, english.lang.as_deref(), english.forced), (7, Some("en"), false));
+    assert!(with_subtitles.subtitles[..7].iter().all(|sub| sub.lang.as_deref() == Some("it") && !sub.forced));
+    assert!(with_subtitles.subtitles[8].forced);
+    let vtt = client.get(url(&english.vtt_url)).send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+    assert!(vtt.contains("english.srt") && vtt.contains("00:00:03.000 --> 00:00:05.000"), "{vtt}");
+
+    let switched = post_audio(json!({"audio_index": 0, "position_secs": 30})).await.unwrap()
+        .error_for_status().unwrap().json::<WatchSession>().await.unwrap();
+    assert_eq!(switched.audio_index, Some(0));
+    assert_eq!(switched.offset_secs, 30.0);
+    assert_eq!(switched.preferred_subtitle_lang, watch.preferred_subtitle_lang);
+    assert_eq!(switched.subtitles[7].id, english.id);
+    assert!(switched.subtitles[7].vtt_url.contains("&v=2"));
+    assert!(!switched.night_mix);
+    assert!(switched.mime.as_deref().unwrap().contains("mp4a.40.2"));
+    assert_eq!(rig.service.running_children().await, 0);
+    assert_eq!(fetch_playlist(previous_url).await.unwrap().status(), StatusCode::NOT_FOUND);
+    let switched_url = switched.url.as_deref().unwrap();
+    let playlist = fetch_playlist(switched_url).await.unwrap().error_for_status().unwrap().text().await.unwrap();
+    assert!(playlist.contains("ev/2/0.m4s?") && playlist.contains("&v=2"));
+    assert!(rig.spawns()[1].contains("-ss 30.000"));
+    assert!(rig.spawns()[1].contains("-map 0:a:0 -c:v copy -c:a aac"));
+    let repeated = post_audio(json!({"audio_index": 0, "position_secs": 32})).await.unwrap()
+        .error_for_status().unwrap().json::<WatchSession>().await.unwrap();
+    assert_eq!(repeated, switched, "an idempotent retry keeps the generation and timeline");
+    assert_eq!(rig.service.running_children().await, 1);
+
+    let night = post_audio(json!({"night": true, "position_secs": 42})).await.unwrap()
+        .error_for_status().unwrap().json::<WatchSession>().await.unwrap();
+    assert!(night.night_mix);
+    assert_eq!(night.audio_index, Some(0));
+    assert_eq!(night.offset_secs, 42.0);
+    fetch_playlist(night.url.as_deref().unwrap()).await.unwrap().error_for_status().unwrap();
+    assert!(rig.spawns()[2].contains("-af pan=stereo"));
+
+    let stereo = post_audio(json!({"audio_index": 1})).await.unwrap()
+        .error_for_status().unwrap().json::<WatchSession>().await.unwrap();
+    assert!(stereo.night_mix, "a track-only switch keeps the night mix");
+    assert_eq!(stereo.offset_secs, 42.0);
+    fetch_playlist(stereo.url.as_deref().unwrap()).await.unwrap().error_for_status().unwrap();
+    assert!(rig.spawns()[3].contains("-map 0:a:1") && rig.spawns()[3].contains("-af aformat="));
+    let off = post_audio(json!({"night": false})).await.unwrap()
+        .error_for_status().unwrap().json::<WatchSession>().await.unwrap();
+    assert!(!off.night_mix);
+    assert_eq!(off.audio_index, Some(1));
+
+    let direct = state.watch.create_session(NewSession {
+        source: source.with_facts(&facts),
+        plan: LanePlan { lane: Lane::Direct { via: lanes::DirectVia::Brain }, truth: String::new(), print: String::new(), mime: None },
+        keyframes_ms: None,
+        start_secs: 0.0,
+        meta: SessionMeta::default(),
+        owner_principal: "lan:unknown".into(),
+        playback_id: "direct".into(),
+        audio_channels: Some(2),
+    }).unwrap();
+    let direct_audio = client.post(url(&format!("/api/v1/watch/{}/audio", direct.sid)))
+        .json(&json!({"audio_index": 0})).send().await.unwrap();
+    assert_eq!(direct_audio.status(), StatusCode::CONFLICT);
+
+    rig.service.shutdown().await;
+    server.abort();
+    let _ = std::fs::remove_dir_all(&rig.data);
+}
 
 #[cfg(unix)]
 #[tokio::test]

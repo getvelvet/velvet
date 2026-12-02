@@ -237,6 +237,42 @@ sealed interface EngineCommand {
     data object ResetSettings : EngineCommand
     data class CaptionSafeRect(val rect: dev.bread.velvet.CaptionSafeRect) : EngineCommand
     data class RemoveHistory(val mediaId: String) : EngineCommand
+    /**
+     * Mark Watched / Unwatched from Detail (`scope: title`), a season header (`season`) or an
+     * episode chip (`episode`). The shell posts it to the Brain's `POST /api/v1/watched`.
+     */
+    data class MarkWatched(
+        val mediaId: String,
+        val kind: String,
+        val title: String,
+        val scope: String,
+        val watched: Boolean,
+        val season: Int? = null,
+        val episode: Int? = null,
+        val workId: Long? = null,
+    ) : EngineCommand {
+        /** Calm confirmation copy for the shell's notice line. */
+        val notice: String
+            get() = when {
+                !watched && scope == "season" -> "Marked season unwatched"
+                !watched -> "Marked unwatched"
+                scope == "season" -> "Marked season watched"
+                else -> "Marked as watched"
+            }
+
+        /** The exact `POST /api/v1/watched` body (`velvet_proto::MarkWatchedRequest`). */
+        fun requestBody(effectiveWorkId: Long? = workId): JSONObject = JSONObject()
+            .put("media_id", mediaId)
+            .put("kind", kind)
+            .put("title", title)
+            .put("watched", watched)
+            .put("scope", scope)
+            .apply {
+                season?.let { put("season", it) }
+                episode?.let { put("episode", it) }
+                effectiveWorkId?.takeIf { it > 0 }?.let { put("work_id", it) }
+            }
+    }
     /** Detail opened: fetch its Connection Strip. */
     data class LoadConnections(val mediaId: String) : EngineCommand
     /** A strip slot, wall sibling or Entity Hop was chosen: fetch that Connection Wall. */
@@ -254,6 +290,31 @@ sealed interface EngineCommand {
     data object Exit : EngineCommand
 
     companion object {
+        val MARK_SCOPES = setOf("title", "episode", "season")
+        val MARK_KINDS = setOf("movie", "series", "anime")
+
+        /** `mark_watched`: an id, a known scope with the numbers it needs, and an explicit verdict. */
+        fun parseMarkWatched(o: JSONObject): MarkWatched? {
+            val mediaId = o.str("media_id") ?: return null
+            val scope = o.str("scope")?.takeIf { it in MARK_SCOPES } ?: return null
+            val watched = o.opt("watched") as? Boolean ?: return null
+            val season = o.intOrNull("season")?.takeIf { it >= 0 }
+            val episode = o.intOrNull("episode")?.takeIf { it > 0 }
+            if (scope == "season" && season == null) return null
+            if (scope == "episode" && (season == null || episode == null)) return null
+            val kind = o.str("kind")?.takeIf { it in MARK_KINDS } ?: MediaRef.parse(mediaId).kind
+            return MarkWatched(
+                mediaId = mediaId,
+                kind = kind,
+                title = o.str("title").orEmpty(),
+                scope = scope,
+                watched = watched,
+                season = if (scope == "title") null else season,
+                episode = if (scope == "episode") episode else null,
+                workId = o.longOrNull("work_id")?.takeIf { it > 0 },
+            )
+        }
+
         /** `velvet_proto::EdgeNodeKind` values a wall can be about (`work`: MORE LIKE THIS). */
         val CONNECTION_KINDS = setOf("person", "studio", "collection", "work")
 
@@ -447,6 +508,7 @@ sealed interface EngineCommand {
                     ),
                 )
                 "remove_history" -> o.str("media_id")?.let { RemoveHistory(it) }
+                "mark_watched" -> parseMarkWatched(o)
                 "load_connections" -> o.str("media_id")?.takeIf { it.isNotEmpty() }?.let { LoadConnections(it) }
                 "open_connection" -> {
                     val kind = o.str("kind")?.takeIf { it in CONNECTION_KINDS }
@@ -532,6 +594,13 @@ sealed interface RemoteCommand {
 
     /** `watch_progress` (broadcast): another screen saved progress; refresh the shelf's copy. */
     data class ProgressUpdated(val progress: JSONObject) : RemoteCommand
+    /** `watched_changed` (broadcast): another screen marked or unmarked a title, episode, or season. */
+    data class WatchedChanged(
+        val mediaId: String,
+        val kind: String?,
+        val scope: String?,
+        val workId: Long?,
+    ) : RemoteCommand
     data class SearchText(val query: String) : RemoteCommand
     data class HistoryRemoved(val mediaId: String) : RemoteCommand
 
@@ -580,6 +649,15 @@ sealed interface RemoteCommand {
             }
             if (type == "watch_progress") {
                 return o.optJSONObject("progress")?.takeIf { it.str("media_id") != null }?.let { ProgressUpdated(it) }
+            }
+            if (type == "watched_changed") {
+                val mediaId = o.str("media_id") ?: return null
+                return WatchedChanged(
+                    mediaId = mediaId,
+                    kind = o.str("kind"),
+                    scope = o.str("scope"),
+                    workId = o.longOrNull("work_id")?.takeIf { it > 0L },
+                )
             }
             if (o.str("target_device_id") != deviceId) return null
             return when (type) {
@@ -880,6 +958,33 @@ object EnginePayloads {
         .put("ok", true)
         .put("media_id", mediaId)
         .toString()
+
+    /** The Brain's verdict on a `mark_watched`; `ok: false` rolls the engine's optimistic mark back. */
+    fun markWatchedResult(command: EngineCommand.MarkWatched, ok: Boolean): String = JSONObject()
+        .put("action", "mark_watched")
+        .put("ok", ok)
+        .put("media_id", command.mediaId)
+        .put("scope", command.scope)
+        .put("watched", command.watched)
+        .apply {
+            command.season?.let { put("season", it) }
+            command.episode?.let { put("episode", it) }
+        }
+        .toString()
+}
+
+/** `POST /api/v1/watched` answer: `{ "ok": true, "watched": true, "updated": 3 }`. */
+data class MarkWatchedReply(val ok: Boolean, val watched: Boolean, val updated: Int) {
+    companion object {
+        fun parse(body: String): MarkWatchedReply {
+            val o = JSONObject(body)
+            return MarkWatchedReply(
+                ok = o.optBoolean("ok", false),
+                watched = o.optBoolean("watched", false),
+                updated = o.intOrNull("updated") ?: 0,
+            )
+        }
+    }
 }
 
 object StreamPayloads {

@@ -839,6 +839,38 @@ pub const IdBuf = struct {
     }
 };
 
+/// Rollback for the newest optimistic Mark Watched / Unwatched. One is held at a time; an
+/// older mark that fails after a newer one replaced it is left to the shell's re-sync.
+pub const MarkUndo = struct {
+    active: bool = false,
+    scope: types.MarkWatchedScope = .title,
+    watched: bool = false,
+    media_id: IdBuf = .{},
+    season: u16 = 0,
+    episode: u16 = 0,
+    /// `.title`: Detail's progress before the mark. `.episode`: that episode's.
+    progress: ?types.WatchProgress = null,
+    /// `.season`: every loaded episode's progress before the mark (index-aligned).
+    season_progress: []?types.WatchProgress = &.{},
+    /// `.episode` / `.season`: the season summary's watched count before the mark.
+    season_watched_count: ?u16 = null,
+
+    pub fn clear(self: *MarkUndo, allocator: std.mem.Allocator) void {
+        if (self.season_progress.len > 0) allocator.free(self.season_progress);
+        self.* = .{};
+    }
+
+    fn matches(self: *const MarkUndo, p: *const types.HistoryActionPayload) bool {
+        if (!self.active or self.scope != p.scope or self.watched != p.watched) return false;
+        if (!mediaIdsMatch(self.media_id.get(), p.media_id)) return false;
+        return switch (self.scope) {
+            .title => true,
+            .season => p.season == null or p.season.? == self.season,
+            .episode => (p.season == null or p.season.? == self.season) and (p.episode == null or p.episode.? == self.episode),
+        };
+    }
+};
+
 pub const WallState = struct {
     /// The wall asked for (answers for any other node are stale and dropped).
     want: types.ConnectionRef = .{},
@@ -994,6 +1026,11 @@ pub const AppState = struct {
     /// Absolute episode row owning each expansion slot (slots are idx % 64; untagged rows read as collapsed).
     episode_expand_tag: [MAX_EPISODE_ANIM]usize = [_]usize{std.math.maxInt(usize)} ** MAX_EPISODE_ANIM,
     episode_scroll_y: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.22),
+    /// Row / inline `Mark watched` chip / season header `Mark season watched` chip.
+    series_ep_focus: types.SeriesEpisodeFocus = .row,
+    /// A series-scope mark is out: the shell's re-sync keeps the viewer's episode focus.
+    series_mark_keep_focus: bool = false,
+    mark_undo: MarkUndo = .{},
 
     // On-screen search
     search_query_buf: [128]u8 = undefined,
@@ -1174,6 +1211,7 @@ pub const AppState = struct {
         self.clearTrail();
         self.resetWallData();
         self.series.clear(self.allocator);
+        self.mark_undo.clear(self.allocator);
         self.playback_queue.deinit(self.allocator);
         self.source_picker.deinit(self.allocator);
         self.pairing.deinit(self.allocator);
@@ -1993,6 +2031,8 @@ pub const AppState = struct {
                 }
                 const keep_id_buf = self.series.media_id_buf;
                 const keep_id_len = self.series.media_id_len;
+                const prev_season = self.series.active_season;
+                const prev_had_eps = self.series.episodes.len > 0;
                 const fallback_tmdb = self.series.fallback_tmdb_id;
                 const requested_id = if (keep_id_len > 0) keep_id_buf[0..keep_id_len] else d.item.id;
                 const requested_native = isNativeWorkId(requested_id);
@@ -2024,7 +2064,7 @@ pub const AppState = struct {
                     self.series.setMediaId(d.item.id);
                 }
                 self.season_idx = self.series.activeSeasonIndex();
-                self.episode_idx = self.pickInitialEpisode();
+                self.settleEpisodeFocus(prev_had_eps and prev_season == self.series.active_season);
                 self.syncSeriesTargets(true);
             },
             .season => |*s| {
@@ -2034,6 +2074,7 @@ pub const AppState = struct {
                     payload.deinit(self.allocator);
                     return;
                 }
+                const prev_eps_len = self.series.episodes.len;
                 types.freeEpisodes(self.allocator, self.series.episodes);
                 self.series.episodes = s.episodes;
                 s.episodes = &.{};
@@ -2042,10 +2083,23 @@ pub const AppState = struct {
                 self.series.loading_secs = 0.0;
                 self.allocator.free(s.media_id);
                 self.allocator.free(s.name);
-                self.episode_idx = self.pickInitialEpisode();
+                self.settleEpisodeFocus(prev_eps_len > 0);
                 self.syncSeriesTargets(true);
             },
         }
+    }
+
+    /// Where the episode focus lands after the list is replaced. The shell's re-sync after a
+    /// Mark Watched keeps the viewer on the row (or chip) they marked; anything else picks the
+    /// usual Up Next / in-progress / first-unwatched row.
+    fn settleEpisodeFocus(self: *AppState, same_season_refresh: bool) void {
+        const n = self.series.episodes.len;
+        if (self.series_mark_keep_focus and same_season_refresh and n > 0) {
+            self.episode_idx = @min(self.episode_idx, n - 1);
+            return;
+        }
+        self.episode_idx = self.pickInitialEpisode();
+        self.series_ep_focus = .row;
     }
 
     /// Series/season request failed or timed out: show a retryable state instead of "Loading…" forever.
@@ -2451,6 +2505,11 @@ pub const AppState = struct {
                         self.detail_history_pending_secs = 0.0;
                     }
                 }
+            },
+            .mark_watched => {
+                if (!self.mark_undo.matches(&payload)) return;
+                if (!payload.ok) self.rollbackMark();
+                self.mark_undo.clear(self.allocator);
             },
             .external_remove => {
                 if (payload.ok) {
@@ -3979,6 +4038,11 @@ pub const AppState = struct {
             out[n] = .trailer_audio;
             n += 1;
         }
+        // Movies mark themselves; a show marks seasons and episodes on Seasons & Episodes.
+        if (!item.isEpisodic()) {
+            out[n] = .mark_watched;
+            n += 1;
+        }
         if (item.hasHistory() or self.detail_history_state != .idle) {
             out[n] = .remove_history;
             n += 1;
@@ -4033,6 +4097,7 @@ pub const AppState = struct {
         search_hop_idx: usize,
         season_idx: usize,
         episode_idx: usize,
+        series_ep_focus: types.SeriesEpisodeFocus,
         settings_tab: types.SettingsTab,
         settings_idx: usize,
         settings_option_idx: usize,
@@ -4070,6 +4135,7 @@ pub const AppState = struct {
             .search_hop_idx = self.search_hop_idx,
             .season_idx = self.season_idx,
             .episode_idx = self.episode_idx,
+            .series_ep_focus = self.series_ep_focus,
             .settings_tab = self.settings_tab,
             .settings_idx = self.settings_idx,
             .settings_option_idx = self.settings_option_idx,
@@ -6266,6 +6332,7 @@ pub const AppState = struct {
                     self.emitPlayTrailer(item, self.trailer_muted, true);
                 }
             },
+            .mark_watched => self.toggleDetailWatched(),
             .remove_history => {
                 switch (self.detail_history_state) {
                     .idle => {
@@ -6291,6 +6358,254 @@ pub const AppState = struct {
                         self.emitRestoreHistory(rid_buf[0..rid_len], item.id);
                     },
                     .removing, .restoring => {},
+                }
+            },
+        }
+    }
+
+    // ---------------------------------------------------------------- Mark Watched / Unwatched
+    /// Progress a fresh mark leaves behind: watched at 100%, keeping what is known of the runtime.
+    fn markedProgress(prev: ?types.WatchProgress, runtime_mins: ?u16, season: ?u16, episode: ?u16) types.WatchProgress {
+        var p = types.WatchProgress{ .season = season, .episode = episode, .percent = 100.0, .watched = true };
+        if (prev) |pp| {
+            p.duration_secs = pp.duration_secs;
+            p.last_played_epoch = pp.last_played_epoch;
+        }
+        if (p.duration_secs == null) {
+            if (runtime_mins) |m| p.duration_secs = @as(f64, @floatFromInt(m)) * 60.0;
+        }
+        p.position_secs = p.duration_secs orelse 0.0;
+        return p;
+    }
+
+    /// `{"cmd":"mark_watched",...}` for the shell, which posts it to the Brain's `/api/v1/watched`.
+    fn emitMarkWatched(
+        self: *AppState,
+        media_id: []const u8,
+        kind: types.MediaKind,
+        title: []const u8,
+        scope: types.MarkWatchedScope,
+        watched: bool,
+        season: ?u16,
+        episode: ?u16,
+        work_id: ?i64,
+    ) void {
+        var buf: [1024]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        w.writeAll("{\"cmd\":\"mark_watched\",\"media_id\":") catch return;
+        std.json.encodeJsonString(media_id, .{}, w) catch return;
+        std.fmt.format(w, ",\"kind\":\"{s}\",\"title\":", .{@tagName(kind)}) catch return;
+        std.json.encodeJsonString(title, .{}, w) catch return;
+        std.fmt.format(w, ",\"scope\":\"{s}\",\"watched\":{s}", .{ scope.wire(), if (watched) "true" else "false" }) catch return;
+        if (season) |sn| std.fmt.format(w, ",\"season\":{d}", .{sn}) catch return;
+        if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
+        if (work_id) |wid| {
+            if (wid > 0) std.fmt.format(w, ",\"work_id\":{d}", .{wid}) catch return;
+        }
+        w.writeAll("}") catch return;
+        self.pushCommand(fbs.getWritten());
+    }
+
+    fn focusDetailAction(self: *AppState, want: types.DetailAction) void {
+        var abuf: [6]types.DetailAction = undefined;
+        const actions = self.detailActions(&abuf);
+        for (actions, 0..) |act, i| {
+            if (act == want) {
+                self.detail_action_idx = i;
+                return;
+            }
+        }
+        if (actions.len == 0) {
+            self.detail_action_idx = 0;
+        } else if (self.detail_action_idx >= actions.len) {
+            self.detail_action_idx = actions.len - 1;
+        }
+    }
+
+    /// Detail's `Mark watched` / `Mark unwatched`: flips the film at once (badges on every cached
+    /// card follow) and asks the shell to tell the Brain; a failed post rolls it back.
+    fn toggleDetailWatched(self: *AppState) void {
+        const d = if (self.detail_item) |*d| d else return;
+        if (d.isEpisodic()) return;
+        const want = !d.isWatched();
+        self.emitMarkWatched(d.id, d.kind, d.title, .title, want, null, null, d.work_id);
+        self.mark_undo.clear(self.allocator);
+        self.mark_undo = .{ .active = true, .scope = .title, .watched = want, .progress = d.progress };
+        self.mark_undo.media_id.set(d.id);
+        const next: ?types.WatchProgress = if (want) markedProgress(d.progress, d.runtime_mins, null, null) else null;
+        d.progress = next;
+        self.mirrorTitleProgress(d.id, next);
+        // `From Beginning` / `Remove from History` may come or go: OK stays on the same button.
+        self.focusDetailAction(.mark_watched);
+    }
+
+    /// Mirrors a title's new progress onto every cached card (Home rails, the Browse feed, the
+    /// Connection Wall and its watched count) so badges change without waiting on the network.
+    fn mirrorTitleProgress(self: *AppState, media_id: []const u8, prog: ?types.WatchProgress) void {
+        if (self.feed) |*f| {
+            for (f.items) |*it| {
+                if (mediaIdsMatch(it.id, media_id)) it.progress = prog;
+            }
+        }
+        if (self.home) |*h| {
+            for (h.rails) |*r| {
+                for (r.items) |*it| {
+                    if (mediaIdsMatch(it.id, media_id)) it.progress = prog;
+                }
+            }
+        }
+        const walls = [_]*?types.ConnectionWallData{ &self.wall.data, &self.wall.pending };
+        for (walls) |slot| {
+            const d = if (slot.*) |*d| d else continue;
+            for (d.items) |*it| {
+                if (!mediaIdsMatch(it.id, media_id)) continue;
+                const was = it.isWatched();
+                it.progress = prog;
+                const now = it.isWatched();
+                if (now and !was) d.watched +|= 1;
+                if (was and !now) d.watched -|= 1;
+            }
+        }
+    }
+
+    /// An episode with no (or an unreadable) air date counts as aired; a future date does not.
+    pub fn episodeAired(self: *const AppState, e: *const types.EpisodeItem) bool {
+        const d = e.air_date orelse return true;
+        if (d.len < 10 or d[4] != '-' or d[7] != '-') return true;
+        const y = std.fmt.parseInt(i32, d[0..4], 10) catch return true;
+        const m = std.fmt.parseInt(u8, d[5..7], 10) catch return true;
+        const day = std.fmt.parseInt(u8, d[8..10], 10) catch return true;
+        if (m < 1 or m > 12 or day < 1 or day > 31) return true;
+        return clock.daysFromCivil(y, m, day) <= clock.daysFromCivil(self.clock.year, self.clock.month, self.clock.day);
+    }
+
+    /// The loaded season has aired episodes and every one of them is watched.
+    pub fn seasonAllAiredWatched(self: *const AppState) bool {
+        var aired: usize = 0;
+        for (self.series.episodes) |*e| {
+            if (!self.episodeAired(e)) continue;
+            aired += 1;
+            if (!e.isWatched()) return false;
+        }
+        return aired > 0;
+    }
+
+    pub fn seasonHasAired(self: *const AppState) bool {
+        for (self.series.episodes) |*e| {
+            if (self.episodeAired(e)) return true;
+        }
+        return false;
+    }
+
+    fn activeSeasonSummary(self: *AppState) ?*types.SeasonSummary {
+        for (self.series.seasons) |*s| {
+            if (s.season_number == self.series.active_season) return s;
+        }
+        return null;
+    }
+
+    /// The season stack's `8 of 10` ring follows the loaded season's watched episodes.
+    fn syncActiveSeasonWatchedCount(self: *AppState) void {
+        const summary = self.activeSeasonSummary() orelse return;
+        var watched: usize = 0;
+        for (self.series.episodes) |*e| {
+            if (e.isWatched()) watched += 1;
+        }
+        var count: u16 = @intCast(@min(watched, std.math.maxInt(u16)));
+        if (summary.episode_count > 0) count = @min(count, summary.episode_count);
+        summary.watched_count = count;
+    }
+
+    fn emitSeriesMark(self: *AppState, scope: types.MarkWatchedScope, watched: bool, season: u16, episode: ?u16) void {
+        const item: ?*const types.MediaItem = if (self.series.item) |*it| it else null;
+        const kind: types.MediaKind = if (item) |it| (if (it.kind == .movie) .series else it.kind) else .series;
+        const title: []const u8 = if (item) |it| it.title else "";
+        self.emitMarkWatched(self.series.mediaId(), kind, title, scope, watched, season, episode, self.series.work_id);
+        // The shell re-syncs the season once the Brain answers; that refresh keeps this focus.
+        self.series_mark_keep_focus = true;
+    }
+
+    /// OK on the focused episode's inline chip: marks it watched / unwatched at once.
+    fn toggleFocusedEpisodeWatched(self: *AppState) void {
+        const n = self.series.episodes.len;
+        if (n == 0) return;
+        const ep = &self.series.episodes[@min(self.episode_idx, n - 1)];
+        if (!self.episodeAired(ep)) return;
+        const want = !ep.isWatched();
+        self.emitSeriesMark(.episode, want, ep.season, ep.episode);
+        self.mark_undo.clear(self.allocator);
+        self.mark_undo = .{
+            .active = true,
+            .scope = .episode,
+            .watched = want,
+            .season = ep.season,
+            .episode = ep.episode,
+            .progress = ep.progress,
+            .season_watched_count = if (self.activeSeasonSummary()) |sm| sm.watched_count else null,
+        };
+        self.mark_undo.media_id.set(self.series.mediaId());
+        ep.progress = if (want) markedProgress(ep.progress, ep.runtime_mins, ep.season, ep.episode) else null;
+        self.syncActiveSeasonWatchedCount();
+    }
+
+    /// OK on `Mark season watched`: completes (or clears) every aired episode of the loaded season.
+    fn toggleSeasonWatched(self: *AppState) void {
+        const eps = self.series.episodes;
+        if (eps.len == 0 or !self.seasonHasAired()) return;
+        const want = !self.seasonAllAiredWatched();
+        const season = self.series.active_season;
+        self.emitSeriesMark(.season, want, season, null);
+        self.mark_undo.clear(self.allocator);
+        const saved: []?types.WatchProgress = self.allocator.alloc(?types.WatchProgress, eps.len) catch &.{};
+        for (saved, 0..) |*slot, i| slot.* = eps[i].progress;
+        self.mark_undo = .{
+            .active = saved.len == eps.len,
+            .scope = .season,
+            .watched = want,
+            .season = season,
+            .season_progress = saved,
+            .season_watched_count = if (self.activeSeasonSummary()) |sm| sm.watched_count else null,
+        };
+        self.mark_undo.media_id.set(self.series.mediaId());
+        for (eps) |*e| {
+            if (!self.episodeAired(e)) continue;
+            if (want and !e.isWatched()) {
+                e.progress = markedProgress(e.progress, e.runtime_mins, e.season, e.episode);
+            } else if (!want and e.isWatched()) {
+                e.progress = null;
+            }
+        }
+        self.syncActiveSeasonWatchedCount();
+    }
+
+    /// The Brain refused a mark: put back exactly what the viewer saw before it.
+    fn rollbackMark(self: *AppState) void {
+        const u = &self.mark_undo;
+        switch (u.scope) {
+            .title => {
+                if (self.detail_item) |*d| {
+                    if (mediaIdsMatch(d.id, u.media_id.get())) {
+                        d.progress = u.progress;
+                        if (self.screen_mode == .detail) self.focusDetailAction(.mark_watched);
+                    }
+                }
+                self.mirrorTitleProgress(u.media_id.get(), u.progress);
+            },
+            .episode, .season => {
+                const showing = self.screen_mode == .series_detail and
+                    mediaIdsMatch(self.series.mediaId(), u.media_id.get()) and
+                    self.series.active_season == u.season;
+                if (!showing) return;
+                if (u.scope == .episode) {
+                    for (self.series.episodes) |*e| {
+                        if (e.season == u.season and e.episode == u.episode) e.progress = u.progress;
+                    }
+                } else if (u.season_progress.len == self.series.episodes.len) {
+                    for (self.series.episodes, 0..) |*e, i| e.progress = u.season_progress[i];
+                } else return;
+                if (u.season_watched_count) |c| {
+                    if (self.activeSeasonSummary()) |sm| sm.watched_count = c;
                 }
             },
         }
@@ -6322,6 +6637,8 @@ pub const AppState = struct {
         self.focus_zone = .series_episodes;
         self.season_idx = 0;
         self.episode_idx = 0;
+        self.series_ep_focus = .row;
+        self.series_mark_keep_focus = false;
         self.syncSeriesTargets(true);
         self.emitLoadSeries();
     }
@@ -6364,6 +6681,8 @@ pub const AppState = struct {
 
     pub fn closeSeries(self: *AppState) void {
         self.series.clear(self.allocator);
+        self.series_ep_focus = .row;
+        self.series_mark_keep_focus = false;
         if (self.series_return_mode == .detail and self.detail_item != null) {
             self.screen_mode = .detail;
             self.focus_zone = .detail_actions;
@@ -6417,11 +6736,67 @@ pub const AppState = struct {
 
     fn handleEpisodesDpad(self: *AppState, action: types.DpadAction) void {
         const n = self.series.episodes.len;
+        if (n == 0) self.series_ep_focus = .row;
+        switch (self.series_ep_focus) {
+            .mark_season => {
+                switch (action) {
+                    .down => self.series_ep_focus = .row,
+                    .left => {
+                        self.series_ep_focus = .row;
+                        if (self.series.seasons.len > 0) {
+                            self.focus_zone = .series_seasons;
+                            self.season_idx = self.series.activeSeasonIndex();
+                        }
+                    },
+                    .select => self.toggleSeasonWatched(),
+                    .back => self.series_ep_focus = .row,
+                    .trailer => if (self.series.item) |item| self.openDetailForTrailer(&item, .series_detail),
+                    else => {},
+                }
+                return;
+            },
+            .mark_episode => {
+                switch (action) {
+                    // Up / Down walk the episodes on the chip, so a run is marked one OK at a time.
+                    .up => {
+                        if (self.episode_idx > 0) {
+                            self.episode_idx -= 1;
+                            self.syncSeriesTargets(false);
+                            if (self.focusedEpisode()) |ep| {
+                                if (!self.episodeAired(ep)) self.series_ep_focus = .row;
+                            }
+                        } else if (self.seasonHasAired()) {
+                            self.series_ep_focus = .mark_season;
+                        }
+                    },
+                    .down => {
+                        if (self.episode_idx + 1 < n) {
+                            self.episode_idx += 1;
+                            self.syncSeriesTargets(false);
+                            if (self.focusedEpisode()) |ep| {
+                                if (!self.episodeAired(ep)) self.series_ep_focus = .row;
+                            }
+                        }
+                    },
+                    .left, .back => self.series_ep_focus = .row,
+                    .select => self.toggleFocusedEpisodeWatched(),
+                    .play_pause => if (self.focusedEpisode()) |ep| self.requestPlayEpisode(ep),
+                    .long_select => self.openFocusedEpisodeSources(),
+                    .trailer => if (self.series.item) |item| self.openDetailForTrailer(&item, .series_detail),
+                    else => {},
+                }
+                return;
+            },
+            .row => {},
+        }
         switch (action) {
             .up => {
                 if (self.episode_idx > 0) {
                     self.episode_idx -= 1;
                     self.syncSeriesTargets(false);
+                } else if (n > 0 and self.seasonHasAired()) {
+                    // Up from the first episode reaches the season header's `Mark season watched`.
+                    self.series_ep_focus = .mark_season;
                 }
             },
             .down => {
@@ -6436,6 +6811,12 @@ pub const AppState = struct {
                     self.season_idx = self.series.activeSeasonIndex();
                 }
             },
+            .right => {
+                // Right steps onto the expanded row's inline `Mark watched` chip when aired.
+                if (self.focusedEpisode()) |ep| {
+                    if (self.episodeAired(ep)) self.series_ep_focus = .mark_episode;
+                }
+            },
             .select, .play_pause => {
                 if (self.focusedEpisode()) |ep| {
                     self.requestPlayEpisode(ep);
@@ -6443,29 +6824,31 @@ pub const AppState = struct {
                     self.retrySeriesLoad();
                 }
             },
-            .long_select => {
-                if (self.focusedEpisode()) |ep| {
-                    const show = if (self.series.item) |*it| it.title else "";
-                    var tbuf: [160]u8 = undefined;
-                    const title = std.fmt.bufPrint(&tbuf, "{s} · S{d} E{d}", .{ show, ep.season, ep.episode }) catch show;
-                    var sbuf: [256]u8 = undefined;
-                    const subtitle = if (ep.title.len > 0)
-                        std.fmt.bufPrint(&sbuf, "S{d} E{d}  ·  {s}", .{ ep.season, ep.episode, ep.title }) catch ""
-                    else
-                        std.fmt.bufPrint(&sbuf, "S{d} E{d}", .{ ep.season, ep.episode }) catch "";
-                    var prog = ep.progress;
-                    if (prog) |*p| {
-                        if (p.duration_secs == null) {
-                            if (ep.runtime_mins) |rm| p.duration_secs = @as(f64, @floatFromInt(rm)) * 60.0;
-                        }
-                    }
-                    self.openSourcePickerEx(self.series.mediaId(), title, subtitle, ep.season, ep.episode, prog, false);
-                }
-            },
+            .long_select => self.openFocusedEpisodeSources(),
             .back => self.closeSeries(),
             .trailer => if (self.series.item) |item| self.openDetailForTrailer(&item, .series_detail),
             else => {},
         }
+    }
+
+    /// Long-OK on an episode row (or its Mark chip): the Source Picker for that episode.
+    fn openFocusedEpisodeSources(self: *AppState) void {
+        const ep = self.focusedEpisode() orelse return;
+        const show = if (self.series.item) |*it| it.title else "";
+        var tbuf: [160]u8 = undefined;
+        const title = std.fmt.bufPrint(&tbuf, "{s} · S{d} E{d}", .{ show, ep.season, ep.episode }) catch show;
+        var sbuf: [256]u8 = undefined;
+        const subtitle = if (ep.title.len > 0)
+            std.fmt.bufPrint(&sbuf, "S{d} E{d}  ·  {s}", .{ ep.season, ep.episode, ep.title }) catch ""
+        else
+            std.fmt.bufPrint(&sbuf, "S{d} E{d}", .{ ep.season, ep.episode }) catch "";
+        var prog = ep.progress;
+        if (prog) |*p| {
+            if (p.duration_secs == null) {
+                if (ep.runtime_mins) |rm| p.duration_secs = @as(f64, @floatFromInt(rm)) * 60.0;
+            }
+        }
+        self.openSourcePickerEx(self.series.mediaId(), title, subtitle, ep.season, ep.episode, prog, false);
     }
 
     fn handleSeasonsDpad(self: *AppState, action: types.DpadAction) void {
@@ -6494,6 +6877,8 @@ pub const AppState = struct {
 
     fn selectSeason(self: *AppState, season: u16) void {
         self.series.active_season = season;
+        self.series_ep_focus = .row;
+        self.series_mark_keep_focus = false;
         types.freeEpisodes(self.allocator, self.series.episodes);
         self.series.episodes = &.{};
         self.series.loading = true;
@@ -8738,6 +9123,8 @@ pub const AppState = struct {
     ) void {
         // Starting playback may trigger an unsolicited "choose a source" picker if no stream auto-plays.
         self.source_picker.dismissed_pending = false;
+        // After playback the series refresh lands on Up Next again, not on the last marked row.
+        self.series_mark_keep_focus = false;
         self.playback_stop_pending = false;
         self.playback_stop_pending_secs = 0.0;
         self.rememberPlay(media_id, season, episode);

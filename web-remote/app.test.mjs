@@ -1736,7 +1736,7 @@ test("a guest catch keeps its audience: from storage on load, and on the room ba
   assert.equal(remote.elementById("room-bar-audience").textContent, "Everyone", "back to the TV's own audience once the phone stops");
 });
 
-test("an event session: the paused feeder stops polling, the Night mix restarts at the viewer, and a long pause resumes there", async () => {
+test("an event session: the paused feeder stops polling, Late-night audio restarts at the viewer, and a long pause resumes there", async () => {
   let clock = 1000;
   const mse = fakeMse();
   const REMUX = {
@@ -1786,9 +1786,11 @@ test("an event session: the paused feeder stops polling, the Night mix restarts 
   await sleep(700);
   assert.equal(polls(), 2, "a paused phone never polls, so an idle session stays parked");
 
-  // Night mix: the brain restarts the event at the viewer's place; the offset maps it.
+  // Late-night audio: the brain restarts the event at the viewer's place; the offset maps it.
   video.currentTime = 30;
   remote.elementById("watch-audio").dispatch("click");
+  assert.equal(sent("/audio").length, 0, "the chip opens the picker; it never switches blind");
+  remote.elementById("watch-night").dispatch("click");
   await settle();
   const [audio] = sent("/audio");
   assert.deepEqual(audio.body, { night: true, position_secs: 4385 });
@@ -1837,8 +1839,8 @@ test("polish: the copy and players follow the platform, the sleep chip knows fil
   assert.equal(api.openLabel(api.playersFor("ios"), "infuse"), "Open in Infuse");
   assert.equal(api.sleepChipValue({ step: "episode" }, 0, true), "End of film");
   assert.equal(api.sleepChipValue({ step: "episode" }, 0, false), "End of episode");
-  assert.equal(api.nightMixNote({ lane: "direct" }), "Night mix isn’t available in direct playback");
-  assert.equal(api.nightMixNote({ lane: "remux" }), "Night mix isn’t available for this print");
+  assert.equal(api.nightMixNote({ lane: "direct" }), "Late-night audio isn’t available in direct playback");
+  assert.equal(api.nightMixNote({ lane: "remux" }), "Late-night audio isn’t available for this print");
 
   // On a Mac: "this computer", a full-screen button, and the film's own sleep label.
   const movie = { ...SESSION, media_id: "movie:603", season: null, episode: null, title: "The Matrix", subtitle: null };
@@ -1867,9 +1869,9 @@ test("polish: the copy and players follow the platform, the sleep chip knows fil
   assert.equal(fullscreens, 1);
   for (let i = 0; i < 4; i++) remote.elementById("watch-sleep").dispatch("click");
   assert.equal(remote.elementById("watch-sleep-value").textContent, "End of film");
-  assert.equal(remote.elementById("watch-audio").getAttribute("aria-label"), "Audio: original. Night mix isn’t available in direct playback");
+  assert.equal(remote.elementById("watch-audio").getAttribute("aria-label"), "Audio: Standard. Late-night audio isn’t available in direct playback");
   remote.elementById("watch-audio").dispatch("click");
-  assert.equal(remote.elementById("toast-text").textContent, "Night mix isn’t available in direct playback");
+  assert.equal(remote.elementById("toast-text").textContent, "Late-night audio isn’t available in direct playback");
   remote.elementById("watch-stop").dispatch("click");
   await settle();
 
@@ -3029,4 +3031,450 @@ test("episode rows show their own score, ★ 8.6, for series episodes and anime 
   assert.equal(episodeMeta(units[0]), "★ 8.6 · 24m");
   assert.equal(episodeMeta(units[1]), "24m");
   assert.equal(episodeMeta(units[2]), "24m");
+});
+
+/* ---------- Phone Remote: Watch Here pickers, full-screen controls, and Mark watched ---------- */
+
+const AUDIO_TRACKS = [
+  { index: 0, label: "English · AC-3 5.1", lang: "eng", codec: "ac3", channels: 6, is_default: true },
+  { index: 1, label: "Italian · AC-3 5.1", lang: "ita", codec: "ac3", channels: 6 },
+  { index: 2, lang: "jpn", codec: "aac", channels: 2 },
+];
+const PICKER_SUBS = [
+  { id: 1, label: "English (Forced)", lang: "en", forced: true, vtt_url: "/api/v1/watch/s1/subs/1.vtt?c=cap", playlist_url: "/api/v1/watch/s1/subs/1.m3u8?c=cap" },
+  { id: 2, label: "English", lang: "eng", vtt_url: "/api/v1/watch/s1/subs/2.vtt?c=cap", playlist_url: "/api/v1/watch/s1/subs/2.m3u8?c=cap" },
+  { id: 3, label: "Español", lang: "spa", vtt_url: "/api/v1/watch/s1/subs/3.vtt?c=cap", playlist_url: "/api/v1/watch/s1/subs/3.m3u8?c=cap" },
+];
+
+/** A catch whose session carries audio tracks, late-night audio and the TV's subtitle language. */
+function pickerRoutes({ session = {}, info = {} } = {}) {
+  let current = { ...SESSION, audio_tracks: AUDIO_TRACKS, audio_index: 0, night_mix_available: true, night_mix: false, preferred_subtitle_lang: "eng", ...session };
+  let version = 0;
+  return catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", command_id: "c1", state: "confirmed", watch: current }],
+    "GET /api/v1/watch/s1": () => [200, { ...current, subtitles: PICKER_SUBS, ...info }],
+    "POST /api/v1/watch/s1/audio": (body) => {
+      version += 1;
+      current = {
+        ...current,
+        url: `/api/v1/watch/s1/file?c=cap&v=${version}`,
+        audio_index: Number.isInteger(body.audio_index) ? body.audio_index : current.audio_index,
+        night_mix: typeof body.night === "boolean" ? body.night : current.night_mix,
+      };
+      return [200, current];
+    },
+  });
+}
+
+/** Watch here with the video primed (text tracks a test can read) before the catch. */
+async function catchPicker(routes, options = {}, prime = () => {}) {
+  const harness = watchRemote(routes, { dom: true, ...options });
+  const { remote, video } = harness;
+  // The tracks the app added, newest per id, each with the mode the app gave it.
+  Object.defineProperty(video, "textTracks", {
+    configurable: true,
+    get: () => [...new Map(video.children.filter((n) => String(n.id || "").startsWith("watch-sub-")).map((n) => [n.id, n])).values()],
+  });
+  prime(harness);
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+  await settle();
+  remote.elementById("catch-here").dispatch("click");
+  await settle();
+  video.dispatch("loadedmetadata");
+  video.dispatch("playing");
+  await settle();
+  return harness;
+}
+
+const optionLabel = (row) => row.children[0].children[0].textContent;
+const optionTag = (row) => row.children[0].children[0].children[0]?.textContent ?? "";
+const showing = (video) => video.textTracks.filter((t) => t.mode === "showing").map((t) => t.id);
+
+test("the Audio chip opens a picker: every track, a seamless switch at the viewer's place, and Late-night audio explained", async () => {
+  const { remote, video, sent } = await catchPicker(pickerRoutes());
+  const sheet = remote.elementById("watch-audio-sheet");
+  const chip = remote.elementById("watch-audio");
+  assert.equal(remote.elementById("watch-audio-value").textContent, "English", "the chip names the track, never 'Night mix'");
+  assert.equal(chip.getAttribute("aria-label"), "Audio: English. Late-night audio off");
+  assert.equal(chip.getAttribute("aria-disabled"), "false");
+
+  chip.dispatch("click");
+  assert.equal(sheet.open, true);
+  assert.equal(sent("/audio").length, 0, "opening the picker switches nothing");
+  const rows = () => remote.elementById("watch-audio-tracks").children;
+  assert.deepEqual(rows().map(optionLabel), ["English · AC-3 5.1", "Italian · AC-3 5.1", "Japanese · AAC Stereo"]);
+  assert.deepEqual(rows().map((r) => r.getAttribute("aria-checked")), ["true", "false", "false"]);
+  assert.equal(remote.elementById("watch-audio-tracks-section").hidden, false);
+  assert.equal(remote.elementById("watch-night-section").hidden, false);
+  assert.equal(remote.elementById("watch-night").getAttribute("aria-checked"), "false");
+
+  // Picking a track: one POST at the title time, the sheet closes, the player reattaches.
+  video.currentTime = 4400;
+  rows()[1].dispatch("click", { stopPropagation() {} });
+  assert.equal(sheet.open, false, "a track choice closes the sheet at once");
+  await settle();
+  assert.deepEqual(sent("/audio")[0].body, { audio_index: 1, position_secs: 4400 });
+  assert.equal(remote.api.watchState.session.audio_index, 1);
+  assert.equal(video.src, "http://127.0.0.1:7420/api/v1/watch/s1/file?c=cap&v=1");
+  assert.equal(remote.api.watchState.pendingSeek !== null || video.currentTime === 4400, true, "reattached at the viewer's place");
+  assert.equal(remote.elementById("toast-text").textContent, "Audio: Italian · AC-3 5.1");
+  assert.equal(remote.elementById("watch-audio-value").textContent, "Italian");
+
+  // Late-night audio: a plain-English switch that stays open and toggles live.
+  chip.dispatch("click");
+  assert.deepEqual(rows().map((r) => r.getAttribute("aria-checked")), ["false", "true", "false"]);
+  remote.elementById("watch-night").dispatch("click", { stopPropagation() {} });
+  await settle();
+  assert.deepEqual(sent("/audio")[1].body.night, true);
+  assert.equal(sheet.open, true, "the switch keeps the sheet up");
+  assert.equal(remote.elementById("watch-night").getAttribute("aria-checked"), "true");
+  assert.equal(remote.elementById("toast-text").textContent, "Late-night audio on");
+  assert.equal(chip.getAttribute("aria-label"), "Audio: Italian. Late-night audio on");
+  // Choosing the track already playing just closes the sheet.
+  rows()[1].dispatch("click", { stopPropagation() {} });
+  await settle();
+  assert.equal(sent("/audio").length, 2);
+  assert.equal(sheet.open, false);
+
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  assert.match(html, /id="watch-night-label">Late-night audio</);
+  assert.match(html, /Softens explosions and boosts voices for headphones or a sleeping house/);
+  assert.doesNotMatch(html, /Night mix/);
+
+  const { api } = remote;
+  assert.equal(api.audioChipValue({ night_mix: true }), "Late-night", "no track list: the mix is the value");
+  assert.equal(api.audioChipValue({ night_mix: false }), "Standard");
+  assert.equal(api.audioChipValue({ audio_tracks: AUDIO_TRACKS, audio_index: 2 }), "Japanese");
+  assert.equal(api.audioTrackLabel({ index: 3, codec: "truehd", channels: 8 }), "Track 4 · TrueHD 7.1");
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+test("the Subtitles chip opens a picker: Off and every track, Forced tagged, and the TV's language picked once without overriding a hand choice", async () => {
+  const { remote, video } = await catchPicker(pickerRoutes());
+  const { api } = remote;
+  assert.equal(api.watchState.subId, 2, "the TV's English, the full track before the forced one");
+  assert.deepEqual(showing(video), ["watch-sub-2"]);
+  assert.equal(remote.elementById("watch-subs-value").textContent, "English");
+
+  const sheet = remote.elementById("watch-subs-sheet");
+  remote.elementById("watch-subs").dispatch("click");
+  assert.equal(sheet.open, true, "a picker, not one-by-one cycling");
+  const rows = () => remote.elementById("watch-subs-list").children;
+  assert.deepEqual(rows().map(optionLabel), ["Off", "English (Forced)", "English", "Español"]);
+  assert.deepEqual(rows().map(optionTag), ["", "(Forced)", "", ""]);
+  assert.deepEqual(rows().map((r) => r.getAttribute("aria-checked")), ["false", "false", "true", "false"]);
+
+  rows()[3].dispatch("click", { stopPropagation() {} });
+  assert.equal(sheet.open, false);
+  assert.equal(api.watchState.subId, 3);
+  assert.deepEqual(showing(video), ["watch-sub-3"]);
+  assert.equal(remote.elementById("watch-subs-value").textContent, "Español");
+
+  remote.elementById("watch-subs").dispatch("click");
+  rows()[0].dispatch("click", { stopPropagation() {} });
+  assert.equal(api.watchState.subId, -1);
+  assert.deepEqual(showing(video), []);
+  assert.equal(remote.elementById("watch-subs-value").textContent, "Off");
+
+  // Another info refresh never undoes the viewer's Off.
+  await api.refreshSessionInfo(api.watchState.session);
+  assert.equal(api.watchState.subId, -1, "a hand choice outranks the TV's language");
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+
+  // Without a preference, or with nothing in that language, subtitles stay off.
+  const none = await catchPicker(pickerRoutes({ session: { preferred_subtitle_lang: null } }));
+  assert.equal(none.remote.api.watchState.subId, -1);
+  none.remote.elementById("watch-stop").dispatch("click");
+  await settle();
+  const korean = await catchPicker(pickerRoutes({ session: { preferred_subtitle_lang: null }, info: { preferred_subtitle_lang: "kor" } }));
+  assert.equal(korean.remote.api.watchState.subId, -1);
+  korean.remote.elementById("watch-stop").dispatch("click");
+  await settle();
+
+  assert.equal(api.langKey("eng"), "en");
+  assert.equal(api.langKey("en-US"), "en");
+  assert.equal(api.langKey("English"), "en");
+  assert.equal(api.langKey("jpn"), "ja");
+  assert.equal(api.preferredSubtitle(PICKER_SUBS, "en").id, 2);
+  assert.equal(api.preferredSubtitle(PICKER_SUBS.slice(0, 1), "eng").id, 1, "a forced track when it is the only match");
+  assert.equal(api.preferredSubtitle(PICKER_SUBS, "spa").id, 3);
+  assert.equal(api.preferredSubtitle(PICKER_SUBS, "fr"), null);
+});
+
+test("full screen: a tap shows or hides the controls instead of pausing, they fade while playing, and their Subtitles and Audio open the pickers in the stage", async () => {
+  const hud = [];
+  let exits = 0;
+  const globals = {
+    setTimeout(callback, ms) {
+      if (ms === 3500) {
+        hud.push(callback);
+        return hud.length;
+      }
+      const timer = setTimeout(callback, ms);
+      if (ms === 15000) timer.unref();
+      return timer;
+    },
+    clearTimeout(id) {
+      if (typeof id === "number") hud[id - 1] = null;
+      else clearTimeout(id);
+    },
+  };
+  const runHud = () => hud.splice(0).forEach((cb) => cb?.());
+  const { remote, video } = await catchPicker(pickerRoutes(), { navigator: PIXEL, globals }, ({ remote: r }) => {
+    r.elementById("watch-stage").requestFullscreen = async () => {};
+    r.sandbox.document.exitFullscreen = async () => { exits += 1; };
+  });
+  const stage = remote.elementById("watch-stage");
+  const overlay = remote.elementById("watch-fs-overlay");
+  const tap = (target = { closest: () => null }) => stage.dispatch("click", { target });
+
+  remote.sandbox.document.fullscreenElement = stage;
+  remote.documentDispatch("fullscreenchange");
+  assert.equal(stage.dataset.fsHud, "true", "the controls show on the way in");
+  assert.equal(overlay.getAttribute("aria-hidden"), "false");
+  assert.equal(overlay.inert, false);
+  assert.equal(remote.elementById("watch-fs-title").textContent, "Winter Is Coming");
+  runHud();
+  assert.equal(stage.dataset.fsHud, "false", "playing, they fade after 3.5 s");
+  assert.equal(overlay.inert, true, "hidden controls take no focus");
+
+  tap();
+  assert.equal(stage.dataset.fsHud, "true");
+  assert.equal(video.paused, false, "in full screen a tap reveals the controls, it never pauses");
+  tap();
+  assert.equal(stage.dataset.fsHud, "false");
+  assert.equal(video.paused, false);
+
+  // Paused from the controls: they stay up.
+  tap();
+  remote.elementById("watch-fs-play").dispatch("click", { stopPropagation() {} });
+  assert.equal(video.paused, true);
+  video.dispatch("pause");
+  runHud();
+  assert.equal(stage.dataset.fsHud, "true", "paused, the controls never fade");
+
+  // The full-screen Subtitles and Audio buttons open the pickers, which live in the stage.
+  remote.elementById("watch-fs-subs").dispatch("click", { stopPropagation() {} });
+  assert.equal(remote.elementById("watch-subs-sheet").open, true);
+  // A tap inside a picker is the picker's, never the stage's.
+  tap({ closest: (sel) => (sel === "input, dialog" ? remote.elementById("watch-subs-sheet") : null) });
+  assert.equal(stage.dataset.fsHud, "true");
+  assert.equal(video.paused, true);
+  remote.elementById("watch-subs-sheet").close();
+  await settle();
+  remote.elementById("watch-fs-audio").dispatch("click", { stopPropagation() {} });
+  assert.equal(remote.elementById("watch-audio-sheet").open, true);
+  assert.equal(remote.elementById("watch-audio-tracks").children.length, 3);
+
+  // Playing with a picker open, the controls still stay up; closing it lets them fade.
+  video.paused = false;
+  video.dispatch("playing");
+  runHud();
+  assert.equal(stage.dataset.fsHud, "true", "an open picker keeps the controls up");
+  remote.elementById("watch-audio-sheet").close();
+  await sleep(5); // the dialog's close event fires on a later task
+  runHud();
+  assert.equal(stage.dataset.fsHud, "false");
+
+  // The scrub and times follow the title.
+  video.currentTime = 4500;
+  video.dispatch("timeupdate");
+  assert.equal(remote.elementById("watch-fs-pos").textContent, "1:15:00");
+  assert.equal(remote.elementById("watch-fs-dur").textContent, "2:04:00");
+
+  tap();
+  remote.elementById("watch-fs-exit").dispatch("click", { stopPropagation() {} });
+  assert.equal(exits, 1);
+  remote.sandbox.document.fullscreenElement = null;
+  remote.documentDispatch("fullscreenchange");
+  assert.equal(stage.dataset.fsHud, "false");
+  tap();
+  assert.equal(video.paused, true, "outside full screen a tap pauses, as before");
+
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  assert.match(css, /\.watch-fs-overlay \{[^}]*display: none;/);
+  assert.match(css, /\.watch-stage:fullscreen\[data-fs-hud="true"\] \.watch-fs-overlay \{/);
+  assert.match(css, /\.watch-stage:-webkit-full-screen\[data-fs-hud="true"\] \.watch-fs-overlay \{/);
+  assert.match(css, /env\(safe-area-inset-top, 0px\)/);
+  assert.match(css, /env\(safe-area-inset-left, 0px\)/);
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  const stageHtml = html.slice(html.indexOf('id="watch-stage"'), html.indexOf('class="watch-body"'));
+  for (const id of ["watch-fs-overlay", "watch-fs-scrub", "watch-fs-subs", "watch-fs-audio", "watch-fs-exit", "watch-audio-sheet", "watch-subs-sheet"]) {
+    assert.ok(stageHtml.includes(`id="${id}"`), `${id} lives inside the stage`);
+  }
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+/** A Title Detail brain that also records every Mark watched POST (and can refuse them). */
+function watchedFetch(items, posts, { fail = () => false } = {}) {
+  return (url, init = {}) => {
+    const path = String(url).replace(/^https?:\/\/[^/]+/, "");
+    if (init.method === "POST" && path === "/api/v1/watched") {
+      const body = JSON.parse(init.body);
+      posts.push(body);
+      return fail(body) ? w3aJsonReply({ error: "nope" }, { status: 500 }) : w3aJsonReply({ ok: true, watched: body.watched, updated: 1 });
+    }
+    if (path === "/api/v1/streams/resolve") return w3aJsonReply({ candidates: printsCandidates, auto_play: { id: "c1" } });
+    if (Object.hasOwn(items, path)) return w3aJsonReply(items[path]);
+    return w3aJsonReply({});
+  };
+}
+
+async function watchedRemote(items, options = {}) {
+  const posts = [];
+  const remote = loadRemoteHelpers({ dom: true, fetchImpl: watchedFetch(items, posts, options) });
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [TV] });
+  await w3aSettle(10);
+  return { remote, posts };
+}
+
+const hasProgressBar = (node) => node.children.some((n) => n.className === "tile-progress");
+
+test("Mark watched on a film: beside Choose Source, it toggles, posts scope title, and drops the progress bar", async () => {
+  const progress = { position_secs: 862, duration_secs: 8160, percent: 10.5, watched: false };
+  let refuse = false;
+  const { remote, posts } = await watchedRemote({ "/api/v1/media/movie%3A603": { ...MATRIX, progress } }, { fail: () => refuse });
+  const { api } = remote;
+  api.openTitle(api.titleFromItem(MATRIX));
+  await w3aSettle(20);
+  const button = remote.elementById("title-watched");
+  const label = remote.elementById("title-watched-label");
+  assert.equal(button.hidden, false);
+  assert.equal(label.textContent, "Mark watched");
+  assert.ok(hasProgressBar(remote.elementById("title-poster")), "part-way through shows on the poster");
+
+  button.dispatch("click");
+  assert.equal(label.textContent, "Watched ✓", "at once, before the brain answers");
+  assert.equal(button.dataset.watched, "true");
+  assert.equal(hasProgressBar(remote.elementById("title-poster")), false);
+  await w3aSettle(10);
+  assert.deepEqual(posts[0], { media_id: "movie:603", kind: "movie", title: "The Matrix", watched: true, scope: "title" });
+  assert.equal(remote.elementById("toast-text").textContent, "Marked as watched");
+  // A watched film plays from the start in one tap.
+  remote.elementById("title-play").dispatch("click");
+  assert.equal(remote.elementById("resume-sheet").open, false);
+  assert.equal(plays(remote).length, 1);
+
+  api.openTitle(api.titleFromItem(MATRIX));
+  await w3aSettle(20);
+  api.openTitle({ ...api.titleFromItem(MATRIX), watched: true });
+  assert.equal(label.textContent, "Watched ✓");
+  button.dispatch("click");
+  await w3aSettle(10);
+  assert.deepEqual(posts[1], { media_id: "movie:603", kind: "movie", title: "The Matrix", watched: false, scope: "title" });
+  assert.equal(label.textContent, "Mark watched");
+  assert.equal(remote.elementById("toast-text").textContent, "Marked unwatched");
+
+  // A refused update puts the button back and says so.
+  refuse = true;
+  button.dispatch("click");
+  assert.equal(label.textContent, "Watched ✓");
+  await w3aSettle(10);
+  assert.equal(label.textContent, "Mark watched");
+  assert.equal(remote.elementById("toast-text").textContent, "Couldn’t update watched");
+  refuse = false;
+
+  // Another screen finishing it updates the open sheet.
+  remote.socket.receive({ type: "progress_updated", progress: { media_id: "movie:603", kind: "movie", position_secs: 8100, duration_secs: 8160, percent: 99, watched: true } });
+  assert.equal(label.textContent, "Watched ✓");
+
+  // Series mark by episode and season instead.
+  api.openTitle(api.titleFromItem(GOT));
+  assert.equal(button.hidden, true);
+});
+
+test("Mark watched on episodes and seasons: a quiet check per aired row, a season action, scope episode and season, and rows that follow", async () => {
+  const { remote, posts } = await watchedRemote({ "/api/v1/series/1399": GOT_DETAIL });
+  const { api } = remote;
+  api.openTitle(api.titleFromItem(GOT));
+  await w3aSettle(30);
+  const rows = remote.elementById("episode-list").children;
+  const check = (i) => rows[i].children[2];
+  const season = remote.elementById("season-watched");
+  assert.equal(rows.length, 3);
+  assert.deepEqual([0, 1, 2].map((i) => check(i).className), Array(3).fill("icon-button quiet episode-watched"));
+  assert.deepEqual([0, 1, 2].map((i) => check(i).dataset.watched), ["true", "false", "false"]);
+  assert.equal(check(0).getAttribute("aria-label"), "Mark E01 unwatched");
+  assert.equal(check(2).getAttribute("aria-label"), "Mark E03 watched");
+  assert.equal(season.hidden, false);
+  assert.equal(season.textContent, "Mark season watched");
+
+  check(2).dispatch("click");
+  assert.equal(rows[2].dataset.watched, "true", "the row follows at once");
+  assert.equal(episodeMeta(rows[2]), "58m · Watched");
+  assert.equal(check(2).getAttribute("aria-label"), "Mark E03 unwatched");
+  await w3aSettle(10);
+  assert.deepEqual(posts[0], { media_id: "series:1399", kind: "series", title: "Game of Thrones", watched: true, scope: "episode", season: 1, episode: 3 });
+
+  // The part-watched episode loses its progress bar, and the season is now all watched.
+  assert.ok(hasProgressBar(rows[1].children[0].children[1]));
+  check(1).dispatch("click");
+  assert.equal(hasProgressBar(rows[1].children[0].children[1]), false);
+  assert.equal(season.textContent, "Mark season unwatched");
+  assert.equal(remote.elementById("season-pills").children[0].dataset.watched, "true", "the pill shows the season is done");
+  await w3aSettle(10);
+
+  season.dispatch("click");
+  assert.deepEqual([0, 1, 2].map((i) => rows[i].dataset.watched), [undefined, undefined, undefined]);
+  assert.deepEqual([0, 1, 2].map((i) => episodeMeta(rows[i])), ["★\u00A08.6 · 1h 2m", "★\u00A08.2 · 56m", "58m"]);
+  assert.equal(season.textContent, "Mark season watched");
+  assert.equal(remote.elementById("season-pills").children[0].dataset.watched, undefined);
+  await w3aSettle(10);
+  assert.deepEqual(posts.at(-1), {
+    media_id: "series:1399", kind: "series", title: "Game of Thrones", watched: false, scope: "season", season: 1,
+    episodes: [
+      { season: 1, episode: 1, title: "Winter Is Coming" },
+      { season: 1, episode: 2, title: "The Kingsroad" },
+      { season: 1, episode: 3, title: "Lord Snow" },
+    ],
+  });
+  season.dispatch("click");
+  assert.deepEqual([0, 1, 2].map((i) => check(i).dataset.watched), ["true", "true", "true"]);
+  await w3aSettle(10);
+  assert.equal(posts.at(-1).watched, true);
+  assert.equal(remote.elementById("toast-text").textContent, "Season 1 marked as watched");
+
+  // The TV (or another phone) moving an episode updates its row while the sheet is open.
+  remote.socket.receive({ type: "watch_progress", progress: { media_id: "series:1399", kind: "series", season: 1, episode: 2, position_secs: 600, duration_secs: 3360, percent: 17.9, watched: false } });
+  assert.equal(check(1).dataset.watched, "false");
+  assert.ok(hasProgressBar(rows[1].children[0].children[1]));
+  assert.equal(season.textContent, "Mark season watched");
+
+  // An episode that hasn't aired has nothing to mark.
+  api.appendEpisodes([api.episodeFromSeries({ season: 1, episode: 4, title: "Cripples", air_date: "2999-01-01" }, "series:1399")]);
+  assert.equal(rows[3].children.length, 2);
+});
+
+test("Mark watched on an anime part posts the part's media id and work id, by episode and by season", async () => {
+  const FRIEREN = { id: "al:154587", kind: "anime", title: "Frieren" };
+  const work = {
+    item: FRIEREN,
+    spine: [{ work_id: 7, media_id: "al:154587", label: "Season 1", title: "Frieren", entity_kind: "cour", episode_count: 2 }],
+    active_work_id: 7,
+    units: [{ unit: 1, title: "The Journey's End", runtime_mins: 24 }, { unit: 2, title: "It Didn't Have to Be Magic", runtime_mins: 24 }],
+    total_units: 2,
+  };
+  const { remote, posts } = await watchedRemote({ "/api/v1/works/by-media/al%3A154587": work });
+  const { api } = remote;
+  api.openTitle(api.titleFromItem(FRIEREN));
+  await w3aSettle(30);
+  const rows = remote.elementById("episode-list").children;
+  assert.equal(rows.length, 2);
+  assert.equal(remote.elementById("title-watched").hidden, true);
+  rows[0].children[2].dispatch("click");
+  await w3aSettle(10);
+  assert.deepEqual(posts[0], { media_id: "al:154587", kind: "anime", title: "Frieren", watched: true, scope: "episode", season: 1, episode: 1, work_id: 7 });
+  remote.elementById("season-watched").dispatch("click");
+  await w3aSettle(10);
+  assert.deepEqual(posts[1], {
+    media_id: "al:154587", kind: "anime", title: "Frieren", watched: true, scope: "season", season: 1,
+    episodes: [{ season: 1, episode: 1, title: "The Journey's End" }, { season: 1, episode: 2, title: "It Didn't Have to Be Magic" }],
+    work_id: 7,
+  });
+  assert.equal(remote.elementById("season-watched").textContent, "Mark season unwatched");
 });

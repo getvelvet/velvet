@@ -20,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json};
 use serde_json::json;
-use velvet_proto::{HandoffTicket, WatchClaimRequest, WatchLeaseState, WatchReleaseRequest, WatchSession, WatchSubtitle};
+use velvet_proto::{ExternalSubtitle, HandoffTicket, WatchClaimRequest, WatchLeaseState, WatchReleaseRequest, WatchSession, WatchSubtitle};
 
 use super::lanes::{Lane, PlaylistKind};
 use super::proxy;
@@ -82,6 +82,11 @@ fn not_found() -> Response {
 fn error_reply(err: WatchError) -> Response {
     match err {
         WatchError::NotFound => not_found(),
+        WatchError::InvalidAudioIndex => (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid audio_index"}))).into_response(),
+        WatchError::AudioSwitchUnavailable => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "audio switching is unavailable for this session"})),
+        ).into_response(),
         WatchError::Busy => (
             StatusCode::SERVICE_UNAVAILABLE,
             [(header::RETRY_AFTER, "2")],
@@ -113,16 +118,23 @@ fn presented(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
         .filter(|c| !c.is_empty())
 }
 
-/// Resolve a session for a media request (a ticket only where `ticket_ok`).
+/// Resolve a session and pin its media revision for this request.
 #[allow(clippy::result_large_err)]
-fn media_session(state: &BrainState, sid: &str, headers: &HeaderMap, query: Option<&str>, ticket_ok: bool) -> Result<(Arc<Session>, MediaAccess), Response> {
+fn media_session(state: &BrainState, sid: &str, headers: &HeaderMap, query: Option<&str>, ticket_ok: bool) -> Result<(Arc<Session>, u32), Response> {
     let session = state.watch.session(sid).ok_or_else(not_found)?;
     let access = session.access(presented(headers, query).as_deref());
-    match access {
-        MediaAccess::Session => Ok((session, access)),
-        MediaAccess::Ticket if ticket_ok => Ok((session, access)),
-        _ => Err(not_found()),
+    if access != MediaAccess::Session && !(ticket_ok && access == MediaAccess::Ticket) {
+        return Err(not_found());
     }
+    let revision = session.revision();
+    let requested = query
+        .into_iter()
+        .flat_map(|q| q.split('&'))
+        .find_map(|pair| pair.strip_prefix("v="));
+    if requested.is_some_and(|value| value.parse::<u32>() != Ok(revision)) {
+        return Err(not_found());
+    }
+    Ok((session, revision))
 }
 
 fn playlist_reply(body: String) -> Response {
@@ -130,13 +142,13 @@ fn playlist_reply(body: String) -> Response {
 }
 
 async fn index_playlist(State(state): State<Arc<BrainState>>, Path(sid): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
-    let (session, _) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
+    let (session, revision) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
         Ok(found) => found,
         Err(reply) => return reply,
     };
     // Playlist polling never renews the idle clock (only media bytes do).
     session.touch_seen();
-    let q = session.media_query();
+    let q = session.media_query_for(revision);
     match session.lane() {
         Lane::Remux { playlist: PlaylistKind::Vod, .. } => match session.segments() {
             Some(segments) => playlist_reply(hls::vod_playlist(segments, &q)),
@@ -144,8 +156,9 @@ async fn index_playlist(State(state): State<Arc<BrainState>>, Path(sid): Path<St
         },
         // A parked session (idle teardown) answers its last snapshot: polling a paused
         // player never wakes ffmpeg. Resuming goes through `POST …/resume`.
-        Lane::Remux { playlist: PlaylistKind::Event, .. } => match state.watch.event_playlist(&session).await {
-            Ok((generation, raw)) => playlist_reply(hls::rewrite_event_playlist(&raw, generation, &q)),
+        Lane::Remux { playlist: PlaylistKind::Event, .. } => match state.watch.event_playlist_at_revision(&session, revision).await {
+            Ok((generation, raw)) if revision == session.revision() => playlist_reply(hls::rewrite_event_playlist(&raw, generation, &q)),
+            Ok(_) => not_found(),
             Err(err) => error_reply(err),
         },
         _ => not_found(),
@@ -153,7 +166,7 @@ async fn index_playlist(State(state): State<Arc<BrainState>>, Path(sid): Path<St
 }
 
 async fn master_playlist(State(state): State<Arc<BrainState>>, Path(sid): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
-    let (session, _) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
+    let (session, revision) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
         Ok(found) => found,
         Err(reply) => return reply,
     };
@@ -161,22 +174,32 @@ async fn master_playlist(State(state): State<Arc<BrainState>>, Path(sid): Path<S
         return not_found();
     }
     session.touch_seen();
-    let subs: Vec<(u32, String, Option<String>)> = session
-        .subtitle_tracks()
-        .await
-        .into_iter()
-        .map(|s| (s.id, s.label, s.lang))
-        .collect();
+    let subs: Vec<(u32, String, Option<String>)> = {
+        let slot = session.subtitles.lock().unwrap();
+        let q = session.media_query_for(revision);
+        session
+            .subtitle_tracks(slot.as_deref().unwrap_or_default(), &q)
+            .into_iter()
+            .map(|s| (s.id, s.label, s.lang))
+            .collect()
+    };
+    let q = session.media_query_for(revision);
     let plan = session.plan();
-    playlist_reply(hls::master_playlist("index.m3u8", plan.mime.as_deref(), &subs, &session.media_query()))
+    if revision != session.revision() {
+        return not_found();
+    }
+    playlist_reply(hls::master_playlist("index.m3u8", plan.mime.as_deref(), &subs, &q))
 }
 
 /// Serve one finished scratch file (an anchored read that never follows a link). Media
 /// bytes renew the idle clock.
-async fn serve_scratch(session: &Session, path: std::path::PathBuf, content_type: &'static str) -> Response {
+async fn serve_scratch(session: &Session, path: std::path::PathBuf, content_type: &'static str, revision: u32) -> Response {
     let Ok(body) = read_scratch(path).await else {
         return not_found();
     };
+    if revision != session.revision() {
+        return not_found();
+    }
     session.touch_media(body.len() as u64);
     (StatusCode::OK, [(header::CONTENT_TYPE, content_type)], body).into_response()
 }
@@ -188,12 +211,12 @@ fn segment_number(file: &str) -> Option<usize> {
 }
 
 async fn vod_init(State(state): State<Arc<BrainState>>, Path(sid): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap) -> Response {
-    let (session, _) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
+    let (session, revision) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
         Ok(found) => found,
         Err(reply) => return reply,
     };
-    match state.watch.vod_file(&session, None).await {
-        Ok(path) => serve_scratch(&session, path, "video/mp4").await,
+    match state.watch.vod_file_at_revision(&session, None, revision).await {
+        Ok(path) => serve_scratch(&session, path, "video/mp4", revision).await,
         Err(err) => error_reply(err),
     }
 }
@@ -202,12 +225,12 @@ async fn vod_segment(State(state): State<Arc<BrainState>>, Path((sid, file)): Pa
     let Some(n) = segment_number(&file) else {
         return not_found();
     };
-    let (session, _) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
+    let (session, revision) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
         Ok(found) => found,
         Err(reply) => return reply,
     };
-    match state.watch.vod_file(&session, Some(n)).await {
-        Ok(path) => serve_scratch(&session, path, "video/iso.segment").await,
+    match state.watch.vod_file_at_revision(&session, Some(n), revision).await {
+        Ok(path) => serve_scratch(&session, path, "video/iso.segment", revision).await,
         Err(err) => error_reply(err),
     }
 }
@@ -229,14 +252,14 @@ async fn event_segment(
             None => return not_found(),
         }
     };
-    let (session, _) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
+    let (session, revision) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
         Ok(found) => found,
         Err(reply) => return reply,
     };
     match state.watch.event_file(&session, generation, segment).await {
         Ok(path) => {
             let kind = if segment.is_some() { "video/iso.segment" } else { "video/mp4" };
-            serve_scratch(&session, path, kind).await
+            serve_scratch(&session, path, kind, revision).await
         }
         Err(err) => error_reply(err),
     }
@@ -273,7 +296,7 @@ async fn subtitle_file(
     RawQuery(query): RawQuery,
     headers: HeaderMap,
 ) -> Response {
-    let (session, _) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
+    let (session, revision) = match media_session(&state, &sid, &headers, query.as_deref(), false) {
         Ok(found) => found,
         Err(reply) => return reply,
     };
@@ -290,11 +313,11 @@ async fn subtitle_file(
     session.touch_seen();
     if playlist {
         let duration = session.meta.duration_secs.unwrap_or(4.0 * 3600.0);
-        return playlist_reply(hls::vtt_playlist(id, duration, &session.media_query()));
+        return playlist_reply(hls::vtt_playlist(id, duration, &session.media_query_for(revision)));
     }
     match session.subtitle_vtt(&state, id).await {
-        Some(vtt) => (StatusCode::OK, [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")], vtt).into_response(),
-        None => not_found(),
+        Some(vtt) if revision == session.revision() => (StatusCode::OK, [(header::CONTENT_TYPE, "text/vtt; charset=utf-8")], vtt).into_response(),
+        _ => not_found(),
     }
 }
 
@@ -340,8 +363,9 @@ async fn session_info(
 
 /// The wire session with whatever subtitle list it already has.
 pub(crate) async fn full_wire(session: &Arc<Session>) -> WatchSession {
-    let mut wire = session.wire();
-    wire.subtitles = session.subtitle_tracks().await;
+    let slot = session.subtitles.lock().unwrap();
+    let (mut wire, revision) = session.wire_with_revision();
+    wire.subtitles = session.subtitle_tracks(slot.as_deref().unwrap_or_default(), &session.media_query_for(revision));
     wire
 }
 
@@ -479,7 +503,9 @@ async fn handoff_revoke(
 #[derive(serde::Deserialize)]
 struct AudioRequest {
     #[serde(default)]
-    night: bool,
+    night: Option<bool>,
+    #[serde(default)]
+    audio_index: Option<usize>,
     /// The viewer's place (seconds into the title): an event session restarts there.
     #[serde(default)]
     position_secs: Option<f64>,
@@ -504,11 +530,10 @@ async fn audio(
         Ok(session) => session,
         Err(reply) => return reply,
     };
-    if !matches!(session.lane(), Lane::Remux { .. }) {
-        return (StatusCode::CONFLICT, Json(json!({"error": "night mix needs the remux lane"}))).into_response();
+    match state.watch.set_audio(&session, request.night, request.audio_index, request.position_secs).await {
+        Ok(_) => Json(full_wire(&session).await).into_response(),
+        Err(err) => error_reply(err),
     }
-    state.watch.set_night_mix(&session, request.night, request.position_secs).await;
-    Json(full_wire(&session).await).into_response()
 }
 
 /// The viewer is playing again: an event session parked by idle teardown (or one the
@@ -586,25 +611,35 @@ pub(crate) fn loopback_router(service: Weak<WatchService>) -> Router {
 impl Session {
     /// `?c=<cap>&v=<rev>` for every URI the brain writes for this session.
     pub fn media_query(&self) -> String {
-        format!("?c={}&v={}", self.capability(), self.revision())
+        self.media_query_for(self.revision())
+    }
+
+    pub(super) fn media_query_for(&self, revision: u32) -> String {
+        format!("?c={}&v={revision}", self.capability())
     }
 
     /// Look up subtitles for the session's title once (OpenSubtitles + addons), leasing
     /// Cue-Clock retiming against the session's own server-owned source.
     pub(crate) async fn ensure_subtitles(&self, state: &Arc<BrainState>) {
-        let mut slot = self.subtitles.lock().await;
-        if slot.is_some() {
+        if self.subtitles.lock().unwrap().is_some() {
             return;
         }
-        let found = crate::playhead::session_subtitles(state, self).await;
-        *slot = Some(found);
+        let _gate = self.subtitles_gate.lock().await;
+        if self.subtitles.lock().unwrap().is_some() {
+            return;
+        }
+        let preferred = self.meta.preferred_subtitle_lang.as_deref();
+        let (mut found, preferred_tracks) = tokio::join!(
+            crate::playhead::session_subtitles(state, self),
+            preferred_session_subtitles(state, self),
+        );
+        found.extend(preferred_tracks);
+        sort_subtitles(&mut found, preferred);
+        *self.subtitles.lock().unwrap() = Some(found);
     }
 
-    pub(crate) async fn subtitle_tracks(&self) -> Vec<WatchSubtitle> {
-        let slot = self.subtitles.lock().await;
-        let q = self.media_query();
-        slot.as_deref()
-            .unwrap_or_default()
+    fn subtitle_tracks(&self, subtitles: &[ExternalSubtitle], q: &str) -> Vec<WatchSubtitle> {
+        subtitles
             .iter()
             .enumerate()
             .take(24)
@@ -622,7 +657,7 @@ impl Session {
     /// Subtitle `id` as WebVTT on this session's timeline.
     pub(crate) async fn subtitle_vtt(&self, state: &Arc<BrainState>, id: u32) -> Option<String> {
         let subtitle = {
-            let slot = self.subtitles.lock().await;
+            let slot = self.subtitles.lock().unwrap();
             slot.as_deref()?.get(id as usize)?.clone()
         };
         let filename = subtitle.url.rsplit('/').next()?.split('?').next()?.to_string();
@@ -641,6 +676,64 @@ impl Session {
         let offset = self.offset_secs();
         Some(if offset > 0.0 { hls::shift_webvtt(&vtt, offset) } else { vtt })
     }
+}
+
+/// Search the TV's language separately so provider result limits preserve the English fallback.
+async fn preferred_session_subtitles(state: &Arc<BrainState>, session: &Session) -> Vec<ExternalSubtitle> {
+    let meta = &session.meta;
+    let Some(lang) = meta.preferred_subtitle_lang.as_deref().filter(|lang| *lang != "en") else {
+        return Vec::new();
+    };
+    let (imdb_id, tmdb_id) = state.imdb_and_tmdb_for_media(&meta.media_id).await;
+    if imdb_id.is_none() && tmdb_id.is_none() {
+        return Vec::new();
+    }
+    let kind = if meta.media_id.starts_with("movie:") {
+        velvet_proto::MediaKind::Movie
+    } else if meta.media_id.starts_with("anime:") || velvet_db::is_native_media_id(&meta.media_id) {
+        velvet_proto::MediaKind::Anime
+    } else {
+        velvet_proto::MediaKind::Series
+    };
+    let request = velvet_proto::SubtitleSearchRequest {
+        kind,
+        imdb_id,
+        tmdb_id,
+        season: meta.season,
+        episode: meta.episode,
+        languages: vec![lang.into()],
+        filename: session.source.filename.clone(),
+        info_hash: session.source.info_hash.clone(),
+        file_idx: None,
+    };
+    let peer = session.sync_peer();
+    let Ok(mut response) = state.search_subtitles_for_peer(request.clone(), peer).await else {
+        return Vec::new();
+    };
+    if let (Some(hash), Some(key)) = (session.source.info_hash.as_deref(), session.source.file_key)
+        && session.source.demuxer() == "matroska"
+    {
+        state.subsync.remember_stream(
+            &crate::preflight::normalize_hash(hash),
+            key,
+            peer,
+            session.source_url(),
+            session.source_headers(),
+        );
+        state.lease_subtitle_sync(&request, &mut response.subtitles, peer).await;
+    }
+    response.subtitles
+}
+
+fn sort_subtitles(subtitles: &mut [ExternalSubtitle], preferred: Option<&str>) {
+    subtitles.sort_by_key(|sub| {
+        let lang = crate::subtitles::normalize_lang_code(&sub.language);
+        match lang.as_deref() {
+            Some(lang) if !sub.forced && Some(lang) == preferred => 0,
+            Some("en") if !sub.forced => 1,
+            _ => 2,
+        }
+    });
 }
 
 #[cfg(test)]
@@ -665,5 +758,39 @@ mod tests {
             assert_eq!(segment_number(bad), None, "{bad}");
         }
         assert!(!regular_file(std::path::Path::new("/definitely/not/here")));
+    }
+
+    #[test]
+    fn subtitle_order_is_stable_with_tv_preference_and_english_fallback() {
+        let sub = |lang: &str, label: &str, forced| ExternalSubtitle {
+            id: label.into(),
+            provider: "Fixture".into(),
+            language: lang.into(),
+            language_name: String::new(),
+            label: label.into(),
+            format: "srt".into(),
+            mime_type: "application/x-subrip".into(),
+            url: format!("/api/v1/subtitles/file/{label}.srt"),
+            hearing_impaired: false,
+            forced,
+            hash_match: false,
+            sync_id: None,
+        };
+        let source = vec![
+            sub("ita", "Italian forced", true),
+            sub("eng", "English", false),
+            sub("fr", "French", false),
+            sub("it-IT", "Italian first", false),
+            sub("ita", "Italian second", false),
+            sub("en", "English forced", true),
+        ];
+        let mut preferred = source.clone();
+        sort_subtitles(&mut preferred, Some("it"));
+        let labels = preferred.iter().map(|s| s.label.as_str()).collect::<Vec<_>>();
+        assert_eq!(labels, ["Italian first", "Italian second", "English", "Italian forced", "French", "English forced"]);
+        let mut fallback = source;
+        sort_subtitles(&mut fallback, None);
+        assert_eq!(fallback[0].label, "English");
+        assert_eq!(fallback[1].label, "Italian forced");
     }
 }

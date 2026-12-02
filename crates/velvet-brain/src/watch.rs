@@ -44,7 +44,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::sync::Semaphore;
-use velvet_proto::{Audience, WatchSession, WatchSubtitle};
+use velvet_proto::{Audience, WatchAudioTrack, WatchSession, WatchSubtitle};
 
 use crate::preflight::model::Container;
 
@@ -85,6 +85,7 @@ pub struct SourceRecord {
     pub registered: Instant,
     verified_container: Option<Container>,
     audio_index: Option<usize>,
+    audio_tracks: Vec<WatchAudioTrack>,
 }
 
 impl std::fmt::Debug for SourceRecord {
@@ -124,6 +125,7 @@ impl SourceRecord {
             registered: Instant::now(),
             verified_container: None,
             audio_index: None,
+            audio_tracks: Vec::new(),
         }
     }
 
@@ -139,6 +141,7 @@ impl SourceRecord {
         if facts.verified {
             self.verified_container = Some(facts.container);
             self.audio_index = facts.main_audio.map(|track| track.index);
+            self.audio_tracks = facts.watch_audio_tracks();
         }
         self
     }
@@ -188,6 +191,7 @@ pub struct SessionMeta {
     /// the TV only while it is still playing exactly that.
     pub from_playback_id: Option<String>,
     pub duration_secs: Option<f64>,
+    pub preferred_subtitle_lang: Option<String>,
     /// The lease the catch was planned (and committed) against: the first claim takes the
     /// playhead only while it is still that one.
     pub expected_lease: Option<velvet_db::LeaseExpectation>,
@@ -249,19 +253,24 @@ impl Output {
     }
 }
 
+struct PlaybackPlan {
+    lane: LanePlan,
+    audio_index: Option<usize>,
+    audio_channels: Option<u8>,
+}
+
 pub struct Session {
     pub sid: String,
     cap: String,
     loop_token: String,
     tickets: Mutex<HashMap<String, Instant>>,
     pub source: SourceRecord,
-    plan: Mutex<LanePlan>,
+    plan: Mutex<PlaybackPlan>,
     pub playback_id: String,
     pub meta: SessionMeta,
     pub owner_principal: String,
-    /// Where the session starts (a resume or the night mix moves it for event playlists).
+    /// Where the session starts (a resume or audio change moves it for event playlists).
     start_secs: Mutex<f64>,
-    pub audio_channels: Option<u8>,
     /// VOD grid (MKV with `Cues`).
     segments: Option<Vec<hls::Segment>>,
     dir: PathBuf,
@@ -270,13 +279,15 @@ pub struct Session {
     last_seen: Mutex<Instant>,
     /// The event playlist's media time zero (seconds into the title).
     offset_secs: Mutex<f64>,
-    pub(crate) subtitles: tokio::sync::Mutex<Option<Vec<velvet_proto::ExternalSubtitle>>>,
+    pub(crate) subtitles: Mutex<Option<Vec<velvet_proto::ExternalSubtitle>>>,
+    /// Serializes the one-shot subtitle lookup without blocking wire reads or `/audio`.
+    pub(crate) subtitles_gate: tokio::sync::Mutex<()>,
     /// Set only once the first claim took the lease.
     pub claimed: AtomicBool,
     /// Serializes claims, so two racing first frames take the lease once.
     pub(crate) claim_gate: tokio::sync::Mutex<()>,
     bytes_served: AtomicU64,
-    /// Bumped when the media changes under the same URLs (the night mix): every URI
+    /// Bumped when the media changes under the same URLs: every URI
     /// carries it, so no player mixes segments of two audio plans.
     rev: AtomicU32,
     /// The catching screen's address, for Cue-Clock leases against this session's source.
@@ -317,11 +328,11 @@ fn random_token() -> String {
 
 impl Session {
     pub fn plan(&self) -> LanePlan {
-        self.plan.lock().unwrap().clone()
+        self.plan.lock().unwrap().lane.clone()
     }
 
     pub fn lane(&self) -> Lane {
-        self.plan.lock().unwrap().lane
+        self.plan.lock().unwrap().lane.lane
     }
 
     pub fn capability(&self) -> &str {
@@ -347,6 +358,13 @@ impl Session {
 
     fn is_event(&self) -> bool {
         matches!(self.lane(), Lane::Remux { playlist: PlaylistKind::Event, .. })
+    }
+
+    /// Move an event playlist's zero while the caller holds the generation and plan locks.
+    fn set_event_position(&self, at: f64) {
+        let at = self.meta.duration_secs.map_or(at, |d| at.min((d - 1.0).max(0.0)));
+        *self.start_secs.lock().unwrap() = at;
+        *self.offset_secs.lock().unwrap() = at;
     }
 
     pub fn revision(&self) -> u32 {
@@ -419,8 +437,14 @@ impl Session {
 
     /// The wire description for the phone.
     pub fn wire(&self) -> WatchSession {
-        let plan = self.plan();
-        let q = self.media_query();
+        self.wire_with_revision().0
+    }
+
+    fn wire_with_revision(&self) -> (WatchSession, u32) {
+        let playback = self.plan.lock().unwrap();
+        let plan = &playback.lane;
+        let revision = self.revision();
+        let q = self.media_query_for(revision);
         let base = format!("/api/v1/watch/{}", self.sid);
         let (url, playlist) = match plan.lane {
             Lane::Direct { via: lanes::DirectVia::Cdn } => (Some(self.source.url.clone()), None),
@@ -435,7 +459,7 @@ impl Session {
             _ => (None, None),
         };
         let night = matches!(plan.lane, Lane::Remux { audio: AudioPlan::Aac { night: true }, .. });
-        WatchSession {
+        let watch = WatchSession {
             sid: self.sid.clone(),
             playback_id: self.playback_id.clone(),
             lane: plan.lane.wire(),
@@ -449,7 +473,10 @@ impl Session {
             artwork: self.meta.artwork.clone(),
             truth: plan.truth.clone(),
             subtitles: Vec::<WatchSubtitle>::new(),
-            night_mix_available: matches!(plan.lane, Lane::Remux { .. }),
+            audio_tracks: self.source.audio_tracks.clone(),
+            audio_index: playback.audio_index,
+            preferred_subtitle_lang: self.meta.preferred_subtitle_lang.clone(),
+            night_mix_available: matches!(plan.lane, Lane::Remux { audio, .. } if audio != AudioPlan::None),
             night_mix: night,
             from_device: self.meta.from_device.clone(),
             from_name: self.meta.from_name.clone(),
@@ -462,7 +489,8 @@ impl Session {
                 Lane::Remux { playlist: PlaylistKind::Event, .. } => self.offset_secs(),
                 _ => 0.0,
             },
-        }
+        };
+        (watch, revision)
     }
 }
 
@@ -478,10 +506,12 @@ pub struct NewSession {
     pub audio_channels: Option<u8>,
 }
 
-/// Why a media file could not be produced.
+/// Why a watch operation could not be completed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchError {
     NotFound,
+    InvalidAudioIndex,
+    AudioSwitchUnavailable,
     /// Every remux slot is in use.
     Busy,
     /// `ffmpeg` produced nothing within [`STARTUP_DEADLINE`].
@@ -688,20 +718,24 @@ impl WatchService {
             cap: random_token(),
             loop_token: random_token(),
             tickets: Mutex::new(HashMap::new()),
+            plan: Mutex::new(PlaybackPlan {
+                lane: plan,
+                audio_index: new.source.audio_index,
+                audio_channels: new.audio_channels,
+            }),
             source: new.source,
-            plan: Mutex::new(plan),
             playback_id: new.playback_id,
             meta: new.meta,
             owner_principal: new.owner_principal,
             start_secs: Mutex::new(start_secs),
-            audio_channels: new.audio_channels,
             segments,
             dir: self.root.join(&sid),
             slot: tokio::sync::Mutex::new(GenSlot::default()),
             last_media: Mutex::new(Instant::now()),
             last_seen: Mutex::new(Instant::now()),
             offset_secs: Mutex::new(offset),
-            subtitles: tokio::sync::Mutex::new(None),
+            subtitles: Mutex::new(None),
+            subtitles_gate: tokio::sync::Mutex::new(()),
             claimed: AtomicBool::new(false),
             claim_gate: tokio::sync::Mutex::new(()),
             bytes_served: AtomicU64::new(0),
@@ -744,12 +778,11 @@ impl WatchService {
         // Under the slot lock, like the park itself: a poll never sees half a move.
         let mut slot = session.slot.lock().await;
         if let (true, Some(at)) = (session.is_event(), position) {
-            let at = session.meta.duration_secs.map_or(at, |d| at.min((d - 1.0).max(0.0)));
-            *session.start_secs.lock().unwrap() = at;
-            *session.offset_secs.lock().unwrap() = at;
+            let stopped = discard_generation(&mut slot).await;
+            let _plan = session.plan.lock().unwrap();
+            session.set_event_position(at);
             *session.last_playlist.lock().unwrap() = None;
             session.rev.fetch_add(1, Ordering::Relaxed);
-            let stopped = discard_generation(&mut slot).await;
             slot.failed_event = false;
             session.parked.store(false, Ordering::SeqCst);
             return stopped;
@@ -758,38 +791,68 @@ impl WatchService {
         false
     }
 
-    /// Switch a remux session's audio (the night mix) in place: the next fetch starts a
-    /// fresh generation (an event session restarts at `position_secs`, the viewer's place).
-    pub async fn set_night_mix(&self, session: &Arc<Session>, night: bool, position_secs: Option<f64>) -> bool {
-        let changed = {
-            let mut plan = session.plan.lock().unwrap();
-            match plan.lane {
-                Lane::Remux { video, audio, playlist } if audio != AudioPlan::None => {
-                    let next = AudioPlan::Aac { night };
-                    plan.lane = Lane::Remux { video, audio: next, playlist };
-                    plan.truth = if night { "Same print · Night mix".into() } else { "Same print · Stereo for headphones".into() };
-                    if let Some(mime) = plan.mime.as_mut()
-                        && let Some((video, _)) = mime.split_once(',')
-                    {
-                        *mime = format!("{video},mp4a.40.2\"");
-                    }
-                    audio != next
-                }
-                _ => false,
+    /// Switch a remux session's track or night mix. The next fetch starts a fresh
+    /// generation, at the viewer's title position for an event playlist.
+    pub async fn set_audio(
+        &self,
+        session: &Arc<Session>,
+        night: Option<bool>,
+        audio_index: Option<usize>,
+        position_secs: Option<f64>,
+    ) -> Result<bool, WatchError> {
+        let track = audio_index
+            .map(|index| {
+                session.source.audio_tracks.iter().find(|track| track.index == index).ok_or(WatchError::InvalidAudioIndex)
+            })
+            .transpose()?;
+        // The same lock guards spawning and seeking. Once an old generation is discarded,
+        // its replacement can only start with the updated track, mix and timeline.
+        let mut slot = session.slot.lock().await;
+        let (video, playlist, night) = {
+            let plan = session.plan.lock().unwrap();
+            let Lane::Remux { video, audio, playlist } = plan.lane.lane else {
+                return Err(WatchError::AudioSwitchUnavailable);
+            };
+            let was_night = matches!(audio, AudioPlan::Aac { night: true });
+            let night = night.unwrap_or(was_night);
+            if track.is_none_or(|track| Some(track.index) == plan.audio_index) && night == was_night {
+                return Ok(false);
             }
+            if audio == AudioPlan::None {
+                return Err(WatchError::AudioSwitchUnavailable);
+            }
+            (video, playlist, night)
         };
-        if changed {
-            // A position that is not a real place in the title (negative, NaN) is no
-            // position: the mix still changes, at the session's own start.
-            let position = valid_position(position_secs);
-            if session.is_event() && position.is_some() {
-                self.reposition(session, position).await;
-            } else {
-                session.rev.fetch_add(1, Ordering::Relaxed);
-                stop_generation(session).await;
-            }
+
+        discard_generation(&mut slot).await;
+        slot.failed_event = false;
+        let mut plan = session.plan.lock().unwrap();
+        if let Some(track) = track {
+            plan.audio_index = Some(track.index);
+            plan.audio_channels = track.channels;
         }
-        changed
+        // Stereo AAC-LC works in either browser playback mode, including after a
+        // switch to a source codec that cannot be copied.
+        plan.lane.lane = Lane::Remux { video, audio: AudioPlan::Aac { night }, playlist };
+        plan.lane.truth = if night { "Same print · Night mix".into() } else { "Same print · Stereo for headphones".into() };
+        if let Some(mime) = plan.lane.mime.as_mut()
+            && let Some((video, _)) = mime.split_once(',')
+        {
+            *mime = format!("{video},mp4a.40.2\"");
+        }
+        if playlist == PlaylistKind::Event
+            && let Some(at) = valid_position(position_secs)
+        {
+            session.set_event_position(at);
+        }
+        *session.last_playlist.lock().unwrap() = None;
+        session.rev.fetch_add(1, Ordering::Relaxed);
+        session.parked.store(false, Ordering::SeqCst);
+        Ok(true)
+    }
+
+    pub async fn set_night_mix(&self, session: &Arc<Session>, night: bool, position_secs: Option<f64>) -> bool {
+        self.set_audio(session, Some(night), None, position_secs).await.unwrap_or(false)
     }
 
     /// End a session now: child reaped, scratch removed, capability dead.
@@ -925,6 +988,15 @@ impl WatchService {
     /// and one still without it when the deadline passes (an init segment alone included)
     /// is killed, reaped and discarded with the request.
     pub async fn vod_file(self: &Arc<Self>, session: &Arc<Session>, segment: Option<usize>) -> Result<PathBuf, WatchError> {
+        self.vod_file_at_revision(session, segment, session.revision()).await
+    }
+
+    async fn vod_file_at_revision(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
+        segment: Option<usize>,
+        revision: u32,
+    ) -> Result<PathBuf, WatchError> {
         let segments = session.segments().ok_or(WatchError::NotFound)?;
         let wanted = match segment {
             Some(n) if n >= segments.len() => return Err(WatchError::NotFound),
@@ -936,6 +1008,9 @@ impl WatchService {
         loop {
             {
                 let mut slot = lock_slot_until(&session.slot, deadline).await?;
+                if session.revision() != revision {
+                    return Err(WatchError::NotFound);
+                }
                 if let Some(dir) = slot.dir.clone() {
                     let file = match segment {
                         Some(n) => dir.join(format!("{n}.m4s")),
@@ -1006,7 +1081,11 @@ impl WatchService {
     /// player must not wake the remux. Only [`Self::reposition`] unparks it. The park is
     /// checked under the slot lock, the same lock the reaper parks under.
     pub async fn event_playlist(self: &Arc<Self>, session: &Arc<Session>) -> Result<(u32, String), WatchError> {
-        let Some((generation, _, raw)) = self.event_generation(session).await? else {
+        self.event_playlist_at_revision(session, session.revision()).await
+    }
+
+    async fn event_playlist_at_revision(self: &Arc<Self>, session: &Arc<Session>, revision: u32) -> Result<(u32, String), WatchError> {
+        let Some((generation, _, raw)) = self.event_generation(session, revision).await? else {
             return Ok(session
                 .last_playlist
                 .lock()
@@ -1020,16 +1099,23 @@ impl WatchService {
     /// The current event generation's directory, started on first use (same deadline and
     /// one-fresh-child rule as [`Self::vod_file`]). A parked session has none.
     pub async fn event_dir(self: &Arc<Self>, session: &Arc<Session>) -> Result<(u32, PathBuf), WatchError> {
-        self.event_generation(session).await?.map(|(generation, dir, _)| (generation, dir)).ok_or(WatchError::NotFound)
+        self.event_generation(session, session.revision()).await?.map(|(generation, dir, _)| (generation, dir)).ok_or(WatchError::NotFound)
     }
 
     /// [`Self::event_dir`], or `None` for a parked session (never a respawn).
-    async fn event_generation(self: &Arc<Self>, session: &Arc<Session>) -> Result<Option<(u32, PathBuf, String)>, WatchError> {
+    async fn event_generation(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
+        revision: u32,
+    ) -> Result<Option<(u32, PathBuf, String)>, WatchError> {
         let deadline = Instant::now() + self.startup_deadline();
         let mut spawned_gen: Option<u32> = None;
         loop {
             {
                 let mut slot = lock_slot_until(&session.slot, deadline).await?;
+                if session.revision() != revision {
+                    return Err(WatchError::NotFound);
+                }
                 // Under the slot lock: idle teardown parks under it too, so a poll that
                 // raced the teardown sees the park here and never respawns.
                 if session.parked() {
@@ -1130,8 +1216,11 @@ impl WatchService {
         due: Instant,
     ) -> Result<(), WatchError> {
         let info = self.ffmpeg().await.cloned().ok_or(WatchError::Failed)?;
-        let plan = session.plan();
-        let Lane::Remux { video, audio, playlist } = plan.lane else {
+        let (lane, audio_index, audio_channels) = {
+            let plan = session.plan.lock().unwrap();
+            (plan.lane.lane, plan.audio_index, plan.audio_channels)
+        };
+        let Lane::Remux { video, audio, playlist } = lane else {
             return Err(WatchError::NotFound);
         };
         if *self.stopping.borrow() {
@@ -1163,8 +1252,8 @@ impl WatchService {
             start_number,
             video,
             audio,
-            audio_index: session.source.audio_index.unwrap_or_default(),
-            audio_channels: session.audio_channels,
+            audio_index: audio_index.unwrap_or_default(),
+            audio_channels,
             playlist,
             out_dir: scratch.path().to_path_buf(),
         };
@@ -1236,13 +1325,16 @@ async fn stop_generation(session: &Arc<Session>) -> bool {
 /// Terminate and reap the slot's child, remove its directory and clear the slot.
 async fn discard_generation(slot: &mut GenSlot) -> bool {
     let had = slot.child.is_some() || slot.dir.is_some();
+    let mut scratch = ScratchGuard(slot.dir.take());
+    slot.due = None;
     if let Some(child) = slot.child.take() {
         child.terminate().await;
     }
-    if let Some(dir) = slot.dir.take() {
-        let _ = tokio::fs::remove_dir_all(dir).await;
+    if let Some(dir) = scratch.0.as_ref()
+        && tokio::fs::remove_dir_all(dir).await.is_ok()
+    {
+        scratch.0 = None;
     }
-    slot.due = None;
     had
 }
 

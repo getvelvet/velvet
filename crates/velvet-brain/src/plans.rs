@@ -77,6 +77,9 @@ struct PlanRecord {
     /// `catch`: the `playback_id` the TV was playing when the plan was made.
     #[serde(default)]
     source_playback_id: Option<String>,
+    /// The TV's track choices at the time the catch was planned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catch_tracks: Option<CatchTrackHints>,
     /// `play`/`throw` of a native anime franchise or work id at a spine season: the unit
     /// the TV reports once that part plays (its own id, wire season 1).
     #[serde(default)]
@@ -85,6 +88,31 @@ struct PlanRecord {
     /// pinned epoch, what the first claim must still find).
     #[serde(default)]
     lease_playback_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct CatchTrackHints {
+    tv_audio_track: Option<String>,
+    preferred_subtitle_lang: Option<String>,
+    is_anime: bool,
+}
+
+impl CatchTrackHints {
+    fn from_now_playing(media_id: &str, now: &velvet_proto::NowPlayingState) -> Self {
+        Self {
+            tv_audio_track: now.audio_track.clone(),
+            preferred_subtitle_lang: now.subtitle_track.as_deref().and_then(lanes::track_label_lang),
+            is_anime: is_anime_media(media_id) || is_anime_media(&now.media_id),
+        }
+    }
+
+    fn select_audio(&self, probed: &ProbedSource) -> SourceFacts {
+        probed.facts.clone().with_audio_hints(self.tv_audio_track.as_deref(), self.is_anime)
+    }
+}
+
+fn is_anime_media(media_id: &str) -> bool {
+    media_id.starts_with("anime:") || velvet_db::is_native_media_id(media_id)
 }
 
 /// A unit as a TV reports it in `now_playing` (`docs/HANDOFF.md`).
@@ -285,12 +313,14 @@ async fn plan_catch_lane(
     screen: &ScreenCaps,
     env: &Env,
     night: bool,
+    tracks: &CatchTrackHints,
 ) -> (LanePlan, String) {
     let Some(probed) = probe_source(state, source).await else {
         let plan = LanePlan { lane: Lane::Handoff, truth: lanes::handoff_truth(screen), print: String::new(), mime: None };
         return (plan, source.source_id.clone());
     };
-    let mut plan = lanes::plan_lane(&probed.facts, screen, env, night);
+    let facts = tracks.select_audio(&probed);
+    let mut plan = lanes::plan_lane(&facts, screen, env, night);
     // A remux lane without the VOD grid grows as it is made.
     if let Lane::Remux { playlist, .. } = &mut plan.lane
         && probed.keyframes_ms.is_none()
@@ -311,11 +341,11 @@ async fn plan_catch_lane(
                 continue;
             }
             if let Some(p) = probe_source(state, other).await {
-                candidates.push(p.facts.clone());
+                candidates.push(tracks.select_audio(&p));
                 ids.push(other.source_id.clone());
             }
         }
-        if let Some((i, sibling)) = lanes::pick_sibling(&probed.facts, &candidates, screen, env) {
+        if let Some((i, sibling)) = lanes::pick_sibling(&facts, &candidates, screen, env) {
             return (sibling, ids[i].clone());
         }
         plan = LanePlan { lane: Lane::Handoff, truth: plan.truth, print: plan.print, mime: None };
@@ -440,9 +470,11 @@ async fn build_plan(state: &Arc<BrainState>, principal: &Principal, headers: &He
             let screen = request.screen.clone().unwrap_or_default();
             let env = Env { ffmpeg: state.watch.ffmpeg().await.is_some(), locality: locality(principal, headers) };
             let start = (np.position_secs - CATCH_REWIND_SECS).max(0.0);
+            let catch_tracks = CatchTrackHints::from_now_playing(&media_id, &np);
             let (lane, truth, print, source_id) = match &source {
                 Some(source) => {
-                    let (plan, source_id) = plan_catch_lane(state, source, &title_key, &screen, &env, request.night_mix).await;
+                    let (plan, source_id) =
+                        plan_catch_lane(state, source, &title_key, &screen, &env, request.night_mix, &catch_tracks).await;
                     (plan.lane.wire(), plan.truth, Some(plan.print).filter(|p| !p.is_empty()), Some(source_id))
                 }
                 None => (WatchLane::Unavailable, "This one only plays on the TV".to_string(), None, None),
@@ -482,6 +514,7 @@ async fn build_plan(state: &Arc<BrainState>, principal: &Principal, headers: &He
                 viewer_id,
                 audience,
                 source_playback_id: playback_id,
+                catch_tracks: Some(catch_tracks),
                 wire_unit: None,
                 lease_playback_id: lease.map(|p| p.playback_id),
             })
@@ -566,6 +599,7 @@ async fn build_plan(state: &Arc<BrainState>, principal: &Principal, headers: &He
                 viewer_id,
                 audience,
                 source_playback_id: None,
+                catch_tracks: None,
                 wire_unit,
                 lease_playback_id: None,
             })
@@ -599,6 +633,7 @@ async fn build_plan(state: &Arc<BrainState>, principal: &Principal, headers: &He
                 viewer_id: None,
                 audience: Audience::default(),
                 source_playback_id: None,
+                catch_tracks: None,
                 wire_unit: None,
                 lease_playback_id: None,
             })
@@ -855,9 +890,14 @@ async fn start_catch(state: &Arc<BrainState>, principal: &Principal, record: &Pl
     let screen = record.request.screen.clone().unwrap_or_default();
     let env = Env { ffmpeg: state.watch.ffmpeg().await.is_some(), locality: Locality::Remote };
     let probed = probe_source(state, &source).await;
-    let plan = match &probed {
-        Some(p) => {
-            let mut plan = lanes::plan_lane(&p.facts, &screen, &env, record.request.night_mix);
+    let catch_tracks = record.catch_tracks.clone().unwrap_or_else(|| CatchTrackHints {
+        is_anime: record.media_id.as_deref().is_some_and(is_anime_media),
+        ..Default::default()
+    });
+    let facts = probed.as_deref().map(|probe| catch_tracks.select_audio(probe));
+    let plan = match &facts {
+        Some(facts) => {
+            let mut plan = lanes::plan_lane(facts, &screen, &env, record.request.night_mix);
             // The plan's locality decided CDN vs brain; keep what was previewed.
             if record.response.preview.lane == Some(WatchLane::Handoff) || matches!(plan.lane, Lane::Sibling { .. }) {
                 plan.lane = Lane::Handoff;
@@ -873,8 +913,8 @@ async fn start_catch(state: &Arc<BrainState>, principal: &Principal, record: &Pl
         None => LanePlan { lane: Lane::Handoff, truth: lanes::handoff_truth(&screen), print: String::new(), mime: None },
     };
     let playback_id = uuid::Uuid::new_v4().simple().to_string();
-    let source = match &probed {
-        Some(probe) => source.with_facts(&probe.facts),
+    let source = match &facts {
+        Some(facts) => source.with_facts(facts),
         None => source,
     };
     let session = state
@@ -895,6 +935,7 @@ async fn start_catch(state: &Arc<BrainState>, principal: &Principal, record: &Pl
                 from_device: record.device.clone(),
                 from_name: record.device_name.clone(),
                 from_playback_id: record.source_playback_id.clone(),
+                preferred_subtitle_lang: catch_tracks.preferred_subtitle_lang,
                 expected_lease: record.viewer_id.as_ref().map(|_| velvet_db::LeaseExpectation {
                     playback_id: record.lease_playback_id.clone(),
                     epoch: record.response.preconditions.playhead_epoch,
@@ -905,7 +946,7 @@ async fn start_catch(state: &Arc<BrainState>, principal: &Principal, record: &Pl
             },
             owner_principal: principal.id.clone(),
             playback_id,
-            audio_channels: probed.as_ref().and_then(|p| p.facts.main_audio?.channels),
+            audio_channels: facts.as_ref().and_then(|facts| facts.main_audio?.channels),
         })
         .ok()?;
     session.set_sync_peer(principal.peer);
@@ -1036,6 +1077,7 @@ mod tests {
             viewer_id: None,
             audience: Audience::default(),
             source_playback_id: None,
+            catch_tracks: None,
             wire_unit: None,
             lease_playback_id: None,
         };
@@ -1076,6 +1118,26 @@ mod tests {
         assert!(tv_scope(&phone, Some("den")).is_ok());
         assert_eq!(media_id_of_title_key("show:1399"), "series:1399");
         assert_eq!(media_id_of_title_key("al:5114"), "al:5114");
+    }
+
+    #[test]
+    fn catch_track_hints_follow_the_reported_unit_and_subtitle_language() {
+        let mut now: velvet_proto::NowPlayingState = serde_json::from_value(json!({
+            "media_id": "al:5114", "title": "Anime", "position_secs": 10.0, "duration_secs": 1200.0,
+            "paused": false, "stream_badge": "", "audio_track": "Japanese · AAC 2.0",
+            "subtitle_track": "French #2"
+        })).unwrap();
+        let hints = CatchTrackHints::from_now_playing("series:1", &now);
+        assert!(hints.is_anime);
+        assert_eq!(hints.tv_audio_track.as_deref(), Some("Japanese · AAC 2.0"));
+        assert_eq!(hints.preferred_subtitle_lang.as_deref(), Some("fr"));
+        for off in ["Off", "None", "  "] {
+            now.subtitle_track = Some(off.into());
+            assert_eq!(CatchTrackHints::from_now_playing("series:1", &now).preferred_subtitle_lang, None);
+        }
+        now.media_id = "movie:1".into();
+        assert!(CatchTrackHints::from_now_playing("work:1", &now).is_anime);
+        assert!(!CatchTrackHints::from_now_playing("movie:1", &now).is_anime);
     }
 
     #[test]

@@ -29,7 +29,9 @@ mod throw;
 mod tickets;
 pub mod tonight;
 pub mod trailer;
+mod trakt_ratings;
 pub mod watch;
+mod watched;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -140,6 +142,8 @@ pub struct BrainState {
     /// retryable (rate limited, provider down), by when: not re-warmed for
     /// [`anime_crosswalk::FORWARD_WARM_COOLDOWN`].
     pub(crate) xwalk_forward_cooldown: Mutex<HashMap<u64, Instant>>,
+    /// Trakt episode-rating backfill: API base and the shared failure cooldown.
+    pub(crate) trakt_ratings: trakt_ratings::TraktRatings,
 }
 
 /// Custom-addon manifest probes allowed per minute across all callers
@@ -349,6 +353,7 @@ impl BrainState {
             prints: connections::PrintLedger::default(),
             household_write: tokio::sync::Mutex::new(()),
             xwalk_forward_cooldown: Mutex::new(HashMap::new()),
+            trakt_ratings: trakt_ratings::TraktRatings::default(),
             setup_tokens: setup::SetupTokens::default(),
             device_auth: setup::DeviceAuth::default(),
             provider_http,
@@ -543,6 +548,11 @@ impl BrainState {
 
     pub fn has_secret(&self, slot: &str) -> bool {
         secret_for_slot(slot, &self.secrets.read().unwrap()).is_some()
+    }
+
+    /// The configured credential for `slot` (trimmed, never empty).
+    pub(crate) fn secret(&self, slot: &str) -> Option<String> {
+        secret_for_slot(slot, &self.secrets.read().unwrap()).map(str::to_owned)
     }
 
     pub fn has_debrid_key(&self) -> bool {

@@ -419,6 +419,32 @@ async fn detail_strip_recall_walls_and_tonight_lenses_end_to_end() {
     let arrival = wall.items.iter().find(|i| i.id == "movie:329865").unwrap();
     assert!(arrival.progress.as_ref().is_some_and(|p| p.watched));
 
+    // Marking a film watched from the wall (no playback) counts at once;
+    // unmarking takes it back out.
+    for (watched, expected) in [(true, 2), (false, 1)] {
+        let marked: Value = client
+            .post(format!("{base}/api/v1/watched"))
+            .json(&json!({ "media_id": "movie:438631", "kind": "movie", "title": "Dune",
+                           "watched": watched, "scope": "title" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(marked, json!({ "ok": true, "watched": watched, "updated": 1 }));
+        let wall: ConnectionWall = get_json(
+            &client,
+            format!("{base}/api/v1/connections/person/tmdb:person:137427"),
+        )
+        .await;
+        assert_eq!(wall.watched, expected, "marked watched = {watched}");
+        let dune = wall.items.iter().find(|i| i.id == "movie:438631").unwrap();
+        assert_eq!(dune.progress.as_ref().is_some_and(|p| p.watched), watched);
+    }
+
     let dune: ConnectionWall = get_json(
         &client,
         format!("{base}/api/v1/connections/collection/tmdb:collection:726871"),

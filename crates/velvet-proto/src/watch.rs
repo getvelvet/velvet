@@ -297,6 +297,22 @@ pub struct WatchSubtitle {
     pub forced: bool,
 }
 
+/// One audio track in the catching screen's source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchAudioTrack {
+    /// FFmpeg audio stream ordinal (`0:a:<index>`).
+    pub index: usize,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channels: Option<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_default: bool,
+}
+
 /// A catching screen's media session (`/api/v1/watch/{sid}/...`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WatchSession {
@@ -325,6 +341,12 @@ pub struct WatchSession {
     pub truth: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subtitles: Vec<WatchSubtitle>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_tracks: Vec<WatchAudioTrack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_subtitle_lang: Option<String>,
     /// The night mix can be switched on for this session.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub night_mix_available: bool,
@@ -403,6 +425,43 @@ pub struct AudienceRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, to_value};
+
+    #[test]
+    fn watch_session_track_fields_are_additive() {
+        let legacy = json!({
+            "sid": "catch", "playback_id": "play", "lane": "remux", "start_secs": 5.0,
+            "title": "Dune", "truth": "Same print", "media_id": "movie:1", "idle_secs": 60
+        });
+        let mut session: WatchSession = serde_json::from_value(legacy).unwrap();
+        assert!(session.audio_tracks.is_empty());
+        assert_eq!(session.audio_index, None);
+        assert_eq!(session.preferred_subtitle_lang, None);
+        let wire = to_value(&session).unwrap();
+        for key in ["audio_tracks", "audio_index", "preferred_subtitle_lang"] {
+            assert!(wire.get(key).is_none());
+        }
+
+        session.audio_tracks = vec![
+            WatchAudioTrack {
+                index: 0, label: "Italian · AC-3 5.1".into(), lang: Some("it".into()),
+                codec: Some("ac3".into()), channels: Some(6), is_default: true,
+            },
+            WatchAudioTrack {
+                index: 2, label: "Track 3".into(), lang: None, codec: None, channels: None, is_default: false,
+            },
+        ];
+        session.audio_index = Some(0);
+        session.preferred_subtitle_lang = Some("it".into());
+        let wire = to_value(&session).unwrap();
+        assert_eq!(wire["audio_tracks"], json!([
+            {"index": 0, "label": "Italian · AC-3 5.1", "lang": "it", "codec": "ac3", "channels": 6, "is_default": true},
+            {"index": 2, "label": "Track 3"},
+        ]));
+        assert_eq!(wire["audio_index"], 0);
+        assert_eq!(wire["preferred_subtitle_lang"], "it");
+        assert_eq!(serde_json::from_value::<WatchSession>(wire).unwrap(), session);
+    }
 
     #[test]
     fn plan_request_round_trips_minimal_and_full() {

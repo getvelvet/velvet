@@ -2566,3 +2566,190 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   .room-bar:active, .audience-option:active, .watch-disc:active, .watch-open:active,
   .player-option:active, .toast-action:active { transform: none; }
 }
+
+/* ---------- Watch here: the Audio and Subtitles pickers ---------- */
+/* They live inside the stage, so showModal() lifts them over it in full screen too. */
+.watch-sheet { max-height: 82dvh; }
+.watch-sheet-section + .watch-sheet-section { margin-top: 18px; }
+/* Micro-caps, as the Title Detail connection roles: Pewter, Bold, +0.12em. */
+.watch-sheet-label {
+  margin: 2px 4px 8px;
+  color: var(--control-border);
+  font: 700 10.5px/1.3 var(--font-body);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+}
+.watch-option-list { display: flex; flex-direction: column; gap: 8px; }
+.watch-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 52px;
+  padding: 10px 14px 10px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--divider);
+  background: var(--control);
+  text-align: left;
+  touch-action: manipulation;
+  transition: transform var(--press) var(--ease-out), border-color var(--press);
+}
+.watch-option[aria-checked="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.watch-option:active { transform: scale(0.98); }
+.watch-option-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.watch-option-label { font: 500 15px/1.3 var(--font-body); color: var(--text); overflow-wrap: anywhere; }
+.watch-option-tag { margin-left: 6px; color: var(--muted); font-size: 13px; font-weight: 400; }
+.watch-option-detail { font-size: 13px; line-height: 1.35; color: var(--muted); }
+.watch-option-check { width: 20px; height: 20px; flex: none; color: var(--accent); opacity: 0; transition: opacity var(--press); }
+.watch-option[aria-checked="true"] .watch-option-check { opacity: 1; }
+
+/* Late-night audio: a plain switch with a line that says what it does. */
+.watch-night {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 64px;
+  padding: 12px 14px 12px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--divider);
+  background: var(--control);
+  text-align: left;
+  touch-action: manipulation;
+}
+.watch-night-copy { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.watch-night-title { font: 500 15px/1.3 var(--font-body); color: var(--text); }
+.watch-night-detail { font-size: 13px; line-height: 1.4; color: var(--muted); }
+.watch-switch {
+  flex: none;
+  position: relative;
+  width: 46px;
+  height: 28px;
+  border-radius: 999px;
+  border: 1px solid var(--control-border);
+  background: var(--canvas);
+  transition: background-color var(--press), border-color var(--press);
+}
+.watch-switch::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  left: 4px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: var(--muted);
+  transition: transform var(--glide) var(--ease-out), background-color var(--press);
+}
+.watch-night[aria-checked="true"] .watch-switch { background: var(--accent); border-color: var(--accent); }
+.watch-night[aria-checked="true"] .watch-switch::after { transform: translateX(18px); background: var(--on-accent); }
+.watch-night:disabled { opacity: 0.6; }
+
+/* ---------- Watch here: full-screen controls ---------- */
+/* Hidden outside full screen. In full screen a tap shows them; playing, they fade after 3.5 s.
+   Every edge pads from the safe-area insets: a Fold's hinge cutout and the gesture bar stay clear. */
+.watch-fs-overlay {
+  display: none;
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  padding:
+    calc(env(safe-area-inset-top, 0px) + 12px)
+    calc(env(safe-area-inset-right, 0px) + 16px)
+    calc(env(safe-area-inset-bottom, 0px) + 12px)
+    calc(env(safe-area-inset-left, 0px) + 16px);
+  background: linear-gradient(to bottom, rgb(10 9 8 / 0.74), rgb(10 9 8 / 0) 30%, rgb(10 9 8 / 0) 60%, rgb(10 9 8 / 0.84));
+  color: var(--text);
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity var(--glide) var(--ease-out), visibility 0s linear var(--glide);
+}
+/* Prefixed selectors get their own rules: one a browser doesn't know would void the whole list. */
+.watch-stage:fullscreen .watch-fs-overlay { display: flex; }
+.watch-stage:-webkit-full-screen .watch-fs-overlay { display: flex; }
+.watch-stage:fullscreen[data-fs-hud="true"] .watch-fs-overlay { opacity: 1; visibility: visible; transition: opacity var(--glide) var(--ease-out); }
+.watch-stage:-webkit-full-screen[data-fs-hud="true"] .watch-fs-overlay { opacity: 1; visibility: visible; transition: opacity var(--glide) var(--ease-out); }
+/* The controls carry their own exit and play: the small corner button and the disc step aside. */
+.watch-stage:fullscreen .watch-fullscreen { display: none; }
+.watch-stage:-webkit-full-screen .watch-fullscreen { display: none; }
+.watch-stage:fullscreen[data-fs-hud="true"] .watch-disc { opacity: 0; pointer-events: none; }
+.watch-stage:-webkit-full-screen[data-fs-hud="true"] .watch-disc { opacity: 0; pointer-events: none; }
+.watch-stage:fullscreen[data-fs-hud="true"] .watch-hold { bottom: calc(env(safe-area-inset-bottom, 0px) + 116px); }
+.watch-stage:-webkit-full-screen[data-fs-hud="true"] .watch-hold { bottom: calc(env(safe-area-inset-bottom, 0px) + 116px); }
+
+.watch-fs-top { display: flex; align-items: flex-start; gap: 12px; }
+.watch-fs-titles { flex: 1; min-width: 0; padding-top: 4px; }
+.watch-fs-title { font: 500 19px/1.2 var(--font-display); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.watch-fs-subtitle { margin-top: 2px; color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.watch-fs-subtitle:empty { display: none; }
+.watch-fs-button {
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: rgb(10 9 8 / 0.5);
+  color: var(--text);
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform var(--press) var(--ease-out), background-color var(--press);
+}
+.watch-fs-button:active { transform: scale(0.93); background: rgb(10 9 8 / 0.72); }
+.watch-fs-exit { width: 44px; height: 44px; }
+.watch-fs-center { display: flex; align-items: center; justify-content: center; gap: 32px; }
+.watch-fs-skip, .watch-fs-play { width: 48px; height: 48px; }
+.watch-fs-skip { font: 600 14px/1 var(--font-mono); color: var(--muted); }
+.watch-fs-play { border: 1.5px solid var(--accent); color: var(--accent); }
+.watch-fs-play .icon { width: 24px; height: 24px; }
+.watch-fs-bottom { display: flex; flex-direction: column; gap: 6px; }
+.watch-fs-scrub { width: 100%; }
+.watch-fs-row { display: flex; align-items: center; gap: 8px; }
+.watch-fs-times { flex: 1; min-width: 0; color: var(--muted); font: 500 13px/1 var(--font-mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.watch-fs-sep { color: rgb(189 182 171 / 0.6); }
+.watch-fs-chip {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: rgb(10 9 8 / 0.5);
+  color: var(--text);
+  font: 500 13px/1 var(--font-body);
+  touch-action: manipulation;
+  transition: transform var(--press) var(--ease-out), background-color var(--press);
+}
+.watch-fs-chip .icon { width: 18px; height: 18px; color: var(--muted); }
+.watch-fs-chip:active { transform: scale(0.96); background: rgb(10 9 8 / 0.72); }
+.watch-fs-overlay button:disabled { opacity: 0.45; }
+
+/* ---------- Title Detail: Mark watched ---------- */
+.title-actions { display: flex; gap: 8px; margin-top: -4px; }
+.title-actions .title-sources { flex: 1 1 0; min-width: 0; margin-top: 0; }
+.title-watched { flex: 1 1 0; min-width: 0; min-height: 48px; border-radius: 14px; }
+.title-watched .icon { width: 18px; height: 18px; color: var(--muted); }
+.title-watched[data-watched="true"] { color: var(--accent-text); border-color: rgb(233 218 187 / 0.4); }
+.title-watched[data-watched="true"] .icon { color: var(--accent); }
+.title-poster { position: relative; }
+.episodes-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.episodes .episodes-head .rail-heading { margin: 4px 0 0; }
+.season-watched { flex: none; font-size: 13.5px; }
+.season-watched[data-watched="true"] { color: var(--muted); }
+.season-pills .chip[data-watched="true"]::after { content: "\2713"; margin-left: 6px; opacity: 0.8; }
+.episode-watched { margin-top: 6px; opacity: 0.5; transition: opacity var(--press), color var(--press), transform var(--press) var(--ease-out); }
+.episode-watched .icon { width: 20px; height: 20px; }
+.episode-watched[data-watched="true"] { color: var(--accent); opacity: 1; }
+
+@media (hover: hover) {
+  .watch-option:hover, .watch-night:hover { border-color: var(--control-border); }
+  .episode-watched:hover { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .watch-option:active, .watch-fs-button:active, .watch-fs-chip:active { transform: none; }
+  .watch-fs-overlay, .watch-switch::after { transition: none; }
+}

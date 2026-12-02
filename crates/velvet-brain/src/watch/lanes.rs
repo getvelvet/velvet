@@ -15,12 +15,13 @@
 //!
 //! Viewer copy never names a lane, a container or a tool.
 
-use velvet_proto::{ScreenCaps, WatchLane};
+use velvet_proto::{ScreenCaps, WatchAudioTrack, WatchLane};
 
 use crate::preflight::{AudioCodec, ContainerFacts, CuesState, HdrFormat, VideoCodec};
-use crate::preflight::model::Container;
+use crate::preflight::model::{AudioTrack, Container};
+use crate::subtitles::{language_display_name, normalize_lang_code};
 
-/// The video print's selected non-commentary audio stream.
+/// The video print's selected audio stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MainAudio {
     /// Zero-based audio stream ordinal, including commentary tracks.
@@ -42,6 +43,8 @@ pub struct SourceFacts {
     pub hdr: HdrFormat,
     pub dv_profile: Option<u8>,
     pub main_audio: Option<MainAudio>,
+    /// All probed tracks, so a cached source can be selected again for another TV.
+    pub audio_tracks: Vec<AudioTrack>,
     /// MP4 visual sample entry (`hvc1`, `hev1`, `avc1`, `dvh1`, ...).
     pub sample_entry: Option<[u8; 4]>,
     pub cues: CuesState,
@@ -52,17 +55,15 @@ pub struct SourceFacts {
 
 impl SourceFacts {
     pub fn from_container(facts: &ContainerFacts, sample_entry: Option<[u8; 4]>) -> Self {
-        let main_audio = facts
-            .audio_tracks
-            .iter()
-            .enumerate()
-            .filter(|(_, track)| !track.is_commentary)
-            .min_by_key(|(_, track)| !track.is_default)
-            .map(|(index, track)| MainAudio {
-                index: track.stream_index.unwrap_or(index),
-                codec: track.codec,
-                channels: track.channels,
-            });
+        Self::from_container_with_hints(facts, sample_entry, None, false)
+    }
+
+    pub fn from_container_with_hints(
+        facts: &ContainerFacts,
+        sample_entry: Option<[u8; 4]>,
+        tv_audio_track: Option<&str>,
+        is_anime: bool,
+    ) -> Self {
         Self {
             container: facts.container,
             vcodec: facts.vcodec,
@@ -73,12 +74,88 @@ impl SourceFacts {
             duration_ms: facts.duration_ms,
             hdr: facts.hdr,
             dv_profile: facts.dv_profile,
-            main_audio,
+            main_audio: None,
+            audio_tracks: facts.audio_tracks.clone(),
             sample_entry,
             cues: facts.cues,
             size_bytes: facts.size_bytes,
             verified: true,
         }
+        .with_audio_hints(tv_audio_track, is_anime)
+    }
+
+    pub(crate) fn with_audio_hints(mut self, tv_audio_track: Option<&str>, is_anime: bool) -> Self {
+        let tv_lang = tv_audio_track.and_then(audio_track_label_lang);
+        let tv_label = tv_audio_track.unwrap_or_default().to_ascii_lowercase();
+        let tokens = || tv_label.split(|c: char| c.is_whitespace() || c == '·');
+        let tv_codec = tokens().find_map(label_codec);
+        let tv_channels = tokens().find_map(label_channels);
+
+        self.main_audio = self
+            .audio_tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| !track.is_commentary)
+            .min_by_key(|(_, track)| {
+                let lang = track.lang.as_deref().and_then(audio_lang_key);
+                let matches_tv = tv_lang.is_some() && lang == tv_lang;
+                let priority = match lang.as_deref() {
+                    _ if matches_tv => 0,
+                    Some("ja") if is_anime => 1,
+                    Some("en") => 2,
+                    _ => 3,
+                };
+                let mismatches = if matches_tv {
+                    u8::from(tv_codec.is_some_and(|codec| codec != track.codec))
+                        + u8::from(tv_channels.is_some_and(|channels| Some(channels) != track.channels))
+                } else {
+                    0
+                };
+                (priority, mismatches, !track.is_default)
+            })
+            .or_else(|| self.audio_tracks.first().map(|track| (0, track)))
+            .map(|(index, track)| MainAudio {
+                index: track.stream_index.unwrap_or(index),
+                codec: track.codec,
+                channels: track.channels,
+            });
+        self
+    }
+
+    pub(crate) fn watch_audio_tracks(&self) -> Vec<WatchAudioTrack> {
+        self.audio_tracks
+            .iter()
+            .enumerate()
+            .map(|(ordinal, track)| {
+                let index = track.stream_index.unwrap_or(ordinal);
+                let lang = track.lang.as_deref().and_then(audio_lang_key);
+                let name = match lang.as_deref() {
+                    Some("yue") => "Cantonese".to_string(),
+                    other => other
+                        .map(language_display_name)
+                        .filter(|name| *name != "Unknown")
+                        .map_or_else(|| format!("Track {}", index + 1), str::to_string),
+                };
+                let label = if track.is_commentary {
+                    format!("{name} · Commentary")
+                } else {
+                    let detail = [codec_display_name(track.codec).map(str::to_string), track.channels.and_then(channel_label)]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if detail.is_empty() { name } else { format!("{name} · {detail}") }
+                };
+                WatchAudioTrack {
+                    index,
+                    label,
+                    lang,
+                    codec: codec_display_name(track.codec).map(|_| track.codec.as_str().into()),
+                    channels: track.channels,
+                    is_default: track.is_default,
+                }
+            })
+            .collect()
     }
 
     fn is_hdr(&self) -> bool {
@@ -105,6 +182,91 @@ impl SourceFacts {
         };
         [res, range].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
     }
+}
+
+/// Audio language comparison key: keeps Cantonese (`yue`) distinct from Mandarin (`cmn`/`zh`)
+/// so a Cantonese track is never replaced by a default Mandarin track on catch.
+fn audio_lang_key(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let normalized = trimmed.replace('_', "-");
+    if normalized == "yue"
+        || normalized == "cantonese"
+        || normalized == "zh-hk"
+        || normalized == "zh-yue"
+        || normalized.starts_with("yue-")
+    {
+        return Some("yue".to_string());
+    }
+    normalize_lang_code(&trimmed)
+}
+
+fn audio_track_label_lang(label: &str) -> Option<String> {
+    let language = label.trim().split(|c: char| c.is_whitespace() || matches!(c, '·' | '(' | '#')).next()?;
+    audio_lang_key(language)
+}
+
+/// TV labels start with the display language or a tag, followed by details such as "· SDH".
+pub(crate) fn track_label_lang(label: &str) -> Option<String> {
+    let language = label.trim().split(|c: char| c.is_whitespace() || matches!(c, '·' | '(' | '#')).next()?;
+    match language.to_ascii_lowercase().as_str() {
+        "cantonese" => normalize_lang_code("yue"),
+        "mandarin" => normalize_lang_code("cmn"),
+        _ => normalize_lang_code(language),
+    }
+}
+
+fn label_codec(token: &str) -> Option<AudioCodec> {
+    Some(match token {
+        "ac-3" => AudioCodec::Ac3,
+        "dd+" | "e-ac-3" | "ec-3" => AudioCodec::Eac3,
+        "dts-hd" | "dts:x" => AudioCodec::DtsHd,
+        "true-hd" => AudioCodec::TrueHd,
+        _ => match AudioCodec::parse(token) {
+            AudioCodec::Other => return None,
+            codec => codec,
+        },
+    })
+}
+
+fn label_channels(token: &str) -> Option<u8> {
+    match token {
+        "mono" | "1.0" => Some(1),
+        "stereo" | "2.0" => Some(2),
+        "5.1" => Some(6),
+        "7.1" => Some(8),
+        _ => token.strip_suffix("ch")?.parse().ok(),
+    }
+}
+
+fn codec_display_name(codec: AudioCodec) -> Option<&'static str> {
+    Some(match codec {
+        AudioCodec::Aac => "AAC",
+        AudioCodec::Ac3 => "AC-3",
+        AudioCodec::Eac3 => "DD+",
+        AudioCodec::Dts => "DTS",
+        AudioCodec::DtsHd => "DTS-HD",
+        AudioCodec::TrueHd => "TrueHD",
+        AudioCodec::Pcm => "PCM",
+        AudioCodec::Flac => "FLAC",
+        AudioCodec::Opus => "Opus",
+        AudioCodec::Mp3 => "MP3",
+        AudioCodec::Vorbis => "Vorbis",
+        AudioCodec::Other => return None,
+    })
+}
+
+fn channel_label(channels: u8) -> Option<String> {
+    Some(match channels {
+        0 => return None,
+        1 => "Mono".into(),
+        2 => "Stereo".into(),
+        6 => "5.1".into(),
+        8 => "7.1".into(),
+        n => format!("{n}ch"),
+    })
 }
 
 /// Where the viewer is relative to the brain.
@@ -292,7 +454,21 @@ pub fn plan_lane(src: &SourceFacts, screen: &ScreenCaps, env: &Env, night: bool)
             _ => true,
         }
         && src.dv_profile.is_none();
-    let direct_audio = audio_ok && (!screen.mse || native_hls_first(screen) || main_audio.is_none_or(|codec| codec == AudioCodec::Aac));
+    let default_audio_index = src
+        .audio_tracks
+        .iter()
+        .enumerate()
+        .find(|(_, track)| track.is_default)
+        .or_else(|| src.audio_tracks.first().map(|track| (0, track)))
+        .map(|(ordinal, track)| track.stream_index.unwrap_or(ordinal));
+    let wants_non_default_audio = src.audio_tracks.len() > 1
+        && src
+            .main_audio
+            .zip(default_audio_index)
+            .is_some_and(|(chosen, default)| chosen.index != default);
+    let direct_audio = audio_ok
+        && (!screen.mse || native_hls_first(screen) || main_audio.is_none_or(|codec| codec == AudioCodec::Aac))
+        && (!wants_non_default_audio || !(env.ffmpeg && screen_plays_hls(screen)));
     if mp4_ok && direct_audio && !night {
         let via = if env.locality == Locality::Lan { DirectVia::Cdn } else { DirectVia::Brain };
         return plan(Lane::Direct { via }, "Same print".into(), None);
@@ -634,5 +810,90 @@ mod tests {
         });
         let src = SourceFacts::from_container(&facts, None);
         assert_eq!(src.main_audio.map(|a| a.index), Some(1));
+    }
+
+    fn audio_track(lang: Option<&str>, codec: AudioCodec, channels: u8, default: bool) -> AudioTrack {
+        AudioTrack {
+            track_idx: 0,
+            stream_index: None,
+            codec,
+            channels: Some(channels),
+            lang: lang.map(str::to_string),
+            title: None,
+            is_default: default,
+            is_commentary: false,
+        }
+    }
+
+    #[test]
+    fn catch_audio_respects_the_tv_then_the_titles_language_priority() {
+        let mut facts = ContainerFacts {
+            container: Container::Mkv,
+            audio_tracks: vec![
+                audio_track(Some("ita"), AudioCodec::Ac3, 6, true),
+                audio_track(Some("eng"), AudioCodec::Ac3, 6, false),
+                audio_track(Some("jpn"), AudioCodec::Opus, 6, false),
+            ],
+            ..Default::default()
+        };
+        let selected = |facts: &ContainerFacts, label, anime| {
+            SourceFacts::from_container_with_hints(facts, None, label, anime).main_audio.unwrap().index
+        };
+        assert_eq!(selected(&facts, Some("English · AC-3 5.1"), false), 1);
+        assert_eq!(selected(&facts, None, false), 1);
+        assert_eq!(selected(&facts, Some("French · AAC"), false), 1);
+        assert_eq!(selected(&facts, None, true), 2);
+        assert_eq!(selected(&facts, Some("English · AC-3 5.1"), true), 1);
+        assert_eq!(selected(&facts, Some("Italian · AC-3 5.1"), false), 0);
+        assert_eq!(SourceFacts::from_container(&facts, None).watch_audio_tracks()[2].label, "Japanese · Opus 5.1");
+        facts.audio_tracks.pop();
+        assert_eq!(selected(&facts, None, true), 1);
+        facts.audio_tracks[1].is_commentary = true;
+        assert_eq!(selected(&facts, Some("English · AC-3 5.1"), true), 0);
+        facts.audio_tracks[0].is_commentary = true;
+        assert_eq!(selected(&facts, None, false), 0, "a commentary-only print still has audio");
+    }
+
+    #[test]
+    fn matching_tv_language_uses_codec_channels_default_and_track_order() {
+        let mut facts = ContainerFacts {
+            audio_tracks: vec![
+                audio_track(Some("en-US"), AudioCodec::Aac, 2, true),
+                audio_track(Some("eng"), AudioCodec::Ac3, 2, false),
+                audio_track(Some("en"), AudioCodec::Ac3, 6, false),
+                audio_track(Some("en"), AudioCodec::Ac3, 6, false),
+                audio_track(Some("en"), AudioCodec::Ac3, 6, true),
+            ],
+            ..Default::default()
+        };
+        let selected = |facts: &ContainerFacts, label| {
+            SourceFacts::from_container_with_hints(facts, None, Some(label), false).main_audio.unwrap().index
+        };
+        assert_eq!(selected(&facts, "English · AC-3 5.1"), 4);
+        assert_eq!(selected(&facts, "eng · AC-3 2.0"), 1);
+        assert_eq!(selected(&facts, "English · AAC Stereo"), 0);
+        facts.audio_tracks[4].is_default = false;
+        assert_eq!(selected(&facts, "English · AC-3 5.1"), 2);
+    }
+
+    #[test]
+    fn audio_catalog_uses_ffmpeg_ordinals_and_viewer_labels() {
+        let mut commentary = audio_track(Some("eng"), AudioCodec::Ac3, 6, true);
+        commentary.stream_index = Some(0);
+        commentary.is_commentary = true;
+        let mut italian = audio_track(Some("ita"), AudioCodec::Ac3, 6, false);
+        italian.stream_index = Some(5);
+        let facts = ContainerFacts {
+            audio_tracks: vec![commentary, audio_track(None, AudioCodec::Aac, 2, false), italian],
+            ..Default::default()
+        };
+        let tracks = SourceFacts::from_container(&facts, None).watch_audio_tracks();
+        assert_eq!(tracks.iter().map(|t| t.index).collect::<Vec<_>>(), [0, 1, 5]);
+        assert_eq!(
+            tracks.iter().map(|t| t.label.as_str()).collect::<Vec<_>>(),
+            ["English · Commentary", "Track 2 · AAC Stereo", "Italian · AC-3 5.1"]
+        );
+        assert_eq!(tracks[0].lang.as_deref(), Some("en"));
+        assert_eq!(tracks[2].codec.as_deref(), Some("ac3"));
     }
 }

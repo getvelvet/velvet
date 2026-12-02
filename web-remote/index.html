@@ -175,6 +175,72 @@
           <button type="button" class="icon-button quiet watch-fullscreen" id="watch-fullscreen" aria-label="Full screen" hidden>
             <svg class="icon"><use href="#i-expand" id="watch-fullscreen-icon"/></svg>
           </button>
+
+          <!-- Full screen only: a tap on the picture reveals these, and they fade while it plays. -->
+          <div class="watch-fs-overlay" id="watch-fs-overlay" aria-hidden="true" inert>
+            <div class="watch-fs-top">
+              <div class="watch-fs-titles">
+                <p class="watch-fs-title" id="watch-fs-title"></p>
+                <p class="watch-fs-subtitle" id="watch-fs-subtitle"></p>
+              </div>
+              <button type="button" class="watch-fs-button watch-fs-exit" id="watch-fs-exit" aria-label="Exit full screen">
+                <svg class="icon"><use href="#i-shrink"/></svg>
+              </button>
+            </div>
+            <div class="watch-fs-center">
+              <button type="button" class="watch-fs-button watch-fs-skip" id="watch-fs-back" aria-label="Back 15 seconds">−15</button>
+              <button type="button" class="watch-fs-button watch-fs-play" id="watch-fs-play" aria-label="Play">
+                <svg class="icon"><use href="#i-play" id="watch-fs-play-icon"/></svg>
+              </button>
+              <button type="button" class="watch-fs-button watch-fs-skip" id="watch-fs-forward" aria-label="Forward 15 seconds">+15</button>
+            </div>
+            <div class="watch-fs-bottom">
+              <input type="range" class="scrub watch-fs-scrub" id="watch-fs-scrub" min="0" max="1" step="1" value="0" aria-label="Playback position">
+              <div class="watch-fs-row">
+                <p class="watch-fs-times"><span id="watch-fs-pos">0:00</span><span class="watch-fs-sep" aria-hidden="true"> / </span><span id="watch-fs-dur">0:00</span></p>
+                <button type="button" class="watch-fs-chip" id="watch-fs-subs" aria-haspopup="dialog" aria-controls="watch-subs-sheet">
+                  <svg class="icon"><use href="#i-subs"/></svg><span>Subtitles</span>
+                </button>
+                <button type="button" class="watch-fs-chip" id="watch-fs-audio" aria-haspopup="dialog" aria-controls="watch-audio-sheet">
+                  <svg class="icon"><use href="#i-audio"/></svg><span>Audio</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- The pickers live inside the stage so they open over it in full screen too. -->
+          <dialog class="sheet watch-sheet watch-audio-sheet" id="watch-audio-sheet" aria-labelledby="watch-audio-heading">
+            <div class="sheet-head">
+              <h2 id="watch-audio-heading">Audio</h2>
+              <button type="button" class="icon-button" data-close aria-label="Close audio"><svg class="icon"><use href="#i-close"/></svg></button>
+            </div>
+            <div class="sheet-body">
+              <section class="watch-sheet-section" id="watch-audio-tracks-section" aria-labelledby="watch-audio-tracks-heading">
+                <h3 class="watch-sheet-label" id="watch-audio-tracks-heading">Audio tracks</h3>
+                <div class="watch-option-list" id="watch-audio-tracks" role="radiogroup" aria-labelledby="watch-audio-tracks-heading"></div>
+              </section>
+              <section class="watch-sheet-section" id="watch-night-section" aria-label="Late-night audio">
+                <button type="button" class="watch-night" id="watch-night" role="switch" aria-checked="false" aria-labelledby="watch-night-label" aria-describedby="watch-night-detail">
+                  <span class="watch-night-copy">
+                    <span class="watch-night-title" id="watch-night-label">Late-night audio</span>
+                    <span class="watch-night-detail" id="watch-night-detail">Softens explosions and boosts voices for headphones or a sleeping house</span>
+                  </span>
+                  <span class="watch-switch" aria-hidden="true"></span>
+                </button>
+              </section>
+              <p class="audience-note" id="watch-audio-note" hidden></p>
+            </div>
+          </dialog>
+
+          <dialog class="sheet watch-sheet watch-subs-sheet" id="watch-subs-sheet" aria-labelledby="watch-subs-heading">
+            <div class="sheet-head">
+              <h2 id="watch-subs-heading">Subtitles</h2>
+              <button type="button" class="icon-button" data-close aria-label="Close subtitles"><svg class="icon"><use href="#i-close"/></svg></button>
+            </div>
+            <div class="sheet-body">
+              <div class="watch-option-list" id="watch-subs-list" role="radiogroup" aria-labelledby="watch-subs-heading"></div>
+            </div>
+          </dialog>
         </div>
         <div class="watch-body">
           <div class="now-head watch-head">
@@ -203,11 +269,11 @@
             <button type="button" class="chip-button" id="watch-sleep" aria-label="Sleep timer: off">
               <svg class="icon"><use href="#i-moon"/></svg><span>Sleep</span><span class="chip-value" id="watch-sleep-value">Off</span>
             </button>
-            <button type="button" class="chip-button" id="watch-subs" aria-label="Subtitles: off">
+            <button type="button" class="chip-button" id="watch-subs" aria-label="Subtitles: off" aria-haspopup="dialog" aria-controls="watch-subs-sheet">
               <svg class="icon"><use href="#i-subs"/></svg><span>Subs</span><span class="chip-value" id="watch-subs-value">Off</span>
             </button>
-            <button type="button" class="chip-button" id="watch-audio" aria-label="Audio: original">
-              <svg class="icon"><use href="#i-audio"/></svg><span>Audio</span><span class="chip-value" id="watch-audio-value">Original</span>
+            <button type="button" class="chip-button" id="watch-audio" aria-label="Audio: standard" aria-haspopup="dialog" aria-controls="watch-audio-sheet">
+              <svg class="icon"><use href="#i-audio"/></svg><span>Audio</span><span class="chip-value" id="watch-audio-value">Standard</span>
             </button>
             <button type="button" class="chip-button" id="watch-rotate" aria-label="Rotate the picture: off">
               <svg class="icon"><use href="#i-rotate"/></svg><span>Rotate</span><span class="chip-value" id="watch-rotate-value">Off</span>
@@ -377,14 +443,22 @@
       <button type="button" class="btn-play" id="title-play">
         <svg class="icon"><use href="#i-play"/></svg><span class="btn-label btn-play-label" id="title-play-label">Play on TV</span>
       </button>
-      <button type="button" class="btn-secondary title-sources" id="title-sources">
-        <svg class="icon"><use href="#i-sources"/></svg><span>Choose Source</span>
-      </button>
+      <div class="title-actions">
+        <button type="button" class="btn-secondary title-sources" id="title-sources">
+          <svg class="icon"><use href="#i-sources"/></svg><span>Choose Source</span>
+        </button>
+        <button type="button" class="btn-secondary title-watched" id="title-watched" data-watched="false" hidden>
+          <svg class="icon"><use href="#i-check"/></svg><span id="title-watched-label">Mark watched</span>
+        </button>
+      </div>
       <p class="title-hint no-tv-hint" id="title-play-hint" hidden></p>
       <div class="conn-chips" id="title-connections" role="group" aria-label="Connections" hidden></div>
 
       <section class="episodes" id="title-episodes" aria-labelledby="episodes-heading" hidden>
-        <h3 class="rail-heading" id="episodes-heading">Episodes</h3>
+        <div class="episodes-head">
+          <h3 class="rail-heading" id="episodes-heading">Episodes</h3>
+          <button type="button" class="text-button season-watched" id="season-watched" data-watched="false" hidden>Mark season watched</button>
+        </div>
         <div class="chips season-pills" id="season-pills" role="radiogroup" aria-label="Season"></div>
         <p class="search-status" id="episodes-status" role="status"></p>
         <button type="button" class="text-button" id="episodes-retry" hidden>Try again</button>

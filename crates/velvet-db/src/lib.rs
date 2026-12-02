@@ -694,6 +694,269 @@ impl VelvetDb {
         }
     }
 
+    /// Most recent history-removal cutoff for `media_id`'s title, if any.
+    pub fn history_tombstone(&self, media_id: &str) -> Option<DateTime<Utc>> {
+        let key = canonical_history_key(media_id);
+        read(&self.cache.tombstones).get(&key).copied()
+    }
+
+    /// Every stored progress row of `media_id`'s title across its spellings
+    /// (`series:` / `anime:` / `tv:` aliases), as stored (not normalized).
+    pub fn title_watch_progress(&self, media_id: &str) -> Vec<WatchProgress> {
+        let map = read(&self.cache.progress);
+        title_spellings(media_id).iter().filter_map(|s| map.get(s)).flatten().cloned().collect()
+    }
+
+    /// Every stored progress row covering a work across its native spellings
+    /// (`work:`, `al:`, `mal:`) plus confirmed TMDb crosswalk spans (mapped to
+    /// `season = 1, episode = unit`).
+    pub async fn work_unit_progress_coords(
+        &self,
+        media_id: &str,
+        work_id: Option<i64>,
+    ) -> Result<Vec<(Option<u16>, Option<u16>)>> {
+        let mut coords: HashSet<(Option<u16>, Option<u16>)> = self
+            .title_watch_progress(media_id)
+            .into_iter()
+            .map(|r| (r.season, r.episode))
+            .collect();
+        let resolved_work = work_id.filter(|&w| w > 0).or_else(|| self.native_work_for_key(media_id));
+        if let Some(wid) = resolved_work {
+            let mut spellings = HashSet::new();
+            spellings.insert(format!("work:{wid}"));
+            let aliases = self.get_aliases_for_work(wid).await?;
+            for alias in &aliases {
+                if alias.state != velvet_proto::works::AliasState::Confirmed {
+                    continue;
+                }
+                match alias.namespace.as_str() {
+                    "anilist" => {
+                        spellings.insert(format!("al:{}", alias.external_id));
+                    }
+                    "mal" => {
+                        spellings.insert(format!("mal:{}", alias.external_id));
+                    }
+                    "tmdb" if alias.entity_kind == "movie" => {
+                        spellings.insert(format!("movie:{}", alias.external_id));
+                    }
+                    _ => {}
+                }
+            }
+            {
+                let map = read(&self.cache.progress);
+                for spelling in &spellings {
+                    for row in map.get(spelling).into_iter().flatten() {
+                        coords.insert((row.season, row.episode));
+                    }
+                }
+            }
+            if let Ok(overlay) = self.legacy_overlay(&[wid]).await
+                && let Some(units) = overlay.get(&wid)
+            {
+                for &unit in units.keys() {
+                    if let Ok(ep) = u16::try_from(unit) {
+                        coords.insert((Some(1), Some(ep)));
+                    }
+                }
+            }
+        }
+        let mut out: Vec<_> = coords.into_iter().collect();
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// Delete the progress rows of `units` (`(season, episode)`, `(None, None)`
+    /// for a movie) under every spelling of `media_id`'s title, returning the
+    /// rows removed. Unlike [`Self::remove_history`] this writes no tombstone
+    /// and no undo snapshot: an "unmark watched" never blocks a later play or
+    /// mark. The receipt projection of every affected title is rebuilt in the
+    /// same transaction from the rows that survive, so work-native views (anime
+    /// units, Up Next) drop the deleted units too.
+    pub async fn delete_watch_progress_units(
+        &self,
+        media_id: &str,
+        units: &[(Option<u16>, Option<u16>)],
+    ) -> Result<Vec<WatchProgress>> {
+        self.delete_watch_progress_units_for_work(media_id, None, units).await
+    }
+
+    /// Same as [`Self::delete_watch_progress_units`], additionally resolving
+    /// confirmed work aliases (`work:`, `al:`, `mal:`, `movie:`) and confirmed
+    /// TMDb TV crosswalk coordinates so an unmark clears every identity storing
+    /// the same unit.
+    pub async fn delete_watch_progress_units_for_work(
+        &self,
+        media_id: &str,
+        work_id: Option<i64>,
+        units: &[(Option<u16>, Option<u16>)],
+    ) -> Result<Vec<WatchProgress>> {
+        if units.is_empty() {
+            return Ok(Vec::new());
+        }
+        type UnitCoord = (Option<u16>, Option<u16>);
+        let targets: HashSet<UnitCoord> = units.iter().copied().collect();
+        let mut targets_by_spelling: HashMap<String, HashSet<UnitCoord>> = HashMap::new();
+        for spelling in title_spellings(media_id) {
+            targets_by_spelling.entry(spelling).or_default().extend(targets.iter().copied());
+        }
+
+        // Resolve confirmed aliases + TMDb crosswalk coordinates for native works.
+        let resolved_work = work_id.filter(|&w| w > 0).or_else(|| self.native_work_for_key(media_id));
+        if let Some(wid) = resolved_work {
+            targets_by_spelling
+                .entry(format!("work:{wid}"))
+                .or_default()
+                .extend(targets.iter().copied());
+            let aliases = self.get_aliases_for_work(wid).await?;
+            for alias in aliases
+                .into_iter()
+                .filter(|a| a.state == velvet_proto::works::AliasState::Confirmed)
+            {
+                match alias.namespace.as_str() {
+                    "anilist" => {
+                        targets_by_spelling
+                            .entry(format!("al:{}", alias.external_id))
+                            .or_default()
+                            .extend(targets.iter().copied());
+                    }
+                    "mal" => {
+                        targets_by_spelling
+                            .entry(format!("mal:{}", alias.external_id))
+                            .or_default()
+                            .extend(targets.iter().copied());
+                    }
+                    "tmdb" if alias.entity_kind == "movie" && targets.contains(&(None, None)) => {
+                        targets_by_spelling
+                            .entry(format!("movie:{}", alias.external_id))
+                            .or_default()
+                            .insert((None, None));
+                    }
+                    "tmdb" if alias.entity_kind == "tv" && alias.provenance == "crosswalk" => {
+                        let Ok(tmdb) = alias.external_id.parse::<u64>() else { continue };
+                        let legacy_spellings = title_spellings(&format!("series:{tmdb}"));
+                        let map = read(&self.cache.progress);
+                        for spelling in legacy_spellings {
+                            for row in map.get(&spelling).into_iter().flatten() {
+                                let (Some(season), Some(episode)) = (row.season, row.episode) else { continue };
+                                let Some(unit) = crosswalk_span_unit(alias.span.as_ref(), season, episode) else { continue };
+                                let Ok(unit_ep) = u16::try_from(unit) else { continue };
+                                if targets.contains(&(Some(1), Some(unit_ep))) {
+                                    targets_by_spelling
+                                        .entry(spelling.clone())
+                                        .or_default()
+                                        .insert((Some(season), Some(episode)));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let conn = self.lock_conn().await?;
+        // Group spellings by their canonical history key so each touched title
+        // clears and re-projects all of its own survivors together.
+        let mut spellings_by_title: HashMap<String, Vec<String>> = HashMap::new();
+        for spelling in targets_by_spelling.keys() {
+            let tk = canonical_history_key(spelling);
+            let entry = spellings_by_title.entry(tk).or_default();
+            for s in title_spellings(spelling) {
+                if !entry.contains(&s) {
+                    entry.push(s);
+                }
+            }
+        }
+
+        let (deleted, affected_titles) = {
+            let map = read(&self.cache.progress);
+            let mut deleted = Vec::new();
+            let mut affected: Vec<(String, Vec<String>, Vec<WatchProgress>)> = Vec::new();
+            for (tk, spellings) in spellings_by_title {
+                let mut title_deleted = false;
+                let mut title_survivors = Vec::new();
+                for spelling in &spellings {
+                    let spelling_targets = targets_by_spelling.get(spelling);
+                    for row in map.get(spelling).into_iter().flatten() {
+                        if spelling_targets.is_some_and(|t| t.contains(&(row.season, row.episode))) {
+                            deleted.push(row.clone());
+                            title_deleted = true;
+                        } else {
+                            title_survivors.push(row.clone());
+                        }
+                    }
+                }
+                if title_deleted {
+                    affected.push((tk, spellings, title_survivors));
+                }
+            }
+            (deleted, affected)
+        };
+        if deleted.is_empty() {
+            return Ok(deleted);
+        }
+        conn.execute("BEGIN IMMEDIATE", ())
+            .await
+            .context("failed to begin watch progress delete transaction")?;
+        let mut bridge = works::LegacyBridge::new();
+        let result: Result<()> = async {
+            for row in &deleted {
+                conn.prepare_cached(
+                    "DELETE FROM watch_progress WHERE media_id = ?1 AND season = ?2 AND episode = ?3",
+                )
+                .await
+                .context("failed to prepare watch progress delete")?
+                .execute((
+                    row.media_id.clone(),
+                    row.season.map_or(-1, i64::from),
+                    row.episode.map_or(-1, i64::from),
+                ))
+                .await
+                .context("failed to delete watch progress row")?;
+            }
+            // Projection: clear every affected title's projected receipts, then
+            // re-project every surviving row of its spellings. No tombstone is
+            // written.
+            let now = Utc::now();
+            for (tk, spellings, survivors) in &affected_titles {
+                bridge.note_cleared(tk, spellings, now);
+                for row in survivors {
+                    bridge.note_written(row);
+                }
+            }
+            bridge.flush(&conn, &self.cache).await?;
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                self.commit_and_publish(
+                    &conn,
+                    "failed to commit watch progress delete transaction",
+                    || {
+                        let mut map = write(&self.cache.progress);
+                        for row in &deleted {
+                            if let Some(rows) = map.get_mut(&row.media_id) {
+                                rows.retain(|r| !(r.season == row.season && r.episode == row.episode));
+                                if rows.is_empty() {
+                                    map.remove(&row.media_id);
+                                }
+                            }
+                        }
+                        drop(map);
+                        bridge.publish(&self.cache);
+                    },
+                )
+                .await?;
+                Ok(deleted)
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(err)
+            }
+        }
+    }
+
     pub async fn watch_progress(
         &self,
         media_id: &str,
@@ -2878,6 +3141,17 @@ pub fn progress_alias_ids(media_id: &str) -> Vec<String> {
     } else {
         vec![media_id.to_string()]
     }
+}
+
+/// Every `watch_progress.media_id` spelling of a title, including the
+/// canonical `show:<id>` key the receipt projection also knows.
+fn title_spellings(media_id: &str) -> Vec<String> {
+    let title_key = canonical_history_key(media_id);
+    let mut spellings = progress_alias_ids(media_id);
+    if title_key.starts_with("show:") && !spellings.contains(&title_key) {
+        spellings.push(title_key);
+    }
+    spellings
 }
 
 fn progress_recency_cmp(a: &WatchProgress, b: &WatchProgress) -> std::cmp::Ordering {
@@ -5454,6 +5728,71 @@ mod tests {
             .unwrap();
         let cw = db.continue_watching_items().await.unwrap();
         assert!(cw.iter().any(|i| i.id.ends_with(":900")));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn deleting_watch_progress_units_spans_aliases_rebuilds_projection_and_never_tombstones() {
+        let (db, path) = test_db("delete-units").await;
+        let at = |m: u32| Utc.with_ymd_and_hms(2026, 11, 1, 20, m, 0).unwrap();
+        let ep = |media_id: &str, e: u16, m: u32| WatchProgress {
+            media_id: media_id.into(),
+            kind: MediaKind::Series,
+            title: "Show".into(),
+            season: Some(1),
+            episode: Some(e),
+            position_secs: 1.0,
+            duration_secs: Some(1.0),
+            percent: 100.0,
+            watched: true,
+            last_played: at(m),
+        };
+        for row in [ep("series:7", 1, 1), ep("series:7", 2, 2), ep("anime:7", 3, 3)] {
+            assert_eq!(db.upsert_watch_progress(&row).await.unwrap(), 1);
+        }
+        let work = db.resolve_legacy_media_id("series:7").await.unwrap().unwrap();
+        let projected = |db: VelvetDb| async move {
+            let mut units: Vec<u32> = db
+                .watch_receipts_for_work(HOUSEHOLD_VIEWER, work)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| r.unit_start)
+                .collect();
+            units.sort_unstable();
+            units
+        };
+        assert_eq!(projected(db.clone()).await, [1, 2, 3]);
+
+        // E1 (series:) and E3 (anime: spelling) go; E2 stays everywhere.
+        let deleted = db
+            .delete_watch_progress_units("series:7", &[(Some(1), Some(1)), (Some(1), Some(3)), (Some(1), Some(9))])
+            .await
+            .unwrap();
+        let mut gone: Vec<(String, Option<u16>)> = deleted.iter().map(|r| (r.media_id.clone(), r.episode)).collect();
+        gone.sort();
+        assert_eq!(gone, [("anime:7".to_string(), Some(3)), ("series:7".to_string(), Some(1))]);
+        let left: Vec<Option<u16>> = db.series_watch_progress(7).await.unwrap().iter().map(|r| r.episode).collect();
+        assert_eq!(left, [Some(2)]);
+        assert_eq!(projected(db.clone()).await, [2]);
+        assert!(db.watch_progress("anime:7", Some(1), Some(3)).await.unwrap().is_none());
+        // Nothing left to delete is a no-op.
+        assert!(db.delete_watch_progress_units("tv:7", &[(Some(1), Some(1))]).await.unwrap().is_empty());
+
+        // No tombstone: an older report for a deleted unit still lands.
+        assert_eq!(db.upsert_watch_progress(&ep("series:7", 1, 0)).await.unwrap(), 1);
+        assert_eq!(projected(db.clone()).await, [1, 2]);
+
+        // A movie row is `(None, None)`; the delete is durable across a reopen.
+        let movie = sample_progress(100.0, true);
+        db.upsert_watch_progress(&movie).await.unwrap();
+        assert_eq!(db.delete_watch_progress_units(&movie.media_id, &[(None, None)]).await.unwrap().len(), 1);
+        drop(db);
+        let reopened = VelvetDb::open(&path).await.unwrap();
+        assert!(reopened.watch_progress(&movie.media_id, None, None).await.unwrap().is_none());
+        let left: Vec<Option<u16>> =
+            reopened.series_watch_progress(7).await.unwrap().iter().map(|r| r.episode).collect();
+        assert_eq!(left, [Some(1), Some(2)]);
         let _ = std::fs::remove_file(path);
     }
 }

@@ -119,7 +119,7 @@ test "Detail strip: Down from the bottom row or Right from the right column focu
     try openFilmDetail(&app);
     try t.expectEqual(@as(usize, 5), app.detailConnections().len);
 
-    // Play / Choose Source / Trailer: Down, Down lands on the strip from the bottom row.
+    // Play / Choose Source / Trailer / Mark Watched: Down, Down lands on the strip from the bottom row.
     app.onDpad(.down);
     try t.expectEqual(@as(usize, 2), app.detail_action_idx);
     app.onDpad(.down);
@@ -140,14 +140,17 @@ test "Detail strip: Down from the bottom row or Right from the right column focu
     app.onDpad(.up);
     try t.expectEqual(@as(usize, 1), app.detail_action_idx);
 
-    // Right from a lone button on an odd last row (Trailer) steps onto the strip too.
+    // Right from Trailer lands on Mark Watched; Right again (right column) steps onto the strip.
     app.detail_action_idx = 2;
+    app.onDpad(.right);
+    try t.expectEqual(types.FocusZone.detail_actions, app.focus_zone);
+    try t.expectEqual(@as(usize, 3), app.detail_action_idx);
     app.onDpad(.right);
     try t.expectEqual(types.FocusZone.detail_connections, app.focus_zone);
     try t.expectEqual(@as(usize, 0), app.detail_conn_idx);
     app.onDpad(.up);
     try t.expectEqual(types.FocusZone.detail_actions, app.focus_zone);
-    try t.expectEqual(@as(usize, 2), app.detail_action_idx);
+    try t.expectEqual(@as(usize, 3), app.detail_action_idx);
 
     // A late answer for another title is ignored; an empty one sends focus home.
     try app.setConnectionsJson("{\"media_id\":\"movie:1\",\"connections\":[]}");

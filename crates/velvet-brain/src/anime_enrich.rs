@@ -289,7 +289,7 @@ pub(crate) async fn enrich_units(state: &Arc<BrainState>, work: &WorkRecord, uni
                 Err(err) => tracing::debug!(tmdb_id, season, error = %err, "tmdb season for anime units unavailable"),
             }
         }
-        for (unit, coord) in units.iter_mut().zip(coords) {
+        for (unit, coord) in units.iter_mut().zip(coords.iter().copied()) {
             let Some(ep) = coord.and_then(|c| episodes.get(&c)) else { continue };
             apply_tmdb_episode_fields(unit, ep);
             if unit.still_path.is_none()
@@ -302,6 +302,16 @@ pub(crate) async fn enrich_units(state: &Arc<BrainState>, work: &WorkRecord, uni
                 }
             }
         }
+        // Units TMDb left unrated: cached Trakt ratings (zero-lag, warms in the background).
+        crate::trakt_ratings::backfill(
+            state,
+            tmdb_id,
+            units.iter_mut().zip(coords).filter_map(|(unit, coord)| {
+                let (season, episode) = coord?;
+                Some(((season, u16::try_from(episode).ok()?), &mut unit.rating))
+            }),
+        )
+        .await;
     }
 
     // 2. AniList streamingEpisodes for whatever is still bare.

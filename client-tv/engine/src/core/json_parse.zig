@@ -223,6 +223,10 @@ pub fn parseHistoryAction(allocator: std.mem.Allocator, json_bytes: []const u8) 
         .removed_rows = if (getU64(root, "removed_rows")) |n| @intCast(@min(n, std.math.maxInt(u32))) else 0,
         .restored_rows = if (getU64(root, "restored_rows")) |n| @intCast(@min(n, std.math.maxInt(u32))) else 0,
         .latest_progress = parseProgress(root.get("latest_progress")),
+        .watched = getBool(root, "watched"),
+        .scope = if (getStr(root, "scope")) |sc| (types.MarkWatchedScope.fromStr(sc) orelse .title) else .title,
+        .season = if (getU64(root, "season")) |n| std.math.cast(u16, n) else null,
+        .episode = if (getU64(root, "episode")) |n| std.math.cast(u16, n) else null,
     };
 }
 

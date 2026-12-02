@@ -451,3 +451,320 @@ test "Episode ratings: anime work units (shell-adapted) carry scores into the ep
     try t.expectApproxEqAbs(@as(f32, 7.9), q.episodes[0].rating.?, 0.001);
     try t.expect(q.episodes[1].rating == null);
 }
+
+// =============================================================================
+// Mark Watched / Unwatched (Detail, Seasons & Episodes) — Brain `POST /api/v1/watched`
+// =============================================================================
+
+/// Pops until the next `mark_watched` command; it must equal `want` exactly.
+fn expectMarkCmd(app: *state.AppState, want: []const u8) !void {
+    while (app.popCommand()) |cmd| {
+        defer app.allocator.free(cmd);
+        if (std.mem.indexOf(u8, cmd, "\"cmd\":\"mark_watched\"") == null) continue;
+        try t.expectEqualStrings(want, cmd);
+        return;
+    }
+    std.debug.print("expected {s}, queue empty\n", .{want});
+    return error.ExpectedCommand;
+}
+
+const MARK_HOME_JSON =
+    \\{"rails":[{"id":"trending_movies","section":"movies","title":"Trending","card_style":"poster","items":[
+    \\ {"id":"movie:693134","ids":{"tmdb":693134},"kind":"movie","title":"Dune: Part Two","overview":"","runtime_mins":166,
+    \\  "progress":{"percent":30.0,"position_secs":2988.0,"duration_secs":9960.0,"watched":false}},
+    \\ {"id":"movie:1","kind":"movie","title":"Other","overview":""}
+    \\]}]}
+;
+
+fn openDuneDetail(app: *state.AppState) !void {
+    try app.setHomeJson(MARK_HOME_JSON);
+    var item = try app.home.?.rails[0].items[0].clone(t.allocator);
+    defer item.deinit(t.allocator);
+    app.openDetail(&item);
+    drain(app);
+}
+
+fn focusDetail(app: *state.AppState, act: types.DetailAction) !void {
+    var abuf: [6]types.DetailAction = undefined;
+    const acts = app.detailActions(&abuf);
+    for (acts, 0..) |a, i| {
+        if (a == act) {
+            app.detail_action_idx = i;
+            return;
+        }
+    }
+    return error.ActionMissing;
+}
+
+test "Mark watched: Movie Detail emits the title mark, flips progress at once and mirrors cached cards" {
+    var app = state.AppState.init(t.allocator);
+    defer app.deinit();
+    try openDuneDetail(&app);
+
+    var abuf: [6]types.DetailAction = undefined;
+    const acts = app.detailActions(&abuf);
+    // Play · Choose Source · From Beginning · Mark Watched · Remove (no trailer key, but a TMDb id → Trailer).
+    try t.expectEqual(types.DetailAction.mark_watched, acts[acts.len - 2]);
+    try t.expectEqual(types.DetailAction.remove_history, acts[acts.len - 1]);
+
+    try focusDetail(&app, .mark_watched);
+    app.onDpad(.select);
+    try expectMarkCmd(&app,
+        \\{"cmd":"mark_watched","media_id":"movie:693134","kind":"movie","title":"Dune: Part Two","scope":"title","watched":true}
+    );
+    const d = &app.detail_item.?;
+    try t.expect(d.isWatched());
+    try approx(100.0, d.progress.?.percent);
+    try t.expect(!d.hasResume());
+    // The Home card's badge follows without a network round trip; other cards are untouched.
+    try t.expect(app.home.?.rails[0].items[0].isWatched());
+    try t.expect(app.home.?.rails[0].items[1].progress == null);
+    // `From Beginning` left the grid: OK is still on Mark Watched (now `Mark Unwatched`).
+    const after = app.detailActions(&abuf);
+    try t.expectEqual(types.DetailAction.mark_watched, after[app.detail_action_idx]);
+    for (after) |a| try t.expect(a != .play_from_beginning);
+
+    // OK again unmarks: progress clears everywhere.
+    app.onDpad(.select);
+    try expectMarkCmd(&app,
+        \\{"cmd":"mark_watched","media_id":"movie:693134","kind":"movie","title":"Dune: Part Two","scope":"title","watched":false}
+    );
+    try t.expect(app.detail_item.?.progress == null);
+    try t.expect(!app.home.?.rails[0].items[0].isWatched());
+    const cleared = app.detailActions(&abuf);
+    try t.expectEqual(types.DetailAction.mark_watched, cleared[app.detail_action_idx]);
+    try t.expect(cleared[cleared.len - 1] != .remove_history);
+
+    // A shell OK verdict keeps the mark; episodic items never get the movie button.
+    try app.setHistoryActionJson("{\"action\":\"mark_watched\",\"ok\":true,\"media_id\":\"movie:693134\",\"scope\":\"title\",\"watched\":false}");
+    try t.expect(app.detail_item.?.progress == null);
+    try t.expect(!app.mark_undo.active);
+}
+
+test "Mark watched: a failed title mark rolls Detail and the cached cards back to the exact prior progress" {
+    var app = state.AppState.init(t.allocator);
+    defer app.deinit();
+    try openDuneDetail(&app);
+    try focusDetail(&app, .mark_watched);
+    app.onDpad(.select);
+    drain(&app);
+    try t.expect(app.detail_item.?.isWatched());
+
+    // A verdict for some other title is ignored.
+    try app.setHistoryActionJson("{\"action\":\"mark_watched\",\"ok\":false,\"media_id\":\"movie:1\",\"scope\":\"title\",\"watched\":true}");
+    try t.expect(app.detail_item.?.isWatched());
+
+    try app.setHistoryActionJson("{\"action\":\"mark_watched\",\"ok\":false,\"media_id\":\"movie:693134\",\"scope\":\"title\",\"watched\":true}");
+    const d = &app.detail_item.?;
+    try t.expect(!d.isWatched());
+    try t.expect(d.hasResume());
+    try approx(30.0, d.progress.?.percent);
+    try t.expect(app.home.?.rails[0].items[0].hasResume());
+    var abuf: [6]types.DetailAction = undefined;
+    const acts = app.detailActions(&abuf);
+    try t.expectEqual(types.DetailAction.mark_watched, acts[app.detail_action_idx]);
+}
+
+const MARK_SERIES_JSON =
+    \\{"item":{"id":"series:777","ids":{"tmdb":777},"kind":"series","title":"Severance","overview":""},
+    \\ "seasons":[
+    \\  {"season_number":1,"name":"Season 1","overview":"","episode_count":4,"poster_path":null,"watched_count":1,"in_progress_episode":2},
+    \\  {"season_number":2,"name":"Season 2","overview":"","episode_count":2,"poster_path":null,"watched_count":0,"in_progress_episode":null}
+    \\ ],
+    \\ "active_season":1,
+    \\ "episodes":[
+    \\  {"season":1,"episode":1,"title":"Good News About Hell","overview":"","air_date":"2022-02-18","runtime_mins":57,"progress":{"percent":100.0,"watched":true}},
+    \\  {"season":1,"episode":2,"title":"Half Loop","overview":"","air_date":"2022-02-18","runtime_mins":53,"progress":{"percent":40.0,"position_secs":1272.0,"watched":false}},
+    \\  {"season":1,"episode":3,"title":"In Perpetuity","overview":"","air_date":null,"runtime_mins":49,"progress":null},
+    \\  {"season":1,"episode":4,"title":"The You You Are","overview":"","air_date":"2099-01-01","runtime_mins":51,"progress":null}
+    \\ ],
+    \\ "next_up":null}
+;
+
+fn openSeverance(app: *state.AppState) !void {
+    var item = types.MediaItem{
+        .id = @constCast("series:777"),
+        .ids = .{ .tmdb = 777 },
+        .kind = .series,
+        .title = @constCast("Severance"),
+        .overview = @constCast(""),
+    };
+    app.openSeries(&item, .browse);
+    try app.setSeriesJson(MARK_SERIES_JSON);
+    drain(app);
+}
+
+test "Mark watched: Right on an episode row focuses its chip, OK toggles it, Long-OK still opens Sources" {
+    var app = state.AppState.init(t.allocator);
+    defer app.deinit();
+    try openSeverance(&app);
+    try t.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
+    try t.expectEqual(types.SeriesEpisodeFocus.row, app.series_ep_focus);
+    // Up Next pick: E2 is in progress.
+    try t.expectEqual(@as(usize, 1), app.episode_idx);
+
+    // Long-OK on the row keeps opening the Source Picker for that episode (no mark emitted).
+    app.onDpad(.long_select);
+    try t.expect(app.source_picker.open);
+    try expectNoCmd(&app, "mark_watched");
+    app.onDpad(.back);
+    try t.expect(!app.source_picker.open);
+    try t.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
+    drain(&app);
+
+    // Right → chip; OK marks E2 (in progress) watched at once.
+    app.onDpad(.right);
+    try t.expectEqual(types.SeriesEpisodeFocus.mark_episode, app.series_ep_focus);
+    app.onDpad(.select);
+    try expectMarkCmd(&app,
+        \\{"cmd":"mark_watched","media_id":"series:777","kind":"series","title":"Severance","scope":"episode","watched":true,"season":1,"episode":2}
+    );
+    try t.expect(app.series.episodes[1].isWatched());
+    try t.expect(!app.series.episodes[1].inProgress());
+    try t.expectEqual(@as(u16, 2), app.series.seasons[0].watched_count);
+
+    // Long-OK from the chip is still Sources, never a mark.
+    app.onDpad(.long_select);
+    try t.expect(app.source_picker.open);
+    try expectNoCmd(&app, "mark_watched");
+    app.onDpad(.back);
+    drain(&app);
+
+    // Down walks to E3 on the chip; OK marks it; OK again unmarks it.
+    app.onDpad(.down);
+    try t.expectEqual(@as(usize, 2), app.episode_idx);
+    try t.expectEqual(types.SeriesEpisodeFocus.mark_episode, app.series_ep_focus);
+    app.onDpad(.select);
+    try expectMarkCmd(&app,
+        \\{"cmd":"mark_watched","media_id":"series:777","kind":"series","title":"Severance","scope":"episode","watched":true,"season":1,"episode":3}
+    );
+    try t.expectEqual(@as(u16, 3), app.series.seasons[0].watched_count);
+    app.onDpad(.select);
+    try expectMarkCmd(&app,
+        \\{"cmd":"mark_watched","media_id":"series:777","kind":"series","title":"Severance","scope":"episode","watched":false,"season":1,"episode":3}
+    );
+    try t.expect(app.series.episodes[2].progress == null);
+    try t.expectEqual(@as(u16, 2), app.series.seasons[0].watched_count);
+
+    // A failed unmark restores E3's watched state and the season count.
+    try app.setHistoryActionJson("{\"action\":\"mark_watched\",\"ok\":false,\"media_id\":\"series:777\",\"scope\":\"episode\",\"watched\":false,\"season\":1,\"episode\":3}");
+    try t.expect(app.series.episodes[2].isWatched());
+    try t.expectEqual(@as(u16, 3), app.series.seasons[0].watched_count);
+
+    // Left (or Back) returns to the row, where OK plays again.
+    app.onDpad(.left);
+    try t.expectEqual(types.SeriesEpisodeFocus.row, app.series_ep_focus);
+    try t.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
+    app.onDpad(.left);
+    try t.expectEqual(types.FocusZone.series_seasons, app.focus_zone);
+}
+
+test "Mark watched: Up from the first episode reaches Mark season watched; it completes aired episodes only" {
+    var app = state.AppState.init(t.allocator);
+    defer app.deinit();
+    try openSeverance(&app);
+    try t.expect(app.seasonHasAired());
+    try t.expect(!app.seasonAllAiredWatched());
+
+    app.onDpad(.up); // E2 → E1
+    try t.expectEqual(@as(usize, 0), app.episode_idx);
+    app.onDpad(.up); // E1 → season header chip
+    try t.expectEqual(types.SeriesEpisodeFocus.mark_season, app.series_ep_focus);
+    try t.expectEqual(types.FocusZone.series_episodes, app.focus_zone);
+
+    app.onDpad(.select);
+    try expectMarkCmd(&app,
+        \\{"cmd":"mark_watched","media_id":"series:777","kind":"series","title":"Severance","scope":"season","watched":true,"season":1}
+    );
+    // E1–E3 aired (E3 has no date) and are watched; E4 airs in 2099 and stays untouched.
+    for (app.series.episodes[0..3]) |*e| try t.expect(e.isWatched());
+    try t.expect(app.series.episodes[3].progress == null);
+    try t.expect(app.seasonAllAiredWatched());
+    try t.expectEqual(@as(u16, 3), app.series.seasons[0].watched_count);
+
+    // The shell's re-sync of the same season keeps focus on the chip instead of jumping to Up Next.
+    try app.setSeriesJson(MARK_SERIES_JSON);
+    try t.expectEqual(types.SeriesEpisodeFocus.mark_season, app.series_ep_focus);
+    try t.expectEqual(@as(usize, 0), app.episode_idx);
+    drain(&app);
+
+    // Server state came back (E1 only watched): OK marks again; then a failed verdict rolls it all back.
+    app.onDpad(.select);
+    try expectMarkCmd(&app,
+        \\{"cmd":"mark_watched","media_id":"series:777","kind":"series","title":"Severance","scope":"season","watched":true,"season":1}
+    );
+    try app.setHistoryActionJson("{\"action\":\"mark_watched\",\"ok\":false,\"media_id\":\"series:777\",\"scope\":\"season\",\"watched\":true,\"season\":1}");
+    try t.expect(app.series.episodes[0].isWatched());
+    try t.expect(app.series.episodes[1].inProgress());
+    try t.expect(app.series.episodes[2].progress == null);
+    try t.expectEqual(@as(u16, 1), app.series.seasons[0].watched_count);
+
+    // With every aired episode watched, the same chip unmarks the season.
+    app.onDpad(.select);
+    drain(&app);
+    try t.expect(app.seasonAllAiredWatched());
+    app.onDpad(.select);
+    try expectMarkCmd(&app,
+        \\{"cmd":"mark_watched","media_id":"series:777","kind":"series","title":"Severance","scope":"season","watched":false,"season":1}
+    );
+    for (app.series.episodes) |*e| try t.expect(!e.isWatched());
+    try t.expectEqual(@as(u16, 0), app.series.seasons[0].watched_count);
+
+    // Down returns to the first row; Left from the chip goes to the season stack.
+    app.onDpad(.down);
+    try t.expectEqual(types.SeriesEpisodeFocus.row, app.series_ep_focus);
+    try t.expectEqual(@as(usize, 0), app.episode_idx);
+    app.onDpad(.up);
+    app.onDpad(.left);
+    try t.expectEqual(types.FocusZone.series_seasons, app.focus_zone);
+    try t.expectEqual(types.SeriesEpisodeFocus.row, app.series_ep_focus);
+}
+
+test "Mark watched: an anime franchise spine marks the part season with the work id" {
+    var app = state.AppState.init(t.allocator);
+    defer app.deinit();
+    var item = types.MediaItem{
+        .id = @constCast("al:117"),
+        .kind = .anime,
+        .title = @constCast("Frieren"),
+        .overview = @constCast(""),
+        .work_id = 117,
+    };
+    app.openSeries(&item, .browse);
+    try expectCmd(&app, "\"cmd\":\"load_work\"");
+    try app.setSeriesJson(
+        \\{"item":{"id":"al:117","kind":"anime","title":"Frieren","overview":"","work_id":117},"work_native":true,
+        \\ "seasons":[{"season_number":1,"name":"Part 1","overview":"","episode_count":2,"watched_count":0},
+        \\            {"season_number":2,"name":"Part 2","overview":"","episode_count":2,"watched_count":0}],
+        \\ "active_season":2,
+        \\ "episodes":[{"season":2,"episode":1,"title":"A","overview":"","progress":null},
+        \\             {"season":2,"episode":2,"title":"B","overview":"","progress":null}],
+        \\ "next_up":null}
+    );
+    drain(&app);
+    app.episode_idx = 0;
+    app.onDpad(.up);
+    app.onDpad(.select);
+    try expectMarkCmd(&app,
+        \\{"cmd":"mark_watched","media_id":"al:117","kind":"anime","title":"Frieren","scope":"season","watched":true,"season":2,"work_id":117}
+    );
+    app.onDpad(.down);
+    app.onDpad(.right);
+    app.onDpad(.select);
+    try expectMarkCmd(&app,
+        \\{"cmd":"mark_watched","media_id":"al:117","kind":"anime","title":"Frieren","scope":"episode","watched":false,"season":2,"episode":1,"work_id":117}
+    );
+}
+
+test "Mark watched: history-action payload parses the mark verdict fields" {
+    var p = try json_parse.parseHistoryAction(t.allocator,
+        \\{"action":"mark_watched","ok":false,"media_id":"series:777","scope":"episode","watched":true,"season":1,"episode":4}
+    );
+    defer p.deinit(t.allocator);
+    try t.expectEqual(types.HistoryActionKind.mark_watched, p.action);
+    try t.expect(!p.ok);
+    try t.expect(p.watched);
+    try t.expectEqual(types.MarkWatchedScope.episode, p.scope);
+    try t.expectEqual(@as(?u16, 1), p.season);
+    try t.expectEqual(@as(?u16, 4), p.episode);
+}

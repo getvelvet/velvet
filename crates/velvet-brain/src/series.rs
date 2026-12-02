@@ -818,7 +818,7 @@ async fn load_season_episodes_with_progress(
     spawn_still_prewarm(state, &format!("{tmdb_id}:{season}"), deferred);
     let mut stills = stills.into_iter();
 
-    let episodes = detail
+    let mut episodes: Vec<EpisodeItem> = detail
         .episodes
         .into_iter()
         .map(|ep| {
@@ -827,6 +827,14 @@ async fn load_season_episodes_with_progress(
             build_episode_item(ep, season, stills.next().flatten(), progress)
         })
         .collect();
+    // Sparse TMDb votes: overlay cached Trakt ratings (local read only; a
+    // missing or stale cache warms in the background).
+    crate::trakt_ratings::backfill(
+        state,
+        tmdb_id,
+        episodes.iter_mut().map(|ep| ((ep.season, ep.episode), &mut ep.rating)),
+    )
+    .await;
 
     Ok(SeasonEpisodesResponse {
         media_id: format!("series:{tmdb_id}"),

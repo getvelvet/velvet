@@ -268,6 +268,58 @@ pub struct HistoryRestoreResponse {
     pub latest_progress: Option<WatchProgress>,
 }
 
+/// What a `POST /api/v1/watched` mark covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchedScope {
+    /// A movie (or any whole title with no episodes).
+    Title,
+    /// One episode or anime unit (`season` + `episode`).
+    Episode,
+    /// Every aired episode of one season or anime cour.
+    Season,
+}
+
+/// One episode named explicitly in a season-scoped mark.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WatchedEpisodeRef {
+    pub season: u16,
+    pub episode: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+/// `POST /api/v1/watched`: mark or unmark a movie, an episode or a whole
+/// season as watched without playing it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarkWatchedRequest {
+    pub media_id: String,
+    pub kind: MediaKind,
+    #[serde(default)]
+    pub title: String,
+    pub watched: bool,
+    pub scope: WatchedScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode: Option<u16>,
+    /// Season scope only: the episodes to mark. Empty = resolve the aired
+    /// episodes of `season` on the brain (TMDb season or anime work units).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub episodes: Vec<WatchedEpisodeRef>,
+    /// Anime work whose units a season-scoped mark covers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MarkWatchedResponse {
+    pub ok: bool,
+    pub watched: bool,
+    /// Progress rows written (mark) or deleted (unmark).
+    pub updated: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HomeRail {
     pub id: String,
@@ -1225,6 +1277,46 @@ mod tests {
             "on_focus_rgb": [0, 0, 0], "focus_rgb": [255, 100, 100]
         }
     }"#;
+
+    #[test]
+    fn mark_watched_requests_accept_minimal_tv_and_explicit_phone_shapes() {
+        // TV: season + work id only; the brain resolves the episodes.
+        let tv: MarkWatchedRequest = serde_json::from_str(
+            r#"{"media_id":"al:21","kind":"anime","watched":true,"scope":"season","season":1,"work_id":9}"#,
+        )
+        .unwrap();
+        assert_eq!((tv.scope, tv.season, tv.work_id), (WatchedScope::Season, Some(1), Some(9)));
+        assert!(tv.title.is_empty() && tv.episodes.is_empty() && tv.episode.is_none());
+        // Phone: explicit episode list.
+        let phone: MarkWatchedRequest = serde_json::from_value(serde_json::json!({
+            "media_id": "series:1399", "kind": "series", "title": "Show", "watched": false,
+            "scope": "season", "episodes": [{"season": 2, "episode": 1}, {"season": 2, "episode": 2, "title": "Two"}]
+        }))
+        .unwrap();
+        assert_eq!(phone.episodes.len(), 2);
+        assert_eq!(phone.episodes[1].title.as_deref(), Some("Two"));
+        // Absent optionals stay off the wire.
+        let movie = MarkWatchedRequest {
+            media_id: "movie:1".into(),
+            kind: MediaKind::Movie,
+            title: "M".into(),
+            watched: true,
+            scope: WatchedScope::Title,
+            season: None,
+            episode: None,
+            episodes: Vec::new(),
+            work_id: None,
+        };
+        let wire = serde_json::to_value(&movie).unwrap();
+        assert_eq!(wire["scope"], "title");
+        for absent in ["season", "episode", "episodes", "work_id"] {
+            assert!(wire.get(absent).is_none(), "{absent} must be omitted");
+        }
+        assert!(serde_json::from_str::<MarkWatchedRequest>(
+            r#"{"media_id":"m","kind":"movie","watched":true,"scope":"cour"}"#
+        )
+        .is_err());
+    }
 
     #[test]
     fn legacy_media_item_omits_absent_up_next() {

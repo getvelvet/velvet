@@ -853,18 +853,50 @@ pub const DetailAction = enum {
     play_from_beginning,
     episodes,
     trailer_audio,
+    /// Movies only: `Mark watched` / `Watched` (OK toggles; optimistic, Brain `POST /api/v1/watched`).
+    mark_watched,
     remove_history,
+};
+
+/// What the Brain is asked to mark (`velvet_proto` `scope`).
+pub const MarkWatchedScope = enum {
+    title,
+    episode,
+    season,
+
+    pub fn wire(self: MarkWatchedScope) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn fromStr(s: []const u8) ?MarkWatchedScope {
+        inline for (@typeInfo(MarkWatchedScope).@"enum".fields) |f| {
+            if (std.mem.eql(u8, s, f.name)) return @enumFromInt(f.value);
+        }
+        return null;
+    }
+};
+
+/// Sub-focus inside `.series_episodes`: the episode row itself, its inline `Mark watched`
+/// chip (Right from the row), or the season header's `Mark season watched` chip (Up from
+/// the first episode). Long-OK on the row still opens Sources.
+pub const SeriesEpisodeFocus = enum {
+    row,
+    mark_episode,
+    mark_season,
 };
 
 pub const HistoryActionKind = enum {
     remove,
     restore,
     external_remove,
+    /// Shell's verdict on a `mark_watched` command; `ok: false` rolls the optimistic mark back.
+    mark_watched,
 
     pub fn fromStr(s: []const u8) ?HistoryActionKind {
         if (std.mem.eql(u8, s, "remove")) return .remove;
         if (std.mem.eql(u8, s, "restore")) return .restore;
         if (std.mem.eql(u8, s, "external_remove")) return .external_remove;
+        if (std.mem.eql(u8, s, "mark_watched")) return .mark_watched;
         return null;
     }
 };
@@ -877,6 +909,11 @@ pub const HistoryActionPayload = struct {
     removed_rows: u32 = 0,
     restored_rows: u32 = 0,
     latest_progress: ?WatchProgress = null,
+    /// `mark_watched` verdicts: the value that was asked for, and what it targeted.
+    watched: bool = false,
+    scope: MarkWatchedScope = .title,
+    season: ?u16 = null,
+    episode: ?u16 = null,
 
     pub fn deinit(self: *HistoryActionPayload, allocator: std.mem.Allocator) void {
         allocator.free(self.media_id);

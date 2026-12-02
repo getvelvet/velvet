@@ -173,6 +173,13 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/progress/batch", post(progress_batch))
         .route("/api/v1/history/remove", post(history_remove))
         .route("/api/v1/history/restore", post(history_restore))
+        // Every reply, extractor rejections included, is private and no-store.
+        .route(
+            "/api/v1/watched",
+            post(mark_watched)
+                .layer(axum::extract::DefaultBodyLimit::max(512 * 1024))
+                .layer(axum::middleware::map_response(no_store_async)),
+        )
         .route("/api/v1/devices/register", post(register_device))
         .route("/api/v1/devices/{device_id}/audience", post(set_audience))
         .merge(crate::plans::routes())
@@ -2084,6 +2091,19 @@ async fn history_remove(
         .await
         .map(Json)
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
+}
+
+async fn mark_watched(
+    State(state): State<Arc<BrainState>>,
+    Json(request): Json<velvet_proto::MarkWatchedRequest>,
+) -> Result<Json<velvet_proto::MarkWatchedResponse>, ApiError> {
+    use crate::watched::WatchedError;
+    crate::watched::mark(&state, request).await.map(Json).map_err(|err| match err {
+        WatchedError::BadRequest(message) => api_error(StatusCode::BAD_REQUEST, message),
+        WatchedError::NotFound(message) => api_error(StatusCode::NOT_FOUND, message),
+        WatchedError::Upstream(message) => api_error(StatusCode::BAD_GATEWAY, message),
+        WatchedError::Internal(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+    })
 }
 
 async fn history_restore(

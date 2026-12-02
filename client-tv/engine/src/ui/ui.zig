@@ -556,6 +556,11 @@ pub const VelvetUi = struct {
     /// `left_control` names the remote key (`Back`) in bold ink before `left`, the
     /// place it steps out to; without it the left hint keeps its arrow glyph.
     fn buildHintsEx(self: *VelvetUi, left_control: ?[]const u8, left: []const u8, ok_label: []const u8, hold_label: []const u8, z: i16) void {
+        self.buildHintsAside(left_control, left, ok_label, hold_label, null, z);
+    }
+
+    /// `aside` adds a `› Mark watched` hint for what Right reaches from the focused row.
+    fn buildHintsAside(self: *VelvetUi, left_control: ?[]const u8, left: []const u8, ok_label: []const u8, hold_label: []const u8, aside: ?[]const u8, z: i16) void {
         open(.{
             .layout = .{
                 .sizing = fixed(CONTENT_W, 36),
@@ -582,6 +587,45 @@ pub const VelvetUi = struct {
             space(22, 1);
             text(hold_label, theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_STONE, 30);
         }
+        if (aside) |label| {
+            space(22, 1);
+            self.icon(.chevron_right, 20, theme.N_INK);
+            text(label, theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_STONE, 30);
+        }
+        close();
+    }
+
+    /// Quiet `✓ Mark watched` pill (episode rows and the season header). Focus fills it warm
+    /// ivory like Detail's buttons; at rest it is a hairline capsule.
+    fn markChip(self: *VelvetUi, label: []const u8, focused: bool, done: bool, h: f32) void {
+        const glow: ?*anyopaque = if (focused) self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
+            .fill_top = .{ 0.965, 0.953, 0.937, 1.0 },
+            .fill_bottom = .{ 0.925, 0.910, 0.886, 1.0 },
+            .border_color = .{ 0, 0, 0, 0 },
+            .border_width = 0.0,
+            .glow_color = theme.RGB_ACCENT,
+            .glow_strength = 0.16,
+            .glow_spread = 16.0,
+            .corner_radius = h / 2.0,
+            .fill_fraction = 0.0,
+            .fill_accent = .{ 0, 0, 0, 0 },
+        } } }) else null;
+        open(.{
+            .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(h) },
+                .padding = .{ .left = 14, .right = 16 },
+                .childGap = 8,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.rgba(242, 239, 234, 14),
+            .cornerRadius = clay_wrap.cornerRadius(h / 2.0),
+            .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else theme.withAlpha(theme.COLOR_INK, if (done) 72 else 40), .width = clay_wrap.borderAll(1) },
+            .custom = .{ .customData = glow },
+        });
+        const fg = if (focused) theme.COLOR_ON_ACCENT else if (done) theme.COLOR_INK else theme.COLOR_STONE;
+        self.icon(.check, 18, theme.norm(if (focused) theme.COLOR_ON_ACCENT else if (done) theme.COLOR_ACCENT else theme.COLOR_STONE));
+        text(label, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_HINT, fg, @intFromFloat(h));
         close();
     }
 
@@ -3231,6 +3275,8 @@ pub const VelvetUi = struct {
                 .removed => "Undo",
                 .removing, .restoring => "",
             }
+        else if (app.focus_zone == .detail_actions and actions.len > 0 and actions[sel] == .mark_watched)
+            (if (item.isWatched()) "Mark unwatched" else "Mark watched")
         else
             "";
         if (app.trailBackLabel()) |trail| {
@@ -3508,6 +3554,7 @@ pub const VelvetUi = struct {
             .play_from_beginning => "From Beginning",
             .episodes => "Episodes",
             .trailer_audio => if (app.trailer_muted) "Trailer Sound Off" else "Trailer Sound On",
+            .mark_watched => if (!item.isWatched()) "Mark Watched" else if (focused) "Mark Unwatched" else "Watched",
             .remove_history => switch (app.detail_history_state) {
                 .idle => "Remove from History",
                 .removing => "Removing…",
@@ -3521,6 +3568,7 @@ pub const VelvetUi = struct {
             .play_from_beginning => .restart,
             .episodes => .episodes,
             .trailer_audio => if (app.trailer_muted) .speaker_muted else .speaker,
+            .mark_watched => .check,
             .remove_history => switch (app.detail_history_state) {
                 .idle, .removing => .remove,
                 .removed, .restoring => .undo,
@@ -3714,6 +3762,22 @@ pub const VelvetUi = struct {
             microCaps(self.fmt("SEASON {d}  ·  {d} {s}", .{ series.active_season, n_eps, if (n_eps == 1) "EPISODE" else "EPISODES" }), theme.COLOR_PEWTER);
             close();
         }
+        // Season header `Mark season watched` (Up from the first episode), right-aligned on the caps line.
+        if (series.episodes.len > 0 and app.seasonHasAired()) {
+            const on = app.focus_zone == .series_episodes and app.series_ep_focus == .mark_season;
+            const all = app.seasonAllAiredWatched();
+            const label: []const u8 = if (!all) "Mark season watched" else if (on) "Mark season unwatched" else "Season watched";
+            open(.{
+                .layout = .{
+                    .sizing = fixed(420, 34),
+                    .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT, .y = clay.CLAY_ALIGN_Y_CENTER },
+                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                },
+                .floating = rootFloat(EP_LIST_X + EP_LIST_W - 420, EP_LIST_TOP - 42, 10),
+            });
+            self.markChip(label, on, all, 34);
+            close();
+        }
 
         // ---- Right expanding episode list
         open(.{
@@ -3764,7 +3828,25 @@ pub const VelvetUi = struct {
             self.scrim(EP_LIST_X - 24, EP_LIST_BOTTOM, theme.VIRTUAL_WIDTH - (EP_LIST_X - 24), theme.VIRTUAL_HEIGHT - EP_LIST_BOTTOM, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 1.0 }, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 1.0 }, false, 11);
         }
 
-        self.buildHints(self.fmt("Back to {s}", .{app.section.label()}), "Play", "Hold OK for sources", 10);
+        const back_label = self.fmt("Back to {s}", .{app.section.label()});
+        const focused_ep = app.focusedEpisode();
+        if (app.focus_zone == .series_episodes and focused_ep != null) {
+            const ep_watched = focused_ep.?.isWatched();
+            const mark_label: []const u8 = if (ep_watched) "Mark unwatched" else "Mark watched";
+            switch (app.series_ep_focus) {
+                .row => self.buildHintsAside(null, back_label, "Play", "Hold OK for sources", mark_label, 10),
+                .mark_episode => self.buildHintsEx("Back", "Episodes", mark_label, "Hold OK for sources", 10),
+                .mark_season => self.buildHintsEx(
+                    "Back",
+                    "Episodes",
+                    if (app.seasonAllAiredWatched()) "Mark season unwatched" else "Mark season watched",
+                    "",
+                    10,
+                ),
+            }
+        } else {
+            self.buildHints(back_label, "Play", "Hold OK for sources", 10);
+        }
     }
 
     fn episodeRow(self: *VelvetUi, app: *const core.AppState, ep: *const core.types.EpisodeItem, idx: usize, e: f32, h: f32) void {
@@ -3840,7 +3922,12 @@ pub const VelvetUi = struct {
                 close();
             }
             growX();
-            if (watched) self.ring(26, 1.0, true, 0.90);
+            if (focused_row and list_focused and app.episodeAired(ep)) {
+                // Inline `Mark watched` chip: Right from the row focuses it, OK toggles.
+                const on_chip = app.series_ep_focus == .mark_episode;
+                const label: []const u8 = if (!watched) "Mark watched" else if (on_chip) "Mark unwatched" else "Watched";
+                self.markChip(label, on_chip, watched, 30);
+            } else if (watched) self.ring(26, 1.0, true, 0.90);
             close();
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(52) }, .childGap = 18, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT }, .clip = .{ .horizontal = true, .vertical = true } });
             if (!is_slate) {
