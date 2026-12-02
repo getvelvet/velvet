@@ -122,6 +122,9 @@ open class VelvetSubtitleView @JvmOverloads constructor(
     private var contentAlpha = 1f
     private var videoAspectRatio = 0f
 
+    /** Picture › Fill: the video is zoomed to cover the screen, so bitmap cues follow it. */
+    private var videoFill = false
+
     // Reusable 2D rects for positioned-cue collision avoidance (zero steady-state onDraw allocs).
     private val positionedRects = ArrayList<RectF>(8)
     private var positionedRectCount = 0
@@ -207,6 +210,13 @@ open class VelvetSubtitleView @JvmOverloads constructor(
     init {
         isFocusable = false
         isClickable = false
+    }
+
+    /** Fit / Fill changed (always Fit while a trailer is boxed): bitmap cues re-place. */
+    fun setVideoFill(fill: Boolean) {
+        if (fill == videoFill) return
+        videoFill = fill
+        if (prepared.any { it.region.bitmap != null }) invalidate()
     }
 
     fun setVideoAspectRatio(ratio: Float) {
@@ -670,30 +680,13 @@ open class VelvetSubtitleView @JvmOverloads constructor(
         val parentW = width.toFloat()
         val parentH = height.toFloat()
 
-        // Fit fractional bitmap coordinates inside the actual letterboxed/pillarboxed video rectangle.
-        val viewRatio = parentW / max(1f, parentH)
-        val vidW: Float
-        val vidH: Float
-        val vidLeft: Float
-        val vidTop: Float
-        if (videoAspectRatio > 0f && kotlin.math.abs(videoAspectRatio - viewRatio) > 0.02f) {
-            if (videoAspectRatio > viewRatio) {
-                vidW = parentW
-                vidH = parentW / videoAspectRatio
-                vidLeft = 0f
-                vidTop = (parentH - vidH) * 0.5f
-            } else {
-                vidH = parentH
-                vidW = parentH * videoAspectRatio
-                vidLeft = (parentW - vidW) * 0.5f
-                vidTop = 0f
-            }
-        } else {
-            vidW = parentW
-            vidH = parentH
-            vidLeft = 0f
-            vidTop = 0f
-        }
+        // Fit fractional bitmap coordinates inside the actual letterboxed/pillarboxed (Fit) or
+        // zoomed (Fill) video rectangle.
+        val vid = videoRectFor(parentW, parentH, videoAspectRatio, videoFill)
+        val vidW = vid.width
+        val vidH = vid.height
+        val vidLeft = vid.left
+        val vidTop = vid.top
 
         val curSafeLeft = safeLeft * s
         val curSafeRight = safeRight * s
@@ -1205,6 +1198,28 @@ open class VelvetSubtitleView @JvmOverloads constructor(
  * sub-character jaggies. Repeats until stable (capped at [MAX_SNAP_PASSES]) so a steadily
  * widening 4+ line cascade cannot leave a residual sub-threshold step.
  */
+/** Where the picture sits inside the view: [left]/[top] go negative when Fill zooms past an edge. */
+internal data class VideoRect(val left: Float, val top: Float, val width: Float, val height: Float)
+
+/**
+ * The video's rectangle inside a [parentW] x [parentH] view for a [aspect] picture: letterboxed
+ * or pillarboxed under Fit, zoomed to cover (overhang centred off-screen) under [fill]. An
+ * unknown aspect, or one within 2% of the view's, fills the view exactly.
+ */
+internal fun videoRectFor(parentW: Float, parentH: Float, aspect: Float, fill: Boolean): VideoRect {
+    val viewRatio = parentW / max(1f, parentH)
+    if (!(aspect > 0f) || kotlin.math.abs(aspect - viewRatio) <= 0.02f) return VideoRect(0f, 0f, parentW, parentH)
+    // Fit matches the view's limiting edge; Fill matches the other one.
+    val matchWidth = (aspect > viewRatio) != fill
+    return if (matchWidth) {
+        val h = parentW / aspect
+        VideoRect(0f, (parentH - h) * 0.5f, parentW, h)
+    } else {
+        val w = parentH * aspect
+        VideoRect((parentW - w) * 0.5f, 0f, w, parentH)
+    }
+}
+
 internal fun snapPlateEdges(lefts: FloatArray, rights: FloatArray, snapThreshold: Float) {
     val n = minOf(lefts.size, rights.size)
     for (pass in 0 until MAX_SNAP_PASSES) {

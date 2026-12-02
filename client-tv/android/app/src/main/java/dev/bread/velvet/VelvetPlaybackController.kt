@@ -149,6 +149,9 @@ class VelvetPlaybackController(
 
         /** An online sidecar (catalog id `ext:<id>`) finished loading for the current feature. */
         fun onExternalSubtitleLoaded(catalogId: String) = Unit
+
+        /** The feature's displayed aspect (pixel aspect applied) is known or changed. */
+        fun onVideoAspect(aspect: Float) = Unit
     }
 
     var mode = Mode.IDLE
@@ -232,6 +235,13 @@ class VelvetPlaybackController(
     /** Where a boxed trailer sits; null while the video is fullscreen. */
     private var stageBox: PixelBox? = null
 
+    /** Picture › Fill for the feature (zoom to cover). Trailers and boxed stages always Fit. */
+    private var videoFill = false
+
+    /** The feature's last displayed aspect, 0 until known. */
+    var videoAspect = 0f
+        private set
+
     // Every request the player sends (the stream, HLS playlists and segments, each redirect
     // hop) goes through PlaybackHttp, which checks the destination and every address its name
     // resolves to. Only the brain's exact origin may be local.
@@ -264,7 +274,13 @@ class VelvetPlaybackController(
             val ratio = videoSize.width * videoSize.pixelWidthHeightRatio / videoSize.height
             videoFrame.setAspectRatio(ratio)
             subtitles.setVideoAspectRatio(ratio)
-            if (mode == Mode.MEDIA) telemetry.onVideoSize(videoSize.width, videoSize.height)
+            if (mode == Mode.MEDIA) {
+                telemetry.onVideoSize(videoSize.width, videoSize.height)
+                if (ratio.isFinite() && kotlin.math.abs(ratio - videoAspect) > 0.001f) {
+                    videoAspect = ratio
+                    listener.onVideoAspect(ratio)
+                }
+            }
         }
 
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
@@ -433,6 +449,8 @@ class VelvetPlaybackController(
         closeCurrentMedia()
         session = next
         mode = Mode.MEDIA
+        videoAspect = 0f
+        applyResizeMode()
         isHoldingMediaForFallback = false
         fallbackTitle = ""
         fallbackBadge = ""
@@ -573,6 +591,31 @@ class VelvetPlaybackController(
 
     fun stop() {
         if (mode != Mode.IDLE) close(ended = false)
+    }
+
+    /** Picture › Fit / Fill for the feature; takes effect at once when it is fullscreen. */
+    fun setVideoFill(fill: Boolean) {
+        videoFill = fill
+        applyResizeMode()
+    }
+
+    /** Whether the feature is zoomed right now (Fill, fullscreen, not a trailer). */
+    val isVideoFilled: Boolean
+        get() = videoFillEffective(videoFill, stageBox != null, mode)
+
+    /**
+     * ZOOM only for a fullscreen feature set to Fill; every trailer (boxed or fullscreen
+     * dwell) and every boxed stage is FIT. Fullscreen never keeps a stale centring offset.
+     */
+    private fun applyResizeMode() {
+        val fill = isVideoFilled
+        val wanted = if (fill) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+        if (videoFrame.resizeMode != wanted) videoFrame.resizeMode = wanted
+        if (stageBox == null) {
+            videoFrame.translationX = 0f
+            videoFrame.translationY = 0f
+        }
+        subtitles.setVideoFill(fill)
     }
 
     fun play() {
@@ -1487,10 +1530,14 @@ class VelvetPlaybackController(
     private fun stage(rect: TrailerRect?) {
         val parent = videoFrame.parent as? View
         val box = if (rect != null && parent != null) rect.toPixels(parent.width, parent.height) else null
-        if (box == stageBox) return
+        if (box == stageBox) {
+            applyResizeMode()
+            return
+        }
         stageBox = box
         videoFrame.translationX = 0f
         videoFrame.translationY = 0f
+        applyResizeMode()
         videoFrame.layoutParams = if (box == null) {
             FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER)
         } else {
@@ -1616,6 +1663,8 @@ class VelvetPlaybackController(
         }
         // Leave IDLE before stop() so the callbacks it triggers see a closed controller.
         mode = Mode.IDLE
+        videoAspect = 0f
+        applyResizeMode()
         isHoldingMediaForFallback = false
         fallbackTitle = ""
         fallbackBadge = ""
@@ -1666,6 +1715,10 @@ class VelvetPlaybackController(
     }
 
     internal companion object {
+        /** Fill zooms only a fullscreen feature; trailers and boxed stages always show the whole frame. */
+        internal fun videoFillEffective(fill: Boolean, boxed: Boolean, mode: Mode): Boolean =
+            fill && !boxed && mode == Mode.MEDIA
+
         val movieAudio: AudioAttributes = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)

@@ -66,6 +66,13 @@ const MIN_MATCH_SCORE: i32 = 50;
 const MAX_LINKED_COURS: usize = 24;
 /// How long a single-flight follower waits for the leader's result.
 const FOLLOWER_WAIT: Duration = Duration::from_secs(8);
+/// Background forward links (shelf score hydration) started per response.
+pub(crate) const FORWARD_WARM_PER_CALL: usize = 2;
+/// A show whose background forward link ended retryable (rate limited,
+/// AniList unavailable) is not re-warmed for this long.
+pub(crate) const FORWARD_WARM_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+/// Bound for the in-memory cooldown map (expired entries dropped when full).
+const FORWARD_COOLDOWN_CAP: usize = 1024;
 
 /// Outcome of one crosswalk search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -367,7 +374,9 @@ pub(crate) async fn tmdb_show_lite(state: &BrainState, tmdb_id: u64) -> Option<T
 }
 
 /// AniList search for a TMDb show (its English and original names).
-async fn search_anilist_for(state: &BrainState, show: &TmdbShowLite) -> XwalkSearch {
+/// `background` searches use the reserved-capacity limiter so they never
+/// starve interactive requests.
+async fn search_anilist_for(state: &BrainState, show: &TmdbShowLite, background: bool) -> XwalkSearch {
     if !state.plugins.evidence_provider_ids().iter().any(|id| id == "anilist") {
         return XwalkSearch::Retryable;
     }
@@ -386,7 +395,7 @@ async fn search_anilist_for(state: &BrainState, show: &TmdbShowLite) -> XwalkSea
     let mut executed = false;
     let mut retryable = false;
     for query in &queries {
-        if !crate::anime::acquire_anilist_slot(state) {
+        if !crate::anime::acquire_anilist_slot_for(state, background) {
             retryable = true;
             break;
         }
@@ -633,8 +642,9 @@ async fn refresh_links_if_stale(state: &BrainState, tmdb_id: u64, root_work: i64
 
 /// The AniList Franchise Spine root cour for a TMDb anime show, linking it on
 /// first use. `None` when AniList has no strict match (or is unavailable):
-/// callers fall back to the legacy TMDb series view.
-pub(crate) async fn link_tmdb_show(state: &BrainState, tmdb_id: u64) -> Option<i64> {
+/// callers fall back to the legacy TMDb series view. `background` callers
+/// (shelf score warming) search with the reserved-capacity limiter.
+pub(crate) async fn link_tmdb_show(state: &BrainState, tmdb_id: u64, background: bool) -> Option<i64> {
     if tmdb_id == 0 {
         return None;
     }
@@ -664,7 +674,7 @@ pub(crate) async fn link_tmdb_show(state: &BrainState, tmdb_id: u64) -> Option<i
     // guards) is ignored and searched again.
     let mut cached_root = None;
     if let Some(al) = cached.flatten()
-        && let Some(root) = crate::anime::hydrate_anilist_work(state, al).await
+        && let Some(root) = crate::anime::hydrate_anilist_work_for(state, al, background).await
         && work_is_episodic(state, root).await
     {
         cached_root = Some((al, root));
@@ -672,7 +682,7 @@ pub(crate) async fn link_tmdb_show(state: &BrainState, tmdb_id: u64) -> Option<i
     let outcome = match cached_root {
         Some((al, _)) => XwalkSearch::Found(al),
         None => match &show {
-            Some(show) => search_anilist_for(state, show).await,
+            Some(show) => search_anilist_for(state, show, background).await,
             None => XwalkSearch::Retryable,
         },
     };
@@ -682,7 +692,7 @@ pub(crate) async fn link_tmdb_show(state: &BrainState, tmdb_id: u64) -> Option<i
             // year), even when the franchise has earlier entries.
             let root = match cached_root {
                 Some((_, root)) => root,
-                None => crate::anime::hydrate_anilist_work(state, anilist_id).await?,
+                None => crate::anime::hydrate_anilist_work_for(state, anilist_id, background).await?,
             };
             if !work_is_episodic(state, root).await {
                 return None;
@@ -829,7 +839,79 @@ pub(crate) fn spawn_reverse_link_warm(state: &std::sync::Arc<BrainState>, work_i
     }
 }
 
-async fn anilist_id_of(state: &BrainState, work_id: i64) -> Option<u64> {
+/// The cached forward (TMDb → AniList) decision for a TMDb anime show:
+/// `Some(None)` is a fresh confirmed miss (AniList has no strict match),
+/// `Some(Some(al))` a fresh match, `None` nothing decided yet.
+pub(crate) async fn forward_decision(state: &BrainState, tmdb_id: u64) -> Option<Option<u64>> {
+    cached_decision(state, &tmdb_key(tmdb_id)).await
+}
+
+/// Is `tmdb_id` cooling down after a retryable background link?
+fn forward_cooling(state: &BrainState, tmdb_id: u64, now: std::time::Instant) -> bool {
+    let mut map = state.xwalk_forward_cooldown.lock().unwrap_or_else(|e| e.into_inner());
+    match map.get(&tmdb_id) {
+        Some(at) if now.duration_since(*at) < FORWARD_WARM_COOLDOWN => true,
+        Some(_) => {
+            map.remove(&tmdb_id);
+            false
+        }
+        None => false,
+    }
+}
+
+fn note_forward_retryable(state: &BrainState, tmdb_id: u64) {
+    let now = std::time::Instant::now();
+    let mut map = state.xwalk_forward_cooldown.lock().unwrap_or_else(|e| e.into_inner());
+    if map.len() >= FORWARD_COOLDOWN_CAP {
+        map.retain(|_, at| now.duration_since(*at) < FORWARD_WARM_COOLDOWN);
+        if map.len() >= FORWARD_COOLDOWN_CAP {
+            map.clear();
+        }
+    }
+    map.insert(tmdb_id, now);
+}
+
+/// Warm forward links (TMDb → AniList) for uncrosswalked TMDb anime shelf
+/// cards off the request path, so the next load shows the AniList score.
+/// Deduplicated, at most [`FORWARD_WARM_PER_CALL`] per response, one job per
+/// show (`xwalk-forward:<tmdb>`), searching with the background AniList
+/// budget. Skipped without a TMDb key and for confirmed misses; a show whose
+/// link ended retryable cools down for [`FORWARD_WARM_COOLDOWN`].
+pub(crate) fn spawn_forward_link_warm(state: &std::sync::Arc<BrainState>, tmdb_ids: Vec<u64>) {
+    if tmdb_ids.is_empty() || !state.has_secret("tmdb") {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut seen = HashSet::new();
+    let mut started = 0usize;
+    for tmdb_id in tmdb_ids {
+        if started >= FORWARD_WARM_PER_CALL {
+            break;
+        }
+        if tmdb_id == 0 || !seen.insert(tmdb_id) || forward_cooling(state, tmdb_id, now) {
+            continue;
+        }
+        let job = format!("xwalk-forward:{tmdb_id}");
+        if !state.try_begin_job(&job) {
+            continue;
+        }
+        started += 1;
+        let state = state.clone();
+        tokio::spawn(async move {
+            if forward_decision(&state, tmdb_id).await != Some(None)
+                && link_tmdb_show(&state, tmdb_id, true).await.is_none()
+                && forward_decision(&state, tmdb_id).await != Some(None)
+            {
+                // Neither linked nor a confirmed miss: rate limited, AniList
+                // or TMDb unavailable. Back off instead of retrying per page.
+                note_forward_retryable(&state, tmdb_id);
+            }
+            state.end_job(&job);
+        });
+    }
+}
+
+pub(crate) async fn anilist_id_of(state: &BrainState, work_id: i64) -> Option<u64> {
     state
         .db
         .get_aliases_for_work(work_id)
@@ -874,7 +956,7 @@ pub(crate) async fn legacy_progress_covered(state: &BrainState, tmdb_id: u64) ->
 /// cour 2), else the root cour. `None` when the show isn't linked or its
 /// newest row isn't covered by any span (the legacy view keeps it).
 pub(crate) async fn resolve_tmdb_anime(state: &BrainState, tmdb_id: u64) -> Option<i64> {
-    let root = link_tmdb_show(state, tmdb_id).await?;
+    let root = link_tmdb_show(state, tmdb_id, false).await?;
     linked_work_for_progress(state, tmdb_id, root).await
 }
 
@@ -965,6 +1047,90 @@ mod tests {
     use super::*;
     use velvet_proto::WorkDomain;
     use velvet_proto::lenses::{EvidenceIds, EvidenceTitle};
+
+    /// A brain with a TMDb key whose API is unreachable and no AniList
+    /// plugin: every forward link ends retryable, offline.
+    async fn warm_state(tmdb_key: Option<&str>) -> (std::sync::Arc<BrainState>, tempfile::TempDir) {
+        let root = tempfile::tempdir().unwrap();
+        let state = BrainState::new(
+            crate::config::BrainConfig {
+                data_dir: root.path().join("db"),
+                plugins_dir: root.path().join("plugins"),
+                tmdb_api_base: Some("http://127.0.0.1:9".into()),
+                ..Default::default()
+            },
+            velvet_plugins::SecretConfig {
+                tmdb_api_key: tmdb_key.map(str::to_string),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        (std::sync::Arc::new(state), root)
+    }
+
+    async fn wait_job_done(state: &BrainState, job: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if state.try_begin_job(job) {
+                    state.end_job(job);
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("background forward link finished");
+    }
+
+    #[tokio::test]
+    async fn forward_link_warm_dedupes_caps_two_per_response_and_needs_a_tmdb_key() {
+        let (state, _root) = warm_state(Some("test-key")).await;
+        // Synchronous claim (current-thread runtime: nothing ran yet).
+        spawn_forward_link_warm(&state, vec![1, 1, 0, 2, 3]);
+        assert!(!state.try_begin_job("xwalk-forward:1"), "first show warms");
+        assert!(!state.try_begin_job("xwalk-forward:2"), "second show warms");
+        assert!(state.try_begin_job("xwalk-forward:3"), "a third waits for the next response");
+        state.end_job("xwalk-forward:3");
+        assert!(state.try_begin_job("xwalk-forward:0"), "id 0 is never warmed");
+        state.end_job("xwalk-forward:0");
+
+        let (keyless, _root) = warm_state(None).await;
+        spawn_forward_link_warm(&keyless, vec![9]);
+        assert!(keyless.try_begin_job("xwalk-forward:9"), "no TMDb key: nothing starts");
+    }
+
+    #[tokio::test]
+    async fn retryable_forward_links_cool_down_and_confirmed_misses_are_skipped() {
+        let (state, _root) = warm_state(Some("test-key")).await;
+        spawn_forward_link_warm(&state, vec![777]);
+        wait_job_done(&state, "xwalk-forward:777").await;
+        assert!(
+            state.xwalk_forward_cooldown.lock().unwrap().contains_key(&777),
+            "an offline link is retryable and cools down"
+        );
+        assert_eq!(forward_decision(&state, 777).await, None, "a retryable link never caches a miss");
+        // Cooling down: the next response does not start it again.
+        spawn_forward_link_warm(&state, vec![777]);
+        assert!(state.try_begin_job("xwalk-forward:777"));
+        state.end_job("xwalk-forward:777");
+        // The cooldown lapses.
+        state
+            .xwalk_forward_cooldown
+            .lock()
+            .unwrap()
+            .insert(777, std::time::Instant::now() - FORWARD_WARM_COOLDOWN - Duration::from_secs(1));
+        spawn_forward_link_warm(&state, vec![777]);
+        assert!(!state.try_begin_job("xwalk-forward:777"), "warms again after the cooldown");
+        wait_job_done(&state, "xwalk-forward:777").await;
+
+        // A confirmed miss is skipped without a search and never cools down.
+        state.db.kv_set(&tmdb_key(888), XWALK_NONE).await.unwrap();
+        assert_eq!(forward_decision(&state, 888).await, Some(None));
+        spawn_forward_link_warm(&state, vec![888]);
+        wait_job_done(&state, "xwalk-forward:888").await;
+        assert!(!state.xwalk_forward_cooldown.lock().unwrap().contains_key(&888));
+    }
 
     fn cour(work_id: i64, episodes: Option<u32>) -> CourShape {
         CourShape { work_id, episodes, releasing: false }

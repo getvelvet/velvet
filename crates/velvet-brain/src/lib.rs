@@ -12,6 +12,7 @@ mod pins;
 pub(crate) mod plans;
 pub(crate) mod playhead;
 mod segments;
+pub mod household;
 pub mod http;
 mod identity;
 pub mod lenses;
@@ -133,6 +134,12 @@ pub struct BrainState {
     /// Wave 3A: which (TV, film) pairs last resolved to a verified cached
     /// 2160p print ("4K ready" on Tonight reason lines and walls).
     pub prints: connections::PrintLedger,
+    /// Serializes household preference writes so revisions never repeat.
+    pub(crate) household_write: tokio::sync::Mutex<()>,
+    /// TMDb anime shows whose background AniList forward link last ended
+    /// retryable (rate limited, provider down), by when: not re-warmed for
+    /// [`anime_crosswalk::FORWARD_WARM_COOLDOWN`].
+    pub(crate) xwalk_forward_cooldown: Mutex<HashMap<u64, Instant>>,
 }
 
 /// Custom-addon manifest probes allowed per minute across all callers
@@ -340,6 +347,8 @@ impl BrainState {
             secret_updates: Mutex::new(()),
             resolve_traces: Mutex::new(VecDeque::with_capacity(32)),
             prints: connections::PrintLedger::default(),
+            household_write: tokio::sync::Mutex::new(()),
+            xwalk_forward_cooldown: Mutex::new(HashMap::new()),
             setup_tokens: setup::SetupTokens::default(),
             device_auth: setup::DeviceAuth::default(),
             provider_http,
@@ -743,6 +752,13 @@ impl BrainState {
         };
         self.db.register_device(&profile).await?;
         let registered = if let Some(connection) = connection {
+            // A (re)registering TV syncs Lights out immediately: queued just
+            // before the device list that announces it online, so the TV
+            // holds the household's time by the time it sees itself live.
+            match household::load(self).await {
+                Ok(prefs) => self.hub.send_household_prefs(connection, &prefs),
+                Err(err) => tracing::debug!(error = %err, "household prefs unavailable for a registering TV"),
+            }
             let registered = self.hub.register_device(connection, effective.clone());
             if !registered {
                 // A slow connection can be evicted while the DB write is in flight.

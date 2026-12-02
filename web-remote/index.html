@@ -57,7 +57,7 @@
     <symbol id="i-tv" viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2.5"/><path d="M8.5 20h7"/></symbol>
     <symbol id="i-expand" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></symbol>
     <symbol id="i-shrink" viewBox="0 0 24 24"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></symbol>
-    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 4 8.500 4.500L12 13 3.500 8.500zM3.500 12.500 12 17l8.500-4.500M3.500 16.500 12 21l8.500-4.500"/></symbol>
+    <symbol id="i-sources" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2.5"/><path d="M8 5v14M16 5v14M3 9.5h5M3 14.5h5M16 9.5h5M16 14.5h5"/></symbol>
   </svg>
 
   <main class="app" data-mode="remote">
@@ -377,6 +377,9 @@
       <button type="button" class="btn-play" id="title-play">
         <svg class="icon"><use href="#i-play"/></svg><span class="btn-label btn-play-label" id="title-play-label">Play on TV</span>
       </button>
+      <button type="button" class="btn-secondary title-sources" id="title-sources">
+        <svg class="icon"><use href="#i-sources"/></svg><span>Choose Source</span>
+      </button>
       <p class="title-hint no-tv-hint" id="title-play-hint" hidden></p>
       <div class="conn-chips" id="title-connections" role="group" aria-label="Connections" hidden></div>
 
@@ -388,34 +391,81 @@
         <ul class="episode-list" id="episode-list"></ul>
         <button type="button" class="btn-secondary episodes-more" id="episodes-more" hidden>More episodes</button>
       </section>
+    </div>
+  </dialog>
 
-      <details class="panel prints" id="title-prints">
-        <summary class="pair-manual-summary prints-summary">
-          <span class="prints-summary-text"><span>Choose print</span><span class="prints-target" id="prints-target"></span></span>
-        </summary>
-        <p class="pair-hint" id="prints-hint">Every print your brain found, ranked for your TV. Pick one to play exactly that.</p>
-        <p class="search-status" id="prints-status" role="status"></p>
-        <button type="button" class="text-button" id="prints-retry" hidden>Try again</button>
-        <ul class="print-list" id="print-list"></ul>
-      </details>
+  <dialog class="sheet prints-sheet" id="prints-sheet" aria-labelledby="prints-heading">
+    <div class="sheet-head">
+      <div class="sheet-title-wrap">
+        <h2 id="prints-heading">Choose Source</h2>
+        <p class="prints-target" id="prints-target"></p>
+      </div>
+      <button type="button" class="icon-button" data-close aria-label="Close sources"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="sheet-body">
+      <p class="pair-hint" id="prints-hint">Every print your brain found, ranked for your TV. Pick one to play exactly that.</p>
+      <p class="search-status" id="prints-status" role="status"></p>
+      <button type="button" class="text-button" id="prints-retry" hidden>Try again</button>
+      <ul class="print-list" id="print-list"></ul>
+    </div>
+  </dialog>
+
+  <dialog class="sheet resume-sheet" id="resume-sheet" aria-labelledby="resume-heading" aria-describedby="resume-detail">
+    <div class="sheet-head">
+      <div class="sheet-title-wrap">
+        <p class="eyebrow resume-context" id="resume-context"></p>
+        <h2 id="resume-heading"></h2>
+        <p class="resume-detail" id="resume-detail"></p>
+      </div>
+      <button type="button" class="icon-button" data-close aria-label="Close resume"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="sheet-body resume-body">
+      <div class="resume-actions">
+        <button type="button" class="btn-play resume-continue" id="resume-continue">
+          <svg class="icon"><use href="#i-play"/></svg><span class="btn-label" id="resume-continue-label">Resume</span>
+        </button>
+        <button type="button" class="btn-secondary resume-restart" id="resume-restart">
+          <span class="btn-label" id="resume-restart-label">Start from beginning</span>
+        </button>
+      </div>
+      <p class="title-hint no-tv-hint" hidden></p>
     </div>
   </dialog>
 
   <dialog class="sheet connection-sheet" id="connection-sheet" aria-labelledby="connection-heading">
     <div class="sheet-head connection-head">
       <div class="sheet-title-wrap">
-        <p class="eyebrow" id="connection-role"></p>
+        <p class="eyebrow connection-origin" id="connection-role"></p>
         <h2 id="connection-heading"></h2>
       </div>
       <button type="button" class="icon-button" data-close aria-label="Close connections"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
     <div class="sheet-body connection-body">
-      <div class="conn-chips connection-siblings" id="connection-siblings" role="group" aria-label="Also on this title" hidden></div>
+      <div class="conn-chips connection-strip" id="connection-siblings" role="tablist" aria-label="Connections on this title" hidden></div>
       <p class="connection-summary" id="connection-summary" role="status"></p>
       <p class="title-hint no-tv-hint" hidden></p>
       <button type="button" class="text-button" id="connection-retry" hidden>Try again</button>
-      <ul class="poster-grid" id="connection-grid" aria-label="Titles"></ul>
+      <ul class="poster-grid" id="connection-grid" role="tabpanel" aria-label="Titles"></ul>
     </div>
+  </dialog>
+
+  <dialog class="sheet lights-out-sheet" id="lights-out-sheet" aria-labelledby="lights-out-heading">
+    <div class="sheet-head">
+      <h2 id="lights-out-heading">Lights out</h2>
+      <button type="button" class="icon-button" data-close aria-label="Close lights out"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
+    <form class="sheet-body lights-out-form" id="lights-out-form" novalidate>
+      <p class="pair-hint" id="lights-out-hint">Films on Tonight will end ten minutes before this time.</p>
+      <label class="lights-out-field" for="lights-out-time">
+        <span>Time</span>
+        <input type="time" id="lights-out-time" name="time" step="900" required aria-describedby="lights-out-error">
+      </label>
+      <p class="search-status lights-out-error" id="lights-out-error" role="alert" hidden></p>
+      <div class="lights-out-actions">
+        <button type="button" class="btn-secondary" id="lights-out-cancel">Cancel</button>
+        <button type="submit" class="btn-play lights-out-save" id="lights-out-save">Save</button>
+      </div>
+    </form>
   </dialog>
 
   <dialog class="sheet pairing-sheet" id="pairing-sheet" aria-labelledby="pairing-heading">

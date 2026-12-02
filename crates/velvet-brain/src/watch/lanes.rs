@@ -20,6 +20,15 @@ use velvet_proto::{ScreenCaps, WatchLane};
 use crate::preflight::{AudioCodec, ContainerFacts, CuesState, HdrFormat, VideoCodec};
 use crate::preflight::model::Container;
 
+/// The video print's selected non-commentary audio stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MainAudio {
+    /// Zero-based audio stream ordinal, including commentary tracks.
+    pub index: usize,
+    pub codec: AudioCodec,
+    pub channels: Option<u8>,
+}
+
 /// Facts about one print, as the planner needs them.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SourceFacts {
@@ -32,8 +41,7 @@ pub struct SourceFacts {
     pub duration_ms: Option<u64>,
     pub hdr: HdrFormat,
     pub dv_profile: Option<u8>,
-    /// Main audio first (default track), then the rest.
-    pub audio: Vec<(AudioCodec, Option<u8>)>,
+    pub main_audio: Option<MainAudio>,
     /// MP4 visual sample entry (`hvc1`, `hev1`, `avc1`, `dvh1`, ...).
     pub sample_entry: Option<[u8; 4]>,
     pub cues: CuesState,
@@ -44,14 +52,17 @@ pub struct SourceFacts {
 
 impl SourceFacts {
     pub fn from_container(facts: &ContainerFacts, sample_entry: Option<[u8; 4]>) -> Self {
-        let mut audio: Vec<_> = facts
+        let main_audio = facts
             .audio_tracks
             .iter()
-            .filter(|t| !t.is_commentary)
-            .map(|t| (t.is_default, t.codec, t.channels))
-            .collect();
-        // Default track first, stable otherwise.
-        audio.sort_by_key(|(default, _, _)| !*default);
+            .enumerate()
+            .filter(|(_, track)| !track.is_commentary)
+            .min_by_key(|(_, track)| !track.is_default)
+            .map(|(index, track)| MainAudio {
+                index: track.stream_index.unwrap_or(index),
+                codec: track.codec,
+                channels: track.channels,
+            });
         Self {
             container: facts.container,
             vcodec: facts.vcodec,
@@ -62,7 +73,7 @@ impl SourceFacts {
             duration_ms: facts.duration_ms,
             hdr: facts.hdr,
             dv_profile: facts.dv_profile,
-            audio: audio.into_iter().map(|(_, codec, ch)| (codec, ch)).collect(),
+            main_audio,
             sample_entry,
             cues: facts.cues,
             size_bytes: facts.size_bytes,
@@ -201,10 +212,21 @@ fn video_decodes(src: &SourceFacts, screen: &ScreenCaps) -> bool {
     match src.vcodec {
         // 10-bit H.264 (Hi10P) has no hardware decoder in any browser.
         Some(VideoCodec::Avc) => src.bit_depth.unwrap_or(8) <= 8,
+        Some(VideoCodec::Hevc) if is_10_bit(src) => screen.hevc_10.unwrap_or(screen.hevc),
         Some(VideoCodec::Hevc) => screen.hevc,
+        Some(VideoCodec::Av1) if is_10_bit(src) => screen.av1_10.unwrap_or(screen.av1),
         Some(VideoCodec::Av1) => screen.av1,
         _ => false,
     }
+}
+
+fn is_10_bit(src: &SourceFacts) -> bool {
+    // HDR10/HLG/DV imply Main 10 when the container omits the depth.
+    src.bit_depth.map_or_else(|| src.is_hdr(), |depth| depth > 8)
+}
+
+fn native_hls_first(screen: &ScreenCaps) -> bool {
+    screen.native_hls && (!screen.mse || screen.prefer_native_hls)
 }
 
 fn screen_plays_hls(screen: &ScreenCaps) -> bool {
@@ -213,20 +235,22 @@ fn screen_plays_hls(screen: &ScreenCaps) -> bool {
 
 /// "This print plays best in Infuse" on Apple screens, VLC elsewhere.
 pub fn handoff_truth(screen: &ScreenCaps) -> String {
-    let player = if screen.native_hls { "Infuse" } else { "VLC" };
+    let player = if screen.apple.unwrap_or_else(|| native_hls_first(screen)) { "Infuse" } else { "VLC" };
     format!("This print plays best in {player}")
 }
 
 fn mime_for(src: &SourceFacts, audio: AudioPlan) -> String {
     let video = match src.vcodec {
-        Some(VideoCodec::Hevc) => "hvc1.2.4.L153.B0",
-        Some(VideoCodec::Av1) => "av01.0.08M.10",
+        Some(VideoCodec::Hevc) if is_10_bit(src) => "hvc1.2.4.L153.B0",
+        Some(VideoCodec::Hevc) => "hvc1.1.6.L120.90",
+        Some(VideoCodec::Av1) if is_10_bit(src) => "av01.0.08M.10",
+        Some(VideoCodec::Av1) => "av01.0.08M.08",
         _ => "avc1.640028",
     };
     let audio = match audio {
         AudioPlan::None => None,
         AudioPlan::Aac { .. } => Some("mp4a.40.2"),
-        AudioPlan::Copy => Some(match src.audio.first().map(|a| a.0) {
+        AudioPlan::Copy => Some(match src.main_audio.map(|track| track.codec) {
             Some(AudioCodec::Ac3) => "ac-3",
             Some(AudioCodec::Eac3) => "ec-3",
             Some(AudioCodec::Opus) => "opus",
@@ -256,7 +280,7 @@ pub fn plan_lane(src: &SourceFacts, screen: &ScreenCaps, env: &Env, night: bool)
     if !video_decodes(src, screen) {
         return plan(Lane::Sibling { reason: SiblingReason::Codec }, handoff_truth(screen), None);
     }
-    let main_audio = src.audio.first().map(|a| a.0);
+    let main_audio = src.main_audio.map(|track| track.codec);
     let audio_ok = main_audio.is_none_or(|codec| decodes(screen, codec));
 
     // Direct: verified seekable MP4, decodable codecs, Safari-safe HEVC tag.
@@ -268,7 +292,8 @@ pub fn plan_lane(src: &SourceFacts, screen: &ScreenCaps, env: &Env, night: bool)
             _ => true,
         }
         && src.dv_profile.is_none();
-    if mp4_ok && audio_ok && !night {
+    let direct_audio = audio_ok && (!screen.mse || native_hls_first(screen) || main_audio.is_none_or(|codec| codec == AudioCodec::Aac));
+    if mp4_ok && direct_audio && !night {
         let via = if env.locality == Locality::Lan { DirectVia::Cdn } else { DirectVia::Brain };
         return plan(Lane::Direct { via }, "Same print".into(), None);
     }
@@ -280,7 +305,7 @@ pub fn plan_lane(src: &SourceFacts, screen: &ScreenCaps, env: &Env, night: bool)
         };
         let audio = match main_audio {
             None => AudioPlan::None,
-            Some(AudioCodec::Ac3 | AudioCodec::Eac3) if audio_ok && !night && screen.native_hls => AudioPlan::Copy,
+            Some(AudioCodec::Ac3 | AudioCodec::Eac3) if audio_ok && !night && native_hls_first(screen) => AudioPlan::Copy,
             Some(AudioCodec::Aac) if !night => AudioPlan::Copy,
             Some(_) => AudioPlan::Aac { night },
         };
@@ -399,7 +424,7 @@ mod tests {
             fps: Some((24000, 1001)),
             duration_ms: Some(7_200_000),
             hdr: HdrFormat::Hdr10,
-            audio: vec![(AudioCodec::Eac3, Some(6))],
+            main_audio: Some(MainAudio { index: 0, codec: AudioCodec::Eac3, channels: Some(6) }),
             cues: CuesState::Present,
             size_bytes: Some(70_000_000_000),
             verified: true,
@@ -416,7 +441,7 @@ mod tests {
             height: Some(1080),
             fps: Some((24000, 1001)),
             duration_ms: Some(7_200_400),
-            audio: vec![(AudioCodec::Aac, Some(2))],
+            main_audio: Some(MainAudio { index: 0, codec: AudioCodec::Aac, channels: Some(2) }),
             sample_entry: Some(*b"avc1"),
             size_bytes: Some(4_000_000_000),
             verified: true,
@@ -485,7 +510,7 @@ mod tests {
 
         let sdr_avc_eac3 = SourceFacts {
             container: Container::Mkv,
-            audio: vec![(AudioCodec::Eac3, Some(6))],
+            main_audio: Some(MainAudio { index: 0, codec: AudioCodec::Eac3, channels: Some(6) }),
             ..mp4_avc()
         };
         let chrome = plan_lane(&sdr_avc_eac3, &chrome_sdr(), &env(Locality::Tailnet), false);
@@ -499,6 +524,49 @@ mod tests {
         // Night mix never plays Direct (it needs the brain's mix).
         let direct_night = plan_lane(&mp4_avc(), &chrome_sdr(), &env(Locality::Lan), true);
         assert!(matches!(direct_night.lane, Lane::Remux { audio: AudioPlan::Aac { night: true }, .. }));
+    }
+
+    #[test]
+    fn chromium_hls_probe_does_not_authorize_dolby_copy_or_infuse() {
+        let android = ScreenCaps { mse: true, ..safari() };
+        assert_eq!(handoff_truth(&android), "This print plays best in VLC");
+        for codec in [AudioCodec::Ac3, AudioCodec::Eac3, AudioCodec::Opus] {
+            let source = SourceFacts {
+                main_audio: Some(MainAudio { index: 1, codec, channels: Some(6) }),
+                ..mp4_avc()
+            };
+            let plan = plan_lane(&source, &android, &env(Locality::Remote), false);
+            assert!(matches!(plan.lane, Lane::Remux { audio: AudioPlan::Aac { night: false }, .. }));
+            assert_eq!(plan.mime.as_deref(), Some(r#"video/mp4; codecs="avc1.640028,mp4a.40.2""#));
+        }
+        let safari_with_mse = ScreenCaps { prefer_native_hls: true, apple: Some(true), ..android };
+        assert_eq!(handoff_truth(&safari_with_mse), "This print plays best in Infuse");
+        assert!(matches!(
+            plan_lane(&mkv_hevc(), &safari_with_mse, &env(Locality::Remote), false).lane,
+            Lane::Remux { audio: AudioPlan::Copy, .. }
+        ));
+    }
+
+    #[test]
+    fn mime_and_decode_gate_match_the_probed_bit_depth() {
+        for (codec, depth, codec_string) in [
+            (VideoCodec::Hevc, 8, "hvc1.1.6.L120.90"),
+            (VideoCodec::Hevc, 10, "hvc1.2.4.L153.B0"),
+            (VideoCodec::Av1, 8, "av01.0.08M.08"),
+            (VideoCodec::Av1, 10, "av01.0.08M.10"),
+        ] {
+            let src = SourceFacts {
+                container: Container::Mkv, vcodec: Some(codec), bit_depth: Some(depth), ..mp4_avc()
+            };
+            let ten_only = ScreenCaps { hevc_10: Some(true), av1_10: Some(true), ..chrome_sdr() };
+            let eight_only = ScreenCaps { hevc: true, av1: true, hevc_10: Some(false), av1_10: Some(false), ..chrome_sdr() };
+            let (supports, lacks) = if depth == 10 { (ten_only, eight_only) } else { (eight_only, ten_only) };
+            assert_eq!(
+                plan_lane(&src, &supports, &env(Locality::Remote), false).mime,
+                Some(format!(r#"video/mp4; codecs="{codec_string},mp4a.40.2""#))
+            );
+            assert_eq!(plan_lane(&src, &lacks, &env(Locality::Remote), false).lane, Lane::Sibling { reason: SiblingReason::Codec });
+        }
     }
 
     #[test]
@@ -549,5 +617,22 @@ mod tests {
                 assert!(!truth.contains(jargon), "{truth}");
             }
         }
+    }
+
+    #[test]
+    fn from_container_preserves_ffmpeg_audio_ordinal_past_disabled_tracks() {
+        let mut facts = ContainerFacts { container: Container::Mkv, ..Default::default() };
+        facts.audio_tracks.push(crate::preflight::model::AudioTrack {
+            track_idx: 3,
+            stream_index: Some(1), // track 0 was disabled in Matroska
+            codec: AudioCodec::Aac,
+            channels: Some(2),
+            lang: Some("eng".into()),
+            title: None,
+            is_default: true,
+            is_commentary: false,
+        });
+        let src = SourceFacts::from_container(&facts, None);
+        assert_eq!(src.main_audio.map(|a| a.index), Some(1));
     }
 }

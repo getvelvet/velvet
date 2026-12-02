@@ -6,7 +6,8 @@
 //!   five minutes ([`velvet_proto::ends_before_budget`]), so the brain never
 //!   guesses a household's timezone and the cache stays warm while the clock
 //!   ticks. `tonight:ends_before:movies` is the catalog entry: it answers with
-//!   the brain's own clock and the default 11 PM lights out.
+//!   the brain's own clock and the household `Lights out`
+//!   ([`crate::household`]), or the default 11 PM when Lights out is Off.
 //! * `tonight:under95:movies` — films under 95 minutes.
 //! * `tonight:miniseries:tv` — finished miniseries you can watch in a
 //!   weekend (2–13 episodes, at most 12 hours, ended).
@@ -23,7 +24,7 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use velvet_proto::{
     DEFAULT_LIGHTS_OUT_MINS, ENDS_BEFORE_BUCKET_MINS, ExternalIds, FeedPageResponse, MediaItem,
-    MediaKind, SeriesRun, ends_before_budget,
+    MediaKind, SeriesRun, ends_before_budget, lights_out_label,
 };
 
 use crate::BrainState;
@@ -61,12 +62,21 @@ pub enum TonightLens {
 }
 
 /// Parse a Tonight feed key. `ends_before` uses the brain's clock with the
-/// default lights out; `None` minutes means nothing could finish tonight.
-pub fn parse_feed(feed: &str, now_local_mins: u16) -> Option<Option<TonightLens>> {
+/// household's `lights_out_mins` (the 11 PM default when it is Off/`None`);
+/// `None` minutes means nothing could finish tonight.
+pub fn parse_feed(
+    feed: &str,
+    now_local_mins: u16,
+    lights_out_mins: Option<u16>,
+) -> Option<Option<TonightLens>> {
     match feed {
-        ENDS_BEFORE_FEED => {
-            Some(ends_before_budget(now_local_mins, DEFAULT_LIGHTS_OUT_MINS).map(TonightLens::Fits))
-        }
+        ENDS_BEFORE_FEED => Some(
+            ends_before_budget(
+                now_local_mins,
+                lights_out_mins.unwrap_or(DEFAULT_LIGHTS_OUT_MINS),
+            )
+            .map(TonightLens::Fits),
+        ),
         UNDER_95_FEED => Some(Some(TonightLens::Fits(95))),
         MINISERIES_FEED => Some(Some(TonightLens::Miniseries)),
         _ => {
@@ -78,11 +88,19 @@ pub fn parse_feed(feed: &str, now_local_mins: u16) -> Option<Option<TonightLens>
     }
 }
 
-pub fn feed_title(feed: &str) -> (String, String) {
+/// Shelf title and section. `Ends Before` names the household's Lights out
+/// (`Ends Before 10:30 PM`, `Ends Before Midnight`), or 11 PM when Off/`None`.
+pub fn feed_title(feed: &str, lights_out_mins: Option<u16>) -> (String, String) {
     match feed {
         UNDER_95_FEED => ("Under 95 Minutes".into(), "movies".into()),
         MINISERIES_FEED => ("One-Weekend Miniseries".into(), "tv".into()),
-        _ => ("Ends Before 11 PM".into(), "movies".into()),
+        _ => (
+            format!(
+                "Ends Before {}",
+                lights_out_label(lights_out_mins.unwrap_or(DEFAULT_LIGHTS_OUT_MINS))
+            ),
+            "movies".into(),
+        ),
     }
 }
 
@@ -384,10 +402,21 @@ pub async fn fetch_tonight_feed(
     let page = page.max(1);
     let now = chrono::Local::now();
     let now_mins = u16::try_from(now.hour() * 60 + now.minute()).unwrap_or(0);
-    let Some(lens) = parse_feed(feed, now_mins) else {
+    // Only the catalog `ends_before` entry reads the household Lights out
+    // (the TV's `fits:<mins>` keys already carry its own budget).
+    let lights_out = if feed == ENDS_BEFORE_FEED {
+        crate::household::load(state)
+            .await
+            .map_err(|err| tracing::debug!(error = %err, "household prefs unavailable"))
+            .ok()
+            .and_then(|p| p.lights_out_mins)
+    } else {
+        None
+    };
+    let Some(lens) = parse_feed(feed, now_mins, lights_out) else {
         bail!("unknown tonight feed");
     };
-    let (title, section) = feed_title(feed);
+    let (title, section) = feed_title(feed, lights_out);
     let empty = |page| FeedPageResponse {
         feed: feed.to_string(),
         title: title.clone(),
@@ -449,34 +478,62 @@ mod tests {
     #[test]
     fn feed_keys_parse_to_bucketed_budgets() {
         assert_eq!(
-            parse_feed(UNDER_95_FEED, 0),
+            parse_feed(UNDER_95_FEED, 0, None),
             Some(Some(TonightLens::Fits(95)))
         );
         assert_eq!(
-            parse_feed(MINISERIES_FEED, 0),
+            parse_feed(MINISERIES_FEED, 0, None),
             Some(Some(TonightLens::Miniseries))
         );
         assert_eq!(
-            parse_feed("tonight:fits:movies:123", 0),
+            parse_feed("tonight:fits:movies:123", 0, None),
             Some(Some(TonightLens::Fits(120)))
         );
         assert_eq!(
-            parse_feed("tonight:fits:movies:20", 0),
+            parse_feed("tonight:fits:movies:20", 0, None),
             Some(None),
             "nothing fits"
         );
         assert_eq!(
-            parse_feed("tonight:fits:movies:9999", 0),
+            parse_feed("tonight:fits:movies:9999", 0, None),
             Some(Some(TonightLens::Fits(600)))
         );
         // 8:47 PM with the default 11 PM lights out.
         assert_eq!(
-            parse_feed(ENDS_BEFORE_FEED, 20 * 60 + 47),
+            parse_feed(ENDS_BEFORE_FEED, 20 * 60 + 47, None),
             Some(Some(TonightLens::Fits(120)))
         );
-        assert_eq!(parse_feed(ENDS_BEFORE_FEED, 22 * 60 + 55), Some(None));
-        assert_eq!(parse_feed("tonight:nope", 0), None);
-        assert_eq!(parse_feed("tonight:fits:movies:abc", 0), None);
+        assert_eq!(parse_feed(ENDS_BEFORE_FEED, 22 * 60 + 55, None), Some(None));
+        assert_eq!(parse_feed("tonight:nope", 0, None), None);
+        assert_eq!(parse_feed("tonight:fits:movies:abc", 0, None), None);
+    }
+
+    #[test]
+    fn ends_before_follows_the_household_lights_out() {
+        // 8:47 PM with a 10 PM household Lights out: 73 − 10 = 63 → 60.
+        assert_eq!(
+            parse_feed(ENDS_BEFORE_FEED, 20 * 60 + 47, Some(22 * 60)),
+            Some(Some(TonightLens::Fits(60)))
+        );
+        // Past midnight: 9:00 PM with a 1:00 AM Lights out.
+        assert_eq!(
+            parse_feed(ENDS_BEFORE_FEED, 21 * 60, Some(60)),
+            Some(Some(TonightLens::Fits(230)))
+        );
+        // Lights out Off falls back to the 11 PM catalog default.
+        assert_eq!(
+            parse_feed(ENDS_BEFORE_FEED, 20 * 60 + 47, None),
+            parse_feed(ENDS_BEFORE_FEED, 20 * 60 + 47, Some(DEFAULT_LIGHTS_OUT_MINS))
+        );
+        // `fits:<mins>` keys carry the TV's own budget and ignore it.
+        assert_eq!(
+            parse_feed("tonight:fits:movies:123", 20 * 60, Some(21 * 60)),
+            Some(Some(TonightLens::Fits(120)))
+        );
+        assert_eq!(feed_title(ENDS_BEFORE_FEED, None).0, "Ends Before 11 PM");
+        assert_eq!(feed_title(ENDS_BEFORE_FEED, Some(22 * 60 + 30)).0, "Ends Before 10:30 PM");
+        assert_eq!(feed_title(ENDS_BEFORE_FEED, Some(0)).0, "Ends Before Midnight");
+        assert_eq!(feed_title(UNDER_95_FEED, Some(0)).0, "Under 95 Minutes");
     }
 
     #[test]

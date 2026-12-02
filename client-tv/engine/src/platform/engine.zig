@@ -231,6 +231,15 @@ pub const VelvetEngine = struct {
         self.frame_status |= 1;
     }
 
+    /// Video aspect + applied Fit / Fill (separate from playback info so chapters survive).
+    pub fn setVideoGeometryJson(self: *VelvetEngine, json: []const u8) void {
+        self.state.setVideoGeometryJson(json) catch |err| {
+            std.log.warn("Velvet setVideoGeometryJson failed: {}", .{err});
+            return;
+        };
+        self.frame_status |= 1;
+    }
+
     pub fn remoteSkipSegment(self: *VelvetEngine, playback_id: []const u8, offer_id: []const u8) bool {
         const handled = self.state.triggerRemoteSkipSegment(playback_id, offer_id);
         if (handled) self.frame_status |= 1;

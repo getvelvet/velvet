@@ -397,6 +397,7 @@ pub const SCRUB_BAR_FRAG_SRC =
     \\uniform vec4 uTick1;     // normalized chapter ticks 4..7
     \\uniform vec4 uTick2;     // normalized chapter ticks 8..11
     \\uniform vec4 uTick3;     // normalized chapter ticks 12..15
+    \\uniform float uHotTick;  // Chapter Snap: magnetized chapter start (0 = none)
     \\
     \\out vec4 fragColor;
     \\
@@ -471,6 +472,15 @@ pub const SCRUB_BAR_FRAG_SRC =
     \\            float tickAlpha = tm * (behind ? 0.88 : 0.36);
     \\            col.rgb = mix(col.rgb, tickCol, clamp(tickAlpha * 1.4, 0.0, 1.0));
     \\            col.a = max(col.a, tickAlpha);
+    \\        }
+    \\        if (uHotTick > 0.0) {
+    \\            // Chapter Snap detent: a taller Champagne notch that stands proud of the thumb.
+    \\            float hx = padX + trackW * uHotTick;
+    \\            float hmx = 1.0 - smoothstep(1.1, 2.0, abs(vLocalPx.x - hx));
+    \\            float hmy = 1.0 - smoothstep(16.4, 17.4, abs(vLocalPx.y - cy));
+    \\            float hm = hmx * hmy;
+    \\            col.rgb = mix(col.rgb, uAccentRgb, hm);
+    \\            col.a = max(col.a, hm * 0.96);
     \\        }
     \\        float dThumb = length(vLocalPx - vec2(fillX, cy));
     \\        float halo = (1.0 - smoothstep(10.0, 18.5, dThumb)) * 0.42 * uFocused;

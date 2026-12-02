@@ -17,13 +17,13 @@ use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use futures::StreamExt;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use velvet_proto::lenses::{
     CreditEvidence, CreditRole, EvidenceAlias, EvidenceIds, EvidenceTitle, WorkEvidence, WorkRef,
 };
 use velvet_proto::{
     AdaptivePalette, ConnectionRole, ConnectionWall, EdgeNodeKind, EntityKind, ExternalIds,
-    MediaItem, MediaKind, RecallResponse, StreamCandidate, StreamResolveRequest,
+    MAX_WORK_CONNECTIONS, MIN_CONNECTION_TITLES, MediaItem, MediaKind, RecallResponse, StreamCandidate, StreamResolveRequest,
     StreamResolveResponse, TitleKind, WorkConnection, WorkDomain, WorkRecord, WorkStatus,
     wall_summary,
 };
@@ -419,9 +419,14 @@ fn digits(raw: &str) -> Option<u64> {
 /// `al:staff:<n>`) with a person role; `studio` takes `tmdb:company:<n>`,
 /// `tmdb:network:<n>` or `anilist:studio:<n>` (`al:studio:<n>`) with
 /// `produced_by`; `collection` takes `tmdb:collection:<n>` with
-/// `in_collection`. Anything else is refused before a provider is asked or
-/// a graph row is written.
+/// `in_collection`; `work` takes `tmdb:movie:<n>`, `tmdb:tv:<n>` or
+/// `anilist:media:<n>` and only with `similar_to` ("More like this").
+/// Anything else is refused before a provider is asked or a graph row is
+/// written.
 pub fn wall_node_agrees(kind: EdgeNodeKind, id: &str, role: Option<ConnectionRole>) -> bool {
+    if kind == EdgeNodeKind::Work {
+        return role == Some(ConnectionRole::SimilarTo) && SimilarOrigin::from_node_id(id).is_some();
+    }
     let prefixes: &[&str] = match kind {
         EdgeNodeKind::Person => &["tmdb:person:", "anilist:staff:", "al:staff:"],
         EdgeNodeKind::Studio => &[
@@ -431,7 +436,7 @@ pub fn wall_node_agrees(kind: EdgeNodeKind, id: &str, role: Option<ConnectionRol
             "al:studio:",
         ],
         EdgeNodeKind::Collection => &["tmdb:collection:"],
-        EdgeNodeKind::Work => return false,
+        EdgeNodeKind::Work => unreachable!("handled above"),
     };
     let shaped = prefixes
         .iter()
@@ -707,7 +712,7 @@ fn role_jobs(role: ConnectionRole) -> &'static [&'static str] {
         ConnectionRole::CreatedBy => &["Creator"],
         ConnectionRole::ScoredBy => &["Original Music Composer", "Music", "Composer"],
         ConnectionRole::ShotBy => &["Director of Photography"],
-        ConnectionRole::ProducedBy | ConnectionRole::InCollection => &[],
+        ConnectionRole::ProducedBy | ConnectionRole::InCollection | ConnectionRole::SimilarTo => &[],
     }
 }
 
@@ -1179,6 +1184,8 @@ fn person_entries(credits: &CombinedCredits, role: ConnectionRole) -> Vec<Provid
 /// title and its ≤ 5 connections). Returns the work id. Single-flight per
 /// title; a fresh marker answers from the database alone.
 pub async fn ensure_work_graph(state: &Arc<BrainState>, media_id: &str) -> Option<i64> {
+    // "More like this" warms beside the graph (its own job and cache).
+    spawn_similar_warm(state, media_id);
     let marker = format!("graph:v1:{media_id}");
     if let Ok(Some((_, updated_at))) = state.db.kv_get_with_updated_at(&marker).await
         && velvet_db::is_fresh(updated_at, Utc::now(), GRAPH_TTL_SECS)
@@ -1286,10 +1293,23 @@ pub async fn media_connections(state: &Arc<BrainState>, media_id: &str) -> Vec<W
             work_for_media(state, media_id).await
         }
     };
-    match work_id {
+    let mut connections = match work_id {
         Some(wid) => state.db.work_connections(wid).await.unwrap_or_default(),
         None => Vec::new(),
+    };
+    let mut chip = similar_chip(state, media_id, None).await;
+    if chip.is_none()
+        && let Some(origin) = similar_origin_for_media(state, media_id).await
+    {
+        let _ = tokio::time::timeout(
+            Duration::from_millis(1500),
+            fetch_similar_origin(state, origin, false),
+        )
+        .await;
+        chip = similar_chip(state, media_id, None).await;
     }
+    append_similar(&mut connections, chip);
+    connections
 }
 
 /// Connections already in the graph (no provider calls), plus a background
@@ -1298,6 +1318,8 @@ pub async fn attach_known_connections(state: &Arc<BrainState>, item: &mut MediaI
     if let Some(wid) = work_for_media(state, &item.id).await.or(item.work_id) {
         item.connections = state.db.work_connections(wid).await.unwrap_or_default();
     }
+    let chip = similar_chip(state, &item.id, Some(&item.title)).await;
+    append_similar(&mut item.connections, chip);
     let job = format!("graph-bg:{}", item.id);
     if state.try_begin_job(&job) {
         let bg = state.clone();
@@ -1590,6 +1612,9 @@ pub async fn connection_wall(
     local_only: bool,
     device: Option<&str>,
 ) -> anyhow::Result<Option<ConnectionWall>> {
+    if kind == EdgeNodeKind::Work {
+        return Ok(similar_wall(state, id, local_only, device).await);
+    }
     let canonical = canonical_wall_node_id(id);
     let id = canonical.as_ref();
     let members = state.db.connection_members(kind, id, role).await?;
@@ -1668,6 +1693,469 @@ pub async fn connection_wall(
         items,
         enriched,
     }))
+}
+
+// ---------------------------------------------------------------------------
+// "More like this" (`similar_to`)
+// ---------------------------------------------------------------------------
+
+/// Recommendations are re-read from the providers at most this often.
+const SIMILAR_TTL_SECS: u64 = 3 * 24 * 3600;
+/// Partial sets (e.g. AniList temporarily rate-limited while TMDb answered)
+/// expire quickly so AniList recommendations return once capacity frees up.
+const SIMILAR_PARTIAL_TTL_SECS: u64 = 10 * 60;
+/// Posters per "More like this" wall.
+const SIMILAR_LIMIT: usize = 24;
+/// Below this many TMDb `/recommendations`, `/similar` tops the list up.
+const SIMILAR_TMDB_ENOUGH: usize = 8;
+const SIMILAR_KEY_PREFIX: &str = "similar:v1:";
+
+/// The title a "More like this" wall is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimilarOrigin {
+    Movie(u64),
+    Tv(u64),
+    Anilist(u64),
+}
+
+impl SimilarOrigin {
+    /// Wall node id: `tmdb:movie:<n>`, `tmdb:tv:<n>`, `anilist:media:<n>`.
+    pub fn node_id(self) -> String {
+        match self {
+            Self::Movie(n) => format!("tmdb:movie:{n}"),
+            Self::Tv(n) => format!("tmdb:tv:{n}"),
+            Self::Anilist(n) => format!("anilist:media:{n}"),
+        }
+    }
+
+    pub fn from_node_id(id: &str) -> Option<Self> {
+        if let Some(n) = id.strip_prefix("tmdb:movie:").and_then(digits) {
+            Some(Self::Movie(n))
+        } else if let Some(n) = id.strip_prefix("tmdb:tv:").and_then(digits) {
+            Some(Self::Tv(n))
+        } else {
+            id.strip_prefix("anilist:media:").and_then(digits).map(Self::Anilist)
+        }
+    }
+
+    /// Canonical media id (and the `similar:v1:<media_id>` cache key).
+    pub fn media_id(self) -> String {
+        match self {
+            Self::Movie(n) => format!("movie:{n}"),
+            Self::Tv(n) => format!("series:{n}"),
+            Self::Anilist(n) => format!("al:{n}"),
+        }
+    }
+
+    /// Every card id that *is* the origin (never recommended to itself).
+    fn self_ids(self) -> Vec<String> {
+        match self {
+            Self::Movie(n) => vec![format!("movie:{n}")],
+            Self::Tv(n) => vec![
+                format!("series:{n}"),
+                format!("anime:{n}"),
+                format!("tv:{n}"),
+            ],
+            Self::Anilist(n) => vec![format!("al:{n}"), format!("anilist:{n}")],
+        }
+    }
+
+    fn cache_key(self) -> String {
+        format!("{SIMILAR_KEY_PREFIX}{}", self.media_id())
+    }
+}
+
+/// The origin behind a Detail media id: `movie:`, `series:`/`tv:`/`show:`/
+/// `anime:` (TMDb TV), `al:` (AniList), or a `work:` through its aliases.
+async fn similar_origin_for_media(state: &BrainState, media_id: &str) -> Option<SimilarOrigin> {
+    if let Some(al) = crate::parse_anilist_id(media_id) {
+        return Some(SimilarOrigin::Anilist(al));
+    }
+    if let Some(wid) = crate::parse_work_id(media_id) {
+        let aliases = state.db.get_aliases_for_work(wid).await.ok()?;
+        let confirmed = |ns: &str, kind: &str| {
+            aliases
+                .iter()
+                .filter(|a| {
+                    a.namespace == ns
+                        && a.entity_kind == kind
+                        && a.state == velvet_proto::AliasState::Confirmed
+                        && a.span.is_none()
+                })
+                .find_map(|a| digits(&a.external_id))
+        };
+        return confirmed("anilist", "anime")
+            .map(SimilarOrigin::Anilist)
+            .or_else(|| confirmed("tmdb", "movie").map(SimilarOrigin::Movie))
+            .or_else(|| confirmed("tmdb", "tv").map(SimilarOrigin::Tv));
+    }
+    let (prefix, raw) = media_id.split_once(':')?;
+    let id = digits(raw)?;
+    match prefix {
+        "movie" => Some(SimilarOrigin::Movie(id)),
+        "series" | "tv" | "show" | "anime" => Some(SimilarOrigin::Tv(id)),
+        _ => None,
+    }
+}
+
+/// One title's recommendations, in provider order (cached in `brain_kv`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SimilarSet {
+    /// The origin's display title (the strip chip's name).
+    #[serde(default)]
+    pub origin_title: String,
+    #[serde(default)]
+    pub items: Vec<MediaItem>,
+    /// True when AniList recommendations were skipped due to a transient error
+    /// or rate-limit while TMDb answered; cached with [`SIMILAR_PARTIAL_TTL_SECS`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+}
+
+/// The cached set for `origin` and whether it is still fresh.
+async fn cached_similar(state: &BrainState, origin: SimilarOrigin) -> Option<(SimilarSet, bool)> {
+    let (raw, updated_at) = state
+        .db
+        .kv_get_with_updated_at(&origin.cache_key())
+        .await
+        .ok()
+        .flatten()?;
+    let set = serde_json::from_str::<SimilarSet>(&raw).ok()?;
+    let ttl = if set.partial { SIMILAR_PARTIAL_TTL_SECS } else { SIMILAR_TTL_SECS };
+    Some((set, velvet_db::is_fresh(updated_at, Utc::now(), ttl)))
+}
+
+/// Recommendations for a Detail media id ("More like this"): TMDb
+/// `/{movie|tv}/{id}/recommendations` (topped up from `/similar` when it
+/// returns fewer than [`SIMILAR_TMDB_ENOUGH`]) and, for anime, AniList's
+/// `recommendations:<id>` lens first. The origin is excluded, cards are
+/// de-duplicated and anime cards unified. Cached for
+/// [`SIMILAR_TTL_SECS`] under `similar:v1:<media_id>`.
+pub async fn fetch_similar(state: &Arc<BrainState>, media_id: &str) -> Option<SimilarSet> {
+    let origin = similar_origin_for_media(state, media_id).await?;
+    fetch_similar_origin(state, origin, false).await
+}
+
+/// Warm a title's recommendations off the request path (one job per title;
+/// a fresh cache answers without a provider call).
+fn spawn_similar_warm(state: &Arc<BrainState>, media_id: &str) {
+    let job = format!("similar-bg:{media_id}");
+    if !state.try_begin_job(&job) {
+        return;
+    }
+    let bg = state.clone();
+    let media_id = media_id.to_string();
+    tokio::spawn(async move {
+        if let Some(origin) = similar_origin_for_media(&bg, &media_id).await {
+            let _ = fetch_similar_origin(&bg, origin, true).await;
+        }
+        bg.end_job(&job);
+    });
+}
+
+async fn fetch_similar_origin(
+    state: &Arc<BrainState>,
+    origin: SimilarOrigin,
+    background: bool,
+) -> Option<SimilarSet> {
+    let cached = cached_similar(state, origin).await;
+    if let Some((set, true)) = cached {
+        return Some(set);
+    }
+    let key = origin.cache_key();
+    let _guard = match enter_single_flight(state, &key) {
+        SingleFlight::Leader(g) => g,
+        SingleFlight::Follower(waiter) => {
+            let _ = tokio::time::timeout(GRAPH_WAIT, waiter).await;
+            return cached_similar(state, origin).await.map(|(set, _)| set).or(cached.map(|(s, _)| s));
+        }
+    };
+    let built = build_similar(state, origin, background).await;
+    match built {
+        Some(set) => {
+            if let Ok(raw) = serde_json::to_string(&set) {
+                let _ = state.db.kv_set(&key, &raw).await;
+            }
+            Some(set)
+        }
+        // Every provider failed: keep serving the stale copy, cache nothing.
+        None => cached.map(|(set, _)| set),
+    }
+}
+
+/// The AniList id and TMDb origin a recommendation set draws from.
+async fn similar_sources(state: &BrainState, origin: SimilarOrigin) -> (Option<u64>, Option<(&'static str, u64)>, Option<i64>) {
+    match origin {
+        SimilarOrigin::Movie(n) => {
+            // An anime film linked to AniList still reads TMDb only (AniList
+            // recommendations are keyed by the AniList entry, not the film).
+            (None, Some(("movie", n)), None)
+        }
+        SimilarOrigin::Tv(n) => {
+            let anime_id = format!("anime:{n}");
+            let work = state
+                .db
+                .native_work_ids_for_media(&[anime_id.as_str()])
+                .await
+                .ok()
+                .and_then(|m| m.get(&anime_id).copied());
+            let al = match work {
+                Some(w) => crate::anime_crosswalk::anilist_id_of(state, w).await,
+                None => None,
+            };
+            (al, Some(("tv", n)), work)
+        }
+        SimilarOrigin::Anilist(al) => {
+            let work = state
+                .db
+                .resolve_work_id("anilist", "anime", &al.to_string(), None)
+                .await
+                .ok()
+                .flatten();
+            let tmdb = match work {
+                Some(w) => crate::anime_crosswalk::tmdb_link_for_work(state, w).await.map(|(t, _)| ("tv", t)),
+                None => None,
+            };
+            (Some(al), tmdb, work)
+        }
+    }
+}
+
+/// Build a fresh set; `None` when every provider asked failed (nothing to
+/// cache).
+async fn build_similar(state: &Arc<BrainState>, origin: SimilarOrigin, background: bool) -> Option<SimilarSet> {
+    let (anilist, tmdb, origin_work) = similar_sources(state, origin).await;
+    let mut answered = false;
+    let mut partial = false;
+    let mut items: Vec<MediaItem> = Vec::new();
+    // Anime: AniList's community recommendations lead.
+    if let Some(al) = anilist {
+        if let Some(found) = anilist_similar_items(state, al, background).await {
+            answered = true;
+            items.extend(found);
+        } else if state.plugins.evidence_provider_ids().iter().any(|id| id == "anilist") {
+            partial = true;
+        }
+    }
+    if let Some((kind, id)) = tmdb
+        && let Some(rows) = tmdb_similar_rows(state, kind, id).await
+    {
+        answered = true;
+        let cards: Vec<MediaItem> = rows
+            .iter()
+            .filter(|e| e.poster_path.is_some())
+            .filter_map(entry_item)
+            .collect();
+        let mut cards = state.defer_catalog_items(cards).await;
+        // Cache-safe unify: ratings are overlaid when the wall is read.
+        crate::anime_enrich::unify_anime_cards_for_cache(state, &mut cards, Some(state)).await;
+        items.extend(cards);
+    }
+    if !answered {
+        return None;
+    }
+    let mut items = similar_unique(origin, origin_work, items);
+    items.truncate(SIMILAR_LIMIT);
+    let origin_title = similar_origin_title(state, origin, origin_work).await;
+    Some(SimilarSet { origin_title, items, partial })
+}
+
+/// Drop the origin itself and repeats (by id, and by work for anime cards
+/// that reached the list from both AniList and TMDb), keeping provider order.
+fn similar_unique(origin: SimilarOrigin, origin_work: Option<i64>, items: Vec<MediaItem>) -> Vec<MediaItem> {
+    let self_ids = origin.self_ids();
+    let mut ids = HashSet::new();
+    let mut works = HashSet::new();
+    items
+        .into_iter()
+        .filter(|i| !self_ids.contains(&i.id))
+        .filter(|i| i.work_id.is_none_or(|w| Some(w) != origin_work))
+        .filter(|i| ids.insert(i.id.clone()))
+        .filter(|i| i.work_id.is_none_or(|w| works.insert(w)))
+        .collect()
+}
+
+/// TMDb recommendations (topped up from `/similar`), `None` when both calls
+/// failed.
+async fn tmdb_similar_rows(state: &BrainState, kind: &'static str, id: u64) -> Option<Vec<ProviderEntry>> {
+    let page = |endpoint: &'static str| async move {
+        let body = fetch_tmdb_cached(
+            state,
+            &format!("tmdb:{endpoint}:{kind}:{id}"),
+            &format!("/{kind}/{id}/{endpoint}"),
+            &[],
+            provider_ttl,
+        )
+        .await
+        .map_err(|err| tracing::debug!(kind, id, endpoint, error = %err, "tmdb similar fetch failed"))
+        .ok()?;
+        serde_json::from_str::<DiscoverPage>(&body).ok()
+    };
+    let recs = page("recommendations").await;
+    let mut answered = recs.is_some();
+    let mut rows = recs.map(|p| p.results).unwrap_or_default();
+    if rows.len() < SIMILAR_TMDB_ENOUGH
+        && let Some(similar) = page("similar").await
+    {
+        answered = true;
+        rows.extend(similar.results);
+    }
+    // `/similar` rows carry no `media_type`: the endpoint decides it.
+    for row in &mut rows {
+        row.media_type = Some(kind.to_string());
+    }
+    answered.then_some(rows)
+}
+
+/// AniList `recommendations:<id>` cards (imported as works, in rating
+/// order). `None` when AniList could not answer; an AniList plugin without
+/// the lens answers an empty list.
+async fn anilist_similar_items(state: &Arc<BrainState>, anilist_id: u64, background: bool) -> Option<Vec<MediaItem>> {
+    if !state.plugins.evidence_provider_ids().iter().any(|id| id == "anilist") {
+        return None;
+    }
+    if !crate::anime::acquire_anilist_slot_for(state, background) {
+        return None;
+    }
+    let op = velvet_plugins::EvidenceOp::ReadLens {
+        lens: format!("recommendations:{anilist_id}"),
+    };
+    let (res, _) = state
+        .plugins
+        .evidence("anilist", &op, &velvet_plugins::EvidencePageRequest::default())
+        .await;
+    let page = match res {
+        Ok(page) => page,
+        Err(velvet_plugins::EvidenceFailure::NotFound) => return Some(Vec::new()),
+        Err(velvet_plugins::EvidenceFailure::RateLimited { retry_after }) => {
+            crate::anime::note_anilist_rate_limit(state, retry_after);
+            return None;
+        }
+        Err(err) => {
+            tracing::debug!(anilist_id, error = %err, "anilist recommendations unavailable");
+            return None;
+        }
+    };
+    if let Err(err) = crate::lenses::import_evidence_page(state, "anilist", &page.works, &page.credits, &page.relations).await {
+        tracing::debug!(anilist_id, error = %err, "anilist recommendations import failed");
+    }
+    let mut out = Vec::new();
+    for w in &page.works {
+        let Some(al) = w.ids.anilist.filter(|al| *al != anilist_id) else {
+            continue;
+        };
+        if let Ok(Some(wid)) = state.db.resolve_work_id("anilist", "anime", &al.to_string(), None).await
+            && let Ok(Some(work)) = state.db.get_work(wid).await
+        {
+            out.push(crate::anime::work_to_media_item(state, &work, None).await);
+        }
+    }
+    Some(out)
+}
+
+/// The origin's display title: the graph/provider title, else the catalog.
+async fn similar_origin_title(state: &BrainState, origin: SimilarOrigin, origin_work: Option<i64>) -> String {
+    let provider = match origin {
+        SimilarOrigin::Movie(n) => fetch_movie_graph(state, n).await.map(|g| g.title),
+        SimilarOrigin::Tv(n) => match origin_work {
+            Some(_) => None,
+            None => fetch_tv_graph(state, n).await.map(|g| g.name),
+        },
+        SimilarOrigin::Anilist(_) => None,
+    };
+    if let Some(title) = provider.filter(|t| !t.trim().is_empty()) {
+        return title.trim().to_string();
+    }
+    if let Some(wid) = origin_work
+        && let Ok(Some(work)) = state.db.get_work(wid).await
+    {
+        return crate::anime::latin_display_title(state, &work).await;
+    }
+    for id in origin.self_ids() {
+        if let Ok(Some(item)) = state.db.get_catalog_item(&id).await {
+            return item.title;
+        }
+    }
+    String::new()
+}
+
+/// The strip's "More like this" chip for a media id, from the cached set
+/// only (never a provider call): needs [`MIN_CONNECTION_TITLES`] titles.
+async fn similar_chip(state: &BrainState, media_id: &str, title_hint: Option<&str>) -> Option<WorkConnection> {
+    let origin = similar_origin_for_media(state, media_id).await?;
+    let (set, _) = cached_similar(state, origin).await?;
+    let titles = u32::try_from(set.items.len()).unwrap_or(u32::MAX);
+    if titles < MIN_CONNECTION_TITLES {
+        return None;
+    }
+    let name = Some(set.origin_title.trim())
+        .filter(|t| !t.is_empty())
+        .or(title_hint.map(str::trim).filter(|t| !t.is_empty()))?
+        .to_string();
+    Some(WorkConnection::new(
+        ConnectionRole::SimilarTo,
+        EdgeNodeKind::Work,
+        origin.node_id(),
+        name,
+        titles,
+    ))
+}
+
+/// Append the "More like this" chip last: at most four crew/collection
+/// chips, then this one (five in all).
+fn append_similar(connections: &mut Vec<WorkConnection>, chip: Option<WorkConnection>) {
+    connections.retain(|c| c.role != ConnectionRole::SimilarTo);
+    connections.truncate(MAX_WORK_CONNECTIONS);
+    connections.extend(chip);
+}
+
+/// The "More like this" wall: recommendations in provider order (never
+/// re-sorted by date), captioned `MORE LIKE THIS`.
+async fn similar_wall(
+    state: &Arc<BrainState>,
+    node_id: &str,
+    local_only: bool,
+    device: Option<&str>,
+) -> Option<ConnectionWall> {
+    let origin = SimilarOrigin::from_node_id(node_id)?;
+    let (set, enriched) = if local_only {
+        let (set, _) = cached_similar(state, origin).await?;
+        (set, false)
+    } else {
+        match tokio::time::timeout(ENRICH_WAIT, fetch_similar_origin(state, origin, false)).await {
+            Ok(Some(set)) => (set, true),
+            Ok(None) => return None,
+            Err(_) => {
+                tracing::debug!(node_id, "similar enrichment timed out; answering from cache");
+                (cached_similar(state, origin).await?.0, false)
+            }
+        }
+    };
+    let mut items = set.items;
+    if items.is_empty() && set.origin_title.trim().is_empty() {
+        return None;
+    }
+    items.truncate(WALL_LIMIT);
+    crate::anime_enrich::refresh_crosswalk_ratings(state, &mut items, Some(state)).await;
+    let _ = state.db.attach_latest_progress(&mut items).await;
+    state.prints.apply(device, &mut items);
+    let watched = items
+        .iter()
+        .filter(|i| i.progress.as_ref().is_some_and(|p| p.watched))
+        .count() as u32;
+    let role = ConnectionRole::SimilarTo;
+    Some(ConnectionWall {
+        role,
+        kind: EdgeNodeKind::Work,
+        id: origin.node_id(),
+        name: set.origin_title,
+        role_caption: role.caption().to_string(),
+        summary: wall_summary(&items),
+        total: items.len() as u32,
+        watched,
+        items,
+        enriched,
+    })
 }
 
 #[cfg(test)]
@@ -1997,6 +2485,95 @@ mod tests {
             canonical_wall_node_id("tmdb:person:947").as_ref(),
             "tmdb:person:947"
         );
+    }
+
+    #[test]
+    fn work_walls_are_similar_to_only() {
+        use ConnectionRole::*;
+        use EdgeNodeKind::*;
+        for id in ["tmdb:movie:329865", "tmdb:tv:1396", "anilist:media:154587"] {
+            assert!(wall_node_agrees(Work, id, Some(SimilarTo)), "{id}");
+            assert!(!wall_node_agrees(Work, id, None), "{id}: a work wall needs the role");
+            assert!(!wall_node_agrees(Work, id, Some(DirectedBy)), "{id}");
+            assert!(!wall_node_agrees(Work, id, Some(InCollection)), "{id}");
+        }
+        for bad in ["tmdb:movie:0", "tmdb:movie:abc", "tmdb:person:1", "movie:1", "anilist:studio:1", "al:1"] {
+            assert!(!wall_node_agrees(Work, bad, Some(SimilarTo)), "{bad}");
+        }
+        // similar_to never names a person, studio or collection node.
+        assert!(!wall_node_agrees(Person, "tmdb:person:1", Some(SimilarTo)));
+        assert!(!wall_node_agrees(Studio, "tmdb:company:1", Some(SimilarTo)));
+        assert!(!wall_node_agrees(Collection, "tmdb:collection:1", Some(SimilarTo)));
+    }
+
+    #[test]
+    fn similar_origins_round_trip_node_and_media_ids() {
+        for (node, media) in [
+            ("tmdb:movie:7", "movie:7"),
+            ("tmdb:tv:8", "series:8"),
+            ("anilist:media:9", "al:9"),
+        ] {
+            let origin = SimilarOrigin::from_node_id(node).unwrap();
+            assert_eq!(origin.node_id(), node);
+            assert_eq!(origin.media_id(), media);
+            assert_eq!(origin.cache_key(), format!("similar:v1:{media}"));
+        }
+        assert!(SimilarOrigin::Tv(8).self_ids().contains(&"anime:8".to_string()));
+    }
+
+    #[test]
+    fn similar_lists_drop_the_origin_and_repeats_in_provider_order() {
+        let card = |id: &str, work: Option<i64>| {
+            let mut item = bare_item(id.into(), MediaKind::Anime, id.into());
+            item.work_id = work;
+            item
+        };
+        let items = vec![
+            card("al:20", Some(20)),
+            card("al:1", Some(1)),
+            card("anime:5", None),
+            card("anime:777", Some(20)), // the same work, reached from TMDb
+            card("al:20", Some(20)),
+            card("movie:3", None),
+            card("al:30", Some(30)),
+            card("anime:6", Some(1)), // the origin's work under another id
+        ];
+        let ids: Vec<String> = similar_unique(SimilarOrigin::Anilist(1), Some(1), items)
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ids, ["al:20", "anime:5", "movie:3", "al:30"]);
+    }
+
+    #[test]
+    fn the_similar_chip_comes_last_after_at_most_four_connections() {
+        let chip = WorkConnection::new(
+            ConnectionRole::SimilarTo,
+            EdgeNodeKind::Work,
+            "tmdb:movie:1",
+            "Arrival",
+            12,
+        );
+        let mut connections: Vec<WorkConnection> = (0..4)
+            .map(|i| {
+                WorkConnection::new(
+                    ConnectionRole::ProducedBy,
+                    EdgeNodeKind::Studio,
+                    format!("tmdb:company:{i}"),
+                    "S",
+                    3,
+                )
+            })
+            .collect();
+        append_similar(&mut connections, Some(chip.clone()));
+        assert_eq!(connections.len(), velvet_proto::MAX_WORK_CONNECTIONS_WITH_SIMILAR);
+        assert_eq!(connections.last(), Some(&chip));
+        assert_eq!(chip.caption, "MORE LIKE THIS");
+        // Re-appending replaces, never duplicates; no chip leaves the strip alone.
+        append_similar(&mut connections, Some(chip.clone()));
+        assert_eq!(connections.iter().filter(|c| c.role == ConnectionRole::SimilarTo).count(), 1);
+        append_similar(&mut connections, None);
+        assert_eq!(connections.len(), MAX_WORK_CONNECTIONS);
     }
 
     #[test]

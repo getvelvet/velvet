@@ -184,6 +184,11 @@ string_enum! {
         /// `work shot_by person` — director of photography. Recall and
         /// Connection Walls only; never a Detail strip slot.
         ShotBy => "shot_by",
+        /// `work similar_to work` — "More like this": computed on read from
+        /// provider recommendations (TMDb `/recommendations` + `/similar`,
+        /// AniList `recommendations:<id>`), never persisted to the graph and
+        /// never a credit or narrative relation.
+        SimilarTo => "similar_to",
     }
 }
 
@@ -620,7 +625,8 @@ mod tests {
         assert_enum_contract(EdgeNodeKind::ALL, EdgeNodeKind::as_str, EdgeNodeKind::parse);
         assert_enum_contract(UnitKind::ALL, UnitKind::as_str, UnitKind::parse);
         assert_enum_contract(WatchCut::ALL, WatchCut::as_str, WatchCut::parse);
-        assert_eq!(EdgeKind::ALL.len(), 17);
+        assert_eq!(EdgeKind::ALL.len(), 18);
+        assert!(!EdgeKind::SimilarTo.is_credit() && !EdgeKind::SimilarTo.is_relation());
         assert_eq!(EntityKind::ALL.len(), 9);
         assert!(EdgeKind::CREDITS.iter().all(|k| !k.is_relation()));
     }

@@ -698,15 +698,23 @@ fn apply_tracks(payload: &[u8], full: bool, facts: &mut ContainerFacts) {
     if let Some(main) = pick_main_video(&tracks) {
         apply_video(main, &tracks, facts);
     }
-    for t in tracks.iter().filter(|t| t.enabled) {
-        match t.kind {
-            TRACK_AUDIO => facts.audio_tracks.push(audio_track(t)),
-            TRACK_SUBTITLE => {
-                if let Some(sub) = sub_track(t) {
-                    facts.sub_tracks.push(sub);
-                }
+    let mut audio_ordinal = 0usize;
+    for t in &tracks {
+        if t.kind == TRACK_AUDIO {
+            let ordinal = audio_ordinal;
+            audio_ordinal += 1;
+            if t.enabled {
+                facts.audio_tracks.push(audio_track(t, ordinal));
             }
-            _ => {}
+            continue;
+        }
+        if !t.enabled {
+            continue;
+        }
+        if t.kind == TRACK_SUBTITLE
+            && let Some(sub) = sub_track(t)
+        {
+            facts.sub_tracks.push(sub);
         }
     }
 }
@@ -937,7 +945,7 @@ fn apply_video(main: &TrackRec<'_>, tracks: &[TrackRec<'_>], facts: &mut Contain
     facts.hdr_evidence = class.evidence;
 }
 
-fn audio_track(t: &TrackRec<'_>) -> AudioTrack {
+fn audio_track(t: &TrackRec<'_>, stream_index: usize) -> AudioTrack {
     let id = t.codec_id;
     // Matroska `Channels` defaults to 1; codec private data refines a missing element.
     let channels = t
@@ -978,6 +986,7 @@ fn audio_track(t: &TrackRec<'_>) -> AudioTrack {
     };
     AudioTrack {
         track_idx: t.number,
+        stream_index: Some(stream_index),
         codec,
         channels,
         lang: track_lang(t),

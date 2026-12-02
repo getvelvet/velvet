@@ -57,7 +57,7 @@ class PlaybackSeriesQueueTest {
             .put(
                 JSONObject()
                     .put("season", 1).put("episode", 6).put("title", "What the Water Keeps")
-                    .put("runtime_mins", 51).put("still_path", "/art/s1e6.webp").put("air_date", "2024-04-05"),
+                    .put("rating", 9.2).put("runtime_mins", 51).put("still_path", "/art/s1e6.webp").put("air_date", "2024-04-05"),
             )
             .put(
                 JSONObject()
@@ -108,6 +108,10 @@ class PlaybackSeriesQueueTest {
         assertEquals(8, engineObj.getInt("current_episode"))
         assertEquals(75.0, engineObj.getDouble("credits_window_secs"), 0.01)
         assertFalse(engineObj.getBoolean("credits_exact"))
+        // The episode tray carries per-episode scores; unrated episodes send null.
+        val trayEps = engineObj.getJSONArray("episodes")
+        assertEquals(9.2, trayEps.getJSONObject(0).getDouble("rating"), 0.0001)
+        assertTrue(trayEps.getJSONObject(1).isNull("rating"))
     }
 
     @Test

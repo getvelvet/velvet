@@ -130,6 +130,8 @@ pub const ConnectionRole = enum {
     produced_by,
     in_collection,
     shot_by,
+    /// `kind: "work"`: titles the Brain finds alike (MORE LIKE THIS).
+    similar_to,
 
     pub fn fromWire(s: []const u8) ?ConnectionRole {
         inline for (@typeInfo(ConnectionRole).@"enum".fields) |f| {
@@ -142,6 +144,10 @@ pub const ConnectionRole = enum {
         return @tagName(self);
     }
 
+    pub fn as_str(self: ConnectionRole) []const u8 {
+        return self.wire();
+    }
+
     /// Detail strip micro-caps (`DIRECTED BY`, `MUSIC BY`, `STUDIO`, `PART OF`).
     pub fn caption(self: ConnectionRole) []const u8 {
         return switch (self) {
@@ -151,6 +157,7 @@ pub const ConnectionRole = enum {
             .produced_by => "STUDIO",
             .in_collection => "PART OF",
             .shot_by => "SHOT BY",
+            .similar_to => "MORE LIKE THIS",
         };
     }
 
@@ -163,18 +170,19 @@ pub const ConnectionRole = enum {
             .produced_by => "Studio",
             .in_collection => "Collection",
             .shot_by => "Cinematographer",
+            .similar_to => "Similar",
         };
     }
 
     pub fn isPerson(self: ConnectionRole) bool {
         return switch (self) {
             .directed_by, .created_by, .scored_by, .shot_by => true,
-            .produced_by, .in_collection => false,
+            .produced_by, .in_collection, .similar_to => false,
         };
     }
 };
 
-pub const MAX_DETAIL_CONNECTIONS: usize = 4;
+pub const MAX_DETAIL_CONNECTIONS: usize = 5;
 pub const MAX_SEARCH_HOPS: usize = 3;
 
 /// One connection (`velvet_proto::WorkConnection` / `EntityHop`) held by value in fixed
@@ -691,6 +699,7 @@ pub const SettingsRowId = enum {
     seek_step,
     auto_play_next,
     skip_segments,
+    chapters,
     match_frame_rate,
     instant_trailer,
     reduced_motion,
@@ -743,7 +752,7 @@ pub const SettingsRowId = enum {
 
     pub fn isToggle(self: SettingsRowId) bool {
         return switch (self) {
-            .volume_leveling, .instant_trailer, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx => true,
+            .volume_leveling, .instant_trailer, .auto_play_next, .chapters, .match_frame_rate, .reduced_motion, .sub_speaker_sfx => true,
             else => false,
         };
     }
@@ -759,7 +768,7 @@ pub const SettingsRowId = enum {
             .nav_sound => 7,
             .seek_step => 3,
             .skip_segments => 4,
-            .lights_out => 4,
+            .lights_out => LightsOut.LADDER_LEN,
             .sub_default => 3,
             .sub_lang => 5,
             .sub_style => 4,
@@ -964,6 +973,13 @@ pub const EpisodeItem = struct {
         if (self.still_path) |s| allocator.free(s);
     }
 
+    /// Score worth showing on an episode card (`★ 8.6`): 0.05 < r <= 10, else null.
+    pub fn displayRating(self: *const EpisodeItem) ?f32 {
+        const r = self.rating orelse return null;
+        if (!(r > 0.05 and r <= 10.0)) return null;
+        return r;
+    }
+
     pub fn isWatched(self: *const EpisodeItem) bool {
         if (self.progress) |p| return p.watched or p.percent >= 98.0;
         return false;
@@ -1070,15 +1086,34 @@ pub const PlaybackRailTab = enum(usize) {
     subtitles = 0,
     audio = 1,
     style = 2,
+    /// Fit / Fill: only offered for video that is not 16:9 (`AppState.videoZoomable`).
+    picture = 3,
 
-    pub const count: usize = 3;
+    pub const count: usize = 4;
 
     pub fn label(self: PlaybackRailTab) []const u8 {
         return switch (self) {
             .subtitles => "Subtitles",
             .audio => "Audio",
             .style => "Style",
+            .picture => "Picture",
         };
+    }
+};
+
+/// How non-16:9 video meets the 16:9 screen: the whole frame with bars, or zoomed to fill.
+pub const VideoFit = enum {
+    fit,
+    fill,
+
+    pub fn wire(self: VideoFit) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn fromWire(s: []const u8) ?VideoFit {
+        if (std.mem.eql(u8, s, "fit")) return .fit;
+        if (std.mem.eql(u8, s, "fill")) return .fill;
+        return null;
     }
 };
 
@@ -1551,94 +1586,136 @@ pub const AudioLanguagePref = enum {
     }
 };
 
-/// `Lights out` (Settings › Playback › Tonight): when the evening ends. Minutes after the
-/// evening's midnight (1440 = midnight), matching `velvet_proto::LIGHTS_OUT_PICKS`.
-pub const LightsOut = enum(u16) {
-    p1030 = 22 * 60 + 30,
-    p1100 = 23 * 60,
-    p1130 = 23 * 60 + 30,
-    midnight = 24 * 60,
+/// `Lights out` (Settings › Playback › Tonight): when the evening ends, or Off. Minutes after
+/// local midnight (0 = midnight, 0..240 = after midnight, 1020..1439 = the evening), matching
+/// the Brain's household `lights_out_mins` (`null` = Off). Off hides the Ends Before lens.
+pub const LightsOut = struct {
+    mins: ?u16 = 23 * 60,
 
-    pub const default: LightsOut = .p1100;
+    pub const default: LightsOut = .{};
+    pub const off: LightsOut = .{ .mins = null };
     /// Ends Before keeps this much slack before lights out.
     pub const MARGIN_MINS: u16 = 10;
     /// Budgets round down to this step so the feed key stays warm while the clock ticks.
     pub const BUCKET_MINS: u16 = 5;
+    /// Settings ladder: Off, then 7:00 PM .. 2:00 AM every 15 minutes (29 times).
+    pub const LADDER_LEN: usize = 30;
+    pub const LADDER_FIRST_MINS: u16 = 19 * 60;
+    pub const LADDER_STEP_MINS: u16 = 15;
+    /// Times before 05:00 belong to the same evening (both for now and for lights out).
+    pub const EVENING_WRAP_MINS: u16 = 5 * 60;
 
-    pub fn mins(self: LightsOut) u16 {
-        return @intFromEnum(self);
+    pub fn at(m: u16) LightsOut {
+        return .{ .mins = m };
     }
 
-    pub fn fromMins(n: u64) ?LightsOut {
-        inline for (@typeInfo(LightsOut).@"enum".fields) |f| {
-            if (n == f.value) return @enumFromInt(f.value);
-        }
+    pub fn isOff(self: LightsOut) bool {
+        return self.mins == null;
+    }
+
+    pub fn eql(a: LightsOut, b: LightsOut) bool {
+        if (a.mins == null or b.mins == null) return a.mins == null and b.mins == null;
+        return a.mins.? == b.mins.?;
+    }
+
+    /// A wire minute value (`lights_out_mins`) when it is a plausible bedtime: 17:00..24:00 or
+    /// 00:00..04:00. `1440` (24:00) normalizes to `0`. Anything else is refused.
+    pub fn fromWireMins(n: i64) ?LightsOut {
+        if (n == 24 * 60) return at(0);
+        if (n >= 17 * 60 and n < 24 * 60) return at(@intCast(n));
+        if (n >= 0 and n <= 4 * 60) return at(@intCast(n));
         return null;
     }
 
-    /// Settings value: `10:30 PM`, `11:00 PM`, `11:30 PM`, `Midnight`.
-    pub fn label(self: LightsOut) []const u8 {
-        return switch (self) {
-            .p1030 => "10:30 PM",
-            .p1100 => "11:00 PM",
-            .p1130 => "11:30 PM",
-            .midnight => "Midnight",
-        };
+    /// Minutes on the evening's clock: after-midnight times sit past 24:00.
+    pub fn eveningMins(m: u16) u32 {
+        return if (m < EVENING_WRAP_MINS) @as(u32, m) + 24 * 60 else m;
     }
 
-    /// Lens label: `Ends Before 11 PM`, `Ends Before 10:30 PM`, `Ends Before Midnight`.
-    pub fn lensLabel(self: LightsOut) []const u8 {
-        return switch (self) {
-            .p1030 => "Ends Before 10:30 PM",
-            .p1100 => "Ends Before 11 PM",
-            .p1130 => "Ends Before 11:30 PM",
-            .midnight => "Ends Before Midnight",
-        };
+    /// Fills `out` with the Settings ladder (Off first); returns how many entries (always 30).
+    pub fn ladder(out: *[LADDER_LEN]?u16) usize {
+        out[0] = null;
+        var i: usize = 1;
+        while (i < LADDER_LEN) : (i += 1) out[i] = ladderMins(i);
+        return LADDER_LEN;
     }
 
-    /// Empty-state words: `Nothing ends before 11 tonight`.
-    pub fn emptyLabel(self: LightsOut) []const u8 {
-        return switch (self) {
-            .p1030 => "Nothing ends before 10:30 tonight",
-            .p1100 => "Nothing ends before 11 tonight",
-            .p1130 => "Nothing ends before 11:30 tonight",
-            .midnight => "Nothing ends before midnight tonight",
-        };
-    }
-
-    pub fn next(self: LightsOut) LightsOut {
-        return switch (self) {
-            .p1030 => .p1100,
-            .p1100 => .p1130,
-            .p1130 => .midnight,
-            .midnight => .p1030,
-        };
-    }
-
-    pub fn index(self: LightsOut) usize {
-        return switch (self) {
-            .p1030 => 0,
-            .p1100 => 1,
-            .p1130 => 2,
-            .midnight => 3,
-        };
+    /// Minutes for ladder entry `idx` (null for Off at 0).
+    pub fn ladderMins(idx: usize) ?u16 {
+        if (idx == 0) return null;
+        const step: u32 = @intCast(@min(idx, LADDER_LEN - 1) - 1);
+        const ev: u32 = LADDER_FIRST_MINS + step * LADDER_STEP_MINS;
+        return @intCast(ev % (24 * 60));
     }
 
     pub fn fromIndex(idx: usize) LightsOut {
-        return switch (idx) {
-            0 => .p1030,
-            1 => .p1100,
-            2 => .p1130,
-            else => .midnight,
-        };
+        return .{ .mins = ladderMins(idx) };
+    }
+
+    /// Ladder position: exact match, else the nearest rung (a Brain value off the 15-minute grid).
+    pub fn index(self: LightsOut) usize {
+        const m = self.mins orelse return 0;
+        const ev = eveningMins(m);
+        var best: usize = 1;
+        var best_d: u32 = std.math.maxInt(u32);
+        var i: usize = 1;
+        while (i < LADDER_LEN) : (i += 1) {
+            const r = eveningMins(ladderMins(i).?);
+            const d = if (r > ev) r - ev else ev - r;
+            if (d < best_d) {
+                best_d = d;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /// One rung later (wrapping 2:00 AM back to Off): the Settings row's OK-to-cycle.
+    pub fn next(self: LightsOut) LightsOut {
+        return fromIndex((self.index() + 1) % LADDER_LEN);
+    }
+
+    fn clockParts(m: u16) struct { h12: u16, mm: u16, pm: bool } {
+        const h24 = (m / 60) % 24;
+        const h12: u16 = if (h24 % 12 == 0) 12 else h24 % 12;
+        return .{ .h12 = h12, .mm = m % 60, .pm = h24 >= 12 };
+    }
+
+    /// Settings value: `Off`, `7:00 PM`, `10:45 PM`, `Midnight`, `12:15 AM`, `2:00 AM`.
+    pub fn formatValue(self: LightsOut, buf: []u8) []const u8 {
+        const m = self.mins orelse return "Off";
+        if (m == 0) return "Midnight";
+        const p = clockParts(m);
+        return std.fmt.bufPrint(buf, "{d}:{d:0>2} {s}", .{ p.h12, p.mm, if (p.pm) "PM" else "AM" }) catch "";
+    }
+
+    /// Lens label: `Ends Before 8 PM`, `Ends Before 10:30 PM`, `Ends Before Midnight`.
+    pub fn formatLens(self: LightsOut, buf: []u8) []const u8 {
+        const m = self.mins orelse return "Ends Before";
+        if (m == 0) return "Ends Before Midnight";
+        const p = clockParts(m);
+        const ampm: []const u8 = if (p.pm) "PM" else "AM";
+        if (p.mm == 0) return std.fmt.bufPrint(buf, "Ends Before {d} {s}", .{ p.h12, ampm }) catch "Ends Before";
+        return std.fmt.bufPrint(buf, "Ends Before {d}:{d:0>2} {s}", .{ p.h12, p.mm, ampm }) catch "Ends Before";
+    }
+
+    /// Empty-state words: `Nothing ends before 8 tonight`, `Nothing ends before midnight tonight`.
+    pub fn formatEmpty(self: LightsOut, buf: []u8) []const u8 {
+        const m = self.mins orelse return "Nothing fits tonight";
+        if (m == 0) return "Nothing ends before midnight tonight";
+        const p = clockParts(m);
+        if (p.mm == 0) return std.fmt.bufPrint(buf, "Nothing ends before {d} tonight", .{p.h12}) catch "";
+        return std.fmt.bufPrint(buf, "Nothing ends before {d}:{d:0>2} tonight", .{ p.h12, p.mm }) catch "";
     }
 
     /// Minutes a film may run to end `MARGIN_MINS` before lights out at `now_mins` (local
-    /// minutes since midnight). Before 05:00 counts as the same evening. Rounded down to
-    /// `BUCKET_MINS`; null under 30 minutes. Mirrors `velvet_proto::ends_before_budget`.
+    /// minutes since midnight). Before 05:00 counts as the same evening for BOTH the clock and
+    /// lights out, so a 00:15..02:00 bedtime works from the evening before. Rounded down to
+    /// `BUCKET_MINS`; null under 30 minutes or when Off. Mirrors `velvet_proto::ends_before_budget`.
     pub fn budget(self: LightsOut, now_mins: u16) ?u16 {
-        const now: u32 = if (now_mins < 5 * 60) @as(u32, now_mins) + 24 * 60 else now_mins;
-        const end: u32 = @as(u32, self.mins()) -| MARGIN_MINS;
+        const lights = self.mins orelse return null;
+        const now = eveningMins(now_mins);
+        const end: u32 = eveningMins(lights) -| MARGIN_MINS;
         if (end <= now) return null;
         const left = (end - now) / BUCKET_MINS * BUCKET_MINS;
         if (left < 30) return null;
@@ -2354,8 +2431,20 @@ pub const PlaybackState = struct {
     skip_commit_timer: f32 = 0.0,
     skip_linger_secs: f32 = 0.0,
     skip_last_delta_secs: i32 = 0,
+    /// Chapter Snap: the chapter start a long tap jump is magnetized to (recomputed from the
+    /// rung delta on every tap, never compounded), and that chapter's index.
+    skip_snap_secs: ?f32 = null,
+    skip_snap_chapter: ?u16 = null,
+    /// Hold-scrub tactile detent: after landing exactly on a chapter start, same-direction
+    /// repeats are ignored for this long (opposite direction or a fresh press clears it).
+    scrub_detent_secs: f32 = 0.0,
+    scrub_detent_dir: i8 = 0,
+    scrub_detent_chapter: ?u16 = null,
     seek_settle_secs: f32 = 0.0,
     seek_settle_target_secs: f32 = 0.0,
+    /// Displayed video aspect (width / height, pixel aspect applied); 0 until the shell reports it.
+    video_aspect: f32 = 0.0,
+    video_fit: VideoFit = .fit,
 
     pub fn title(self: *const PlaybackState) []const u8 {
         return self.title_buf[0..self.title_len];
@@ -2453,6 +2542,7 @@ pub const PlaybackState = struct {
 
     pub fn displayPosSecs(self: *const PlaybackState, seek_step: SeekStep) f32 {
         if (self.skip_active) {
+            if (self.skip_snap_secs) |snap| return self.clampPos(snap);
             const delta: f32 = @floatFromInt(seek_step.tapDeltaSecs(self.skip_step_idx));
             return self.clampPos(self.skip_anchor_secs + delta);
         }
@@ -2481,8 +2571,17 @@ pub const PlaybackState = struct {
         self.skip_commit_timer = 0.0;
         self.skip_linger_secs = 0.0;
         self.skip_last_delta_secs = 0;
+        self.clearSnap();
         self.seek_settle_secs = 0.0;
         self.seek_settle_target_secs = 0.0;
+    }
+
+    pub fn clearSnap(self: *PlaybackState) void {
+        self.skip_snap_secs = null;
+        self.skip_snap_chapter = null;
+        self.scrub_detent_secs = 0.0;
+        self.scrub_detent_dir = 0;
+        self.scrub_detent_chapter = null;
     }
 
     pub fn progressFraction(self: *const PlaybackState) f32 {

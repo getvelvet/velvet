@@ -1382,6 +1382,13 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expectEqual(types.SkipSegmentsMode.auto_intros, app.skip_segments_mode);
     try expectCmd(&app, "\"skip_segments\":\"auto_intros\"");
 
+    app.onDpad(.down); // chapters (default Off -> On)
+    try std.testing.expectEqual(types.SettingsRowId.chapters, app.focusedSettingsRow());
+    try std.testing.expect(!app.chapters_enabled);
+    app.onDpad(.select);
+    try std.testing.expect(app.chapters_enabled);
+    try expectCmd(&app, "\"chapters_enabled\":true");
+
     app.onDpad(.down); // match_frame_rate
     try std.testing.expectEqual(types.SettingsRowId.match_frame_rate, app.focusedSettingsRow());
     try std.testing.expect(!app.match_frame_rate);
@@ -5705,17 +5712,14 @@ fn expectNextSeek(app: *state.AppState, needle: []const u8) !void {
 
 /// Drives the exact tap-ladder, hold-scrub and FF/RW sequences and records every displayed
 /// position and every seek command, so runs with and without chapters can be compared byte for byte.
-fn wave2aSeekTranscript(alloc: std.mem.Allocator, with_chapters: bool) ![]u8 {
+fn wave2aSeekTranscript(alloc: std.mem.Allocator, info_json: []const u8, dur_secs: f32) ![]u8 {
     var app = state.AppState.init(alloc);
     defer app.deinit();
-    app.setPlaybackState(true, false, 600.0, 7200.0, "Heat", "4K");
-    if (with_chapters) {
-        try app.setPlaybackInfoJson(WAVE2A_CHAPTERS_JSON);
-        try std.testing.expect(app.chaptersUsable());
-    } else {
-        try app.setPlaybackInfoJson(WAVE2A_EMPTY_INFO_JSON);
-        try std.testing.expect(!app.chaptersUsable());
-    }
+    app.setPlaybackState(true, false, 600.0, dur_secs, "Heat", "4K");
+    app.chapters_enabled = true;
+    try app.setPlaybackInfoJson(info_json);
+    // Only ever called for files where Chapter Snap must stay out of the way.
+    try std.testing.expect(!app.chapterSnapEnabled());
     drainCmds(&app);
 
     var out = std.ArrayList(u8).init(alloc);
@@ -5776,13 +5780,38 @@ fn wave2aSeekTranscript(alloc: std.mem.Allocator, with_chapters: bool) ![]u8 {
     return out.toOwnedSlice();
 }
 
-test "Chapter Snap guardrail: tap ladder, hold scrub and FF/RW seek targets are byte-identical with and without chapters" {
+/// `n` evenly spaced chapters (`every` seconds apart) as a playback-info payload.
+fn denseChaptersJson(alloc: std.mem.Allocator, n: usize, every: f32) ![]u8 {
+    var out = std.ArrayList(u8).init(alloc);
+    errdefer out.deinit();
+    try out.appendSlice("{\"chapters\":[");
+    for (0..n) |i| {
+        if (i > 0) try out.append(',');
+        try out.writer().print("{{\"start\":{d:.1},\"title\":\"\"}}", .{@as(f32, @floatFromInt(i)) * every});
+    }
+    try out.appendSlice("],\"print\":null,\"print_verified\":false}");
+    return out.toOwnedSlice();
+}
+
+test "Chapter Snap guardrail: dense auto-chapters never snap (tap ladder, hold scrub, FF/RW byte-identical)" {
     const alloc = std.testing.allocator;
-    const plain = try wave2aSeekTranscript(alloc, false);
+    const plain = try wave2aSeekTranscript(alloc, WAVE2A_EMPTY_INFO_JSON, 7200.0);
     defer alloc.free(plain);
-    const chaptered = try wave2aSeekTranscript(alloc, true);
-    defer alloc.free(chaptered);
-    try std.testing.expectEqualStrings(plain, chaptered);
+    // More than 64 chapters (every 30 s), crossing 620 / 630 / ... on every scrub.
+    const many_json = try denseChaptersJson(alloc, 240, 30.0);
+    defer alloc.free(many_json);
+    const many = try wave2aSeekTranscript(alloc, many_json, 7200.0);
+    defer alloc.free(many);
+    try std.testing.expectEqualStrings(plain, many);
+    // 64 or fewer, but under 90 s on average (48 chapters over 7200 s is 150 s; 48 over 4000 s
+    // is 83 s): no snapping either. The shorter runtime keeps every target well inside it.
+    const sparse_json = try denseChaptersJson(alloc, 48, 83.0);
+    defer alloc.free(sparse_json);
+    const plain_short = try wave2aSeekTranscript(alloc, WAVE2A_EMPTY_INFO_JSON, 4000.0);
+    defer alloc.free(plain_short);
+    const short = try wave2aSeekTranscript(alloc, sparse_json, 4000.0);
+    defer alloc.free(short);
+    try std.testing.expectEqualStrings(plain_short, short);
 
     // ...and both are the existing fixed increments (never snapped to the 620 / 640 / 905 chapter starts).
     try std.testing.expect(std.mem.indexOf(u8, plain, "\"secs\":780.00,\"relative\":false") != null);
@@ -5798,6 +5827,7 @@ test "Chapter Snap: no chapters (or one, or a short clip) means no chapter chrom
     var app = state.AppState.init(alloc);
     defer app.deinit();
     app.setPlaybackState(true, false, 600.0, 7200.0, "Heat", "4K");
+    app.chapters_enabled = true;
     try app.setPlaybackInfoJson(WAVE2A_EMPTY_INFO_JSON);
 
     var ticks: [types.MAX_CHAPTER_TICKS]f32 = undefined;
@@ -5829,11 +5859,13 @@ test "Chapter Snap: no chapters (or one, or a short clip) means no chapter chrom
     try std.testing.expect(!drainHas(&app, "\"cmd\":\"seek\""));
 
     // A single chapter is not a chapter list.
+    app.chapters_enabled = true;
     try app.setPlaybackInfoJson("{\"chapters\":[{\"start\":0.0,\"title\":\"Main\"}],\"print\":null,\"print_verified\":false}");
     try Check.none(&app, &ticks, &order_buf);
 
     // Chapters on a clip under two minutes stay hidden too.
     app.setPlaybackState(true, false, 10.0, 90.0, "Clip", "HD");
+    app.chapters_enabled = true;
     try app.setPlaybackInfoJson("{\"chapters\":[{\"start\":0.0,\"title\":\"A\"},{\"start\":30.0,\"title\":\"B\"}]}");
     try Check.none(&app, &ticks, &order_buf);
 }
@@ -5851,6 +5883,9 @@ test "Chapter Snap: ticks prefer playback-info chapters (<= 16), episodic queue 
     app.setPlaybackState(true, false, 300.0, 1440.0, "Frieren", "1080p");
 
     var ticks: [types.MAX_CHAPTER_TICKS]f32 = undefined;
+    // Settings › Playback › Chapters is Off by default: no chapter ticks of either kind.
+    try std.testing.expectEqual(@as(usize, 0), app.scrubTicks(&ticks));
+    app.chapters_enabled = true;
     try std.testing.expectEqual(@as(usize, 4), app.scrubTicks(&ticks));
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), ticks[2], 0.0001);
 
@@ -5868,6 +5903,7 @@ test "Chapter Snap: ticks prefer playback-info chapters (<= 16), episodic queue 
         try buf.writer().print("{{\"start\":{d}.0,\"title\":\"\"}}", .{i * 60});
     }
     try buf.appendSlice("]}");
+    app.chapters_enabled = true;
     try app.setPlaybackInfoJson(buf.items);
     try std.testing.expect(app.chaptersUsable());
     try std.testing.expectEqual(@as(usize, 0), app.scrubTicks(&ticks));
@@ -5880,6 +5916,7 @@ test "Chapter Snap: Chapters control sits between Audio and Sources and opens a 
     var app = state.AppState.init(alloc);
     defer app.deinit();
     app.setPlaybackState(true, false, 700.0, 7200.0, "Heat", "4K");
+    app.chapters_enabled = true;
     try app.setPlaybackInfoJson(WAVE2A_CHAPTERS_JSON);
 
     var order_buf: [types.OsdControl.count - 1]types.OsdControl = undefined;
@@ -5943,6 +5980,7 @@ test "Chapter Snap: Chapters control sits between Audio and Sources and opens a 
 
     // Chapters vanishing (item change reset) moves focus off the pill.
     app.playback.osd_control = .chapters;
+    app.chapters_enabled = true;
     try app.setPlaybackInfoJson(WAVE2A_EMPTY_INFO_JSON);
     try std.testing.expectEqual(types.OsdControl.audio, app.playback.osd_control);
 }
@@ -5952,6 +5990,7 @@ test "Chapter Snap: media Next/Prev hop chapters, ignore repeats, commit a pendi
     var app = state.AppState.init(alloc);
     defer app.deinit();
     app.setPlaybackState(true, false, 700.0, 7200.0, "Heat", "4K");
+    app.chapters_enabled = true;
     try app.setPlaybackInfoJson(WAVE2A_CHAPTERS_JSON);
     app.onDpad(.back); // OSD hidden: a hop wakes it on the scrub bar
     try std.testing.expect(!app.isOsdVisible());
@@ -6069,6 +6108,7 @@ test "playback info is cleared when playback stops" {
     var app = state.AppState.init(alloc);
     defer app.deinit();
     app.setPlaybackState(true, false, 700.0, 7200.0, "Heat", "4K");
+    app.chapters_enabled = true;
     try app.setPlaybackInfoJson(WAVE2A_CHAPTERS_JSON);
     try std.testing.expect(app.chaptersUsable());
     app.setPlaybackState(false, false, 0.0, 0.0, "", "");
@@ -6211,6 +6251,7 @@ test "House Lights keys: OK resumes on scrub, Back lifts to paused OSD, Left/Rig
         var app = state.AppState.init(alloc);
         defer app.deinit();
         app.setPlaybackState(true, true, 1250.0, 3060.0, "Heat", "4K");
+        app.chapters_enabled = true;
         try app.setPlaybackInfoJson(WAVE2A_CHAPTERS_JSON);
         wave2aLightHouse(&app);
         drainCmds(&app);

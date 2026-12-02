@@ -87,16 +87,28 @@ pub struct ScreenCaps {
     /// `browser` for a phone or computer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_class: Option<crate::DeviceClass>,
-    /// Native HLS (`<video>` plays `.m3u8`): iOS / macOS Safari.
+    /// Native HLS support reported by `<video>`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_hls: bool,
     /// Media Source Extensions with fMP4 (Chromium, Firefox, Android).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mse: bool,
+    /// Explicit preference on screens that also report MSE support.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_native_hls: bool,
+    /// iOS, iPadOS or macOS (for external player suggestions).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apple: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hevc: bool,
+    /// Main 10 support. Older clients reported only `hevc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hevc_10: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub av1: bool,
+    /// 10-bit Main profile support. Older clients reported only `av1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub av1_10: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hdr_display: bool,
     /// `aac`, `ac3`, `eac3`, `opus`, `flac`, `mp3`.

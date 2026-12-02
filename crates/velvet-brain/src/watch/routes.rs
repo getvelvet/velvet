@@ -258,7 +258,7 @@ async fn original_file(
         Ok(range) => range,
         Err(proxy::Unsatisfiable) => return proxy::unsatisfiable(session.source.size_bytes),
     };
-    let content_type = if session.source.demuxer() == "mov" { "video/mp4" } else { "video/x-matroska" };
+    let content_type = session.source.content_type();
     let head = method == Method::HEAD;
     if head {
         session.touch_seen();

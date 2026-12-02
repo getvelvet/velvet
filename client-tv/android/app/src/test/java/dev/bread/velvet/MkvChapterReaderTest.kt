@@ -387,4 +387,89 @@ class MkvChapterReaderTest {
         assertNull(truncParsed[0].endSecs)
         assertTrue(MkvChapterReader.findSkipSegments(truncParsed, 1440.0).isEmpty())
     }
+
+    // ---- English chapter names ---------------------------------------------------------------
+
+    /** A `ChapterDisplay` with optional legacy `ChapLanguage` and IETF `ChapLanguageIETF` tags. */
+    private fun display(title: String, langs: List<String> = emptyList(), ietf: List<String> = emptyList(), country: String? = null): ByteArray {
+        val p = ByteArrayOutputStream()
+        p.write(elem(0x85, title.toByteArray(StandardCharsets.UTF_8)))
+        langs.forEach { p.write(elem(0x437C, it.toByteArray(StandardCharsets.US_ASCII))) }
+        ietf.forEach { p.write(elem(0x437D, it.toByteArray(StandardCharsets.US_ASCII))) }
+        if (country != null) p.write(elem(0x437E, country.toByteArray(StandardCharsets.US_ASCII)))
+        return elem(0x80, p.toByteArray())
+    }
+
+    private fun multiAtom(start: Double, vararg displays: ByteArray): ByteArray {
+        val p = ByteArrayOutputStream()
+        p.write(elem(0x91, ns(start)))
+        displays.forEach { p.write(it) }
+        return elem(0xB6, p.toByteArray())
+    }
+
+    @Test
+    fun englishDisplayTitleLeadsButEveryLanguageIsKept() {
+        val parsed = chapters(
+            edition(
+                listOf(
+                    multiAtom(0.0, display("Prologo", listOf("ita")), display("Prologue", listOf("eng"))),
+                    multiAtom(300.0, display("Ouverture", listOf("fre")), display("Générique", listOf("fre")), display("Opening", ietf = listOf("en-US"))),
+                    multiAtom(600.0, display("Kapitel 3", listOf("ger")), display("Night Drive")),
+                ),
+            ),
+        )
+        assertEquals(listOf("Prologue", "Prologo"), parsed[0].titles)
+        assertEquals(listOf("Opening", "Ouverture", "Générique"), parsed[1].titles)
+        // No language element means the spec's implied English, ahead of a labelled German one.
+        assertEquals(listOf("Night Drive", "Kapitel 3"), parsed[2].titles)
+    }
+
+    @Test
+    fun ietfOverridesTheLegacyCodeAndUndeterminedBeatsForeign() {
+        val parsed = chapters(
+            edition(
+                listOf(
+                    // Legacy says eng but the IETF tag (which wins) says Japanese.
+                    multiAtom(0.0, display("オープニング", listOf("eng"), ietf = listOf("ja")), display("Ending", listOf("und"))),
+                    multiAtom(300.0, display("Ending credits", listOf("zxx")), display("Abspann", listOf("deu"))),
+                    multiAtom(600.0, display("Abspann", listOf("ger")), display("Générique", listOf("fre"))),
+                    multiAtom(900.0, display("Credits", ietf = listOf("EN_gb"), country = "gb")),
+                ),
+            ),
+        )
+        assertEquals("Ending", parsed[0].titles.first())
+        assertEquals(listOf("Ending credits", "Abspann"), parsed[1].titles)
+        // Only foreign names: the file's own order stands.
+        assertEquals(listOf("Abspann", "Générique"), parsed[2].titles)
+        assertEquals(listOf("Credits"), parsed[3].titles)
+    }
+
+    @Test
+    fun foreignCreditsTitleStillDetectedWhenEnglishLeads() {
+        val parsed = chapters(
+            edition(
+                listOf(
+                    multiAtom(0.0, display("Start", listOf("eng"))),
+                    multiAtom(1300.0, display("Part 9", listOf("eng")), display("エンディング", listOf("jpn"))),
+                ),
+            ),
+        )
+        assertEquals("Part 9", parsed[1].titles.first())
+        assertEquals(1300.0, MkvChapterReader.findCreditsStartSecs(parsed, 1420.0)!!, 0.001)
+    }
+
+    @Test
+    fun displayLanguageRanks() {
+        assertEquals(0, MkvChapterReader.displayLanguageRank(listOf("eng")))
+        assertEquals(0, MkvChapterReader.displayLanguageRank(listOf("en")))
+        assertEquals(0, MkvChapterReader.displayLanguageRank(listOf("en-GB")))
+        assertEquals(0, MkvChapterReader.displayLanguageRank(listOf("fre", "eng")))
+        assertEquals(1, MkvChapterReader.displayLanguageRank(emptyList()))
+        assertEquals(2, MkvChapterReader.displayLanguageRank(listOf("und")))
+        assertEquals(2, MkvChapterReader.displayLanguageRank(listOf("mul")))
+        assertEquals(2, MkvChapterReader.displayLanguageRank(listOf("zxx")))
+        assertEquals(3, MkvChapterReader.displayLanguageRank(listOf("ita")))
+        // "enm" (Middle English) is not English for a chapter list.
+        assertEquals(3, MkvChapterReader.displayLanguageRank(listOf("enm")))
+    }
 }

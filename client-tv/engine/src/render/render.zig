@@ -79,6 +79,7 @@ const ScrubLocs = struct {
     uTick1: gl.GLint = -1,
     uTick2: gl.GLint = -1,
     uTick3: gl.GLint = -1,
+    uHotTick: gl.GLint = -1,
 };
 const IconLocs = struct {
     uRect: gl.GLint = -1,
@@ -1040,6 +1041,7 @@ pub const GlesRenderer = struct {
         setLoc4f(self.loc_scrub.uTick1, sb.ticks[4], sb.ticks[5], sb.ticks[6], sb.ticks[7]);
         setLoc4f(self.loc_scrub.uTick2, sb.ticks[8], sb.ticks[9], sb.ticks[10], sb.ticks[11]);
         setLoc4f(self.loc_scrub.uTick3, sb.ticks[12], sb.ticks[13], sb.ticks[14], sb.ticks[15]);
+        setLoc1f(self.loc_scrub.uHotTick, sb.hot_tick);
         self.drawTriangles(6);
     }
 

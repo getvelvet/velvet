@@ -109,6 +109,9 @@ interface EngineLink {
     /** Playing item's chapters + Print; `PlaybackInfoPayloads.RESET_JSON` at every start/stop/item change. */
     fun setPlaybackInfoJson(json: String) = Unit
 
+    /** `{"aspect":2.39,"fit":"fit"|"fill"}`; aspect 0 while unknown. */
+    fun setVideoGeometryJson(json: String) = Unit
+
     fun setHistoryActionJson(json: String) = Unit
 
     /** `{"media_id":...,"connections":[...]}` for the open Detail's Connection Strip. */
@@ -192,6 +195,8 @@ class VelvetEngineView(
     @Volatile private var playbackTracksDirty = false
     @Volatile private var playbackInfoJson: String? = null
     @Volatile private var playbackInfoDirty = false
+    @Volatile private var videoGeometryJson: String? = null
+    @Volatile private var videoGeometryDirty = false
 
     // GL thread only.
     private var initialised = false
@@ -361,6 +366,13 @@ class VelvetEngineView(
         scheduleRender()
     }
 
+    override fun setVideoGeometryJson(json: String) {
+        if (json == videoGeometryJson) return
+        videoGeometryJson = json
+        videoGeometryDirty = true
+        scheduleRender()
+    }
+
     /** Queued, not sticky: one-shot history action results must not replay on surface recreate. */
     override fun setHistoryActionJson(json: String) {
         ops.add { VelvetNativeBridge.nativeSetHistoryActionJson(json) }
@@ -483,6 +495,7 @@ class VelvetEngineView(
             settingsDirty = settingsJson != null
             playbackTracksDirty = playbackTracksJson != null
             playbackInfoDirty = playbackInfoJson != null
+            videoGeometryDirty = videoGeometryJson != null
             if (recreated) main.post { listener.onEngineRecreated() }
             scheduleRender()
         }
@@ -539,6 +552,10 @@ class VelvetEngineView(
             if (playbackInfoDirty) {
                 playbackInfoDirty = false
                 playbackInfoJson?.let { VelvetNativeBridge.setPlaybackInfoJson(it) }
+            }
+            if (videoGeometryDirty) {
+                videoGeometryDirty = false
+                videoGeometryJson?.let { VelvetNativeBridge.setVideoGeometryJson(it) }
             }
             while (true) (ops.poll() ?: break).invoke()
 

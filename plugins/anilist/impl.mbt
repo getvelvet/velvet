@@ -663,6 +663,33 @@ fn parse_studio_works(sid : UInt64, data : Json, page_num : Int) -> PageResult {
 }
 
 ///|
+/// `Media(id).recommendations` page ("More like this"): the recommended
+/// anime in AniList's community-rating order, dropping unrated (or
+/// down-voted) recommendations, adult titles, non-anime and the origin.
+fn parse_recommendations(origin : UInt64, data : Json) -> PageResult {
+  let media = @common.get(data, "Media").unwrap_or(Json::null())
+  let recs = @common.get(media, "recommendations").unwrap_or(Json::null())
+  let items : Array[Evidence] = []
+  for node in @common.get_arr(recs, "nodes") {
+    match @common.get_num(node, "rating") {
+      Some(r) if r > 0.0 => ()
+      _ => continue
+    }
+    let m = match @common.get(node, "mediaRecommendation") {
+      Some(m) => m
+      None => continue
+    }
+    if @common.get_str(m, "type") != Some("ANIME") ||
+      @common.get_bool(m, "isAdult") == Some(true) ||
+      @common.get_u64(m, "id") == Some(origin) {
+      continue
+    }
+    push_work_with_studios(m, items)
+  }
+  { items, has_more: false, next_cursor: None, etag: None, not_modified: false }
+}
+
+///|
 /// Split an AniList streaming title (`"Episode 12 - The Title"`) into its
 /// episode number and display title.
 fn split_streaming_title(raw : String) -> (UInt?, String) {
@@ -786,6 +813,24 @@ pub fn read_lens(lens : String, p : PageRequest) -> Result[PageResult, ProviderE
       let vars = "{\"p\":" + page_num.to_string() + ",\"id\":" + sid.to_string() + "}"
       return match gql_post(q, vars, READ_LENS) {
         Ok(data) => Ok(parse_studio_works(sid, data, page_num))
+        Err(e) => Err(e)
+      }
+    }
+    None => ()
+  }
+  // "More like this": `recommendations:<anilist id>` (top 24 by rating).
+  match lens.strip_prefix("recommendations:") {
+    Some(rest) => {
+      let id = match parse_u64_str(rest.to_string()) {
+        Some(v) if v > 0UL => v
+        _ => return Err(NotFound)
+      }
+      let q = "query($id:Int){Media(id:$id,type:ANIME){id recommendations(sort:[RATING_DESC,ID],perPage:24){nodes{rating mediaRecommendation{type isAdult " +
+        work_fields +
+        "}}}}}"
+      let vars = "{\"id\":" + id.to_string() + "}"
+      return match gql_post(q, vars, READ_LENS) {
+        Ok(data) => Ok(parse_recommendations(id, data))
         Err(e) => Err(e)
       }
     }
@@ -1256,4 +1301,30 @@ test "AniList score requires a released title and slate of viewers" {
   assert_eq(eligible_rating(media(499, "FINISHED")), None)
   assert_eq(eligible_rating(media(500, "RELEASING")), Some(8.6F))
   assert_eq(eligible_rating(media(2000, "NOT_YET_RELEASED")), None)
+}
+
+///|
+test "recommendations keep rated anime in order and drop adult, manga and the origin" {
+  let data = @common.parse_json(
+    "{\"Media\":{\"id\":1,\"recommendations\":{\"nodes\":[" +
+    "{\"rating\":120,\"mediaRecommendation\":{\"id\":20,\"type\":\"ANIME\",\"isAdult\":false,\"format\":\"TV\",\"title\":{\"romaji\":\"Second\"}}}," +
+    "{\"rating\":0,\"mediaRecommendation\":{\"id\":21,\"type\":\"ANIME\",\"isAdult\":false,\"format\":\"TV\",\"title\":{\"romaji\":\"Unrated\"}}}," +
+    "{\"rating\":-3,\"mediaRecommendation\":{\"id\":22,\"type\":\"ANIME\",\"isAdult\":false,\"format\":\"TV\",\"title\":{\"romaji\":\"Downvoted\"}}}," +
+    "{\"rating\":90,\"mediaRecommendation\":{\"id\":23,\"type\":\"ANIME\",\"isAdult\":true,\"format\":\"TV\",\"title\":{\"romaji\":\"Adult\"}}}," +
+    "{\"rating\":80,\"mediaRecommendation\":{\"id\":24,\"type\":\"MANGA\",\"isAdult\":false,\"format\":\"MANGA\",\"title\":{\"romaji\":\"Manga\"}}}," +
+    "{\"rating\":70,\"mediaRecommendation\":null}," +
+    "{\"rating\":60,\"mediaRecommendation\":{\"id\":1,\"type\":\"ANIME\",\"isAdult\":false,\"format\":\"TV\",\"title\":{\"romaji\":\"Origin\"}}}," +
+    "{\"rating\":50,\"mediaRecommendation\":{\"id\":25,\"type\":\"ANIME\",\"isAdult\":false,\"format\":\"MOVIE\",\"title\":{\"romaji\":\"Third\"}}}" +
+    "]}}}",
+  ).unwrap()
+  let page = parse_recommendations(1UL, data)
+  let ids : Array[UInt64] = []
+  for e in page.items {
+    match e {
+      Work(w) => ids.push(w.ids.anilist.unwrap_or(0UL))
+      _ => ()
+    }
+  }
+  assert_eq(ids, [20UL, 25UL])
+  assert_eq(page.has_more, false)
 }

@@ -815,15 +815,19 @@ fn build_facts(movie: &Movie, total_size: Option<u64>, tracks_complete: bool) ->
         let title = t.title.clone().or_else(|| t.handler_name.clone());
         let lang = t.language_bcp47.clone().or_else(|| t.language.clone());
         match &handler {
-            b"soun" => facts.audio_tracks.push(AudioTrack {
-                track_idx: t.track_id,
-                codec: audio_codec(entry.format, entry.object_type),
-                channels: entry.channels,
-                lang,
-                is_default: t.enabled,
-                is_commentary: t.commentary || title.as_deref().is_some_and(names_commentary),
-                title,
-            }),
+            b"soun" => {
+                let stream_index = facts.audio_tracks.len();
+                facts.audio_tracks.push(AudioTrack {
+                    track_idx: t.track_id,
+                    stream_index: Some(stream_index),
+                    codec: audio_codec(entry.format, entry.object_type),
+                    channels: entry.channels,
+                    lang,
+                    is_default: t.enabled,
+                    is_commentary: t.commentary || title.as_deref().is_some_and(names_commentary),
+                    title,
+                });
+            }
             b"subt" | b"sbtl" | b"text" | b"clcp" if !chapter_tracks.contains(&t.track_id) => {
                 let captions = &handler == b"clcp" || matches!(&entry.format, b"c608" | b"c708");
                 facts.sub_tracks.push(SubTrack {

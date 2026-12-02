@@ -5,8 +5,8 @@ main = "src/index.ts"
 compatibility_date = "2026-01-01"
 workers_dev = false
 
-# Uncomment once the getvelvet.tv zone is active in the Cloudflare account (DEPLOY.md step 1).
-# routes = [{ pattern = "getvelvet.tv", custom_domain = true }]
+# Custom domain route for getvelvet.tv (DEPLOY.md step 1).
+routes = [{ pattern = "getvelvet.tv", custom_domain = true }]
 
 [assets]
 directory = "./public"
@@ -15,7 +15,7 @@ binding = "ASSETS"
 [[d1_databases]]
 binding = "DB"
 database_name = "velvet-site"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "3f8656d4-4ab9-49b1-b080-5b84f65080c1"
 migrations_dir = "migrations"
 
 [vars]

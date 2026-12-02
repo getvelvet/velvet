@@ -176,6 +176,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/devices/register", post(register_device))
         .route("/api/v1/devices/{device_id}/audience", post(set_audience))
         .merge(crate::plans::routes())
+        .merge(crate::household::routes())
         .merge(crate::watch::routes::control_routes())
         .merge(crate::pins::routes())
         .merge(admin::routes())
@@ -648,15 +649,19 @@ struct ConnectionWallParams {
 
 /// A full-screen Connection Wall: `kind` is `person`, `studio` or
 /// `collection`; `id` a provider-scoped node id (`tmdb:person:137427`).
+/// `kind=work` with `role=similar_to` is the "More like this" wall for one
+/// title (`tmdb:movie:<n>`, `tmdb:tv:<n>`, `anilist:media:<n>`).
 async fn connection_wall(
     State(state): State<Arc<BrainState>>,
     access: Option<Extension<ClientAccess>>,
     AxumPath((kind, id)): AxumPath<(String, String)>,
     Query(params): Query<ConnectionWallParams>,
 ) -> Result<Response, ApiError> {
-    let kind = velvet_proto::EdgeNodeKind::parse(&kind)
-        .filter(|k| *k != velvet_proto::EdgeNodeKind::Work)
-        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "kind must be person, studio or collection"))?;
+    // `work` is only ever a "More like this" wall (`role=similar_to`);
+    // `wall_node_agrees` refuses it with any other role (or none).
+    let kind = velvet_proto::EdgeNodeKind::parse(&kind).ok_or_else(|| {
+        api_error(StatusCode::BAD_REQUEST, "kind must be person, studio, collection or work")
+    })?;
     if id.trim().is_empty() || id.len() > 256 {
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid connection id"));
     }
@@ -962,7 +967,7 @@ async fn media_detail(
             .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
             .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("media {id} not found")))?,
     };
-    crate::anime_enrich::refresh_crosswalk_ratings(&state, std::slice::from_mut(&mut item)).await;
+    crate::anime_enrich::refresh_crosswalk_ratings(&state, std::slice::from_mut(&mut item), Some(&state)).await;
     if let Ok(Some(progress)) = state.db.latest_media_progress(&item.id, item.kind).await {
         item.progress = Some(progress);
     }
@@ -1068,7 +1073,7 @@ async fn subtitle_sync_status(
 /// exists: every reply on those paths — a bearer `401`, a host `403`, a `404` — is never
 /// cached and sends no Referer onward.
 fn is_private_route(path: &str) -> bool {
-    ["/api/v1/plans", "/api/v1/watch"]
+    ["/api/v1/plans", "/api/v1/watch", "/api/v1/household"]
         .iter()
         .any(|prefix| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
 }
@@ -2229,6 +2234,14 @@ async fn remote_socket(socket: WebSocket, state: Arc<BrainState>, access: Client
     let Some((connection_id, mut outgoing)) = state.hub.connect() else {
         return;
     };
+    // A (re)connecting Phone Remote syncs household Lights out right away;
+    // device-bound TVs receive it when they register their device.
+    if !matches!(access, ClientAccess::Enrolled(EnrolledRole::Tv(_))) {
+        match crate::household::load(&state).await {
+            Ok(prefs) => state.hub.send_household_prefs(connection_id, &prefs),
+            Err(err) => tracing::debug!(error = %err, "household prefs unavailable for a new remote client"),
+        }
+    }
     let (mut sender, mut receiver) = socket.split();
     let writer = tokio::spawn(async move {
         let mut keepalive =
@@ -5464,6 +5477,279 @@ mod tests {
             assert!(body.contains("unknown studio or network shelf"), "{path}: {body}");
             assert!(!body.contains("999999") && !body.contains("api_key"), "{path}: {body}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn household_prefs_default_validate_store_and_broadcast() {
+        let (base, state, dir) = test_server().await;
+        let client = reqwest::Client::new();
+        let url = format!("{base}/api/v1/household/prefs");
+        let get = || async {
+            let res = client.get(&url).send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(res.headers()[header::CACHE_CONTROL], "private, no-store");
+            res.json::<serde_json::Value>().await.unwrap()
+        };
+        let post = |body: serde_json::Value| client.post(&url).json(&body).send();
+        assert_eq!(get().await, json!({"lights_out_mins": 1380, "is_default": true, "rev": 0}));
+
+        // A connected screen (raw hub client) hears every stored change.
+        let (_screen, mut rx) = state.hub.connect().unwrap();
+        while rx.try_recv().is_ok() {}
+
+        let set = post(json!({"lights_out_mins": 1200})).await.unwrap();
+        assert_eq!(set.status(), StatusCode::OK);
+        assert_eq!(set.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(
+            set.json::<serde_json::Value>().await.unwrap(),
+            json!({"lights_out_mins": 1200, "is_default": false, "rev": 1})
+        );
+        let pushed: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(pushed, json!({"type": "household_prefs", "lights_out_mins": 1200, "rev": 1}));
+        assert_eq!(
+            state.db.kv_get(crate::household::HOUSEHOLD_PREFS_KEY).await.unwrap().as_deref(),
+            Some(r#"{"lights_out_mins":1200,"rev":1}"#)
+        );
+
+        // 24:00 is stored as midnight.
+        let midnight: serde_json::Value =
+            post(json!({"lights_out_mins": 1440})).await.unwrap().json().await.unwrap();
+        assert_eq!(midnight["lights_out_mins"], 0);
+        assert_eq!(midnight["rev"], 2);
+        let _ = rx.try_recv().unwrap();
+
+        // Out of window, negative, past u16 or not a number: 400, nothing stored or sent.
+        for bad in [json!({"lights_out_mins": 720}), json!({"lights_out_mins": 241}),
+            json!({"lights_out_mins": 1019}), json!({"lights_out_mins": 1441}),
+            json!({"lights_out_mins": -5}), json!({"lights_out_mins": 70000}),
+            json!({"lights_out_mins": "8pm"})]
+        {
+            let res = post(bad.clone()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{bad}");
+            assert_eq!(res.headers()[header::CACHE_CONTROL], "private, no-store", "{bad}");
+        }
+        assert!(rx.try_recv().is_err());
+        assert_eq!(get().await["rev"], 2);
+
+        // `null` turns Lights out Off.
+        let off: serde_json::Value =
+            post(json!({"lights_out_mins": null})).await.unwrap().json().await.unwrap();
+        assert_eq!(off, json!({"lights_out_mins": null, "is_default": false, "rev": 3}));
+        let pushed: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(pushed, json!({"type": "household_prefs", "lights_out_mins": null, "rev": 3}));
+
+        // A migrating TV never overwrites a stored choice; absent changes nothing.
+        let kept: serde_json::Value = post(json!({"lights_out_mins": 1320, "only_if_default": true}))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(kept, json!({"lights_out_mins": null, "is_default": false, "rev": 3}));
+        let same: serde_json::Value = post(json!({})).await.unwrap().json().await.unwrap();
+        assert_eq!(same["rev"], 3);
+        assert!(rx.try_recv().is_err(), "unchanged prefs are not broadcast");
+        assert_eq!(get().await, json!({"lights_out_mins": null, "is_default": false, "rev": 3}));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // On a fresh household the migration lands.
+        let (base, _state, dir) = test_server().await;
+        let first: serde_json::Value = client
+            .post(format!("{base}/api/v1/household/prefs"))
+            .json(&json!({"lights_out_mins": 1320, "only_if_default": true}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(first, json!({"lights_out_mins": 1320, "is_default": false, "rev": 1}));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn household_prefs_require_auth_and_stay_private() {
+        let (base, _state, dir) = test_server_with(|c| c.require_auth = true).await;
+        let res = reqwest::Client::new()
+            .get(format!("{base}/api/v1/household/prefs"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "private, no-store");
+        let res = reqwest::Client::new()
+            .post(format!("{base}/api/v1/household/prefs"))
+            .json(&json!({"lights_out_mins": 1200}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reconnecting_screens_and_registering_tvs_receive_household_prefs() {
+        use tokio_tungstenite::connect_async;
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+        let (base, state, dir) = test_server().await;
+        let applied = crate::household::apply_patch(
+            &state,
+            velvet_proto::HouseholdPrefsPatch { lights_out_mins: Some(Some(22 * 60 + 30)), only_if_default: false },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(applied.prefs().rev, 1);
+        let ws_url = base.replacen("http", "ws", 1) + "/ws/remote";
+        type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+        async fn next_text(ws: &mut Ws) -> String {
+            match tokio::time::timeout(std::time::Duration::from_secs(2), ws.next()).await {
+                Ok(Some(Ok(WsMessage::Text(text)))) => text.to_string(),
+                other => panic!("expected a text frame, got {other:?}"),
+            }
+        }
+        // A (re)connecting phone: device list, then the household's Lights out.
+        let (mut phone, _) = connect_async(ws_url.as_str()).await.unwrap();
+        assert!(next_text(&mut phone).await.contains("\"type\":\"device_list\""));
+        let prefs: serde_json::Value = serde_json::from_str(&next_text(&mut phone).await).unwrap();
+        assert_eq!(prefs, json!({"type": "household_prefs", "lights_out_mins": 1350, "rev": 1}));
+
+        // A TV registering its device gets it before the list announcing it online.
+        let (mut tv, _) = connect_async(ws_url.as_str()).await.unwrap();
+        let _ = next_text(&mut tv).await; // device_list
+        let _ = next_text(&mut tv).await; // household_prefs (open LAN: unknown client)
+        let register = RemoteEvent::RegisterDevice { profile: DeviceProfile::fire_tv_aftdct31("tv-prefs") };
+        tv.send(WsMessage::Text(serde_json::to_string(&register).unwrap().into())).await.unwrap();
+        let pushed: serde_json::Value = serde_json::from_str(&next_text(&mut tv).await).unwrap();
+        assert_eq!(pushed["type"], "household_prefs");
+        assert_eq!(pushed["lights_out_mins"], 1350);
+        assert!(next_text(&mut tv).await.contains("\"online\":true"));
+
+        // A later change reaches both.
+        crate::household::apply_patch(
+            &state,
+            velvet_proto::HouseholdPrefsPatch { lights_out_mins: Some(None), only_if_default: false },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        for ws in [&mut phone, &mut tv] {
+            let mut seen = None;
+            for _ in 0..4 {
+                let text = next_text(ws).await;
+                if text.contains("household_prefs") {
+                    seen = Some(text);
+                    break;
+                }
+            }
+            let event: serde_json::Value = serde_json::from_str(&seen.expect("household_prefs pushed")).unwrap();
+            assert_eq!(event, json!({"type": "household_prefs", "lights_out_mins": null, "rev": 2}));
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A tiny TMDb stand-in for "More like this" (recommendations, similar,
+    /// and the origin's own record).
+    async fn spawn_similar_tmdb() -> String {
+        use axum::routing::get as axum_get;
+        let row = |id: u64, title: &str, date: &str| {
+            json!({"id": id, "title": title, "release_date": date, "poster_path": format!("/p{id}.jpg"),
+                   "vote_average": 7.0, "vote_count": 100, "original_language": "en"})
+        };
+        let recs = json!({"results": [row(2, "Older Pick", "1999-01-01"), row(1, "Origin Film", "2016-01-01"),
+                                      row(3, "Newer Pick", "2021-01-01"),
+                                      {"id": 9, "title": "No Poster", "release_date": "2020-01-01"}],
+                          "total_results": 4});
+        let similar = json!({"results": [row(3, "Newer Pick", "2021-01-01"), row(4, "Middle Pick", "2010-01-01")],
+                             "total_results": 2});
+        let app = Router::new()
+            .route("/movie/1/recommendations", axum_get(move || async move { Json(recs) }))
+            .route("/movie/1/similar", axum_get(move || async move { Json(similar) }))
+            .route("/movie/1", axum_get(|| async { Json(json!({"id": 1, "title": "Origin Film"})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn similar_wall_serves_recommendations_in_order_and_validates_its_node() {
+        let tmdb = spawn_similar_tmdb().await;
+        let (base, state, dir) = test_server_with(|c| c.tmdb_api_base = Some(tmdb.clone())).await;
+        state.update_secret_slot("tmdb", Some("test-key".into()), false).unwrap();
+        let client = reqwest::Client::new();
+        let wall = |query: &str| client.get(format!("{base}/api/v1/connections/work/tmdb:movie:1?{query}")).send();
+
+        // Nothing cached yet: the local-only first paint has no wall.
+        assert_eq!(wall("role=similar_to&local=1").await.unwrap().status(), StatusCode::NOT_FOUND);
+
+        let res = wall("role=similar_to").await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()[header::CACHE_CONTROL], "private, no-store");
+        let body: serde_json::Value = res.json().await.unwrap();
+        assert_eq!(body["role"], "similar_to");
+        assert_eq!(body["kind"], "work");
+        assert_eq!(body["id"], "tmdb:movie:1");
+        assert_eq!(body["name"], "Origin Film");
+        assert_eq!(body["role_caption"], "MORE LIKE THIS");
+        assert_eq!(body["enriched"], true);
+        let ids: Vec<&str> = body["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
+        // Recommendation order (never re-sorted by date), origin and repeats
+        // dropped, posterless rows skipped, `/similar` topping up the short list.
+        assert_eq!(ids, ["movie:2", "movie:3", "movie:4"]);
+        assert_eq!(body["total"], 3);
+        assert!(state.db.kv_get("similar:v1:movie:1").await.unwrap().is_some());
+
+        // Warm: the local-only paint now answers from the cache.
+        let local: serde_json::Value = wall("role=similar_to&local=1").await.unwrap().json().await.unwrap();
+        assert_eq!(local["items"].as_array().unwrap().len(), 3);
+        assert_eq!(local["enriched"], false);
+
+        // `work` is only ever a similar_to wall; similar_to only ever names a work.
+        for path in [
+            "work/tmdb:movie:1",
+            "work/tmdb:movie:1?role=directed_by",
+            "work/tmdb:person:1?role=similar_to",
+            "work/tmdb:movie:abc?role=similar_to",
+            "person/tmdb:movie:1?role=similar_to",
+            "studio/tmdb:company:1?role=similar_to",
+        ] {
+            let res = client.get(format!("{base}/api/v1/connections/{path}")).send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{path}");
+        }
+
+        // The Detail strip appends the "More like this" chip last.
+        let strip: Vec<velvet_proto::WorkConnection> = client
+            .get(format!("{base}/api/v1/media/movie:1/connections"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let chip = strip.last().expect("a similar chip");
+        assert_eq!(chip.role, velvet_proto::ConnectionRole::SimilarTo);
+        assert_eq!(chip.kind, velvet_proto::EdgeNodeKind::Work);
+        assert_eq!((chip.id.as_str(), chip.name.as_str(), chip.titles), ("tmdb:movie:1", "Origin Film", 3));
+        assert_eq!(chip.caption, "MORE LIKE THIS");
+        assert!(strip.len() <= velvet_proto::MAX_WORK_CONNECTIONS_WITH_SIMILAR);
+
+        // A thin set (one title) never reaches the strip.
+        let thin = crate::connections::SimilarSet {
+            origin_title: "Thin".into(),
+            items: body["items"].as_array().unwrap()[..1]
+                .iter()
+                .map(|i| serde_json::from_value(i.clone()).unwrap())
+                .collect(),
+            partial: false,
+        };
+        state.db.kv_set("similar:v1:movie:5", &serde_json::to_string(&thin).unwrap()).await.unwrap();
+        let strip = crate::connections::media_connections(&state, "movie:5").await;
+        assert!(strip.iter().all(|c| c.role != velvet_proto::ConnectionRole::SimilarTo));
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -22,9 +22,15 @@ pub enum ConnectionRole {
     InCollection,
     /// Director of photography: recall and walls only, never a strip slot.
     ShotBy,
+    /// "More like this": provider recommendations for the title itself
+    /// (a `work` node). Computed, never persisted, never in
+    /// [`Self::ALL`]; the strip appends it last when enough titles are known.
+    SimilarTo,
 }
 
 impl ConnectionRole {
+    /// Roles backed by persisted graph edges (the database reads exactly
+    /// these). The computed [`Self::SimilarTo`] is deliberately absent.
     pub const ALL: [Self; 6] = [
         Self::DirectedBy,
         Self::CreatedBy,
@@ -40,7 +46,10 @@ impl ConnectionRole {
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        EdgeKind::parse(raw).and_then(Self::from_edge)
+        match EdgeKind::parse(raw)? {
+            EdgeKind::SimilarTo => Some(Self::SimilarTo),
+            kind => Self::from_edge(kind),
+        }
     }
 
     pub const fn edge_kind(self) -> EdgeKind {
@@ -51,9 +60,12 @@ impl ConnectionRole {
             Self::ProducedBy => EdgeKind::ProducedBy,
             Self::InCollection => EdgeKind::InCollection,
             Self::ShotBy => EdgeKind::ShotBy,
+            Self::SimilarTo => EdgeKind::SimilarTo,
         }
     }
 
+    /// The persisted role behind a graph edge; `None` for every other edge,
+    /// including the computed `similar_to`.
     pub const fn from_edge(kind: EdgeKind) -> Option<Self> {
         match kind {
             EdgeKind::DirectedBy => Some(Self::DirectedBy),
@@ -74,7 +86,7 @@ impl ConnectionRole {
             Self::ScoredBy => Some(1),
             Self::ProducedBy => Some(2),
             Self::InCollection => Some(3),
-            Self::ShotBy => None,
+            Self::ShotBy | Self::SimilarTo => None,
         }
     }
 
@@ -87,6 +99,7 @@ impl ConnectionRole {
             Self::ProducedBy => "STUDIO",
             Self::InCollection => "PART OF",
             Self::ShotBy => "SHOT BY",
+            Self::SimilarTo => "MORE LIKE THIS",
         }
     }
 
@@ -99,6 +112,7 @@ impl ConnectionRole {
             Self::ProducedBy => "Studio",
             Self::InCollection => "Collection",
             Self::ShotBy => "Cinematographer",
+            Self::SimilarTo => "Similar",
         }
     }
 
@@ -110,6 +124,7 @@ impl ConnectionRole {
             }
             Self::ProducedBy => EdgeNodeKind::Studio,
             Self::InCollection => EdgeNodeKind::Collection,
+            Self::SimilarTo => EdgeNodeKind::Work,
         }
     }
 
@@ -125,8 +140,10 @@ impl std::fmt::Display for ConnectionRole {
     }
 }
 
-/// The strip never shows more than four connections.
+/// The strip never shows more than four crew/collection connections.
 pub const MAX_WORK_CONNECTIONS: usize = 4;
+/// ...plus the "More like this" chip, appended last.
+pub const MAX_WORK_CONNECTIONS_WITH_SIMILAR: usize = 5;
 /// A connection needs at least this many known/provider titles: a wall of
 /// one poster is not a connection.
 pub const MIN_CONNECTION_TITLES: u32 = 2;
@@ -137,7 +154,8 @@ pub struct WorkConnection {
     pub role: ConnectionRole,
     pub kind: EdgeNodeKind,
     /// Provider-scoped node id (`tmdb:person:137427`, `tmdb:company:41077`,
-    /// `tmdb:collection:726871`, `anilist:studio:11`).
+    /// `tmdb:collection:726871`, `anilist:studio:11`; for `similar_to` the
+    /// origin title: `tmdb:movie:<n>`, `tmdb:tv:<n>`, `anilist:media:<n>`).
     pub id: String,
     pub name: String,
     /// Known titles: local works joined through the graph, or the
@@ -351,6 +369,105 @@ pub fn ends_before_budget(now_mins: u16, lights_out_mins: u16) -> Option<u16> {
     (budget >= 30).then(|| u16::try_from(budget.min(600)).unwrap_or(600))
 }
 
+/// Earliest household `Lights out`: 5:00 PM.
+pub const LIGHTS_OUT_MIN_EVENING: u16 = 17 * 60;
+/// Latest household `Lights out`: 4:00 AM (the same evening, past midnight).
+pub const LIGHTS_OUT_MAX_LATE: u16 = 4 * 60;
+
+/// Normalize and validate a household `Lights out` (minutes after local
+/// midnight). `1440` (24:00) is midnight and becomes `0`; anything from
+/// 5:00 PM through 4:00 AM is accepted, everything else is `None`.
+pub fn valid_lights_out(mins: u16) -> Option<u16> {
+    let mins = if mins == 24 * 60 { 0 } else { mins };
+    (mins < 24 * 60 && (mins >= LIGHTS_OUT_MIN_EVENING || mins <= LIGHTS_OUT_MAX_LATE))
+        .then_some(mins)
+}
+
+/// Spoken-clock label for a `Lights out` time: `8 PM`, `10:30 PM`,
+/// `Midnight`, `12:30 AM`, `Noon`.
+pub fn lights_out_label(mins: u16) -> String {
+    let mins = mins % (24 * 60);
+    match mins {
+        0 => return "Midnight".into(),
+        720 => return "Noon".into(),
+        _ => {}
+    }
+    let (hour, minute) = (mins / 60, mins % 60);
+    let suffix = if hour < 12 { "AM" } else { "PM" };
+    let h12 = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    if minute == 0 {
+        format!("{h12} {suffix}")
+    } else {
+        format!("{h12}:{minute:02} {suffix}")
+    }
+}
+
+/// `GET /api/v1/household/prefs`: preferences shared by every screen in
+/// the household (pushed over the remote WebSocket as `household_prefs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HouseholdPrefs {
+    /// `Lights out` in minutes after local midnight; `null` = Off.
+    pub lights_out_mins: Option<u16>,
+    /// `true` until a screen stores a choice (the 11 PM default answers).
+    #[serde(default)]
+    pub is_default: bool,
+    /// Bumped on every stored change; screens ignore older revisions.
+    #[serde(default)]
+    pub rev: u64,
+}
+
+impl Default for HouseholdPrefs {
+    fn default() -> Self {
+        Self {
+            lights_out_mins: Some(DEFAULT_LIGHTS_OUT_MINS),
+            is_default: true,
+            rev: 0,
+        }
+    }
+}
+
+/// `POST /api/v1/household/prefs` body. `lights_out_mins` absent leaves it
+/// unchanged, `null` turns Lights out Off, a valid time sets it (an
+/// out-of-window time is refused). With `only_if_default`, the write lands
+/// only while nothing is stored yet (a TV migrating its local setting never
+/// overwrites the household's choice).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HouseholdPrefsPatch {
+    #[serde(
+        default,
+        with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub lights_out_mins: Option<Option<u16>>,
+    #[serde(default)]
+    pub only_if_default: bool,
+}
+
+/// Serde adapter telling an absent field (`None`) from an explicit `null`
+/// (`Some(None)`). Pair with `#[serde(default)]`.
+pub mod double_option {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(
+        value: &Option<Option<T>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(Some(inner)) => inner.serialize(serializer),
+            _ => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Option<T>>, D::Error> {
+        Option::<T>::deserialize(deserializer).map(Some)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,6 +540,97 @@ mod tests {
         assert_eq!(ends_before_budget(22 * 60 + 40, 23 * 60), None);
         // Past lights out.
         assert_eq!(ends_before_budget(23 * 60 + 30, 23 * 60), None);
+    }
+
+    #[test]
+    fn similar_to_is_a_computed_work_role_outside_the_persisted_set() {
+        let role = ConnectionRole::SimilarTo;
+        assert_eq!(role.as_str(), "similar_to");
+        assert_eq!(ConnectionRole::parse("similar_to"), Some(role));
+        assert_eq!(
+            serde_json::to_value(role).unwrap(),
+            serde_json::Value::String("similar_to".into())
+        );
+        assert_eq!(
+            serde_json::from_str::<ConnectionRole>("\"similar_to\"").unwrap(),
+            role
+        );
+        assert_eq!(role.edge_kind(), EdgeKind::SimilarTo);
+        assert_eq!(role.slot(), None);
+        assert_eq!(role.caption(), "MORE LIKE THIS");
+        assert_eq!(role.noun(), "Similar");
+        assert_eq!(role.node_kind(), EdgeNodeKind::Work);
+        assert!(!role.release_order());
+        // Never persisted: not a graph role, credit, or relation.
+        assert!(!ConnectionRole::ALL.contains(&role));
+        assert_eq!(ConnectionRole::from_edge(EdgeKind::SimilarTo), None);
+        assert!(!EdgeKind::CREDITS.contains(&EdgeKind::SimilarTo));
+        // The strip's slot selection never picks it; callers append it last.
+        assert!(select_connections([conn(role, "tmdb:movie:1", 20)]).is_empty());
+        assert_eq!(MAX_WORK_CONNECTIONS_WITH_SIMILAR, MAX_WORK_CONNECTIONS + 1);
+    }
+
+    #[test]
+    fn lights_out_window_normalizes_midnight_and_rejects_daytime() {
+        assert_eq!(valid_lights_out(24 * 60), Some(0), "24:00 is midnight");
+        assert_eq!(valid_lights_out(0), Some(0));
+        assert_eq!(valid_lights_out(LIGHTS_OUT_MIN_EVENING), Some(1020));
+        assert_eq!(valid_lights_out(LIGHTS_OUT_MAX_LATE), Some(240));
+        assert_eq!(valid_lights_out(20 * 60), Some(1200));
+        assert_eq!(valid_lights_out(23 * 60 + 59), Some(1439));
+        for bad in [241, 300, 720, 1019, 1441, 2000, u16::MAX] {
+            assert_eq!(valid_lights_out(bad), None, "{bad}");
+        }
+        for pick in LIGHTS_OUT_PICKS {
+            assert!(valid_lights_out(pick).is_some(), "{pick}");
+        }
+    }
+
+    #[test]
+    fn lights_out_labels_read_like_a_clock() {
+        assert_eq!(lights_out_label(20 * 60), "8 PM");
+        assert_eq!(lights_out_label(22 * 60 + 30), "10:30 PM");
+        assert_eq!(lights_out_label(0), "Midnight");
+        assert_eq!(lights_out_label(24 * 60), "Midnight");
+        assert_eq!(lights_out_label(30), "12:30 AM");
+        assert_eq!(lights_out_label(4 * 60), "4 AM");
+        assert_eq!(lights_out_label(17 * 60 + 5), "5:05 PM");
+        assert_eq!(lights_out_label(12 * 60), "Noon");
+    }
+
+    #[test]
+    fn household_prefs_wire_shape_and_patch_tri_state() {
+        let d = HouseholdPrefs::default();
+        assert_eq!(
+            serde_json::to_value(d).unwrap(),
+            serde_json::json!({"lights_out_mins": 1380, "is_default": true, "rev": 0})
+        );
+        let off = HouseholdPrefs {
+            lights_out_mins: None,
+            is_default: false,
+            rev: 7,
+        };
+        assert_eq!(
+            serde_json::to_value(off).unwrap(),
+            serde_json::json!({"lights_out_mins": null, "is_default": false, "rev": 7})
+        );
+        let absent: HouseholdPrefsPatch = serde_json::from_str("{}").unwrap();
+        assert_eq!(absent.lights_out_mins, None);
+        assert!(!absent.only_if_default);
+        let null: HouseholdPrefsPatch =
+            serde_json::from_str(r#"{"lights_out_mins":null}"#).unwrap();
+        assert_eq!(null.lights_out_mins, Some(None));
+        let set: HouseholdPrefsPatch =
+            serde_json::from_str(r#"{"lights_out_mins":1200,"only_if_default":true}"#).unwrap();
+        assert_eq!(set.lights_out_mins, Some(Some(1200)));
+        assert!(set.only_if_default);
+        // Round trip keeps the tri-state.
+        for p in [absent, null, set] {
+            let back: HouseholdPrefsPatch =
+                serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap();
+            assert_eq!(back, p);
+        }
+        assert!(serde_json::from_str::<HouseholdPrefsPatch>(r#"{"lights_out_mins":-5}"#).is_err());
     }
 
     #[test]

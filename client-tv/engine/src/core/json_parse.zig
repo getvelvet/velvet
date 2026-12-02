@@ -629,6 +629,14 @@ pub fn parseDiscovery(allocator: std.mem.Allocator, json_bytes: []const u8) !typ
     return .{ .categories = try list.toOwnedSlice() };
 }
 
+/// Per-episode score on the 0–10 scale (TMDB episodes and anime work units adapted by the shell).
+/// Missing, zero/near-zero ("unrated") and out-of-range values are dropped.
+fn parseEpisodeRating(o: std.json.ObjectMap) ?f32 {
+    const f = getF64(o, "rating") orelse return null;
+    if (!(f > 0.05 and f <= 10.0)) return null;
+    return @floatCast(f);
+}
+
 fn parseEpisodes(allocator: std.mem.Allocator, val: ?std.json.Value) ![]types.EpisodeItem {
     var list = std.ArrayList(types.EpisodeItem).init(allocator);
     errdefer {
@@ -646,7 +654,7 @@ fn parseEpisodes(allocator: std.mem.Allocator, val: ?std.json.Value) ![]types.Ep
             .title = try allocator.dupe(u8, getStr(o, "title") orelse "Episode"),
             .overview = &.{},
             .runtime_mins = if (getU64(o, "runtime_mins")) |n| @intCast(@min(n, 65535)) else null,
-            .rating = if (getF64(o, "rating")) |f| @floatCast(f) else null,
+            .rating = parseEpisodeRating(o),
             .progress = parseProgress(o.get("progress")),
         };
         errdefer ep.deinit(allocator);
@@ -905,6 +913,7 @@ pub const SettingsPatch = struct {
     instant_trailer: ?bool = null,
     auto_play_next: ?bool = null,
     skip_segments: ?types.SkipSegmentsMode = null,
+    chapters_enabled: ?bool = null,
     tray_hint_uses: ?u8 = null,
     reduced_motion: ?bool = null,
     lights_out: ?types.LightsOut = null,
@@ -931,6 +940,30 @@ fn getBoolOpt(obj: std.json.ObjectMap, key: []const u8) ?bool {
     };
 }
 
+pub const VideoGeometry = struct {
+    aspect: ?f32 = null,
+    fit: ?types.VideoFit = null,
+};
+
+/// `nativeSetVideoGeometryJson`: `{"aspect":2.39,"fit":"fill"}` (either key optional).
+pub fn parseVideoGeometry(allocator: std.mem.Allocator, json_bytes: []const u8) !VideoGeometry {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidVideoGeometry;
+    const o = parsed.value.object;
+    var g = VideoGeometry{};
+    if (getF64(o, "aspect")) |a| {
+        // 0 clears; anything outside a sane 0.5..4.0 band is noise from a broken stream.
+        if (a == 0.0) {
+            g.aspect = 0.0;
+        } else if (std.math.isFinite(a) and a >= 0.5 and a <= 4.0) {
+            g.aspect = @floatCast(a);
+        }
+    }
+    if (getStr(o, "fit")) |s| g.fit = types.VideoFit.fromWire(s);
+    return g;
+}
+
 /// Parses a partial or full Settings + Runtime JSON payload from the Android shell.
 pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) !SettingsPatch {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
@@ -953,9 +986,16 @@ pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) 
     patch.instant_trailer = getBoolOpt(o, "instant_trailer");
     patch.auto_play_next = getBoolOpt(o, "auto_play_next");
     if (getStr(o, "skip_segments")) |s| patch.skip_segments = types.SkipSegmentsMode.fromWire(s);
+    patch.chapters_enabled = getBoolOpt(o, "chapters_enabled");
     if (getU64(o, "tray_hint_uses")) |n| patch.tray_hint_uses = @intCast(@min(n, 255));
     patch.reduced_motion = getBoolOpt(o, "reduced_motion");
-    if (getU64(o, "lights_out_mins")) |n| patch.lights_out = types.LightsOut.fromMins(n);
+    // `null` is Off (distinct from a missing key, which leaves Lights out unchanged); a number
+    // must be a plausible bedtime (17:00..24:00 or 00:00..04:00, 1440 -> 0).
+    if (o.get("lights_out_mins")) |v| switch (v) {
+        .null => patch.lights_out = types.LightsOut.off,
+        .integer => |n| patch.lights_out = types.LightsOut.fromWireMins(n),
+        else => {},
+    };
 
     if (getStr(o, "sub_default")) |s| patch.sub_default = types.SubtitleDefaultMode.fromWire(s);
     if (getStr(o, "sub_lang")) |s| patch.sub_lang = types.SubtitleLanguagePref.fromWire(s);

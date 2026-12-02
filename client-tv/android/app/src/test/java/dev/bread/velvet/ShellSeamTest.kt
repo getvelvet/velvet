@@ -709,8 +709,36 @@ class ShellSeamTest {
         assertTrue(wallRequests.first().contains("local=1"))
         assertTrue(wallRequests.first().contains("role=scored_by"))
 
+        // Midnight on the wire as 1440 is minute 0; the choice goes to the household's Brain.
         command("""{"cmd":"set_lights_out","mins":1440}""")
-        await("lights out hydrated") { engine.settingsJsons.lastOrNull()?.optInt("lights_out_mins") == 1440 }
+        await("lights out hydrated") {
+            engine.settingsJsons.lastOrNull()?.let { it.has("lights_out_mins") && !it.isNull("lights_out_mins") && it.getInt("lights_out_mins") == 0 } == true
+        }
+        fun prefsPosts() = requests.filter { it.first == "POST /api/v1/household/prefs" }.map { JSONObject(it.second) }
+        await("midnight shared") { prefsPosts().any { !it.isNull("lights_out_mins") && it.getInt("lights_out_mins") == 0 } }
+
+        // Off is an explicit null all the way through.
+        command("""{"cmd":"set_lights_out","mins":null}""")
+        await("lights out off") { engine.settingsJsons.lastOrNull()?.isNull("lights_out_mins") == true }
+        await("off shared") { prefsPosts().lastOrNull()?.let { it.has("lights_out_mins") && it.isNull("lights_out_mins") } == true }
+        assertFalse(prefsPosts().last().has("only_if_default"))
+    }
+
+    @Test
+    fun householdLightsOutBroadcastAdoptsNewerRevsAndIgnoresStaleEchoes() {
+        engine.settingsJsons.clear()
+        activity.onRemoteCommand(RemoteCommand.HouseholdPrefs(20 * 60, rev = 50))
+        await("household value adopted") {
+            engine.settingsJsons.lastOrNull()?.let { !it.isNull("lights_out_mins") && it.getInt("lights_out_mins") == 1200 } == true
+        }
+        // An older rev (an echo that crossed a newer change) never moves the evening back.
+        engine.settingsJsons.clear()
+        activity.onRemoteCommand(RemoteCommand.HouseholdPrefs(22 * 60, rev = 49))
+        settle()
+        assertTrue(engine.settingsJsons.none { !it.isNull("lights_out_mins") && it.getInt("lights_out_mins") == 1320 })
+        // A newer Off lands as an explicit null.
+        activity.onRemoteCommand(RemoteCommand.HouseholdPrefs(null, rev = 51))
+        await("household off adopted") { engine.settingsJsons.lastOrNull()?.isNull("lights_out_mins") == true }
     }
 
     @Test
@@ -851,6 +879,7 @@ class ShellSeamTest {
         assertEquals(true, hydrated.getBoolean("instant_trailer"))
         assertEquals(false, hydrated.getBoolean("auto_play_next"))
         assertEquals(30, hydrated.getInt("seek_step_secs"))
+        assertEquals(false, hydrated.getBoolean("chapters_enabled"))
 
         // EGL recreate replays full settings JSON including volume_leveling, reduced_motion & instant_trailer.
         engine.settingsJsons.clear()
@@ -912,6 +941,43 @@ class ShellSeamTest {
         } finally {
             runCatching { upgraded.pause().stop().destroy() }
         }
+    }
+
+    @Test
+    fun chaptersSettingDefaultsOffPersistsSyncsToEngineAndResets() {
+        engine.settingsJsons.clear()
+        activity.onEngineRecreated() // replays the full settings JSON
+        assertEquals(false, engine.settingsJsons.last().getBoolean("chapters_enabled"))
+        assertEquals(false, activity.currentPlaybackSettings.chaptersEnabled)
+
+        command(
+            """{"cmd":"set_playback_settings","audio_output":"auto","audio_lang":"original","seek_step_secs":15,"instant_trailer":false,"reduced_motion":false,"skip_segments":"auto_intros","chapters_enabled":true}""",
+        )
+        assertEquals(true, activity.currentPlaybackSettings.chaptersEnabled)
+        assertEquals(true, engine.settingsJsons.last().getBoolean("chapters_enabled"))
+        // Chapters is independent of skip segments.
+        assertEquals(SkipSegmentsMode.AUTO_INTROS, activity.currentPlaybackSettings.skipSegments)
+
+        // An older engine build that omits the key keeps the stored value.
+        command(
+            """{"cmd":"set_playback_settings","audio_output":"auto","audio_lang":"original","seek_step_secs":15,"instant_trailer":false,"reduced_motion":false}""",
+        )
+        assertEquals(true, activity.currentPlaybackSettings.chaptersEnabled)
+
+        val rebooted = Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
+        ).setup()
+        try {
+            assertEquals(true, rebooted.get().currentPlaybackSettings.chaptersEnabled)
+        } finally {
+            runCatching { rebooted.pause().stop().destroy() }
+        }
+
+        command("""{"cmd":"reset_settings"}""")
+        assertEquals(false, activity.currentPlaybackSettings.chaptersEnabled)
+        assertEquals(false, engine.settingsJsons.last().getBoolean("chapters_enabled"))
     }
 
     @Test
@@ -1052,8 +1118,10 @@ class ShellSeamTest {
     }
 
     @Test
-    fun remotePlayMediaWithProgressOpensResumePromptAndPreResolvesWithoutDuplicateResolve() {
-        // Hydrate a movie with saved progress into the shell's mediaIndex via home feed.
+    fun phoneQuickPlayWithProgressAutoResumesWithoutStrandingATvOnlyResumeModal() {
+        // A movie with saved progress, quick-played from a phone card that never asked Resume /
+        // Start over (`startSecs == null`): the TV must not raise its own Resume modal, which
+        // only the TV remote could answer. It resumes from the bookmark with a single resolve.
         val homeWithProgress = """{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"Continue Watching","items":[
             {"id":"movie:9001","ids":{"tmdb":9001},"kind":"movie","title":"Constantine","runtime_mins":121,
              "progress":{"position_secs":1846.0,"duration_secs":7260.0,"percent":25.4,"watched":false}}
@@ -1065,25 +1133,32 @@ class ShellSeamTest {
         requests.clear()
         engine.resumePrompts.clear()
 
-        // Remote launch opens The Cue and immediately pre-resolves streams in the background (without starting playback).
         activity.onRemoteCommand(RemoteCommand.PlayMedia("movie:9001", null, null, "st-remote"))
-        await("resume prompt sent and pre-resolved") {
-            engine.resumePrompts.isNotEmpty() && requests.count { it.first == "POST /api/v1/streams/resolve" } == 1
-        }
-        val prompt = engine.resumePrompts.single()
-        assertEquals("movie:9001", prompt.getString("media_id"))
-        assertEquals("Constantine", prompt.getString("title"))
-        assertEquals("st-remote", prompt.getString("stream_id"))
-        assertEquals(1846.0, prompt.getDouble("position_secs"), 0.001)
-        assertEquals(VelvetPlaybackController.Mode.IDLE, activity.playbackMode)
-
-        // Confirming Resume reuses the pre-resolved stream with ZERO second /streams/resolve request!
-        command("""{"cmd":"play_media","media_id":"movie:9001","stream_id":"st-remote","resume_confirmed":true}""")
-        await("playback started from pre-resolved stream") {
+        await("phone quick-play starts playback") {
             activity.playbackMode == VelvetPlaybackController.Mode.MEDIA
         }
+        assertTrue("no TV-only Resume modal", engine.resumePrompts.none { !it.optBoolean("close", false) })
         assertEquals(1, requests.count { it.first == "POST /api/v1/streams/resolve" })
-        assertEquals(1, engine.resumePrompts.size)
+        assertEquals(1846.0, playback.snapshot().positionSecs, 0.5)
+    }
+
+    @Test
+    fun phoneChosenStartSkipsTheTvResumeModalAndStartsExactlyThere() {
+        val homeWithProgress = """{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"Continue Watching","items":[
+            {"id":"movie:9001","ids":{"tmdb":9001},"kind":"movie","title":"Constantine","runtime_mins":121,
+             "progress":{"position_secs":1846.0,"duration_secs":7260.0,"percent":25.4,"watched":false}}
+        ]}]}"""
+        activity.onHome(homeWithProgress, JSONObject(homeWithProgress), false)
+        resolveReply = {
+            json("""{"candidates":[{"id":"st-remote","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}]}""")
+        }
+        engine.resumePrompts.clear()
+
+        // Start over chosen on the phone.
+        activity.onRemoteCommand(RemoteCommand.PlayMedia("movie:9001", null, null, "st-remote", startSecs = 0.0))
+        await("phone Start over plays") { activity.playbackMode == VelvetPlaybackController.Mode.MEDIA }
+        assertTrue(engine.resumePrompts.none { !it.optBoolean("close", false) })
+        assertEquals(0.0, playback.snapshot().positionSecs, 0.5)
     }
 
     @Test
@@ -1603,8 +1678,9 @@ class ShellSeamTest {
             playableResolve()
         }
         try {
-            activity.onRemoteCommand(RemoteCommand.PlayMedia("series:7", null, null, null))
-            await("phone Cue and implicit prepare") {
+            // TV-originated play opens the Cue (a phone quick-play auto-resumes instead).
+            command("""{"cmd":"play_media","media_id":"series:7"}""")
+            await("Cue and implicit prepare") {
                 engine.resumePrompts.singleOrNull()?.optInt("episode") == 4 && resolveBodies().size == 1
             }
             command("""{"cmd":"play_media","media_id":"series:7","season":2,"episode":4,"resume_confirmed":true}""")
@@ -2175,7 +2251,7 @@ class ShellSeamTest {
         // opened Cue B on the GL thread); instead it forwards scoped external_remove for Zig to match
         // atomically against resume_prompt.mediaId().
         requests.clear()
-        activity.onRemoteCommand(RemoteCommand.PlayMedia("movie:9001", null, null, null))
+        command("""{"cmd":"play_media","media_id":"movie:9001"}""")
         await("Cue A opened") {
             engine.resumePrompts.any { it.optString("media_id") == "movie:9001" } &&
                 requests.any { it.first == "POST /api/v1/streams/resolve" }

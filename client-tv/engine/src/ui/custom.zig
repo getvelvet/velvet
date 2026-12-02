@@ -152,6 +152,9 @@ pub const ScrubBar = struct {
     skip_spans: [core.types.MAX_SKIP_SEGMENTS][2]f32 = .{ .{ 0.0, 0.0 } } ** core.types.MAX_SKIP_SEGMENTS,
     /// Normalized chapter tick positions (0.02..0.98, 0 = unused) rendered as Fore-Edge notches.
     ticks: [core.types.MAX_CHAPTER_TICKS]f32 = .{0.0} ** core.types.MAX_CHAPTER_TICKS,
+    /// Chapter Snap: the magnetized chapter's normalized start (0 = none), a taller Champagne
+    /// detent notch that stands proud of the thumb.
+    hot_tick: f32 = 0.0,
 };
 
 pub const NavIcon = struct {

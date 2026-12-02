@@ -120,4 +120,6 @@ data class PlaybackSettings(
     val reducedMotion: Boolean = false,
     val skipSegments: SkipSegmentsMode = SkipSegmentsMode.ASK,
     val matchFrameRate: Boolean = false,
+    /** Settings › Playback › Chapters: chapter markers, snapping and the Chapters list (default Off). */
+    val chaptersEnabled: Boolean = false,
 )

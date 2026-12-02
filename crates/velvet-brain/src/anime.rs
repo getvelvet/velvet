@@ -35,6 +35,9 @@ use crate::BrainState;
 /// Rolling rate-limit budget for public AniList GraphQL calls (paced below
 /// AniList's degraded 30/min threshold, honoring explicit `Retry-After`).
 const ANILIST_MAX_PER_MIN: usize = 24;
+/// Slots per minute background warming (shelf score hydration) always
+/// leaves free, so it can never starve a Detail open or a lens page.
+const ANILIST_INTERACTIVE_RESERVE: usize = 8;
 const LENS_WARM_TTL_SECS: u64 = 3 * 3600;
 const AIRING_WARM_TTL_SECS: u64 = 45 * 60;
 const WORK_HYDRATE_TTL_SECS: u64 = 12 * 3600;
@@ -56,6 +59,11 @@ impl AniListLimiter {
     }
 
     fn try_acquire(&mut self, now: Instant) -> bool {
+        self.try_acquire_reserving(now, 0)
+    }
+
+    /// Take a slot only while `reserve` more would still fit this minute.
+    fn try_acquire_reserving(&mut self, now: Instant, reserve: usize) -> bool {
         if let Some(until) = self.paused_until
             && now < until
         {
@@ -65,7 +73,7 @@ impl AniListLimiter {
         while self.starts.front().is_some_and(|&t| t < cutoff) {
             self.starts.pop_front();
         }
-        if self.starts.len() >= ANILIST_MAX_PER_MIN {
+        if self.starts.len() + reserve >= ANILIST_MAX_PER_MIN {
             return false;
         }
         self.starts.push_back(now);
@@ -84,6 +92,27 @@ pub(crate) fn acquire_anilist_slot(state: &BrainState) -> bool {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .try_acquire(Instant::now())
+}
+
+/// A slot for background work: granted only while
+/// [`ANILIST_INTERACTIVE_RESERVE`] interactive slots remain this minute
+/// (`starts.len() + 8 < ANILIST_MAX_PER_MIN`).
+pub(crate) fn acquire_anilist_slot_background(state: &BrainState) -> bool {
+    state
+        .anilist_limiter
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .try_acquire_reserving(Instant::now(), ANILIST_INTERACTIVE_RESERVE)
+}
+
+/// [`acquire_anilist_slot_background`] for background callers, else
+/// [`acquire_anilist_slot`].
+pub(crate) fn acquire_anilist_slot_for(state: &BrainState, background: bool) -> bool {
+    if background {
+        acquire_anilist_slot_background(state)
+    } else {
+        acquire_anilist_slot(state)
+    }
 }
 
 pub(crate) fn note_anilist_rate_limit(state: &BrainState, retry_after: Option<Duration>) {
@@ -403,6 +432,17 @@ pub async fn import_anilist_lens(
 /// Hydrate one AniList work + its immediate anime relation targets + studio/staff
 /// credits into Foundation 1 (`works`, `entity_edges`, `work_tags`, `work_schedule`).
 pub async fn hydrate_anilist_work(state: &BrainState, anilist_id: u64) -> Option<i64> {
+    hydrate_anilist_work_for(state, anilist_id, false).await
+}
+
+/// Same as [`hydrate_anilist_work`], using the background AniList rate-limit
+/// reserve when `background` is true so shelf warming never starves interactive
+/// opens.
+pub async fn hydrate_anilist_work_for(
+    state: &BrainState,
+    anilist_id: u64,
+    background: bool,
+) -> Option<i64> {
     if anilist_id == 0 {
         return None;
     }
@@ -454,7 +494,7 @@ pub async fn hydrate_anilist_work(state: &BrainState, anilist_id: u64) -> Option
     let mut creds_ok = false;
 
     // 1. Lookup the work itself (includes overview, tags, schedule).
-    if acquire_anilist_slot(state) {
+    if acquire_anilist_slot_for(state, background) {
         let op = velvet_plugins::EvidenceOp::Lookup {
             ids: ids.clone(),
             kind: Some(MediaKind::Anime),
@@ -488,7 +528,7 @@ pub async fn hydrate_anilist_work(state: &BrainState, anilist_id: u64) -> Option
 
     // 2. Fetch relations, batch-hydrate missing target works via `ids:...`,
     //    then replay relations so `franchise_spine` has both endpoints!
-    if acquire_anilist_slot(state) {
+    if acquire_anilist_slot_for(state, background) {
         let op = velvet_plugins::EvidenceOp::Relations {
             ids: ids.clone(),
             kind: Some(MediaKind::Anime),
@@ -524,7 +564,7 @@ pub async fn hydrate_anilist_work(state: &BrainState, anilist_id: u64) -> Option
                     missing.sort_unstable();
                     missing.truncate(10);
                     for chunk in missing.chunks(5) {
-                        if !acquire_anilist_slot(state) {
+                        if !acquire_anilist_slot_for(state, background) {
                             targets_ok = false;
                             break;
                         }
@@ -589,7 +629,7 @@ pub async fn hydrate_anilist_work(state: &BrainState, anilist_id: u64) -> Option
     }
 
     // 3. Fetch studio + staff credits (populates `produced_by` for Studios tab).
-    if acquire_anilist_slot(state) {
+    if acquire_anilist_slot_for(state, background) {
         let op = velvet_plugins::EvidenceOp::Credits {
             ids,
             kind: Some(MediaKind::Anime),
@@ -1394,6 +1434,7 @@ fn build_units_slice(
             overview: work.overview.clone().unwrap_or_default(),
             air_date: work.year.map(|y| y.to_string()),
             runtime_mins: work.runtime_mins,
+            rating: None,
             still_path: work.backdrop_url.clone(),
             is_aired: work.status != Some(WorkStatus::Upcoming),
             progress,
@@ -1459,6 +1500,7 @@ fn build_units_slice(
             overview: String::new(),
             air_date: None,
             runtime_mins: work.runtime_mins,
+            rating: None,
             // No still path for pure AniList Day-0 episodes → TV renders typographic numeral slate.
             still_path: None,
             is_aired: ep <= aired_cap && work.status != Some(WorkStatus::Upcoming),
@@ -2204,6 +2246,28 @@ pub(crate) async fn fetch_work_unit_timeline(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_anilist_slots_leave_eight_for_interactive_requests() {
+        let mut limiter = AniListLimiter::new();
+        let now = Instant::now();
+        let background = (0..ANILIST_MAX_PER_MIN)
+            .take_while(|_| limiter.try_acquire_reserving(now, ANILIST_INTERACTIVE_RESERVE))
+            .count();
+        assert_eq!(background, ANILIST_MAX_PER_MIN - ANILIST_INTERACTIVE_RESERVE);
+        assert!(!limiter.try_acquire_reserving(now, ANILIST_INTERACTIVE_RESERVE));
+        // Every reserved slot is still there for interactive callers.
+        for _ in 0..ANILIST_INTERACTIVE_RESERVE {
+            assert!(limiter.try_acquire(now));
+        }
+        assert!(!limiter.try_acquire(now), "the minute's budget is spent");
+        // A minute later both budgets refill.
+        let later = now + Duration::from_secs(61);
+        assert!(limiter.try_acquire_reserving(later, ANILIST_INTERACTIVE_RESERVE));
+        // A Retry-After pause stops background work too.
+        limiter.pause_for(later, Duration::from_secs(30));
+        assert!(!limiter.try_acquire_reserving(later, ANILIST_INTERACTIVE_RESERVE));
+    }
 
     #[test]
     fn spine_labels_strip_the_shared_franchise_prefix() {

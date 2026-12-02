@@ -1841,6 +1841,8 @@ button {
 .btn-play .icon { width: 20px; height: 20px; }
 .btn-play .btn-label, .btn-play-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .btn-play:active { transform: scale(0.98); }
+.title-sources { width: 100%; min-height: 48px; margin-top: -4px; border-radius: 14px; }
+.title-sources .icon { width: 20px; height: 20px; color: var(--accent); }
 .btn-play[data-sent="true"] { background: var(--control); color: var(--text); }
 
 /* ---------- Title detail sheet ---------- */
@@ -1954,15 +1956,28 @@ button {
 .episode-prints:disabled { opacity: 0.35; }
 .episodes-more { align-self: center; min-width: 180px; margin-top: 4px; }
 
-.prints { margin-top: 0; padding: 0; }
-.prints-summary { min-height: 52px; padding: 0 16px; }
-.prints > :not(summary) { margin-inline: 16px; }
-.prints[open] { padding-bottom: 14px; }
-.prints[open] .prints-summary::after { content: "−"; }
-.prints .search-status { padding-inline: 0; }
-.prints-summary-text { display: inline-flex; gap: 4px; align-items: baseline; min-width: 0; }
-.prints-target { color: var(--muted); font: 600 12px/1.3 var(--font-mono); }
-.prints .pair-hint { margin-top: 8px; }
+/* Choose Source: its own sheet over Title Detail, the way the TV opens it. */
+.prints-sheet { max-height: 88dvh; }
+.prints-sheet .sheet-head { align-items: flex-start; }
+.prints-target { color: var(--muted); font: 600 12px/1.3 var(--font-mono); margin-top: 3px; }
+.prints-target:empty { display: none; }
+.prints-sheet .sheet-body { padding-bottom: env(safe-area-inset-bottom); }
+.prints-sheet .pair-hint { margin-top: 2px; }
+.prints-sheet .search-status:empty { display: none; }
+.prints-sheet .print-list { padding-bottom: 20px; }
+/* Resume or start over: asked on the phone, so the TV never waits on a prompt nobody sees. */
+.resume-sheet { max-height: 88dvh; }
+.resume-sheet .sheet-head { align-items: flex-start; }
+.resume-sheet h2 { overflow-wrap: anywhere; }
+.resume-context { margin-bottom: 4px; overflow-wrap: anywhere; }
+.resume-context[hidden] { display: none; }
+.resume-detail { color: var(--muted); font: 600 12.5px/1.35 var(--font-mono); margin-top: 4px; font-variant-numeric: tabular-nums; }
+.resume-detail:empty { display: none; }
+.resume-actions { display: flex; flex-direction: column; gap: 10px; padding-top: 4px; }
+.resume-continue .btn-label { font-variant-numeric: tabular-nums; }
+.resume-restart { width: 100%; min-height: 48px; border-radius: 14px; }
+.resume-sheet .no-tv-hint { margin-top: 10px; }
+
 .print-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
 .print-play {
   width: 100%;
@@ -2156,6 +2171,10 @@ button {
   transition: color var(--press);
 }
 .conn-chip:active { transform: scale(0.97); border-color: var(--accent); }
+/* The Connection Sheet's strip is a tablist: the chosen tab holds its place and says so. */
+.conn-chip[aria-selected="true"] { border-color: var(--accent); background: var(--surface); }
+.conn-chip[aria-selected="true"] .conn-name { color: var(--text); }
+.conn-chip[aria-selected="true"] .conn-role { color: var(--accent-text); }
 .conn-chip:active .conn-name, .conn-chip:focus-visible .conn-name { color: var(--text); }
 .conn-chip:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
 
@@ -2180,13 +2199,35 @@ button {
 
 .connection-sheet { height: calc(100dvh - env(safe-area-inset-top, 0px) - 12px); max-height: none; background: var(--canvas); }
 .connection-head { align-items: flex-start; padding-top: 18px; }
-.connection-head .eyebrow { margin-bottom: 4px; }
+.connection-head .eyebrow { margin-bottom: 4px; overflow-wrap: anywhere; }
 .connection-head h2 { font: 500 30px/1.1 var(--font-display); overflow-wrap: anywhere; }
 .connection-body { display: flex; flex-direction: column; gap: 12px; }
 .connection-body[data-swap="true"] { animation: fade-in var(--glide) var(--ease-out); }
 .connection-summary { color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
 .connection-summary:empty { display: none; }
 .connection-sheet .no-tv-hint { margin-top: 0; }
+/* Lights Out: a compact sheet with one time field and a calm error. */
+.lights-out-sheet { max-height: 88dvh; }
+.lights-out-form { display: flex; flex-direction: column; gap: 14px; }
+.lights-out-field { display: flex; flex-direction: column; gap: 6px; color: var(--muted); font-size: 13px; font-weight: 600; }
+.lights-out-field input {
+  height: 50px;
+  padding: 0 16px;
+  border-radius: 14px;
+  border: 1px solid var(--control-border);
+  background: var(--canvas);
+  color: var(--text);
+  font: 500 17px/1 var(--font-body); /* >= 16px, so iOS does not zoom on focus */
+  font-variant-numeric: tabular-nums;
+}
+.lights-out-field input:focus { outline: 2px solid var(--focus-ring); outline-offset: 0; border-color: transparent; }
+.lights-out-field input[aria-invalid="true"] { border-color: var(--error); }
+.lights-out-error { color: var(--error); padding: 0; }
+.lights-out-error[hidden] { display: none; }
+.lights-out-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.lights-out-save { width: 100%; min-height: 44px; border-radius: 12px; font-size: 14px; }
+.chip.quiet[data-action] { border-style: dashed; }
+
 .grid-item[data-origin="true"] .tile-art { box-shadow: 0 0 0 1px rgb(233 218 187 / 0.4) inset; }
 .origin-dot {
   position: absolute;
@@ -2385,11 +2426,26 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
   position: absolute;
   right: 10px;
   bottom: 10px;
+  z-index: 2;
+  /* A comfortable thumb target on a phone, whatever .icon-button says elsewhere. */
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
   background: rgb(10 9 8 / 0.6);
   color: var(--muted);
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
 }
 .watch-fullscreen[hidden] { display: none; }
-.watch-stage:fullscreen { aspect-ratio: auto; width: 100%; height: 100%; border-radius: 0; }
+/* Prefixed selectors get their own rules: one a browser doesn't know would void the whole list. */
+.watch-stage:fullscreen { aspect-ratio: auto; width: 100%; height: 100%; max-height: none; border-radius: 0; background: #000; }
+.watch-stage:-webkit-full-screen { aspect-ratio: auto; width: 100%; height: 100%; max-height: none; border-radius: 0; background: #000; }
+.watch-stage:fullscreen .watch-video { width: 100%; height: 100%; object-fit: contain; }
+.watch-stage:-webkit-full-screen .watch-video { width: 100%; height: 100%; object-fit: contain; }
+/* Full screen on a notched or folding phone: keep the button clear of the cutout and the home bar. */
+.watch-stage:fullscreen .watch-fullscreen { right: calc(env(safe-area-inset-right, 0px) + 14px); bottom: calc(env(safe-area-inset-bottom, 0px) + 14px); }
+.watch-stage:-webkit-full-screen .watch-fullscreen { right: calc(env(safe-area-inset-right, 0px) + 14px); bottom: calc(env(safe-area-inset-bottom, 0px) + 14px); }
 
 .watch-body { padding: 12px 12px 0; }
 .watch-truth {

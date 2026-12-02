@@ -1052,6 +1052,26 @@ class VelvetBrainClient(
         post(api, "/api/v1/history/restore", body, parse = ::JSONObject, done = onResult)
     }
 
+    /** `GET /api/v1/household/prefs`: the household's shared prefs (Lights out) and their rev. */
+    fun getHouseholdPrefs(done: (Result<HouseholdPrefsReply>) -> Unit) {
+        val url = apiUrl("household", "prefs") ?: return done(Result.failure(IOException("Bad brain URL")))
+        execute(api, Request.Builder().url(url).build(), parse = HouseholdPrefsReply::parse, done = done)
+    }
+
+    /**
+     * `POST /api/v1/household/prefs`: shares this TV's Lights out (`null` = Off). With
+     * [onlyIfDefault] the Brain keeps a value someone already chose (a first-run migration of
+     * a TV-only setting never overwrites the household's).
+     */
+    fun postHouseholdPrefs(mins: Int?, onlyIfDefault: Boolean = false, done: (Result<HouseholdPrefsReply>) -> Unit = {}) {
+        val body = JSONObject().put("lights_out_mins", mins ?: JSONObject.NULL)
+        if (onlyIfDefault) body.put("only_if_default", true)
+        post(api, "/api/v1/household/prefs", body, parse = HouseholdPrefsReply::parse) { result ->
+            result.onFailure { Log.w(TAG, "Household prefs update failed: ${it.message}") }
+            done(result)
+        }
+    }
+
     private fun apiUrl(vararg segments: String): HttpUrl? {
         val builder = "$baseUrl/api/v1".toHttpUrlOrNull()?.newBuilder() ?: return null
         segments.forEach { builder.addPathSegment(it) }

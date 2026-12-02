@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 use tokio::process::{Child, Command};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+use crate::preflight::model::Container;
+
 use super::lanes::{AudioPlan, PlaylistKind, VideoCopy};
 
 /// Concurrent `ffmpeg` children brain-wide.
@@ -66,13 +68,13 @@ pub async fn probe_ffmpeg() -> Option<FfmpegInfo> {
 pub struct RemuxArgs {
     /// `http://127.0.0.1:<port>/src/<sid>?k=<token>`: the loopback relay only.
     pub input_url: String,
-    /// Forced demuxer (`matroska` or `mov`).
-    pub demuxer: &'static str,
+    pub container: Container,
     /// Input seek (before `-i`), seconds.
     pub seek_secs: Option<f64>,
     pub start_number: u32,
     pub video: VideoCopy,
     pub audio: AudioPlan,
+    pub audio_index: usize,
     /// Channels of the main audio track (the night mix pans 5.1 dialogue forward).
     pub audio_channels: Option<u8>,
     pub playlist: PlaylistKind,
@@ -87,6 +89,13 @@ pub fn night_filter(channels: Option<u8>) -> String {
         format!("pan=stereo|c0=0.32*c0+0.5*c2+0.32*c4|c1=0.32*c1+0.5*c2+0.32*c5,{levelling}")
     } else {
         format!("aformat=channel_layouts=stereo,{levelling}")
+    }
+}
+
+pub(super) fn demuxer(container: Container) -> &'static str {
+    match container {
+        Container::Mp4 => "mov",
+        _ => "matroska",
     }
 }
 
@@ -105,10 +114,10 @@ pub fn remux_argv(args: &RemuxArgs) -> Vec<String> {
     if let Some(seek) = args.seek_secs.filter(|s| *s > 0.0) {
         argv.extend(["-noaccurate_seek".into(), "-ss".into(), format!("{seek:.3}")]);
     }
-    argv.extend(["-f".into(), args.demuxer.into(), "-i".into(), args.input_url.clone()]);
+    argv.extend(["-f".into(), demuxer(args.container).into(), "-i".into(), args.input_url.clone()]);
     argv.extend(["-map".into(), "0:v:0".into()]);
     if args.audio != AudioPlan::None {
-        argv.extend(["-map".into(), "0:a:0?".into()]);
+        argv.extend(["-map".into(), format!("0:a:{}", args.audio_index)]);
     }
     argv.extend(["-c:v".into(), "copy".into()]);
     if args.video.tag_hvc1 {
@@ -134,8 +143,8 @@ pub fn remux_argv(args: &RemuxArgs) -> Vec<String> {
     argv.push("-sn".into());
     argv.push("-dn".into());
     if args.playlist == PlaylistKind::Vod {
-        // Absolute timestamps: every generation's segments land on one timeline.
-        argv.extend(["-copyts".into(), "-avoid_negative_ts".into(), "disabled".into()]);
+        // Keep the absolute VOD timeline, shifting only when AAC priming dips below zero.
+        argv.extend(["-copyts".into(), "-avoid_negative_ts".into(), "make_non_negative".into()]);
     } else {
         argv.extend(["-avoid_negative_ts".into(), "make_zero".into()]);
     }
@@ -245,11 +254,12 @@ mod tests {
     fn args() -> RemuxArgs {
         RemuxArgs {
             input_url: "http://127.0.0.1:40000/src/abc?k=tok".into(),
-            demuxer: "matroska",
+            container: Container::Mkv,
             seek_secs: Some(6.25),
             start_number: 3,
             video: VideoCopy { tag_hvc1: true, strip_dv: true },
             audio: AudioPlan::Aac { night: true },
+            audio_index: 2,
             audio_channels: Some(6),
             playlist: PlaylistKind::Vod,
             out_dir: PathBuf::from("/data/watch/s1/gen-2"),
@@ -265,10 +275,12 @@ mod tests {
             "-rw_timeout 5000000",
             "-readrate 1 -readrate_initial_burst 24",
             "-noaccurate_seek -ss 6.250 -f matroska -i http://127.0.0.1:40000/src/abc?k=tok",
+            "-map 0:v:0 -map 0:a:2",
             "-tag:v hvc1",
             "-bsf:v filter_units=remove_types=62|63",
             "-c:a aac -profile:a aac_low -ac 2 -ar 48000 -b:a 160k",
-            "-copyts -avoid_negative_ts disabled",
+            "-copyts -avoid_negative_ts make_non_negative",
+            "-hls_segment_options movflags=+frag_discont",
             "-hls_segment_type fmp4",
             "-start_number 3",
             "/data/watch/s1/gen-2/%d.m4s",
@@ -287,6 +299,7 @@ mod tests {
     #[test]
     fn event_copy_lane_has_no_seek_copyts_or_filters() {
         let argv = remux_argv(&RemuxArgs {
+            container: Container::Mp4,
             seek_secs: None,
             start_number: 0,
             video: VideoCopy { tag_hvc1: false, strip_dv: false },
@@ -298,6 +311,7 @@ mod tests {
         assert!(!joined.contains("-ss"));
         assert!(!joined.contains("-copyts"));
         assert!(!joined.contains("-af"));
+        assert!(joined.contains("-f mov -i http://127.0.0.1:40000/src/abc?k=tok"));
         assert!(joined.contains("-c:a copy"));
         assert!(joined.contains("-hls_playlist_type event"));
         assert_eq!(night_filter(Some(2)).split(',').next(), Some("aformat=channel_layouts=stereo"));

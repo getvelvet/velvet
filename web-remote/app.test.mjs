@@ -60,6 +60,10 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
             el.children.push(n);
           }
         },
+        prepend(...nodes) {
+          for (const n of nodes) n.parent = el;
+          el.children.unshift(...nodes);
+        },
         replaceChildren(...nodes) {
           const active = documentObj.activeElement;
           if (active && active !== el && el.contains(active)) documentObj.activeElement = null;
@@ -774,9 +778,24 @@ function watchRemote(routes = {}, options = {}) {
     const [status, reply] = handler(body, calls);
     return typeof reply === "string" ? textReply(status, reply) : jsonReply(status, reply);
   };
-  const remote = loadRemoteHelpers({ fetchImpl, ...options });
+  const remote = loadRemoteHelpers({
+    fetchImpl,
+    ...options,
+    globals: {
+      setTimeout(callback, ms) {
+        const timer = setTimeout(callback, ms);
+        if (ms === 15000) timer.unref();
+        return timer;
+      },
+      ...options.globals,
+    },
+  });
   const video = remote.elementById("watch-video");
-  Object.assign(video, { paused: true, currentTime: 0, duration: Number.NaN, plays: 0, pauses: 0 });
+  Object.assign(video, { paused: true, currentTime: 0, duration: Number.NaN, readyState: 2, plays: 0, pauses: 0 });
+  Object.defineProperty(video, "buffered", {
+    configurable: true,
+    get: () => video.src?.startsWith("blob:") ? { length: 0 } : { length: 1, start: () => 0, end: () => SESSION.duration_secs },
+  });
   video.play = async () => { video.plays += 1; video.paused = false; };
   video.pause = () => { video.pauses += 1; video.paused = true; };
   const sent = (suffix) => calls.filter((c) => c.path.split("?")[0].endsWith(suffix));
@@ -1178,6 +1197,31 @@ test("the MSE feeder's playlist parser and lane choice match the brain's HLS out
   assert.equal(caps.native_hls, false, "no guessing when the browser can't say");
 });
 
+test("Chromium prefers MSE despite a native HLS maybe, while Apple Safari keeps native HLS", () => {
+  const video = { canPlayType: (type) => type === "application/vnd.apple.mpegurl" ? "maybe" : "" };
+  const remux = { ...SESSION, lane: "remux", mime: 'video/mp4; codecs="avc1.640028,mp4a.40.2"' };
+  class MediaSource {
+    static isTypeSupported(type) {
+      return [remux.mime, 'video/mp4; codecs="hvc1.1.6.L120.90"', 'video/mp4; codecs="av01.0.08M.10"'].includes(type);
+    }
+  }
+  for (const navigator of [PIXEL, WINDOWS, IPHONE, IPAD, MAC]) {
+    const { api } = loadRemoteHelpers({ navigator, globals: { MediaSource } });
+    const caps = api.screenCaps(video);
+    const apple = [IPHONE, IPAD, MAC].includes(navigator);
+    assert.equal(caps.native_hls, true);
+    assert.equal(caps.mse, true);
+    assert.equal(caps.apple, apple);
+    assert.equal(caps.prefer_native_hls, apple);
+    assert.equal(api.watchLaneFor(remux, caps).kind, apple ? "native" : "mse");
+    assert.equal(caps.hevc, true);
+    assert.equal(caps.hevc_10, false);
+    assert.equal(caps.av1, false);
+    assert.equal(caps.av1_10, true);
+    assert.equal(api.watchLaneFor(remux, caps, () => false).kind, "native");
+  }
+});
+
 test("Wave 3B contract fixtures: a thrown start, the playhead moving and tonight's audience", async () => {
   const events = JSON.parse(fs.readFileSync(path.join(ROOT, "testdata/contract/remote_events.json"), "utf8"));
   const thrown = events.findLast((e) => e.type === "play_media");
@@ -1198,25 +1242,43 @@ test("Wave 3B contract fixtures: a thrown start, the playhead moving and tonight
 
 /* ---------- Wave 3B sign-off: the bedside player, the audience sheet and the polish ---------- */
 
-/** A MediaSource stand-in: each append adds one 2 s segment (the init segment adds none). */
-function fakeMse() {
+/** A MediaSource stand-in with controllable append timing and per-segment timestamps. */
+function fakeMse({ rangeFor, finishAppend = (_, finish) => setTimeout(finish, 0) } = {}) {
   const sources = [];
   class FakeSourceBuffer {
     mode = "segments";
     updating = false;
     appends = 0;
+    ranges = [];
     listeners = new Map();
     get buffered() {
-      const end = Math.max(0, this.appends - 1) * 2;
-      return { length: end > 0 ? 1 : 0, start: () => 0, end: () => end };
+      const merged = [];
+      for (const [start, end] of [...this.ranges].sort((a, b) => a[0] - b[0])) {
+        const last = merged.at(-1);
+        if (last && start <= last[1]) last[1] = Math.max(end, last[1]);
+        else merged.push([start, end]);
+      }
+      return { length: merged.length, start: (i) => merged[i][0], end: (i) => merged[i][1] };
     }
     addEventListener(type, handler) { this.listeners.set(type, handler); }
     removeEventListener(type) { this.listeners.delete(type); }
-    appendBuffer() {
-      this.appends += 1;
-      setTimeout(() => this.listeners.get("updateend")?.(), 0);
+    appendBuffer(bytes) {
+      assert.equal(this.updating, false, "SourceBuffer updates are serialized");
+      this.updating = true;
+      const payload = new TextDecoder().decode(bytes);
+      const index = this.appends++ - 1;
+      finishAppend(payload, () => {
+        const range = rangeFor ? rangeFor(payload) : index >= 0 ? [index * 2, index * 2 + 2] : null;
+        if (range) this.ranges.push(range);
+        this.updating = false;
+        this.listeners.get("updateend")?.();
+      });
     }
-    remove() { setTimeout(() => this.listeners.get("updateend")?.(), 0); }
+    remove(_, end) {
+      assert.equal(this.updating, false, "removal waits for append");
+      this.ranges = this.ranges.filter((range) => range[1] > end).map(([start, until]) => [Math.max(start, end), until]);
+      queueMicrotask(() => this.listeners.get("updateend")?.());
+    }
   }
   class MediaSource {
     static isTypeSupported() { return true; }
@@ -1225,7 +1287,7 @@ function fakeMse() {
     constructor() { sources.push(this); }
     addEventListener(type, handler) { this.listeners.set(type, handler); }
     open() { this.listeners.get("sourceopen")?.(); }
-    addSourceBuffer() { return new FakeSourceBuffer(); }
+    addSourceBuffer() { return this.buffer = new FakeSourceBuffer(); }
     endOfStream() {}
   }
   class TestURL extends URL {
@@ -1236,6 +1298,208 @@ function fakeMse() {
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function watchClock() {
+  let now = 0;
+  let sequence = 0;
+  const timers = new Map();
+  return {
+    globals: {
+      performance: { now: () => now },
+      setTimeout(run, delay) {
+        const id = ++sequence;
+        timers.set(id, { time: now + delay, run });
+        return id;
+      },
+      clearTimeout(id) { timers.delete(id); },
+    },
+    async advance(ms) {
+      const end = now + ms;
+      for (;;) {
+        const next = [...timers].filter(([, timer]) => timer.time <= end).sort((a, b) => a[1].time - b[1].time)[0];
+        if (!next) break;
+        const [id, timer] = next;
+        timers.delete(id);
+        now = timer.time;
+        timer.run();
+        await settle(1);
+      }
+      now = end;
+    },
+  };
+}
+
+async function catchRemux(t, { playlist = "vod", start = 0, count = 60, rangeFor, finishAppend, beforeCatch, overrides = {} } = {}) {
+  const mse = fakeMse({ rangeFor, finishAppend: finishAppend ?? ((_, finish) => queueMicrotask(finish)) });
+  const clock = watchClock();
+  const session = {
+    ...SESSION,
+    lane: "remux",
+    playlist,
+    url: "/api/v1/watch/s1/index.m3u8",
+    mime: 'video/mp4; codecs="avc1.640028,mp4a.40.2"',
+    start_secs: start,
+    offset_secs: playlist === "event" ? start : 0,
+  };
+  const base = "/api/v1/watch/s1";
+  const segments = Array.from({ length: count }, (_, i) => i);
+  const raw = [
+    "#EXTM3U", '#EXT-X-MAP:URI="init.mp4"',
+    ...segments.flatMap((i) => ["#EXTINF:2,", `seg/${i}.m4s`]),
+    ...(playlist === "vod" ? ["#EXT-X-ENDLIST"] : []),
+  ].join("\n");
+  const routes = catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", state: "confirmed", watch: session }],
+    [`GET ${base}`]: () => [200, session],
+    [`GET ${base}/index.m3u8`]: () => [200, raw],
+    [`GET ${base}/init.mp4`]: () => [200, "init"],
+    ...Object.fromEntries(segments.map((i) => [`GET ${base}/seg/${i}.m4s`, () => [200, `seg${i}`]])),
+    [`POST ${base}/resume`]: (body) => [200, { ...session, start_secs: body.position_secs, offset_secs: body.position_secs }],
+    ...overrides,
+  });
+  const harness = watchRemote(routes, { navigator: PIXEL, globals: { ...clock.globals, MediaSource: mse.MediaSource, URL: mse.URL } });
+  const { remote, video } = harness;
+  beforeCatch?.(video);
+  Object.defineProperty(video, "buffered", { get: () => mse.sources.at(-1)?.buffer?.buffered ?? { length: 0 } });
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+  await settle();
+  remote.elementById("catch-here").dispatch("click");
+  await settle();
+  t.after(async () => {
+    remote.elementById("watch-stop").dispatch("click");
+    await settle();
+  });
+  return { ...harness, mse, clock };
+}
+
+function fixtureRange(payload, gap = 0) {
+  if (payload === "init") return null;
+  const start = Number(payload.slice(3)) * 2;
+  return [start + (start === 0 ? gap : 0), start + 2];
+}
+
+test("the Event feeder wakes from autoplay rejection through the play button or the media play event", async (t) => {
+  for (const input of ["button", "event"]) {
+    const { remote, video, sent, mse, clock } = await catchRemux(t, {
+      playlist: "event", count: 1,
+      beforeCatch(video) {
+        video.play = () => Promise.reject(Object.assign(new Error("autoplay blocked"), { name: "NotAllowedError" }));
+      },
+    });
+    mse.sources[0].open();
+    await clock.advance(5000);
+    assert.equal(remote.elementById("watch-hold").textContent, "Tap play to start");
+    assert.equal(sent("/index.m3u8").length, 1, "the rejected player parks after filling");
+
+    if (input === "button") {
+      video.play = () => new Promise(() => {}); // No media play event until the browser has data.
+      remote.elementById("watch-play").dispatch("click");
+      assert.equal(video.paused, true);
+    } else {
+      video.paused = false;
+      video.dispatch("play");
+    }
+    await clock.advance(0);
+    assert.equal(sent("/index.m3u8").length, 2, `the ${input} wakes polling immediately`);
+  }
+});
+
+test("a mid-file VOD catch fills only its forward buffer before metadata applies the seek", async (t) => {
+  const { remote, video, calls, mse, clock } = await catchRemux(t, { start: 40, rangeFor: fixtureRange });
+  video.readyState = 0;
+  mse.sources[0].open();
+  await clock.advance(5000);
+  const segments = calls.filter((call) => call.path.endsWith(".m4s"));
+  assert.equal(video.currentTime, 0, "the media element has not applied the seek");
+  assert.equal(remote.api.watchState.pendingSeek, 40);
+  assert.equal(segments[0].path, "/api/v1/watch/s1/seg/20.m4s");
+  assert.equal(segments.length, 15, "30 seconds ahead of the requested title time");
+  video.dispatch("loadedmetadata");
+  assert.equal(video.currentTime, 40);
+  assert.equal(remote.api.watchState.pendingSeek, null);
+});
+
+test("a seek during SourceBuffer append fetches the newly requested segment next", async (t) => {
+  let finishOld;
+  const { remote, video, calls, mse, clock } = await catchRemux(t, {
+    count: 12, rangeFor: fixtureRange,
+    finishAppend(payload, finish) {
+      if (payload === "seg0") finishOld = finish;
+      else queueMicrotask(finish);
+    },
+  });
+  mse.sources[0].open();
+  video.dispatch("loadedmetadata");
+  await clock.advance(0);
+  assert.equal(typeof finishOld, "function");
+  assert.equal(mse.sources[0].buffer.updating, true);
+  const scrub = remote.elementById("watch-scrub");
+  scrub.value = "10";
+  scrub.dispatch("change");
+  assert.equal(remote.api.watchState.pendingSeek, 10);
+  await clock.advance(500);
+  assert.equal(calls.filter((call) => call.path.endsWith(".m4s")).length, 1);
+  finishOld();
+  await settle(1);
+  await clock.advance(0);
+  const segments = calls.filter((call) => call.path.endsWith(".m4s"));
+  assert.equal(segments[1].path, "/api/v1/watch/s1/seg/5.m4s");
+  assert.equal(video.currentTime, 10);
+  assert.equal(remote.api.watchState.pendingSeek, null);
+});
+
+test("a measured startup gap snaps into the buffer and only the resolved frame claims the TV", async (t) => {
+  const { remote, video, sent, mse, clock } = await catchRemux(t, { count: 2, rangeFor: (payload) => fixtureRange(payload, 0.65) });
+  let frame;
+  video.requestVideoFrameCallback = (callback) => { frame = callback; return 1; };
+  video.dispatch("loadedmetadata");
+  video.dispatch("playing");
+  assert.equal(remote.api.watchState.pendingSeek, 0);
+  assert.equal(frame, undefined, "waiting for a real buffered range");
+  mse.sources[0].open();
+  await clock.advance(0);
+  assert.equal(video.currentTime, 0.66);
+  assert.equal(remote.api.watchState.pendingSeek, null);
+  video.dispatch("timeupdate");
+  frame(0, { mediaTime: 0 });
+  assert.equal(sent("/claim").length, 0, "a frame at the pre-snap time cannot claim the TV");
+  frame(0, { mediaTime: 0.67 });
+  await settle();
+  assert.equal(sent("/claim")[0].body.position_secs, 0.66);
+});
+
+test("an Event seek beyond generated segments resumes at the requested title time", async (t) => {
+  const { remote, video, sent, mse, clock } = await catchRemux(t, { playlist: "event", start: 100, count: 2 });
+  mse.sources[0].open();
+  video.dispatch("loadedmetadata");
+  await clock.advance(0);
+  assert.equal(remote.api.watchState.pendingSeek, null);
+  remote.elementById("watch-forward").dispatch("click");
+  await clock.advance(0);
+  assert.deepEqual(sent("/resume").map((request) => request.body), [{ position_secs: 115 }]);
+  assert.equal(remote.api.watchState.session.offset_secs, 115);
+  assert.equal(remote.api.watchState.pendingSeek, 0);
+});
+
+test("a stalled catch retries once, keeps the TV playing and leaves Open in VLC enabled", async (t) => {
+  const { remote, sent, mse, clock } = await catchRemux(t, { playlist: "event", start: 100, count: 1 });
+  await clock.advance(27999);
+  assert.equal(sent("/resume").length, 0);
+  await clock.advance(1);
+  assert.deepEqual(sent("/resume").map((request) => request.body), [{ position_secs: 100 }]);
+  assert.equal(mse.sources.length, 2);
+  await clock.advance(28000);
+  assert.equal(sent("/resume").length, 1);
+  assert.equal(sent("/claim").length, 0);
+  assert.match(remote.elementById("watch-hold").textContent, /Playback stalled here/);
+  assert.equal(remote.elementById("watch-open-label").textContent, "Open in VLC");
+  assert.equal(remote.elementById("watch-open").disabled, false);
+  let opened = false;
+  remote.elementById("player-sheet").showModal = () => { opened = true; };
+  remote.elementById("watch-open").dispatch("click");
+  assert.equal(opened, true);
+});
 
 test("the bedside player: a tap on the picture plays or pauses, Escape turns it upright, and the disc leaves the tab order while playing", async () => {
   const { remote, video } = await caught();
@@ -1530,7 +1794,10 @@ test("an event session: the paused feeder stops polling, the Night mix restarts 
   assert.deepEqual(audio.body, { night: true, position_secs: 4385 });
   assert.equal(remote.api.watchState.session.offset_secs, 4385);
   assert.equal(remote.api.watchState.pendingSeek, 0, "the new playlist starts at the viewer's place");
+  mse.sources.at(-1).open();
   video.dispatch("loadedmetadata");
+  await sleep(30);
+  assert.equal(remote.api.watchState.pendingSeek, null);
 
   // A pause longer than the idle teardown: play goes through /resume at the title time.
   video.paused = true;
@@ -1736,7 +2003,7 @@ test("mergeSearchResults keeps local order and dedupes ids and TMDb aliases", ()
   assert.deepEqual(plain(api.mergeSearchResults(null, undefined)), []);
 });
 
-test("connectionChips keep the brain's order, drop thin or unknown nodes, and cap at four", () => {
+test("connectionChips keep the brain's order, drop thin or unknown nodes, and cap at five", () => {
   const { api } = loadRemoteHelpers();
   const chips = plain(api.connectionChips([
     VILLENEUVE,
@@ -1745,11 +2012,12 @@ test("connectionChips keep the brain's order, drop thin or unknown nodes, and ca
     { role: "produced_by", kind: "studio", id: "tmdb:company:923", name: "Legendary", titles: 14 },
     VILLENEUVE,
     { role: "in_collection", kind: "collection", id: "tmdb:collection:726871", name: "Dune Collection", titles: 2 },
-    { role: "directed_by", kind: "work", id: "movie:1", name: "Not a node", titles: 5 },
+    { role: "directed_by", kind: "series", id: "movie:1", name: "Not a node", titles: 5 },
     { role: "created_by", kind: "person", id: "tmdb:person:2", name: "Fifth", titles: 3 },
+    { role: "shot_by", kind: "person", id: "tmdb:person:3", name: "Sixth", titles: 4 },
   ]));
-  assert.deepEqual(chips.map((c) => c.name), ["Denis Villeneuve", "Hans Zimmer", "Legendary", "Dune Collection"]);
-  assert.deepEqual(chips.map((c) => c.caption), ["DIRECTED BY", "MUSIC BY", "STUDIO", "PART OF"]);
+  assert.deepEqual(chips.map((c) => c.name), ["Denis Villeneuve", "Hans Zimmer", "Legendary", "Dune Collection", "Fifth"]);
+  assert.deepEqual(chips.map((c) => c.caption), ["DIRECTED BY", "MUSIC BY", "STUDIO", "PART OF", "CREATED BY"]);
   assert.equal(chips[0].noun, "Director");
   assert.deepEqual(plain(api.connectionChips("nope")), []);
   assert.deepEqual(plain(api.entityHops([VILLENEUVE, VILLENEUVE, { ...VILLENEUVE, id: "b" }, { ...VILLENEUVE, id: "c" }, { ...VILLENEUVE, id: "d" }])).length, 3);
@@ -1777,7 +2045,7 @@ test("Connection Sheet paints local works first, then settles into the brain's c
   };
   const remote = loadRemoteHelpers({ fetchImpl });
   const [conn, zimmer] = plain(remote.api.connectionChips([VILLENEUVE, { role: "scored_by", kind: "person", id: "tmdb:person:947", name: "Hans Zimmer", titles: 9 }]));
-  remote.api.openConnection(conn, { siblings: [conn, zimmer], origin: { mediaId: "movie:693134", kind: "movie", ids: null } });
+  remote.api.openConnection(conn, { strip: [conn, zimmer], origin: { title: "Dune: Part Two", mediaId: "movie:693134", kind: "movie", ids: null } });
   await w3aSettle();
   assert.equal(calls[0], "/api/v1/connections/person/tmdb%3Aperson%3A137427?role=directed_by&local=1");
   assert.equal(calls[1], "/api/v1/connections/person/tmdb%3Aperson%3A137427?role=directed_by");
@@ -1785,9 +2053,11 @@ test("Connection Sheet paints local works first, then settles into the brain's c
   assert.equal(view.name, "Denis Villeneuve");
   // Newest first, as the brain sent it; the local paint does not pin Arrival to the top.
   assert.deepEqual(view.ids, ["movie:693134", "movie:329865", "movie:335984"]);
-  assert.deepEqual(view.siblings, ["Hans Zimmer"]);
+  // The strip keeps every chip, the open one included, in the brain's order.
+  assert.deepEqual(view.strip, ["Denis Villeneuve", "Hans Zimmer"]);
+  assert.equal(view.active, 0);
   assert.equal(remote.elementById("connection-summary").textContent, "3 films · 1 watched");
-  assert.equal(remote.elementById("connection-role").textContent, "DIRECTOR");
+  assert.equal(remote.elementById("connection-role").textContent, "From Dune: Part Two");
 });
 
 const villeneuveWall = ({ fullDelayMs = 0 } = {}) => (url) => {
@@ -1829,20 +2099,84 @@ test("the canonical reorder reuses painted tiles and keeps scroll and keyboard f
   assert.equal(remote.focused(), arrivalButton, "keyboard focus survives the reorder");
 });
 
-test("a keyboard sibling swap keeps focus on the slot, which now holds the wall you left", async () => {
+const ZIMMER = { role: "scored_by", kind: "person", id: "tmdb:person:947", name: "Hans Zimmer", titles: 9 };
+const DUNE_ORIGIN = { title: "Dune: Part Two", mediaId: "movie:693134", kind: "movie", ids: null };
+
+test("Connection Sheet strip is a stable tablist: tapping a chip switches the wall without moving any chip", async () => {
   const remote = loadRemoteHelpers({ dom: true, fetchImpl: villeneuveWall() });
-  const zimmer = { role: "scored_by", kind: "person", id: "tmdb:person:947", name: "Hans Zimmer", titles: 9 };
-  const [conn, zim] = plain(remote.api.connectionChips([VILLENEUVE, zimmer]));
-  remote.api.openConnection(conn, { siblings: [conn, zim] });
+  const [conn, zim] = plain(remote.api.connectionChips([VILLENEUVE, ZIMMER]));
+  remote.api.openConnection(conn, { strip: [conn, zim], origin: DUNE_ORIGIN });
   const row = remote.elementById("connection-siblings");
-  assert.equal(row.children.length, 1);
+  const names = () => row.children.map((chip) => chip.children[1].textContent);
+  const selected = () => row.children.map((chip) => chip.getAttribute("aria-selected"));
+  assert.equal(row.hidden, false);
+  assert.deepEqual(names(), ["Denis Villeneuve", "Hans Zimmer"]);
+  assert.deepEqual(selected(), ["true", "false"]);
+  assert.deepEqual(row.children.map((chip) => chip.getAttribute("role")), ["tab", "tab"]);
+  assert.deepEqual(row.children.map((chip) => chip.tabIndex), [0, -1]);
+  const originKeys = plain(remote.api.wallView).originKeys;
+  assert.ok(originKeys.length > 0);
+  row.children[1].focus();
+  row.children[1].dispatch("click");
+  const view = plain(remote.api.wallView);
+  assert.equal(view.name, "Hans Zimmer");
+  assert.equal(view.active, 1);
+  assert.deepEqual(view.strip, ["Denis Villeneuve", "Hans Zimmer"]);
+  assert.deepEqual(names(), ["Denis Villeneuve", "Hans Zimmer"], "the chips never reshuffle");
+  assert.deepEqual(selected(), ["false", "true"]);
+  assert.deepEqual(row.children.map((chip) => chip.tabIndex), [-1, 0]);
+  assert.equal(view.origin, "Dune: Part Two", "the origin outlives a switch");
+  assert.deepEqual(view.originKeys, originKeys);
+  assert.equal(remote.elementById("connection-role").textContent, "From Dune: Part Two");
+  assert.equal(remote.elementById("connection-heading").textContent, "Hans Zimmer");
+  assert.equal(remote.focused(), row.children[1], "focus stays on the chip you chose");
+  assert.equal(remote.elementById("connection-grid").getAttribute("aria-label"), "Titles by Hans Zimmer");
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  assert.match(html, /id="connection-siblings"[^>]*role="tablist"/);
+  assert.match(html, /id="connection-grid"[^>]*role="tabpanel"/);
+});
+
+test("Connection Sheet tabs rove with Left and Right, wrapping, and switch as focus moves", async () => {
+  const remote = loadRemoteHelpers({ dom: true, fetchImpl: villeneuveWall() });
+  const legendary = { role: "produced_by", kind: "studio", id: "tmdb:company:923", name: "Legendary", titles: 14 };
+  const [conn, zim, studio] = plain(remote.api.connectionChips([VILLENEUVE, ZIMMER, legendary]));
+  remote.api.openConnection(conn, { strip: [conn, zim, studio], origin: DUNE_ORIGIN });
+  const row = remote.elementById("connection-siblings");
   row.children[0].focus();
-  row.children[0].dispatch("click");
+  row.dispatch("keydown", { key: "ArrowRight" });
   assert.equal(plain(remote.api.wallView).name, "Hans Zimmer");
-  assert.equal(row.children.length, 1);
-  assert.match(row.children[0].getAttribute("aria-label"), /Denis Villeneuve/);
-  assert.ok(row.contains(remote.focused()), "focus stays in the sibling row");
-  assert.equal(remote.focused(), row.children[0]);
+  assert.equal(remote.focused(), row.children[1]);
+  row.dispatch("keydown", { key: "ArrowLeft" });
+  row.dispatch("keydown", { key: "ArrowLeft" });
+  assert.equal(plain(remote.api.wallView).name, "Legendary", "Left from the first tab wraps to the last");
+  assert.equal(remote.focused(), row.children[2]);
+  assert.deepEqual(row.children.map((chip) => chip.getAttribute("aria-selected")), ["false", "false", "true"]);
+  assert.deepEqual(plain(remote.api.wallView).strip, ["Denis Villeneuve", "Hans Zimmer", "Legendary"]);
+});
+
+test("a work connection can be 'more like' a title: similar_to and kind work load and read well", async () => {
+  const calls = [];
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: (url) => {
+      calls.push(String(url));
+      return w3aJsonReply({ items: [{ id: "movie:438631", kind: "movie", title: "Dune" }], summary: "1 film" });
+    },
+  });
+  const similar = { role: "similar_to", kind: "work", id: "movie:693134", name: "Dune: Part Two", titles: 8 };
+  const [villeneuve, more] = plain(remote.api.connectionChips([VILLENEUVE, similar, { ...similar, role: "similar_to", kind: "film", id: "x" }]));
+  assert.equal(more.role, "similar_to");
+  assert.equal(more.kind, "work");
+  assert.equal(more.caption, "MORE LIKE");
+  remote.api.openConnection(more, { strip: [villeneuve, more], origin: DUNE_ORIGIN });
+  await w3aSettle();
+  assert.equal(calls[0], "/api/v1/connections/work/movie%3A693134?role=similar_to&local=1");
+  assert.equal(remote.elementById("connection-heading").textContent, "More like Dune: Part Two");
+  assert.equal(remote.elementById("connection-grid").getAttribute("aria-label"), "Titles similar to Dune: Part Two");
+  assert.deepEqual(plain(remote.api.wallView).ids, ["movie:438631"]);
+  assert.equal(plain(remote.api.wallView).active, 1);
+  const row = remote.elementById("connection-siblings");
+  assert.equal(row.children[1].getAttribute("aria-selected"), "true");
 });
 
 test("a Connection Sheet poster opens Title Detail, and its crew chip hops back to a wall", async () => {
@@ -1942,11 +2276,14 @@ test("Browse leads Movies with a Tonight chip of lights-out picks when the brain
   const movies = plain(api.shelfGroupsFor("movies", cats));
   assert.deepEqual(movies.map((g) => g.key), ["tonight", "trending", "list"]);
   assert.equal(movies[0].label, "Tonight");
-  assert.deepEqual(movies[0].chips.map((c) => c.label), ["10:30", "11:00", "11:30", "Midnight"]);
+  assert.deepEqual(movies[0].chips.map((c) => c.label), ["9:00 PM", "10:00 PM", "10:30 PM", "11:00 PM", "11:30 PM", "Midnight", "Off", "Custom…"]);
+  assert.deepEqual(movies[0].chips.map((c) => c.id), ["lights:1260", "lights:1320", "lights:1350", "lights:1380", "lights:1410", "lights:0", "lights:off", "lights:custom"]);
   assert.equal(movies[0].defaultChip, "lights:1380");
   // The Ends Before list folds into Tonight; the other time lenses stay in Lists.
   assert.deepEqual(movies[2].chips.map((c) => c.id), ["tonight:under95:movies", "list:movie:top_rated"]);
-  assert.equal(plain(api.shelfGroupsFor("movies", cats, { lightsOut: 1440 }))[0].defaultChip, "lights:1440");
+  assert.equal(plain(api.shelfGroupsFor("movies", cats, { lightsOut: 0 }))[0].defaultChip, "lights:0");
+  assert.equal(plain(api.shelfGroupsFor("movies", cats, { lightsOut: 1440 }))[0].defaultChip, "lights:0");
+  assert.equal(plain(api.shelfGroupsFor("movies", cats, { lightsOut: null }))[0].defaultChip, "lights:off");
   assert.equal(plain(api.shelfGroupsFor("movies", cats, { lightsOut: 999 }))[0].defaultChip, "lights:1380");
   const tv = plain(api.shelfGroupsFor("tv", cats));
   assert.deepEqual(tv.map((g) => g.key), ["trending", "list"]);
@@ -1993,4 +2330,703 @@ test("TorBox monthly limit has a clear message and preserves the recovery hint",
     assert.equal(err.hint, "Try another source or wait for your TorBox allowance to reset.");
     return true;
   });
+});
+
+/* ---------- Phone Remote: Choose Source sheet, household Lights Out, Connection strip ---------- */
+
+const printsCandidates = [
+  { id: "c1", raw_title: "Dune.Part.Two.2024.2160p", size_bytes: 40e9, cached: true, parsed: { resolution: 2160, hdr: "DV" } },
+  { id: "c2", raw_title: "Dune.Part.Two.2024.1080p", size_bytes: 9e9, parsed: { resolution: 1080 } },
+];
+
+function printsFetch(calls = []) {
+  return (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    if (String(url) === "/api/v1/streams/resolve") return w3aJsonReply({ candidates: printsCandidates, auto_play: { id: "c1" } });
+    return w3aJsonReply({});
+  };
+}
+
+test("Choose Source is its own sheet over Title Detail, never the old drawer, and never scrolls the page", async () => {
+  const calls = [];
+  const remote = loadRemoteHelpers({ dom: true, fetchImpl: printsFetch(calls), globals: {} });
+  const { api } = remote;
+  const title = api.titleFromItem({ id: "movie:693134", kind: "movie", title: "Dune: Part Two" });
+  let scrolled = 0;
+  for (const id of ["title-sheet", "prints-sheet", "print-list", "prints-status", "title-sources"]) {
+    remote.elementById(id).scrollIntoView = () => { scrolled++; };
+  }
+  api.openTitle(title);
+  const titleSheet = remote.elementById("title-sheet");
+  const printsSheet = remote.elementById("prints-sheet");
+  assert.equal(titleSheet.open, true);
+  assert.equal(printsSheet.open, false);
+  // A movie gets a secondary Choose Source button under Play; it opens the sheet above Title Detail.
+  remote.elementById("title-sources").dispatch("click");
+  assert.equal(printsSheet.open, true);
+  assert.equal(titleSheet.open, true, "Title Detail stays open beneath");
+  await w3aSettle(40);
+  assert.equal(calls.filter((c) => c.url === "/api/v1/streams/resolve").length, 1);
+  const list = remote.elementById("print-list");
+  assert.equal(list.children.length, 2);
+  assert.equal(remote.elementById("prints-status").textContent, "2 prints, best first");
+  assert.equal(scrolled, 0, "no scrollIntoView anywhere");
+  // Reopening always re-resolves, so the list can never belong to something else.
+  printsSheet.close();
+  await w3aSettle(10);
+  assert.equal(list.children.length, 0, "closing drops the list");
+  remote.elementById("title-sources").dispatch("click");
+  await w3aSettle(40);
+  assert.equal(calls.filter((c) => c.url === "/api/v1/streams/resolve").length, 2);
+});
+
+test("the episode row's source button opens Choose Source for that episode", async () => {
+  const calls = [];
+  const remote = loadRemoteHelpers({ dom: true, fetchImpl: printsFetch(calls) });
+  const { api } = remote;
+  const title = api.titleFromItem({ id: "al:154587", kind: "anime", title: "Frieren" });
+  api.openTitle(title);
+  const [part] = plain(api.seasonPillsFromWork({ spine: [{ work_id: 7, media_id: "al:154587", label: "Season 1", title: "Frieren", year: 2023, entity_kind: "cour" }] }));
+  const ep = api.episodeFromUnit({ unit: 4 }, part);
+  api.appendEpisodes([ep]);
+  const row = remote.elementById("episode-list").children[0];
+  const button = row.children[1];
+  assert.equal(button.getAttribute("aria-label"), "Choose source for E04");
+  let scrolled = 0;
+  row.scrollIntoView = button.scrollIntoView = remote.elementById("prints-sheet").scrollIntoView = () => { scrolled++; };
+  button.dispatch("click");
+  assert.equal(remote.elementById("prints-sheet").open, true);
+  assert.equal(api.detailView().selectedKey, ep.key);
+  assert.equal(remote.elementById("prints-target").textContent, "Season 1 · E04");
+  await w3aSettle(40);
+  const resolve = calls.find((c) => c.url === "/api/v1/streams/resolve");
+  assert.equal(JSON.parse(resolve.init.body).episode, 4);
+  assert.equal(scrolled, 0);
+});
+
+test("closing Choose Source aborts the lookup, and closing Title Detail closes the sheet above it", async () => {
+  const signals = [];
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: (url, init = {}) => {
+      if (String(url) === "/api/v1/streams/resolve") {
+        signals.push(init.signal);
+        return new Promise(() => {}); // never answers
+      }
+      return w3aJsonReply({});
+    },
+  });
+  const { api } = remote;
+  api.openTitle(api.titleFromItem({ id: "movie:1", kind: "movie", title: "Dune" }));
+  remote.elementById("title-sources").dispatch("click");
+  await w3aSettle(10);
+  assert.equal(signals.length, 1);
+  assert.equal(signals[0].aborted, false);
+  remote.elementById("prints-sheet").close();
+  await w3aSettle(10);
+  assert.equal(signals[0].aborted, true, "the in-flight lookup is aborted on close");
+  remote.elementById("title-sources").dispatch("click");
+  await w3aSettle(10);
+  assert.equal(remote.elementById("prints-sheet").open, true);
+  remote.elementById("title-sheet").close();
+  await w3aSettle(10);
+  assert.equal(remote.elementById("prints-sheet").open, false, "Title Detail closing takes Choose Source with it");
+});
+
+test("returnToRemote closes Choose Source along with Title Detail", async () => {
+  const remote = loadRemoteHelpers({ dom: true, fetchImpl: printsFetch() });
+  const { api } = remote;
+  api.openTitle(api.titleFromItem({ id: "movie:1", kind: "movie", title: "Dune" }));
+  remote.elementById("title-sources").dispatch("click");
+  assert.equal(remote.elementById("prints-sheet").open, true);
+  api.returnToRemote();
+  await w3aSettle(750);
+  assert.equal(remote.elementById("prints-sheet").open, false);
+  assert.equal(remote.elementById("title-sheet").open, false);
+});
+
+test("no i-layers reference remains; sources use the film-frame sprocket icon", () => {
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  const js = fs.readFileSync(path.join(HERE, "app.js"), "utf8");
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  for (const [name, text] of [["index.html", html], ["app.js", js], ["styles.css", css]]) {
+    assert.ok(!text.includes("i-layers"), `${name} still mentions i-layers`);
+  }
+  assert.match(html, /<symbol id="i-sources" viewBox="0 0 24 24">/);
+  assert.match(html, /<dialog class="sheet prints-sheet" id="prints-sheet" aria-labelledby="prints-heading">/);
+  assert.ok(!html.includes('id="title-prints"'));
+  assert.match(html, /id="title-sources"/);
+  assert.ok(html.indexOf('id="prints-sheet"') > html.indexOf('id="title-sheet"'));
+  assert.ok(!/\.prints-summary/.test(css));
+  assert.match(css, /\.prints-sheet \.sheet-body \{[^}]*padding-bottom: env\(safe-area-inset-bottom\)/);
+});
+
+/* Lights Out */
+
+const lightsFetch = (calls, { prefs = { lights_out_mins: 23 * 60, rev: 1, is_default: true } } = {}) => (url, init = {}) => {
+  const entry = { url: String(url), method: init.method || "GET", body: init.body ? JSON.parse(init.body) : null };
+  calls.push(entry);
+  if (entry.url === "/api/v1/household/prefs") {
+    if (entry.method === "POST") {
+      const next = entry.body.lights_out_mins === undefined ? prefs : { ...prefs, lights_out_mins: entry.body.lights_out_mins, rev: prefs.rev + 1, is_default: false };
+      return w3aJsonReply(next);
+    }
+    return w3aJsonReply(prefs);
+  }
+  return w3aJsonReply({ items: [], has_more: false });
+};
+
+const TONIGHT_CATS = [
+  { id: "trending_movies", label: "Trending", section: "movies", group: "trending" },
+  { id: "tonight:ends_before:movies", label: "Ends Before 11 PM", section: "movies", group: "list" },
+  { id: "tonight:under95:movies", label: "Under 95 Minutes", section: "movies", group: "list" },
+];
+
+test("Lights Out windows: 5 PM to 4 AM, Midnight is 0, Off is null", () => {
+  const { api } = loadRemoteHelpers();
+  for (const ok of [17 * 60, 21 * 60, 23 * 60 + 55, 0, 5, 4 * 60]) assert.equal(api.lightsOutMinsFrom(ok), ok);
+  assert.equal(api.lightsOutMinsFrom(1440), 0, "24:00 normalizes to Midnight");
+  assert.equal(api.lightsOutMinsFrom(null), null);
+  for (const bad of [16 * 60 + 55, 4 * 60 + 5, 12 * 60, -5, 1500, 22.5, "2300", undefined]) assert.equal(api.lightsOutMinsFrom(bad), undefined, String(bad));
+  assert.equal(api.minsFromTimeInput("22:57"), 22 * 60 + 55, "rounds to the nearest five minutes");
+  assert.equal(api.minsFromTimeInput("23:58"), 0, "and wraps past midnight");
+  assert.equal(api.minsFromTimeInput(""), null);
+  assert.equal(api.minsFromTimeInput("25:00"), null);
+});
+
+test("a custom Lights Out time gets its own selected chip beside the presets, Off, and Custom…", () => {
+  const { api } = loadRemoteHelpers();
+  const tonight = plain(api.shelfGroupsFor("movies", TONIGHT_CATS, { lightsOut: 1 * 60 + 15 }))[0];
+  assert.deepEqual(tonight.chips.map((c) => c.label), ["9:00 PM", "10:00 PM", "10:30 PM", "11:00 PM", "11:30 PM", "Midnight", "1:15 AM", "Off", "Custom…"]);
+  assert.equal(tonight.defaultChip, "lights:75");
+  // Early evening sorts before the late presets.
+  const early = plain(api.shelfGroupsFor("movies", TONIGHT_CATS, { lightsOut: 18 * 60 }))[0];
+  assert.equal(early.chips[0].label, "6:00 PM");
+  // A preset adds nothing extra.
+  assert.equal(plain(api.shelfGroupsFor("movies", TONIGHT_CATS, { lightsOut: 23 * 60 }))[0].chips.length, 8);
+});
+
+test("Lights Out sheet: a time outside 5 PM–4 AM stays open with the calm error; a valid one saves and syncs", async () => {
+  const calls = [];
+  const remote = loadRemoteHelpers({ dom: true, fetchImpl: lightsFetch(calls) });
+  const { api } = remote;
+  const sheet = remote.elementById("lights-out-sheet");
+  const time = remote.elementById("lights-out-time");
+  const error = remote.elementById("lights-out-error");
+  api.openLightsOutSheet();
+  assert.equal(sheet.open, true);
+  assert.equal(time.value, "23:00");
+  time.value = "14:30";
+  remote.elementById("lights-out-form").dispatch("submit", { preventDefault() {} });
+  assert.equal(error.textContent, "Pick a time between 5 PM and 4 AM");
+  assert.equal(error.hidden, false);
+  assert.equal(time.getAttribute("aria-invalid"), "true");
+  assert.equal(sheet.open, true);
+  assert.equal(calls.length, 0, "nothing is sent for an invalid time");
+  // iOS ignores step: the change handler rounds to five minutes and clears the error.
+  time.value = "22:47";
+  time.dispatch("change");
+  assert.equal(time.value, "22:45");
+  assert.equal(error.hidden, true);
+  remote.elementById("lights-out-form").dispatch("submit", { preventDefault() {} });
+  assert.equal(sheet.open, false);
+  assert.equal(api.savedLightsOut(), 22 * 60 + 45);
+  assert.equal(remote.storage.get("velvet.lightsOut"), String(22 * 60 + 45));
+  await w3aSettle();
+  assert.deepEqual(calls.filter((c) => c.method === "POST").map((c) => c.body), [{ lights_out_mins: 22 * 60 + 45 }]);
+});
+
+test("choosing a chip posts the household pref; Off posts null and hides Ends Before but keeps Under 95", async () => {
+  const calls = [];
+  const remote = loadRemoteHelpers({ dom: true, fetchImpl: lightsFetch(calls) });
+  const { api } = remote;
+  api.renderShelfGroups(api.shelfGroupsFor("movies", TONIGHT_CATS));
+  // The shelf-groups are rendered; build the Tonight chips as selectGroup would.
+  const groups = plain(api.shelfGroupsFor("movies", TONIGHT_CATS));
+  assert.ok(groups[0].chips.some((c) => c.id === "lights:off"));
+  api.openShelf("lights:off");
+  await w3aSettle();
+  // Off loads no Ends Before feed at all.
+  assert.ok(!calls.some((c) => c.url.startsWith("/api/v1/feed/tonight:fits")), calls.map((c) => c.url).join("\n"));
+  assert.equal(remote.elementById("browse-status").textContent, "Ends Before is off · Pick a time to bring it back, or try Under 95 Minutes.");
+  assert.equal(remote.elementById("browse-alt").hidden, false, "Under 95 stays on offer");
+  assert.equal(remote.elementById("browse-grid").children.length, 0);
+  // Merely showing a chip never writes the household pref.
+  assert.ok(!calls.some((c) => c.method === "POST"));
+  // A real brain answer for Off.
+  api.applyHousehold({ lightsOut: null, rev: 5 });
+  assert.equal(api.savedLightsOut(), null);
+  assert.equal(remote.storage.get("velvet.lightsOut"), "off");
+  assert.equal(plain(api.shelfGroupsFor("movies", TONIGHT_CATS, { lightsOut: api.savedLightsOut() }))[0].defaultChip, "lights:off");
+  assert.equal(api.tonightFeedFor(null, 20 * 60), null);
+});
+
+test("household_prefs events update Lights Out; an older rev is ignored", async () => {
+  const calls = [];
+  const remote = loadRemoteHelpers({ fetchImpl: lightsFetch(calls) });
+  const { api } = remote;
+  await api.connect();
+  remote.socket.receive({ type: "household_prefs", lights_out_mins: 22 * 60 + 30, rev: 7 });
+  assert.equal(api.savedLightsOut(), 22 * 60 + 30);
+  assert.equal(api.householdView().rev, 7);
+  assert.equal(remote.storage.get("velvet.lightsOut"), String(22 * 60 + 30));
+  remote.socket.receive({ type: "household_prefs", lights_out_mins: 21 * 60, rev: 6 });
+  assert.equal(api.savedLightsOut(), 22 * 60 + 30, "a lower rev never undoes a newer choice");
+  assert.equal(api.householdView().rev, 7);
+  remote.socket.receive({ type: "household_prefs", lights_out_mins: null, rev: 8 });
+  assert.equal(api.savedLightsOut(), null);
+  remote.socket.receive({ type: "household_prefs", lights_out_mins: 12 * 60, rev: 9 });
+  assert.equal(api.savedLightsOut(), null, "a value outside the window is dropped");
+  remote.socket.receive({ type: "household_prefs", lights_out_mins: 1440, rev: 10 });
+  assert.equal(api.savedLightsOut(), 0, "24:00 reads as Midnight");
+});
+
+test("on connect the phone adopts the household's Lights Out", async () => {
+  const calls = [];
+  const remote = loadRemoteHelpers({ fetchImpl: lightsFetch(calls, { prefs: { lights_out_mins: 22 * 60, rev: 4, is_default: false } }), preset: { "velvet.lightsOut": "1410" } });
+  const { api } = remote;
+  assert.equal(api.savedLightsOut(), 1410, "the offline cache serves until the brain answers");
+  await api.loadHousehold();
+  assert.equal(api.savedLightsOut(), 22 * 60);
+  assert.equal(api.householdView().rev, 4);
+  assert.ok(!calls.some((c) => c.method === "POST"), "a non-default household is never overwritten");
+  assert.equal(remote.storage.get("velvet.lightsOut"), String(22 * 60));
+});
+
+test("a phone's older non-default choice migrates to a default household once, only_if_default", async () => {
+  const calls = [];
+  const remote = loadRemoteHelpers({ fetchImpl: lightsFetch(calls), preset: { "velvet.lightsOut": "1440" } });
+  const { api } = remote;
+  assert.equal(api.savedLightsOut(), 0, "an old 24:00 value reads as Midnight");
+  await api.loadHousehold();
+  const posts = calls.filter((c) => c.method === "POST");
+  assert.deepEqual(posts.map((c) => c.body), [{ lights_out_mins: 0, only_if_default: true }]);
+  assert.equal(api.savedLightsOut(), 0);
+  await api.loadHousehold();
+  assert.equal(calls.filter((c) => c.method === "POST").length, 1, "migrates once, not on every connect");
+  // A phone that never chose anything has nothing to migrate.
+  const quiet = [];
+  const fresh = loadRemoteHelpers({ fetchImpl: lightsFetch(quiet) });
+  await fresh.api.loadHousehold();
+  assert.ok(!quiet.some((c) => c.method === "POST"));
+  assert.equal(fresh.api.savedLightsOut(), 23 * 60);
+});
+
+test("an early household_prefs WS snapshot never erases an offline pending choice or unmigrated legacy choice", async () => {
+  // 1. Offline pending choice survives an early WS snapshot before loadHousehold replays it.
+  const calls = [];
+  let offline = true;
+  const remote = loadRemoteHelpers({
+    fetchImpl: async (url, init = {}) => {
+      if (offline) throw new Error("offline");
+      return lightsFetch(calls, { prefs: { lights_out_mins: 23 * 60, rev: 3, is_default: false } })(url, init);
+    },
+    preset: { "velvet.lightsOut.synced": "1" },
+  });
+  await remote.api.commitLightsOut(0); // Midnight while offline
+  assert.equal(remote.api.savedLightsOut(), 0);
+  await remote.api.connect();
+  offline = false;
+  remote.socket.receive({ type: "household_prefs", lights_out_mins: 23 * 60, rev: 3 });
+  assert.equal(remote.api.savedLightsOut(), 0, "early WS snapshot must not overwrite pending offline edit");
+  await remote.api.loadHousehold();
+  assert.deepEqual(calls.filter((c) => c.method === "POST").map((c) => c.body), [{ lights_out_mins: 0 }]);
+  assert.equal(remote.api.savedLightsOut(), 0);
+
+  // 2. Unmigrated legacy choice survives an early rev=0 WS snapshot before migration runs.
+  const migCalls = [];
+  let releaseGet = null;
+  const baseFetch = lightsFetch(migCalls);
+  const legacy = loadRemoteHelpers({
+    fetchImpl: async (url, init = {}) => {
+      if (String(url).endsWith("/api/v1/household/prefs") && (!init.method || init.method === "GET")) {
+        await new Promise((resolve) => { releaseGet = resolve; });
+      }
+      return baseFetch(url, init);
+    },
+    preset: { "velvet.lightsOut": "1200" },
+  });
+  await legacy.api.connect();
+  const load = legacy.api.loadHousehold();
+  legacy.socket.receive({ type: "household_prefs", lights_out_mins: 23 * 60, rev: 0 });
+  assert.equal(legacy.api.savedLightsOut(), 1200, "rev=0 snapshot must not erase legacy choice before migration");
+  releaseGet?.();
+  await load;
+  assert.deepEqual(migCalls.filter((c) => c.method === "POST").map((c) => c.body), [{ lights_out_mins: 1200, only_if_default: true }]);
+  assert.equal(legacy.api.savedLightsOut(), 1200);
+});
+
+/* ---------- Phone Remote: Watch Here full screen on phones, resume on the phone, episode scores ---------- */
+
+/** Watch here, with the stage and video primed before the catch so the first render sees them. */
+async function caughtWith(prime, options = {}) {
+  const harness = watchRemote(catchRoutes(), options);
+  const { remote, video } = harness;
+  prime(harness);
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+  await settle();
+  remote.elementById("catch-here").dispatch("click");
+  await settle();
+  video.dispatch("loadedmetadata");
+  video.dispatch("playing");
+  await settle();
+  return harness;
+}
+
+function fakeOrientation() {
+  const orientation = {
+    locks: [],
+    unlocks: 0,
+    lock(kind) { orientation.locks.push(kind); return Promise.resolve(); },
+    unlock() { orientation.unlocks += 1; },
+  };
+  return orientation;
+}
+
+test("Watch here goes full screen on an Android phone: clears a manual turn, locks landscape, and unlocks on the way out", async () => {
+  const orientation = fakeOrientation();
+  let requests = 0;
+  let exits = 0;
+  const harness = await caughtWith(({ remote }) => {
+    remote.elementById("watch-stage").requestFullscreen = async () => { requests += 1; };
+    remote.sandbox.document.exitFullscreen = async () => { exits += 1; };
+  }, { navigator: PIXEL, globals: { screen: { orientation } } });
+  const { remote } = harness;
+  const button = remote.elementById("watch-fullscreen");
+  assert.equal(button.hidden, false, "a phone with the Fullscreen API gets the button");
+  assert.equal(button.getAttribute("aria-label"), "Full screen");
+
+  // Turned on its side by hand first: native full screen must not turn it a second time.
+  remote.elementById("watch-rotate").dispatch("click");
+  assert.equal(remote.elementById("watch").dataset.rotate, "90");
+  button.dispatch("click");
+  assert.equal(requests, 1);
+  assert.equal(remote.elementById("watch").dataset.rotate, "0", "the manual turn is cleared on the way in");
+  await settle();
+  assert.deepEqual(orientation.locks, ["landscape"]);
+
+  remote.sandbox.document.fullscreenElement = remote.elementById("watch-stage");
+  remote.documentDispatch("fullscreenchange");
+  assert.equal(button.getAttribute("aria-label"), "Exit full screen");
+  assert.equal(remote.elementById("watch-fullscreen-icon").getAttribute("href"), "#i-shrink");
+
+  button.dispatch("click");
+  assert.equal(exits, 1);
+  assert.equal(requests, 1, "a second tap leaves, never re-enters");
+  assert.ok(orientation.unlocks >= 1);
+  remote.sandbox.document.fullscreenElement = null;
+  const before = orientation.unlocks;
+  remote.documentDispatch("fullscreenchange");
+  assert.equal(orientation.unlocks, before + 1, "leaving by the system gesture frees the lock too");
+  assert.equal(button.getAttribute("aria-label"), "Full screen");
+
+  // A browser that refuses (or a lock that throws) leaves the screen as it is, quietly.
+  remote.elementById("watch-stage").requestFullscreen = () => Promise.reject(new Error("denied"));
+  orientation.locks.length = 0;
+  button.dispatch("click");
+  await settle();
+  assert.deepEqual(orientation.locks, [], "no lock when full screen was refused");
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+test("Watch here on an iPhone uses Safari's native video full screen and follows its begin and end events", async () => {
+  let entered = 0;
+  let exited = 0;
+  const harness = await caughtWith(({ video }) => {
+    video.webkitEnterFullscreen = () => { entered += 1; };
+    video.webkitExitFullscreen = () => { exited += 1; };
+  }, { navigator: IPHONE });
+  const { remote, video } = harness;
+  const button = remote.elementById("watch-fullscreen");
+  assert.equal(button.hidden, false, "iOS Safari's video full screen counts");
+  assert.equal(remote.api.fullscreenSupported(), true);
+  button.dispatch("click");
+  assert.equal(entered, 1);
+  video.webkitDisplayingFullscreen = true;
+  video.dispatch("webkitbeginfullscreen");
+  assert.equal(button.getAttribute("aria-label"), "Exit full screen");
+  button.dispatch("click");
+  assert.equal(exited, 1);
+  assert.equal(entered, 1);
+  video.webkitDisplayingFullscreen = false;
+  video.dispatch("webkitendfullscreen");
+  assert.equal(button.getAttribute("aria-label"), "Full screen");
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+test("playFields sends start_secs only for an explicit, finite, non-negative start", () => {
+  const { api } = loadRemoteHelpers();
+  assert.equal(plain(api.playFields({ mediaId: "movie:1", startSecs: 862.12345 })).start_secs, 862.123);
+  assert.equal(plain(api.playFields({ mediaId: "movie:1", startSecs: 0 })).start_secs, 0);
+  for (const startSecs of [undefined, null, -1, Number.NaN, Infinity, "12"]) {
+    assert.ok(!("start_secs" in plain(api.playFields({ mediaId: "movie:1", startSecs }))), String(startSecs));
+  }
+  assert.deepEqual(plain(api.playFields({ mediaId: "movie:1", streamId: "c1", startSecs: 30 })), { media_id: "movie:1", season: null, episode: null, stream_id: "c1", start_secs: 30 });
+});
+
+test("isResumableProgress: a real playhead or a mid-film percent, never a finished or barely started title", () => {
+  const { api } = loadRemoteHelpers();
+  const yes = [
+    { progressSecs: 862 },
+    { progressSecs: 15 },
+    { progressSecs: null, progressPct: 42 },
+  ];
+  const no = [
+    {},
+    { progressSecs: 14, progressPct: 1 },
+    { progressSecs: null, progressPct: 98.5 },
+    { progressSecs: 3000, watched: true },
+    { progressSecs: null, progressPct: 0.5 },
+  ];
+  for (const p of yes) assert.equal(api.isResumableProgress(p), true, JSON.stringify(p));
+  for (const p of no) assert.equal(api.isResumableProgress(p), false, JSON.stringify(p));
+});
+
+const MATRIX = { id: "movie:603", kind: "movie", title: "The Matrix", year: 1999, runtime_mins: 136 };
+
+/** A Title Detail brain: `/media/{id}` and `/series/{id}` from `items`, prints from printsCandidates. */
+function resumeFetch(items, calls = []) {
+  return (url, init = {}) => {
+    const path = String(url).replace(/^https?:\/\/[^/]+/, "");
+    calls.push(path);
+    if (path === "/api/v1/streams/resolve") return w3aJsonReply({ candidates: printsCandidates, auto_play: { id: "c1" } });
+    if (Object.hasOwn(items, path)) return w3aJsonReply(items[path]);
+    return w3aJsonReply({});
+  };
+}
+
+async function titleRemote(items) {
+  const remote = loadRemoteHelpers({ dom: true, fetchImpl: resumeFetch(items) });
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [TV] });
+  await w3aSettle(10);
+  return remote;
+}
+
+const plays = (remote) => remote.socket.sent.filter((e) => e.type === "play_media");
+
+test("an in-progress movie asks Resume or Start from beginning on the phone, and sends the explicit start", async () => {
+  const progress = { position_secs: 862, duration_secs: 8160, percent: 10.5, watched: false };
+  const remote = await titleRemote({ "/api/v1/media/movie%3A603": { ...MATRIX, progress } });
+  const { api } = remote;
+  const sheet = remote.elementById("resume-sheet");
+
+  api.openTitle(api.titleFromItem(MATRIX));
+  await w3aSettle(20);
+  remote.elementById("title-play").dispatch("click");
+  assert.equal(sheet.open, true, "the phone asks, not the TV");
+  assert.equal(plays(remote).length, 0, "nothing is sent until the viewer chooses");
+  assert.equal(remote.elementById("resume-heading").textContent, "The Matrix");
+  assert.equal(remote.elementById("resume-context").textContent, "1999");
+  assert.equal(remote.elementById("resume-detail").textContent, "Stopped at 14:22");
+  assert.equal(remote.elementById("resume-continue-label").textContent, "Resume from 14:22");
+  assert.equal(remote.elementById("resume-restart-label").textContent, "Start from beginning");
+
+  remote.elementById("resume-continue").dispatch("click");
+  assert.equal(sheet.open, false);
+  assert.deepEqual(plays(remote).at(-1), { type: "play_media", target_device_id: "tv-1", media_id: "movie:603", season: null, episode: null, stream_id: null, start_secs: 862 });
+  await w3aSettle(750);
+  assert.equal(remote.elementById("title-sheet").open, false, "back to the remote after choosing");
+
+  // Start from beginning sends an explicit zero, so the TV never asks either.
+  api.openTitle(api.titleFromItem(MATRIX));
+  await w3aSettle(20);
+  remote.elementById("title-play").dispatch("click");
+  assert.equal(sheet.open, true);
+  remote.elementById("resume-restart").dispatch("click");
+  assert.equal(sheet.open, false);
+  assert.equal(plays(remote).at(-1).start_secs, 0);
+  assert.equal(plays(remote).length, 2);
+});
+
+test("Choose Source on an in-progress movie asks on the phone and keeps the chosen print", async () => {
+  const progress = { position_secs: 862, duration_secs: 8160, percent: 10.5, watched: false };
+  const remote = await titleRemote({ "/api/v1/media/movie%3A603": { ...MATRIX, progress } });
+  const { api } = remote;
+  api.openTitle(api.titleFromItem(MATRIX));
+  await w3aSettle(20);
+  remote.elementById("title-sources").dispatch("click");
+  await w3aSettle(40);
+  const list = remote.elementById("print-list");
+  assert.equal(list.children.length, 2);
+  const printRow = list.children[1];
+  printRow.children[0].dispatch("click");
+  const sheet = remote.elementById("resume-sheet");
+  assert.equal(sheet.open, true);
+  assert.equal(plays(remote).length, 0);
+  assert.equal(remote.elementById("resume-context").textContent, "1999 · Chosen source");
+  remote.elementById("resume-continue").dispatch("click");
+  const sent = plays(remote).at(-1);
+  assert.equal(sent.stream_id, "c2", "the picked print survives the question");
+  assert.equal(sent.start_secs, 862);
+  assert.equal(printRow.dataset.sent, "true");
+  await w3aSettle(750);
+  assert.equal(remote.elementById("prints-sheet").open, false);
+  assert.equal(remote.elementById("title-sheet").open, false);
+
+  // Start from beginning on a chosen print, too.
+  api.openTitle(api.titleFromItem(MATRIX));
+  await w3aSettle(20);
+  remote.elementById("title-sources").dispatch("click");
+  await w3aSettle(40);
+  remote.elementById("print-list").children[0].children[0].dispatch("click");
+  remote.elementById("resume-restart").dispatch("click");
+  assert.equal(plays(remote).at(-1).stream_id, "c1");
+  assert.equal(plays(remote).at(-1).start_secs, 0);
+});
+
+test("unwatched and watched titles still play in one tap, with no question and no start_secs", async () => {
+  for (const progress of [null, { position_secs: 8100, duration_secs: 8160, percent: 99, watched: true }]) {
+    const remote = await titleRemote({ "/api/v1/media/movie%3A603": { ...MATRIX, progress } });
+    const { api } = remote;
+    api.openTitle(api.titleFromItem(MATRIX));
+    await w3aSettle(20);
+    remote.elementById("title-play").dispatch("click");
+    assert.equal(remote.elementById("resume-sheet").open, false);
+    assert.equal(plays(remote).length, 1);
+    assert.ok(!("start_secs" in plays(remote)[0]));
+    // Choose Source is one tap as well.
+    api.openTitle(api.titleFromItem(MATRIX));
+    await w3aSettle(20);
+    remote.elementById("title-sources").dispatch("click");
+    await w3aSettle(40);
+    remote.elementById("print-list").children[0].children[0].dispatch("click");
+    assert.equal(remote.elementById("resume-sheet").open, false);
+    assert.equal(plays(remote).length, 2);
+    assert.equal(plays(remote)[1].stream_id, "c1");
+    assert.ok(!("start_secs" in plays(remote)[1]));
+  }
+});
+
+const GOT = { id: "series:1399", kind: "series", title: "Game of Thrones", year: 2011 };
+const GOT_DETAIL = {
+  item: GOT,
+  seasons: [{ season_number: 1, episode_count: 3 }],
+  active_season: 1,
+  next_up: { season: 1, episode: 2, title: "The Kingsroad", resume_secs: 960, is_resume: true },
+  episodes: [
+    { season: 1, episode: 1, title: "Winter Is Coming", overview: "", runtime_mins: 62, rating: 8.6, progress: { position_secs: 3700, duration_secs: 3720, percent: 99.5, watched: true } },
+    { season: 1, episode: 2, title: "The Kingsroad", overview: "", runtime_mins: 56, rating: 8.24, progress: { position_secs: 960, duration_secs: 3360, percent: 28.6, watched: false } },
+    { season: 1, episode: 3, title: "Lord Snow", overview: "", runtime_mins: 58, rating: 0 },
+  ],
+};
+
+const episodeMeta = (row) => row.children[0].children[1].children.find((n) => n.className === "episode-meta")?.textContent ?? null;
+
+test("an in-progress episode asks on the phone; watched and unwatched episodes play in one tap", async () => {
+  const remote = await titleRemote({ "/api/v1/series/1399": GOT_DETAIL });
+  const { api } = remote;
+  api.openTitle(api.titleFromItem(GOT));
+  await w3aSettle(30);
+  const rows = remote.elementById("episode-list").children;
+  assert.equal(rows.length, 3);
+  const sheet = remote.elementById("resume-sheet");
+
+  rows[0].children[0].dispatch("click");
+  assert.equal(sheet.open, false, "a watched episode starts over without asking");
+  assert.deepEqual(plays(remote).at(-1), { type: "play_media", target_device_id: "tv-1", media_id: "series:1399", season: 1, episode: 1, stream_id: null });
+
+  rows[2].children[0].dispatch("click");
+  assert.equal(sheet.open, false, "an unstarted episode plays at once");
+  assert.equal(plays(remote).at(-1).episode, 3);
+  assert.equal(plays(remote).length, 2);
+
+  rows[1].children[0].dispatch("click");
+  assert.equal(sheet.open, true);
+  assert.equal(plays(remote).length, 2);
+  assert.equal(remote.elementById("resume-context").textContent, "S01 · E02");
+  assert.equal(remote.elementById("resume-heading").textContent, "The Kingsroad");
+  assert.equal(remote.elementById("resume-continue-label").textContent, "Resume from 16:00");
+  remote.elementById("resume-continue").dispatch("click");
+  assert.deepEqual(plays(remote).at(-1), { type: "play_media", target_device_id: "tv-1", media_id: "series:1399", season: 1, episode: 2, stream_id: null, start_secs: 960 });
+  assert.equal(rows[1].dataset.sent, "true");
+  await w3aSettle(750);
+  assert.equal(remote.elementById("title-sheet").open, false);
+
+  // Play on Title Detail resumes the brain's next up the same way.
+  api.openTitle(api.titleFromItem(GOT));
+  await w3aSettle(30);
+  remote.elementById("title-play").dispatch("click");
+  assert.equal(sheet.open, true);
+  remote.elementById("resume-restart").dispatch("click");
+  assert.deepEqual(plays(remote).at(-1), { type: "play_media", target_device_id: "tv-1", media_id: "series:1399", season: 1, episode: 2, stream_id: null, start_secs: 0 });
+
+  // Choose Source from the in-progress episode row keeps the print and asks.
+  api.openTitle(api.titleFromItem(GOT));
+  await w3aSettle(30);
+  remote.elementById("episode-list").children[1].children[1].dispatch("click");
+  await w3aSettle(40);
+  remote.elementById("print-list").children[0].children[0].dispatch("click");
+  assert.equal(sheet.open, true);
+  assert.equal(remote.elementById("resume-context").textContent, "S01 · E02 · Chosen source");
+  remote.elementById("resume-continue").dispatch("click");
+  assert.deepEqual(plays(remote).at(-1), { type: "play_media", target_device_id: "tv-1", media_id: "series:1399", season: 1, episode: 2, stream_id: "c1", start_secs: 960 });
+});
+
+test("closing Title Detail takes an open resume question with it, and returnToRemote closes it first", async () => {
+  const progress = { position_secs: 862, duration_secs: 8160, percent: 10.5, watched: false };
+  const remote = await titleRemote({ "/api/v1/media/movie%3A603": { ...MATRIX, progress } });
+  const { api } = remote;
+  api.openTitle(api.titleFromItem(MATRIX));
+  await w3aSettle(20);
+  remote.elementById("title-play").dispatch("click");
+  assert.equal(remote.elementById("resume-sheet").open, true);
+  remote.elementById("title-sheet").close();
+  await w3aSettle(10);
+  assert.equal(remote.elementById("resume-sheet").open, false);
+  remote.elementById("resume-continue").dispatch("click");
+  assert.equal(plays(remote).length, 0, "a closed question can't send");
+
+  api.openTitle(api.titleFromItem(MATRIX));
+  await w3aSettle(20);
+  remote.elementById("title-play").dispatch("click");
+  api.returnToRemote();
+  await w3aSettle(750);
+  assert.equal(remote.elementById("resume-sheet").open, false);
+  assert.equal(remote.elementById("title-sheet").open, false);
+});
+
+test("a percent-only bookmark estimates its playhead from the duration", async () => {
+  const remote = await titleRemote({ "/api/v1/media/movie%3A603": { ...MATRIX, progress: { percent: 50, watched: false } } });
+  const { api } = remote;
+  api.openTitle(api.titleFromItem(MATRIX));
+  await w3aSettle(20);
+  // 136 min runtime, half watched: 68:00.
+  assert.deepEqual(plain(api.resumePlanFor({ mediaId: "movie:603", kind: "movie" })), { resumeSecs: 4080, progressPct: 50 });
+  remote.elementById("title-play").dispatch("click");
+  assert.equal(remote.elementById("resume-continue-label").textContent, "Resume from 1:08:00");
+});
+
+test("episode rows show their own score, ★ 8.6, for series episodes and anime units, and nothing for none", async () => {
+  const remote = await titleRemote({ "/api/v1/series/1399": GOT_DETAIL });
+  const { api } = remote;
+  const series = plain(api.episodeFromSeries(GOT_DETAIL.episodes[0], "series:1399"));
+  assert.equal(series.rating, 8.6);
+  assert.equal(api.episodeFromSeries({ ...GOT_DETAIL.episodes[0], rating: 0 }, "series:1399").rating, null);
+  assert.equal(api.episodeFromSeries({ ...GOT_DETAIL.episodes[0], rating: 11 }, "series:1399").rating, null);
+  assert.equal(api.episodeFromSeries({ ...GOT_DETAIL.episodes[0], rating: null }, "series:1399").rating, null);
+
+  api.openTitle(api.titleFromItem(GOT));
+  await w3aSettle(30);
+  const rows = remote.elementById("episode-list").children;
+  assert.equal(episodeMeta(rows[0]), "★ 8.6 · 1h 2m · Watched");
+  assert.equal(episodeMeta(rows[1]), "★ 8.2 · 56m");
+  assert.equal(episodeMeta(rows[2]), "58m", "a zero is no score at all");
+
+  const [part] = plain(api.seasonPillsFromWork({ spine: [{ work_id: 7, media_id: "al:154587", label: "Season 1", title: "Frieren", entity_kind: "cour" }] }));
+  const rated = api.episodeFromUnit({ unit: 3, title: "Killing Magic", runtime_mins: 24, rating: 8.6 }, part);
+  const unrated = api.episodeFromUnit({ unit: 4, title: "The Land Where Souls Rest", runtime_mins: 24, rating: 0 }, part);
+  const missing = api.episodeFromUnit({ unit: 5, title: "Phantoms of the Dead", runtime_mins: 24 }, part);
+  assert.equal(rated.rating, 8.6);
+  assert.equal(unrated.rating, null);
+  assert.equal(missing.rating, null);
+  api.openTitle(api.titleFromItem({ id: "al:154587", kind: "anime", title: "Frieren" }));
+  api.appendEpisodes([rated, unrated, missing]);
+  const units = remote.elementById("episode-list").children;
+  assert.equal(episodeMeta(units[0]), "★ 8.6 · 24m");
+  assert.equal(episodeMeta(units[1]), "24m");
+  assert.equal(episodeMeta(units[2]), "24m");
 });

@@ -152,12 +152,12 @@ const SIM_SERIES_JSON =
     \\ ],
     \\ "active_season":1,
     \\ "episodes":[
-    \\  {"season":1,"episode":1,"title":"Slack Water","overview":"Mara returns home for a funeral and finds the lighthouse lamp burning.","runtime_mins":52,"still_path":"/sim/still/1","progress":{"percent":100.0,"watched":true}},
+    \\  {"season":1,"episode":1,"title":"Slack Water","rating":8.1,"overview":"Mara returns home for a funeral and finds the lighthouse lamp burning.","runtime_mins":52,"still_path":"/sim/still/1","progress":{"percent":100.0,"watched":true}},
     \\  {"season":1,"episode":2,"title":"The Keeper's Log","overview":"An old logbook names a boat that never existed.","runtime_mins":48,"still_path":"/sim/still/2","progress":{"percent":100.0,"watched":true}},
     \\  {"season":1,"episode":3,"title":"Spring Tide","overview":"The harbor floods and a sealed room opens.","runtime_mins":47,"still_path":"/sim/still/3","progress":{"percent":100.0,"watched":true}},
     \\  {"season":1,"episode":4,"title":"Foghorn","overview":"Someone is signalling from the reef at night.","runtime_mins":50,"still_path":"/sim/still/4","progress":{"percent":100.0,"watched":true}},
-    \\  {"season":1,"episode":5,"title":"Undertow","overview":"Mara confronts the harbormaster about the night of the storm.","runtime_mins":49,"still_path":"/sim/still/5","progress":{"percent":100.0,"watched":true}},
-    \\  {"season":1,"episode":6,"title":"What the Water Keeps","overview":"A diver brings up a locked tin box from the wreck, and the town's careful silence finally starts to crack under the weight of what is inside.","runtime_mins":51,"still_path":"/sim/still/6","progress":{"percent":41.0,"watched":false}},
+    \\  {"season":1,"episode":5,"title":"Undertow","rating":8.7,"overview":"Mara confronts the harbormaster about the night of the storm.","runtime_mins":49,"still_path":"/sim/still/5","progress":{"percent":100.0,"watched":true}},
+    \\  {"season":1,"episode":6,"title":"What the Water Keeps","rating":9.2,"overview":"A diver brings up a locked tin box from the wreck, and the town's careful silence finally starts to crack under the weight of what is inside.","runtime_mins":51,"still_path":"/sim/still/6","progress":{"percent":41.0,"watched":false}},
     \\  {"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","runtime_mins":53,"still_path":"/sim/still/7","progress":null},
     \\  {"season":1,"episode":8,"title":"High Water Mark","overview":"The tide turns.","runtime_mins":58,"still_path":"/sim/still/8","progress":null}
     \\ ],
@@ -798,7 +798,8 @@ const W3A_DUNE2_CONNECTIONS =
     \\ {"role":"directed_by","kind":"person","id":"tmdb:person:137427","name":"Denis Villeneuve","titles":7},
     \\ {"role":"scored_by","kind":"person","id":"tmdb:person:947","name":"Hans Zimmer","titles":6},
     \\ {"role":"produced_by","kind":"studio","id":"tmdb:company:923","name":"Legendary Pictures","titles":12},
-    \\ {"role":"in_collection","kind":"collection","id":"tmdb:collection:726871","name":"Dune","titles":2}]}
+    \\ {"role":"in_collection","kind":"collection","id":"tmdb:collection:726871","name":"Dune","titles":2},
+    \\ {"role":"similar_to","kind":"work","id":"movie:335984","name":"Blade Runner 2049","titles":12}]}
 ;
 
 /// Down from Play through the action rows (and any Remove row) onto the Connection Strip.
@@ -810,7 +811,7 @@ fn w3aDownToStrip(sim: *Sim) void {
 }
 
 /// Wave 3A captures: the Tonight lens with its bold reason, the Detail Connection Strip with
-/// focus, and the full-screen Connection Wall (sibling words + Champagne dot).
+/// focus, and the full-screen Connection Wall (stable origin strip + Champagne dot).
 fn wave3aShots(sim: *Sim, allocator: std.mem.Allocator, eng: *engine_mod.VelvetEngine) !void {
     for (W3A_FILMS, 0..) |f, i| {
         const poster = try std.fmt.allocPrint(allocator, "/sim/poster/w3a{d}", .{i});
@@ -862,7 +863,7 @@ fn wave3aShots(sim: *Sim, allocator: std.mem.Allocator, eng: *engine_mod.VelvetE
     if (eng.state.focus_zone != .detail_connections) return error.StripNotFocused;
     try sim.shot("w3a_detail_connection_strip.png", .none, null);
 
-    // MUSIC BY Hans Zimmer → wall; siblings are Dune: Part Two's other connections.
+    // MUSIC BY Hans Zimmer → wall; the strip is all of Dune: Part Two's connections, in order.
     sim.dpad(.right);
     sim.dpad(.select);
     sim.settle(4);
@@ -870,7 +871,7 @@ fn wave3aShots(sim: *Sim, allocator: std.mem.Allocator, eng: *engine_mod.VelvetE
     defer allocator.free(zimmer);
     eng.setConnectionWallJson(zimmer);
     sim.settle(40);
-    if (eng.state.wallSiblings().len != 3) return error.WallSiblingsMissing;
+    if (eng.state.wallStrip().len != 5 or eng.state.wall.strip_active != 1) return error.WallStripMissing;
     try sim.shot("w3a_connection_wall.png", .none, null);
     sim.dpad(.up);
     sim.settle(24);
@@ -1316,6 +1317,23 @@ pub fn main() !void {
     try sim.shot("v2-settings-skip-segments.png", .none, null);
     sim.dpad(.left); // back to Column 2 row 2
 
+    // Lights Out: Off + 7 PM..2 AM every 15 minutes, a 9-row window centered on focus.
+    {
+        var rows_buf: [core.state.SETTINGS_MAX_ROWS]core.types.SettingsRowId = undefined;
+        var guard: usize = 0;
+        while (guard < 16) : (guard += 1) {
+            const rows = eng.state.settingsRows(&rows_buf);
+            if (eng.state.settings_idx < rows.len and rows[eng.state.settings_idx] == .lights_out) break;
+            sim.dpad(.down);
+        }
+        sim.dpad(.right); // the ladder, on the active rung (11:00 PM)
+        sim.settle(20);
+        if (eng.state.settings_option_idx != 17) return error.LightsOutLadderNotOnActiveRung;
+        try sim.shot("tv-settings-lights-out-ladder.png", .none, null);
+        sim.dpad(.left);
+        sim.settle(5);
+    }
+
     // Subtitles category with true 16:9 calibrated live preview (Minimal default + tight stepped Glass)
     sim.dpad(.left); // Category Rail (Playback)
     sim.dpad(.down); // Subtitles
@@ -1482,12 +1500,12 @@ pub fn main() !void {
         \\ ],
         \\ "loaded_season":1,
         \\ "episodes":[
-        \\  {"season":1,"episode":1,"title":"Slack Water","overview":"","runtime_mins":52,"still_path":"/sim/still/1","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":1,"title":"Slack Water","rating":8.1,"overview":"","runtime_mins":52,"still_path":"/sim/still/1","progress":{"percent":100.0,"watched":true}},
         \\  {"season":1,"episode":2,"title":"The Keeper's Log","overview":"","runtime_mins":48,"still_path":"/sim/still/2","progress":{"percent":100.0,"watched":true}},
         \\  {"season":1,"episode":3,"title":"Spring Tide","overview":"","runtime_mins":47,"still_path":"/sim/still/3","progress":{"percent":100.0,"watched":true}},
         \\  {"season":1,"episode":4,"title":"Foghorn","overview":"","runtime_mins":50,"still_path":"/sim/still/4","progress":{"percent":100.0,"watched":true}},
-        \\  {"season":1,"episode":5,"title":"Undertow","overview":"","runtime_mins":49,"still_path":"/sim/still/5","progress":{"position_secs":1250.0,"duration_secs":2940.0,"percent":42.5,"watched":false}},
-        \\  {"season":1,"episode":6,"title":"What the Water Keeps","overview":"","runtime_mins":51,"still_path":"/sim/still/6","progress":{"position_secs":1250.0,"duration_secs":3060.0,"percent":41.0,"watched":false}},
+        \\  {"season":1,"episode":5,"title":"Undertow","rating":8.7,"overview":"","runtime_mins":49,"still_path":"/sim/still/5","progress":{"position_secs":1250.0,"duration_secs":2940.0,"percent":42.5,"watched":false}},
+        \\  {"season":1,"episode":6,"title":"What the Water Keeps","rating":9.2,"overview":"","runtime_mins":51,"still_path":"/sim/still/6","progress":{"position_secs":1250.0,"duration_secs":3060.0,"percent":41.0,"watched":false}},
         \\  {"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","runtime_mins":53,"still_path":"/sim/still/7","progress":null},
         \\  {"season":1,"episode":8,"title":"High Water Mark","overview":"","runtime_mins":58,"still_path":"/sim/still/8","progress":null}
         \\ ],
@@ -1504,8 +1522,8 @@ pub fn main() !void {
         \\ ],
         \\ "loaded_season":1,
         \\ "episodes":[
-        \\  {"season":1,"episode":5,"title":"Undertow","overview":"","runtime_mins":49,"still_path":"/sim/still/5","progress":{"percent":100.0,"watched":true}},
-        \\  {"season":1,"episode":6,"title":"What the Water Keeps","overview":"","runtime_mins":51,"still_path":"/sim/still/6","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":5,"title":"Undertow","rating":8.7,"overview":"","runtime_mins":49,"still_path":"/sim/still/5","progress":{"percent":100.0,"watched":true}},
+        \\  {"season":1,"episode":6,"title":"What the Water Keeps","rating":9.2,"overview":"","runtime_mins":51,"still_path":"/sim/still/6","progress":{"percent":100.0,"watched":true}},
         \\  {"season":1,"episode":7,"title":"Lamp Room","overview":"The lighthouse holds one more secret.","runtime_mins":53,"still_path":"/sim/still/7","progress":null},
         \\  {"season":1,"episode":8,"title":"High Water Mark","overview":"","runtime_mins":58,"still_path":"/sim/still/8","progress":null}
         \\ ],
@@ -1597,6 +1615,8 @@ pub fn main() !void {
     const w2a_route_badge = "4K  ·  Dolby Vision  ·  HEVC  ·  AC-3 5.1  ·  Optical native";
 
     // House Lights over a paused movie: veil, PAUSED eyebrow, title, time line, the Print tokens.
+    // Chapter chrome is opt-in (Settings › Playback › Chapters); these frames show it on.
+    eng.state.chapters_enabled = true;
     eng.setPlaybackState(true, true, 3420.0, 7260.0, "Constantine", w2a_movie_badge);
     eng.setPlaybackInfoJson(W2A_MOVIE_INFO_JSON);
     sim.settle(20);
@@ -1628,6 +1648,28 @@ pub fn main() !void {
     try sim.shot("wave2a-chapter-list.png", .cinema_still, .{ 960, 540 });
     sim.dpad(.back);
     sim.settle(20);
+
+    // Magnetic Chapter Snap: five quick taps (+5m) from 1:01:10 land on 1:06:00 (Holy Water,
+    // Unholy Ground), named on the badge with its tick lit in Champagne.
+    eng.setPlaybackState(true, false, 3670.0, 7260.0, "Constantine", w2a_route_badge);
+    eng.state.playback.osd_control = .scrub;
+    eng.state.wakeOsd();
+    sim.settle(20);
+    for (0..5) |_| sim.dpad(.right);
+    sim.settle(8);
+    if (eng.state.playback.skip_snap_chapter != 7) return error.ChapterSnapMissed;
+    try sim.shot("tv-chapter-snap.png", .cinema_still, .{ 960, 540 });
+    sim.settle(120);
+
+    // Picture tab: a 2.39:1 film offers Fit / Fill as the rail's fourth tab.
+    eng.setVideoGeometryJson("{\"aspect\":2.39,\"fit\":\"fit\"}");
+    eng.state.openPlaybackRail(.picture);
+    sim.settle(25);
+    if (eng.state.playback_rail.tab != .picture) return error.PictureTabMissing;
+    try sim.shot("tv-picture-tab.png", .cinema_still, .{ 960, 540 });
+    sim.dpad(.back);
+    sim.settle(20);
+    eng.setVideoGeometryJson("{\"aspect\":1.7778,\"fit\":\"fit\"}");
 
     // The same OSD on a file without chapters: no pill, no Chapters control, no ticks.
     eng.setPlaybackInfoJson("{\"chapters\":[],\"print\":null,\"print_verified\":false}");

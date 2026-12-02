@@ -2371,6 +2371,9 @@ fn edge_endpoints(kind: EdgeKind) -> (&'static [EdgeNodeKind], &'static [EdgeNod
         | EdgeKind::DistributedBy => (WORK, CREDIT),
         EdgeKind::ActedIn => (PERSON, WORK),
         EdgeKind::InCollection => (WORK, COLLECTION),
+        // Computed on read ("More like this"); no endpoint accepts it, so
+        // it can never be persisted.
+        EdgeKind::SimilarTo => (&[], &[]),
     }
 }
 

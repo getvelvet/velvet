@@ -694,6 +694,7 @@ class PlaybackSeriesQueue(
                 .put("title", ep.str("title") ?: "Episode ${ep.optInt("episode", 1)}")
                 .put("overview", ep.str("overview").orEmpty())
                 .put("runtime_mins", ep.intOrNull("runtime_mins") ?: JSONObject.NULL)
+                .put("rating", EpisodeRatings.valid(ep) ?: JSONObject.NULL)
                 .put("still_path", ep.str("still_path") ?: JSONObject.NULL)
                 .put("progress", ep.optJSONObject("progress") ?: JSONObject.NULL)
             episodesArr.put(obj)

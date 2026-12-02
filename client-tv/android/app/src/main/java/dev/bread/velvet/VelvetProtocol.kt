@@ -199,6 +199,7 @@ sealed interface EngineCommand {
         val reducedMotion: Boolean,
         val skipSegments: SkipSegmentsMode = SkipSegmentsMode.ASK,
         val matchFrameRate: Boolean? = null,
+        val chaptersEnabled: Boolean? = null,
     ) : EngineCommand
     data class LoadPlaybackSeason(val mediaId: String, val season: Int) : EngineCommand
     data class PlayNextEpisode(
@@ -240,19 +241,35 @@ sealed interface EngineCommand {
     data class LoadConnections(val mediaId: String) : EngineCommand
     /** A strip slot, wall sibling or Entity Hop was chosen: fetch that Connection Wall. */
     data class OpenConnection(val kind: String, val id: String, val role: String?, val name: String) : EngineCommand
-    /** Settings › Playback › Lights out, in minutes after the evening's midnight (1440 = midnight). */
-    data class SetLightsOut(val mins: Int) : EngineCommand
+    /**
+     * Settings › Playback › Lights out: minutes after local midnight (`0` = midnight,
+     * `1020..1439` the evening, `0..240` after midnight), or `null` for Off.
+     */
+    data class SetLightsOut(val mins: Int?) : EngineCommand
+
+    /** Projectionist Rail › Picture: zoom non-16:9 video to fill ([fill]) or show it whole. */
+    data class SetVideoFit(val fill: Boolean) : EngineCommand
     data class RestoreHistory(val removalId: String, val mediaId: String) : EngineCommand
     data object StopPlayback : EngineCommand
     data object Exit : EngineCommand
 
     companion object {
-        /** `velvet_proto::EdgeNodeKind` values a wall can be about. */
-        val CONNECTION_KINDS = setOf("person", "studio", "collection")
+        /** `velvet_proto::EdgeNodeKind` values a wall can be about (`work`: MORE LIKE THIS). */
+        val CONNECTION_KINDS = setOf("person", "studio", "collection", "work")
 
-        /** `velvet_proto::LIGHTS_OUT_PICKS`: 10:30 PM, 11:00 PM, 11:30 PM, Midnight. */
-        val LIGHTS_OUT_PICKS = listOf(22 * 60 + 30, 23 * 60, 23 * 60 + 30, 24 * 60)
+        /** Default `Lights out`: 11:00 PM (`velvet_proto::DEFAULT_LIGHTS_OUT_MINS`). */
         const val DEFAULT_LIGHTS_OUT_MINS = 23 * 60
+
+        /**
+         * A plausible bedtime in minutes after local midnight: `1020..1439` (5 PM onwards) or
+         * `0..240` (until 4 AM). `1440` (24:00) normalizes to `0`; anything else is refused.
+         */
+        fun normalizeLightsOutMins(raw: Int): Int? = when (raw) {
+            24 * 60 -> 0
+            in 17 * 60 until 24 * 60 -> raw
+            in 0..4 * 60 -> raw
+            else -> null
+        }
 
         fun parse(json: String): EngineCommand? {
             val o = parseObject(json) ?: return null
@@ -377,6 +394,7 @@ sealed interface EngineCommand {
                     reducedMotion = o.optBoolean("reduced_motion", false),
                     skipSegments = SkipSegmentsMode.fromWire(o.str("skip_segments")),
                     matchFrameRate = if (o.has("match_frame_rate")) o.optBoolean("match_frame_rate") else null,
+                    chaptersEnabled = if (o.has("chapters_enabled")) o.optBoolean("chapters_enabled") else null,
                 )
                 "load_playback_season" -> {
                     val id = o.str("media_id")?.takeIf { it.isNotEmpty() }
@@ -439,8 +457,17 @@ sealed interface EngineCommand {
                         OpenConnection(kind, id, o.str("role")?.takeIf { it.isNotEmpty() }, o.str("name").orEmpty())
                     }
                 }
-                // Only the four Lights out picks: anything else would silently move the evening.
-                "set_lights_out" -> o.intOrNull("mins")?.takeIf { it in LIGHTS_OUT_PICKS }?.let { SetLightsOut(it) }
+                // `null` is Off; a number must be a plausible bedtime, or it would silently move the evening.
+                "set_lights_out" -> when {
+                    !o.has("mins") -> null
+                    o.isNull("mins") -> SetLightsOut(null)
+                    else -> o.intOrNull("mins")?.let { normalizeLightsOutMins(it) }?.let { SetLightsOut(it) }
+                }
+                "set_video_fit" -> when (o.str("mode")) {
+                    "fill" -> SetVideoFit(true)
+                    "fit" -> SetVideoFit(false)
+                    else -> null
+                }
                 "restore_history" -> {
                     val removalId = o.str("removal_id")
                     val mediaId = o.str("media_id")
@@ -511,6 +538,12 @@ sealed interface RemoteCommand {
     /** `velvet_proto::RemoteEvent::SkipSegment`: accept the TV's current [SkipOffer]. */
     data class SkipSegment(val playbackId: String, val offerId: String) : RemoteCommand
 
+    /**
+     * `household_prefs` (broadcast): the household's shared preferences changed on the Brain
+     * (`lights_out_mins` null = Off). [rev] orders updates so a stale echo never wins.
+     */
+    data class HouseholdPrefs(val lightsOutMins: Int?, val rev: Long) : RemoteCommand
+
     companion object {
         /** Returns null for other devices' commands and for events a TV only ever sends. */
         fun parse(json: String, deviceId: String): RemoteCommand? {
@@ -535,6 +568,15 @@ sealed interface RemoteCommand {
                     prevPlaybackId = o.str("prev_playback_id"),
                     viewerId = o.str("viewer_id"),
                 )
+            }
+            if (type == "household_prefs") {
+                if (!o.has("lights_out_mins")) return null
+                val mins = if (o.isNull("lights_out_mins")) {
+                    null
+                } else {
+                    o.intOrNull("lights_out_mins")?.let { EngineCommand.normalizeLightsOutMins(it) } ?: return null
+                }
+                return HouseholdPrefs(mins, o.optLong("rev", 0L))
             }
             if (type == "watch_progress") {
                 return o.optJSONObject("progress")?.takeIf { it.str("media_id") != null }?.let { ProgressUpdated(it) }
@@ -562,6 +604,28 @@ sealed interface RemoteCommand {
                 }
                 else -> null
             }
+        }
+    }
+}
+
+/**
+ * `GET|POST /api/v1/household/prefs` reply: `{"lights_out_mins":1380|null,"rev":3,"is_default":false}`.
+ * [isDefault] means nobody has chosen a Lights out yet (the Brain is on its 11 PM default).
+ */
+data class HouseholdPrefsReply(val lightsOutMins: Int?, val rev: Long, val isDefault: Boolean) {
+    companion object {
+        /** Throws on a body that is not prefs, so a broken reply never moves the evening. */
+        fun parse(raw: String): HouseholdPrefsReply {
+            val o = JSONObject(raw)
+            require(o.has("lights_out_mins")) { "household prefs without lights_out_mins" }
+            val mins = if (o.isNull("lights_out_mins")) {
+                null
+            } else {
+                requireNotNull(o.intOrNull("lights_out_mins")?.let { EngineCommand.normalizeLightsOutMins(it) }) {
+                    "household prefs lights_out_mins out of range"
+                }
+            }
+            return HouseholdPrefsReply(mins, o.optLong("rev", 0L), o.optBoolean("is_default", false))
         }
     }
 }
@@ -604,6 +668,12 @@ data class MediaRef(val kind: String, val tmdbId: Long?) {
 }
 
 /** One show can arrive as `series:<tmdb>`, `anime:<tmdb>` or TMDb's own `tv:<tmdb>`. */
+/** Per-episode scores (0–10) passed through to TV episode cards; unrated / out-of-range drop. */
+object EpisodeRatings {
+    fun valid(o: JSONObject): Double? =
+        o.doubleOrNull("rating")?.takeIf { it > 0.05 && it <= 10.0 }
+}
+
 object MediaIds {
     private val SERIES_PREFIXES = listOf("series:", "anime:", "tv:")
 
@@ -2096,6 +2166,7 @@ object WorkDetailAdapter {
                 .put("overview", u.str("overview").orEmpty())
                 .put("air_date", airDate)
                 .put("runtime_mins", u.intOrNull("runtime_mins") ?: JSONObject.NULL)
+                .put("rating", EpisodeRatings.valid(u) ?: JSONObject.NULL)
                 .put("still_path", u.str("still_path") ?: JSONObject.NULL)
                 .put("progress", progressObj)
             out.put(ep)

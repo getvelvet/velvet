@@ -262,13 +262,6 @@ async fn probe_source(state: &BrainState, source: &SourceRecord) -> Option<Arc<P
     // MP4 prints carry their video sample entry (`hvc1` vs `hev1`): a verified `hvc1`
     // HEVC MP4 may take the direct lane.
     let facts = SourceFacts::from_container(&report.facts, report.facts.video_sample_entry);
-    let audio_channels = report
-        .facts
-        .audio_tracks
-        .iter()
-        .find(|t| t.is_default)
-        .or_else(|| report.facts.audio_tracks.first())
-        .and_then(|t| t.channels);
     let keyframes_ms = if facts.container == crate::preflight::model::Container::Mkv
         && facts.cues == crate::preflight::CuesState::Present
     {
@@ -281,7 +274,7 @@ async fn probe_source(state: &BrainState, source: &SourceRecord) -> Option<Arc<P
     } else {
         None
     };
-    Some(state.watch.remember_probe(&source.source_id, ProbedSource { facts, audio_channels, keyframes_ms }))
+    Some(state.watch.remember_probe(&source.source_id, ProbedSource { facts, keyframes_ms }))
 }
 
 /// Plan the lane for a catch (sibling prints only from other remembered sources).
@@ -880,6 +873,10 @@ async fn start_catch(state: &Arc<BrainState>, principal: &Principal, record: &Pl
         None => LanePlan { lane: Lane::Handoff, truth: lanes::handoff_truth(&screen), print: String::new(), mime: None },
     };
     let playback_id = uuid::Uuid::new_v4().simple().to_string();
+    let source = match &probed {
+        Some(probe) => source.with_facts(&probe.facts),
+        None => source,
+    };
     let session = state
         .watch
         .create_session(NewSession {
@@ -908,7 +905,7 @@ async fn start_catch(state: &Arc<BrainState>, principal: &Principal, record: &Pl
             },
             owner_principal: principal.id.clone(),
             playback_id,
-            audio_channels: probed.as_ref().and_then(|p| p.audio_channels),
+            audio_channels: probed.as_ref().and_then(|p| p.facts.main_audio?.channels),
         })
         .ok()?;
     session.set_sync_peer(principal.peer);

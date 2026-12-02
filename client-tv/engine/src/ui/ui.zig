@@ -863,7 +863,7 @@ pub const VelvetUi = struct {
             const msg: []const u8 = if (app.tab == .history)
                 (if (waiting) "Gathering history…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else empty_history_msg)
             else if (ends_before_empty)
-                app.lights_out.emptyLabel()
+                app.lightsOutEmptyLabel()
             else
                 (if (waiting) "Gathering titles…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else "Nothing here yet");
             const sub: []const u8 = if (app.tab == .history)
@@ -1538,6 +1538,7 @@ pub const VelvetUi = struct {
             .instant_trailer => "Instant trailer previews",
             .auto_play_next => "Auto-play next episode",
             .skip_segments => "Skip intros & recaps",
+            .chapters => "Chapters",
             .match_frame_rate => "Match frame rate",
             .reduced_motion => "Reduced motion",
             .lights_out => "Lights out",
@@ -1566,6 +1567,7 @@ pub const VelvetUi = struct {
             .match_frame_rate => app.match_frame_rate,
             .instant_trailer => app.instant_trailer_enabled,
             .auto_play_next => app.auto_play_next_enabled,
+            .chapters => app.chapters_enabled,
             .reduced_motion => app.reduced_motion,
             .sub_speaker_sfx => app.speaker_sfx_styling,
             else => null,
@@ -1581,8 +1583,12 @@ pub const VelvetUi = struct {
             .audio_lang => app.audio_lang.label(),
             .nav_sound => app.nav_sound.label(),
             .seek_step => app.seek_step.label(),
-            .lights_out => app.lights_out.label(),
+            .lights_out => blk: {
+                var vbuf: [24]u8 = undefined;
+                break :blk self.dupeStr(app.lights_out.formatValue(&vbuf));
+            },
             .skip_segments => app.skip_segments_mode.label(),
+            .chapters => if (app.chapters_enabled) "On" else "Off",
             .sub_default => app.subtitle_default.label(),
             .sub_lang => app.subtitle_lang.label(),
             .sub_style => app.subtitle_style.label(),
@@ -2031,6 +2037,78 @@ pub const VelvetUi = struct {
         close();
     }
 
+    /// Rows the Lights Out ladder shows at once (a window centered on focus).
+    const LIGHTS_OUT_WINDOW: usize = 9;
+    const LIGHTS_OUT_ROW_H: f32 = 54.0;
+
+    /// Lights Out ladder: Off + 7:00 PM .. 2:00 AM every 15 minutes, shown as a 9-row window
+    /// centered on the focused (or active) rung. Whole hours read bold; quarter and half hours
+    /// sit back in Stone; each rung's second line names the lens it produces.
+    fn buildLightsOutLadder(self: *VelvetUi, app: *const core.AppState, opts_focused: bool) void {
+        const L = core.types.LightsOut;
+        var rungs: [L.LADDER_LEN]?u16 = undefined;
+        const n = L.ladder(&rungs);
+        const active = app.lights_out.index();
+        const center = if (opts_focused) @min(app.settings_option_idx, n - 1) else active;
+        const win = lightsOutWindow(center, n);
+        for (win.first..win.last) |i| {
+            const rung = L{ .mins = rungs[i] };
+            var vbuf: [24]u8 = undefined;
+            var lbuf: [40]u8 = undefined;
+            const label = self.dupeStr(rung.formatValue(&vbuf));
+            const lens = if (rung.isOff()) "No Ends Before lens tonight" else self.dupeStr(rung.formatLens(&lbuf));
+            const whole = if (rung.mins) |m| m % 60 == 0 else true;
+            // Rows at a clipped window edge fade so the ladder reads as continuing.
+            const edge = (i == win.first and win.first > 0) or (i + 1 == win.last and win.last < n);
+            self.lightsOutLadderRow(label, lens, whole, i == active, opts_focused and i == center, if (edge) 0.45 else 1.0);
+        }
+    }
+
+    pub const LadderWindow = struct { first: usize, last: usize };
+
+    /// The `LIGHTS_OUT_WINDOW` rows around `center`, clamped to `[0, n)`.
+    pub fn lightsOutWindow(center: usize, n: usize) LadderWindow {
+        if (n <= LIGHTS_OUT_WINDOW) return .{ .first = 0, .last = n };
+        const half = LIGHTS_OUT_WINDOW / 2;
+        const first = @min(center -| half, n - LIGHTS_OUT_WINDOW);
+        return .{ .first = first, .last = first + LIGHTS_OUT_WINDOW };
+    }
+
+    fn lightsOutLadderRow(self: *VelvetUi, label: []const u8, lens: []const u8, whole: bool, active: bool, focused: bool, k: f32) void {
+        const pad: u16 = @intFromFloat(SET_INSP_OUTSET);
+        open(.{
+            .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(LIGHTS_OUT_ROW_H) },
+                .padding = .{ .left = pad, .right = pad },
+                .childGap = 14,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .custom = .{ .customData = if (focused) self.lamp(10, 14, 0.065, 1.0) else null },
+        });
+        if (active) {
+            rect(8, 8, theme.fade(theme.COLOR_ACCENT, k), 4);
+        } else {
+            open(.{
+                .layout = .{ .sizing = fixed(8, 8) },
+                .cornerRadius = clay_wrap.cornerRadius(4),
+                .border = .{ .color = theme.withAlpha(theme.COLOR_PEWTER, 140.0 * k), .width = clay_wrap.borderAll(1) },
+            });
+            close();
+        }
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
+            .childGap = 0,
+            .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+        } });
+        const lbl_col = if (focused or active or whole) theme.COLOR_INK else theme.COLOR_STONE;
+        text(label, if (whole or focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(lbl_col, k), 28);
+        const fit_l = self.fitText(lens, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.SIZE_OPTICAL, SET_INSP_W - 80.0);
+        text(fit_l.s, theme.FONT_REGULAR, fit_l.size, theme.fade(if (focused) theme.COLOR_ACCENT else theme.COLOR_PEWTER, k), 24);
+        close();
+        close();
+    }
+
     fn settingsOptionItem(
         self: *VelvetUi,
         label: []const u8,
@@ -2255,6 +2333,18 @@ pub const VelvetUi = struct {
                 }
                 settingsInspectorFooter("Auto-skip runs only when chapters are marked in the file. Other timings always ask first.");
             },
+            .chapters => {
+                settingsInspectorHeader(
+                    "EPISODE FLOW",
+                    "Chapters",
+                    "Turning Chapters on adds chapter markers to the scrub bar, snaps seeking to chapter starts, and opens a Chapters list during playback.",
+                    false,
+                );
+                self.settingsSpecRow("Scrub markers & snapping", if (app.chapters_enabled) "On" else "Off", app.chapters_enabled, null);
+                self.settingsSpecRow("Chapters list", if (app.chapters_enabled) "In playback controls" else "Hidden", app.chapters_enabled, null);
+                self.settingsSpecRow("Intro & recap skipping", "Works independently", false, null);
+                settingsInspectorFooter("Only files with marked chapters show them. Skip intros & recaps and Up Next keep working either way.");
+            },
             .instant_trailer => {
                 settingsInspectorHeader(
                     "BROWSE STAGE",
@@ -2290,22 +2380,11 @@ pub const VelvetUi = struct {
                 settingsInspectorHeader(
                     "TONIGHT",
                     "Lights Out",
-                    "When your evening ends. The Ends Before lens in Movies › Lists keeps only films that finish ten minutes before it.",
+                    "When your evening ends. The Ends Before list keeps films that finish ten minutes before it.",
                     false,
                 );
-                const opts = [_]core.types.LightsOut{ .p1030, .p1100, .p1130, .midnight };
-                for (opts, 0..) |opt, oi| {
-                    self.settingsOptionItem(
-                        opt.label(),
-                        opt.lensLabel(),
-                        app.lights_out == opt,
-                        opts_focused and app.settings_option_idx == oi,
-                        null,
-                        50.0,
-                    );
-                    if (oi + 1 < opts.len) space(1, 4);
-                }
-                settingsInspectorFooter("The list holds still while you browse it, and refreshes when you step back to the strip.");
+                self.buildLightsOutLadder(app, opts_focused);
+                settingsInspectorFooter("Shared with your household through your Velvet Brain. Off hides Ends Before from Tonight.");
             },
             else => {},
         }
@@ -3217,50 +3296,17 @@ pub const VelvetUi = struct {
         const items = app.wallItems();
         const has_data = app.wall.data != null;
 
-        // Role (Champagne micro-caps) and name (Newsreader Display 72 → 44).
+        // Caption (Champagne micro-caps): `FROM DUNE: PART TWO`, or the role noun from Search.
         openAbs(PAD_X, 150, CONTENT_W, 30, 10, clay.CLAY_LEFT_TO_RIGHT, 0);
-        microCaps(self.upper(conn.role.noun()), theme.fade(theme.COLOR_ACCENT, a));
+        const origin_title = app.wallOriginTitle();
+        const caption = if (origin_title.len > 0)
+            self.fitText(self.fmt("FROM {s}", .{self.upper(origin_title)}), theme.tracked(theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, 0.12), theme.SIZE_MICRO_CAPS, theme.SIZE_MICRO_CAPS, CONTENT_W).s
+        else
+            self.upper(conn.role.noun());
+        microCaps(caption, theme.fade(theme.COLOR_ACCENT, a));
         close();
 
-        const siblings = app.wallSiblings();
-        var sib_w: f32 = 0.0;
-        const sib_gap: f32 = 36.0;
-        for (siblings, 0..) |*sib, i| {
-            if (i > 0) sib_w += sib_gap;
-            sib_w += self.measure(sib.name(), theme.FONT_SERIF, 30);
-        }
-        const name_max = @max(480.0, CONTENT_W - sib_w - 72.0);
-        const name_fit = self.fitText(conn.name(), theme.FONT_SERIF, theme.SIZE_HERO_SERIF, 44, name_max);
-        open(.{
-            .layout = .{
-                .sizing = fixed(CONTENT_W, 84),
-                .childGap = @intFromFloat(sib_gap),
-                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_BOTTOM },
-                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
-            },
-            .floating = rootFloat(PAD_X, 180, 10),
-        });
-        text(name_fit.s, theme.FONT_SERIF, name_fit.size, theme.fade(theme.COLOR_INK, a), 84);
-        growX();
-        // Sibling connections, right-aligned on the name's baseline, 30px Stone words.
-        const sib_focus = app.focus_zone == .wall_siblings;
-        for (siblings, 0..) |*sib, i| {
-            const focused = sib_focus and i == @min(app.wall.sibling_idx, siblings.len - 1);
-            open(.{ .layout = .{
-                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(48) },
-                .childGap = 4,
-                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
-            } });
-            text(sib.name(), theme.FONT_SERIF, 30, if (focused) theme.COLOR_ACCENT else theme.COLOR_STONE, 40);
-            open(.{
-                .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(2) } },
-                .backgroundColor = if (focused) theme.COLOR_ACCENT else theme.COLOR_TRANSPARENT,
-            });
-            close();
-            close();
-        }
-        close();
-
+        self.buildWallStrip(app);
         // Summary (or the focused film when the grid has focus).
         openAbs(PAD_X, 272, CONTENT_W, 34, 10, clay.CLAY_LEFT_TO_RIGHT, 12);
         const grid_focus = app.focus_zone == .wall_grid;
@@ -3331,12 +3377,66 @@ pub const VelvetUi = struct {
             close();
         }
 
-        const ok_label: []const u8 = if (app.focus_zone == .wall_siblings) "Show this wall" else if (items.len > 0) "Details" else "";
+        const ok_label: []const u8 = if (app.focus_zone == .wall_siblings)
+            (if (app.wall.strip_focus == app.wall.strip_active) "Titles" else "Show this wall")
+        else if (items.len > 0) "Details" else "";
         if (app.trailBackLabel()) |trail| {
             self.buildHintsEx("Back", trail, ok_label, "", 10);
         } else {
             self.buildHintsEx("Back", "Search", ok_label, "", 10);
         }
+    }
+
+    const WALL_STRIP_Y: f32 = 180.0;
+    const WALL_STRIP_H: f32 = 84.0;
+    const WALL_CHIP_GAP: f32 = 40.0;
+    const WALL_CHIP_PAD: f32 = 14.0;
+
+    /// The wall's strip (y=180..264): every connection of the originating film in Detail order,
+    /// one stable row. Role micro-caps over the serif-30 name; the wall on screen reads Ink with
+    /// a 2px Champagne underline, the rest Stone. Picking a chip never moves the chips.
+    fn buildWallStrip(self: *VelvetUi, app: *const core.AppState) void {
+        const strip = app.wallStrip();
+        if (strip.len == 0) return;
+        const n: f32 = @floatFromInt(strip.len);
+        const max_chip = (CONTENT_W - WALL_CHIP_GAP * (n - 1.0)) / n - WALL_CHIP_PAD * 2.0;
+        const strip_focused = app.focus_zone == .wall_siblings;
+        open(.{
+            .layout = .{
+                .sizing = fixed(CONTENT_W + WALL_CHIP_PAD * 2.0, WALL_STRIP_H),
+                .childGap = @intFromFloat(WALL_CHIP_GAP),
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .floating = rootFloat(PAD_X - WALL_CHIP_PAD, WALL_STRIP_Y, 10),
+        });
+        for (strip, 0..) |*c, i| {
+            const active = i == app.wall.strip_active;
+            const focused = strip_focused and i == @min(app.wall.strip_focus, strip.len - 1);
+            const name_fit = self.fitText(c.name(), theme.FONT_SERIF, 30, 30, max_chip);
+            const cap_font = theme.tracked(theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, 0.12);
+            const cap_fit = self.fitText(c.role.caption(), cap_font, theme.SIZE_MICRO_CAPS, theme.SIZE_MICRO_CAPS, max_chip);
+            const chip_w = @min(max_chip, @max(self.measure(name_fit.s, theme.FONT_SERIF, 30), self.measure(cap_fit.s, cap_font, theme.SIZE_MICRO_CAPS))) + WALL_CHIP_PAD * 2.0;
+            open(.{
+                .layout = .{
+                    .sizing = fixed(@ceil(chip_w), WALL_STRIP_H),
+                    .padding = .{ .left = @intFromFloat(WALL_CHIP_PAD), .right = @intFromFloat(WALL_CHIP_PAD), .top = 8, .bottom = 6 },
+                    .childGap = 4,
+                    .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+                },
+                .custom = .{ .customData = if (focused) self.lamp(12, 14, 0.065, 1.0) else null },
+            });
+            text(cap_fit.s, cap_font, theme.SIZE_MICRO_CAPS, if (active) theme.COLOR_ACCENT else theme.COLOR_PEWTER, 24);
+            text(name_fit.s, theme.FONT_SERIF, name_fit.size, if (active or focused) theme.COLOR_INK else theme.COLOR_STONE, 38);
+            // 2px Champagne underline: the wall on screen.
+            open(.{
+                .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(2) } },
+                .backgroundColor = if (active) theme.COLOR_ACCENT else theme.COLOR_TRANSPARENT,
+            });
+            close();
+            close();
+        }
+        close();
     }
 
     /// `11 films · 4 watched`.
@@ -3730,6 +3830,13 @@ pub const VelvetUi = struct {
             }
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(30) }, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
             text(kicker, theme.FONT_REGULAR, theme.SIZE_HINT, if (is_next or ep.inProgress()) theme.COLOR_ACCENT else theme.COLOR_STONE, 30);
+            if (ep.displayRating()) |r| {
+                open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(30) }, .padding = .{ .left = 10 }, .childGap = 8, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
+                dot(theme.COLOR_PEWTER, theme.SIZE_HINT);
+                self.icon(.star, @floatFromInt(theme.SIZE_HINT - 6), theme.N_STONE);
+                text(self.fmt("{d:.1}", .{r}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 30);
+                close();
+            }
             growX();
             if (watched) self.ring(26, 1.0, true, 0.90);
             close();
@@ -3752,6 +3859,12 @@ pub const VelvetUi = struct {
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(46) } }, .clip = .{ .horizontal = true, .vertical = true } });
             text(self.fitText(ep.title, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE, theme.SIZE_EPISODE_TITLE, 560).s, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE, if (watched) theme.COLOR_BODY else theme.COLOR_INK, 46);
             close();
+            if (ep.displayRating()) |r| {
+                open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(34) }, .childGap = 6, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER } } });
+                self.icon(.star, @floatFromInt(theme.SIZE_BUTTON - 6), theme.N_STONE);
+                text(self.fmt("{d:.1}", .{r}), theme.FONT_REGULAR, theme.SIZE_BUTTON, theme.COLOR_STONE, 34);
+                close();
+            }
             if (ep.runtime_mins) |m| text(self.fmt("{d} min", .{m}), theme.FONT_REGULAR, theme.SIZE_BUTTON, theme.COLOR_STONE, 34);
             if (watched) {
                 self.ring(30, 1.0, true, 0.85);
@@ -4425,6 +4538,8 @@ pub const VelvetUi = struct {
         // Progressive tap-skip badge above the left edge of the scrub row (never collides with centered captions)
         const show_skip = app.playback.skip_active or app.playback.skip_linger_secs > 0.0;
         var skip_badge_right: f32 = 0.0;
+        // Chapter Snap: a magnetized jump names its chapter on the badge (`+3m · Ch 4 · Title`).
+        const snap_chapter: ?usize = if (app.playback.skip_active) app.chapterSnapHot() else null;
         if (show_skip) {
             const skip_delta: i32 = if (app.playback.skip_active)
                 app.playback.pendingDeltaSecs(app.seek_step)
@@ -4438,7 +4553,14 @@ pub const VelvetUi = struct {
             if (pa > 0.02) {
                 var delta_buf: [24]u8 = undefined;
                 const delta_str = self.dupeStr(core.types.SeekStep.formatDelta(skip_delta, &delta_buf));
+                var snap_fit: ?Fitted = null;
+                if (snap_chapter) |ci| {
+                    var snap_buf: [96]u8 = undefined;
+                    const snap_label = self.dupeStr(app.chapterSnapLabel(ci, &snap_buf));
+                    if (snap_label.len > 0) snap_fit = self.fitText(snap_label, theme.FONT_REGULAR, theme.SIZE_BODY, theme.SIZE_BODY, 460.0);
+                }
                 skip_badge_right = PAD_X + self.measure(delta_str, theme.FONT_BOLD, theme.SIZE_BODY) + 36.0;
+                if (snap_fit) |sf| skip_badge_right += 10.0 + self.measure("·", theme.FONT_REGULAR, theme.SIZE_BODY) + 10.0 + self.measure(sf.s, theme.FONT_REGULAR, sf.size);
                 openAbs(PAD_X, 842, CONTENT_W, 46, 12, clay.CLAY_LEFT_TO_RIGHT, 22);
                 open(.{
                     .layout = .{
@@ -4465,13 +4587,18 @@ pub const VelvetUi = struct {
                     theme.fade(if (skip_delta != 0) theme.COLOR_ACCENT else theme.COLOR_STONE, pa),
                     30,
                 );
+                if (snap_fit) |sf| {
+                    text("·", theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_PEWTER, pa), 30);
+                    text(sf.s, theme.FONT_REGULAR, sf.size, theme.fade(theme.COLOR_INK, pa), 30);
+                }
                 close();
                 close();
             }
         }
 
-        // Chapter Snap pill: names the chapter under the (pending) thumb. Chaptered files only.
-        if (app.chaptersUsable()) {
+        // Chapter Snap pill: names the chapter under the (pending) thumb. Chaptered files only;
+        // a snapped jump already names it on the badge.
+        if (app.chaptersUsable() and snap_chapter == null) {
             self.buildChapterPill(app, pos_str, dur_str, skip_badge_right, a);
         }
 
@@ -4511,6 +4638,7 @@ pub const VelvetUi = struct {
                 .thin = false,
                 .skip_spans = skip_spans,
                 .ticks = chapter_ticks,
+                .hot_tick = app.chapterSnapHotFraction(),
             } } }) },
         });
         close();
@@ -5184,8 +5312,15 @@ pub const VelvetUi = struct {
                 text(self.fmt("E{d}", .{ep.episode}), theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, meta_col, 24);
                 if (is_playing_ep) {
                     text("·  Now playing", theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_BODY, a), 24);
-                } else if (ep.runtime_mins) |m| {
-                    text(self.fmt("·  {d}m", .{m}), theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_PEWTER, a), 24);
+                } else {
+                    if (ep.runtime_mins) |m| {
+                        text(self.fmt("·  {d}m", .{m}), theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_PEWTER, a), 24);
+                    }
+                    if (ep.displayRating()) |r| {
+                        text("·", theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_PEWTER, a), 24);
+                        self.icon(.star, @floatFromInt(theme.SIZE_MICRO_CAPS - 6), .{ theme.N_STONE[0], theme.N_STONE[1], theme.N_STONE[2], theme.N_STONE[3] * a });
+                        text(self.fmt("{d:.1}", .{r}), theme.FONT_REGULAR, theme.SIZE_MICRO_CAPS, theme.fade(theme.COLOR_PEWTER, a), 24);
+                    }
                 }
                 if (is_watched and !is_playing_ep) {
                     growX();
@@ -5584,40 +5719,43 @@ pub const VelvetUi = struct {
                 .subtitles_off => "SUBTITLES OFF",
                 .no_tracks => "NO TEXT TRACK",
             },
+            .picture => self.fmt("{s} : 1", .{aspectNumber(self, app.playback.video_aspect)}),
         };
         microCaps(status_tag, theme.fade(theme.COLOR_PEWTER, t));
         close();
         close();
 
-        // Underlined category tab bar: Subtitles · Audio · Style
+        // Underlined category tab bar: Subtitles · Audio · Style (· Picture for non-16:9 video)
         const tabs_focused = app.focus_zone == .playback_rail_tabs;
         openAbs(rail_x + 36.0, 112.0, inner_w, 48.0, 47, clay.CLAY_LEFT_TO_RIGHT, 34);
         inline for (0..core.types.PlaybackRailTab.count) |i| {
             const tab_kind: core.types.PlaybackRailTab = @enumFromInt(i);
-            const active = app.playback_rail.tab == tab_kind;
-            const focused = tabs_focused and active;
-            const fg = if (focused) theme.COLOR_ACCENT else if (active) theme.COLOR_INK else theme.COLOR_STONE;
-            open(.{ .layout = .{
-                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(48) },
-                .childGap = 8,
-                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
-            } });
-            text(
-                tab_kind.label(),
-                if (active) theme.FONT_BOLD else theme.FONT_REGULAR,
-                theme.SIZE_BUTTON,
-                theme.fade(fg, t),
-                32,
-            );
-            if (active) {
-                open(.{
-                    .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(3) } },
-                    .backgroundColor = theme.fade(if (tabs_focused) theme.COLOR_ACCENT else theme.COLOR_INK, t),
-                    .cornerRadius = clay_wrap.cornerRadius(2),
-                });
+            if (app.railTabAvailable(tab_kind)) {
+                const active = app.playback_rail.tab == tab_kind;
+                const focused = tabs_focused and active;
+                const fg = if (focused) theme.COLOR_ACCENT else if (active) theme.COLOR_INK else theme.COLOR_STONE;
+                open(.{ .layout = .{
+                    .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(48) },
+                    .childGap = 8,
+                    .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+                } });
+                text(
+                    tab_kind.label(),
+                    if (active) theme.FONT_BOLD else theme.FONT_REGULAR,
+                    theme.SIZE_BUTTON,
+                    theme.fade(fg, t),
+                    32,
+                );
+                if (active) {
+                    open(.{
+                        .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(3) } },
+                        .backgroundColor = theme.fade(if (tabs_focused) theme.COLOR_ACCENT else theme.COLOR_INK, t),
+                        .cornerRadius = clay_wrap.cornerRadius(2),
+                    });
+                    close();
+                }
                 close();
             }
-            close();
         }
         close();
 
@@ -5703,6 +5841,11 @@ pub const VelvetUi = struct {
                 };
                 text(live_note, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.fade(theme.COLOR_PEWTER, t), 24);
             },
+            .picture => {
+                microCaps("PICTURE", theme.fade(theme.COLOR_ACCENT, t));
+                growX();
+                text(if (app.playback.video_fit == .fill) "Zoomed to fill" else "Whole frame", theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.fade(theme.COLOR_PEWTER, t), 24);
+            },
         }
         close();
 
@@ -5728,6 +5871,7 @@ pub const VelvetUi = struct {
             .subtitles => self.buildRailSubtitlesList(app, inner_w, list_h, scroll_y, list_focused, t),
             .audio => self.buildRailAudioList(app, inner_w, list_h, scroll_y, list_focused, t),
             .style => self.buildRailStyleList(app, inner_w, list_focused, t),
+            .picture => self.buildRailPictureList(app, inner_w, list_focused, t),
         }
 
         close(); // PlaybackRailClip
@@ -5831,7 +5975,28 @@ pub const VelvetUi = struct {
                 break :blk if (app.playback.audio_tracks[idx].selected) "Close" else "Apply";
             },
             .style => "Cycle",
+            .picture => blk: {
+                const want: core.types.VideoFit = if (app.playback_rail.selected_idx == 1) .fill else .fit;
+                break :blk if (want == app.playback.video_fit) "Close" else "Apply";
+            },
         };
+    }
+
+    /// `2.39`, `1.85`, `1.33` (two decimals, the way aspect ratios are said aloud).
+    fn aspectNumber(self: *VelvetUi, aspect: f32) []const u8 {
+        if (!(aspect > 0.0)) return "—";
+        return self.fmt("{d:.2}", .{aspect});
+    }
+
+    /// Picture tab: Fit (the whole frame with bars) or Fill (zoomed, trimming the overhang).
+    fn buildRailPictureList(self: *VelvetUi, app: *const core.AppState, w: f32, list_focused: bool, t: f32) void {
+        const aspect = app.playback.video_aspect;
+        const fit_detail = self.fmt("Whole frame · {s}:1 with bars", .{aspectNumber(self, aspect)});
+        // Wider than 16:9 loses the sides when zoomed; narrower (4:3) loses top and bottom.
+        const fill_detail: []const u8 = if (aspect > 16.0 / 9.0) "Zoom to fill · trims the sides" else "Zoom to fill · trims top and bottom";
+        const fit = app.playback.video_fit;
+        self.railTrackRow(w, "Fit", fit_detail, "", fit == .fit, list_focused and app.playback_rail.selected_idx == 0, false, t);
+        self.railTrackRow(w, "Fill", fill_detail, "", fit == .fill, list_focused and app.playback_rail.selected_idx == 1, false, t);
     }
 
     fn buildRailSubtitlesList(

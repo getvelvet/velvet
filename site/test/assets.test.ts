@@ -78,12 +78,12 @@ test("stylesheet and script stay inside the brand and CSP rules", () => {
   assert.ok(!/\beval\(|new Function|innerHTML|document\.write/.test(js), "no script-injection sinks");
 });
 
-test("the wrangler config carries no secrets and keeps the D1 placeholder", () => {
+test("the wrangler config carries no secrets and has a valid D1 database id", () => {
   const toml = readFileSync(join(site, "wrangler.toml"), "utf8");
-  assert.match(toml, /database_id = "REPLACE_WITH_D1_DATABASE_ID"/);
+  assert.match(toml, /database_id = "(?:REPLACE_WITH_D1_DATABASE_ID|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"/);
   assert.match(toml, /compatibility_date = "2026-01-01"/);
   const vars = toml.slice(toml.indexOf("[vars]"));
-  for (const secret of ["GITHUB_APP_PRIVATE_KEY", "GITHUB_WEBHOOK_SECRET", "GITHUB_CLIENT_SECRET", "TURNSTILE_SECRET_KEY", "SESSION_SECRET", "IP_HASH_SALT"]) {
+  for (const secret of ["GITHUB_APP_PRIVATE_KEY", "GITHUB_WEBHOOK_SECRET", "GITHUB_CLIENT_SECRET", "GITHUB_OAUTH_CLIENT_SECRET", "TURNSTILE_SECRET_KEY", "SESSION_SECRET", "IP_HASH_SALT"]) {
     assert.ok(!new RegExp(`^\\s*${secret}\\s*=`, "m").test(vars), `${secret} must be a wrangler secret, not a var`);
   }
   assert.ok(!/BEGIN [A-Z ]*PRIVATE KEY/.test(toml));

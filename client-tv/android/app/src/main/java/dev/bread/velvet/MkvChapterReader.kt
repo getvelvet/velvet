@@ -94,6 +94,9 @@ object MkvChapterReader {
     private const val ID_EDITION_FLAG_ORDERED = 0x45DD
     private const val ID_CHAPTER_DISPLAY = 0x80
     private const val ID_CHAP_STRING = 0x85
+    private const val ID_CHAP_LANGUAGE = 0x437C
+    private const val ID_CHAP_LANGUAGE_IETF = 0x437D
+    private const val ID_CHAP_COUNTRY = 0x437E
 
     private const val UNKNOWN_SIZE = -1L
 
@@ -525,7 +528,7 @@ object MkvChapterReader {
         var hidden = false
         var enabled = true
         var hasSegmentUid = false
-        val titles = mutableListOf<String>()
+        val displays = mutableListOf<DisplayScan>()
         val children = mutableListOf<AtomScan>()
         while (r.pos < end) {
             val id = r.readId() ?: break
@@ -537,12 +540,12 @@ object MkvChapterReader {
                 ID_CHAPTER_FLAG_HIDDEN -> hidden = readBigEndianLong(data, r.pos, payloadEnd) == 1L
                 ID_CHAPTER_FLAG_ENABLED -> enabled = readBigEndianLong(data, r.pos, payloadEnd) != 0L
                 ID_CHAPTER_SEGMENT_UID -> hasSegmentUid = true
-                ID_CHAPTER_DISPLAY -> parseChapterDisplay(data, r.pos, payloadEnd, titles)
+                ID_CHAPTER_DISPLAY -> parseChapterDisplay(data, r.pos, payloadEnd)?.let { displays += it }
                 ID_CHAPTER_ATOM -> if (budget.remaining > 0) children += parseChapterAtom(data, r.pos, payloadEnd, budget)
             }
             r.pos = payloadEnd
         }
-        return AtomScan(startNs, endNs, hidden || !enabled || hasSegmentUid, titles, children)
+        return AtomScan(startNs, endNs, hidden || !enabled || hasSegmentUid, orderDisplayTitles(displays), children)
     }
 
     /**
@@ -595,19 +598,66 @@ object MkvChapterReader {
         }
     }
 
-    private fun parseChapterDisplay(data: ByteArray, start: Int, end: Int, titles: MutableList<String>) {
+    /** One `ChapterDisplay`: its string plus the languages it declares (empty = unspecified). */
+    internal data class DisplayScan(val title: String, val languages: List<String>)
+
+    /**
+     * `ChapLanguage` (ISO 639-2) and `ChapLanguageIETF` (BCP 47) may each repeat; when any IETF
+     * tag is present it wins over every legacy code, as the Matroska spec says. `ChapCountry`
+     * is read past but never decides anything.
+     */
+    private fun parseChapterDisplay(data: ByteArray, start: Int, end: Int): DisplayScan? {
         val r = EbmlReader(data, start, end)
+        var title: String? = null
+        val legacy = mutableListOf<String>()
+        val ietf = mutableListOf<String>()
         while (r.pos < end) {
             val id = r.readId() ?: break
             val size = r.readSize() ?: break
             if (size < 0) break
             val payloadEnd = minOf(end, (r.pos.toLong() + size).coerceAtMost(end.toLong()).toInt())
-            if (id == ID_CHAP_STRING && payloadEnd > r.pos) {
-                val title = String(data, r.pos, payloadEnd - r.pos, StandardCharsets.UTF_8).trim()
-                if (title.isNotEmpty()) titles += title
+            if (payloadEnd > r.pos) {
+                val text = { String(data, r.pos, payloadEnd - r.pos, StandardCharsets.UTF_8).trim().trimEnd('\u0000') }
+                when (id) {
+                    ID_CHAP_STRING -> if (title == null) text().takeIf { it.isNotEmpty() }?.let { title = it }
+                    ID_CHAP_LANGUAGE -> text().takeIf { it.isNotEmpty() }?.let { legacy += it }
+                    ID_CHAP_LANGUAGE_IETF -> text().takeIf { it.isNotEmpty() }?.let { ietf += it }
+                    ID_CHAP_COUNTRY -> Unit
+                }
             }
             r.pos = payloadEnd
         }
+        val t = title ?: return null
+        return DisplayScan(t, ietf.ifEmpty { legacy })
+    }
+
+    /**
+     * 0 explicit English (`eng`, `en`, `en-*`), 1 unspecified (the spec's implied `eng`),
+     * 2 undetermined / multiple / no content (`und`, `mul`, `zxx`), 3 any other language.
+     */
+    internal fun displayLanguageRank(languages: List<String>): Int {
+        if (languages.isEmpty()) return 1
+        return languages.minOf { raw ->
+            val tag = raw.trim().lowercase(Locale.ROOT).replace('_', '-')
+            val primary = tag.substringBefore('-')
+            when {
+                primary == "eng" || primary == "en" -> 0
+                primary == "und" || primary == "mul" || primary == "zxx" -> 2
+                else -> 3
+            }
+        }
+    }
+
+    /**
+     * The best display's title first (English, then unlabelled, then undetermined, then the
+     * file's own first), with every other language's title kept after it so credits and
+     * intro/recap matching still see all of them.
+     */
+    internal fun orderDisplayTitles(displays: List<DisplayScan>): List<String> {
+        val ordered = displays.withIndex()
+            .sortedWith(compareBy<IndexedValue<DisplayScan>> { displayLanguageRank(it.value.languages) }.thenBy { it.index })
+            .map { it.value.title }
+        return ordered.distinct()
     }
 
     private fun fetchRange(

@@ -575,6 +575,20 @@ impl RemoteHub {
         self.broadcast_where(message, |connection| connection.device_id.is_some());
     }
 
+    /// Household preferences changed: every screen hears it (TVs and phones
+    /// both show and use `Lights out`).
+    pub fn broadcast_household_prefs(&self, prefs: &velvet_proto::HouseholdPrefs) {
+        if self.connection_count() != 0 {
+            self.broadcast_raw(household_prefs_message(prefs));
+        }
+    }
+
+    /// Bring one (re)connecting screen up to date with the household's
+    /// preferences.
+    pub fn send_household_prefs(&self, connection_id: Uuid, prefs: &velvet_proto::HouseholdPrefs) {
+        self.send_to_connection(connection_id, household_prefs_message(prefs));
+    }
+
     fn broadcast_device_list(&self) {
         self.changed.notify_waiters();
         if self.connection_count() != 0 {
@@ -603,6 +617,16 @@ impl RemoteHub {
             self.evict(connection_id);
         }
     }
+}
+
+/// `{"type":"household_prefs","lights_out_mins":<num|null>,"rev":<u64>}`.
+pub(crate) fn household_prefs_message(prefs: &velvet_proto::HouseholdPrefs) -> String {
+    json!({
+        "type": "household_prefs",
+        "lights_out_mins": prefs.lights_out_mins,
+        "rev": prefs.rev,
+    })
+    .to_string()
 }
 
 impl HubInner {

@@ -30,7 +30,8 @@ object PlaybackInfoPayloads {
     /**
      * Engine chapters from the MKV reader's list (hidden/disabled atoms are already gone):
      * ascending by start, starts within [DEDUPE_WINDOW_SECS] of the previous kept start dropped,
-     * at most [MAX_CHAPTERS], each titled by the first entry of its display list (may be empty).
+     * at most [MAX_CHAPTERS], each titled by the first entry of its display list (the reader puts
+     * English first), with generic foreign labels normalized ([normalizeGenericChapterTitle]).
      */
     fun chapters(raw: List<MkvChapterReader.Chapter>): List<Chapter> {
         val sorted = raw
@@ -41,7 +42,7 @@ object PlaybackInfoPayloads {
         for (ch in sorted) {
             if (out.size >= MAX_CHAPTERS) break
             if (ch.startSecs - lastKept < DEDUPE_WINDOW_SECS) continue
-            out += Chapter(ch.startSecs, clampTitle(ch.titles.firstOrNull().orEmpty()))
+            out += Chapter(ch.startSecs, normalizeGenericChapterTitle(clampTitle(ch.titles.firstOrNull().orEmpty())))
             lastKept = ch.startSecs
         }
         return out
@@ -73,6 +74,34 @@ object PlaybackInfoPayloads {
             .put("print", shown ?: JSONObject.NULL)
             .put("print_verified", shown != null && printVerified)
             .toString()
+    }
+
+    /** "Capitolo 5", "Chapitre 05", "Kapitel 5", "Глава 5", "Ch. 04", "第5章" … */
+    private val GENERIC_CHAPTER = Regex(
+        "^(?:chapter|chap|ch|capitolo|cap|chapitre|kapitel|kap|kapitola|kapittel|cap[ií]tulo|hoofdstuk|" +
+            "rozdzia[łl]|глава|розділ|luku|fejezet|b[öo]l[üu]m|chương|κεφάλαιο|チャプター|챕터|章节|章節)" +
+            "[\\s.:#_-]*0*(\\d{1,4})$",
+        setOf(RegexOption.IGNORE_CASE),
+    )
+    private val CJK_ORDINAL_CHAPTER = Regex("^第\\s*0*(\\d{1,4})\\s*[章节節話话]$")
+
+    /** "00:05:00.000", "5:00", "01:02:03,250": a container's placeholder, not a name. */
+    private val TIMESTAMP_TITLE = Regex("^\\d{1,2}:\\d{2}(?::\\d{2})?(?:[.,]\\d{1,9})?$")
+
+    /**
+     * Muxers and rippers label chapters in the source's language ("Capitolo 5", "Kapitel 05")
+     * or with the chapter's own timestamp. Both carry no name, so the first becomes the English
+     * "Chapter N" the engine already treats as generic and the second becomes empty; real names
+     * pass through untouched.
+     */
+    fun normalizeGenericChapterTitle(raw: String): String {
+        val t = raw.trim()
+        if (t.isEmpty()) return ""
+        if (TIMESTAMP_TITLE.matches(t)) return ""
+        val n = (GENERIC_CHAPTER.matchEntire(t) ?: CJK_ORDINAL_CHAPTER.matchEntire(t))
+            ?.groupValues?.get(1)?.toIntOrNull()
+            ?: return raw
+        return "Chapter $n"
     }
 
     private fun millis(secs: Double): Double = (secs * 1000.0).roundToLong() / 1000.0

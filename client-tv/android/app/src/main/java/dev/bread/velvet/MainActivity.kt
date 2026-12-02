@@ -381,6 +381,9 @@ class MainActivity :
     private var lastDeviceStateAt = 0L
     private var engineOsdVisible = false
     private var lastPushedMediaKey = ""
+
+    /** Picture › Fit / Fill per film or series for this app run (`true` = Fill). */
+    private val videoFill = VideoFitMemory()
     private var lastPushedTracksJson = ""
     private var lastTrackCatalog: TrackCatalog.BuiltCatalog? = null
     private var externalSubGeneration = 0
@@ -651,6 +654,7 @@ class MainActivity :
             reducedMotion = prefs.getBoolean(PREF_REDUCED_MOTION, false),
             skipSegments = SkipSegmentsMode.fromWire(prefs.getString(PREF_SKIP_SEGMENTS, null)),
             matchFrameRate = prefs.getBoolean(PREF_MATCH_FRAME_RATE, false),
+            chaptersEnabled = prefs.getBoolean(PREF_CHAPTERS_ENABLED, false),
         )
     }
 
@@ -665,6 +669,7 @@ class MainActivity :
             .putBoolean(PREF_REDUCED_MOTION, settings.reducedMotion)
             .putString(PREF_SKIP_SEGMENTS, settings.skipSegments.wire)
             .putBoolean(PREF_MATCH_FRAME_RATE, settings.matchFrameRate)
+            .putBoolean(PREF_CHAPTERS_ENABLED, settings.chaptersEnabled)
         val audioOverride = settings.audioOutput.toOverrideWire()
         if (audioOverride == null) {
             editor.remove(PREF_AUDIO_OUTPUT)
@@ -681,12 +686,79 @@ class MainActivity :
         preferences().edit().putString(PREF_NAV_SOUND, sound.wire).apply()
     }
 
-    private fun loadLightsOut(): Int =
-        preferences().getInt(PREF_LIGHTS_OUT, EngineCommand.DEFAULT_LIGHTS_OUT_MINS)
-            .takeIf { it in EngineCommand.LIGHTS_OUT_PICKS } ?: EngineCommand.DEFAULT_LIGHTS_OUT_MINS
+    /** Local copy of the household's Lights out (`null` = Off). */
+    private fun loadLightsOut(): Int? =
+        HouseholdPrefsSync.decodeStored(preferences().getInt(PREF_LIGHTS_OUT, EngineCommand.DEFAULT_LIGHTS_OUT_MINS))
 
-    private fun saveLightsOut(mins: Int) {
-        preferences().edit().putInt(PREF_LIGHTS_OUT, mins).apply()
+    private fun saveLightsOut(mins: Int?) {
+        preferences().edit().putInt(PREF_LIGHTS_OUT, HouseholdPrefsSync.encodeStored(mins)).apply()
+    }
+
+    private fun loadLightsOutRev(): Long = preferences().getLong(PREF_LIGHTS_OUT_REV, 0L)
+
+    private fun saveLightsOutRev(rev: Long) {
+        preferences().edit().putLong(PREF_LIGHTS_OUT_REV, rev).apply()
+    }
+
+    /**
+     * A Brain value for Lights out (broadcast or reply). Applied only when it is not older than
+     * the last accepted one; the engine gets just the one key, so nothing else moves.
+     */
+    private fun adoptHouseholdLightsOut(mins: Int?, rev: Long, fromEvent: Boolean = false) {
+        if (fromEvent) {
+            if (preferences().getBoolean(PREF_LIGHTS_OUT_PENDING, false)) return
+            val unmigrated = rev == 0L &&
+                !preferences().getBoolean(PREF_LIGHTS_OUT_SYNCED, false) &&
+                loadLightsOut() != EngineCommand.DEFAULT_LIGHTS_OUT_MINS
+            if (unmigrated) return
+        }
+        if (!HouseholdPrefsSync.shouldAdopt(rev, loadLightsOutRev())) return
+        saveLightsOutRev(rev)
+        if (mins == loadLightsOut()) return
+        saveLightsOut(mins)
+        engine?.setSettingsJson(HouseholdPrefsSync.engineSettingsJson(mins))
+    }
+
+    /**
+     * The TV changed Lights out: keep it locally, then share it with the household. Until the
+     * Brain confirms, it stays pending, so a reconnect shares it instead of overwriting it.
+     */
+    private fun setLightsOutFromTv(mins: Int?) {
+        saveLightsOut(mins)
+        preferences().edit().putBoolean(PREF_LIGHTS_OUT_PENDING, true).apply()
+        postLocalLightsOut(mins, onlyIfDefault = false)
+    }
+
+    private fun postLocalLightsOut(mins: Int?, onlyIfDefault: Boolean) {
+        brain.postHouseholdPrefs(mins, onlyIfDefault = onlyIfDefault) { result ->
+            result.onSuccess {
+                // A newer TV choice since this post keeps its own pending flag.
+                if (loadLightsOut() == mins) preferences().edit().remove(PREF_LIGHTS_OUT_PENDING).apply()
+                adoptHouseholdLightsOut(it.lightsOutMins, it.rev)
+            }
+        }
+    }
+
+    /**
+     * On (re)connect: adopt the household's Lights out, or, when the Brain has never been told
+     * one and this TV has its own, share it without overwriting a choice that lands first.
+     */
+    private fun syncHouseholdPrefs() {
+        brain.getHouseholdPrefs { result ->
+            result.onSuccess { reply ->
+                preferences().edit().putBoolean(PREF_LIGHTS_OUT_SYNCED, true).apply()
+                val local = loadLightsOut()
+                val pending = preferences().getBoolean(PREF_LIGHTS_OUT_PENDING, false)
+                when (HouseholdPrefsSync.reconnectAction(reply, local, pending)) {
+                    HouseholdPrefsSync.ReconnectAction.SHARE_PENDING -> postLocalLightsOut(local, onlyIfDefault = false)
+                    HouseholdPrefsSync.ReconnectAction.MIGRATE -> postLocalLightsOut(local, onlyIfDefault = true)
+                    HouseholdPrefsSync.ReconnectAction.ADOPT -> {
+                        if (pending) preferences().edit().remove(PREF_LIGHTS_OUT_PENDING).apply()
+                        adoptHouseholdLightsOut(reply.lightsOutMins, reply.rev)
+                    }
+                }
+            }.onFailure { Log.d(TAG, "Household prefs unavailable: ${it.message}") }
+        }
     }
 
     private fun loadTrayHintUses(): Int =
@@ -723,9 +795,10 @@ class MainActivity :
             .put("auto_play_next", pb.autoPlayNext)
             .put("skip_segments", pb.skipSegments.wire)
             .put("match_frame_rate", pb.matchFrameRate)
+            .put("chapters_enabled", pb.chaptersEnabled)
             .put("reduced_motion", pb.reducedMotion)
             .put("tray_hint_uses", loadTrayHintUses())
-            .put("lights_out_mins", loadLightsOut())
+            .put("lights_out_mins", loadLightsOut() ?: JSONObject.NULL)
             .put("sub_default", sub.defaultMode.wire)
             .put("sub_lang", sub.language.wire)
             .put("sub_style", sub.style.wire)
@@ -1168,6 +1241,8 @@ class MainActivity :
         stopEverything()
         brainUrl = next
         // Nothing from the old brain may survive into the new one.
+        saveLightsOutRev(0L)
+        preferences().edit().remove(PREF_LIGHTS_OUT_SYNCED).apply()
         homeText = null
         home = null
         searchResults = null
@@ -1798,6 +1873,7 @@ class MainActivity :
                     reducedMotion = command.reducedMotion,
                     skipSegments = command.skipSegments,
                     matchFrameRate = command.matchFrameRate ?: matchFrameRate,
+                    chaptersEnabled = command.chaptersEnabled ?: loadPlaybackSettings().chaptersEnabled,
                 ),
             )
             is EngineCommand.LoadPlaybackSeason -> loadPlaybackSeason(command)
@@ -1852,10 +1928,8 @@ class MainActivity :
             is EngineCommand.RestoreHistory -> restoreHistory(command)
             is EngineCommand.LoadConnections -> loadConnections(command.mediaId)
             is EngineCommand.OpenConnection -> openConnection(command)
-            is EngineCommand.SetLightsOut -> {
-                saveLightsOut(command.mins)
-                syncSettingsToEngine()
-            }
+            is EngineCommand.SetLightsOut -> setLightsOutFromTv(command.mins)
+            is EngineCommand.SetVideoFit -> setVideoFitFromTv(command.fill)
             EngineCommand.StopPlayback -> stopEverything()
             EngineCommand.Exit -> moveTaskToBack(true)
         }
@@ -1907,7 +1981,9 @@ class MainActivity :
         val defaultCaptions = CaptionSettings()
         saveNavSound(NavSound.DEFAULT)
         saveTrayHintUses(0)
-        preferences().edit().remove(PREF_LIGHTS_OUT).apply()
+        preferences().edit().remove(PREF_LIGHTS_OUT).remove(PREF_LIGHTS_OUT_PENDING).apply()
+        // Lights out is the household's: a TV reset takes the shared value back, not 11 PM.
+        syncHouseholdPrefs()
         saveCaptionSettings(defaultCaptions)
         subtitles.setSettings(defaultCaptions)
         subtitles.setSafeRect(CaptionSafeRect.restingFor(defaultCaptions.position), animate = false)
@@ -2052,6 +2128,7 @@ class MainActivity :
     override fun onRemoteConnected() {
         lastDeviceStateKey = ""
         syncPlayback()
+        syncHouseholdPrefs()
     }
 
     override fun onRemoteCommand(command: RemoteCommand) {
@@ -2063,6 +2140,10 @@ class MainActivity :
                 playMedia(
                     command.mediaId, command.season, command.episode, command.streamId,
                     seasonIsSpine = MediaIds.namesSpinePart(command.mediaId, command.season),
+                    // The phone either picked an exact start (Resume / Start over) or quick-played
+                    // from a card without asking; either way the TV must not raise its own Resume
+                    // modal, which strands someone holding only the phone. Quick-play auto-resumes.
+                    resumeConfirmed = command.startSecs == null,
                     startAtOverride = command.startSecs,
                 )
             is RemoteCommand.SearchText -> search(command.query)
@@ -2070,6 +2151,7 @@ class MainActivity :
             is RemoteCommand.HistoryRemoved -> handleExternalHistoryRemoved(command.mediaId)
             is RemoteCommand.PlayheadMoved -> onPlayheadMoved(command)
             is RemoteCommand.ProgressUpdated -> onProgressBroadcast(command.progress)
+            is RemoteCommand.HouseholdPrefs -> adoptHouseholdLightsOut(command.lightsOutMins, command.rev, fromEvent = true)
             is RemoteCommand.Control -> {
                 touchOsd()
                 when (command.action) {
@@ -3445,9 +3527,34 @@ class MainActivity :
             probeMovieChapters(session.url)
         }
         lastPushedMediaKey = ""
+        playback.setVideoFill(videoFill.isFill(session.context?.mediaId))
+        pushVideoGeometry()
         pushPlaybackTracks(playback.currentTrackCatalog())
         syncPlayback()
         return true
+    }
+
+    /** Projectionist Rail › Picture: apply now and remember it for this film / series. */
+    private fun setVideoFitFromTv(fill: Boolean) {
+        if (playback.mode != VelvetPlaybackController.Mode.MEDIA) return
+        videoFill.remember(playback.session?.context?.mediaId, fill)
+        playback.setVideoFill(fill)
+        pushVideoGeometry()
+    }
+
+    /** The playing feature's aspect and the Fit / Fill actually applied, for the Picture tab. */
+    private fun pushVideoGeometry() {
+        val media = playback.mode == VelvetPlaybackController.Mode.MEDIA
+        engine?.setVideoGeometryJson(
+            VideoFitMemory.geometryJson(
+                aspect = if (media) playback.videoAspect else 0f,
+                fill = media && playback.isVideoFilled,
+            ),
+        )
+    }
+
+    override fun onVideoAspect(aspect: Float) {
+        main.post { pushVideoGeometry() }
     }
 
     /**
@@ -4491,6 +4598,8 @@ class MainActivity :
         firstFrameRendered: Boolean,
     ) {
         session.lease?.release(brain::releasePlaybackLease)
+        // The engine drops its geometry when playback stops; keep the sticky copy in step.
+        engine?.setVideoGeometryJson(VideoFitMemory.geometryJson(aspect = 0f, fill = false))
         forgetSources()
         sourcePickerOpen = false
         pickerMayBeOpen = false
@@ -5005,8 +5114,12 @@ class MainActivity :
         private const val PREF_REDUCED_MOTION = "reduced_motion"
         private const val PREF_SKIP_SEGMENTS = "skip_segments"
         private const val PREF_MATCH_FRAME_RATE = "match_frame_rate"
+        private const val PREF_CHAPTERS_ENABLED = "chapters_enabled"
         private const val PREF_NAV_SOUND = "nav_sound"
         private const val PREF_LIGHTS_OUT = "lights_out_mins"
+        private const val PREF_LIGHTS_OUT_REV = "lights_out_rev"
+        private const val PREF_LIGHTS_OUT_PENDING = "lights_out_pending"
+        private const val PREF_LIGHTS_OUT_SYNCED = "lights_out_synced"
         private const val PREF_TRAY_HINT_USES = "tray_hint_uses"
         private const val TRAY_HINT_RETIRE_USES = 2
 

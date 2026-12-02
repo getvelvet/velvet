@@ -530,6 +530,7 @@
       lastMessageAt = performance.now();
       setLinkState("live");
       if (!setupStatus && !setupUnsupported) loadSetupStatus({ silent: true });
+      loadHousehold();
       render();
     });
 
@@ -678,6 +679,11 @@
     if (!event || typeof event !== "object") return;
     if (event.type === "playhead_moved") {
       onPlayheadMoved(event);
+      return;
+    }
+    if (event.type === "household_prefs") {
+      // The TV or another phone changed lights out; an older event never undoes a newer choice.
+      applyHousehold(householdPrefsFrom(event), { fromEvent: true });
       return;
     }
     if (event.type === "playback_failed" && event.device_id === activeDevice()?.id) {
@@ -1524,6 +1530,24 @@
   const cleanString = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
   const positiveInt = (value) => (Number.isInteger(value) && value > 0 ? value : null);
 
+  /**
+   * A `WatchProgress` (position_secs, duration_secs, percent, watched) in the phone's shape.
+   * Duration falls back to the runtime, so a percent alone can still estimate a playhead.
+   */
+  function progressFrom(progress, runtimeMins = null) {
+    const p = progress && typeof progress === "object" ? progress : null;
+    const runtime = positiveInt(runtimeMins);
+    return {
+      progressSecs: p && Number.isFinite(p.position_secs) && p.position_secs > 0 ? p.position_secs : null,
+      progressPct: p && Number.isFinite(p.percent) ? Math.min(100, Math.max(0, p.percent)) : null,
+      durationSecs: p && Number.isFinite(p.duration_secs) && p.duration_secs > 0 ? p.duration_secs : runtime ? runtime * 60 : null,
+      watched: p?.watched === true,
+    };
+  }
+
+  /** An episode's own score; a zero (or a stray 0.0x) is "no votes yet", never a rating. */
+  const episodeRating = (value) => (Number.isFinite(value) && value > 0.05 && value <= 10 ? value : null);
+
   /** Normalizes a MediaItem, FeedPage item or ThrowMediaSummary into the phone's title shape. */
   function titleFromItem(item) {
     if (!item || typeof item !== "object") return null;
@@ -1531,6 +1555,7 @@
     if (!mediaId || mediaId.length > 256) return null;
     const kind = Object.hasOwn(KIND_LABEL, item.kind) ? item.kind : "movie";
     const progress = item.progress && typeof item.progress === "object" ? item.progress : null;
+    const resume = progressFrom(progress, item.runtime_mins);
     return {
       mediaId,
       kind,
@@ -1545,7 +1570,10 @@
       workId: positiveInt(item.work_id),
       ids: item.ids && typeof item.ids === "object" ? item.ids : null,
       genres: Array.isArray(item.genres) ? item.genres.filter((g) => typeof g === "string").slice(0, 3) : [],
-      progressPct: progress && Number.isFinite(progress.percent) ? Math.min(100, Math.max(0, progress.percent)) : null,
+      progressPct: resume.progressPct,
+      progressSecs: resume.progressSecs,
+      progressDurationSecs: resume.durationSecs,
+      watched: resume.watched,
       progressSeason: progress ? positiveInt(progress.season) : null,
       progressEpisode: progress ? positiveInt(progress.episode) : null,
     };
@@ -1622,10 +1650,12 @@
     produced_by: { caption: "STUDIO", noun: "Studio" },
     in_collection: { caption: "PART OF", noun: "Collection" },
     shot_by: { caption: "SHOT BY", noun: "Cinematographer" },
+    // A `work` node is a title: its wall is what the brain finds like it.
+    similar_to: { caption: "MORE LIKE", noun: "Similar", heading: (name) => `More like ${name}`, gridLabel: (name) => `Titles similar to ${name}` },
   };
-  const CONNECTION_KINDS = new Set(["person", "studio", "collection"]);
+  const CONNECTION_KINDS = new Set(["person", "studio", "collection", "work"]);
   const MIN_CONNECTION_TITLES = 2; // mirrors velvet_proto::MIN_CONNECTION_TITLES
-  const MAX_CONNECTIONS = 4;
+  const MAX_CONNECTIONS = 5;
   const MAX_SEARCH_HOPS = 3;
 
   /** A crew, studio or collection node from a WorkConnection or EntityHop, or null. */
@@ -1649,7 +1679,7 @@
 
   const sameConnection = (a, b) => Boolean(a && b && a.role === b.role && a.kind === b.kind && a.id === b.id);
 
-  /** Title Detail chips: the brain's fixed order, at most four, never one with fewer than two titles. */
+  /** Title Detail chips: the brain's fixed order, at most five, never one with fewer than two titles. */
   function connectionChips(list) {
     const chips = [];
     for (const conn of (Array.isArray(list) ? list : []).map(connectionFrom)) {
@@ -1674,20 +1704,133 @@
   const TONIGHT_ENDS_BEFORE = "tonight:ends_before:movies";
   const TONIGHT_UNDER_95 = "tonight:under95:movies";
   const TONIGHT_MINISERIES = "tonight:miniseries:tv";
-  const LIGHTS_OUT_KEY = "velvet.lightsOut";
-  // Mirrors velvet_proto::LIGHTS_OUT_PICKS / DEFAULT_LIGHTS_OUT_MINS.
-  const LIGHTS_OUT_PICKS = [
-    { mins: 22 * 60 + 30, chip: "10:30", phrase: "10:30" },
-    { mins: 23 * 60, chip: "11:00", phrase: "11" },
-    { mins: 23 * 60 + 30, chip: "11:30", phrase: "11:30" },
-    { mins: 24 * 60, chip: "Midnight", phrase: "midnight" },
-  ];
+  const LIGHTS_OUT_CUSTOM = "lights:custom";
+  const LIGHTS_OUT_KEY = "velvet.lightsOut"; // offline cache of the brain's household pref: minutes, or "off"
+  const LIGHTS_OUT_SYNCED_KEY = "velvet.lightsOut.synced";
+  const HOUSEHOLD_PREFS_PATH = "/api/v1/household/prefs";
+  // Lights out lives between 5 PM and 4 AM, in minutes after midnight (Midnight is 0).
+  const LIGHTS_OUT_FROM_MINS = 17 * 60;
+  const LIGHTS_OUT_TO_MINS = 4 * 60;
+  const LIGHTS_OUT_PRESETS = [21 * 60, 22 * 60, 22 * 60 + 30, 23 * 60, 23 * 60 + 30, 0];
   const DEFAULT_LIGHTS_OUT = 23 * 60;
+  const LIGHTS_OUT_ERROR = "Pick a time between 5 PM and 4 AM";
   const LIGHTS_OUT_MARGIN_MINS = 10;
   const ENDS_BEFORE_BUCKET_MINS = 5;
 
-  function lightsOutPick(mins) {
-    return LIGHTS_OUT_PICKS.find((p) => p.mins === mins) || LIGHTS_OUT_PICKS.find((p) => p.mins === DEFAULT_LIGHTS_OUT);
+  const inLightsOutWindow = (m) => Number.isInteger(m) && m >= 0 && m < 1440 && (m >= LIGHTS_OUT_FROM_MINS || m <= LIGHTS_OUT_TO_MINS);
+
+  /** A lights-out value as the phone keeps it: null (Off), minutes in the window, or undefined when it is neither. */
+  function lightsOutMinsFrom(value) {
+    if (value === null) return null;
+    if (!Number.isInteger(value)) return undefined;
+    const mins = value === 1440 ? 0 : value;
+    return inLightsOutWindow(mins) ? mins : undefined;
+  }
+
+  /** Evening order: 5 PM first, the small hours last. */
+  const eveningOrder = (m) => (m <= LIGHTS_OUT_TO_MINS ? m + 1440 : m);
+
+  /** "10:30 PM", or "Midnight" at 0 (the chip's own word). */
+  const lightsOutLabel = (mins) => (mins === 0 ? "Midnight" : formatClockMins(mins));
+
+  /** The phrase inside "Nothing ends before … tonight": "11", "10:30", "midnight". */
+  function lightsOutPhrase(mins) {
+    if (mins === 0) return "midnight";
+    if (!Number.isInteger(mins)) return "lights out";
+    const h12 = Math.floor(mins / 60) % 12 || 12;
+    return mins % 60 ? `${h12}:${String(mins % 60).padStart(2, "0")}` : String(h12);
+  }
+
+  /** The household's Lights Out, shared with the TV through the brain; localStorage is only its offline cache. */
+  const household = { lightsOut: readLightsOutCache(), rev: 0, pending: false, gen: 0 };
+
+  function readLightsOutCache() {
+    const raw = readPreference(LIGHTS_OUT_KEY);
+    if (raw === null || raw === "") return DEFAULT_LIGHTS_OUT;
+    if (raw === "off") return null;
+    return lightsOutMinsFrom(Number(raw)) ?? DEFAULT_LIGHTS_OUT;
+  }
+
+  function writeLightsOutCache(mins) {
+    writePreference(LIGHTS_OUT_KEY, mins === null ? "off" : String(mins));
+  }
+
+  const savedLightsOut = () => household.lightsOut;
+
+  /** `{ lightsOut, rev }` from a household prefs reply or `household_prefs` event, or null when it carries no usable pref. */
+  function householdPrefsFrom(raw) {
+    if (!raw || typeof raw !== "object" || raw.lights_out_mins === undefined) return null;
+    const lightsOut = lightsOutMinsFrom(raw.lights_out_mins);
+    if (lightsOut === undefined) return null;
+    return { lightsOut, rev: Number.isInteger(raw.rev) && raw.rev >= 0 ? raw.rev : null };
+  }
+
+  /** Adopts the brain's pref unless it is older than what we already hold; true when the value changed. */
+  function applyHousehold(prefs, { fromEvent = false } = {}) {
+    if (!prefs) return false;
+    if (fromEvent) {
+      if (household.pending) return false;
+      const local = readLightsOutCache();
+      const unmigrated = prefs.rev === 0 && readPreference(LIGHTS_OUT_SYNCED_KEY) === null && readPreference(LIGHTS_OUT_KEY) !== null && local !== DEFAULT_LIGHTS_OUT;
+      if (unmigrated) return false;
+    }
+    if (prefs.rev !== null && prefs.rev < household.rev) return false;
+    if (prefs.rev !== null) household.rev = prefs.rev;
+    writeLightsOutCache(prefs.lightsOut);
+    if (prefs.lightsOut === household.lightsOut) return false;
+    household.lightsOut = prefs.lightsOut;
+    refreshLightsOutShelves();
+    return true;
+  }
+
+  /** One user choice: shown and cached now, then told to the brain (retried on the next connect if it can't be). */
+  function commitLightsOut(mins) {
+    household.lightsOut = mins;
+    household.pending = true;
+    writeLightsOutCache(mins);
+    return pushLightsOut();
+  }
+
+  async function pushLightsOut() {
+    const mins = household.lightsOut;
+    try {
+      const res = await apiJson(HOUSEHOLD_PREFS_PATH, { method: "POST", body: { lights_out_mins: mins }, includeSetupToken: false, timeoutMs: 12000 });
+      // A newer choice is already on its way; this reply is about an old one.
+      if (household.lightsOut !== mins) return;
+      household.pending = false;
+      applyHousehold(householdPrefsFrom(res));
+    } catch { /* offline: the cache holds it and the next connect resends */ }
+  }
+
+  /** On connect: adopt the household's pref, or hand the brain this phone's older choice once. */
+  async function loadHousehold() {
+    const gen = ++household.gen;
+    try {
+      const res = await getJson(HOUSEHOLD_PREFS_PATH);
+      if (gen !== household.gen) return;
+      const prefs = householdPrefsFrom(res);
+      if (!prefs) return;
+      if (household.pending) {
+        await pushLightsOut();
+        return;
+      }
+      const local = readLightsOutCache();
+      const hadChoice = readPreference(LIGHTS_OUT_KEY) !== null && local !== DEFAULT_LIGHTS_OUT;
+      const migrate = res.is_default === true && hadChoice && readPreference(LIGHTS_OUT_SYNCED_KEY) === null;
+      writePreference(LIGHTS_OUT_SYNCED_KEY, "1");
+      if (!migrate) {
+        applyHousehold(prefs);
+        return;
+      }
+      const posted = await apiJson(HOUSEHOLD_PREFS_PATH, {
+        method: "POST",
+        body: { lights_out_mins: local, only_if_default: true },
+        includeSetupToken: false,
+        timeoutMs: 12000,
+      });
+      if (gen !== household.gen) return;
+      applyHousehold(householdPrefsFrom(posted) || { lightsOut: local, rev: prefs.rev });
+    } catch { /* the cache stands in until the brain answers */ }
   }
 
   /**
@@ -1705,6 +1848,7 @@
 
   /** The Ends Before feed for one pick, or null when nothing could finish tonight. */
   function tonightFeedFor(lightsOutMins, nowMins) {
+    if (lightsOutMins === null) return null; // Off: no Ends Before at all
     const budget = endsBeforeBudget(nowMins, lightsOutMins);
     return budget === null ? null : `tonight:fits:movies:${budget}`;
   }
@@ -1744,12 +1888,16 @@
     const season = u16(target?.season);
     const episode = u16(target?.episode);
     const pair = season !== null && episode !== null && episode > 0;
-    return {
+    const fields = {
       media_id: typeof target?.mediaId === "string" ? target.mediaId : "",
       season: pair ? season : null,
       episode: pair ? episode : null,
       stream_id: cleanString(target?.streamId),
     };
+    // An explicit start (the viewer chose Resume or Start from beginning on the phone) means
+    // the TV plays from there and never asks again. Absent, the TV keeps its own bookmark.
+    if (Number.isFinite(target?.startSecs) && target.startSecs >= 0) fields.start_secs = Math.round(target.startSecs * 1000) / 1000;
+    return fields;
   }
 
   function tvName() {
@@ -1801,7 +1949,7 @@
     }
     syncNoTv();
     // Prints are ranked for one TV; re-rank for the new one.
-    if ($("title-sheet").open) updatePrintsTarget();
+    if ($("title-sheet").open || $("prints-sheet").open) updatePrintsTarget();
   }
 
   const NO_TV_HINT = "No TV connected. Open Velvet on a TV, then play.";
@@ -1830,7 +1978,7 @@
     cancelReturnToRemote();
     returnTimer = setTimeout(() => {
       returnTimer = 0;
-      for (const id of ["connection-sheet", "title-sheet", "search-sheet"]) {
+      for (const id of ["connection-sheet", "resume-sheet", "prints-sheet", "title-sheet", "search-sheet"]) {
         const dialog = $(id);
         if (dialog.open) dialog.close();
       }
@@ -2291,7 +2439,7 @@
       });
       const more = element("button", "btn-secondary throw-more");
       more.type = "button";
-      more.append(svgIcon("i-layers"), element("span", "", title.kind === "movie" ? "Details and prints" : "Pick episode or print"));
+      more.append(svgIcon("i-sources"), element("span", "", title.kind === "movie" ? "Details and sources" : "Pick episode or source"));
       more.addEventListener("click", () => {
         haptic();
         openTitle(title, { season: view.season, episode: view.episode });
@@ -2444,8 +2592,9 @@
       runtime: positiveInt(ep.runtime_mins),
       airDate: cleanString(ep.air_date),
       aired: !ep.air_date || ep.air_date <= new Date().toISOString().slice(0, 10),
-      progressPct: Number.isFinite(ep.progress?.percent) ? ep.progress.percent : null,
-      watched: ep.progress?.watched === true,
+      rating: episodeRating(ep.rating),
+      hasProgress: Boolean(ep.progress && typeof ep.progress === "object"),
+      ...progressFrom(ep.progress, ep.runtime_mins),
       target: { mediaId, season: ep.season, episode: ep.episode, kind: "series" },
     };
   }
@@ -2463,8 +2612,9 @@
       runtime: positiveInt(unit.runtime_mins),
       airDate: cleanString(unit.air_date),
       aired: unit.is_aired !== false,
-      progressPct: Number.isFinite(unit.progress?.percent) ? unit.progress.percent : null,
-      watched: unit.progress?.watched === true,
+      rating: episodeRating(unit.rating),
+      hasProgress: Boolean(unit.progress && typeof unit.progress === "object"),
+      ...progressFrom(unit.progress, unit.runtime_mins),
       // Native works play by their own media id with the work-relative unit,
       // exactly as the TV's own detail does (season 1, or none for a film).
       target: movie
@@ -2542,6 +2692,10 @@
       genres: fresh.genres.length ? fresh.genres : base.genres,
       ids: fresh.ids || base.ids,
       workId: base.workId || fresh.workId,
+      // The detail fetch is the authority on the bookmark, including "none any more".
+      ...(Object.hasOwn(item, "progress")
+        ? { progressPct: fresh.progressPct, progressSecs: fresh.progressSecs, progressDurationSecs: fresh.progressDurationSecs, watched: fresh.watched }
+        : {}),
     };
   }
 
@@ -2549,7 +2703,8 @@
     if (!title) return;
     detail.abort?.abort();
     detail.seasonAbort?.abort();
-    $("title-prints").open = false;
+    if ($("resume-sheet").open) $("resume-sheet").close();
+    if ($("prints-sheet").open) $("prints-sheet").close();
     invalidatePrints();
     clearSent($("title-play"));
     const abort = new AbortController();
@@ -2605,17 +2760,23 @@
     const row = $("title-connections");
     row.hidden = chips.length === 0;
     row.replaceChildren(...chips.map((conn) => connectionChip(conn, () => {
-      openConnection(conn, { siblings: chips, origin: detail.title });
+      openConnection(conn, { strip: chips, origin: detail.title });
     })));
   }
 
   /** Role in Pewter micro-caps over the name in Newsreader, like the TV strip. */
-  function connectionChip(conn, onOpen) {
+  function connectionChip(conn, onOpen, { tab = false } = {}) {
     const chip = element("button", "conn-chip");
     chip.type = "button";
-    chip.setAttribute("aria-haspopup", "dialog");
     chip.append(element("span", "conn-role", conn.caption), element("span", "conn-name", conn.name));
-    chip.setAttribute("aria-label", `${conn.caption.toLowerCase().replace(/^./, (c) => c.toUpperCase())} ${conn.name}. See all titles`);
+    const label = `${conn.caption.toLowerCase().replace(/^./, (c) => c.toUpperCase())} ${conn.name}`;
+    if (tab) {
+      chip.setAttribute("role", "tab");
+      chip.setAttribute("aria-label", label);
+    } else {
+      chip.setAttribute("aria-haspopup", "dialog");
+      chip.setAttribute("aria-label", `${label}. See all titles`);
+    }
     chip.addEventListener("click", () => {
       haptic();
       onOpen();
@@ -2697,7 +2858,7 @@
     if (detail.hint.episode === null && Number.isInteger(nextUp?.season) && Number.isInteger(nextUp?.episode)) {
       const tag = formatEpisodeTag(nextUp.season, nextUp.episode);
       setPlayCta(
-        { mediaId: detail.title.mediaId, season: nextUp.season, episode: nextUp.episode, kind: "series" },
+        { mediaId: detail.title.mediaId, season: nextUp.season, episode: nextUp.episode, kind: "series", progress: nextUpProgress(nextUp) },
         { prefix: nextUp.is_resume ? "Resume" : "Play", suffix: ` · ${tag}` },
       );
     }
@@ -2723,8 +2884,8 @@
       const film = nextPart.kind === "movie";
       setPlayCta(
         film
-          ? { mediaId: nextPart.mediaId, season: null, episode: null, kind: "movie", workId: nextPart.workId, title: nextPart.title, year: nextPart.year }
-          : { mediaId: nextPart.mediaId, season: 1, episode: next.unit, kind: "anime", workId: nextPart.workId, unit: next.unit },
+          ? { mediaId: nextPart.mediaId, season: null, episode: null, kind: "movie", workId: nextPart.workId, title: nextPart.title, year: nextPart.year, progress: nextUpProgress(next) }
+          : { mediaId: nextPart.mediaId, season: 1, episode: next.unit, kind: "anime", workId: nextPart.workId, unit: next.unit, progress: nextUpProgress(next) },
         { prefix: next.is_resume ? "Resume" : "Play", suffix: film ? "" : ` · ${partEpisodeTag(nextPart, next.unit)}` },
       );
     }
@@ -2852,6 +3013,114 @@
     }
   }
 
+  /** `★ 8.6` for an episode with its own score; nothing when it has none. */
+  const episodeScore = (ep) => (Number.isFinite(ep?.rating) ? `★\u00A0${ep.rating.toFixed(1)}` : null);
+
+  /** A `NextUpEpisode` / `WorkNextUp` bookmark: the brain already decided whether it resumes. */
+  function nextUpProgress(next) {
+    const secs = next?.is_resume === true && Number.isFinite(next.resume_secs) && next.resume_secs > 0 ? next.resume_secs : null;
+    return { progressSecs: secs, progressPct: null, durationSecs: null, watched: false };
+  }
+
+  /**
+   * Resumable: not finished, and either a real playhead (15 s or more) or a percent that is
+   * neither a stray first second nor the credits.
+   */
+  function isResumableProgress({ watched, progressSecs, progressPct } = {}) {
+    if (watched) return false;
+    return (Number.isFinite(progressSecs) && progressSecs >= 15) || (Number.isFinite(progressPct) && progressPct > 1 && progressPct < 98);
+  }
+
+  const sameUnit = (a, b) => a.media_id === b.media_id && a.season === b.season && a.episode === b.episode;
+
+  /**
+   * The bookmark for what a tap would play: the loaded episode row (freshest, with percent
+   * and watched), else the bookmark Play's own target carries (next up), else the title's
+   * own for a film.
+   */
+  function progressFor(target) {
+    if (!target) return null;
+    const fields = playFields(target);
+    const ep = detail.episodes.find((e) => e.hasProgress && sameUnit(playFields(e.target), fields));
+    if (ep) return ep;
+    if (target.progress && typeof target.progress === "object") return target.progress;
+    const title = detail.title;
+    if (title && fields.episode === null && fields.media_id === title.mediaId) {
+      return { progressSecs: title.progressSecs, progressPct: title.progressPct, durationSecs: title.progressDurationSecs, watched: title.watched };
+    }
+    return null;
+  }
+
+  /** Where Resume would start, or null when there is nothing to ask about. */
+  function resumePlanFor(target) {
+    const progress = progressFor(target);
+    if (!progress || !isResumableProgress(progress)) return null;
+    let secs = Number.isFinite(progress.progressSecs) && progress.progressSecs > 0 ? progress.progressSecs : null;
+    if (secs === null && Number.isFinite(progress.progressPct) && Number.isFinite(progress.durationSecs) && progress.durationSecs > 0) {
+      secs = (progress.durationSecs * progress.progressPct) / 100;
+    }
+    return { resumeSecs: secs !== null ? Math.round(secs * 1000) / 1000 : null, progressPct: progress.progressPct ?? null };
+  }
+
+  /** The eyebrow, heading and line for one resume question. */
+  function resumeCopy(target, plan) {
+    const fields = playFields(target);
+    const ep = detail.episodes.find((e) => sameUnit(playFields(e.target), fields));
+    const title = detail.title;
+    const tag = ep ? ep.label || ep.tag : fields.episode !== null ? formatEpisodeTag(fields.season, fields.episode) : null;
+    const year = fields.episode === null ? positiveInt(target.year) || (fields.media_id === title?.mediaId ? title?.year : null) : null;
+    const context = [tag, year, fields.stream_id ? "Chosen source" : null].filter(Boolean).join(" · ");
+    const heading = ep?.title || cleanString(target.title) || title?.title || "";
+    const at = plan.resumeSecs !== null ? clock(plan.resumeSecs) : null;
+    const pct = Number.isFinite(plan.progressPct) ? Math.round(plan.progressPct) : null;
+    return {
+      context,
+      heading,
+      detail: at ? `Stopped at ${at}` : pct ? `${pct}% watched` : "Partly watched",
+      resume: at ? `Resume from ${at}` : "Resume",
+    };
+  }
+
+  /** What the open resume question will play: its target, start and who to tell. */
+  let resumeAsk = null;
+
+  /**
+   * Plays at once when there's nothing to resume (one tap, as ever); otherwise asks on the
+   * phone, so the TV is never left on a Resume prompt nobody is looking at.
+   */
+  function playOrAskResume(target, { button = null, onSent = null, direct }) {
+    const plan = resumePlanFor(target);
+    if (!plan) {
+      direct();
+      return;
+    }
+    haptic();
+    const copy = resumeCopy(target, plan);
+    resumeAsk = { target, resumeSecs: plan.resumeSecs, button, onSent };
+    setText($("resume-context"), copy.context);
+    $("resume-context").hidden = !copy.context;
+    setText($("resume-heading"), copy.heading);
+    setText($("resume-detail"), copy.detail);
+    setText($("resume-continue-label"), copy.resume);
+    setText($("resume-restart-label"), "Start from beginning");
+    syncNoTv();
+    openSheet($("resume-sheet"));
+    $("resume-continue").focus?.();
+  }
+
+  function playFromResume(choice) {
+    const ask = resumeAsk;
+    if (!ask) return;
+    const startSecs = choice === "restart" ? 0 : ask.resumeSecs;
+    const target = Number.isFinite(startSecs) ? { ...ask.target, startSecs } : ask.target;
+    // A refused send (no TV, or the TV just changed) keeps the question up for a second tap.
+    if (!playOnTv(target, ask.button)) return;
+    resumeAsk = null;
+    $("resume-sheet").close();
+    ask.onSent?.();
+    returnToRemote();
+  }
+
   function episodeRow(ep) {
     const row = element("li", "episode");
     row.dataset.key = ep.key;
@@ -2862,7 +3131,12 @@
     const text = element("span", "episode-text");
     const head = element("span", "episode-head");
     head.append(element("span", "episode-tag", ep.tag), element("span", "episode-title", ep.title));
-    const meta = [formatRuntime(ep.runtime), ep.aired ? null : ep.airDate ? `Airs ${ep.airDate}` : "Not aired yet", ep.watched ? "Watched" : null].filter(Boolean).join(" · ");
+    const meta = [
+      episodeScore(ep),
+      formatRuntime(ep.runtime),
+      ep.aired ? null : ep.airDate ? `Airs ${ep.airDate}` : "Not aired yet",
+      ep.watched ? "Watched" : null,
+    ].filter(Boolean).join(" · ");
     text.append(head);
     if (meta) text.append(element("span", "episode-meta", meta));
     if (ep.overview) text.append(element("span", "episode-overview", ep.overview));
@@ -2870,23 +3144,23 @@
     play.append(svgIcon("i-play", "episode-play-icon"), text);
     tvLabel(play, { lead: `${ep.tag} ${ep.title}. `, aria: true });
     play.disabled = !ep.aired;
+    const markSent = () => {
+      row.dataset.sent = "true";
+      setTimeout(() => delete row.dataset.sent, 2400);
+    };
     play.addEventListener("click", () => {
       selectEpisode(ep);
-      if (playOnTv(ep.target)) row.dataset.sent = "true";
-      setTimeout(() => delete row.dataset.sent, 2400);
+      playOrAskResume(ep.target, { onSent: markSent, direct: () => playOnTv(ep.target) });
     });
     const prints = element("button", "icon-button quiet episode-prints");
     prints.type = "button";
-    prints.setAttribute("aria-label", `Choose print for ${ep.tag}`);
-    prints.append(svgIcon("i-layers"));
+    prints.setAttribute("aria-label", `Choose source for ${ep.tag}`);
+    prints.setAttribute("aria-haspopup", "dialog");
+    prints.append(svgIcon("i-sources"));
     prints.disabled = !ep.aired;
     prints.addEventListener("click", () => {
       haptic();
-      selectEpisode(ep);
-      const drawer = $("title-prints");
-      if (!drawer.open) drawer.open = true;
-      else loadPrints();
-      drawer.scrollIntoView?.({ block: "start", behavior: reducedMotion() ? "auto" : "smooth" });
+      openPrints(ep);
     });
     row.append(play, prints);
     return row;
@@ -2920,9 +3194,20 @@
     const target = printsTarget();
     const name = tvName();
     setText($("prints-hint"), `Every print your brain found, ranked for ${name || "your TV"}. Pick one to play exactly that.`);
-    setText($("prints-target"), target?.label ? ` · ${target.label}` : "");
-    const drawer = $("title-prints");
-    if (drawer.open && printsKeyFor(target) !== detail.printsKey) loadPrints();
+    setText($("prints-target"), target?.label || "");
+    if ($("prints-sheet").open && printsKeyFor(target) !== detail.printsKey) loadPrints();
+  }
+
+  /**
+   * Choose Source: its own sheet over Title Detail. An episode row names its
+   * episode; the Title Detail button names the Play target. Always re-resolves,
+   * so a reopened sheet never shows a list for something else.
+   */
+  function openPrints(ep = null) {
+    if (ep) selectEpisode(ep);
+    updatePrintsTarget();
+    openSheet($("prints-sheet"));
+    loadPrints();
   }
 
   /** Prints are specific to one title/episode and ranked for one TV. */
@@ -3055,21 +3340,46 @@
         loadPrints();
         return;
       }
-      if (playOnTv({ ...target, streamId: candidate.id })) {
+      const exact = { ...target, streamId: candidate.id };
+      const markSent = () => {
         row.dataset.sent = "true";
         setTimeout(() => delete row.dataset.sent, 2400);
-      }
+      };
+      playOrAskResume(exact, {
+        onSent: markSent,
+        direct: () => {
+          if (!playOnTv(exact)) return;
+          markSent();
+          returnToRemote();
+        },
+      });
     });
     row.append(button);
     return row;
   }
 
   $("title-play").addEventListener("click", () => {
-    if (detail.primaryTarget && playOnTv(detail.primaryTarget, $("title-play"))) returnToRemote();
+    const target = detail.primaryTarget;
+    if (!target) return;
+    const button = $("title-play");
+    playOrAskResume(target, {
+      button,
+      direct: () => {
+        if (playOnTv(target, button)) returnToRemote();
+      },
+    });
   });
-  $("title-prints").addEventListener("toggle", () => {
-    if ($("title-prints").open) loadPrints();
-    else invalidatePrints();
+  $("resume-continue").addEventListener("click", () => playFromResume("resume"));
+  $("resume-restart").addEventListener("click", () => playFromResume("restart"));
+  $("resume-sheet").addEventListener("close", () => {
+    resumeAsk = null;
+  });
+  $("title-sources").addEventListener("click", () => {
+    haptic();
+    openPrints();
+  });
+  $("prints-sheet").addEventListener("close", () => {
+    invalidatePrints();
   });
   $("prints-retry").addEventListener("click", () => {
     haptic();
@@ -3077,6 +3387,8 @@
   });
   titleSheet.addEventListener("close", () => {
     cancelReturnToRemote();
+    if ($("resume-sheet").open) $("resume-sheet").close();
+    if ($("prints-sheet").open) $("prints-sheet").close();
     clearSent($("title-play"));
     detail.abort?.abort();
     detail.seasonAbort?.abort();
@@ -3095,60 +3407,105 @@
   /* ---------- Connection Sheet: every title by one director, studio or collection ---------- */
 
   const connectionSheet = $("connection-sheet");
-  const wall = { gen: 0, abort: null, conn: null, siblings: [], originKeys: new Set(), items: [], tiles: new Map() };
+  /**
+   * `strip` is the whole Title Detail strip in the brain's order, the open wall
+   * included, and never reordered: tapping a chip only moves `active`. `origin`
+   * is the title the viewer came from, kept for the whole visit.
+   */
+  const wall = { gen: 0, abort: null, conn: null, strip: [], active: 0, origin: { title: null, keys: new Set() }, items: [], tiles: new Map() };
 
   /**
-   * Opens (or swaps in place) the sheet for one connection. Local works paint
+   * Opens (or switches in place) the sheet for one connection. Local works paint
    * first from this brain's graph; the full answer then settles the grid into
    * the brain's own order. Tapping a poster opens its Title Detail.
    */
-  function openConnection(conn, { siblings = [], origin = null, swap = false } = {}) {
+  function openConnection(conn, { strip = [], origin = null, swap = false } = {}) {
     if (!conn) return;
     wall.abort?.abort();
     const abort = new AbortController();
     const gen = ++wall.gen;
+    let nextStrip = swap ? wall.strip : strip.slice(0, MAX_CONNECTIONS);
+    if (!nextStrip.some((c) => sameConnection(c, conn))) nextStrip = [conn, ...nextStrip].slice(0, MAX_CONNECTIONS);
+    const active = nextStrip.findIndex((c) => sameConnection(c, conn));
     Object.assign(wall, {
       abort,
-      conn,
-      siblings: siblings.filter((s) => !sameConnection(s, conn)).slice(0, MAX_CONNECTIONS - 1),
-      originKeys: swap ? wall.originKeys : new Set(origin ? itemKeys({ id: origin.mediaId, kind: origin.kind, ids: origin.ids }) : []),
+      conn: nextStrip[active],
+      strip: nextStrip,
+      active,
+      origin: swap
+        ? wall.origin
+        : { title: cleanString(origin?.title), keys: new Set(origin ? itemKeys({ id: origin.mediaId, kind: origin.kind, ids: origin.ids }) : []) },
       items: [],
       tiles: new Map(),
     });
     clearSentWithin(connectionSheet);
-    setText($("connection-role"), conn.noun.toUpperCase());
-    setText($("connection-heading"), conn.name);
+    renderConnectionHead();
     setText($("connection-summary"), "Gathering titles…");
     $("connection-retry").hidden = true;
     const grid = $("connection-grid");
     grid.replaceChildren();
-    grid.setAttribute("aria-label", `Titles by ${conn.name}`);
     if (swap && !reducedMotion()) {
-      // The swap is in place: no new sheet, just the content crossfading.
+      // The switch is in place: no new sheet, just the content crossfading.
       const body = connectionSheet.querySelector(".sheet-body");
       delete body.dataset.swap;
       void body.offsetWidth;
       body.dataset.swap = "true";
     }
-    renderConnectionSiblings();
+    renderConnectionStrip();
     syncNoTv();
     openSheet(connectionSheet);
     if (!swap) connectionSheet.querySelector(".sheet-body").scrollTop = 0;
     loadConnectionWall(gen, abort.signal);
   }
 
-  function renderConnectionSiblings() {
-    const row = $("connection-siblings");
-    // A keyboard swap keeps focus on the same slot, which now holds the wall you left.
-    const focusedSlot = [...row.children].indexOf(document.activeElement);
-    row.hidden = wall.siblings.length === 0;
-    row.replaceChildren(...wall.siblings.map((sibling) => connectionChip(sibling, () => {
-      // The wall you leave takes the sibling's place, as on the TV.
-      const siblings = wall.siblings.map((s) => (sameConnection(s, sibling) ? wall.conn : s));
-      openConnection(sibling, { siblings, swap: true });
-    })));
-    if (focusedSlot >= 0) row.children[Math.min(focusedSlot, row.children.length - 1)]?.focus({ preventScroll: true });
+  /** Switches the open wall to strip slot `index`; the strip itself never reorders. */
+  function switchWall(index) {
+    const conn = wall.strip[index];
+    if (!conn || index === wall.active) return;
+    openConnection(conn, { swap: true });
   }
+
+  /** "From <Origin>" anchors the sheet; without one (a search hop) the role leads. */
+  function renderConnectionHead() {
+    const { conn, origin, strip } = wall;
+    const role = CONNECTION_ROLES[conn.role];
+    const anchored = Boolean(origin.title);
+    // A single connection has no strip to name its role, so the eyebrow does.
+    const eyebrow = !anchored ? conn.noun.toUpperCase() : strip.length > 1 ? `From ${origin.title}` : `From ${origin.title} · ${conn.noun}`;
+    setText($("connection-role"), eyebrow);
+    setText($("connection-heading"), role.heading ? role.heading(conn.name) : conn.name);
+    const grid = $("connection-grid");
+    grid.setAttribute("aria-label", role.gridLabel ? role.gridLabel(conn.name) : `Titles by ${conn.name}`);
+  }
+
+  function renderConnectionStrip() {
+    const row = $("connection-siblings");
+    // A keyboard switch keeps focus on the chip you chose; chips never move.
+    const focusedTab = wall.strip.length ? [...row.children].indexOf(document.activeElement) : -1;
+    row.hidden = wall.strip.length < 2;
+    row.replaceChildren(...wall.strip.map((conn, index) => {
+      const chip = connectionChip(conn, () => switchWall(index), { tab: true });
+      const selected = index === wall.active;
+      chip.setAttribute("aria-selected", String(selected));
+      chip.setAttribute("aria-controls", "connection-grid");
+      chip.tabIndex = selected ? 0 : -1;
+      chip.dataset.index = String(index);
+      return chip;
+    }));
+    if (focusedTab >= 0) row.children[wall.active]?.focus({ preventScroll: true });
+  }
+
+  /** Left/Right (and Home/End) move between the strip's tabs, activating as they go. */
+  $("connection-siblings").addEventListener("keydown", (event) => {
+    const tabs = [...$("connection-siblings").children];
+    const index = tabs.indexOf(document.activeElement);
+    if (index < 0 || !tabs.length) return;
+    const target = { ArrowRight: (index + 1) % tabs.length, ArrowLeft: (index - 1 + tabs.length) % tabs.length, Home: 0, End: tabs.length - 1 }[event.key];
+    if (target === undefined) return;
+    event.preventDefault?.();
+    tabs[target].focus({ preventScroll: true });
+    switchWall(target);
+  });
 
   /**
    * Settles the grid into `items` order, reusing tiles already on screen so
@@ -3229,7 +3586,7 @@
     const open = element("button", "tile");
     open.type = "button";
     const art = posterNode(title, "tile-art", { fallback: "title", width: 112, height: 168 });
-    if (itemKeys(item).some((key) => wall.originKeys.has(key))) {
+    if (itemKeys(item).some((key) => wall.origin.keys.has(key))) {
       // The film you came from keeps a small champagne dot.
       li.dataset.origin = "true";
       art.append(element("span", "origin-dot"));
@@ -3269,7 +3626,19 @@
    * brain offers Tonight's Screening Plan, Movies lead with a Tonight group
    * whose chips are lights-out picks (the Ends Before list folds into it).
    */
+  function lightsOutChips(lightsOut) {
+    const times = new Set(LIGHTS_OUT_PRESETS);
+    // A custom time keeps its own selected chip beside the presets, in clock order.
+    if (lightsOut !== null) times.add(lightsOut);
+    return [
+      ...[...times].sort((a, b) => eveningOrder(a) - eveningOrder(b)).map((mins) => ({ id: `lights:${mins}`, label: lightsOutLabel(mins) })),
+      { id: "lights:off", label: "Off" },
+      { id: LIGHTS_OUT_CUSTOM, label: "Custom…", action: true },
+    ];
+  }
+
   function shelfGroupsFor(section, categories, { lightsOut = DEFAULT_LIGHTS_OUT } = {}) {
+    const tonightMins = lightsOut === null ? null : lightsOutMinsFrom(lightsOut) ?? DEFAULT_LIGHTS_OUT;
     const spec = BROWSE_SECTIONS[section];
     if (!spec) return [];
     const cats = (Array.isArray(categories) ? categories : [])
@@ -3284,8 +3653,8 @@
         key: "tonight",
         label: "Tonight",
         chipsLabel: "Lights out",
-        chips: LIGHTS_OUT_PICKS.map((p) => ({ id: `lights:${p.mins}`, label: p.chip })),
-        defaultChip: `lights:${lightsOutPick(lightsOut).mins}`,
+        chips: lightsOutChips(tonightMins),
+        defaultChip: tonightMins === null ? "lights:off" : `lights:${tonightMins}`,
       });
     }
     if (spec.season) {
@@ -3493,7 +3862,7 @@
     const SECTION_NOUN = { movies: "movies", tv: "series", anime: "anime" };
     const labelGrid = (id) => {
       const chipLabel = group.key === "tonight"
-        ? `Ending before ${group.chips.find((c) => c.id === id)?.label || ""}`
+        ? id === "lights:off" ? "Tonight" : `Ending before ${group.chips.find((c) => c.id === id)?.label || ""}`
         : group.chips.find((c) => c.id === id)?.label;
       $("browse-grid").setAttribute("aria-label", `${chipLabel || group.label} ${SECTION_NOUN[browse.section] || ""}`.trim());
     };
@@ -3501,8 +3870,19 @@
     row.replaceChildren(...group.chips.map((c) => {
       const chip = element("button", "chip quiet", c.label);
       chip.type = "button";
-      chip.setAttribute("role", "radio");
       chip.dataset.id = c.id;
+      if (c.action) {
+        // "Custom…" opens a sheet instead of choosing, so it is a button beside the radios and
+        // arrow keys skip it (they would otherwise open it while moving through times).
+        chip.dataset.action = "custom";
+        chip.setAttribute("aria-haspopup", "dialog");
+        chip.addEventListener("click", () => {
+          haptic();
+          openLightsOutSheet();
+        });
+        return chip;
+      }
+      chip.setAttribute("role", "radio");
       const checked = c.id === active;
       chip.setAttribute("aria-checked", String(checked));
       chip.tabIndex = checked ? 0 : -1;
@@ -3515,7 +3895,17 @@
         }
         browse.selection.set(browse.section, { groupKey: group.key, chipId: c.id });
         labelGrid(c.id);
-        openShelf(c.id);
+        const mins = lightsOutFromChip(c.id);
+        if (mins === undefined) {
+          openShelf(c.id);
+          return;
+        }
+        // A tapped time is the household's new lights out. Leaving a custom time
+        // retires its chip, so the row is rebuilt when the chips would differ.
+        commitLightsOut(mins);
+        const next = shelfGroupsFor(browse.section, browse.categories, { lightsOut: mins }).find((g) => g.key === "tonight");
+        if (next && next.chips.map((n) => n.id).join() !== group.chips.map((n) => n.id).join()) refreshLightsOutShelves();
+        else openShelf(c.id);
       });
       return chip;
     }));
@@ -3528,31 +3918,33 @@
     }
   }
 
-  function savedLightsOut() {
-    const mins = Number(readPreference(LIGHTS_OUT_KEY));
-    return lightsOutPick(mins).mins;
+  /** A `lights:` chip id as minutes (null for Off), or undefined when it isn't a time. */
+  function lightsOutFromChip(id) {
+    const match = /^lights:(off|\d{1,4})$/.exec(id || "");
+    if (!match) return undefined;
+    return match[1] === "off" ? null : lightsOutMinsFrom(Number(match[1])) ?? DEFAULT_LIGHTS_OUT;
   }
 
   /**
    * A shelf chip or feed id. A lights-out pick becomes the Ends Before feed
    * for the minutes left right now; the budget is frozen into the feed key,
-   * so "More titles" pages the same list while the clock ticks.
+   * so "More titles" pages the same list while the clock ticks. Off shows no
+   * Ends Before at all. Only a tap on a chip changes the household's time;
+   * merely showing one never does.
    */
   function openShelf(id) {
     $("browse-alt").hidden = true;
-    const lights = /^lights:(\d{3,4})$/.exec(id || "");
-    if (!lights) {
+    const mins = lightsOutFromChip(id);
+    if (mins === undefined) {
       loadFeed(id);
       return;
     }
-    const pick = lightsOutPick(Number(lights[1]));
-    writePreference(LIGHTS_OUT_KEY, String(pick.mins));
-    const feed = tonightFeedFor(pick.mins, minutesOfDay(new Date()));
+    const feed = tonightFeedFor(mins, minutesOfDay(new Date()));
     if (feed) {
       loadFeed(feed);
       return;
     }
-    // Too late for any film: say so, and offer the short list instead.
+    // Off, or too late for any film: say so, and offer the short list instead.
     browse.abort?.abort();
     browse.gen++;
     browse.feed = null;
@@ -3562,12 +3954,14 @@
     const grid = $("browse-grid");
     grid.replaceChildren();
     grid.removeAttribute("aria-busy");
-    showTonightEmpty(pick);
+    showTonightEmpty(mins);
   }
 
-  /** Nothing can finish before lights out: say so calmly, and offer the short list. */
-  function showTonightEmpty(pick) {
-    setText($("browse-status"), `Nothing ends before ${pick.phrase} tonight · Try Under 95 Minutes.`);
+  /** Nothing to show for Ends Before: Off, or nothing can finish before lights out. Offer the short list. */
+  function showTonightEmpty(mins) {
+    setText($("browse-status"), mins === null
+      ? "Ends Before is off · Pick a time to bring it back, or try Under 95 Minutes."
+      : `Nothing ends before ${lightsOutPhrase(mins)} tonight · Try Under 95 Minutes.`);
     const lists = browse.groups?.find((g) => g.key === "list");
     if (lists?.chips.some((c) => c.id === TONIGHT_UNDER_95)) {
       const alt = $("browse-alt");
@@ -3578,6 +3972,107 @@
       };
     }
   }
+
+  /** The Tonight shelf follows a household change: new chips (and a custom one), the right one selected. */
+  function refreshLightsOutShelves() {
+    if (!browse.loaded || !browse.categories.length) return;
+    const groups = shelfGroupsFor(browse.section, browse.categories, { lightsOut: household.lightsOut });
+    const tonight = groups.find((g) => g.key === "tonight");
+    if (!tonight) return;
+    renderShelfGroups(groups);
+    if (browse.groupKey === "tonight") {
+      browse.selection.set(browse.section, { groupKey: "tonight", chipId: null });
+      selectGroup(tonight);
+      return;
+    }
+    const current = groups.find((g) => g.key === browse.groupKey);
+    for (const chip of $("shelf-groups").children) {
+      const checked = chip.dataset.key === current?.key;
+      chip.setAttribute("aria-checked", String(checked));
+      chip.tabIndex = checked ? 0 : -1;
+    }
+  }
+
+  /* ---------- Lights Out: a custom time ---------- */
+
+  const lightsOutSheet = $("lights-out-sheet");
+  const lightsOutTime = $("lights-out-time");
+  const lightsOutError = $("lights-out-error");
+
+  const timeInputValue = (mins) => `${String(Math.floor(mins / 60)).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`;
+
+  /** "HH:MM" from a time input, rounded to the nearest five minutes (iOS ignores `step`), or null when empty or malformed. */
+  function minsFromTimeInput(value) {
+    const match = /^(\d{1,2}):(\d{2})/.exec(typeof value === "string" ? value : "");
+    if (!match) return null;
+    const hours = Number(match[1]);
+    const minutes = Number(match[2]);
+    if (hours > 23 || minutes > 59) return null;
+    return (Math.round((hours * 60 + minutes) / 5) * 5) % 1440;
+  }
+
+  function setLightsOutError(message) {
+    lightsOutError.hidden = !message;
+    setText(lightsOutError, message || "");
+    if (message) lightsOutTime.setAttribute("aria-invalid", "true");
+    else lightsOutTime.removeAttribute("aria-invalid");
+  }
+
+  function openLightsOutSheet() {
+    lightsOutTime.value = timeInputValue(household.lightsOut ?? DEFAULT_LIGHTS_OUT);
+    setLightsOutError("");
+    openSheet(lightsOutSheet);
+  }
+
+  lightsOutTime.addEventListener("change", () => {
+    const mins = minsFromTimeInput(lightsOutTime.value);
+    if (mins !== null) lightsOutTime.value = timeInputValue(mins);
+    setLightsOutError("");
+  });
+  $("lights-out-cancel").addEventListener("click", () => {
+    haptic();
+    lightsOutSheet.close();
+  });
+  $("lights-out-form").addEventListener("submit", (event) => {
+    event.preventDefault?.();
+    const mins = minsFromTimeInput(lightsOutTime.value);
+    if (mins === null || !inLightsOutWindow(mins)) {
+      setLightsOutError(LIGHTS_OUT_ERROR);
+      return;
+    }
+    haptic();
+    lightsOutTime.value = timeInputValue(mins);
+    commitLightsOut(mins);
+    lightsOutSheet.close();
+    refreshLightsOutShelves();
+  });
+
+  /** Test-only handles for the phone's sources sheet, household Lights Out and Connection strip. */
+  const phoneTestHooks = {
+    openPrints,
+    openShelf,
+    openLightsOutSheet,
+    switchWall,
+    loadHousehold,
+    applyHousehold,
+    commitLightsOut,
+    householdPrefsFrom,
+    lightsOutMinsFrom,
+    minsFromTimeInput,
+    lightsOutChips,
+    savedLightsOut,
+    openTitle,
+    appendEpisodes,
+    loadPrints,
+    returnToRemote,
+    episodeFromSeries,
+    isResumableProgress,
+    resumePlanFor,
+    toggleFullscreen,
+    fullscreenSupported,
+    detailView: () => ({ selectedKey: detail.selectedKey, printsKey: detail.printsKey }),
+    householdView: () => ({ lightsOut: household.lightsOut, rev: household.rev, pending: household.pending }),
+  };
 
   async function loadFeed(feed, { append = false } = {}) {
     browse.abort?.abort();
@@ -3616,7 +4111,7 @@
       if (grid.children.length) setText($("browse-status"), "");
       // A tight Ends Before budget (30–55 minutes) can honestly fit nothing: that is the
       // calm Tonight answer, not a shelf still waiting on picks.
-      else if (feed.startsWith("tonight:fits:")) showTonightEmpty(lightsOutPick(savedLightsOut()));
+      else if (feed.startsWith("tonight:fits:")) showTonightEmpty(savedLightsOut());
       else setText($("browse-status"), "Nothing on this shelf yet. Fresh picks arrive from your Velvet Brain in a moment.");
     } catch (error) {
       if (gen !== browse.gen || abort.signal.aborted) return;
@@ -6810,7 +7305,7 @@
   function screenCaps(video = watchVideo) {
     const can = (type) => {
       try {
-        return typeof video?.canPlayType === "function" && video.canPlayType(type) !== "";
+        return Boolean(video?.canPlayType?.(type));
       } catch {
         return false;
       }
@@ -6824,6 +7319,10 @@
     if (can("audio/mpeg")) audio.push("mp3");
     const nativeHls = can("application/vnd.apple.mpegurl");
     const mse = mseSupports('video/mp4; codecs="avc1.640028,mp4a.40.2"');
+    const platform = platformOf();
+    const apple = platform === "ios" || platform === "macos";
+    const ua = String(globalThis.navigator?.userAgent || "");
+    const safari = /Safari\//.test(ua) && !/(Chrome|Chromium|Edg|OPR)\//.test(ua);
     const containers = [];
     if (can("video/mp4")) containers.push("mp4");
     if (can("video/webm")) containers.push("webm");
@@ -6832,8 +7331,12 @@
       device_class: "browser",
       native_hls: nativeHls,
       mse,
+      prefer_native_hls: nativeHls && apple && safari,
+      apple,
       hevc: either('video/mp4; codecs="hvc1.1.6.L120.90"'),
+      hevc_10: either('video/mp4; codecs="hvc1.2.4.L153.B0"'),
       av1: either('video/mp4; codecs="av01.0.08M.08"'),
+      av1_10: either('video/mp4; codecs="av01.0.08M.10"'),
       hdr_display: window.matchMedia?.("(dynamic-range: high)")?.matches === true,
       audio_decode: audio,
       containers,
@@ -6849,8 +7352,10 @@
     if (!session?.url) return { kind: "handoff" };
     if (session.lane === "direct") return { kind: "direct", src: session.url };
     if (session.lane === "remux") {
+      if (!(caps.native_hls && caps.prefer_native_hls) && caps.mse && session.mime && supports(session.mime)) {
+        return { kind: "mse", src: session.url, mime: session.mime };
+      }
       if (caps.native_hls) return { kind: "native", src: session.url };
-      if (caps.mse && session.mime && supports(session.mime)) return { kind: "mse", src: session.url, mime: session.mime };
     }
     return { kind: "handoff" };
   }
@@ -6918,7 +7423,7 @@
 
   /* A zero-dependency fMP4 feeder: HLS media playlist → MediaSource, ~30 s ahead. */
 
-  function createFeeder(video, { src, mime, vod, startAt, onFatal, onGone }) {
+  function createFeeder(video, { src, mime, vod, startAt, wantsPlay, pendingSeek, onBuffered, onActivity, onFatal, onOutside }) {
     const mediaSource = new globalThis.MediaSource();
     const objectUrl = URL.createObjectURL(mediaSource);
     const playlistUrl = new URL(src, location.href).href;
@@ -6929,22 +7434,32 @@
     let busy = false;
     let stopped = false;
     let controller = null;
-    let inflight = -1;
+    let queuedSeek = null;
+    let seekVersion = 0;
     let timer = 0;
     let pollAt = 0;
     let failures = 0;
     let durationSet = false;
 
     const ranges = () => (buffer ? buffer.buffered : video.buffered);
+    function cursor() {
+      const current = Number(video.currentTime) || 0;
+      const target = pendingSeek();
+      if (target === null) return current;
+      return video.readyState === 0 ? Math.max(current, target) : target;
+    }
     function isBuffered(t) {
       const r = ranges();
       for (let i = 0; i < r.length; i++) if (r.start(i) <= t && t < r.end(i)) return true;
       return false;
     }
     function bufferedAhead() {
-      const t = video.currentTime;
+      const t = cursor();
       const r = ranges();
-      for (let i = 0; i < r.length; i++) if (r.start(i) <= t + 0.3 && r.end(i) > t) return r.end(i) - t;
+      const gap = pendingSeek() === null ? 0.3 : 2;
+      for (let i = 0; i < r.length; i++) {
+        if (r.start(i) < t + gap && r.end(i) > t) return r.end(i) - Math.max(t, r.start(i));
+      }
       return 0;
     }
     function update(run) {
@@ -6953,8 +7468,13 @@
           buffer.removeEventListener("updateend", onEnd);
           buffer.removeEventListener("error", onError);
         };
-        const onEnd = () => { cleanup(); resolve(); };
-        const onError = () => { cleanup(); reject(new Error("append failed")); };
+        let failed = false;
+        const onEnd = () => {
+          cleanup();
+          if (failed) reject(new Error("SourceBuffer update failed"));
+          else resolve();
+        };
+        const onError = () => { failed = true; };
         buffer.addEventListener("updateend", onEnd);
         buffer.addEventListener("error", onError);
         try {
@@ -6967,31 +7487,37 @@
     }
     async function evict(keep = WATCH_BEHIND_SECS) {
       const r = ranges();
-      const end = video.currentTime - keep;
+      const end = cursor() - keep;
       if (!r.length || end <= r.start(0) + 1) return;
       await update(() => buffer.remove(0, end));
     }
-    async function append(bytes) {
+    async function append(bytes, current) {
       try {
         await update(() => buffer.appendBuffer(bytes));
       } catch (err) {
         if (err?.name !== "QuotaExceededError") throw err;
+        if (!current()) return;
         await evict(5);
-        await update(() => buffer.appendBuffer(bytes));
+        if (current()) await update(() => buffer.appendBuffer(bytes));
       }
     }
-    async function fetchBytes(url) {
-      controller = new AbortController();
-      const response = await fetch(url, { signal: controller.signal, credentials: "same-origin", cache: "no-store" });
-      if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
-      return new Uint8Array(await response.arrayBuffer());
+    async function fetchMedia(url, read) {
+      const request = controller = new AbortController();
+      try {
+        const response = await fetch(url, { signal: request.signal, credentials: "same-origin", cache: "no-store" });
+        if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
+        return await response[read]();
+      } finally {
+        if (controller === request) controller = null;
+      }
     }
-    async function refresh() {
-      const response = await fetch(playlistUrl, { credentials: "same-origin", cache: "no-store" });
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      playlist = parseMediaPlaylist(await response.text(), playlistUrl);
+    async function refresh(current) {
+      const prevCount = playlist ? playlist.segments.length : -1;
+      const raw = await fetchMedia(playlistUrl, "text");
+      if (!current()) return;
+      playlist = parseMediaPlaylist(raw, playlistUrl);
       pollAt = performance.now() + 2000;
-      if (next < 0) next = segmentIndexAt(playlist.segments, startAt || 0);
+      if (prevCount < 0 || playlist.segments.length > prevCount) onActivity?.();
     }
     function queue(ms) {
       clearTimeout(timer);
@@ -7001,27 +7527,46 @@
       if (stopped || busy || !buffer) return;
       busy = true;
       let again = 500;
+      const version = seekVersion;
+      const current = () => !stopped && version === seekVersion;
       // Paused, the feeder fills from the playlist it has, then rests until poked: no 2 s
       // playlist poll keeps an idle session's ffmpeg awake.
-      const resting = video.paused !== false && playlist !== null;
       try {
-        if (!playlist || (!resting && !playlist.ended && performance.now() >= pollAt)) await refresh();
+        const beyondEvent = () => !vod && queuedSeek !== null && queuedSeek > 0 && queuedSeek >= playlist.total;
+        if (!playlist || (!playlist.ended && ((wantsPlay() && performance.now() >= pollAt) || beyondEvent()))) {
+          await refresh(current);
+        }
+        if (!current()) return;
+        if (beyondEvent()) {
+          stopped = true;
+          onOutside(queuedSeek);
+          return;
+        }
+        if (queuedSeek !== null || next < 0) {
+          next = segmentIndexAt(playlist.segments, queuedSeek ?? startAt);
+          queuedSeek = null;
+        }
         if (vod && !durationSet && playlist.ended && playlist.total > 0 && mediaSource.readyState === "open") {
           try { mediaSource.duration = playlist.total; } catch { /* a late duration is cosmetic */ }
           durationSet = true;
         }
         if (playlist.init && playlist.init !== initUrl) {
-          await append(await fetchBytes(playlist.init));
+          const bytes = await fetchMedia(playlist.init, "arrayBuffer");
+          if (!current()) return;
+          await append(bytes, () => !stopped);
           initUrl = playlist.init;
+          if (!current()) return;
         }
+        onBuffered?.(ranges());
         const segments = playlist.segments;
         while (next < segments.length && isBuffered(segments[next].start + segments[next].duration / 2)) next++;
         if (next < segments.length && bufferedAhead() < WATCH_FORWARD_SECS) {
-          inflight = next;
-          const bytes = await fetchBytes(segments[next].url);
-          inflight = -1;
-          await append(bytes);
+          const bytes = await fetchMedia(segments[next].url, "arrayBuffer");
+          if (!current()) return;
+          await append(bytes, current);
+          if (!current()) return;
           next++;
+          onBuffered?.(ranges());
           await evict();
           again = 0;
         } else if (playlist.ended && next >= segments.length && mediaSource.readyState === "open" && !buffer.updating) {
@@ -7029,12 +7574,12 @@
         }
         failures = 0;
       } catch (err) {
-        if (err?.status === 404 && !vod && onGone && !stopped) {
-          // A growing playlist's segment is gone: the brain tore that generation down (an
-          // idle pause, a restart). No retry can bring it back; the player resumes here.
+        if (!current()) return;
+        if (!vod && (err?.status === 404 || err?.status === 502)) {
+          // The generation disappeared or ended without completing its playlist.
           stopped = true;
-          onGone(err);
-        } else if (err?.name !== "AbortError" && !stopped) {
+          onFatal?.(err);
+        } else if (err?.name !== "AbortError") {
           failures += 1;
           again = 1500;
           if (failures > 5) {
@@ -7044,10 +7589,9 @@
         } else again = 0;
       } finally {
         busy = false;
-        inflight = -1;
+        if (version !== seekVersion) queue(0);
+        else if (wantsPlay() || !playlist || again === 0) queue(again);
       }
-      if (resting && again !== 0) return;
-      queue(again);
     }
     mediaSource.addEventListener("sourceopen", () => {
       if (stopped) return;
@@ -7063,15 +7607,12 @@
     }, { once: true });
     video.src = objectUrl;
     return {
-      seeking() {
-        if (!playlist) return;
-        const index = segmentIndexAt(playlist.segments, video.currentTime);
-        // The first seek after metadata usually lands on the segment already in flight.
-        if (index !== inflight) {
-          controller?.abort();
-          next = index;
-        }
-        queue(0);
+      seeking(target) {
+        queuedSeek = target;
+        seekVersion += 1;
+        failures = 0;
+        controller?.abort();
+        if (!busy) queue(0);
       },
       poke() {
         if (!busy) queue(0);
@@ -7089,6 +7630,10 @@
   }
 
   /* Session state and the stage. */
+
+  const WATCH_STALL_MS = 15000;
+  const WATCH_STARTUP_STALL_MS = 28000;
+  let watchMedia = null;
 
   function watchActive() {
     return Boolean(watch.session || watch.opening);
@@ -7117,11 +7662,58 @@
   function seekTitle(seconds) {
     if (!watch.session || watch.lane?.kind === "handoff") return;
     const duration = watchDuration();
-    const target = Math.max(0, Math.min(duration > 0 ? duration - 1 : Infinity, seconds)) - watchOffset();
-    const media = Math.max(0, target);
-    if (watch.pendingSeek !== null) watch.pendingSeek = media;
-    else watchVideo.currentTime = media;
+    const at = Math.max(0, Math.min(duration > 0 ? duration - 1 : Infinity, seconds));
+    const target = at - watchOffset();
+    if (watch.session.playlist === "event") {
+      const generated = watchVideo.seekable;
+      const outsideNative = watch.lane.kind === "native" && generated &&
+        (generated.length ? target < generated.start(0) || target >= generated.end(generated.length - 1) : target > 0);
+      if (target < 0 || watchMedia?.resuming || outsideNative) {
+        resumeHere(at);
+        return;
+      }
+    }
+    queueWatchSeek(Math.max(0, target));
+  }
+
+  function queueWatchSeek(target) {
+    if (!watchMedia) return;
+    watchMedia.seekVersion++;
+    watch.pendingSeek = target;
+    watch.feeder?.seeking(target);
+    if (watchMedia.metadata) pointVideoAt(target);
+    applyPendingSeek();
     renderWatchTimes();
+  }
+
+  function pointVideoAt(target) {
+    if (Math.abs(watchVideo.currentTime - target) < 0.001) return true;
+    watchMedia.internalSeek = target;
+    try {
+      watchVideo.currentTime = target;
+      return true;
+    } catch {
+      watchMedia.internalSeek = null;
+      return false;
+    }
+  }
+
+  function applyPendingSeek(buffered = watchVideo.buffered) {
+    const target = watch.pendingSeek;
+    if (!watchMedia?.metadata || target === null) return;
+    const mse = watch.lane?.kind === "mse";
+    for (let i = 0; i < (buffered?.length ?? 0); i++) {
+      const start = buffered.start(i);
+      const end = buffered.end(i);
+      if (target >= end) continue;
+      if (target >= start || start - target < 2) {
+        const resolved = target >= start ? target : Math.min(start + 0.01, (start + end) / 2);
+        if (pointVideoAt(resolved)) watch.pendingSeek = null;
+      }
+      break;
+    }
+    // Native playback needs its seek before it can download the requested range.
+    if (!mse && watch.pendingSeek !== null) pointVideoAt(target);
   }
 
   function seekBy(delta) {
@@ -7143,24 +7735,108 @@
   }
 
   function tryPlay() {
+    const media = watchMedia;
+    if (!media || media.failed) return;
+    if (media.resuming) {
+      media.resuming.autoplay = true;
+      return;
+    }
+    const attemptId = ++media.playAttempt;
+    setPlayIntent(true);
+    const rejected = (err) => {
+      if (watchMedia !== media || attemptId !== media.playAttempt || !media.wantPlay) return;
+      if (err?.name === "NotAllowedError") {
+        setPlayIntent(false);
+        setHold("Tap play to start");
+        renderWatch();
+      } else if (err?.name !== "AbortError") recoverWatch(media);
+    };
     try {
       const attempt = watchVideo.play?.();
-      attempt?.catch?.((err) => {
-        if (err?.name === "NotAllowedError") {
-          setHold("Tap play to start");
-          renderWatch();
-        }
-      });
-    } catch { /* stays paused; the disc remains */ }
+      attempt?.catch?.(rejected);
+    } catch (err) {
+      rejected(err);
+    }
+  }
+
+  function setPlayIntent(wanted) {
+    const media = watchMedia;
+    if (!media || media.failed) return;
+    media.wantPlay = wanted;
+    if (wanted) {
+      armStallTimer(media);
+      watch.feeder?.poke();
+    } else {
+      clearTimeout(media.stallTimer);
+      media.stallTimer = 0;
+    }
+  }
+
+  function armStallTimer(media) {
+    if (media.stallTimer || !media.wantPlay || media.resuming || media.failed) return;
+    const delay = media.started ? WATCH_STALL_MS : WATCH_STARTUP_STALL_MS;
+    media.stallTimer = setTimeout(() => {
+      media.stallTimer = 0;
+      if (watchMedia === media && media.wantPlay && !watchVideo.ended) recoverWatch(media);
+    }, delay);
+  }
+
+  function touchStallTimer(media) {
+    if (!media || watchMedia !== media || !media.wantPlay || media.resuming || media.failed) return;
+    clearTimeout(media.stallTimer);
+    media.stallTimer = 0;
+    armStallTimer(media);
+  }
+
+  function watchProgress() {
+    const media = watchMedia;
+    if (!media?.wantPlay || watch.pendingSeek !== null || watchVideo.seeking) return;
+    const at = watchVideo.currentTime;
+    if (Math.abs(at - media.lastTime) < 0.05) return;
+    media.started = true;
+    media.lastTime = at;
+    clearTimeout(media.stallTimer);
+    media.stallTimer = 0;
+    armStallTimer(media);
+  }
+
+  function recoverWatch(media) {
+    if (!media || watchMedia !== media || media.failed || media.resuming) return;
+    if (media.recoveryUsed) {
+      failWatch(media);
+      return;
+    }
+    const at = titleTime();
+    const options = { at, autoplay: media.wantPlay, recoveryUsed: true };
+    if (watch.session.playlist === "event") resumeHere(at, options);
+    else attachSession(watch.session, options);
+  }
+
+  function failWatch(media) {
+    pauseVideo({ report: false });
+    media.failed = true;
+    clearTimeout(watch.holdTimer);
+    watch.feeder?.destroy();
+    watch.feeder = null;
+    watch.lane = { kind: "handoff" };
+    setHold("Playback stalled here. You can keep watching in another app.");
+    renderWatch();
   }
 
   function pauseVideo({ report = true } = {}) {
+    setPlayIntent(false);
+    if (watchMedia?.resuming) watchMedia.resuming.autoplay = false;
     // Only a playing video fires "pause"; a stale flag would swallow the next real report.
     if (!report && watchVideo.paused === false) watch.skipPauseReport = true;
     try { watchVideo.pause?.(); } catch { /* already stopped */ }
   }
 
   function detachMedia() {
+    if (watchMedia) {
+      clearTimeout(watchMedia.stallTimer);
+      if (watchMedia.frame !== null) watchVideo.cancelVideoFrameCallback?.(watchMedia.frame);
+      watchMedia = null;
+    }
     watch.feeder?.destroy();
     watch.feeder = null;
     watch.pendingSeek = null;
@@ -7171,7 +7847,7 @@
     } catch { /* nothing loaded */ }
   }
 
-  function attachSession(session, { at = null, autoplay = true } = {}) {
+  function attachSession(session, { at = null, autoplay = true, recoveryUsed = false } = {}) {
     detachMedia();
     const lane = watchLaneFor(session, screenCaps());
     watch.lane = lane;
@@ -7183,6 +7859,11 @@
     const titleStart = at !== null ? at : Number(session.start_secs) || 0;
     const mediaStart = Math.max(0, titleStart - (Number(session.offset_secs) || 0));
     watch.pendingSeek = mediaStart;
+    const media = watchMedia = {
+      metadata: false, started: false, internalSeek: null, seekVersion: 0, frame: null,
+      wantPlay: autoplay, playAttempt: 0, lastTime: mediaStart, stallTimer: 0,
+      resuming: null, recoveryUsed, failed: false,
+    };
     clearTimeout(watch.holdTimer);
     setHold("Getting it ready…");
     const src = new URL(lane.src, location.href).href;
@@ -7192,22 +7873,12 @@
         mime: lane.mime,
         vod: session.playlist === "vod",
         startAt: mediaStart,
-        onFatal: () => {
-          setHold("This print won’t play here");
-          renderWatch();
-        },
-        onGone: () => {
-          if (watch.session !== session) return;
-          // One resume per teardown: a print whose segments keep vanishing stops here.
-          const now = Date.now();
-          if (now - (watch.goneAt || 0) < 10000) {
-            setHold("This print won’t play here");
-            renderWatch();
-            return;
-          }
-          watch.goneAt = now;
-          resumeHere(titleTime());
-        },
+        wantsPlay: () => media.wantPlay,
+        pendingSeek: () => watch.pendingSeek,
+        onBuffered: (r) => { touchStallTimer(media); applyPendingSeek(r); },
+        onActivity: () => touchStallTimer(media),
+        onFatal: () => recoverWatch(media),
+        onOutside: (target) => resumeHere(target + watchOffset()),
       });
     } else {
       watchVideo.src = src;
@@ -7455,10 +8126,31 @@
   /** First frame on the phone: only now does the TV pause. */
   function onFirstFrame() {
     const session = watch.session;
-    if (!session || watch.claimed) return;
+    if (!session || watch.claimed || watch.pendingSeek !== null) return;
     claimHere().then((lease) => {
       if (!lease || watch.session !== session) return;
       toast(`Moved to ${hereNoun(hereScreen.form)}`, { action: "Undo", onAction: () => undoCatch(session), ms: UNDO_TOAST_MS });
+    });
+  }
+
+  function awaitWatchFrame() {
+    const media = watchMedia;
+    if (!media?.wantPlay || media.resuming || media.frame !== null || watch.claimed ||
+        watch.claiming || watch.pendingSeek !== null || watchVideo.paused || watchVideo.seeking) return;
+    if (typeof watchVideo.requestVideoFrameCallback !== "function") {
+      if (media.playing && watchVideo.readyState >= 2) onFirstFrame();
+      return;
+    }
+    const version = media.seekVersion;
+    media.frame = watchVideo.requestVideoFrameCallback((_, frame) => {
+      media.frame = null;
+      if (watchMedia !== media || !media.wantPlay || media.resuming || watchVideo.paused ||
+          watchVideo.seeking || watch.pendingSeek !== null) return;
+      if (version !== media.seekVersion || Math.abs(frame.mediaTime - watchVideo.currentTime) > 0.25) {
+        awaitWatchFrame();
+        return;
+      }
+      onFirstFrame();
     });
   }
 
@@ -7554,11 +8246,7 @@
 
   function endWatch() {
     // Leaving the player leaves full screen with it, never a full-screen empty stage.
-    if (document.fullscreenElement) {
-      try {
-        document.exitFullscreen?.()?.catch?.(() => {});
-      } catch { /* stays as it is */ }
-    }
+    if (isFullscreen()) exitFullscreen();
     clearInterval(watch.reportTimer);
     clearTimeout(watch.sleep.timer);
     clearTimeout(watch.holdTimer);
@@ -7729,7 +8417,7 @@
     if (watch.resumeAt === null) return;
     const at = watch.resumeAt;
     watch.resumeAt = null;
-    if (needsResume(watch.session, watch.pausedAt, Date.now())) resumeHere(at);
+    if (needsResume(watch.session, watch.pausedAt, Date.now())) resumeHere(at, { autoplay: true });
     else {
       seekTitle(at);
       tryPlay();
@@ -7739,14 +8427,24 @@
 
   /** Play, restarting an idled-out event session at the viewer's place first. */
   function playHere() {
-    if (needsResume(watch.session, watch.pausedAt, Date.now())) resumeHere(titleTime());
+    if (needsResume(watch.session, watch.pausedAt, Date.now())) resumeHere(titleTime(), { autoplay: true });
     else tryPlay();
   }
 
   /** `/resume`: the brain restarts the event playlist at `at`; the new offset maps its zero. */
-  async function resumeHere(at) {
+  async function resumeHere(at, { autoplay = watchMedia?.wantPlay ?? true, recoveryUsed = false } = {}) {
     const session = watch.session;
-    if (!session) return;
+    const media = watchMedia;
+    if (!session || !media || media.failed) return;
+    if (media.resuming) {
+      media.resuming.next = { at, recoveryUsed };
+      return;
+    }
+    pauseVideo({ report: false });
+    const resume = media.resuming = { autoplay, next: null };
+    watch.feeder?.destroy();
+    watch.feeder = null;
+    watch.pendingSeek = Math.max(0, at - watchOffset());
     watch.pausedAt = 0;
     setHold("Getting it ready…");
     try {
@@ -7756,14 +8454,20 @@
         includeSetupToken: false,
         timeoutMs: 8000,
       });
-      if (watch.session !== session || !next?.sid) return;
+      if (watch.session !== session || watchMedia !== media || resume.next) return;
+      if (!next?.sid) {
+        failWatch(media);
+        return;
+      }
       watch.session = { ...session, ...next, subtitles: next.subtitles?.length ? next.subtitles : session.subtitles, artwork: session.artwork, audience: session.audience };
-      attachSession(watch.session, { at, autoplay: true });
+      attachSession(watch.session, { at, autoplay: resume.autoplay, recoveryUsed });
     } catch {
-      if (watch.session !== session) return;
-      setHold("");
-      seekTitle(at);
-      tryPlay();
+      if (watch.session === session && watchMedia === media && !resume.next) failWatch(media);
+    } finally {
+      if (watchMedia === media) {
+        media.resuming = null;
+        if (resume.next) resumeHere(resume.next.at, { autoplay: resume.autoplay, recoveryUsed: resume.next.recoveryUsed });
+      }
     }
   }
 
@@ -7820,16 +8524,69 @@
     for (const root of [document.documentElement, document.body]) root?.classList?.toggle("watch-rotated", rotated);
   }
 
+  /**
+   * Full screen wherever this screen can do it: the Fullscreen API on Android Chrome (a Pixel
+   * Fold), tablets and computers; the prefixed one on older WebKit; and on an iPhone, whose
+   * Safari only takes a <video> full screen, the native player.
+   */
   function fullscreenSupported() {
     const stage = $("watch-stage");
-    return hereScreen.form === "computer" && typeof stage?.requestFullscreen === "function" && document.fullscreenEnabled !== false;
+    if (typeof stage?.requestFullscreen === "function" && document.fullscreenEnabled !== false) return true;
+    if (typeof stage?.webkitRequestFullscreen === "function") return true;
+    return typeof watchVideo?.webkitEnterFullscreen === "function";
+  }
+
+  function isFullscreen() {
+    return Boolean(document.fullscreenElement || document.webkitFullscreenElement || watchVideo?.webkitDisplayingFullscreen);
+  }
+
+  /** A promise's rejection, or a throw, is the browser saying no: the screen stays as it is. */
+  const quietly = (call) => {
+    try {
+      call()?.catch?.(() => {});
+    } catch { /* stays as it is */ }
+  };
+
+  function unlockOrientation() {
+    quietly(() => globalThis.screen?.orientation?.unlock?.());
+  }
+
+  function exitFullscreen() {
+    if (document.fullscreenElement && typeof document.exitFullscreen === "function") quietly(() => document.exitFullscreen());
+    else if (document.webkitFullscreenElement && typeof document.webkitExitFullscreen === "function") quietly(() => document.webkitExitFullscreen());
+    else if (watchVideo?.webkitDisplayingFullscreen) quietly(() => watchVideo.webkitExitFullscreen?.());
+    unlockOrientation();
   }
 
   function toggleFullscreen() {
+    if (isFullscreen()) {
+      exitFullscreen();
+      return;
+    }
+    // Native full screen turns the picture itself; a manual turn on top would turn it twice.
+    if (watch.rotate !== 0) setRotation(0);
+    const stage = $("watch-stage");
+    // On a phone or tablet the picture wants the long edge: lock to landscape once it's up.
+    const lockLandscape = () => {
+      if (hereScreen.form !== "computer") quietly(() => globalThis.screen?.orientation?.lock?.("landscape"));
+    };
+    let request = null;
     try {
-      if (document.fullscreenElement) document.exitFullscreen?.()?.catch?.(() => {});
-      else $("watch-stage").requestFullscreen?.()?.catch?.(() => {});
-    } catch { /* stays as it is */ }
+      if (typeof stage?.requestFullscreen === "function" && document.fullscreenEnabled !== false) request = stage.requestFullscreen();
+      else if (typeof stage?.webkitRequestFullscreen === "function") request = stage.webkitRequestFullscreen();
+      else if (typeof watchVideo?.webkitEnterFullscreen === "function") request = watchVideo.webkitEnterFullscreen();
+      else return;
+    } catch {
+      return;
+    }
+    if (request && typeof request.then === "function") request.then(lockLandscape, () => {});
+    else lockLandscape();
+  }
+
+  /** Every way a screen can leave full screen keeps the button honest and frees the rotation lock. */
+  function onFullscreenChange() {
+    if (!isFullscreen()) unlockOrientation();
+    renderWatch();
   }
 
   /* Render. */
@@ -7905,7 +8662,7 @@
     const fullscreen = $("watch-fullscreen");
     fullscreen.hidden = !fullscreenSupported();
     if (!fullscreen.hidden) {
-      const full = Boolean(document.fullscreenElement);
+      const full = isFullscreen();
       setAttr(fullscreen, "aria-label", full ? "Exit full screen" : "Full screen");
       setAttr($("watch-fullscreen-icon"), "href", full ? "#i-shrink" : "#i-expand");
     }
@@ -8091,7 +8848,9 @@
     togglePlay();
   });
   $("watch-fullscreen").addEventListener("click", () => toggleFullscreen());
-  document.addEventListener("fullscreenchange", () => renderWatch());
+  for (const type of ["fullscreenchange", "webkitfullscreenchange"]) document.addEventListener(type, onFullscreenChange);
+  // iPhone Safari's native video player announces itself on the <video>, not the document.
+  for (const type of ["webkitbeginfullscreen", "webkitendfullscreen"]) watchVideo.addEventListener(type, onFullscreenChange);
   $("watch-back").addEventListener("click", () => { haptic(); seekBy(-15); });
   $("watch-forward").addEventListener("click", () => { haptic(); seekBy(15); });
   $("watch-stop").addEventListener("click", () => { haptic(); stopWatching(); });
@@ -8115,15 +8874,36 @@
   });
 
   watchVideo.addEventListener("loadedmetadata", () => {
-    if (watch.pendingSeek === null) return;
-    const target = watch.pendingSeek;
-    watch.pendingSeek = null;
-    try { watchVideo.currentTime = target; } catch { /* the feeder catches up */ }
+    if (!watchMedia || watchMedia.resuming) return;
+    watchMedia.metadata = true;
+    applyPendingSeek();
   });
-  watchVideo.addEventListener("seeking", () => watch.feeder?.seeking());
+  watchVideo.addEventListener("seeking", () => {
+    if (!watchMedia?.metadata || watchMedia.resuming || watchMedia.failed) return;
+    const time = watchVideo.currentTime;
+    if (watchMedia.internalSeek !== null && Math.abs(time - watchMedia.internalSeek) < 0.05) return;
+    if (watch.pendingSeek === null) seekTitle(time + watchOffset());
+  });
+  watchVideo.addEventListener("seeked", () => {
+    if (!watchMedia) return;
+    watchMedia.internalSeek = null;
+    applyPendingSeek();
+    awaitWatchFrame();
+  });
+  watchVideo.addEventListener("progress", () => applyPendingSeek());
+  watchVideo.addEventListener("canplay", () => {
+    applyPendingSeek();
+    awaitWatchFrame();
+  });
   watchVideo.addEventListener("timeupdate", () => {
     watch.feeder?.poke();
+    applyPendingSeek();
+    watchProgress();
+    awaitWatchFrame();
     renderWatchTimes();
+  });
+  watchVideo.addEventListener("play", () => {
+    if (!watchMedia?.resuming && !watchVideo.paused) setPlayIntent(true);
   });
   watchVideo.addEventListener("waiting", () => {
     clearTimeout(watch.holdTimer);
@@ -8132,18 +8912,19 @@
     }, 700);
   });
   watchVideo.addEventListener("playing", () => {
+    if (!watchMedia || watchMedia.resuming || watchMedia.failed) return;
+    watchMedia.playing = true;
+    setPlayIntent(true);
     watch.pausedAt = 0;
-    watch.feeder?.poke();
+    applyPendingSeek();
     clearTimeout(watch.holdTimer);
     if (watch.hold === "Loading…" || watch.hold === "Getting it ready…" || watch.hold === "Tap play to start" || watch.hold.startsWith("Playing on ")) setHold("");
     acquireWakeLock();
     renderWatch();
-    if (!watch.claimed && watch.session) {
-      if (typeof watchVideo.requestVideoFrameCallback === "function") watchVideo.requestVideoFrameCallback(() => onFirstFrame());
-      else onFirstFrame();
-    }
+    awaitWatchFrame();
   });
   watchVideo.addEventListener("pause", () => {
+    if (watchVideo.paused) setPlayIntent(false);
     watch.pausedAt = Date.now();
     releaseWakeLock();
     if (watch.skipPauseReport) watch.skipPauseReport = false;
@@ -8151,6 +8932,7 @@
     renderWatch();
   });
   watchVideo.addEventListener("ended", () => {
+    setPlayIntent(false);
     if (watch.sleep.step === "episode") {
       checkSleep(true);
       return;
@@ -8160,9 +8942,7 @@
     renderWatch();
   });
   watchVideo.addEventListener("error", () => {
-    if (!watch.session) return;
-    setHold("This print won’t play here");
-    renderWatch();
+    recoverWatch(watchMedia);
   });
 
   /* ---------- Start ---------- */
@@ -8235,8 +9015,9 @@
       formatClockMins,
       openConnection,
       loadFeed,
+      ...phoneTestHooks,
       renderShelfGroups,
-      get wallView() { return { name: wall.conn?.name ?? null, ids: wall.items.map((i) => i.id), siblings: wall.siblings.map((s) => s.name) }; },
+      get wallView() { return { name: wall.conn?.name ?? null, ids: wall.items.map((i) => i.id), strip: wall.strip.map((c) => c.name), active: wall.active, origin: wall.origin.title, originKeys: [...wall.origin.keys] }; },
     });
     return;
   }

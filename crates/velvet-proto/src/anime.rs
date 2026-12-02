@@ -90,6 +90,10 @@ pub struct WorkUnitItem {
     pub air_date: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime_mins: Option<u16>,
+    /// TMDb episode `vote_average` (0-10) from the crosswalked season episode;
+    /// `None` when TMDb has no usable vote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<f32>,
     /// `None` for Day-0 simulcasts with no still yet → TV renders the typographic slate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub still_path: Option<String>,

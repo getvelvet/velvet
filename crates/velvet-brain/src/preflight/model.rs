@@ -341,6 +341,9 @@ impl CuesState {
 pub struct AudioTrack {
     /// Container track number (Matroska `TrackNumber`, MP4 `track_ID`).
     pub track_idx: u32,
+    /// Zero-based audio stream ordinal across ALL container audio tracks (including disabled
+    /// tracks), matching FFmpeg's `0:a:<index>` stream specifier.
+    pub stream_index: Option<usize>,
     pub codec: AudioCodec,
     pub channels: Option<u8>,
     /// BCP-47 `LanguageIETF` when present, otherwise the ISO 639-2 `Language`.

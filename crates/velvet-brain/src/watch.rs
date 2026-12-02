@@ -46,6 +46,8 @@ use anyhow::{Context, Result};
 use tokio::sync::Semaphore;
 use velvet_proto::{Audience, WatchSession, WatchSubtitle};
 
+use crate::preflight::model::Container;
+
 use lanes::{AudioPlan, Lane, LanePlan, PlaylistKind};
 use supervisor::{FfmpegInfo, RemuxArgs, Supervised};
 
@@ -81,6 +83,8 @@ pub struct SourceRecord {
     pub season: Option<u16>,
     pub episode: Option<u16>,
     pub registered: Instant,
+    verified_container: Option<Container>,
+    audio_index: Option<usize>,
 }
 
 impl std::fmt::Debug for SourceRecord {
@@ -118,6 +122,8 @@ impl SourceRecord {
             season: media.1,
             episode: media.2,
             registered: Instant::now(),
+            verified_container: None,
+            audio_index: None,
         }
     }
 
@@ -129,15 +135,40 @@ impl SourceRecord {
         &self.headers
     }
 
-    /// Container guess from the served file name (facts decide when present).
-    pub fn demuxer(&self) -> &'static str {
+    pub(crate) fn with_facts(mut self, facts: &lanes::SourceFacts) -> Self {
+        if facts.verified {
+            self.verified_container = Some(facts.container);
+            self.audio_index = facts.main_audio.map(|track| track.index);
+        }
+        self
+    }
+
+    fn container(&self) -> Container {
+        if let Some(container) = self.verified_container {
+            return container;
+        }
+        // Unprobed handoffs keep their filename-based content type.
         let name = self.filename.as_deref().unwrap_or(&self.url).to_ascii_lowercase();
         let name = name.split('?').next().unwrap_or_default();
         if name.ends_with(".mp4") || name.ends_with(".m4v") || name.ends_with(".mov") {
-            "mov"
+            Container::Mp4
         } else {
-            "matroska"
+            Container::Mkv
         }
+    }
+
+    pub(crate) fn content_type(&self) -> &'static str {
+        match self.container() {
+            Container::Mp4 => "video/mp4",
+            Container::Mkv => "video/x-matroska",
+            Container::Ts => "video/mp2t",
+            Container::Avi => "video/x-msvideo",
+            Container::Unknown => "application/octet-stream",
+        }
+    }
+
+    pub fn demuxer(&self) -> &'static str {
+        supervisor::demuxer(self.container())
     }
 }
 
@@ -173,6 +204,8 @@ struct GenSlot {
     /// started it. A late spawn inherits what is left of that request's clock, never a
     /// fresh one of its own.
     due: Option<Instant>,
+    /// Idle cleanup removed an already-dead, incomplete event generation.
+    failed_event: bool,
 }
 
 /// A freshly made generation directory, removed on drop unless it was handed to the
@@ -460,7 +493,6 @@ pub enum WatchError {
 #[derive(Debug, Clone)]
 pub struct ProbedSource {
     pub facts: lanes::SourceFacts,
-    pub audio_channels: Option<u8>,
     /// Video keyframe starts from Matroska `Cues` (the VOD grid).
     pub keyframes_ms: Option<Vec<i64>>,
 }
@@ -718,6 +750,7 @@ impl WatchService {
             *session.last_playlist.lock().unwrap() = None;
             session.rev.fetch_add(1, Ordering::Relaxed);
             let stopped = discard_generation(&mut slot).await;
+            slot.failed_event = false;
             session.parked.store(false, Ordering::SeqCst);
             return stopped;
         }
@@ -825,8 +858,23 @@ impl WatchService {
                 }
                 // Park only what had a generation: a session nobody started yet still
                 // starts on its first poll.
+                let failed_event = if session.is_event()
+                    && slot.child.as_mut().is_none_or(Supervised::exited)
+                    && let Some(dir) = &slot.dir
+                {
+                    match read_event_playlist(dir).await {
+                        Ok(raw) if event_ended(&raw) => {
+                            *session.last_playlist.lock().unwrap() = Some((slot.generation, raw));
+                            false
+                        }
+                        _ => true,
+                    }
+                } else {
+                    false
+                };
                 if discard_generation(&mut slot).await {
-                    session.parked.store(true, Ordering::SeqCst);
+                    slot.failed_event = failed_event;
+                    session.parked.store(!failed_event, Ordering::SeqCst);
                 }
                 let _ = tokio::fs::remove_dir_all(&session.dir).await;
             }
@@ -958,7 +1006,7 @@ impl WatchService {
     /// player must not wake the remux. Only [`Self::reposition`] unparks it. The park is
     /// checked under the slot lock, the same lock the reaper parks under.
     pub async fn event_playlist(self: &Arc<Self>, session: &Arc<Session>) -> Result<(u32, String), WatchError> {
-        let Some((generation, dir)) = self.event_generation(session).await? else {
+        let Some((generation, _, raw)) = self.event_generation(session).await? else {
             return Ok(session
                 .last_playlist
                 .lock()
@@ -966,20 +1014,17 @@ impl WatchService {
                 .clone()
                 .unwrap_or_else(|| (0, hls::EMPTY_EVENT_PLAYLIST.to_string())));
         };
-        let raw = read_scratch(dir.join("index.m3u8")).await.map_err(|_| WatchError::Timeout)?;
-        let raw = String::from_utf8(raw).map_err(|_| WatchError::Failed)?;
-        *session.last_playlist.lock().unwrap() = Some((generation, raw.clone()));
         Ok((generation, raw))
     }
 
     /// The current event generation's directory, started on first use (same deadline and
     /// one-fresh-child rule as [`Self::vod_file`]). A parked session has none.
     pub async fn event_dir(self: &Arc<Self>, session: &Arc<Session>) -> Result<(u32, PathBuf), WatchError> {
-        self.event_generation(session).await?.ok_or(WatchError::NotFound)
+        self.event_generation(session).await?.map(|(generation, dir, _)| (generation, dir)).ok_or(WatchError::NotFound)
     }
 
     /// [`Self::event_dir`], or `None` for a parked session (never a respawn).
-    async fn event_generation(self: &Arc<Self>, session: &Arc<Session>) -> Result<Option<(u32, PathBuf)>, WatchError> {
+    async fn event_generation(self: &Arc<Self>, session: &Arc<Session>) -> Result<Option<(u32, PathBuf, String)>, WatchError> {
         let deadline = Instant::now() + self.startup_deadline();
         let mut spawned_gen: Option<u32> = None;
         loop {
@@ -990,11 +1035,23 @@ impl WatchService {
                 if session.parked() {
                     return Ok(None);
                 }
+                if slot.failed_event {
+                    return Err(WatchError::Failed);
+                }
                 let alive = slot.child.as_mut().is_some_and(|c| !c.exited());
                 if let Some(dir) = slot.dir.clone()
                     && regular_file(&dir.join("index.m3u8"))
                 {
-                    return Ok(Some((slot.generation, dir)));
+                    if !alive {
+                        // A finished generation keeps its files but frees the FFmpeg slot.
+                        slot.child.take();
+                    }
+                    let raw = read_event_playlist(&dir).await?;
+                    if !alive && !event_ended(&raw) {
+                        return Err(WatchError::Failed);
+                    }
+                    *session.last_playlist.lock().unwrap() = Some((slot.generation, raw.clone()));
+                    return Ok(Some((slot.generation, dir, raw)));
                 }
                 if Instant::now() >= deadline {
                     if spawned_gen == Some(slot.generation) || self.stalled(&slot, Output::Playlist) {
@@ -1101,11 +1158,12 @@ impl WatchService {
         };
         let args = RemuxArgs {
             input_url: format!("http://{addr}/src/{}?k={}", session.sid, session.loop_token),
-            demuxer: session.source.demuxer(),
+            container: session.source.container(),
             seek_secs,
             start_number,
             video,
             audio,
+            audio_index: session.source.audio_index.unwrap_or_default(),
             audio_channels: session.audio_channels,
             playlist,
             out_dir: scratch.path().to_path_buf(),
@@ -1171,6 +1229,7 @@ impl Session {
 /// there was a generation to stop.
 async fn stop_generation(session: &Arc<Session>) -> bool {
     let mut slot = session.slot.lock().await;
+    slot.failed_event = false;
     discard_generation(&mut slot).await
 }
 
@@ -1185,6 +1244,15 @@ async fn discard_generation(slot: &mut GenSlot) -> bool {
     }
     slot.due = None;
     had
+}
+
+async fn read_event_playlist(dir: &Path) -> Result<String, WatchError> {
+    let raw = read_scratch(dir.join("index.m3u8")).await.map_err(|_| WatchError::Timeout)?;
+    String::from_utf8(raw).map_err(|_| WatchError::Failed)
+}
+
+fn event_ended(raw: &str) -> bool {
+    raw.lines().any(|line| line.trim() == "#EXT-X-ENDLIST")
 }
 
 /// A regular file that is not a symlink (scratch is never followed through links).

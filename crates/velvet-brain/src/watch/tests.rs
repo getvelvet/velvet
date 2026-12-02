@@ -23,7 +23,7 @@ fn scratch(name: &str) -> PathBuf {
     dir
 }
 
-/// 90 s of 24 fps H.264 (a keyframe every 2 s) with 5.1 AC-3, in Matroska with Cues.
+/// 90 s of 24 fps H.264 (a keyframe every 2 s), with commentary before the main 5.1 AC-3.
 /// Longer than `ffmpeg`'s 24 s read burst, so generations really run at real time.
 async fn fixture(dir: &Path) -> Option<PathBuf> {
     let info = supervisor::probe_ffmpeg().await?;
@@ -34,9 +34,11 @@ async fn fixture(dir: &Path) -> Option<PathBuf> {
             "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24",
             "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
             "-t", "90",
+            "-map", "0:v", "-map", "1:a", "-map", "1:a",
             "-c:v", "libx264", "-preset", "ultrafast", "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
             "-pix_fmt", "yuv420p",
-            "-c:a", "ac3", "-ac", "6", "-b:a", "192k",
+            "-c:a:0", "aac", "-ac:a:0", "1", "-metadata:s:a:0", "title=Commentary", "-disposition:a:0", "default+comment",
+            "-c:a:1", "ac3", "-ac:a:1", "6", "-b:a:1", "192k", "-disposition:a:1", "default",
         ])
         .arg(&out)
         .status()
@@ -85,37 +87,33 @@ fn chrome() -> ScreenCaps {
     ScreenCaps { mse: true, audio_decode: vec!["aac".into(), "opus".into()], max_height: Some(1080), ..Default::default() }
 }
 
-/// Find a box's payload (`type` at depth-first first match) in an ISO BMFF buffer.
-fn find_box<'a>(buf: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
+fn find_boxes<'a>(buf: &'a [u8], kind: &[u8; 4]) -> Vec<&'a [u8]> {
+    let mut found = Vec::new();
     let mut i = 0;
     while i + 8 <= buf.len() {
-        let size = u32::from_be_bytes(buf[i..i + 4].try_into().ok()?) as usize;
+        let size = u32::from_be_bytes(buf[i..i + 4].try_into().unwrap()) as usize;
         let name = &buf[i + 4..i + 8];
         if size < 8 || i + size > buf.len() {
-            return None;
+            break;
         }
         let payload = &buf[i + 8..i + size];
         if name == kind {
-            return Some(payload);
-        }
-        if matches!(name, b"moov" | b"trak" | b"mdia" | b"moof" | b"traf")
-            && let Some(found) = find_box(payload, kind)
-        {
-            return Some(found);
+            found.push(payload);
+        } else if matches!(name, b"moov" | b"trak" | b"mdia" | b"moof" | b"traf") {
+            found.extend(find_boxes(payload, kind));
         }
         i += size;
     }
-    None
+    found
 }
 
 fn video_timescale(init: &[u8]) -> u32 {
-    let mdhd = find_box(init, b"mdhd").expect("mdhd");
+    let mdhd = find_boxes(init, b"mdhd")[0];
     let at = if mdhd[0] == 1 { 4 + 16 } else { 4 + 8 };
     u32::from_be_bytes(mdhd[at..at + 4].try_into().unwrap())
 }
 
-fn first_tfdt(segment: &[u8]) -> u64 {
-    let tfdt = find_box(segment, b"tfdt").expect("tfdt");
+fn decode_tfdt(tfdt: &[u8]) -> u64 {
     if tfdt[0] == 1 {
         u64::from_be_bytes(tfdt[4..12].try_into().unwrap())
     } else {
@@ -146,7 +144,6 @@ async fn rig(name: &str) -> Option<Rig> {
     let read = prober.read_cue_index(&url, &[], Duration::from_secs(5)).await.unwrap();
     let probed = ProbedSource {
         facts,
-        audio_channels: report.facts.audio_tracks.first().and_then(|t| t.channels),
         keyframes_ms: Some(read.index.keyframes_ms),
     };
     let size = std::fs::metadata(&file).unwrap().len();
@@ -167,14 +164,14 @@ fn new_session(rig: &Rig, start: f64) -> NewSession {
     let env = Env { ffmpeg: true, locality: Locality::Lan };
     let plan = lanes::plan_lane(&rig.probed.facts, &chrome(), &env, false);
     NewSession {
-        source: rig.source.clone(),
+        source: rig.source.clone().with_facts(&rig.probed.facts),
         plan,
         keyframes_ms: rig.probed.keyframes_ms.clone(),
         start_secs: start,
         meta: SessionMeta { title: "Fixture".into(), media_id: "movie:1".into(), duration_secs: Some(90.0), ..Default::default() },
         owner_principal: "remote:test".into(),
         playback_id: "catch-1".into(),
-        audio_channels: rig.probed.audio_channels,
+        audio_channels: rig.probed.facts.main_audio.and_then(|track| track.channels),
     }
 }
 
@@ -190,6 +187,8 @@ async fn cues_grid_remux_seeks_far_on_keyframes_with_absolute_timestamps_then_te
     };
     assert_eq!(playlist, PlaylistKind::Vod);
     assert_eq!(audio, lanes::AudioPlan::Aac { night: false }, "AC-3 becomes stereo AAC for Chrome");
+    let main = rig.probed.facts.main_audio.unwrap();
+    assert_eq!((main.index, main.channels), (1, Some(6)), "the plan skips the first (commentary) audio track");
     let segments = session.segments().unwrap().to_vec();
     assert_eq!(segments.len(), 45);
     let playlist = hls::vod_playlist(&segments, &session.media_query());
@@ -200,11 +199,16 @@ async fn cues_grid_remux_seeks_far_on_keyframes_with_absolute_timestamps_then_te
     let init = rig.service.vod_file(&session, None).await.unwrap();
     let init_bytes = std::fs::read(&init).unwrap();
     let timescale = video_timescale(&init_bytes);
+    let seg0 = std::fs::read(rig.service.vod_file(&session, Some(0)).await.unwrap()).unwrap();
+    let tfdt = find_boxes(&seg0, b"tfdt");
+    assert_eq!(tfdt.len(), 2, "video and AAC both have decode times");
+    let audio_start = decode_tfdt(tfdt[1]);
+    assert!(audio_start < 4800, "AAC starts within 100 ms of zero at 48 kHz: {audio_start}");
     let seg1 = std::fs::read(rig.service.vod_file(&session, Some(1)).await.unwrap()).unwrap();
     let (gen1, dir1, pid1) = session.generation_for_tests().await;
     assert_eq!(gen1, 1);
     assert!(pid1.is_some());
-    let t1 = first_tfdt(&seg1) as f64 / f64::from(timescale);
+    let t1 = decode_tfdt(find_boxes(&seg1, b"tfdt")[0]) as f64 / f64::from(timescale);
     assert!((t1 - 2.0).abs() < 0.15, "segment 1 starts at {t1}");
 
     // A far seek: a fresh generation, the old loader discarded, timestamps absolute.
@@ -213,7 +217,7 @@ async fn cues_grid_remux_seeks_far_on_keyframes_with_absolute_timestamps_then_te
     assert_eq!(gen2, 2, "a far seek respawns");
     assert_ne!(dir1, dir2);
     assert!(!dir1.unwrap().exists(), "the old generation's scratch is gone");
-    let t40 = first_tfdt(&seg40) as f64 / f64::from(timescale);
+    let t40 = decode_tfdt(find_boxes(&seg40, b"tfdt")[0]) as f64 / f64::from(timescale);
     assert!((t40 - 80.0).abs() < 0.15, "segment 40 starts at {t40}");
     let init2 = std::fs::read(rig.service.vod_file(&session, None).await.unwrap()).unwrap();
     assert_eq!(init_bytes, init2, "every generation shares one init segment");
@@ -402,6 +406,56 @@ printf 'i' > "$d/init.mp4"
 printf 's' > "$d/0.m4s"
 printf '#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MAP:URI="init.mp4"\n#EXTINF:4.0,\n0.m4s\n' > "$last"
 exec sleep 30"#;
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_exited_event_generation_only_serves_a_finished_playlist() {
+    let script = EVENT_FFMPEG.replace("exec sleep 30", "exit 1");
+    let rig = fake("failed-event", &script);
+    let session = rig.session(PlaylistKind::Event, 0.0);
+    let _ = rig.service.event_playlist(&session).await;
+    let (_, dir, _) = session.generation_for_tests().await;
+    assert!(dir.unwrap().join("index.m3u8").is_file());
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while rig.service.running_children().await != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(rig.service.event_playlist(&session).await, Err(WatchError::Failed));
+    assert_eq!(rig.service.permits.available_permits(), supervisor::MAX_FFMPEG);
+    session.age_media_for_tests(IDLE_TEARDOWN + Duration::from_secs(1));
+    rig.service.reap_once().await;
+    rig.service.reap_once().await;
+    assert_eq!(rig.service.event_playlist(&session).await, Err(WatchError::Failed));
+    assert_eq!(rig.spawns().len(), 1);
+    rig.service.reposition(&session, Some(12.0)).await;
+    assert_eq!(rig.service.event_playlist(&session).await, Err(WatchError::Failed));
+    assert_eq!(rig.spawns().len(), 2);
+    rig.service.shutdown().await;
+    let _ = std::fs::remove_dir_all(&rig.data);
+
+    let script = EVENT_FFMPEG.replace("exec sleep 30", r#"printf '#EXT-X-ENDLIST\n' >> "$last""#);
+    let rig = fake("finished-event", &script);
+    let session = rig.session(PlaylistKind::Event, 0.0);
+    let (_, raw) = rig.service.event_playlist(&session).await.unwrap();
+    assert!(raw.lines().any(|line| line == "#EXT-X-ENDLIST"));
+    rig.service.shutdown().await;
+    let _ = std::fs::remove_dir_all(&rig.data);
+}
+
+#[test]
+fn verified_container_owns_original_file_content_type() {
+    let source = SourceRecord::new(
+        "extensionless".into(), "https://example.test/download?id=234".into(), Vec::new(), None,
+        None, None, None, (None, None, None),
+    );
+    let mp4 = source.clone().with_facts(&lanes::SourceFacts { container: Container::Mp4, verified: true, ..Default::default() });
+    assert_eq!(mp4.content_type(), "video/mp4");
+    assert_eq!(mp4.demuxer(), "mov");
+    let mkv = source.with_facts(&lanes::SourceFacts { container: Container::Mkv, verified: true, ..Default::default() });
+    assert_eq!(mkv.content_type(), "video/x-matroska");
+    assert_eq!(mkv.demuxer(), "matroska");
+}
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

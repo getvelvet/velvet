@@ -26,6 +26,19 @@ pub const HOUSE_LIGHTS_ARM_SECS: f32 = 25.0;
 pub const CHAPTER_PREV_RESTART_SECS: f32 = 3.0;
 /// A position this close before a chapter start already counts as inside it (seek landing slop).
 pub const CHAPTER_POS_TOLERANCE_SECS: f32 = 0.5;
+/// Chapter Snap gate: dense auto-chapters (more than 64, or under 90 s on average) never snap.
+pub const CHAPTER_SNAP_MAX_CHAPTERS: usize = 64;
+pub const CHAPTER_SNAP_MIN_AVG_SECS: f32 = 90.0;
+/// Tap rungs below this magnitude (the first two short steps) never snap.
+pub const CHAPTER_SNAP_FIRST_STEP: u32 = 3;
+/// Snap window: a quarter of the jump, clamped to 8..20 s.
+pub const CHAPTER_SNAP_WINDOW_FRAC: f32 = 0.25;
+pub const CHAPTER_SNAP_WINDOW_MIN_SECS: f32 = 8.0;
+pub const CHAPTER_SNAP_WINDOW_MAX_SECS: f32 = 20.0;
+/// Chapters past this fraction of the runtime (end credits tail) are never snap targets.
+pub const CHAPTER_SNAP_MAX_FRAC: f32 = 0.98;
+/// Hold-scrub tactile detent at a chapter start.
+pub const SCRUB_DETENT_SECS: f32 = 0.35;
 /// The Print appears in the Source Picker after this long on one row.
 pub const PRINT_DWELL_SECS: f32 = 0.7;
 
@@ -782,13 +795,28 @@ pub fn tonightLensFor(feed_id: []const u8) TonightLens {
 
 /// The strip only shows connections that lead somewhere (two titles or more).
 pub const MIN_CONNECTION_TITLES: u32 = 2;
-pub const MAX_WALL_SIBLINGS: usize = 3;
 pub const WALL_COLS: usize = 6;
 /// Sibling swap: 140 ms out + 140 ms in through the Monolith canvas (280 ms crossfade).
 pub const WALL_SWAP_HALF_SECS: f32 = 0.14;
 pub const TRAIL_MAX: usize = 8;
 
 /// A media id held by value (trail frames, focus restore, the wall's originating film).
+/// A title held by value (the wall's `FROM <ORIGIN TITLE>` caption survives the trail).
+pub const TitleBuf = struct {
+    len: usize = 0,
+    buf: [160]u8 = undefined,
+
+    pub fn set(self: *TitleBuf, s: []const u8) void {
+        const n = types.utf8FloorLen(s, self.buf.len);
+        @memcpy(self.buf[0..n], s[0..n]);
+        self.len = n;
+    }
+
+    pub fn get(self: *const TitleBuf) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
 pub const IdBuf = struct {
     len: usize = 0,
     buf: [128]u8 = undefined,
@@ -819,11 +847,18 @@ pub const WallState = struct {
     pending: ?types.ConnectionWallData = null,
     swapping: bool = false,
     content: motion.Tween = motion.Tween.init(WALL_SWAP_HALF_SECS, WALL_SWAP_HALF_SECS),
-    siblings: [MAX_WALL_SIBLINGS]types.ConnectionRef = undefined,
-    sibling_count: usize = 0,
-    sibling_idx: usize = 0,
+    /// The originating film's connections in Detail order, the wall on screen included. Chips
+    /// never reorder or swap places: picking one only moves `strip_active`.
+    strip: [types.MAX_DETAIL_CONNECTIONS]types.ConnectionRef = undefined,
+    strip_count: usize = 0,
+    /// The chip whose wall is on screen (Ink + Champagne underline).
+    strip_active: usize = 0,
+    /// The chip the focus ring sits on while `.wall_siblings` has focus.
+    strip_focus: usize = 0,
     /// The film the wall was opened from (8px Champagne dot).
     origin: IdBuf = .{},
+    /// Its title, for the `FROM DUNE: PART TWO` caption ("" from Search's Entity Hops).
+    origin_title: TitleBuf = .{},
     focus_idx: usize = 0,
     /// Back trail: the film to refocus by id once the answer lands.
     restore_focus: IdBuf = .{},
@@ -853,10 +888,12 @@ pub const DetailFrame = struct {
 
 pub const WallFrame = struct {
     conn: types.ConnectionRef,
-    siblings: [MAX_WALL_SIBLINGS]types.ConnectionRef,
-    sibling_count: usize,
-    sibling_idx: usize,
+    strip: [types.MAX_DETAIL_CONNECTIONS]types.ConnectionRef,
+    strip_count: usize,
+    strip_active: usize,
+    strip_focus: usize,
     origin: IdBuf,
+    origin_title: TitleBuf,
     focus: IdBuf,
     focus_idx: usize,
     zone: types.FocusZone,
@@ -922,6 +959,11 @@ pub const AppState = struct {
     search_hop_idx: usize = 0,
     /// Tonight's Screening Plan: `Lights out` and the frozen Ends Before budget.
     lights_out: types.LightsOut = .default,
+    /// `Ends Before 10:30 PM` / `Nothing ends before 10:30 tonight`, refilled by `setLightsOut`.
+    lights_out_lens_buf: [40]u8 = undefined,
+    lights_out_lens_len: usize = 0,
+    lights_out_empty_buf: [48]u8 = undefined,
+    lights_out_empty_len: usize = 0,
     tonight_budget: ?u16 = null,
     tonight_budget_init: bool = false,
     detail_return_mode: types.ScreenMode = .browse,
@@ -1036,6 +1078,10 @@ pub const AppState = struct {
     instant_trailer_enabled: bool = false,
     auto_play_next_enabled: bool = true,
     skip_segments_mode: types.SkipSegmentsMode = .ask,
+    /// Settings › Playback › Chapters (default Off): gates every chapter surface — scrub ticks,
+    /// the chapter pill, the Chapters OSD control/rail, chapter hops and Chapter Snap. Skip
+    /// segments and the credits Up Next are independent of it.
+    chapters_enabled: bool = false,
     tray_hint_uses: u8 = 0,
     playback_queue: PlaybackQueueState = .{},
     episode_tray: EpisodeTrayState = .{},
@@ -1110,6 +1156,7 @@ pub const AppState = struct {
             .allocator = allocator,
             .commands = std.ArrayList([:0]u8).init(allocator),
         };
+        st.refreshLightsOutLabels();
         st.syncFocusTargets(true);
         return st;
     }
@@ -1165,6 +1212,7 @@ pub const AppState = struct {
         if (patch.instant_trailer) |v| self.instant_trailer_enabled = v;
         if (patch.auto_play_next) |v| self.auto_play_next_enabled = v;
         if (patch.skip_segments) |v| self.skip_segments_mode = v;
+        if (patch.chapters_enabled) |v| self.setChaptersEnabled(v);
         if (patch.tray_hint_uses) |v| self.tray_hint_uses = v;
         if (patch.reduced_motion) |v| self.setReducedMotion(v);
         if (patch.lights_out) |v| self.setLightsOut(v, false);
@@ -1217,7 +1265,7 @@ pub const AppState = struct {
         var buf: [448]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"auto_play_next\":{s},\"skip_segments\":\"{s}\",\"reduced_motion\":{s},\"match_frame_rate\":{s}}}",
+            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"auto_play_next\":{s},\"skip_segments\":\"{s}\",\"reduced_motion\":{s},\"match_frame_rate\":{s},\"chapters_enabled\":{s}}}",
             .{
                 self.audio_output.wire(),
                 if (self.volume_leveling_enabled) "true" else "false",
@@ -1228,6 +1276,7 @@ pub const AppState = struct {
                 self.skip_segments_mode.wire(),
                 if (self.reduced_motion) "true" else "false",
                 if (self.match_frame_rate) "true" else "false",
+                if (self.chapters_enabled) "true" else "false",
             },
         ) catch return;
         self.pushCommand(msg);
@@ -1356,11 +1405,51 @@ pub const AppState = struct {
         self.syncCaptionSafeRect();
     }
 
-    /// Playback stopped: chapters and Print go with it (the caller re-syncs the caption rect).
+    /// Playback stopped: chapters and Print go with it (the caller re-syncs the caption rect),
+    /// and so does the video geometry (the next title reports its own).
     fn clearPlaybackInfo(self: *AppState) void {
         self.playback_info.deinit(self.allocator);
         self.playback_info = .{};
         self.onChaptersChanged();
+        self.playback.video_aspect = 0.0;
+        self.playback.video_fit = .fit;
+    }
+
+    // =============================================================================
+    // Picture: Fit / Fill for non-16:9 video (Projectionist Rail › Picture)
+    // =============================================================================
+
+    /// More than 4% away from 16:9 (2.39:1 scope, 1.85:1 flat, 4:3): Fit / Fill is a real choice.
+    pub fn videoZoomable(self: *const AppState) bool {
+        const a = self.playback.video_aspect;
+        if (!(a > 0.0)) return false;
+        const wide: f32 = 16.0 / 9.0;
+        return @abs(a - wide) / wide > 0.04;
+    }
+
+    /// `nativeSetVideoGeometryJson`: the shell's measured aspect and the Fit / Fill it applied.
+    /// Kept apart from playback info so a geometry change never clobbers chapters.
+    pub fn setVideoGeometryJson(self: *AppState, json_bytes: []const u8) !void {
+        const g = try json_parse.parseVideoGeometry(self.allocator, json_bytes);
+        if (g.aspect) |a| self.playback.video_aspect = a;
+        if (g.fit) |f| self.playback.video_fit = f;
+        if (!self.videoZoomable() and self.playback_rail.open and !self.playback_rail.chapters and self.playback_rail.tab == .picture) {
+            self.setPlaybackRailTab(.style);
+        }
+    }
+
+    /// Picks Fit or Fill; the shell applies it and remembers it for this film / series.
+    pub fn setVideoFit(self: *AppState, fit: types.VideoFit) void {
+        if (self.playback.video_fit == fit) return;
+        self.playback.video_fit = fit;
+        var buf: [64]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "{{\"cmd\":\"set_video_fit\",\"mode\":\"{s}\"}}", .{fit.wire()}) catch return;
+        self.pushCommand(msg);
+    }
+
+    /// Whether rail tab `tab` is offered right now.
+    pub fn railTabAvailable(self: *const AppState, tab: types.PlaybackRailTab) bool {
+        return tab != .picture or self.videoZoomable();
     }
 
     fn onChaptersChanged(self: *AppState) void {
@@ -1372,13 +1461,132 @@ pub const AppState = struct {
         }
     }
 
+    /// Applies Settings › Playback › Chapters. Turning it off mid-playback drops any armed
+    /// Chapter Snap / hold detent, retires the Chapters control and closes an open Chapters rail;
+    /// skip segments and Up Next are untouched.
+    pub fn setChaptersEnabled(self: *AppState, enabled: bool) void {
+        if (self.chapters_enabled == enabled) return;
+        self.chapters_enabled = enabled;
+        if (!enabled) {
+            self.playback.skip_snap_secs = null;
+            self.playback.skip_snap_chapter = null;
+            self.playback.scrub_detent_secs = 0.0;
+            self.playback.scrub_detent_dir = 0;
+            self.playback.scrub_detent_chapter = null;
+        } else {
+            self.recomputeSkipSnap();
+        }
+        self.onChaptersChanged();
+        self.syncCaptionSafeRect();
+    }
+
     pub fn chapters(self: *const AppState) []const types.PlaybackChapter {
         return self.playback_info.chapters;
     }
 
     /// Chapter chrome and hops need at least two chapters on a real (>= 2 min) title.
     pub fn chaptersUsable(self: *const AppState) bool {
+        if (!self.chapters_enabled) return false;
         return self.playback_info.chapters.len >= 2 and self.playback.dur_secs >= 120.0;
+    }
+
+    /// Chapter Snap applies only to real, sparse chapters (see `CHAPTER_SNAP_*`).
+    pub fn chapterSnapEnabled(self: *const AppState) bool {
+        if (!self.chaptersUsable()) return false;
+        const n = self.playback_info.chapters.len;
+        if (n > CHAPTER_SNAP_MAX_CHAPTERS) return false;
+        return self.playback.dur_secs / @as(f32, @floatFromInt(n)) >= CHAPTER_SNAP_MIN_AVG_SECS;
+    }
+
+    /// The chapter start a tap jump snaps to, or null. `delta` is the signed rung jump from
+    /// `anchor`; the target must sit beyond the anchor in the jump's direction by at least one
+    /// seek step, within the window around `anchor + delta`, and before the credits tail.
+    pub fn chapterSnapTarget(self: *const AppState, anchor: f32, step_idx: i32) ?usize {
+        if (!self.chapterSnapEnabled()) return null;
+        if (@abs(step_idx) < CHAPTER_SNAP_FIRST_STEP) return null;
+        const delta: f32 = @floatFromInt(self.seek_step.tapDeltaSecs(step_idx));
+        if (delta == 0.0) return null;
+        const raw = anchor + delta;
+        const window = std.math.clamp(CHAPTER_SNAP_WINDOW_FRAC * @abs(delta), CHAPTER_SNAP_WINDOW_MIN_SECS, CHAPTER_SNAP_WINDOW_MAX_SECS);
+        const min_gap: f32 = @floatFromInt(self.seek_step.secs());
+        const max_pos = CHAPTER_SNAP_MAX_FRAC * self.playback.dur_secs;
+        var best: ?usize = null;
+        var best_d: f32 = std.math.inf(f32);
+        for (self.playback_info.chapters, 0..) |c, i| {
+            const st = c.start_secs;
+            if (st > max_pos) continue;
+            if (delta > 0.0) {
+                if (st < anchor + min_gap) continue;
+            } else {
+                if (st > anchor - min_gap) continue;
+            }
+            const d = @abs(st - raw);
+            if (d > window) continue;
+            if (d < best_d) {
+                best_d = d;
+                best = i;
+            }
+        }
+        return best;
+    }
+
+    /// The first chapter start a hold step from `base` to `target` crosses (direction `dir`).
+    fn chapterCrossed(self: *const AppState, base: f32, target: f32, dir: i8) ?usize {
+        if (!self.chapterSnapEnabled()) return null;
+        const max_pos = CHAPTER_SNAP_MAX_FRAC * self.playback.dur_secs;
+        const list = self.playback_info.chapters;
+        if (dir > 0) {
+            for (list, 0..) |c, i| {
+                if (c.start_secs > max_pos) break;
+                if (c.start_secs > base + CHAPTER_POS_TOLERANCE_SECS and c.start_secs <= target) return i;
+            }
+        } else {
+            var i = list.len;
+            while (i > 0) {
+                i -= 1;
+                const st = list[i].start_secs;
+                if (st > max_pos) continue;
+                if (st < base - CHAPTER_POS_TOLERANCE_SECS and st >= target) return i;
+            }
+        }
+        return null;
+    }
+
+    /// The chapter the scrub is magnetized to right now (pending tap snap or hold detent).
+    pub fn chapterSnapHot(self: *const AppState) ?usize {
+        if (self.playback.skip_active) {
+            if (self.playback.skip_snap_chapter) |c| return c;
+            return null;
+        }
+        if (self.playback.scrub_detent_secs > 0.0) {
+            if (self.playback.scrub_detent_chapter) |c| return c;
+        }
+        return null;
+    }
+
+    /// Normalized position of the magnetized chapter's tick (0 = none) for the scrub bar.
+    pub fn chapterSnapHotFraction(self: *const AppState) f32 {
+        const idx = self.chapterSnapHot() orelse return 0.0;
+        const list = self.playback_info.chapters;
+        if (idx >= list.len or self.playback.dur_secs <= 0.0) return 0.0;
+        return std.math.clamp(list[idx].start_secs / self.playback.dur_secs, 0.0, 1.0);
+    }
+
+    /// Skip-badge chapter label: `Ch 4 · The Water of Life`, or `Ch 4` for an untitled chapter.
+    pub fn chapterSnapLabel(self: *const AppState, idx: usize, buf: []u8) []const u8 {
+        const list = self.playback_info.chapters;
+        if (idx >= list.len) return "";
+        if (list[idx].title.len > 0) return std.fmt.bufPrint(buf, "Ch {d} · {s}", .{ idx + 1, list[idx].title }) catch std.fmt.bufPrint(buf, "Ch {d}", .{idx + 1}) catch "";
+        return std.fmt.bufPrint(buf, "Ch {d}", .{idx + 1}) catch "";
+    }
+
+    fn recomputeSkipSnap(self: *AppState) void {
+        self.playback.skip_snap_secs = null;
+        self.playback.skip_snap_chapter = null;
+        if (!self.playback.skip_active) return;
+        const idx = self.chapterSnapTarget(self.playback.skip_anchor_secs, self.playback.skip_step_idx) orelse return;
+        self.playback.skip_snap_secs = self.playback_info.chapters[idx].start_secs;
+        self.playback.skip_snap_chapter = @intCast(idx);
     }
 
     /// Index of the chapter containing `secs`, or null when `secs` is before the first chapter.
@@ -1416,6 +1624,7 @@ pub const AppState = struct {
     /// otherwise the episodic queue's ticks exactly as before. None for > 16 chapters.
     pub fn scrubTicks(self: *const AppState, out: *[types.MAX_CHAPTER_TICKS]f32) usize {
         @memset(out, 0.0);
+        if (!self.chapters_enabled) return 0;
         if (self.playback.dur_secs < 120.0) return 0;
         const list = self.playback_info.chapters;
         if (list.len >= 2) {
@@ -2309,7 +2518,7 @@ pub const AppState = struct {
                 else => false,
             },
             .detail => z == .detail_actions or (z == .detail_connections and self.detail_conn_count > 0),
-            .connection_wall => z == .wall_grid or (z == .wall_siblings and self.wall.sibling_count > 0),
+            .connection_wall => z == .wall_grid or (z == .wall_siblings and self.wallStripNavigable()),
             .browse => if (self.drawer.open)
                 z == .drawer
             else switch (self.section) {
@@ -3538,13 +3747,27 @@ pub const AppState = struct {
 
     pub fn categories(self: *const AppState, tab: types.FilterTab) CategoryIterator {
         const discovered = if (self.discovery) |d| d.categories else &.{};
-        return .{ .discovered = discovered, .section = self.section.railSectionKey(), .group = self.groupKey(tab) };
+        return .{
+            .discovered = discovered,
+            .section = self.section.railSectionKey(),
+            .group = self.groupKey(tab),
+            .hide_ends_before = self.lights_out.isOff(),
+        };
+    }
+
+    /// The strip with every lens, Ends Before included even when Lights out is Off.
+    fn categoriesUnfiltered(self: *const AppState, tab: types.FilterTab) CategoryIterator {
+        var it = self.categories(tab);
+        it.hide_ends_before = false;
+        return it;
     }
 
     pub const CategoryIterator = struct {
         discovered: []const types.DiscoveryCategory,
         section: []const u8,
         group: []const u8,
+        /// Lights out is Off: the Ends Before lens leaves the strip (Under 95 / Miniseries stay).
+        hide_ends_before: bool = false,
         index: usize = 0,
 
         pub fn next(self: *CategoryIterator) ?CategoryRef {
@@ -3552,19 +3775,20 @@ pub const AppState = struct {
                 while (self.index < self.discovered.len) {
                     const cat = self.discovered[self.index];
                     self.index += 1;
-                    if (self.matches(cat.section, cat.group)) return .{ .id = cat.id, .label = cat.label };
+                    if (self.matches(cat.section, cat.group, cat.id)) return .{ .id = cat.id, .label = cat.label };
                 }
             } else {
                 while (self.index < BUILTIN_CATEGORIES.len) {
                     const cat = BUILTIN_CATEGORIES[self.index];
                     self.index += 1;
-                    if (self.matches(cat.section, cat.group)) return .{ .id = cat.id, .label = cat.label };
+                    if (self.matches(cat.section, cat.group, cat.id)) return .{ .id = cat.id, .label = cat.label };
                 }
             }
             return null;
         }
 
-        fn matches(self: *const CategoryIterator, section: []const u8, group: []const u8) bool {
+        fn matches(self: *const CategoryIterator, section: []const u8, group: []const u8, id: []const u8) bool {
+            if (self.hide_ends_before and std.mem.eql(u8, id, ENDS_BEFORE_FEED)) return false;
             return std.mem.eql(u8, self.section, section) and std.mem.eql(u8, self.group, group);
         }
     };
@@ -3805,7 +4029,7 @@ pub const AppState = struct {
         detail_action_idx: usize,
         detail_conn_idx: usize,
         wall_focus_idx: usize,
-        wall_sibling_idx: usize,
+        wall_strip_focus: usize,
         search_hop_idx: usize,
         season_idx: usize,
         episode_idx: usize,
@@ -3842,7 +4066,7 @@ pub const AppState = struct {
             .detail_action_idx = self.detail_action_idx,
             .detail_conn_idx = self.detail_conn_idx,
             .wall_focus_idx = self.wall.focus_idx,
-            .wall_sibling_idx = self.wall.sibling_idx,
+            .wall_strip_focus = self.wall.strip_focus,
             .search_hop_idx = self.search_hop_idx,
             .season_idx = self.season_idx,
             .episode_idx = self.episode_idx,
@@ -4434,6 +4658,8 @@ pub const AppState = struct {
                 n += 1;
                 buf[n] = .skip_segments;
                 n += 1;
+                buf[n] = .chapters;
+                n += 1;
                 buf[n] = .match_frame_rate;
                 n += 1;
                 buf[n] = .instant_trailer;
@@ -4621,7 +4847,7 @@ pub const AppState = struct {
                 self.skip_segments_mode = next;
                 self.emitPlaybackSettings();
             },
-            .lights_out => self.setLightsOut(types.LightsOut.fromIndex(idx), true),
+            .lights_out => self.setLightsOut(types.LightsOut.fromIndex(@min(idx, types.LightsOut.LADDER_LEN - 1)), true),
             .sub_default => {
                 const opts = [_]types.SubtitleDefaultMode{ .on, .forced_only, .off };
                 const next = opts[@min(idx, opts.len - 1)];
@@ -4804,7 +5030,7 @@ pub const AppState = struct {
         }
     }
 
-    fn activateSettingsRow(self: *AppState, row: types.SettingsRowId, allow_actions: bool) void {
+    pub fn activateSettingsRow(self: *AppState, row: types.SettingsRowId, allow_actions: bool) void {
         if (row != .reset_settings) self.settings_reset_armed = false;
         switch (row) {
             .audio_output => {
@@ -4841,6 +5067,10 @@ pub const AppState = struct {
             },
             .skip_segments => {
                 self.skip_segments_mode = self.skip_segments_mode.next();
+                self.emitPlaybackSettings();
+            },
+            .chapters => {
+                self.setChaptersEnabled(!self.chapters_enabled);
                 self.emitPlaybackSettings();
             },
             .lights_out => self.setLightsOut(self.lights_out.next(), true),
@@ -4915,6 +5145,7 @@ pub const AppState = struct {
         self.instant_trailer_enabled = false;
         self.auto_play_next_enabled = true;
         self.skip_segments_mode = .ask;
+        self.setChaptersEnabled(false);
         self.tray_hint_uses = 0;
         self.setReducedMotion(false);
         self.setLightsOut(.default, false);
@@ -5388,7 +5619,7 @@ pub const AppState = struct {
         self.detail_item = null;
         self.resetDetailHistory();
         const conn = self.detail_conns[idx];
-        self.enterWall(conn, item.id, self.detail_conns[0..self.detail_conn_count]);
+        self.enterWall(conn, item.id, item.title, self.detail_conns[0..self.detail_conn_count]);
     }
 
     fn pushTrail(self: *AppState, frame: TrailFrame) void {
@@ -5430,23 +5661,39 @@ pub const AppState = struct {
         self.wall.pending = null;
         self.wall.swapping = false;
         self.wall.want = .{};
-        self.wall.sibling_count = 0;
+        self.wall.strip_count = 0;
+        self.wall.strip_active = 0;
+        self.wall.strip_focus = 0;
+        self.wall.origin_title = .{};
         self.wall.content.snap(false);
     }
 
-    fn enterWall(self: *AppState, conn: types.ConnectionRef, origin_id: []const u8, siblings: []const types.ConnectionRef) void {
+    /// Opens the wall for `conn`. `strip` is the originating film's Detail strip, copied whole
+    /// and in order (the active connection stays in its own slot); empty from Search's hops,
+    /// where the strip is just `conn`.
+    fn enterWall(self: *AppState, conn: types.ConnectionRef, origin_id: []const u8, origin_title: []const u8, strip: []const types.ConnectionRef) void {
         if (self.screen_mode == .browse) self.wall_return_zone = self.focus_zone;
         self.stopTrailerIfActive();
         self.resetWallData();
         self.wall.want = conn;
         self.wall.origin.set(origin_id);
-        for (siblings) |*sib| {
-            if (sib.sameAs(&conn)) continue;
-            if (self.wall.sibling_count == MAX_WALL_SIBLINGS) break;
-            self.wall.siblings[self.wall.sibling_count] = sib.*;
-            self.wall.sibling_count += 1;
+        self.wall.origin_title.set(origin_title);
+        var active: ?usize = null;
+        for (strip) |*c| {
+            if (self.wall.strip_count == self.wall.strip.len) break;
+            if (active == null and c.sameAs(&conn)) active = self.wall.strip_count;
+            self.wall.strip[self.wall.strip_count] = c.*;
+            self.wall.strip_count += 1;
         }
-        self.wall.sibling_idx = 0;
+        if (active == null) {
+            // Not on the strip (Search hop): the wall's own chip, appended (or in the last slot).
+            const slot = @min(self.wall.strip_count, self.wall.strip.len - 1);
+            self.wall.strip[slot] = conn;
+            self.wall.strip_count = slot + 1;
+            active = slot;
+        }
+        self.wall.strip_active = active.?;
+        self.wall.strip_focus = active.?;
         self.wall.focus_idx = 0;
         self.wall.user_moved = false;
         self.wall.restore_focus.clear();
@@ -5522,8 +5769,19 @@ pub const AppState = struct {
         return &items[@min(self.wall.focus_idx, items.len - 1)];
     }
 
-    pub fn wallSiblings(self: *const AppState) []const types.ConnectionRef {
-        return self.wall.siblings[0..self.wall.sibling_count];
+    /// Every chip on the wall's strip, in Detail order (the active one included).
+    pub fn wallStrip(self: *const AppState) []const types.ConnectionRef {
+        return self.wall.strip[0..self.wall.strip_count];
+    }
+
+    /// The strip only takes focus when there is another wall to pick.
+    pub fn wallStripNavigable(self: *const AppState) bool {
+        return self.wall.strip_count > 1;
+    }
+
+    /// `DUNE: PART TWO` source for the `FROM …` caption ("" when opened from Search).
+    pub fn wallOriginTitle(self: *const AppState) []const u8 {
+        return self.wall.origin_title.get();
     }
 
     /// The node on screen: the answer's own name once it lands, the request's until then.
@@ -5572,24 +5830,30 @@ pub const AppState = struct {
         const items = self.wall.items();
         const n = items.len;
         if (self.focus_zone == .wall_siblings) {
-            const sc = self.wall.sibling_count;
-            if (sc == 0) {
+            const sc = self.wall.strip_count;
+            if (sc <= 1) {
                 self.focus_zone = .wall_grid;
                 return;
             }
-            const si = @min(self.wall.sibling_idx, sc - 1);
+            const si = @min(self.wall.strip_focus, sc - 1);
             switch (action) {
                 .left => if (si > 0) {
-                    self.wall.sibling_idx = si - 1;
+                    self.wall.strip_focus = si - 1;
                 },
                 .right => if (si + 1 < sc) {
-                    self.wall.sibling_idx = si + 1;
+                    self.wall.strip_focus = si + 1;
                 },
                 .down => if (n > 0) {
                     self.focus_zone = .wall_grid;
                     self.syncFocusTargets(false);
                 },
-                .select => self.swapWall(si),
+                .select => if (si == self.wall.strip_active) {
+                    // The wall already on screen: OK steps into its titles.
+                    if (n > 0) {
+                        self.focus_zone = .wall_grid;
+                        self.syncFocusTargets(false);
+                    }
+                } else self.swapWall(si),
                 .back => self.wallBack(),
                 else => {},
             }
@@ -5606,7 +5870,9 @@ pub const AppState = struct {
             },
             .up => if (idx >= WALL_COLS) {
                 self.wall.focus_idx = idx - WALL_COLS;
-            } else if (self.wall.sibling_count > 0) {
+            } else if (self.wallStripNavigable()) {
+                // Up lands on the chip whose wall is on screen.
+                self.wall.strip_focus = self.wall.strip_active;
                 self.focus_zone = .wall_siblings;
                 self.syncFocusTargets(false);
             },
@@ -5628,12 +5894,13 @@ pub const AppState = struct {
         }
     }
 
-    /// Sibling selected: swap the wall in place (no trail push), crossfading through the canvas.
+    /// Strip chip selected: swap the wall in place (no trail push), crossfading through the
+    /// canvas. The chips hold still; only the active mark moves to chip `si`.
     fn swapWall(self: *AppState, si: usize) void {
-        if (si >= self.wall.sibling_count) return;
-        const next = self.wall.siblings[si];
-        // The wall you left becomes the sibling in its place: one OK swaps back.
-        self.wall.siblings[si] = self.wallConn().*;
+        if (si >= self.wall.strip_count or si == self.wall.strip_active) return;
+        const next = self.wall.strip[si];
+        self.wall.strip_active = si;
+        self.wall.strip_focus = si;
         self.wall.want = next;
         if (self.wall.pending) |*p| p.deinit(self.allocator);
         self.wall.pending = null;
@@ -5651,10 +5918,12 @@ pub const AppState = struct {
         const copy = focused.clone(self.allocator) catch return;
         var frame = WallFrame{
             .conn = self.wallConn().*,
-            .siblings = self.wall.siblings,
-            .sibling_count = self.wall.sibling_count,
-            .sibling_idx = self.wall.sibling_idx,
+            .strip = self.wall.strip,
+            .strip_count = self.wall.strip_count,
+            .strip_active = self.wall.strip_active,
+            .strip_focus = self.wall.strip_focus,
             .origin = self.wall.origin,
+            .origin_title = self.wall.origin_title,
             .focus = .{},
             .focus_idx = self.wall.focus_idx,
             .zone = self.focus_zone,
@@ -5724,10 +5993,12 @@ pub const AppState = struct {
             self.emitOpenConnection(&f.conn);
         }
         self.wall.want = f.conn;
-        self.wall.siblings = f.siblings;
-        self.wall.sibling_count = f.sibling_count;
-        self.wall.sibling_idx = f.sibling_idx;
+        self.wall.strip = f.strip;
+        self.wall.strip_count = f.strip_count;
+        self.wall.strip_active = f.strip_active;
+        self.wall.strip_focus = f.strip_focus;
         self.wall.origin = f.origin;
+        self.wall.origin_title = f.origin_title;
         self.wall.focus_idx = f.focus_idx;
         self.wall.user_moved = true;
         self.wall.restore_focus = f.focus;
@@ -5743,7 +6014,7 @@ pub const AppState = struct {
             self.wall.content.snap(true);
         }
         self.screen_mode = .connection_wall;
-        self.focus_zone = if (f.zone == .wall_siblings and f.sibling_count > 0) .wall_siblings else .wall_grid;
+        self.focus_zone = if (f.zone == .wall_siblings and f.strip_count > 1) .wall_siblings else .wall_grid;
         self.syncFocusTargets(true);
     }
 
@@ -5773,7 +6044,7 @@ pub const AppState = struct {
             .right => self.enterSearchResults(),
             .select => {
                 self.search_hop_idx = idx;
-                self.enterWall(hops[idx], "", &.{});
+                self.enterWall(hops[idx], "", "", &.{});
             },
             .back => self.focus_zone = .search_keyboard,
             else => {},
@@ -5790,8 +6061,31 @@ pub const AppState = struct {
 
     /// Strip label: the Ends Before lens follows `Lights out`.
     pub fn categoryLabel(self: *const AppState, cat: CategoryRef) []const u8 {
-        if (std.mem.eql(u8, cat.id, ENDS_BEFORE_FEED)) return self.lights_out.lensLabel();
+        if (std.mem.eql(u8, cat.id, ENDS_BEFORE_FEED)) return self.lightsOutLensLabel();
         return cat.label;
+    }
+
+    /// `Ends Before 10:30 PM` (follows Lights out).
+    pub fn lightsOutLensLabel(self: *const AppState) []const u8 {
+        return self.lights_out_lens_buf[0..self.lights_out_lens_len];
+    }
+
+    /// `Nothing ends before 10:30 tonight` (the Ends Before empty state).
+    pub fn lightsOutEmptyLabel(self: *const AppState) []const u8 {
+        return self.lights_out_empty_buf[0..self.lights_out_empty_len];
+    }
+
+    fn refreshLightsOutLabels(self: *AppState) void {
+        var lens_tmp: [40]u8 = undefined;
+        const lens = self.lights_out.formatLens(&lens_tmp);
+        const ln = @min(lens.len, self.lights_out_lens_buf.len);
+        @memcpy(self.lights_out_lens_buf[0..ln], lens[0..ln]);
+        self.lights_out_lens_len = ln;
+        var empty_tmp: [48]u8 = undefined;
+        const empty = self.lights_out.formatEmpty(&empty_tmp);
+        const en = @min(empty.len, self.lights_out_empty_buf.len);
+        @memcpy(self.lights_out_empty_buf[0..en], empty[0..en]);
+        self.lights_out_empty_len = en;
     }
 
     fn nowMinutes(self: *const AppState) u16 {
@@ -5816,15 +6110,68 @@ pub const AppState = struct {
         if (had and self.screen_mode == .browse and self.tonightLens() == .ends_before) self.onCategoryChanged();
     }
 
+    /// Sets Lights out (a 15-minute rung or Off). `emit` persists it through the shell (which
+    /// also tells the Brain): `{"cmd":"set_lights_out","mins":1200}` / `"mins":null` for Off.
     pub fn setLightsOut(self: *AppState, v: types.LightsOut, emit: bool) void {
-        const changed = v != self.lights_out;
+        const changed = !v.eql(self.lights_out);
+        const was_off = self.lights_out.isOff();
+        var old_key_buf: [96]u8 = undefined;
+        const old_key = self.desiredFeedKey(&old_key_buf);
+        var old_key_copy: [96]u8 = undefined;
+        @memcpy(old_key_copy[0..old_key.len], old_key);
+        const old_key_len = old_key.len;
+
         self.lights_out = v;
+        self.refreshLightsOutLabels();
         if (emit and changed) {
             var buf: [64]u8 = undefined;
-            const msg = std.fmt.bufPrint(&buf, "{{\"cmd\":\"set_lights_out\",\"mins\":{d}}}", .{v.mins()}) catch return;
+            const msg = if (v.mins) |m|
+                std.fmt.bufPrint(&buf, "{{\"cmd\":\"set_lights_out\",\"mins\":{d}}}", .{m}) catch return
+            else
+                "{\"cmd\":\"set_lights_out\",\"mins\":null}";
             self.pushCommand(msg);
         }
-        if (changed) self.refreshTonightBudget(true);
+        if (!changed) return;
+        if (was_off == v.isOff()) {
+            self.refreshTonightBudget(true);
+            return;
+        }
+        self.remapEndsBeforeStrip(.lists, &self.list_idx, v.isOff());
+        self.remapEndsBeforeStrip(.genres, &self.genre_idx, v.isOff());
+        self.remapEndsBeforeStrip(.trending, &self.trending_strip_idx, v.isOff());
+        self.remapEndsBeforeStrip(.popular, &self.popular_strip_idx, v.isOff());
+        self.refreshTonightBudget(true);
+        if (self.screen_mode == .browse and self.section.isBrowsable() and self.tabHasCategoryStrip(self.tab)) {
+            var new_key_buf: [96]u8 = undefined;
+            const new_key = self.desiredFeedKey(&new_key_buf);
+            if (!std.mem.eql(u8, new_key, old_key_copy[0..old_key_len])) self.onCategoryChanged();
+        }
+    }
+
+    /// Ends Before left (Off) or rejoined the strip: keep the same lens selected, and when Ends
+    /// Before itself was selected land on Under 95 (its neighbour) instead.
+    fn remapEndsBeforeStrip(self: *AppState, tab: types.FilterTab, idx: *usize, now_hidden: bool) void {
+        var it = self.categoriesUnfiltered(tab);
+        var pos: ?usize = null;
+        var under95: ?usize = null;
+        var n: usize = 0;
+        while (it.next()) |c| : (n += 1) {
+            if (std.mem.eql(u8, c.id, ENDS_BEFORE_FEED)) pos = n;
+            if (std.mem.eql(u8, c.id, UNDER_95_FEED)) under95 = n;
+        }
+        const p = pos orelse return;
+        if (now_hidden) {
+            if (idx.* == p) {
+                // Under 95, counted in the filtered strip.
+                idx.* = if (under95) |u| (if (u > p) u - 1 else u) else p;
+            } else if (idx.* > p) {
+                idx.* -= 1;
+            }
+            const visible = n -| 1;
+            if (visible == 0) idx.* = 0 else if (idx.* >= visible) idx.* = visible - 1;
+        } else if (idx.* >= p) {
+            idx.* += 1;
+        }
     }
 
     fn handleDetailDpad(self: *AppState, action: types.DpadAction) void {
@@ -6262,6 +6609,11 @@ pub const AppState = struct {
     }
 
     fn applyTapSkip(self: *AppState, dir: i8) void {
+        // A fresh press always releases a hold-scrub detent.
+        self.playback.scrub_detent_secs = 0.0;
+        self.playback.scrub_detent_dir = 0;
+        self.playback.scrub_detent_chapter = null;
+        defer self.recomputeSkipSnap();
         if (!self.playback.skip_active) {
             self.playback.skip_anchor_secs = self.playback.displayPosSecs(self.seek_step);
             self.playback.skip_active = true;
@@ -6284,9 +6636,27 @@ pub const AppState = struct {
     }
 
     fn applyHoldScrub(self: *AppState, dir: i8) void {
+        if (self.playback.scrub_detent_secs > 0.0) {
+            // Resting in a chapter detent: same-direction repeats are swallowed until it expires.
+            if (dir == self.playback.scrub_detent_dir) return;
+            self.playback.scrub_detent_secs = 0.0;
+            self.playback.scrub_detent_dir = 0;
+            self.playback.scrub_detent_chapter = null;
+        }
         const base_pos = self.playback.displayPosSecs(self.seek_step);
         const step_f: f32 = @floatFromInt(self.seek_step.secs());
-        const target = self.playback.clampPos(base_pos + @as(f32, @floatFromInt(dir)) * step_f);
+        var target = self.playback.clampPos(base_pos + @as(f32, @floatFromInt(dir)) * step_f);
+        if (self.chapterCrossed(base_pos, target, dir)) |ci| {
+            // Crossing a chapter start: land exactly on it and arm the tactile detent.
+            target = self.playback.clampPos(self.playback_info.chapters[ci].start_secs);
+            self.playback.scrub_detent_secs = SCRUB_DETENT_SECS;
+            self.playback.scrub_detent_dir = dir;
+            self.playback.scrub_detent_chapter = @intCast(ci);
+        } else {
+            self.playback.scrub_detent_chapter = null;
+        }
+        self.playback.skip_snap_secs = null;
+        self.playback.skip_snap_chapter = null;
         self.playback.skip_active = false;
         self.playback.skip_step_idx = 0;
         self.playback.skip_commit_timer = 0.0;
@@ -6304,10 +6674,13 @@ pub const AppState = struct {
     fn commitPendingSkip(self: *AppState, keep_linger: bool) void {
         if (!self.playback.skip_active) return;
         const delta = self.seek_step.tapDeltaSecs(self.playback.skip_step_idx);
+        // A snapped jump lands exactly on its chapter start.
         const target = self.playback.displayPosSecs(self.seek_step);
         self.playback.skip_active = false;
         self.playback.skip_step_idx = 0;
         self.playback.skip_commit_timer = 0.0;
+        self.playback.skip_snap_secs = null;
+        self.playback.skip_snap_chapter = null;
         if (delta == 0) {
             self.playback.skip_linger_secs = 0.0;
             self.playback.skip_last_delta_secs = 0;
@@ -7022,6 +7395,9 @@ pub const AppState = struct {
             .style => {
                 self.playback_rail.selected_idx = 0;
             },
+            .picture => {
+                self.playback_rail.selected_idx = if (self.playback.video_fit == .fill) 1 else 0;
+            },
         }
         self.updatePlaybackRailScroll();
     }
@@ -7038,6 +7414,7 @@ pub const AppState = struct {
                 var buf: [RAIL_STYLE_MAX_ROWS]RailStyleRow = undefined;
                 break :blk self.railStyleRows(&buf).len;
             },
+            .picture => 2,
         };
     }
 
@@ -7132,19 +7509,27 @@ pub const AppState = struct {
             return;
         }
         if (action == .left) {
-            const idx = @intFromEnum(self.playback_rail.tab);
-            if (idx > 0) {
-                self.setPlaybackRailTab(@enumFromInt(idx - 1));
-            } else {
-                self.closePlaybackRail();
-                self.repeat_latch = .left;
+            var idx = @intFromEnum(self.playback_rail.tab);
+            while (idx > 0) {
+                idx -= 1;
+                const prev: types.PlaybackRailTab = @enumFromInt(idx);
+                if (self.railTabAvailable(prev)) {
+                    self.setPlaybackRailTab(prev);
+                    return;
+                }
             }
+            self.closePlaybackRail();
+            self.repeat_latch = .left;
             return;
         }
         if (action == .right) {
-            const idx = @intFromEnum(self.playback_rail.tab);
-            if (idx + 1 < types.PlaybackRailTab.count) {
-                self.setPlaybackRailTab(@enumFromInt(idx + 1));
+            var idx = @intFromEnum(self.playback_rail.tab) + 1;
+            while (idx < types.PlaybackRailTab.count) : (idx += 1) {
+                const nxt: types.PlaybackRailTab = @enumFromInt(idx);
+                if (self.railTabAvailable(nxt)) {
+                    self.setPlaybackRailTab(nxt);
+                    return;
+                }
             }
             return;
         }
@@ -7269,6 +7654,16 @@ pub const AppState = struct {
                 self.emitSelectAudio(track.id);
             },
             .style => self.activateRailStyleRow(),
+            .picture => {
+                const fit: types.VideoFit = if (self.playback_rail.selected_idx == 1) .fill else .fit;
+                if (fit == self.playback.video_fit) {
+                    // Already showing: OK confirms & closes, like a selected track.
+                    self.closePlaybackRail();
+                    return;
+                }
+                // Stays open so the viewer sees the picture change on the stage.
+                self.setVideoFit(fit);
+            },
         }
     }
 
@@ -7812,6 +8207,14 @@ pub const AppState = struct {
             if (self.playback.skip_linger_secs > 0.0) {
                 self.playback.skip_linger_secs = @max(0.0, self.playback.skip_linger_secs - dt);
             }
+            if (self.playback.scrub_detent_secs > 0.0) {
+                // A wall-clock deadline: key repeats arrive in real time, not clamped frames.
+                self.playback.scrub_detent_secs = @max(0.0, self.playback.scrub_detent_secs - dt_wall);
+                if (self.playback.scrub_detent_secs <= 0.0) {
+                    self.playback.scrub_detent_dir = 0;
+                    self.playback.scrub_detent_chapter = null;
+                }
+            }
             if (self.playback.seek_settle_secs > 0.0) {
                 self.playback.seek_settle_secs = @max(0.0, self.playback.seek_settle_secs - dt);
             }
@@ -7990,6 +8393,7 @@ pub const AppState = struct {
 
         if (self.playback.active) {
             return self.playback.skip_active or self.playback.skip_linger_secs > 0.0 or
+                self.playback.scrub_detent_secs > 0.0 or
                 self.playback.seek_settle_secs > 0.0 or
                 (!self.playback_rail.open and !self.episode_tray.open and !self.playback.paused and self.playback.osd_timer > 0.0) or
                 (!self.osd_alpha.isSettled() and (self.osd_alpha.value > OVERLAY_VISIBLE_EPS or self.osd_alpha.target > OVERLAY_VISIBLE_EPS)) or

@@ -380,7 +380,9 @@ pub async fn fetch_feed_page(
         tracing::debug!(feed, error = %err, "batched feed progress failed");
     }
     if section == "anime" {
-        crate::anime_enrich::refresh_crosswalk_ratings(state, &mut items).await;
+        // Ratings are a read-path overlay (never cached): linked cards get
+        // their AniList score, pending ones warm a forward link.
+        crate::anime_enrich::refresh_crosswalk_ratings(state, &mut items, Some(state)).await;
         crate::anime_enrich::clear_uncovered_legacy_work_ids(state, &mut items).await;
     }
 
@@ -494,8 +496,11 @@ async fn build_feed_page(
         item.progress = None;
     }
     if feed_meta(feed).1 == "anime" {
-        // Popular / Trending anime open the same AniList Franchise Spine as This Season.
-        crate::anime_enrich::unify_anime_cards(state, &mut items, Some(state)).await;
+        // Popular / Trending anime open the same AniList Franchise Spine as
+        // This Season. No rating pass here: the TMDb score is what gets
+        // cached and upserted; `fetch_feed_page` overlays AniList scores on
+        // every read (a blank pending score must never pin for 12 hours).
+        crate::anime_enrich::unify_anime_cards_for_cache(state, &mut items, Some(state)).await;
     }
     // Serve and cache the merged rows so previously hydrated fields (Anime
     // kind, clearlogos, IMDb ids, ...) survive bare feed entries.
@@ -733,7 +738,7 @@ pub async fn fetch_series_detail(
         &next_season_episodes,
     );
 
-    crate::anime_enrich::refresh_crosswalk_ratings(state, std::slice::from_mut(&mut item)).await;
+    crate::anime_enrich::refresh_crosswalk_ratings(state, std::slice::from_mut(&mut item), Some(state)).await;
     Ok(SeriesDetailResponse {
         item,
         seasons,
@@ -2328,6 +2333,43 @@ mod tests {
         assert!(resp.items[0].progress.is_none());
         assert_eq!(resp.items[1].progress.as_ref().and_then(|p| p.episode), Some(3));
         assert!(fetch_feed_page(&state, "trending_movies", 1).await.is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn cached_anime_shelves_keep_tmdb_scores_and_overlay_the_crosswalk_on_read() {
+        use velvet_proto::RatingSource;
+        let (state, dir) = test_state("xwalk-shelf", None).await;
+        let card: MediaItem = serde_json::from_value(serde_json::json!({
+            "id": "anime:777", "ids": {"tmdb": 777, "imdb": null, "trakt": null}, "kind": "anime",
+            "title": "Uncrosswalked", "year": 2024, "premiered": null, "overview": "", "rating": 7.9,
+            "rating_source": "tmdb", "mdblist_score": null, "runtime_mins": 24, "certification": null,
+            "director": null, "genres": ["Animation"], "poster_path": null, "landscape_path": null,
+            "backdrop_path": null, "clearlogo_path": null, "trailer_youtube_key": null,
+            "palette": {"focus_rgb": [1, 2, 3], "ambient_rgb": [1, 2, 3], "on_focus_rgb": [1, 2, 3]},
+            "progress": null
+        }))
+        .unwrap();
+        // The build path (what reaches the 12 h cache and the catalog) never blanks the score.
+        let mut built = vec![card.clone()];
+        crate::anime_enrich::unify_anime_cards_for_cache(&state, &mut built, Some(&state)).await;
+        assert_eq!((built[0].rating, built[0].rating_source), (Some(7.9), Some(RatingSource::Tmdb)));
+
+        let key = format!("{FEED_PAGE_CACHE_VERSION}:trending_anime:1");
+        let page = CachedFeedPage { has_more: false, items: built };
+        state.db.kv_set(&key, &serde_json::to_string(&page).unwrap()).await.unwrap();
+
+        // Read path, crosswalk undecided: pending (no score yet).
+        let pending = fetch_feed_page(&state, "trending_anime", 1).await.unwrap();
+        assert_eq!((pending.items[0].rating, pending.items[0].rating_source), (None, Some(RatingSource::Anilist)));
+        // ...while the cached copy still holds TMDb's number.
+        let cached: CachedFeedPage = serde_json::from_str(&state.db.kv_get(&key).await.unwrap().unwrap()).unwrap();
+        assert_eq!(cached.items[0].rating, Some(7.9));
+
+        // AniList confirmed no match: the TMDb score is the one to show.
+        state.db.kv_set("anime:xwalk:tmdb:777", "none").await.unwrap();
+        let missed = fetch_feed_page(&state, "trending_anime", 1).await.unwrap();
+        assert_eq!((missed.items[0].rating, missed.items[0].rating_source), (Some(7.9), Some(RatingSource::Tmdb)));
         let _ = std::fs::remove_dir_all(dir);
     }
 

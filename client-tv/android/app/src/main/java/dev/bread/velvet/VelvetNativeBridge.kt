@@ -29,6 +29,7 @@ object VelvetNativeBridge {
     @Volatile private var resumePromptSupported = true
     @Volatile private var remoteSkipSegmentSupported = true
     @Volatile private var playbackInfoSupported = true
+    @Volatile private var videoGeometrySupported = true
 
     /** Null when the library loaded; otherwise why the shell is running its fallback canvas. */
     val loadError: String? = try {
@@ -189,6 +190,17 @@ object VelvetNativeBridge {
         }
     }
 
+    /** Video aspect + applied Fit / Fill on the GL thread; a no-op on a `.so` without the export. */
+    fun setVideoGeometryJson(json: String) {
+        if (!videoGeometrySupported) return
+        try {
+            nativeSetVideoGeometryJson(json)
+        } catch (_: UnsatisfiedLinkError) {
+            videoGeometrySupported = false
+            Log.d(TAG, "nativeSetVideoGeometryJson not exported by this lib$LIBRARY.so")
+        }
+    }
+
     /** See [DpadAction.code]. */
     external fun nativeOnDpad(actionCode: Int)
 
@@ -245,6 +257,9 @@ object VelvetNativeBridge {
 
     /** Playing item's chapters + Print (`{"chapters":[...],"print":...,"print_verified":...}`), movies and episodes. */
     external fun nativeSetPlaybackInfoJson(json: String)
+
+    /** `{"aspect":2.39,"fit":"fit"|"fill"}` for the playing feature (Projectionist Rail › Picture). */
+    external fun nativeSetVideoGeometryJson(json: String)
 
     /** Watch history mutation result (remove/restore/external_remove) JSON for the engine. */
     external fun nativeSetHistoryActionJson(json: String)
