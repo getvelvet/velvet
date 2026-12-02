@@ -348,7 +348,7 @@ fn studio_path(union : String, p : UInt) -> String {
 /// keyword is not used because it also tags English-language series Velvet
 /// files under Series (Cyberpunk: Edgerunners, Blood of Zeus, Lazarus).
 fn network_path(union : String, p : UInt) -> String {
-  "/discover/tv?with_networks=\{union}&without_genres=10762%7C10763%7C10764%7C10766%7C10767&vote_count.gte=100&sort_by=popularity.desc&page=\{p}"
+  "/discover/tv?with_networks=\{union}&without_genres=10762%7C10763%7C10764%7C10766%7C10767&vote_count.gte=100&sort_by=popularity.desc&include_adult=false&page=\{p}"
 }
 
 ///|
@@ -473,8 +473,12 @@ pub fn fetch_feed(
     Ok(b) => b
     Err(e) => return Err(e)
   }
+  let results = match @common.get(body, "results") {
+    Some(Json::Array(arr)) => arr
+    _ => return Err("tmdb: response missing results array")
+  }
   let items : Array[@types.CatalogItem] = []
-  for r in @common.get_arr(body, "results") {
+  for r in results {
     match parse_item(r, media, anime) {
       Some(it) => items.push(it)
       None => ()

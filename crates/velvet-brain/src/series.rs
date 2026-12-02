@@ -150,11 +150,10 @@ pub fn served_discovery_catalog(tmdb_catalog: bool) -> &'static DiscoveryCatalog
 /// plugin-routed key (`tmdb/studio:…`, which the plugin host would hand
 /// straight to TMDb) is never a catalog shelf, so it is refused too.
 pub fn is_unknown_shelf_feed(feed: &str) -> bool {
-    let name = feed.rsplit('/').next().unwrap_or(feed);
-    if !is_shelf_feed(name) {
+    if !feed.split('/').any(is_shelf_feed) {
         return false;
     }
-    name.len() != feed.len()
+    feed.contains('/')
         || !discovery_catalog()
             .categories
             .iter()

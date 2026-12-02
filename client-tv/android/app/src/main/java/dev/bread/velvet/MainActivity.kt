@@ -235,6 +235,7 @@ class MainActivity :
     private var playbackQueueGeneration = 0
     private var historyGeneration = 0
     private var detailNavGeneration = 0
+    private var discoveryCheckGeneration = 0
     private var catalogDiscoveryGeneration = 0
     private var playPending = false
     private val workSpineByMediaId = HashMap<String, Map<Int, Long>>()
@@ -983,6 +984,7 @@ class MainActivity :
         // brain.start() bumps the client epoch and drops prior callbacks (including postProgress
         // onFinally), so clear any gated history actions before reconnecting.
         resetHistoryInFlight()
+        discoveryCheckGeneration++
         catalogDiscoveryGeneration++
         if (artworkBase != brainUrl) {
             artworkBase = brainUrl
@@ -1000,15 +1002,17 @@ class MainActivity :
     }
 
     private fun loadDiscovery() {
-        val gen = ++catalogDiscoveryGeneration
+        val checkGen = ++discoveryCheckGeneration
         brain.fetchDiscovery { result ->
-            if (gen != catalogDiscoveryGeneration) return@fetchDiscovery
+            if (checkGen != discoveryCheckGeneration) return@fetchDiscovery
             result.onSuccess { (raw, catalog) ->
                 val baseCategories = catalog.optJSONArray("categories") ?: return@onSuccess
                 // A reconnect re-checks the catalog (TMDb may have been added or removed, which
                 // decides the Studios / Networks tabs) but leaves an unchanged one alone, so the
-                // promoted tabs never flicker or refetch.
+                // promoted tabs never flicker and any in-flight/retrying Anime discovery merge
+                // keeps its generation intact.
                 if (discoveryLoaded && raw == baseDiscoveryRaw) return@onSuccess
+                val gen = ++catalogDiscoveryGeneration
                 discoveryLoaded = true
                 baseDiscoveryRaw = raw
                 engine?.setDiscoveryJson(raw)
@@ -1078,8 +1082,10 @@ class MainActivity :
         shownSeries = null
         seriesRefreshGeneration++
         detailNavGeneration++
+        discoveryCheckGeneration++
         catalogDiscoveryGeneration++
         discoveryLoaded = false
+        baseDiscoveryRaw = null
         feedGeneration++
         feedAppendGeneration++
         seriesGeneration++
@@ -1686,6 +1692,7 @@ class MainActivity :
             EngineCommand.RefreshHome -> {
                 responses.clear()
                 discoveryLoaded = false
+        baseDiscoveryRaw = null
                 brain.refreshHome()
                 loadDiscovery()
                 showNotice("Refreshing library…")
@@ -1740,6 +1747,7 @@ class MainActivity :
         responses.clear()
         browsedItems.clear()
         discoveryLoaded = false
+        baseDiscoveryRaw = null
         brain.clearCaches()
         runCatching { File(cacheDir, "velvet-shaders").deleteRecursively() }
         artwork.reset(brainUrl)
