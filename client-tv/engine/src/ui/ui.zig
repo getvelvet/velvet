@@ -472,6 +472,7 @@ pub const VelvetUi = struct {
             .browse => self.buildBrowseScreen(app),
             .detail => self.buildDetailSheet(app),
             .series_detail => self.buildSeriesScreen(app),
+            .connection_wall => self.buildConnectionWall(app),
         }
 
         if (app.source_picker.open or app.source_picker.overlay_alpha.value > core.state.OVERLAY_VISIBLE_EPS) {
@@ -584,6 +585,10 @@ pub const VelvetUi = struct {
 
     /// One generous metadata line: `2026 · R · 2h 53m · Ends at 11:35 PM` (or `★ 8.5` for series; History shows relative watch dates).
     fn buildMetaLine(self: *VelvetUi, app: *const core.AppState, item: *const core.MediaItem, size: u16, with_ends: bool) void {
+        if (with_ends and app.screen_mode == .browse) {
+            const lens = app.tonightLens();
+            if (lens != .none and self.buildLensMetaLine(app, item, size, lens)) return;
+        }
         const line_h: u16 = size + 10;
         const is_history_browse = app.tab == .history and app.screen_mode == .browse;
         open(.{ .layout = .{
@@ -693,6 +698,79 @@ pub const VelvetUi = struct {
         close();
     }
 
+    /// Tonight lens: the lens answer leads in Bold Ivory, the rest follows in Stone, at most
+    /// four segments on one line. `**Ends at 10:12 PM** · 1h 56m · Dir. Denis Villeneuve · 4K ready`,
+    /// `**6 episodes** · 5h 12m in all · Finished 2019`. False when the item has nothing to lead with.
+    fn buildLensMetaLine(self: *VelvetUi, app: *const core.AppState, item: *const core.MediaItem, size: u16, lens: core.state.TonightLens) bool {
+        var segs: [4][]const u8 = undefined;
+        var n: usize = 0;
+        switch (lens) {
+            .none => return false,
+            .ends_before, .under_95 => {
+                const mins = item.runtime_mins orelse return false;
+                var eb: [24]u8 = undefined;
+                var rb: [16]u8 = undefined;
+                const ends = self.fmt("Ends at {s}", .{app.clock.formatEndsAt12(mins, &eb)});
+                const runtime = self.dupeStr(core.clock.formatRuntimeShort(mins, &rb));
+                if (lens == .ends_before) {
+                    segs[0] = ends;
+                    segs[1] = runtime;
+                } else {
+                    segs[0] = runtime;
+                    segs[1] = ends;
+                }
+                n = 2;
+                if (item.director) |d| {
+                    segs[n] = self.fmt("Dir. {s}", .{d});
+                    n += 1;
+                }
+                if (item.print_ready and n < segs.len) {
+                    segs[n] = "4K ready";
+                    n += 1;
+                }
+            },
+            .miniseries => {
+                const run = item.run orelse return false;
+                segs[0] = self.fmt("{d} {s}", .{ run.episodes, if (run.episodes == 1) "episode" else "episodes" });
+                n = 1;
+                if (run.total_mins > 0) {
+                    var rb: [16]u8 = undefined;
+                    const total: u16 = @intCast(@min(run.total_mins, std.math.maxInt(u16)));
+                    segs[n] = self.fmt("{s} in all", .{core.clock.formatRuntimeShort(total, &rb)});
+                    n += 1;
+                }
+                if (run.finished_year) |y| {
+                    segs[n] = self.fmt("Finished {d}", .{y});
+                    n += 1;
+                }
+            },
+        }
+        const line_h: u16 = size + 10;
+        // One line: trailing segments drop before anything wraps.
+        const max_w: f32 = 900.0;
+        const dot_w = self.measure(" · ", theme.FONT_REGULAR, size) + 12.0;
+        var keep: usize = 1;
+        var used = self.measure(segs[0], theme.FONT_BOLD, size);
+        while (keep < n) : (keep += 1) {
+            const w = dot_w + self.measure(segs[keep], theme.FONT_REGULAR, size);
+            if (used + w > max_w) break;
+            used += w;
+        }
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(@floatFromInt(line_h)) },
+            .childGap = 12,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        text(segs[0], theme.FONT_BOLD, size, theme.COLOR_INK, line_h);
+        for (segs[1..keep]) |seg| {
+            dot(theme.COLOR_PEWTER, size);
+            text(seg, theme.FONT_REGULAR, size, theme.COLOR_STONE, line_h);
+        }
+        close();
+        return true;
+    }
+
     // =========================================================================
     // BROWSE (Movies / TV / Anime) + Search + Settings, drawer overlay
     // =========================================================================
@@ -744,7 +822,7 @@ pub const VelvetUi = struct {
                             else
                                 "";
                             const back_to: []const u8 = if (app.tabHasCategoryStrip(app.tab))
-                                (if (app.selectedCategory(app.tab)) |cat| cat.label else "Tabs")
+                                (if (app.selectedCategory(app.tab)) |cat| app.categoryLabel(cat) else "Tabs")
                             else
                                 "Tabs";
                             self.buildHintsEx("Back", back_to, ok_label, hold_label, 10);
@@ -781,8 +859,11 @@ pub const VelvetUi = struct {
                 .anime => "No anime watched yet",
                 else => "Nothing watched yet",
             };
+            const ends_before_empty = !waiting and !app.feed_failed and app.tonightLens() == .ends_before;
             const msg: []const u8 = if (app.tab == .history)
                 (if (waiting) "Gathering history…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else empty_history_msg)
+            else if (ends_before_empty)
+                app.lights_out.emptyLabel()
             else
                 (if (waiting) "Gathering titles…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else "Nothing here yet");
             const sub: []const u8 = if (app.tab == .history)
@@ -796,6 +877,8 @@ pub const VelvetUi = struct {
                 app.browseCopy(app.tab).waiting_sub
             else if (app.feed_failed)
                 "Press Down to try again."
+            else if (ends_before_empty)
+                "Try Under 95 Minutes."
             else
                 app.browseCopy(app.tab).empty_sub;
             text(msg, theme.FONT_SERIF, 56, theme.COLOR_INK, 66);
@@ -873,9 +956,10 @@ pub const VelvetUi = struct {
         var x_cursor: f32 = 0.0;
         var sel_right: f32 = 0.0;
         while (categories.next()) |c| {
-            const w = self.measure(c.label, theme.FONT_SERIF, theme.SIZE_STRIP);
+            const label = app.categoryLabel(c);
+            const w = self.measure(label, theme.FONT_SERIF, theme.SIZE_STRIP);
             if (words.items.len == sel) sel_right = x_cursor + w;
-            words.append(.{ .label = c.label, .x = x_cursor, .w = w }) catch break;
+            words.append(.{ .label = label, .x = x_cursor, .w = w }) catch break;
             x_cursor += w + gap;
         }
         const offset: f32 = @max(0.0, sel_right - (CONTENT_W - 120.0));
@@ -1276,10 +1360,43 @@ pub const VelvetUi = struct {
             close();
         }
         close();
-        space(1, 30);
-        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFixed(SEARCH_COL_W), .height = clay_wrap.sizingFit() } } });
-        textWrap("Typing on your phone? Velvet Remote sends each letter here live.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
-        close();
+        const hops = app.searchHops();
+        if (hops.len > 0 and q.len > 0) {
+            // Entity Hops from local recall: OK jumps straight to that Connection Wall.
+            space(1, 24);
+            const hops_focused = app.focus_zone == .search_hops and !app.drawerOpen();
+            for (hops, 0..) |*hop, i| {
+                if (i > 0) space(1, 12);
+                const focused = hops_focused and i == @min(app.search_hop_idx, hops.len - 1);
+                open(.{ .layout = .{
+                    .sizing = fixed(SEARCH_COL_W, 56),
+                    .childGap = 2,
+                    .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+                } });
+                microCaps(self.upper(hop.role.noun()), if (focused) theme.COLOR_ACCENT else theme.COLOR_PEWTER);
+                open(.{ .layout = .{
+                    .sizing = .{ .width = clay_wrap.sizingFixed(SEARCH_COL_W), .height = clay_wrap.sizingFixed(32) },
+                    .childGap = 10,
+                    .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                } });
+                const count_label: []const u8 = if (hop.role.isPerson() and hop.titles > 0)
+                    self.fmt("· {d} {s}", .{ hop.titles, if (hop.titles == 1) "title" else "titles" })
+                else
+                    "";
+                const count_w: f32 = if (count_label.len > 0) self.measure(count_label, theme.FONT_REGULAR, theme.SIZE_OPTICAL) + 10.0 else 0.0;
+                const name_fit = self.fitText(hop.name(), theme.FONT_SERIF, 28, 22, SEARCH_COL_W - count_w);
+                text(name_fit.s, theme.FONT_SERIF, name_fit.size, if (focused) theme.COLOR_INK else theme.COLOR_STONE, 32);
+                if (count_label.len > 0) text(count_label, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.COLOR_PEWTER, 28);
+                close();
+                close();
+            }
+        } else {
+            space(1, 30);
+            open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFixed(SEARCH_COL_W), .height = clay_wrap.sizingFit() } } });
+            textWrap("Typing on your phone? Velvet Remote sends each letter here live.", theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_PEWTER, 28);
+            close();
+        }
         close(); // left column
 
         // Resolve the rail once and advance through filtered items in order.
@@ -1338,8 +1455,12 @@ pub const VelvetUi = struct {
             if (rows > 2) self.peekFade(RESULTS_TOP + S.SEARCH_ROW_PITCH + S.SEARCH_POSTER_H, GRID_BOTTOM);
         }
 
-        const in_results = app.focus_zone == .search_results;
-        self.buildHints("Menu", if (in_results) "Open" else "Type", if (in_results) "Hold OK for details" else "Right  Results", 10);
+        switch (app.focus_zone) {
+            // An Entity Hop: Back returns to the keyboard, OK opens its wall.
+            .search_hops => self.buildHintsEx("Back", "Keyboard", "See all titles", "Right  Results", 10),
+            .search_results => self.buildHints("Menu", "Open", "Hold OK for details", 10),
+            else => self.buildHints("Menu", "Type", "Right  Results", 10),
+        }
     }
 
     fn keyCap(self: *VelvetUi, label: []const u8, w: f32, focused: bool, size: u16) void {
@@ -1419,6 +1540,7 @@ pub const VelvetUi = struct {
             .skip_segments => "Skip intros & recaps",
             .match_frame_rate => "Match frame rate",
             .reduced_motion => "Reduced motion",
+            .lights_out => "Lights out",
             .sub_default => "Default subtitles",
             .sub_lang => "Preferred language",
             .sub_style => "Subtitle style",
@@ -1459,6 +1581,7 @@ pub const VelvetUi = struct {
             .audio_lang => app.audio_lang.label(),
             .nav_sound => app.nav_sound.label(),
             .seek_step => app.seek_step.label(),
+            .lights_out => app.lights_out.label(),
             .skip_segments => app.skip_segments_mode.label(),
             .sub_default => app.subtitle_default.label(),
             .sub_lang => app.subtitle_lang.label(),
@@ -2162,6 +2285,27 @@ pub const VelvetUi = struct {
                 self.settingsSpecRow("Focus & drawer", if (app.reduced_motion) "Instant snap" else "Spring physics", app.reduced_motion, null);
                 self.settingsSpecRow("Subtitle lift", if (app.reduced_motion) "Instant" else "Smooth safe-area lift", app.reduced_motion, null);
                 settingsInspectorFooter("Persists across restarts for both the TV interface and on-screen subtitles.");
+            },
+            .lights_out => {
+                settingsInspectorHeader(
+                    "TONIGHT",
+                    "Lights Out",
+                    "When your evening ends. The Ends Before lens in Movies › Lists keeps only films that finish ten minutes before it.",
+                    false,
+                );
+                const opts = [_]core.types.LightsOut{ .p1030, .p1100, .p1130, .midnight };
+                for (opts, 0..) |opt, oi| {
+                    self.settingsOptionItem(
+                        opt.label(),
+                        opt.lensLabel(),
+                        app.lights_out == opt,
+                        opts_focused and app.settings_option_idx == oi,
+                        null,
+                        50.0,
+                    );
+                    if (oi + 1 < opts.len) space(1, 4);
+                }
+                settingsInspectorFooter("The list holds still while you browse it, and refreshes when you step back to the strip.");
             },
             else => {},
         }
@@ -2901,10 +3045,6 @@ pub const VelvetUi = struct {
                 if (gi > 0) dot(theme.COLOR_PEWTER, theme.SIZE_HINT);
                 text(g, theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 30);
             }
-            if (item.director) |d| {
-                dot(theme.COLOR_PEWTER, theme.SIZE_HINT);
-                text(self.fmt("Dir. {s}", .{d}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 30);
-            }
             close();
         }
         close();
@@ -3000,8 +3140,11 @@ pub const VelvetUi = struct {
         }
         close();
 
-        const back_label = self.fmt("Back to {s}", .{app.section.label()});
-        const ok_hint: []const u8 = if (app.focus_zone == .detail_actions and has_remove and sel == grid_count)
+        self.buildConnectionStrip(app, item);
+
+        const ok_hint: []const u8 = if (app.focus_zone == .detail_connections)
+            (if (item.kind == .movie) "See all films" else "See all titles")
+        else if (app.focus_zone == .detail_actions and has_remove and sel == grid_count)
             switch (app.detail_history_state) {
                 .idle => "Remove",
                 .removed => "Undo",
@@ -3009,7 +3152,250 @@ pub const VelvetUi = struct {
             }
         else
             "";
-        self.buildHints(back_label, ok_hint, "", 10);
+        if (app.trailBackLabel()) |trail| {
+            // Opened from a wall: Back walks the trail (`Back  Denis Villeneuve`).
+            self.buildHintsEx("Back", trail, ok_hint, "", 10);
+        } else {
+            self.buildHints(self.fmt("Back to {s}", .{app.section.label()}), ok_hint, "", 10);
+        }
+    }
+
+    /// Connection Strip: up to four slots in the band under the trailer stage (x=750, y=880,
+    /// w=1080). Micro-caps role in Pewter over the name in Newsreader 30 (Stone at rest, Ivory
+    /// focused). Words only, no headshots.
+    fn buildConnectionStrip(self: *VelvetUi, app: *const core.AppState, item: *const core.MediaItem) void {
+        _ = item;
+        const conns = app.detailConnections();
+        if (conns.len == 0) return;
+        const band_x: f32 = 750.0;
+        const band_y: f32 = 880.0;
+        const band_w: f32 = 1080.0;
+        const gap: f32 = 48.0;
+        const slot_w = (band_w - gap * @as(f32, @floatFromInt(conns.len - 1))) / @as(f32, @floatFromInt(conns.len));
+        const strip_focused = app.focus_zone == .detail_connections;
+        openAbs(band_x, band_y, band_w, 72, 10, clay.CLAY_LEFT_TO_RIGHT, @intFromFloat(gap));
+        for (conns, 0..) |*c, i| {
+            const focused = strip_focused and i == @min(app.detail_conn_idx, conns.len - 1);
+            open(.{ .layout = .{
+                .sizing = fixed(slot_w, 72),
+                .childGap = 6,
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            } });
+            microCaps(c.role.caption(), theme.COLOR_PEWTER);
+            const fitted = self.fitText(c.name(), theme.FONT_SERIF, 30, 24, slot_w);
+            open(.{ .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(40) },
+                .childGap = 4,
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            } });
+            text(fitted.s, theme.FONT_SERIF, fitted.size, if (focused) theme.COLOR_INK else theme.COLOR_STONE, 38);
+            // A 2px Champagne rule under the focused name (the strip's only focus mark).
+            open(.{
+                .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(2) } },
+                .backgroundColor = if (focused) theme.COLOR_ACCENT else theme.COLOR_TRANSPARENT,
+            });
+            close();
+            close();
+            close();
+        }
+        close();
+    }
+
+    // =========================================================================
+    // CONNECTION WALL (full screen, Monolith canvas)
+    // =========================================================================
+
+    /// Grid top. The clip opens `GRID_PAD_TOP` above it (y=316), clear of the y=272..306
+    /// metadata line, leaving ~20px above the 1.06x focused poster's ring and bloom.
+    const WALL_TOP: f32 = 344.0;
+
+    fn buildConnectionWall(self: *VelvetUi, app: *const core.AppState) void {
+        self.buildBackdrop(app, .monolith);
+        self.buildTopBar(app, "Connections", .arrow_left, 10);
+        const conn = app.wallConn();
+        const a = app.wallContentAlpha();
+        const items = app.wallItems();
+        const has_data = app.wall.data != null;
+
+        // Role (Champagne micro-caps) and name (Newsreader Display 72 → 44).
+        openAbs(PAD_X, 150, CONTENT_W, 30, 10, clay.CLAY_LEFT_TO_RIGHT, 0);
+        microCaps(self.upper(conn.role.noun()), theme.fade(theme.COLOR_ACCENT, a));
+        close();
+
+        const siblings = app.wallSiblings();
+        var sib_w: f32 = 0.0;
+        const sib_gap: f32 = 36.0;
+        for (siblings, 0..) |*sib, i| {
+            if (i > 0) sib_w += sib_gap;
+            sib_w += self.measure(sib.name(), theme.FONT_SERIF, 30);
+        }
+        const name_max = @max(480.0, CONTENT_W - sib_w - 72.0);
+        const name_fit = self.fitText(conn.name(), theme.FONT_SERIF, theme.SIZE_HERO_SERIF, 44, name_max);
+        open(.{
+            .layout = .{
+                .sizing = fixed(CONTENT_W, 84),
+                .childGap = @intFromFloat(sib_gap),
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_BOTTOM },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .floating = rootFloat(PAD_X, 180, 10),
+        });
+        text(name_fit.s, theme.FONT_SERIF, name_fit.size, theme.fade(theme.COLOR_INK, a), 84);
+        growX();
+        // Sibling connections, right-aligned on the name's baseline, 30px Stone words.
+        const sib_focus = app.focus_zone == .wall_siblings;
+        for (siblings, 0..) |*sib, i| {
+            const focused = sib_focus and i == @min(app.wall.sibling_idx, siblings.len - 1);
+            open(.{ .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(48) },
+                .childGap = 4,
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            } });
+            text(sib.name(), theme.FONT_SERIF, 30, if (focused) theme.COLOR_ACCENT else theme.COLOR_STONE, 40);
+            open(.{
+                .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(2) } },
+                .backgroundColor = if (focused) theme.COLOR_ACCENT else theme.COLOR_TRANSPARENT,
+            });
+            close();
+            close();
+        }
+        close();
+
+        // Summary (or the focused film when the grid has focus).
+        openAbs(PAD_X, 272, CONTENT_W, 34, 10, clay.CLAY_LEFT_TO_RIGHT, 12);
+        const grid_focus = app.focus_zone == .wall_grid;
+        if (grid_focus and app.wallFocusedItem() != null) {
+            self.wallFocusLine(app, app.wallFocusedItem().?, a);
+        } else if (has_data) {
+            text(self.wallSummary(app), theme.FONT_REGULAR, theme.SIZE_METADATA, theme.fade(theme.COLOR_STONE, a), 34);
+        } else {
+            text("Gathering titles…", theme.FONT_REGULAR, theme.SIZE_METADATA, theme.COLOR_PEWTER, 34);
+        }
+        close();
+
+        if (items.len > 0) {
+            const cols = core.state.WALL_COLS;
+            const rows = (items.len + cols - 1) / cols;
+            const win = openGridClip(PAD_X, WALL_TOP, CONTENT_W, GRID_BOTTOM, app.wall.scroll_y.value, S.POSTER_ROW_PITCH, S.POSTER_ROW_PITCH - S.POSTER_H, rows);
+            for (win.first..win.last) |r| {
+                open(.{ .layout = .{
+                    .sizing = fixed(CONTENT_W, S.POSTER_H),
+                    .childGap = @intFromFloat(POSTER_GAP_X),
+                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                } });
+                for (0..cols) |c| {
+                    const idx = r * cols + c;
+                    if (idx >= items.len) break;
+                    const item = &items[idx];
+                    const art = item.poster_path orelse item.landscape_path orelse item.id;
+                    const prog: f32 = if (item.hasResume()) item.progress.?.percent / 100.0 else -1.0;
+                    var card = posterCardElem(app, item, idx, cols, art, 30, prog);
+                    card.payload.media_card.luminance *= a;
+                    open(.{
+                        .layout = .{
+                            .sizing = fixed(S.POSTER_W, S.POSTER_H),
+                            .padding = .{ .top = 12, .right = 12 },
+                            .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT },
+                        },
+                        .custom = .{ .customData = self.allocCustom(card) },
+                    });
+                    // 8px Champagne dot on the film this wall was opened from, inside a 2px
+                    // Mineral Obsidian ring so it holds on bright key art.
+                    if (app.wall.isOrigin(item)) {
+                        open(.{
+                            .layout = .{
+                                .sizing = fixed(12, 12),
+                                .padding = .{ .left = 2, .right = 2, .top = 2, .bottom = 2 },
+                            },
+                            .backgroundColor = theme.fade(theme.COLOR_OBSIDIAN, a),
+                            .cornerRadius = clay_wrap.cornerRadius(6),
+                        });
+                        open(.{
+                            .layout = .{ .sizing = fixed(8, 8) },
+                            .backgroundColor = theme.fade(theme.COLOR_ACCENT, a),
+                            .cornerRadius = clay_wrap.cornerRadius(4),
+                        });
+                        close();
+                        close();
+                    }
+                    close();
+                }
+                close();
+            }
+            close();
+            if (rows > 1) self.peekFade(WALL_TOP + S.POSTER_H, GRID_BOTTOM);
+        } else if (has_data and !app.wall.swapping) {
+            openAbs(PAD_X, WALL_TOP + 20, CONTENT_W, 120, 10, clay.CLAY_TOP_TO_BOTTOM, 12);
+            text("Nothing on this wall yet", theme.FONT_SERIF, 44, theme.COLOR_INK, 54);
+            text("Your Velvet Brain fills it in as it learns more titles.", theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, theme.COLOR_STONE, 34);
+            close();
+        }
+
+        const ok_label: []const u8 = if (app.focus_zone == .wall_siblings) "Show this wall" else if (items.len > 0) "Details" else "";
+        if (app.trailBackLabel()) |trail| {
+            self.buildHintsEx("Back", trail, ok_label, "", 10);
+        } else {
+            self.buildHintsEx("Back", "Search", ok_label, "", 10);
+        }
+    }
+
+    /// `11 films · 4 watched`.
+    fn wallSummary(self: *VelvetUi, app: *const core.AppState) []const u8 {
+        const d = app.wall.data orelse return "";
+        const total: u32 = @max(d.total, @as(u32, @intCast(d.items.len)));
+        var films = true;
+        for (d.items) |*it| {
+            if (it.kind != .movie) films = false;
+        }
+        const noun: []const u8 = if (films) (if (total == 1) "film" else "films") else (if (total == 1) "title" else "titles");
+        if (d.watched > 0) return self.fmt("{d} {s} · {d} watched", .{ total, noun, d.watched });
+        return self.fmt("{d} {s}", .{ total, noun });
+    }
+
+    /// The wall's focus line holds at most four segments; later ones drop on overflow.
+    const WALL_FOCUS_MAX_SEGMENTS: usize = 4;
+
+    /// `Arrival · 2016 · 1h 56m · Watched March 2024`, title first, at most four segments.
+    fn wallFocusLine(self: *VelvetUi, app: *const core.AppState, item: *const core.MediaItem, a: f32) void {
+        const size = theme.SIZE_METADATA;
+        var segs: [WALL_FOCUS_MAX_SEGMENTS - 1][]const u8 = undefined;
+        var n: usize = 0;
+        if (item.year) |y| {
+            if (n < segs.len) segs[n] = self.fmt("{d}", .{y});
+            n += 1;
+        }
+        if (item.runtime_mins) |m| {
+            var rb: [16]u8 = undefined;
+            if (n < segs.len) segs[n] = self.dupeStr(core.clock.formatRuntimeShort(m, &rb));
+            n += 1;
+        }
+        if (item.progress) |p| {
+            if (p.watched) {
+                var db: [32]u8 = undefined;
+                const when = if (p.last_played_epoch) |ep| app.clock.formatMonthYear(ep, &db) else "";
+                if (n < segs.len) segs[n] = if (when.len > 0) self.fmt("Watched {s}", .{when}) else "Watched";
+                n += 1;
+            } else if (p.isResumable()) {
+                var lb: [24]u8 = undefined;
+                if (n < segs.len) segs[n] = self.dupeStr(core.clock.formatLeft(item.remainingMins(), &lb));
+                n += 1;
+            }
+        }
+        if (item.print_ready) {
+            if (n < segs.len) segs[n] = "4K ready";
+            n += 1;
+        }
+        text(item.title, theme.FONT_BOLD, size, theme.fade(theme.COLOR_INK, a), 34);
+        for (segs[0..@min(n, segs.len)]) |seg| {
+            dot(theme.COLOR_PEWTER, size);
+            text(seg, theme.FONT_REGULAR, size, theme.fade(theme.COLOR_STONE, a), 34);
+        }
+    }
+
+    fn upper(self: *VelvetUi, s: []const u8) []const u8 {
+        const out = self.frame_arena.allocator().alloc(u8, s.len) catch return s;
+        for (s, 0..) |ch, i| out[i] = std.ascii.toUpper(ch);
+        return out;
     }
 
     fn detailButton(self: *VelvetUi, app: *const core.AppState, item: *const core.MediaItem, act: core.types.DetailAction, focused: bool, width: f32) void {

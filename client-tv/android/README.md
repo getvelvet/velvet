@@ -18,7 +18,7 @@ cd client-tv/android
 ./gradlew lintDebug
 ```
 
-`assembleRelease` is the default for `scripts/build-all.sh` and `scripts/sideload-tv.sh`. It's minified with R8, shrinks resources, and is signed with the local debug keystore so it sideloads. `proguard-rules.pro` keeps the 26 JNI entry points and the ADB `ProvisioningReceiver`; everything else on the wire is parsed by hand with `org.json`, so nothing needs reflection. GMS and Firebase are excluded from every configuration, transitively too.
+`assembleRelease` is the default for `scripts/build-all.sh` and `scripts/sideload-tv.sh`. It's minified with R8, shrinks resources, and is signed with the local debug keystore so it sideloads. `proguard-rules.pro` keeps all 32 JNI entry points and the ADB `ProvisioningReceiver`; everything else on the wire is parsed by hand with `org.json`, so nothing needs reflection. GMS and Firebase are excluded from every configuration, transitively too.
 
 To bundle the engine, copy it into `app/src/main/jniLibs/{armeabi-v7a,arm64-v8a}/libvelvet_engine.so` (`scripts/build-all.sh` does this). Those files are gitignored.
 
@@ -178,7 +178,7 @@ This is what the shell does at the JNI boundary. The C signatures alone don't pi
 
 `VelvetNativeBridge` is a Kotlin `object` without `@JvmStatic`, so each export is `Java_dev_bread_velvet_VelvetNativeBridge_<name>(JNIEnv*, jobject, ...)`.
 
-There are 30, and `scripts/check-contracts.py` checks `VelvetNativeBridge.kt`, `jni.zig`, and the compiled Android `.so` libraries against one another.
+There are 32, and `scripts/check-contracts.py` checks `VelvetNativeBridge.kt`, `jni.zig`, and the compiled Android `.so` libraries against one another.
 
 | Method | JNI signature |
 | --- | --- |

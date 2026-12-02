@@ -245,6 +245,24 @@ pub const VelvetEngine = struct {
         self.frame_status |= 1;
     }
 
+    /// `{media_id, connections}` for the open Detail's Connection Strip.
+    pub fn setConnectionsJson(self: *VelvetEngine, json: []const u8) void {
+        self.state.setConnectionsJson(json) catch |err| {
+            std.log.warn("Velvet setConnectionsJson failed: {}", .{err});
+            return;
+        };
+        self.frame_status |= 1;
+    }
+
+    /// One Connection Wall answer (`velvet_proto::ConnectionWall`).
+    pub fn setConnectionWallJson(self: *VelvetEngine, json: []const u8) void {
+        self.state.setConnectionWallJson(json) catch |err| {
+            std.log.warn("Velvet setConnectionWallJson failed: {}", .{err});
+            return;
+        };
+        self.frame_status |= 1;
+    }
+
     pub fn pollNavSound(self: *VelvetEngine) i32 {
         return @intFromEnum(self.state.pollNavSound());
     }

@@ -207,6 +207,93 @@ fn parseUpNext(value: ?std.json.Value) ?types.UpNextRef {
     return .{ .season = s, .episode = e };
 }
 
+fn parseSeriesRun(val: ?std.json.Value) ?types.SeriesRun {
+    const v = val orelse return null;
+    if (v != .object) return null;
+    const episodes = getU64(v.object, "episodes") orelse return null;
+    if (episodes == 0) return null;
+    return .{
+        .episodes = @intCast(@min(episodes, std.math.maxInt(u16))),
+        .total_mins = @intCast(@min(getU64(v.object, "total_mins") orelse 0, std.math.maxInt(u32))),
+        .finished_year = if (getU64(v.object, "finished_year")) |y| @intCast(@min(y, 9999)) else null,
+    };
+}
+
+/// `velvet_proto::WorkConnection` / `EntityHop` → a by-value ref; null when malformed.
+pub fn parseConnectionRef(obj: std.json.ObjectMap) ?types.ConnectionRef {
+    const role = types.ConnectionRole.fromWire(getStr(obj, "role") orelse return null) orelse return null;
+    const titles: u32 = @intCast(@min(getU64(obj, "titles") orelse 0, std.math.maxInt(u32)));
+    return types.ConnectionRef.init(
+        role,
+        getStr(obj, "kind") orelse return null,
+        getStr(obj, "id") orelse return null,
+        getStr(obj, "name") orelse return null,
+        titles,
+    );
+}
+
+/// Fills `out` from a JSON array of connections; returns how many were kept.
+fn parseConnectionRefs(val: ?std.json.Value, out: []types.ConnectionRef) usize {
+    const v = val orelse return 0;
+    if (v != .array) return 0;
+    var n: usize = 0;
+    for (v.array.items) |elem| {
+        if (n == out.len) break;
+        if (elem != .object) continue;
+        if (parseConnectionRef(elem.object)) |c| {
+            out[n] = c;
+            n += 1;
+        }
+    }
+    return n;
+}
+
+/// `GET /api/v1/media/{id}/connections`, wrapped by the shell as `{media_id, connections}`.
+pub const ConnectionsPayload = struct {
+    media_id_len: usize = 0,
+    media_id_buf: [128]u8 = undefined,
+    items: [types.MAX_DETAIL_CONNECTIONS]types.ConnectionRef = undefined,
+    count: usize = 0,
+
+    pub fn mediaId(self: *const ConnectionsPayload) []const u8 {
+        return self.media_id_buf[0..self.media_id_len];
+    }
+
+    pub fn slice(self: *const ConnectionsPayload) []const types.ConnectionRef {
+        return self.items[0..self.count];
+    }
+};
+
+pub fn parseConnectionsPayload(allocator: std.mem.Allocator, json_bytes: []const u8) !ConnectionsPayload {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidConnectionsPayload;
+    const o = parsed.value.object;
+    var out = ConnectionsPayload{};
+    const id = getStr(o, "media_id") orelse return error.InvalidConnectionsPayload;
+    if (id.len > out.media_id_buf.len) return error.InvalidConnectionsPayload;
+    @memcpy(out.media_id_buf[0..id.len], id);
+    out.media_id_len = id.len;
+    out.count = parseConnectionRefs(o.get("connections"), &out.items);
+    return out;
+}
+
+/// `GET /api/v1/connections/{kind}/{id}` (`velvet_proto::ConnectionWall`).
+pub fn parseConnectionWall(allocator: std.mem.Allocator, json_bytes: []const u8) !types.ConnectionWallData {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidConnectionWall;
+    const o = parsed.value.object;
+    const conn = parseConnectionRef(o) orelse return error.InvalidConnectionWall;
+    return .{
+        .conn = conn,
+        .total = @intCast(@min(getU64(o, "total") orelse 0, std.math.maxInt(u32))),
+        .watched = @intCast(@min(getU64(o, "watched") orelse 0, std.math.maxInt(u32))),
+        .enriched = getBoolOpt(o, "enriched") orelse false,
+        .items = try parseItemsArray(allocator, o.get("items")),
+    };
+}
+
 fn parseMediaItem(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.MediaItem {
     // Owned fields start empty and cleanup is installed BEFORE the first allocation, so a failure on
     // any later allocation never leaks the earlier ones.
@@ -227,6 +314,9 @@ fn parseMediaItem(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.
         .poster_has_title = getBoolOpt(obj, "poster_has_title") orelse true,
         // Omitted means a real 16:9 backdrop; only explicit `true` prefers the landscape framing.
         .backdrop_is_composed = getBoolOpt(obj, "backdrop_is_composed") orelse false,
+        .run = parseSeriesRun(obj.get("run")),
+        // Only the brain's exact per-TV label counts: a stray truthy value never claims 4K.
+        .print_ready = if (getStr(obj, "print_ready")) |pr| std.mem.eql(u8, pr, "4K ready") else false,
     };
     if (obj.get("airing")) |av| {
         if (av == .object) {
@@ -296,6 +386,8 @@ pub fn parseHomeSnapshot(allocator: std.mem.Allocator, json_bytes: []const u8) !
         for (rails_list.items) |*r| r.deinit(allocator);
         rails_list.deinit();
     }
+    var hops: [types.MAX_SEARCH_HOPS]types.ConnectionRef = undefined;
+    var hop_count: usize = 0;
 
     if (root.get("rails")) |rv| {
         if (rv == .array) {
@@ -314,6 +406,9 @@ pub fn parseHomeSnapshot(allocator: std.mem.Allocator, json_bytes: []const u8) !
                 rail.section = try allocator.dupe(u8, getStr(ro, "section") orelse "movies");
                 rail.title = try allocator.dupe(u8, getStr(ro, "title") orelse "Browse");
                 rail.items = try parseItemsArray(allocator, ro.get("items"));
+                if (hop_count == 0 and std.mem.eql(u8, rail.id, "search")) {
+                    hop_count = parseConnectionRefs(ro.get("entities"), &hops);
+                }
                 rails_list.appendAssumeCapacity(rail);
             }
         }
@@ -322,6 +417,8 @@ pub fn parseHomeSnapshot(allocator: std.mem.Allocator, json_bytes: []const u8) !
     return .{
         .brain_name = brain_name,
         .rails = try rails_list.toOwnedSlice(),
+        .search_hops = hops,
+        .search_hop_count = hop_count,
     };
 }
 
@@ -810,6 +907,7 @@ pub const SettingsPatch = struct {
     skip_segments: ?types.SkipSegmentsMode = null,
     tray_hint_uses: ?u8 = null,
     reduced_motion: ?bool = null,
+    lights_out: ?types.LightsOut = null,
 
     sub_default: ?types.SubtitleDefaultMode = null,
     sub_lang: ?types.SubtitleLanguagePref = null,
@@ -857,6 +955,7 @@ pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) 
     if (getStr(o, "skip_segments")) |s| patch.skip_segments = types.SkipSegmentsMode.fromWire(s);
     if (getU64(o, "tray_hint_uses")) |n| patch.tray_hint_uses = @intCast(@min(n, 255));
     patch.reduced_motion = getBoolOpt(o, "reduced_motion");
+    if (getU64(o, "lights_out_mins")) |n| patch.lights_out = types.LightsOut.fromMins(n);
 
     if (getStr(o, "sub_default")) |s| patch.sub_default = types.SubtitleDefaultMode.fromWire(s);
     if (getStr(o, "sub_lang")) |s| patch.sub_lang = types.SubtitleLanguagePref.fromWire(s);

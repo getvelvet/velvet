@@ -700,6 +700,191 @@ pub fn capturePngEx(
     if (ok == 0) return error.PngWriteFailed;
 }
 
+// ---------------------------------------------------------------- Wave 3A fixture
+const W3aFilm = struct {
+    id: []const u8,
+    title: []const u8,
+    year: u16,
+    mins: u16,
+    dir: []const u8,
+    watched: ?[]const u8 = null,
+    print: bool = false,
+    rgb: [3]u8,
+    amb: [3]u8,
+};
+
+const W3A_FILMS = [_]W3aFilm{
+    .{ .id = "movie:329865", .title = "Arrival", .year = 2016, .mins = 116, .dir = "Denis Villeneuve", .watched = "2024-03-09T21:00:00Z", .print = true, .rgb = .{ 168, 176, 182 }, .amb = .{ 22, 26, 30 } },
+    .{ .id = "movie:181886", .title = "Enemy", .year = 2013, .mins = 91, .dir = "Denis Villeneuve", .rgb = .{ 214, 176, 82 }, .amb = .{ 40, 32, 12 } },
+    .{ .id = "movie:17431", .title = "Moon", .year = 2009, .mins = 97, .dir = "Duncan Jones", .rgb = .{ 196, 196, 188 }, .amb = .{ 20, 20, 20 } },
+    .{ .id = "movie:264660", .title = "Ex Machina", .year = 2014, .mins = 108, .dir = "Alex Garland", .rgb = .{ 120, 168, 128 }, .amb = .{ 14, 28, 18 } },
+    .{ .id = "movie:244786", .title = "Whiplash", .year = 2014, .mins = 107, .dir = "Damien Chazelle", .rgb = .{ 210, 132, 54 }, .amb = .{ 36, 18, 8 } },
+    .{ .id = "movie:398818", .title = "Columbus", .year = 2017, .mins = 104, .dir = "Kogonada", .rgb = .{ 132, 164, 196 }, .amb = .{ 16, 22, 32 } },
+    .{ .id = "movie:693134", .title = "Dune: Part Two", .year = 2024, .mins = 166, .dir = "Denis Villeneuve", .watched = "2024-03-16T20:00:00Z", .print = true, .rgb = .{ 214, 150, 84 }, .amb = .{ 44, 26, 12 } },
+    .{ .id = "movie:438631", .title = "Dune", .year = 2021, .mins = 155, .dir = "Denis Villeneuve", .watched = "2021-10-23T20:00:00Z", .rgb = .{ 198, 160, 110 }, .amb = .{ 38, 28, 16 } },
+    .{ .id = "movie:335984", .title = "Blade Runner 2049", .year = 2017, .mins = 164, .dir = "Denis Villeneuve", .rgb = .{ 226, 128, 64 }, .amb = .{ 46, 20, 10 } },
+    .{ .id = "movie:273481", .title = "Sicario", .year = 2015, .mins = 121, .dir = "Denis Villeneuve", .rgb = .{ 188, 150, 104 }, .amb = .{ 34, 24, 14 } },
+    .{ .id = "movie:146233", .title = "Prisoners", .year = 2013, .mins = 153, .dir = "Denis Villeneuve", .rgb = .{ 128, 140, 148 }, .amb = .{ 16, 18, 20 } },
+    .{ .id = "movie:157336", .title = "Interstellar", .year = 2014, .mins = 169, .dir = "Christopher Nolan", .watched = "2025-01-04T21:00:00Z", .rgb = .{ 176, 168, 150 }, .amb = .{ 22, 22, 20 } },
+    .{ .id = "movie:27205", .title = "Inception", .year = 2010, .mins = 148, .dir = "Christopher Nolan", .rgb = .{ 104, 136, 168 }, .amb = .{ 12, 18, 26 } },
+    .{ .id = "movie:155", .title = "The Dark Knight", .year = 2008, .mins = 152, .dir = "Christopher Nolan", .rgb = .{ 92, 108, 132 }, .amb = .{ 10, 12, 18 } },
+    .{ .id = "movie:391713", .title = "Lady Bird", .year = 2017, .mins = 94, .dir = "Greta Gerwig", .rgb = .{ 220, 150, 140 }, .amb = .{ 40, 22, 20 } },
+    .{ .id = "movie:666277", .title = "Past Lives", .year = 2023, .mins = 106, .dir = "Celine Song", .rgb = .{ 150, 176, 210 }, .amb = .{ 18, 24, 34 } },
+};
+
+/// Discovery with the Tonight lenses leading Movies › Lists (as `series.rs` orders them).
+const W3A_DISCOVERY_JSON =
+    \\{"categories":[
+    \\ {"id":"genre:movie:878","label":"Sci-Fi","group":"genre","section":"movies"},
+    \\ {"id":"tonight:ends_before:movies","label":"Ends Before 11 PM","group":"list","section":"movies"},
+    \\ {"id":"tonight:under95:movies","label":"Under 95 Minutes","group":"list","section":"movies"},
+    \\ {"id":"boxoffice_movies","label":"Box Office Top 10","group":"list","section":"movies"},
+    \\ {"id":"top_rated_movies","label":"Top Rated","group":"list","section":"movies"},
+    \\ {"id":"tonight:miniseries:tv","label":"One-Weekend Miniseries","group":"list","section":"tv"}
+    \\]}
+;
+
+fn w3aItems(w: anytype, picks: []const usize) !void {
+    for (picks, 0..) |pi, k| {
+        const f = W3A_FILMS[pi];
+        if (k > 0) try w.writeAll(",");
+        try std.fmt.format(w,
+            \\{{"id":"{s}","kind":"movie","title":"{s}","year":{d},"runtime_mins":{d},"director":"{s}",
+            \\"overview":"","genres":["Drama"],"poster_path":"/sim/poster/w3a{d}","poster_has_title":false,
+            \\"backdrop_path":"/sim/backdrop/w3a{d}","trailer_youtube_key":"w3a{d}",
+            \\"palette":{{"focus_rgb":[{d},{d},{d}],"ambient_rgb":[{d},{d},{d}],"on_focus_rgb":[8,8,8]}}
+        , .{ f.id, f.title, f.year, f.mins, f.dir, pi, pi, pi, f.rgb[0], f.rgb[1], f.rgb[2], f.amb[0], f.amb[1], f.amb[2] });
+        if (f.print) try w.writeAll(",\"print_ready\":\"4K ready\"");
+        if (f.watched) |when| {
+            try std.fmt.format(w, ",\"progress\":{{\"position_secs\":{d},\"duration_secs\":{d},\"percent\":100.0,\"watched\":true,\"last_played\":\"{s}\"}}", .{ @as(u32, f.mins) * 60, @as(u32, f.mins) * 60, when });
+        }
+        try w.writeAll("}");
+    }
+}
+
+fn w3aFeedJson(allocator: std.mem.Allocator, feed: []const u8, picks: []const usize) ![]u8 {
+    var list = std.ArrayList(u8).init(allocator);
+    errdefer list.deinit();
+    const w = list.writer();
+    try std.fmt.format(w, "{{\"feed\":\"{s}\",\"title\":\"Ends Before 11 PM\",\"section\":\"movies\",\"page\":1,\"has_more\":false,\"items\":[", .{feed});
+    try w3aItems(w, picks);
+    try w.writeAll("]}");
+    return list.toOwnedSlice();
+}
+
+fn w3aWallJson(allocator: std.mem.Allocator, role: []const u8, id: []const u8, name: []const u8, picks: []const usize) ![]u8 {
+    var list = std.ArrayList(u8).init(allocator);
+    errdefer list.deinit();
+    const w = list.writer();
+    var watched: usize = 0;
+    for (picks) |pi| {
+        if (W3A_FILMS[pi].watched != null) watched += 1;
+    }
+    try std.fmt.format(w, "{{\"role\":\"{s}\",\"kind\":\"person\",\"id\":\"{s}\",\"name\":\"{s}\",\"total\":{d},\"watched\":{d},\"enriched\":true,\"items\":[", .{ role, id, name, picks.len, watched });
+    try w3aItems(w, picks);
+    try w.writeAll("]}");
+    return list.toOwnedSlice();
+}
+
+const W3A_ARRIVAL_CONNECTIONS =
+    \\{"media_id":"movie:329865","connections":[
+    \\ {"role":"directed_by","kind":"person","id":"tmdb:person:137427","name":"Denis Villeneuve","titles":7},
+    \\ {"role":"scored_by","kind":"person","id":"tmdb:person:71348","name":"Jóhann Jóhannsson","titles":3},
+    \\ {"role":"produced_by","kind":"studio","id":"tmdb:company:491","name":"FilmNation Entertainment","titles":4}]}
+;
+
+const W3A_DUNE2_CONNECTIONS =
+    \\{"media_id":"movie:693134","connections":[
+    \\ {"role":"directed_by","kind":"person","id":"tmdb:person:137427","name":"Denis Villeneuve","titles":7},
+    \\ {"role":"scored_by","kind":"person","id":"tmdb:person:947","name":"Hans Zimmer","titles":6},
+    \\ {"role":"produced_by","kind":"studio","id":"tmdb:company:923","name":"Legendary Pictures","titles":12},
+    \\ {"role":"in_collection","kind":"collection","id":"tmdb:collection:726871","name":"Dune","titles":2}]}
+;
+
+/// Down from Play through the action rows (and any Remove row) onto the Connection Strip.
+fn w3aDownToStrip(sim: *Sim) void {
+    for (0..6) |_| {
+        if (sim.eng.state.focus_zone == .detail_connections) return;
+        sim.dpad(.down);
+    }
+}
+
+/// Wave 3A captures: the Tonight lens with its bold reason, the Detail Connection Strip with
+/// focus, and the full-screen Connection Wall (sibling words + Champagne dot).
+fn wave3aShots(sim: *Sim, allocator: std.mem.Allocator, eng: *engine_mod.VelvetEngine) !void {
+    for (W3A_FILMS, 0..) |f, i| {
+        const poster = try std.fmt.allocPrint(allocator, "/sim/poster/w3a{d}", .{i});
+        defer allocator.free(poster);
+        try uploadPosterArt(allocator, eng, poster, @intCast(i * 6151 + 101), f.rgb, f.amb);
+        const still = try std.fmt.allocPrint(allocator, "/sim/backdrop/w3a{d}", .{i});
+        defer allocator.free(still);
+        try uploadStill(allocator, eng, still, @intCast(i * 7907 + 59), f.rgb, f.amb);
+    }
+    // 8:47 PM with Lights out at 11:00 PM: 123 minutes less the 10-minute margin → 120.
+    eng.state.clock.setFixedDate(20, 47, 2026, 11, 29, 0);
+    eng.setDiscoveryJson(W3A_DISCOVERY_JSON);
+    sim.dpad(.home);
+    sim.settle(10);
+    eng.state.list_idx = 0;
+    sim.dpad(.up); // tabs
+    for (0..4) |_| sim.dpad(.right); // Lists
+    sim.settle(10);
+    if (eng.state.endsBeforeBudget() != 120) return error.TonightBudgetMismatch;
+    const lens = try w3aFeedJson(allocator, "tonight:fits:movies:120", &.{ 0, 1, 2, 3, 4, 5, 14, 15 });
+    defer allocator.free(lens);
+    eng.setFeedJson(lens, false);
+    sim.dpad(.down); // strip (Ends Before 11 PM)
+    sim.dpad(.down); // grid: Arrival
+    sim.settle(40);
+    if (eng.state.tonightLens() != .ends_before) return error.TonightLensNotActive;
+    try sim.shot("w3a_tonight_lens.png", .none, null);
+
+    // Arrival → Detail → strip → Denis Villeneuve's wall → Dune: Part Two → its strip.
+    sim.dpad(.long_select);
+    sim.settle(10);
+    eng.setConnectionsJson(W3A_ARRIVAL_CONNECTIONS);
+    if (eng.state.screen_mode != .detail) return error.DetailNotOpen;
+    w3aDownToStrip(sim);
+    if (eng.state.focus_zone != .detail_connections) return error.StripNotFocused;
+    sim.dpad(.select);
+    sim.settle(4);
+    if (eng.state.screen_mode != .connection_wall) return error.WallNotOpen;
+    const villeneuve = try w3aWallJson(allocator, "directed_by", "tmdb:person:137427", "Denis Villeneuve", &.{ 6, 7, 8, 0, 9, 10, 1 });
+    defer allocator.free(villeneuve);
+    eng.setConnectionWallJson(villeneuve);
+    sim.settle(30);
+    for (0..3) |_| sim.dpad(.left); // Arrival → Dune: Part Two
+    sim.dpad(.select);
+    sim.settle(10);
+    eng.setConnectionsJson(W3A_DUNE2_CONNECTIONS);
+    w3aDownToStrip(sim);
+    sim.settle(30);
+    if (eng.state.focus_zone != .detail_connections) return error.StripNotFocused;
+    try sim.shot("w3a_detail_connection_strip.png", .none, null);
+
+    // MUSIC BY Hans Zimmer → wall; siblings are Dune: Part Two's other connections.
+    sim.dpad(.right);
+    sim.dpad(.select);
+    sim.settle(4);
+    const zimmer = try w3aWallJson(allocator, "scored_by", "tmdb:person:947", "Hans Zimmer", &.{ 6, 7, 8, 11, 12, 13 });
+    defer allocator.free(zimmer);
+    eng.setConnectionWallJson(zimmer);
+    sim.settle(40);
+    if (eng.state.wallSiblings().len != 3) return error.WallSiblingsMissing;
+    try sim.shot("w3a_connection_wall.png", .none, null);
+    sim.dpad(.up);
+    sim.settle(24);
+    try sim.shot("w3a_connection_wall_siblings.png", .none, null);
+
+    // Back walks the trail to Dune: Part Two with MUSIC BY still focused; Home collapses it.
+    sim.dpad(.back);
+    sim.settle(10);
+    if (eng.state.screen_mode != .detail or eng.state.detail_conn_idx != 1) return error.TrailDidNotRestoreDetail;
+    sim.dpad(.home);
+    sim.settle(10);
+    if (eng.state.trail_len != 0 or eng.state.screen_mode != .browse) return error.HomeDidNotCollapseTrail;
+}
+
 const Sim = struct {
     allocator: std.mem.Allocator,
     eng: *engine_mod.VelvetEngine,
@@ -1607,6 +1792,8 @@ pub fn main() !void {
     eng.setFeedJson("{\"feed\":\"history_movies\",\"title\":\"History\",\"section\":\"movies\",\"page\":1,\"has_more\":false,\"items\":[]}", false);
     sim.settle(20);
     try sim.shot("history_empty.png", .none, null);
+
+    try wave3aShots(&sim, allocator, eng);
 
     std.debug.print("[velvet-sim] Clay peak across capture frames: {d} elements\n", .{sim.peak_elements});
     try sim.checkSettingsFrameStatus();

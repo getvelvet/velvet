@@ -24,9 +24,9 @@ pub use releases::{
     ReleaseOutcomeRow,
 };
 pub use works::{
-    EpisodeHint, FranchiseSpine, LEGACY_NAMESPACE, MAX_SPINE_WORKS, MatchTier, NextUnit,
-    NextUnitPolicy, ReconcileReport, Resolution, ResolvedWork, ResumePoint, SpineEntry,
-    WorkSearchHit,
+    ConnectionMembers, EpisodeHint, FranchiseSpine, LEGACY_NAMESPACE, MAX_RECALL_HOPS,
+    MAX_SPINE_WORKS, MatchTier, NextUnit, NextUnitPolicy, RecallHits, RecallVia, RecallWork,
+    ReconcileReport, Resolution, ResolvedWork, ResumePoint, SpineEntry, WorkSearchHit,
 };
 
 const CONTINUE_RAIL_LIMIT: usize = 24;
@@ -2943,6 +2943,9 @@ fn fallback_item_for_progress(progress: &WatchProgress) -> MediaItem {
         airing: None,
         poster_has_title: true,
         backdrop_is_composed: false,
+        connections: Vec::new(),
+        run: None,
+        print_ready: None,
     }
 }
 
@@ -2985,6 +2988,9 @@ fn native_fallback_item(media_id: &str, work: &velvet_proto::works::WorkRecord) 
         airing: None,
         poster_has_title: true,
         backdrop_is_composed: false,
+        connections: Vec::new(),
+        run: None,
+        print_ready: None,
     }
 }
 
@@ -3160,6 +3166,19 @@ fn merge_artwork_path(existing: Option<String>, incoming: Option<String>) -> Opt
 /// feed/search items never wipe hydrated fields (IMDb/Trakt IDs, clearlogos,
 /// trailers, runtime, certification, local artwork, palette, or Anime kind).
 pub fn merge_catalog_item(existing: MediaItem, mut incoming: MediaItem) -> MediaItem {
+    let expected_tmdb = parse_tmdb_media_id(&incoming.id);
+    // Never carry fields across a Movie <-> Series/Anime boundary or from a
+    // mismatched TMDb identity onto a refreshed catalog row.
+    if (existing.kind == MediaKind::Movie) != (incoming.kind == MediaKind::Movie)
+        || (existing.ids.tmdb.is_some()
+            && incoming.ids.tmdb.is_some()
+            && existing.ids.tmdb != incoming.ids.tmdb)
+        || (expected_tmdb.is_some()
+            && existing.ids.tmdb.is_some()
+            && existing.ids.tmdb != expected_tmdb)
+    {
+        return incoming;
+    }
     if existing.kind == MediaKind::Anime && incoming.kind == MediaKind::Series {
         incoming.kind = MediaKind::Anime;
     }
@@ -3424,6 +3443,9 @@ mod tests {
             airing: None,
             poster_has_title: true,
             backdrop_is_composed: false,
+            connections: Vec::new(),
+            run: None,
+            print_ready: None,
         };
         db.upsert_catalog_item(&item).await.unwrap();
         assert_eq!(
@@ -4213,6 +4235,9 @@ mod tests {
             airing: None,
             poster_has_title: true,
             backdrop_is_composed: false,
+            connections: Vec::new(),
+            run: None,
+            print_ready: None,
         };
         let mut items = vec![
             make("movie:693134", MediaKind::Movie),
@@ -4273,6 +4298,9 @@ mod tests {
             airing: None,
             poster_has_title: true,
             backdrop_is_composed: false,
+            connections: Vec::new(),
+            run: None,
+            print_ready: None,
         };
         db.upsert_catalog_item(&hydrated).await.unwrap();
 
@@ -4310,6 +4338,9 @@ mod tests {
             airing: None,
             poster_has_title: true,
             backdrop_is_composed: false,
+            connections: Vec::new(),
+            run: None,
+            print_ready: None,
         };
 
         // 1. Batch feed upsert preserves hydrated fields while applying non-empty updates.
@@ -4431,6 +4462,9 @@ mod tests {
             airing: None,
             poster_has_title: true,
             backdrop_is_composed: false,
+            connections: Vec::new(),
+            run: None,
+            print_ready: None,
         }
     }
 

@@ -3738,3 +3738,343 @@ async fn limits_above_the_cap_never_downgrade_exact_matches() {
     assert!(hits.iter().all(|h| h.tier == MatchTier::Exact));
     cleanup(&path);
 }
+
+// ---------------------------------------------------------------------------
+// Wave 3A: crew/collection graph, Detail connections, recall
+// ---------------------------------------------------------------------------
+
+mod wave3a {
+    use velvet_proto::lenses::{CreditEvidence, CreditRole, EvidenceAlias, EvidenceIds, WorkEvidence, WorkRef};
+    use velvet_proto::ConnectionRole;
+
+    use super::*;
+
+    fn film_ev(tmdb: u64, title: &str, year: u16) -> WorkEvidence {
+        WorkEvidence {
+            ids: EvidenceIds {
+                tmdb: Some(tmdb),
+                ..Default::default()
+            },
+            kind: EntityKind::Movie,
+            domain: WorkDomain::Movie,
+            title: title.into(),
+            titles: vec![],
+            year: Some(year),
+            runtime_mins: Some(120),
+            episode_count: None,
+            status: None,
+            season: None,
+            season_year: None,
+            next_airing_at: None,
+            next_airing_episode: None,
+            original_language: Some("en".into()),
+            overview: None,
+            genres: vec![],
+            tags: vec![],
+            poster_url: None,
+            backdrop_url: None,
+            aliases: vec![],
+            rating: None,
+            confidence: 1.0,
+        }
+    }
+
+    fn credit(tmdb: u64, role: CreditRole, entity: &str, name: &str, ordinal: u32) -> CreditEvidence {
+        CreditEvidence {
+            subject: WorkRef {
+                primary: EvidenceAlias {
+                    namespace: "tmdb".into(),
+                    kind: "movie".into(),
+                    id: tmdb.to_string(),
+                    span: None,
+                    confidence: 1.0,
+                },
+                corroborating: EvidenceIds::default(),
+                kind: Some(EntityKind::Movie),
+            },
+            role,
+            entity_id: entity.into(),
+            name: name.into(),
+            character: None,
+            ordinal: Some(ordinal),
+        }
+    }
+
+    const VILLENEUVE: &str = "tmdb:person:137427";
+    const ZIMMER: &str = "tmdb:person:947";
+    const DEAKINS: &str = "tmdb:person:151";
+    const LEGENDARY: &str = "tmdb:company:923";
+    const DUNE: &str = "tmdb:collection:726871";
+
+    /// Arrival, Blade Runner 2049, Dune, Dune: Part Two, and an unrelated
+    /// film, with the Wave 3A roles a TMDb hydration writes.
+    async fn seed(db: &VelvetDb) -> HashMap<&'static str, i64> {
+        let films = [
+            (329865, "Arrival", 2016),
+            (335984, "Blade Runner 2049", 2017),
+            (438631, "Dune", 2021),
+            (693134, "Dune: Part Two", 2024),
+            (120, "The Fellowship of the Ring", 2001),
+        ];
+        let works: Vec<WorkEvidence> = films.iter().map(|(id, t, y)| film_ev(*id, t, *y)).collect();
+        let mut credits = Vec::new();
+        for (id, _, _) in &films[..4] {
+            credits.push(credit(*id, CreditRole::Director, VILLENEUVE, "Denis Villeneuve", 0));
+        }
+        credits.push(credit(335984, CreditRole::Composer, ZIMMER, "Hans Zimmer", 0));
+        credits.push(credit(438631, CreditRole::Composer, ZIMMER, "Hans Zimmer", 0));
+        credits.push(credit(693134, CreditRole::Composer, ZIMMER, "Hans Zimmer", 0));
+        credits.push(credit(335984, CreditRole::Cinematographer, DEAKINS, "Roger Deakins", 0));
+        credits.push(credit(438631, CreditRole::Studio, LEGENDARY, "Legendary Pictures", 0));
+        credits.push(credit(693134, CreditRole::Studio, LEGENDARY, "Legendary Pictures", 0));
+        credits.push(credit(438631, CreditRole::Collection, DUNE, "Dune Collection", 0));
+        credits.push(credit(693134, CreditRole::Collection, DUNE, "Dune Collection", 0));
+        // A one-off composer: never a connection (fewer than two titles).
+        credits.push(credit(329865, CreditRole::Composer, "tmdb:person:1", "Jóhann Jóhannsson", 0));
+        // Writers and cast stay in the graph but never get a searchable name.
+        credits.push(credit(438631, CreditRole::Writer, "tmdb:person:2", "Eric Roth", 1));
+        let report = db.import_evidence("tmdb", &works, &credits, &[]).await.unwrap();
+        assert_eq!(report.created, 5);
+        assert_eq!(report.edges as usize, credits.len());
+        let mut ids = HashMap::new();
+        for (id, title, _) in films {
+            let wid = db
+                .resolve_work_id("tmdb", "movie", &id.to_string(), None)
+                .await
+                .unwrap()
+                .unwrap();
+            ids.insert(title, wid);
+        }
+        ids
+    }
+
+    #[tokio::test]
+    async fn detail_connections_keep_high_signal_roles_in_fixed_order() {
+        let (db, path) = open("w3a-connections").await;
+        let ids = seed(&db).await;
+
+        let dune2 = db.work_connections(ids["Dune: Part Two"]).await.unwrap();
+        let got: Vec<(ConnectionRole, &str, u32, &str)> = dune2
+            .iter()
+            .map(|c| (c.role, c.name.as_str(), c.titles, c.caption.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (ConnectionRole::DirectedBy, "Denis Villeneuve", 4, "DIRECTED BY"),
+                (ConnectionRole::ScoredBy, "Hans Zimmer", 3, "MUSIC BY"),
+                (ConnectionRole::ProducedBy, "Legendary Pictures", 2, "STUDIO"),
+                (ConnectionRole::InCollection, "Dune Collection", 2, "PART OF"),
+            ]
+        );
+
+        // Arrival: the composer has one known title, so only the director
+        // survives; a provider count lifts him onto the strip.
+        let arrival = db.work_connections(ids["Arrival"]).await.unwrap();
+        assert_eq!(arrival.len(), 1);
+        assert_eq!(arrival[0].role, ConnectionRole::DirectedBy);
+        db.set_entity_provider_titles(EdgeNodeKind::Person, "tmdb:person:1", "Jóhann Jóhannsson", 14)
+            .await
+            .unwrap();
+        let arrival = db.work_connections(ids["Arrival"]).await.unwrap();
+        assert_eq!(
+            arrival.iter().map(|c| (c.role, c.titles)).collect::<Vec<_>>(),
+            [(ConnectionRole::DirectedBy, 4), (ConnectionRole::ScoredBy, 14)]
+        );
+
+        // Cinematographers never take a strip slot.
+        let br = db.work_connections(ids["Blade Runner 2049"]).await.unwrap();
+        assert!(br.iter().all(|c| c.role != ConnectionRole::ShotBy));
+        assert!(db.work_connections(ids["The Fellowship of the Ring"]).await.unwrap().is_empty());
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn connection_members_pick_the_dominant_role_and_respect_an_explicit_one() {
+        let (db, path) = open("w3a-members").await;
+        let ids = seed(&db).await;
+        let wall = db
+            .connection_members(EdgeNodeKind::Person, VILLENEUVE, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((wall.role, wall.name.as_str()), (ConnectionRole::DirectedBy, "Denis Villeneuve"));
+        let mut got: Vec<i64> = wall.works.iter().map(|w| w.work_id).collect();
+        got.sort_unstable();
+        let mut want = vec![ids["Arrival"], ids["Blade Runner 2049"], ids["Dune"], ids["Dune: Part Two"]];
+        want.sort_unstable();
+        assert_eq!(got, want);
+
+        let deakins = db
+            .connection_members(EdgeNodeKind::Person, DEAKINS, Some(ConnectionRole::ShotBy))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(deakins.works.len(), 1);
+        // A studio role on a person is a mismatch, and unknown nodes are None.
+        assert!(db
+            .connection_members(EdgeNodeKind::Person, VILLENEUVE, Some(ConnectionRole::ProducedBy))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .connection_members(EdgeNodeKind::Person, "tmdb:person:999999", None)
+            .await
+            .unwrap()
+            .is_none());
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn recall_jumps_to_entities_and_their_works_and_skips_spoiler_tags() {
+        let (db, path) = open("w3a-recall").await;
+        let ids = seed(&db).await;
+
+        let hits = db.recall("villeneuve", 12).await.unwrap();
+        let lead = &hits.entities[0];
+        assert_eq!(lead.label, "Director \u{b7} Denis Villeneuve \u{2014} 4 titles");
+        assert_eq!(lead.id, VILLENEUVE);
+        assert_eq!(hits.works.len(), 4, "his films follow the hop");
+        assert!(hits.works.iter().all(|w| w.via == RecallVia::Entity));
+        // Newest first.
+        assert_eq!(hits.works[0].work.work_id, ids["Dune: Part Two"]);
+
+        let hits = db.recall("deakins", 12).await.unwrap();
+        assert_eq!(hits.entities[0].role, ConnectionRole::ShotBy);
+        assert_eq!(hits.entities[0].label, "Cinematographer \u{b7} Roger Deakins");
+        let hits = db.recall("legend", 12).await.unwrap();
+        assert_eq!(hits.entities[0].label, "Studio \u{b7} Legendary Pictures");
+        let hits = db.recall("hans zim", 12).await.unwrap();
+        assert_eq!(hits.entities[0].id, ZIMMER);
+        // Writers have no searchable name.
+        assert!(db.recall("eric roth", 12).await.unwrap().entities.is_empty());
+
+        // Title matches lead, then entity works.
+        let hits = db.recall("dune", 12).await.unwrap();
+        assert!(matches!(hits.works[0].via, RecallVia::Title(_)));
+        assert_eq!(hits.entities[0].id, DUNE);
+        assert_eq!(hits.entities[0].label, "Collection \u{b7} Dune Collection");
+
+        // Spoiler-safe tags only.
+        let fellowship = ids["The Fellowship of the Ring"];
+        db.upsert_work_tags(
+            fellowship,
+            &[
+                WorkTag {
+                    work_id: fellowship,
+                    tag_slug: "found-family".into(),
+                    tag_name: "Found Family".into(),
+                    category: None,
+                    rank: 90,
+                    is_spoiler: false,
+                },
+                WorkTag {
+                    work_id: fellowship,
+                    tag_slug: "wizard-falls".into(),
+                    tag_name: "Wizard Falls".into(),
+                    category: None,
+                    rank: 95,
+                    is_spoiler: true,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let hits = db.recall("found fam", 12).await.unwrap();
+        assert_eq!(hits.works.len(), 1);
+        assert_eq!((hits.works[0].work.work_id, hits.works[0].via), (fellowship, RecallVia::Tag));
+        assert!(db.recall("wizard falls", 12).await.unwrap().works.is_empty());
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn names_backfill_from_existing_edges_on_open() {
+        let (db, path) = open("w3a-backfill").await;
+        let w = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Sicario", None).await;
+        let mut edge = EntityEdge::new(
+            EdgeNodeKind::Work,
+            w.to_string(),
+            EdgeKind::DirectedBy,
+            EdgeNodeKind::Person,
+            VILLENEUVE,
+        );
+        edge.metadata = serde_json::json!({"provenance": "tmdb", "name": "Denis Villeneuve"});
+        db.upsert_edge(&edge).await.unwrap();
+        {
+            let conn = db.conn.lock().await;
+            conn.execute("DELETE FROM entity_names", ()).await.unwrap();
+            conn.execute("DELETE FROM entity_name_tokens", ()).await.unwrap();
+        }
+        drop(db);
+        let db = VelvetDb::open(&path).await.unwrap();
+        assert_eq!(
+            db.entity_name(EdgeNodeKind::Person, VILLENEUVE).await.unwrap(),
+            Some(("Denis Villeneuve".to_string(), 0))
+        );
+        assert_eq!(db.recall("denis", 5).await.unwrap().entities.len(), 1);
+        cleanup(&path);
+    }
+
+    #[tokio::test]
+    async fn recall_answers_a_large_graph_in_under_50ms() {
+        let (db, path) = open("w3a-recall-perf").await;
+        let n: i64 = if cfg!(debug_assertions) { 600 } else { 3_000 };
+        {
+            let conn = db.conn.lock().await;
+            conn.execute("BEGIN", ()).await.unwrap();
+            for id in 1..=n {
+                let title = format!("Feature {id}");
+                conn.execute(
+                    "INSERT INTO works (work_id, entity_kind, domain, canonical_title, sort_title, updated_at) \
+                     VALUES (?1, 'movie', 'movie', ?2, ?3, 'now')",
+                    (id, title.clone(), sort_title_for(&title)),
+                )
+                .await
+                .unwrap();
+                let person = format!("tmdb:person:{}", id % 97);
+                conn.execute(
+                    "INSERT INTO entity_edges (src_kind, src_id, edge_kind, dst_kind, dst_id) VALUES ('work', ?1, 'directed_by', 'person', ?2)",
+                    (id.to_string(), person.clone()),
+                )
+                .await
+                .unwrap();
+                reindex_tokens(&conn, id).await.unwrap();
+                if id <= 97 {
+                    graph::tx_upsert_entity_name(&conn, EdgeNodeKind::Person, &person, &format!("Director Number{id}"))
+                        .await
+                        .unwrap();
+                }
+            }
+            conn.execute("COMMIT", ()).await.unwrap();
+        }
+        let _ = db.recall("director", 12).await.unwrap();
+        let queries = ["director number4", "feature 12", "number9", "featu", "dir", "villeneuve"];
+        let mut samples = Vec::new();
+        for _ in 0..3 {
+            for q in queries {
+                let started = Instant::now();
+                let hits = db.recall(q, 12).await.unwrap();
+                let took = started.elapsed();
+                samples.push(took);
+                if std::env::var_os("F1_SEARCH_DEBUG").is_some() {
+                    println!("  recall {q:?}: {took:?}");
+                }
+                assert!(hits.works.len() <= 12 && hits.entities.len() <= MAX_RECALL_HOPS);
+                if q != "villeneuve" {
+                    assert!(!hits.works.is_empty() || !hits.entities.is_empty(), "{q} recalled nothing");
+                }
+            }
+        }
+        samples.sort();
+        let p95 = samples[samples.len() * 95 / 100];
+        println!(
+            "recall over {n} works + {n} credit edges: p50={:?} p95={p95:?} max={:?}",
+            samples[samples.len() / 2],
+            samples.last().unwrap()
+        );
+        if std::env::var_os("VELVET_PERF_GATES").is_some() {
+            assert!(p95.as_millis() < 50, "recall p95 {p95:?}");
+        }
+        cleanup(&path);
+    }
+}

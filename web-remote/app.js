@@ -1349,10 +1349,24 @@
 
   /* ---------- Sheets ---------- */
 
+  // The order sheets were shown in, so one already open beneath another can come forward.
+  const sheetOrder = new Map();
+  let sheetSeq = 0;
+
   function openSheet(dialog) {
     cancelReturnToRemote();
     stopAllHolds();
-    if (!dialog.open) dialog.showModal();
+    if (dialog.open) {
+      // Wall → Title → Connection: the sheet you asked for is already open under another
+      // one, so the sheets above it close and it is the one you see.
+      const shownAt = sheetOrder.get(dialog) ?? 0;
+      for (const [other, seq] of sheetOrder) {
+        if (other !== dialog && seq > shownAt && other.open) other.close();
+      }
+      return;
+    }
+    dialog.showModal();
+    sheetOrder.set(dialog, ++sheetSeq);
   }
 
   for (const dialog of document.querySelectorAll("dialog")) {
@@ -1434,6 +1448,155 @@
       formatRuntime(title.runtime),
       titleScore(title),
     ].filter(Boolean).join(" · ");
+  }
+
+  /* ---------- Local-first recall, connections and Tonight (pure helpers) ---------- */
+
+  /** Identity keys for one item: its id, plus `movie|tv:tmdb:N` so a local work and a provider hit dedupe. */
+  function itemKeys(item) {
+    if (!item || typeof item !== "object") return [];
+    const id = cleanString(item.media_id) || cleanString(item.id);
+    if (!id) return [];
+    const keys = [id];
+    const tmdb = positiveInt(item.ids?.tmdb) ?? tmdbIdOf(id);
+    if (tmdb) keys.push(`${item.kind === "movie" || id.startsWith("movie:") ? "movie" : "tv"}:tmdb:${tmdb}`);
+    return keys;
+  }
+
+  /**
+   * Local results stay exactly where they were painted; remote hits the
+   * local graph didn't know are appended. Nothing already on screen moves,
+   * so a thumb on a row never loses it.
+   */
+  function mergeSearchResults(local, remote) {
+    const seen = new Set();
+    const merged = [];
+    for (const item of [...(Array.isArray(local) ? local : []), ...(Array.isArray(remote) ? remote : [])]) {
+      const keys = itemKeys(item);
+      if (!keys.length || keys.some((key) => seen.has(key))) continue;
+      for (const key of keys) seen.add(key);
+      merged.push(item);
+    }
+    return merged;
+  }
+
+  const CONNECTION_ROLES = {
+    directed_by: { caption: "DIRECTED BY", noun: "Director" },
+    created_by: { caption: "CREATED BY", noun: "Creator" },
+    scored_by: { caption: "MUSIC BY", noun: "Composer" },
+    produced_by: { caption: "STUDIO", noun: "Studio" },
+    in_collection: { caption: "PART OF", noun: "Collection" },
+    shot_by: { caption: "SHOT BY", noun: "Cinematographer" },
+  };
+  const CONNECTION_KINDS = new Set(["person", "studio", "collection"]);
+  const MIN_CONNECTION_TITLES = 2; // mirrors velvet_proto::MIN_CONNECTION_TITLES
+  const MAX_CONNECTIONS = 4;
+  const MAX_SEARCH_HOPS = 3;
+
+  /** A crew, studio or collection node from a WorkConnection or EntityHop, or null. */
+  function connectionFrom(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const role = Object.hasOwn(CONNECTION_ROLES, raw.role) ? CONNECTION_ROLES[raw.role] : null;
+    const kind = CONNECTION_KINDS.has(raw.kind) ? raw.kind : null;
+    const id = cleanString(raw.id);
+    const name = cleanString(raw.name);
+    if (!role || !kind || !id || id.length > 256 || !name) return null;
+    return {
+      role: raw.role,
+      kind,
+      id,
+      name,
+      titles: Number.isInteger(raw.titles) && raw.titles > 0 ? raw.titles : 0,
+      caption: role.caption,
+      noun: role.noun,
+    };
+  }
+
+  const sameConnection = (a, b) => Boolean(a && b && a.role === b.role && a.kind === b.kind && a.id === b.id);
+
+  /** Title Detail chips: the brain's fixed order, at most four, never one with fewer than two titles. */
+  function connectionChips(list) {
+    const chips = [];
+    for (const conn of (Array.isArray(list) ? list : []).map(connectionFrom)) {
+      if (!conn || conn.titles < MIN_CONNECTION_TITLES || chips.some((c) => sameConnection(c, conn))) continue;
+      chips.push(conn);
+      if (chips.length === MAX_CONNECTIONS) break;
+    }
+    return chips;
+  }
+
+  /** Entity Hops from `/recall`: "villeneuve" offers the Director before any title. */
+  function entityHops(list) {
+    const hops = [];
+    for (const hop of (Array.isArray(list) ? list : []).map(connectionFrom)) {
+      if (!hop || hops.some((h) => sameConnection(h, hop))) continue;
+      hops.push(hop);
+      if (hops.length === MAX_SEARCH_HOPS) break;
+    }
+    return hops;
+  }
+
+  const TONIGHT_ENDS_BEFORE = "tonight:ends_before:movies";
+  const TONIGHT_UNDER_95 = "tonight:under95:movies";
+  const TONIGHT_MINISERIES = "tonight:miniseries:tv";
+  const LIGHTS_OUT_KEY = "velvet.lightsOut";
+  // Mirrors velvet_proto::LIGHTS_OUT_PICKS / DEFAULT_LIGHTS_OUT_MINS.
+  const LIGHTS_OUT_PICKS = [
+    { mins: 22 * 60 + 30, chip: "10:30", phrase: "10:30" },
+    { mins: 23 * 60, chip: "11:00", phrase: "11" },
+    { mins: 23 * 60 + 30, chip: "11:30", phrase: "11:30" },
+    { mins: 24 * 60, chip: "Midnight", phrase: "midnight" },
+  ];
+  const DEFAULT_LIGHTS_OUT = 23 * 60;
+  const LIGHTS_OUT_MARGIN_MINS = 10;
+  const ENDS_BEFORE_BUCKET_MINS = 5;
+
+  function lightsOutPick(mins) {
+    return LIGHTS_OUT_PICKS.find((p) => p.mins === mins) || LIGHTS_OUT_PICKS.find((p) => p.mins === DEFAULT_LIGHTS_OUT);
+  }
+
+  /**
+   * Minutes a film may run to end ten minutes before lights out; the same
+   * arithmetic as `velvet_proto::ends_before_budget`. Before 05:00 is still
+   * the same evening. Bucketed to five minutes; null when under 30 remain.
+   */
+  function endsBeforeBudget(nowMins, lightsOutMins) {
+    const evening = (m) => (m < 5 * 60 ? m + 24 * 60 : m);
+    const left = evening(lightsOutMins) - evening(nowMins) - LIGHTS_OUT_MARGIN_MINS;
+    if (!Number.isFinite(left) || left < 0) return null;
+    const budget = Math.floor(left / ENDS_BEFORE_BUCKET_MINS) * ENDS_BEFORE_BUCKET_MINS;
+    return budget >= 30 ? Math.min(budget, 600) : null;
+  }
+
+  /** The Ends Before feed for one pick, or null when nothing could finish tonight. */
+  function tonightFeedFor(lightsOutMins, nowMins) {
+    const budget = endsBeforeBudget(nowMins, lightsOutMins);
+    return budget === null ? null : `tonight:fits:movies:${budget}`;
+  }
+
+  const minutesOfDay = (date) => date.getHours() * 60 + date.getMinutes();
+
+  /** "10:12 PM" for minutes after midnight (wraps past 24:00), as the TV writes it. */
+  function formatClockMins(total) {
+    const mins = ((Math.floor(total) % 1440) + 1440) % 1440;
+    const h24 = Math.floor(mins / 60);
+    const h12 = h24 % 12 || 12;
+    return `${h12}:${String(mins % 60).padStart(2, "0")} ${h24 < 12 ? "AM" : "PM"}`;
+  }
+
+  /** One short muted reason under a Tonight poster, or null off the Tonight shelves. */
+  function tonightReason(feed, item, nowMins) {
+    if (typeof feed !== "string" || !feed.startsWith("tonight:") || !item || typeof item !== "object") return null;
+    if (feed === TONIGHT_MINISERIES) {
+      const episodes = positiveInt(item.run?.episodes);
+      if (!episodes) return null;
+      const total = formatRuntime(item.run.total_mins);
+      return [`${episodes} episode${episodes === 1 ? "" : "s"}`, total].filter(Boolean).join(" · ");
+    }
+    const runtime = positiveInt(item.runtime_mins);
+    if (!runtime) return null;
+    if (feed === TONIGHT_UNDER_95) return `Runs ${formatRuntime(runtime)}`;
+    return `Ends at ${formatClockMins(nowMins + runtime)}`;
   }
 
   /**
@@ -1532,7 +1695,7 @@
     cancelReturnToRemote();
     returnTimer = setTimeout(() => {
       returnTimer = 0;
-      for (const id of ["title-sheet", "search-sheet"]) {
+      for (const id of ["connection-sheet", "title-sheet", "search-sheet"]) {
         const dialog = $(id);
         if (dialog.open) dialog.close();
       }
@@ -1685,6 +1848,8 @@
 
   function clearResults(message) {
     shownQuery = "";
+    searchView.hops = [];
+    renderSearchHops([]);
     $("results").replaceChildren();
     $("show-on-tv").hidden = true;
     $("search-retry").hidden = true;
@@ -1714,31 +1879,132 @@
     runTextSearch(query);
   }
 
+  const RECALL_GRACE_MS = 400;
+
+  function recallOrGrace(recall) {
+    let timer = 0;
+    return Promise.race([recall, new Promise((resolve) => { timer = setTimeout(resolve, RECALL_GRACE_MS); })])
+      .finally(() => clearTimeout(timer));
+  }
+
+  /** What the search sheet currently shows: painted items (in order) and Entity Hops. */
+  const searchView = { query: "", items: [], hops: [], painted: false };
+
+  /**
+   * Local-first: `/recall` answers from this brain's own graph in
+   * milliseconds and paints first (works plus Entity Hops). `/search` then
+   * appends what the provider knows; rows already on screen never move.
+   */
   async function runTextSearch(query) {
     const abort = new AbortController();
     searchAbort = abort;
+    Object.assign(searchView, { query, items: [], hops: [], painted: false });
     $("search-retry").hidden = true;
     setText($("search-status"), "Searching…");
+    const live = () => abort === searchAbort;
+    const wanted = (item) => item && typeof item === "object" && (!searchKind || item.kind === searchKind);
+    const status = { local: "pending", remote: "pending", error: null };
+
+    const paint = (items, hops = null) => {
+      const merged = mergeSearchResults(searchView.items, items.filter(wanted));
+      const fresh = merged.slice(searchView.items.length);
+      const rows = fresh.map(resultRow).filter(Boolean);
+      if (!searchView.painted && (rows.length || hops?.length)) {
+        // The first answer replaces the last query's rows; later ones only append.
+        searchView.painted = true;
+        $("results").replaceChildren();
+        renderSearchHops([]);
+      }
+      if (hops?.length) {
+        searchView.hops = hops;
+        renderSearchHops(hops);
+      }
+      if (rows.length) {
+        searchView.items = merged;
+        $("results").append(...rows);
+        shownQuery = query;
+        $("show-on-tv").hidden = false;
+      }
+    };
+
+    const settle = () => {
+      if (!live()) return;
+      const count = searchView.items.length;
+      const counted = `${count} result${count === 1 ? "" : "s"}`;
+      if (status.remote === "pending") {
+        if (count) setText($("search-status"), `${counted} · Looking further…`);
+        return;
+      }
+      if (status.local === "pending" && !count && !searchView.hops.length && !status.error) return;
+      if (status.error) {
+        if (count || searchView.hops.length) {
+          setText($("search-status"), count ? `${counted} · Couldn’t search further.` : "Couldn’t search further.");
+        } else {
+          clearResults(`Search failed (${status.error}).`);
+        }
+        $("search-retry").hidden = false;
+        return;
+      }
+      if (!count && !searchView.hops.length) {
+        clearResults(`Nothing found for “${query}”.`);
+        return;
+      }
+      setText($("search-status"), count ? counted : "");
+    };
+
+    const recall = getJson(`/api/v1/recall?${new URLSearchParams({ q: query })}`, abort.signal)
+      .then((res) => {
+        if (!live()) return;
+        paint(Array.isArray(res?.works) ? res.works : [], entityHops(res?.entities));
+      })
+      // An older brain has no `/recall`; the provider search still answers.
+      .catch(() => {})
+      .finally(() => {
+        status.local = "done";
+        settle();
+      });
+
     const params = new URLSearchParams({ q: query });
     if (searchKind) params.set("kind", searchKind);
     try {
       const items = await getJson(`/api/v1/search?${params}`, abort.signal);
-      if (abort !== searchAbort) return;
+      if (!live()) return;
       if (!Array.isArray(items)) throw new Error("Unexpected response");
-      const rows = items.filter((item) => item && item.id).map(resultRow).filter(Boolean);
-      if (rows.length === 0) {
-        clearResults(`Nothing found for “${query}”.`);
-        return;
-      }
-      shownQuery = query;
-      $("results").replaceChildren(...rows);
-      $("show-on-tv").hidden = false;
-      setText($("search-status"), `${rows.length} result${rows.length === 1 ? "" : "s"}`);
+      // Local rows paint first even when the provider happens to answer
+      // sooner; a stalled recall only holds the provider back briefly.
+      await recallOrGrace(recall);
+      if (!live()) return;
+      paint(items.filter((item) => item && item.id));
     } catch (error) {
-      if (abort !== searchAbort) return;
-      clearResults(`Search failed (${error.message}).`);
-      $("search-retry").hidden = false;
+      if (!live()) return;
+      await recallOrGrace(recall);
+      if (!live()) return;
+      status.error = error.message || "error";
     }
+    status.remote = "done";
+    settle();
+  }
+
+  /** Entity Hop rows above the results: "DIRECTOR  Denis Villeneuve  6 titles". */
+  function renderSearchHops(hops) {
+    const list = $("search-hops");
+    list.hidden = hops.length === 0;
+    list.replaceChildren(...hops.map((hop) => {
+      const row = element("li");
+      const open = element("button", "hop-open");
+      open.type = "button";
+      open.setAttribute("aria-haspopup", "dialog");
+      const text = element("span", "hop-text");
+      text.append(element("span", "conn-role", hop.noun.toUpperCase()), element("span", "hop-name", hop.name));
+      open.append(text);
+      if (hop.kind === "person" && hop.titles >= MIN_CONNECTION_TITLES) open.append(element("span", "hop-count", `${hop.titles} titles`));
+      open.addEventListener("click", () => {
+        haptic();
+        openConnection(hop);
+      });
+      row.append(open);
+      return row;
+    }));
   }
 
   function playButton(title, className = "play-on-tv", label = "Play") {
@@ -2180,11 +2446,46 @@
     $("episodes-retry").hidden = true;
     setText($("episodes-status"), title.kind === "movie" ? "" : "Gathering episodes…");
     updatePrintsTarget();
+    renderTitleConnections([]);
     openSheet(titleSheet);
     const body = titleSheet.querySelector(".sheet-body");
     body.scrollTop = 0;
     delete body.dataset.scrolled;
     loadTitleDetail(gen, abort.signal);
+    loadTitleConnections(gen, abort.signal);
+  }
+
+  /** Crew, studio and collection chips: the phone's Connection Strip. */
+  async function loadTitleConnections(gen, signal) {
+    const mediaId = detail.title?.mediaId;
+    if (!mediaId) return;
+    try {
+      const list = await getJson(`/api/v1/media/${encodeURIComponent(mediaId)}/connections`, signal);
+      if (gen !== detail.gen) return;
+      renderTitleConnections(connectionChips(list));
+    } catch { /* no strip is the honest answer when the graph can't say */ }
+  }
+
+  function renderTitleConnections(chips) {
+    const row = $("title-connections");
+    row.hidden = chips.length === 0;
+    row.replaceChildren(...chips.map((conn) => connectionChip(conn, () => {
+      openConnection(conn, { siblings: chips, origin: detail.title });
+    })));
+  }
+
+  /** Role in Pewter micro-caps over the name in Newsreader, like the TV strip. */
+  function connectionChip(conn, onOpen) {
+    const chip = element("button", "conn-chip");
+    chip.type = "button";
+    chip.setAttribute("aria-haspopup", "dialog");
+    chip.append(element("span", "conn-role", conn.caption), element("span", "conn-name", conn.name));
+    chip.setAttribute("aria-label", `${conn.caption.toLowerCase().replace(/^./, (c) => c.toUpperCase())} ${conn.name}. See all titles`);
+    chip.addEventListener("click", () => {
+      haptic();
+      onOpen();
+    });
+    return chip;
   }
 
   async function loadTitleDetail(gen, signal) {
@@ -2656,6 +2957,168 @@
     }, { passive: true });
   }
 
+  /* ---------- Connection Sheet: every title by one director, studio or collection ---------- */
+
+  const connectionSheet = $("connection-sheet");
+  const wall = { gen: 0, abort: null, conn: null, siblings: [], originKeys: new Set(), items: [], tiles: new Map() };
+
+  /**
+   * Opens (or swaps in place) the sheet for one connection. Local works paint
+   * first from this brain's graph; the full answer then settles the grid into
+   * the brain's own order. Tapping a poster opens its Title Detail.
+   */
+  function openConnection(conn, { siblings = [], origin = null, swap = false } = {}) {
+    if (!conn) return;
+    wall.abort?.abort();
+    const abort = new AbortController();
+    const gen = ++wall.gen;
+    Object.assign(wall, {
+      abort,
+      conn,
+      siblings: siblings.filter((s) => !sameConnection(s, conn)).slice(0, MAX_CONNECTIONS - 1),
+      originKeys: swap ? wall.originKeys : new Set(origin ? itemKeys({ id: origin.mediaId, kind: origin.kind, ids: origin.ids }) : []),
+      items: [],
+      tiles: new Map(),
+    });
+    clearSentWithin(connectionSheet);
+    setText($("connection-role"), conn.noun.toUpperCase());
+    setText($("connection-heading"), conn.name);
+    setText($("connection-summary"), "Gathering titles…");
+    $("connection-retry").hidden = true;
+    const grid = $("connection-grid");
+    grid.replaceChildren();
+    grid.setAttribute("aria-label", `Titles by ${conn.name}`);
+    if (swap && !reducedMotion()) {
+      // The swap is in place: no new sheet, just the content crossfading.
+      const body = connectionSheet.querySelector(".sheet-body");
+      delete body.dataset.swap;
+      void body.offsetWidth;
+      body.dataset.swap = "true";
+    }
+    renderConnectionSiblings();
+    syncNoTv();
+    openSheet(connectionSheet);
+    if (!swap) connectionSheet.querySelector(".sheet-body").scrollTop = 0;
+    loadConnectionWall(gen, abort.signal);
+  }
+
+  function renderConnectionSiblings() {
+    const row = $("connection-siblings");
+    // A keyboard swap keeps focus on the same slot, which now holds the wall you left.
+    const focusedSlot = [...row.children].indexOf(document.activeElement);
+    row.hidden = wall.siblings.length === 0;
+    row.replaceChildren(...wall.siblings.map((sibling) => connectionChip(sibling, () => {
+      // The wall you leave takes the sibling's place, as on the TV.
+      const siblings = wall.siblings.map((s) => (sameConnection(s, sibling) ? wall.conn : s));
+      openConnection(sibling, { siblings, swap: true });
+    })));
+    if (focusedSlot >= 0) row.children[Math.min(focusedSlot, row.children.length - 1)]?.focus({ preventScroll: true });
+  }
+
+  /**
+   * Settles the grid into `items` order, reusing tiles already on screen so
+   * art never reloads. Scroll position and keyboard focus stay put.
+   */
+  function reorderConnectionGrid(grid, items) {
+    const used = new Set();
+    const nodes = [];
+    for (const item of items) {
+      const shown = itemKeys(item).map((key) => wall.tiles.get(key)).find((li) => li && !used.has(li));
+      const node = shown || connectionTile(item);
+      if (!node) continue;
+      used.add(node);
+      nodes.push(node);
+    }
+    const body = connectionSheet.querySelector(".sheet-body");
+    const scrollTop = body.scrollTop;
+    const active = document.activeElement;
+    const focused = active && typeof grid.contains === "function" && grid.contains(active) ? active : null;
+    grid.replaceChildren(...nodes);
+    body.scrollTop = scrollTop;
+    focused?.focus({ preventScroll: true });
+  }
+
+  async function loadConnectionWall(gen, signal) {
+    const { conn } = wall;
+    const path = `/api/v1/connections/${encodeURIComponent(conn.kind)}/${encodeURIComponent(conn.id)}`;
+    const params = new URLSearchParams({ role: conn.role });
+    const device = activeDevice();
+    if (device?.id) params.set("device", device.id);
+    const apply = (res, { canonical = false } = {}) => {
+      if (gen !== wall.gen) return;
+      const incoming = Array.isArray(res?.items) ? res.items : [];
+      const grid = $("connection-grid");
+      if (canonical && wall.items.length) {
+        // The full answer is in the brain's canonical order (newest first for people and
+        // studios, release order for collections); local works it left out stay at the end.
+        const merged = mergeSearchResults(incoming, wall.items);
+        wall.items = merged;
+        reorderConnectionGrid(grid, merged);
+      } else {
+        const merged = mergeSearchResults(wall.items, incoming);
+        const fresh = merged.slice(wall.items.length);
+        wall.items = merged;
+        grid.append(...fresh.map(connectionTile).filter(Boolean));
+      }
+      const summary = cleanString(res?.summary);
+      if (summary) setText($("connection-summary"), summary);
+    };
+    try {
+      apply(await getJson(`${path}?${params}&local=1`, signal));
+    } catch { /* the full answer below still paints */ }
+    try {
+      apply(await getJson(`${path}?${params}`, signal), { canonical: true });
+      if (gen === wall.gen && !wall.items.length) setText($("connection-summary"), "No titles here yet.");
+    } catch {
+      if (gen !== wall.gen || signal.aborted) return;
+      if (wall.items.length) return;
+      setText($("connection-summary"), "Couldn’t reach your Velvet Brain for these titles.");
+      const retry = $("connection-retry");
+      retry.hidden = false;
+      retry.onclick = () => {
+        haptic();
+        retry.hidden = true;
+        setText($("connection-summary"), "Gathering titles…");
+        loadConnectionWall(gen, signal);
+      };
+    }
+  }
+
+  function connectionTile(item) {
+    const title = titleFromItem(item);
+    if (!title) return null;
+    cacheMedia(title.mediaId, item);
+    const li = element("li", "grid-item");
+    li.dataset.id = title.mediaId;
+    for (const key of itemKeys(item)) if (!wall.tiles.has(key)) wall.tiles.set(key, li);
+    const open = element("button", "tile");
+    open.type = "button";
+    const art = posterNode(title, "tile-art", { fallback: "title", width: 112, height: 168 });
+    if (itemKeys(item).some((key) => wall.originKeys.has(key))) {
+      // The film you came from keeps a small champagne dot.
+      li.dataset.origin = "true";
+      art.append(element("span", "origin-dot"));
+    }
+    open.append(art, element("span", "tile-title", title.title));
+    const watched = item.progress?.watched === true;
+    const meta = [title.year, watched ? "Watched" : null].filter(Boolean).join(" · ");
+    if (meta) open.append(element("span", "tile-meta", meta));
+    // Like Browse and Tonight: a tap opens the title (never interrupts the living room),
+    // and its own crew chips hop on to the next wall.
+    open.addEventListener("click", () => {
+      haptic();
+      openTitle(title);
+    });
+    li.append(open);
+    return li;
+  }
+
+  connectionSheet.addEventListener("close", () => {
+    wall.abort?.abort();
+    wall.gen++;
+    cancelReturnToRemote();
+  });
+
   /* ---------- Browse: the couch catalog, silently on the phone ---------- */
 
   const BROWSE_SECTIONS = {
@@ -2667,17 +3130,29 @@
   /**
    * Shelf groups for one section from the brain's real discovery catalogs:
    * `[{ key, label, chips: [{ id, label }], defaultChip }]`. Trending is a
-   * single feed; the rest are chip rows. Empty groups are dropped.
+   * single feed; the rest are chip rows. Empty groups are dropped. When the
+   * brain offers Tonight's Screening Plan, Movies lead with a Tonight group
+   * whose chips are lights-out picks (the Ends Before list folds into it).
    */
-  function shelfGroupsFor(section, categories) {
+  function shelfGroupsFor(section, categories, { lightsOut = DEFAULT_LIGHTS_OUT } = {}) {
     const spec = BROWSE_SECTIONS[section];
     if (!spec) return [];
     const cats = (Array.isArray(categories) ? categories : [])
       .filter((c) => c && c.section === section && cleanString(c.id) && cleanString(c.label));
+    const tonight = section === "movies" && cats.some((c) => c.id === TONIGHT_ENDS_BEFORE);
     const chipsOf = (group) => cats
-      .filter((c) => c.group === group && c.id !== spec.trending)
+      .filter((c) => c.group === group && c.id !== spec.trending && !(tonight && c.id === TONIGHT_ENDS_BEFORE))
       .map((c) => ({ id: c.id, label: c.label.trim() }));
     const groups = [];
+    if (tonight) {
+      groups.push({
+        key: "tonight",
+        label: "Tonight",
+        chipsLabel: "Lights out",
+        chips: LIGHTS_OUT_PICKS.map((p) => ({ id: `lights:${p.mins}`, label: p.chip })),
+        defaultChip: `lights:${lightsOutPick(lightsOut).mins}`,
+      });
+    }
     if (spec.season) {
       const chips = chipsOf("season");
       if (chips.length) {
@@ -2845,7 +3320,7 @@
       button.setAttribute("aria-checked", String(checked));
       button.tabIndex = checked ? 0 : -1;
     }
-    const groups = shelfGroupsFor(section, browse.categories);
+    const groups = shelfGroupsFor(section, browse.categories, { lightsOut: savedLightsOut() });
     const remembered = browse.selection.get(section);
     const group = groups.find((g) => g.key === remembered?.groupKey) || groups[0];
     renderShelfGroups(groups);
@@ -2878,11 +3353,13 @@
     }
     const row = $("shelf-chips");
     row.hidden = group.chips.length === 0;
-    row.setAttribute("aria-label", group.label);
+    row.setAttribute("aria-label", group.chipsLabel || group.label);
     const active = group.chips.find((c) => c.id === chipId)?.id || group.defaultChip || null;
     const SECTION_NOUN = { movies: "movies", tv: "series", anime: "anime" };
     const labelGrid = (id) => {
-      const chipLabel = group.chips.find((c) => c.id === id)?.label;
+      const chipLabel = group.key === "tonight"
+        ? `Ending before ${group.chips.find((c) => c.id === id)?.label || ""}`
+        : group.chips.find((c) => c.id === id)?.label;
       $("browse-grid").setAttribute("aria-label", `${chipLabel || group.label} ${SECTION_NOUN[browse.section] || ""}`.trim());
     };
     labelGrid(active);
@@ -2903,16 +3380,67 @@
         }
         browse.selection.set(browse.section, { groupKey: group.key, chipId: c.id });
         labelGrid(c.id);
-        loadFeed(c.id);
+        openShelf(c.id);
       });
       return chip;
     }));
     browse.selection.set(browse.section, { groupKey: group.key, chipId: active });
     const feed = group.feed || active;
-    if (feed) loadFeed(feed);
+    if (feed) openShelf(feed);
     else {
       $("browse-grid").replaceChildren();
       setText($("browse-status"), "Nothing on this shelf yet.");
+    }
+  }
+
+  function savedLightsOut() {
+    const mins = Number(readPreference(LIGHTS_OUT_KEY));
+    return lightsOutPick(mins).mins;
+  }
+
+  /**
+   * A shelf chip or feed id. A lights-out pick becomes the Ends Before feed
+   * for the minutes left right now; the budget is frozen into the feed key,
+   * so "More titles" pages the same list while the clock ticks.
+   */
+  function openShelf(id) {
+    $("browse-alt").hidden = true;
+    const lights = /^lights:(\d{3,4})$/.exec(id || "");
+    if (!lights) {
+      loadFeed(id);
+      return;
+    }
+    const pick = lightsOutPick(Number(lights[1]));
+    writePreference(LIGHTS_OUT_KEY, String(pick.mins));
+    const feed = tonightFeedFor(pick.mins, minutesOfDay(new Date()));
+    if (feed) {
+      loadFeed(feed);
+      return;
+    }
+    // Too late for any film: say so, and offer the short list instead.
+    browse.abort?.abort();
+    browse.gen++;
+    browse.feed = null;
+    browse.hasMore = false;
+    $("browse-more").hidden = true;
+    $("browse-retry").hidden = true;
+    const grid = $("browse-grid");
+    grid.replaceChildren();
+    grid.removeAttribute("aria-busy");
+    showTonightEmpty(pick);
+  }
+
+  /** Nothing can finish before lights out: say so calmly, and offer the short list. */
+  function showTonightEmpty(pick) {
+    setText($("browse-status"), `Nothing ends before ${pick.phrase} tonight · Try Under 95 Minutes.`);
+    const lists = browse.groups?.find((g) => g.key === "list");
+    if (lists?.chips.some((c) => c.id === TONIGHT_UNDER_95)) {
+      const alt = $("browse-alt");
+      alt.hidden = false;
+      alt.onclick = () => {
+        haptic();
+        selectGroup(lists, TONIGHT_UNDER_95);
+      };
     }
   }
 
@@ -2928,24 +3456,33 @@
     $("browse-retry").hidden = true;
     more.hidden = true;
     if (!append) {
+      $("browse-alt").hidden = true;
       grid.replaceChildren();
       grid.setAttribute("aria-busy", "true");
       setText($("browse-status"), "Gathering titles…");
     } else {
       more.disabled = true;
     }
+    const params = new URLSearchParams({ page: String(page) });
+    // "4K ready" and similar per-TV facts on Tonight shelves are for the TV you're browsing for.
+    if (feed.startsWith("tonight:") && activeDevice()?.id) params.set("device", activeDevice().id);
     try {
-      const res = await getJson(`/api/v1/feed/${encodeURIComponent(feed)}?page=${page}`, abort.signal);
+      const res = await getJson(`/api/v1/feed/${encodeURIComponent(feed)}?${params}`, abort.signal);
       if (gen !== browse.gen) return;
       const seen = new Set([...grid.children].map((li) => li.dataset.id));
-      const titles = (Array.isArray(res?.items) ? res.items : [])
-        .map(titleFromItem)
-        .filter((t) => t && !seen.has(t.mediaId) && seen.add(t.mediaId));
-      grid.append(...titles.map(gridTile));
+      const nowMins = minutesOfDay(new Date());
+      const tiles = (Array.isArray(res?.items) ? res.items : [])
+        .map((item) => ({ item, title: titleFromItem(item) }))
+        .filter(({ title }) => title && !seen.has(title.mediaId) && seen.add(title.mediaId));
+      grid.append(...tiles.map(({ item, title }) => gridTile(title, tonightReason(feed, item, nowMins))));
       browse.page = page;
       browse.hasMore = res?.has_more === true;
       more.hidden = !browse.hasMore;
-      setText($("browse-status"), grid.children.length ? "" : "Nothing on this shelf yet. Fresh picks arrive from your Velvet Brain in a moment.");
+      if (grid.children.length) setText($("browse-status"), "");
+      // A tight Ends Before budget (30–55 minutes) can honestly fit nothing: that is the
+      // calm Tonight answer, not a shelf still waiting on picks.
+      else if (feed.startsWith("tonight:fits:")) showTonightEmpty(lightsOutPick(savedLightsOut()));
+      else setText($("browse-status"), "Nothing on this shelf yet. Fresh picks arrive from your Velvet Brain in a moment.");
     } catch (error) {
       if (gen !== browse.gen || abort.signal.aborted) return;
       setText($("browse-status"), append ? "Couldn’t load more titles." : "Couldn’t reach your Velvet Brain for this shelf.");
@@ -2962,7 +3499,8 @@
     }
   }
 
-  function gridTile(title) {
+  /** A poster tile; on Tonight shelves its one meta line is the reason it fits tonight. */
+  function gridTile(title, reason = null) {
     const li = element("li", "grid-item");
     li.dataset.id = title.mediaId;
     const open = element("button", "tile");
@@ -2970,7 +3508,8 @@
     const art = posterNode(title, "tile-art", { fallback: "title", width: 112, height: 168 });
     if (Number.isFinite(title.progressPct) && title.progressPct > 1) art.append(progressBar(title.progressPct));
     open.append(art, element("span", "tile-title", title.title));
-    if (title.year) open.append(element("span", "tile-meta", String(title.year)));
+    if (reason) open.append(element("span", "tile-meta tile-reason", reason));
+    else if (title.year) open.append(element("span", "tile-meta", String(title.year)));
     open.addEventListener("click", () => {
       haptic();
       openTitle(title);
@@ -5945,6 +6484,18 @@
       setMode,
       runSearch,
       get searchValue() { return searchInput.value; },
+      get searchView() { return { query: searchView.query, ids: searchView.items.map((i) => i.id), hops: searchView.hops.map((h) => h.name) }; },
+      mergeSearchResults,
+      connectionChips,
+      entityHops,
+      endsBeforeBudget,
+      tonightFeedFor,
+      tonightReason,
+      formatClockMins,
+      openConnection,
+      loadFeed,
+      renderShelfGroups,
+      get wallView() { return { name: wall.conn?.name ?? null, ids: wall.items.map((i) => i.id), siblings: wall.siblings.map((s) => s.name) }; },
     });
     return;
   }

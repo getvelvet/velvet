@@ -224,6 +224,9 @@ fn demo_item(seed: &DemoSeed, artwork: &DemoArtworkSet) -> MediaItem {
         airing: None,
         poster_has_title: true,
         backdrop_is_composed: false,
+        connections: Vec::new(),
+        run: None,
+        print_ready: None,
     }
 }
 

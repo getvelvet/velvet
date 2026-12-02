@@ -236,11 +236,24 @@ sealed interface EngineCommand {
     data object ResetSettings : EngineCommand
     data class CaptionSafeRect(val rect: dev.bread.velvet.CaptionSafeRect) : EngineCommand
     data class RemoveHistory(val mediaId: String) : EngineCommand
+    /** Detail opened: fetch its Connection Strip. */
+    data class LoadConnections(val mediaId: String) : EngineCommand
+    /** A strip slot, wall sibling or Entity Hop was chosen: fetch that Connection Wall. */
+    data class OpenConnection(val kind: String, val id: String, val role: String?, val name: String) : EngineCommand
+    /** Settings › Playback › Lights out, in minutes after the evening's midnight (1440 = midnight). */
+    data class SetLightsOut(val mins: Int) : EngineCommand
     data class RestoreHistory(val removalId: String, val mediaId: String) : EngineCommand
     data object StopPlayback : EngineCommand
     data object Exit : EngineCommand
 
     companion object {
+        /** `velvet_proto::EdgeNodeKind` values a wall can be about. */
+        val CONNECTION_KINDS = setOf("person", "studio", "collection")
+
+        /** `velvet_proto::LIGHTS_OUT_PICKS`: 10:30 PM, 11:00 PM, 11:30 PM, Midnight. */
+        val LIGHTS_OUT_PICKS = listOf(22 * 60 + 30, 23 * 60, 23 * 60 + 30, 24 * 60)
+        const val DEFAULT_LIGHTS_OUT_MINS = 23 * 60
+
         fun parse(json: String): EngineCommand? {
             val o = parseObject(json) ?: return null
             val season = o.intOrNull("season")
@@ -416,6 +429,18 @@ sealed interface EngineCommand {
                     ),
                 )
                 "remove_history" -> o.str("media_id")?.let { RemoveHistory(it) }
+                "load_connections" -> o.str("media_id")?.takeIf { it.isNotEmpty() }?.let { LoadConnections(it) }
+                "open_connection" -> {
+                    val kind = o.str("kind")?.takeIf { it in CONNECTION_KINDS }
+                    val id = o.str("id")?.takeIf { it.isNotEmpty() }
+                    if (kind == null || id == null) {
+                        null
+                    } else {
+                        OpenConnection(kind, id, o.str("role")?.takeIf { it.isNotEmpty() }, o.str("name").orEmpty())
+                    }
+                }
+                // Only the four Lights out picks: anything else would silently move the evening.
+                "set_lights_out" -> o.intOrNull("mins")?.takeIf { it in LIGHTS_OUT_PICKS }?.let { SetLightsOut(it) }
                 "restore_history" -> {
                     val removalId = o.str("removal_id")
                     val mediaId = o.str("media_id")
@@ -1424,11 +1449,65 @@ object ProgressReports {
 }
 
 /**
+ * One query's paint order on the TV: local recall, then the brain's full search. A recall
+ * with no works and no Entity Hops paints nothing (no flash of an empty rail before the
+ * provider answers), and a failed provider search still speaks up unless recall actually
+ * put something on screen for this query.
+ */
+class SearchPaint {
+    var recallShown = false
+        private set
+    var remoteShown = false
+        private set
+
+    /** The rail to publish for a recall answer, or null when it has nothing to show. */
+    fun onRecall(shown: JSONArray?, works: JSONArray, entities: JSONArray): JSONArray? {
+        if (works.length() == 0 && entities.length() == 0) return null
+        recallShown = true
+        return if (remoteShown && shown != null) SearchRail.merge(shown, works) else works
+    }
+
+    /** The rail after the brain's full search: titles already shown keep their place. */
+    fun onRemote(shown: JSONArray?, results: JSONArray): JSONArray {
+        remoteShown = true
+        return SearchRail.merge(shown, results)
+    }
+
+    /** True when a failed provider search should say so: nothing is on screen for the query. */
+    fun shouldNoticeFailure(): Boolean = !recallShown && !remoteShown
+}
+
+/**
  * Search results reach the engine as an extra rail. The engine jumps to search whenever that
  * rail is first, so it only leads when the results are new; later refreshes put it last.
  */
 object SearchRail {
     const val ID = "search"
+
+    /**
+     * Local recall first, then the brain's full search: remote titles already shown keep their
+     * place and only new ones are appended, so the focused poster never moves.
+     */
+    fun merge(local: JSONArray?, remote: JSONArray): JSONArray {
+        if (local == null || local.length() == 0) return remote
+        val out = JSONArray()
+        val seen = HashSet<String>()
+        for (item in local.objects() + remote.objects()) {
+            val keys = identityKeys(item)
+            if (keys.any { it in seen }) continue
+            seen.addAll(keys)
+            out.put(item)
+        }
+        return out
+    }
+
+    /** A catalog id, plus `kind:tmdb` so `movie:1` and a work-backed copy of it collapse. */
+    private fun identityKeys(item: JSONObject): List<String> = buildList {
+        item.str("id")?.let { add(it) }
+        val tmdb = item.optJSONObject("ids")?.longOrNull("tmdb")
+        val kind = item.str("kind")
+        if (tmdb != null && kind != null) add("$kind:tmdb:$tmdb")
+    }
 
     fun compose(
         homeJson: String?,
@@ -1436,6 +1515,7 @@ object SearchRail {
         results: JSONArray,
         lead: Boolean,
         now: Instant = Instant.now(),
+        entities: JSONArray? = null,
     ): String {
         val home = homeJson?.let { parseObject(it) }
             ?: JSONObject()
@@ -1447,6 +1527,8 @@ object SearchRail {
             .put("title", "Search: $query")
             .put("card_style", "poster")
             .put("items", results)
+        // Entity Hops ride the search rail so the engine shows them beside these results.
+        if (entities != null && entities.length() > 0) search.put("entities", entities)
         val others = home.optJSONArray("rails")?.objects().orEmpty().filter { it.str("id") != ID }
         val ordered = if (lead) listOf(search) + others else others + search
         return home.put("rails", JSONArray(ordered)).toString()

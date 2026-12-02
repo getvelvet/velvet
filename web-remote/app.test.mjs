@@ -8,12 +8,19 @@ import { fileURLToPath } from "node:url";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
 
-function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote" } = {}) {
+/**
+ * `dom: true` gives elements a tiny live tree: children, `contains`, focus
+ * (`document.activeElement`, lost when a focused node's parent is replaced,
+ * as in a browser), stable `querySelector` children, and dialogs that open
+ * and close (firing `close` on a later task).
+ */
+function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", dom = false } = {}) {
   const source = fs.readFileSync(path.join(HERE, "app.js"), "utf8");
+  let documentObj = null;
   const noopEl = () => {
     const attrs = new Map();
     const listeners = new Map();
-    return {
+    const el = {
       addEventListener(type, handler) { listeners.set(type, handler); },
       dispatch(type, event = {}) { listeners.get(type)?.(event); },
       setAttribute(name, value) { attrs.set(name, String(value)); },
@@ -36,6 +43,45 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote" } 
       hidden: false,
       disabled: false,
     };
+    if (dom) {
+      const selected = new Map();
+      Object.assign(el, {
+        parent: null,
+        children: [],
+        open: false,
+        scrollTop: 0,
+        contains(node) {
+          for (let n = node; n; n = n.parent) if (n === el) return true;
+          return false;
+        },
+        append(...nodes) {
+          for (const n of nodes) {
+            n.parent = el;
+            el.children.push(n);
+          }
+        },
+        replaceChildren(...nodes) {
+          const active = documentObj.activeElement;
+          if (active && active !== el && el.contains(active)) documentObj.activeElement = null;
+          for (const n of el.children) n.parent = null;
+          el.children = [];
+          el.append(...nodes);
+        },
+        focus() { documentObj.activeElement = el; },
+        querySelector(selector) {
+          if (!selected.has(selector)) selected.set(selector, noopEl());
+          return selected.get(selector);
+        },
+        showModal() { el.open = true; },
+        close() {
+          if (!el.open) return;
+          el.open = false;
+          setTimeout(() => listeners.get("close")?.({}), 0);
+        },
+      });
+      Object.defineProperty(el, "childNodes", { get: () => el.children });
+    }
+    return el;
   };
   const elements = new Map();
   const elementById = (id) => {
@@ -93,7 +139,8 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote" } 
     clearInterval,
     console,
     fetch: fetchImpl || (async () => ({ ok: false, status: 500, json: async () => ({}) })),
-    document: {
+    document: documentObj = {
+      activeElement: null,
       getElementById: elementById,
       querySelector: () => noopEl(),
       querySelectorAll: () => [],
@@ -126,7 +173,7 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote" } 
   sandbox.globalThis = sandbox;
   vm.runInNewContext(source, sandbox, { filename: "web-remote/app.js" });
   assert.ok(exported, "app.js did not invoke __VELVET_TEST_HOOK__");
-  return { api: exported, storage, elementById, replacedUrls, get socket() { return socket; } };
+  return { api: exported, storage, elementById, replacedUrls, get socket() { return socket; }, focused: () => documentObj.activeElement };
 }
 
 test("parseLocationIntent extracts fragment setup tokens and scrubs legacy query tokens", () => {
@@ -626,6 +673,318 @@ test("Choose print for a spine film resolves the film itself, never the parent s
   // Without its own year the film sends none rather than the parent's.
   const noYear = plain(api.streamResolveBody(parent, { ...target, year: null }, parentItem, null));
   assert.equal(noYear.year, null);
+});
+
+/* ---------- Wave 3A: local-first recall, connections, Tonight ---------- */
+
+const jsonReply = (body, { status = 200, delayMs = 0 } = {}) => new Promise((resolve) => {
+  setTimeout(() => resolve({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => "application/json" },
+    json: async () => body,
+  }), delayMs);
+});
+const settle = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const VILLENEUVE = { role: "directed_by", kind: "person", id: "tmdb:person:137427", name: "Denis Villeneuve", titles: 6 };
+
+test("search paints local recall first, then appends provider hits without moving a row", async () => {
+  const calls = [];
+  const fetchImpl = (url) => {
+    calls.push(String(url));
+    if (String(url).startsWith("/api/v1/recall")) {
+      // Recall answers after the provider here; local rows must still lead.
+      return jsonReply({
+        query: "villeneuve",
+        works: [
+          { id: "movie:329865", kind: "movie", title: "Arrival", year: 2016 },
+          { id: "work:12", kind: "movie", title: "Dune: Part Two", year: 2024, ids: { tmdb: 693134 } },
+        ],
+        entities: [VILLENEUVE, { role: "bogus", kind: "person", id: "x", name: "Nobody" }],
+        elapsed_us: 900,
+      }, { delayMs: 40 });
+    }
+    return jsonReply([
+      { id: "movie:693134", kind: "movie", title: "Dune: Part Two" },
+      { id: "movie:438631", kind: "movie", title: "Dune" },
+      { id: "movie:329865", kind: "movie", title: "Arrival" },
+    ]);
+  };
+  const remote = loadRemoteHelpers({ fetchImpl });
+  remote.elementById("search-input").value = "villeneuve";
+  remote.api.runSearch();
+  await settle(120);
+  assert.ok(calls[0].startsWith("/api/v1/recall?q=villeneuve"), calls[0]);
+  assert.ok(calls[1].startsWith("/api/v1/search?q=villeneuve"), calls[1]);
+  const view = plain(remote.api.searchView);
+  assert.deepEqual(view.ids, ["movie:329865", "work:12", "movie:438631"]);
+  assert.deepEqual(view.hops, ["Denis Villeneuve"]);
+  assert.equal(remote.elementById("search-status").textContent, "3 results");
+  assert.equal(remote.elementById("search-hops").hidden, false);
+});
+
+test("an older brain without /recall still searches, and a failed provider keeps local rows", async () => {
+  const older = loadRemoteHelpers({
+    fetchImpl: (url) => (String(url).startsWith("/api/v1/recall")
+      ? jsonReply({ error: "not found" }, { status: 404 })
+      : jsonReply([{ id: "movie:438631", kind: "movie", title: "Dune" }])),
+  });
+  older.elementById("search-input").value = "dune";
+  older.api.runSearch();
+  await settle();
+  assert.deepEqual(plain(older.api.searchView).ids, ["movie:438631"]);
+  assert.equal(older.elementById("search-status").textContent, "1 result");
+
+  const offline = loadRemoteHelpers({
+    fetchImpl: (url) => (String(url).startsWith("/api/v1/recall")
+      ? jsonReply({ query: "arr", works: [{ id: "movie:329865", kind: "movie", title: "Arrival" }], entities: [] })
+      : jsonReply({ error: "rate limited" }, { status: 429 })),
+  });
+  offline.elementById("search-input").value = "arr";
+  offline.api.runSearch();
+  await settle();
+  assert.deepEqual(plain(offline.api.searchView).ids, ["movie:329865"]);
+  assert.equal(offline.elementById("search-status").textContent, "1 result · Couldn’t search further.");
+  assert.equal(offline.elementById("search-retry").hidden, false);
+});
+
+test("mergeSearchResults keeps local order and dedupes ids and TMDb aliases", () => {
+  const { api } = loadRemoteHelpers();
+  const merged = plain(api.mergeSearchResults(
+    [
+      { id: "work:12", kind: "movie", ids: { tmdb: 693134 } },
+      { id: "al:154587", kind: "anime", ids: { tmdb: 209867 } },
+      { id: "series:1399", kind: "series" },
+    ],
+    [
+      { id: "movie:693134", kind: "movie" },
+      { id: "series:209867", kind: "series" },
+      { id: "series:1399", kind: "series" },
+      { id: "movie:1", kind: "movie" },
+      null,
+      { kind: "movie" },
+    ],
+  ));
+  assert.deepEqual(merged.map((i) => i.id), ["work:12", "al:154587", "series:1399", "movie:1"]);
+  assert.deepEqual(plain(api.mergeSearchResults(null, undefined)), []);
+});
+
+test("connectionChips keep the brain's order, drop thin or unknown nodes, and cap at four", () => {
+  const { api } = loadRemoteHelpers();
+  const chips = plain(api.connectionChips([
+    VILLENEUVE,
+    { role: "scored_by", kind: "person", id: "tmdb:person:947", name: "Hans Zimmer", titles: 9 },
+    { role: "shot_by", kind: "person", id: "tmdb:person:1", name: "One-Off", titles: 1 },
+    { role: "produced_by", kind: "studio", id: "tmdb:company:923", name: "Legendary", titles: 14 },
+    VILLENEUVE,
+    { role: "in_collection", kind: "collection", id: "tmdb:collection:726871", name: "Dune Collection", titles: 2 },
+    { role: "directed_by", kind: "work", id: "movie:1", name: "Not a node", titles: 5 },
+    { role: "created_by", kind: "person", id: "tmdb:person:2", name: "Fifth", titles: 3 },
+  ]));
+  assert.deepEqual(chips.map((c) => c.name), ["Denis Villeneuve", "Hans Zimmer", "Legendary", "Dune Collection"]);
+  assert.deepEqual(chips.map((c) => c.caption), ["DIRECTED BY", "MUSIC BY", "STUDIO", "PART OF"]);
+  assert.equal(chips[0].noun, "Director");
+  assert.deepEqual(plain(api.connectionChips("nope")), []);
+  assert.deepEqual(plain(api.entityHops([VILLENEUVE, VILLENEUVE, { ...VILLENEUVE, id: "b" }, { ...VILLENEUVE, id: "c" }, { ...VILLENEUVE, id: "d" }])).length, 3);
+});
+
+test("Connection Sheet paints local works first, then settles into the brain's canonical order", async () => {
+  const calls = [];
+  const fetchImpl = (url) => {
+    calls.push(String(url));
+    if (String(url).includes("local=1")) {
+      return jsonReply({ ...VILLENEUVE, items: [{ id: "movie:329865", kind: "movie", title: "Arrival" }], total: 1, watched: 1, summary: "1 film · 1 watched", enriched: false });
+    }
+    return jsonReply({
+      ...VILLENEUVE,
+      items: [
+        { id: "movie:693134", kind: "movie", title: "Dune: Part Two" },
+        { id: "movie:329865", kind: "movie", title: "Arrival" },
+        { id: "movie:335984", kind: "movie", title: "Blade Runner 2049" },
+      ],
+      total: 3,
+      watched: 1,
+      summary: "3 films · 1 watched",
+      enriched: true,
+    });
+  };
+  const remote = loadRemoteHelpers({ fetchImpl });
+  const [conn, zimmer] = plain(remote.api.connectionChips([VILLENEUVE, { role: "scored_by", kind: "person", id: "tmdb:person:947", name: "Hans Zimmer", titles: 9 }]));
+  remote.api.openConnection(conn, { siblings: [conn, zimmer], origin: { mediaId: "movie:693134", kind: "movie", ids: null } });
+  await settle();
+  assert.equal(calls[0], "/api/v1/connections/person/tmdb%3Aperson%3A137427?role=directed_by&local=1");
+  assert.equal(calls[1], "/api/v1/connections/person/tmdb%3Aperson%3A137427?role=directed_by");
+  const view = plain(remote.api.wallView);
+  assert.equal(view.name, "Denis Villeneuve");
+  // Newest first, as the brain sent it; the local paint does not pin Arrival to the top.
+  assert.deepEqual(view.ids, ["movie:693134", "movie:329865", "movie:335984"]);
+  assert.deepEqual(view.siblings, ["Hans Zimmer"]);
+  assert.equal(remote.elementById("connection-summary").textContent, "3 films · 1 watched");
+  assert.equal(remote.elementById("connection-role").textContent, "DIRECTOR");
+});
+
+const villeneuveWall = ({ fullDelayMs = 0 } = {}) => (url) => {
+  const u = String(url);
+  if (u.startsWith("/api/v1/connections/") && u.includes("local=1")) {
+    return jsonReply({ ...VILLENEUVE, items: [{ id: "movie:329865", kind: "movie", title: "Arrival" }], summary: "1 film" });
+  }
+  if (u.startsWith("/api/v1/connections/")) {
+    return jsonReply({
+      ...VILLENEUVE,
+      items: [
+        { id: "movie:693134", kind: "movie", title: "Dune: Part Two" },
+        { id: "movie:329865", kind: "movie", title: "Arrival" },
+        { id: "movie:335984", kind: "movie", title: "Blade Runner 2049" },
+      ],
+      summary: "3 films",
+    }, { delayMs: fullDelayMs });
+  }
+  if (u.endsWith("/connections")) return jsonReply([VILLENEUVE]);
+  return jsonReply({ id: "movie:335984", kind: "movie", title: "Blade Runner 2049" });
+};
+
+test("the canonical reorder reuses painted tiles and keeps scroll and keyboard focus", async () => {
+  const remote = loadRemoteHelpers({ dom: true, fetchImpl: villeneuveWall({ fullDelayMs: 60 }) });
+  const [conn] = plain(remote.api.connectionChips([VILLENEUVE]));
+  remote.api.openConnection(conn);
+  await settle(30);
+  const grid = remote.elementById("connection-grid");
+  assert.deepEqual(grid.children.map((li) => li.dataset.id), ["movie:329865"]);
+  const arrival = grid.children[0];
+  const arrivalButton = arrival.children[0];
+  arrivalButton.focus();
+  const body = remote.elementById("connection-sheet").querySelector(".sheet-body");
+  body.scrollTop = 240;
+  await settle(100);
+  assert.deepEqual(grid.children.map((li) => li.dataset.id), ["movie:693134", "movie:329865", "movie:335984"]);
+  assert.equal(grid.children[1], arrival, "the painted Arrival tile is moved, not rebuilt");
+  assert.equal(body.scrollTop, 240);
+  assert.equal(remote.focused(), arrivalButton, "keyboard focus survives the reorder");
+});
+
+test("a keyboard sibling swap keeps focus on the slot, which now holds the wall you left", async () => {
+  const remote = loadRemoteHelpers({ dom: true, fetchImpl: villeneuveWall() });
+  const zimmer = { role: "scored_by", kind: "person", id: "tmdb:person:947", name: "Hans Zimmer", titles: 9 };
+  const [conn, zim] = plain(remote.api.connectionChips([VILLENEUVE, zimmer]));
+  remote.api.openConnection(conn, { siblings: [conn, zim] });
+  const row = remote.elementById("connection-siblings");
+  assert.equal(row.children.length, 1);
+  row.children[0].focus();
+  row.children[0].dispatch("click");
+  assert.equal(plain(remote.api.wallView).name, "Hans Zimmer");
+  assert.equal(row.children.length, 1);
+  assert.match(row.children[0].getAttribute("aria-label"), /Denis Villeneuve/);
+  assert.ok(row.contains(remote.focused()), "focus stays in the sibling row");
+  assert.equal(remote.focused(), row.children[0]);
+});
+
+test("a Connection Sheet poster opens Title Detail, and its crew chip hops back to a wall", async () => {
+  const calls = [];
+  const wallFetch = villeneuveWall();
+  const remote = loadRemoteHelpers({ dom: true, fetchImpl: (url) => { calls.push(String(url)); return wallFetch(url); } });
+  const [conn] = plain(remote.api.connectionChips([VILLENEUVE]));
+  remote.api.openConnection(conn);
+  await settle(40);
+  const wallSheet = remote.elementById("connection-sheet");
+  const titleSheet = remote.elementById("title-sheet");
+  const grid = remote.elementById("connection-grid");
+  const blade = grid.children.find((li) => li.dataset.id === "movie:335984");
+  blade.children[0].dispatch("click");
+  // Detail, not playback: the living room keeps playing.
+  assert.equal(titleSheet.open, true);
+  assert.equal(wallSheet.open, true);
+  await settle(40);
+  assert.ok(calls.includes("/api/v1/media/movie%3A335984"), calls.join("\n"));
+  assert.ok(!(remote.socket?.sent ?? []).some((m) => /play/.test(m?.type ?? m?.cmd ?? "")));
+  // Title → Connection: the wall beneath comes forward with the new node.
+  remote.api.openConnection({ ...conn, name: "Denis Villeneuve" }, { origin: { mediaId: "movie:335984", kind: "movie", ids: null } });
+  assert.equal(titleSheet.open, false);
+  assert.equal(wallSheet.open, true);
+});
+
+test("clearing search also clears its Entity Hops", async () => {
+  const remote = loadRemoteHelpers({
+    fetchImpl: (url) => (String(url).startsWith("/api/v1/recall")
+      ? jsonReply({ query: "villeneuve", works: [], entities: [VILLENEUVE] })
+      : jsonReply([])),
+  });
+  remote.elementById("search-input").value = "villeneuve";
+  remote.api.runSearch();
+  await settle();
+  assert.deepEqual(plain(remote.api.searchView).hops, ["Denis Villeneuve"]);
+  assert.equal(remote.elementById("search-hops").hidden, false);
+  remote.elementById("search-input").value = "v";
+  remote.api.runSearch();
+  assert.deepEqual(plain(remote.api.searchView).hops, []);
+  assert.equal(remote.elementById("search-hops").hidden, true);
+});
+
+test("a tight Ends Before budget with no fits shows the calm Tonight copy and Under 95", async () => {
+  const remote = loadRemoteHelpers({ fetchImpl: () => jsonReply({ items: [], has_more: false }) });
+  remote.api.renderShelfGroups(remote.api.shelfGroupsFor("movies", [
+    { id: "tonight:ends_before:movies", label: "Ends Before 11 PM", section: "movies", group: "list" },
+    { id: "tonight:under95:movies", label: "Under 95 Minutes", section: "movies", group: "list" },
+  ]));
+  await remote.api.loadFeed("tonight:fits:movies:45");
+  assert.equal(remote.elementById("browse-status").textContent, "Nothing ends before 11 tonight · Try Under 95 Minutes.");
+  assert.equal(remote.elementById("browse-alt").hidden, false);
+  await remote.api.loadFeed("trending_movies");
+  assert.equal(remote.elementById("browse-status").textContent, "Nothing on this shelf yet. Fresh picks arrive from your Velvet Brain in a moment.");
+  assert.equal(remote.elementById("browse-alt").hidden, true);
+});
+
+test("endsBeforeBudget and the Tonight feed match velvet-proto's arithmetic", () => {
+  const { api } = loadRemoteHelpers();
+  assert.equal(api.endsBeforeBudget(20 * 60 + 47, 23 * 60), 120);
+  assert.equal(api.endsBeforeBudget(21 * 60, 24 * 60), 170);
+  assert.equal(api.endsBeforeBudget(22 * 60, 30), 140);
+  assert.equal(api.endsBeforeBudget(22 * 60 + 40, 23 * 60), null);
+  assert.equal(api.endsBeforeBudget(23 * 60 + 30, 23 * 60), null);
+  assert.equal(api.endsBeforeBudget(6 * 60, 23 * 60), 600);
+  // Past midnight still counts as the same evening.
+  assert.equal(api.endsBeforeBudget(30, 90), 50);
+  assert.equal(api.endsBeforeBudget(0, 24 * 60), null);
+  assert.equal(api.tonightFeedFor(23 * 60, 20 * 60 + 47), "tonight:fits:movies:120");
+  assert.equal(api.tonightFeedFor(22 * 60 + 30, 20 * 60 + 47), "tonight:fits:movies:90");
+  assert.equal(api.tonightFeedFor(23 * 60, 22 * 60 + 45), null);
+});
+
+test("Tonight reason lines say why each poster fits tonight, in one short line", () => {
+  const { api } = loadRemoteHelpers();
+  const evening = 20 * 60 + 47;
+  assert.equal(api.tonightReason("tonight:fits:movies:120", { runtime_mins: 116 }, evening), "Ends at 10:43 PM");
+  assert.equal(api.tonightReason("tonight:under95:movies", { runtime_mins: 88 }, evening), "Runs 1h 28m");
+  assert.equal(api.tonightReason("tonight:miniseries:tv", { run: { episodes: 6, total_mins: 312 } }, evening), "6 episodes · 5h 12m");
+  assert.equal(api.tonightReason("tonight:miniseries:tv", { run: { episodes: 1, total_mins: 0 } }, evening), "1 episode");
+  assert.equal(api.tonightReason("tonight:fits:movies:120", {}, evening), null);
+  assert.equal(api.tonightReason("trending_movies", { runtime_mins: 116 }, evening), null);
+  assert.equal(api.formatClockMins(0), "12:00 AM");
+  assert.equal(api.formatClockMins(12 * 60), "12:00 PM");
+  assert.equal(api.formatClockMins(24 * 60 + 30), "12:30 AM");
+});
+
+test("Browse leads Movies with a Tonight chip of lights-out picks when the brain offers it", () => {
+  const { api } = loadRemoteHelpers();
+  const cats = [
+    { id: "trending_movies", label: "Trending", section: "movies", group: "trending" },
+    { id: "tonight:ends_before:movies", label: "Ends Before 11 PM", section: "movies", group: "list" },
+    { id: "tonight:under95:movies", label: "Under 95 Minutes", section: "movies", group: "list" },
+    { id: "list:movie:top_rated", label: "Top Rated", section: "movies", group: "list" },
+    { id: "tonight:miniseries:tv", label: "One-Weekend Miniseries", section: "tv", group: "list" },
+  ];
+  const movies = plain(api.shelfGroupsFor("movies", cats));
+  assert.deepEqual(movies.map((g) => g.key), ["tonight", "trending", "list"]);
+  assert.equal(movies[0].label, "Tonight");
+  assert.deepEqual(movies[0].chips.map((c) => c.label), ["10:30", "11:00", "11:30", "Midnight"]);
+  assert.equal(movies[0].defaultChip, "lights:1380");
+  // The Ends Before list folds into Tonight; the other time lenses stay in Lists.
+  assert.deepEqual(movies[2].chips.map((c) => c.id), ["tonight:under95:movies", "list:movie:top_rated"]);
+  assert.equal(plain(api.shelfGroupsFor("movies", cats, { lightsOut: 1440 }))[0].defaultChip, "lights:1440");
+  assert.equal(plain(api.shelfGroupsFor("movies", cats, { lightsOut: 999 }))[0].defaultChip, "lights:1380");
+  const tv = plain(api.shelfGroupsFor("tv", cats));
+  assert.deepEqual(tv.map((g) => g.key), ["trending", "list"]);
+  assert.deepEqual(tv[1].chips.map((c) => c.label), ["One-Weekend Miniseries"]);
 });
 
 test("playback failures show TorBox's limit on the phone for the selected TV", async () => {

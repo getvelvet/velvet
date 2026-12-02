@@ -173,6 +173,10 @@ const BuiltinCategory = struct { id: []const u8, label: []const u8, group: []con
 /// (kept in sync by `scripts/check-contracts.py`). The Studios / Networks rows are inert until a Brain
 /// confirms TMDb can serve them: tabs only promote from *discovered* groups (`activeTabPromotion`).
 const BUILTIN_CATEGORIES = [_]BuiltinCategory{
+    // Tonight's Screening Plan time lenses lead the Lists strip (Wave 3A). The
+    // "Ends Before" label is re-rendered from the Lights out setting.
+    .{ .id = "tonight:ends_before:movies", .label = "Ends Before 11 PM", .group = "list", .section = "movies" },
+    .{ .id = "tonight:under95:movies", .label = "Under 95 Minutes", .group = "list", .section = "movies" },
     .{ .id = "trending_movies", .label = "Trending Now", .group = "list", .section = "movies" },
     .{ .id = "popular_movies", .label = "Popular Movies", .group = "list", .section = "movies" },
     .{ .id = "boxoffice_movies", .label = "Box Office Top 10", .group = "list", .section = "movies" },
@@ -207,6 +211,7 @@ const BUILTIN_CATEGORIES = [_]BuiltinCategory{
     .{ .id = "studio:movie:5|34", .label = "Sony Pictures", .group = "studio", .section = "movies" },
     .{ .id = "studio:movie:420", .label = "Marvel Studios", .group = "studio", .section = "movies" },
     .{ .id = "studio:movie:1", .label = "Lucasfilm", .group = "studio", .section = "movies" },
+    .{ .id = "tonight:miniseries:tv", .label = "One-Weekend Miniseries", .group = "list", .section = "tv" },
     .{ .id = "trending_tv", .label = "Trending Shows", .group = "list", .section = "tv" },
     .{ .id = "popular_tv", .label = "Popular Shows", .group = "list", .section = "tv" },
     .{ .id = "top_rated_tv", .label = "Top Rated Shows", .group = "list", .section = "tv" },
@@ -760,6 +765,108 @@ pub const DetailHistoryError = enum {
 };
 
 /// Renderer-agnostic, Clay-agnostic TV client state machine.
+// ---------------------------------------------------------------- Wave 3A: Connections & Tonight
+/// Lists-strip lenses (literal catalog ids shared with `velvet-brain/src/series.rs`).
+pub const ENDS_BEFORE_FEED = "tonight:ends_before:movies";
+pub const UNDER_95_FEED = "tonight:under95:movies";
+pub const MINISERIES_FEED = "tonight:miniseries:tv";
+
+pub const TonightLens = enum { none, ends_before, under_95, miniseries };
+
+pub fn tonightLensFor(feed_id: []const u8) TonightLens {
+    if (std.mem.eql(u8, feed_id, ENDS_BEFORE_FEED)) return .ends_before;
+    if (std.mem.eql(u8, feed_id, UNDER_95_FEED)) return .under_95;
+    if (std.mem.eql(u8, feed_id, MINISERIES_FEED)) return .miniseries;
+    return .none;
+}
+
+/// The strip only shows connections that lead somewhere (two titles or more).
+pub const MIN_CONNECTION_TITLES: u32 = 2;
+pub const MAX_WALL_SIBLINGS: usize = 3;
+pub const WALL_COLS: usize = 6;
+/// Sibling swap: 140 ms out + 140 ms in through the Monolith canvas (280 ms crossfade).
+pub const WALL_SWAP_HALF_SECS: f32 = 0.14;
+pub const TRAIL_MAX: usize = 8;
+
+/// A media id held by value (trail frames, focus restore, the wall's originating film).
+pub const IdBuf = struct {
+    len: usize = 0,
+    buf: [128]u8 = undefined,
+
+    pub fn set(self: *IdBuf, s: []const u8) void {
+        if (s.len > self.buf.len) {
+            self.len = 0;
+            return;
+        }
+        @memcpy(self.buf[0..s.len], s);
+        self.len = s.len;
+    }
+
+    pub fn get(self: *const IdBuf) []const u8 {
+        return self.buf[0..self.len];
+    }
+
+    pub fn clear(self: *IdBuf) void {
+        self.len = 0;
+    }
+};
+
+pub const WallState = struct {
+    /// The wall asked for (answers for any other node are stale and dropped).
+    want: types.ConnectionRef = .{},
+    data: ?types.ConnectionWallData = null,
+    /// An answer that arrived while the old wall was still fading out.
+    pending: ?types.ConnectionWallData = null,
+    swapping: bool = false,
+    content: motion.Tween = motion.Tween.init(WALL_SWAP_HALF_SECS, WALL_SWAP_HALF_SECS),
+    siblings: [MAX_WALL_SIBLINGS]types.ConnectionRef = undefined,
+    sibling_count: usize = 0,
+    sibling_idx: usize = 0,
+    /// The film the wall was opened from (8px Champagne dot).
+    origin: IdBuf = .{},
+    focus_idx: usize = 0,
+    /// Back trail: the film to refocus by id once the answer lands.
+    restore_focus: IdBuf = .{},
+    user_moved: bool = false,
+    scroll_y: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.24),
+
+    pub fn items(self: *const WallState) []const types.MediaItem {
+        if (self.data) |*d| return d.items;
+        return &.{};
+    }
+
+    pub fn isOrigin(self: *const WallState, item: *const types.MediaItem) bool {
+        return self.origin.len > 0 and mediaIdsMatch(item.id, self.origin.get());
+    }
+};
+
+pub const DetailFrame = struct {
+    /// Owned: Detail hands its item to the trail and takes it back on Back.
+    item: types.MediaItem,
+    action_idx: usize,
+    conns: [types.MAX_DETAIL_CONNECTIONS]types.ConnectionRef,
+    conn_count: usize,
+    conn_idx: usize,
+    conn_return_action: usize,
+    trailer_muted: bool,
+};
+
+pub const WallFrame = struct {
+    conn: types.ConnectionRef,
+    siblings: [MAX_WALL_SIBLINGS]types.ConnectionRef,
+    sibling_count: usize,
+    sibling_idx: usize,
+    origin: IdBuf,
+    focus: IdBuf,
+    focus_idx: usize,
+    zone: types.FocusZone,
+};
+
+pub const TrailFrame = union(enum) {
+    detail: DetailFrame,
+    wall: WallFrame,
+};
+
 pub const AppState = struct {
     allocator: std.mem.Allocator,
 
@@ -799,6 +906,24 @@ pub const AppState = struct {
     // Detail & Trailer sheet
     detail_item: ?types.MediaItem = null,
     detail_action_idx: usize = 0,
+    /// Connection Strip (Wave 3A): up to four `DIRECTED BY / MUSIC BY / STUDIO / PART OF` slots.
+    detail_conns: [types.MAX_DETAIL_CONNECTIONS]types.ConnectionRef = undefined,
+    detail_conn_count: usize = 0,
+    detail_conn_idx: usize = 0,
+    /// The action button Up returns to from the strip.
+    detail_conn_return_action: usize = 0,
+    /// Ask the shell for this Detail's connections on the next frame (after the trailer cue).
+    detail_conns_want: bool = false,
+    /// Full-screen Connection Wall and the Detail ⇄ Wall back trail.
+    wall: WallState = .{},
+    wall_return_zone: types.FocusZone = .search_hops,
+    trail: [TRAIL_MAX]TrailFrame = undefined,
+    trail_len: usize = 0,
+    search_hop_idx: usize = 0,
+    /// Tonight's Screening Plan: `Lights out` and the frozen Ends Before budget.
+    lights_out: types.LightsOut = .default,
+    tonight_budget: ?u16 = null,
+    tonight_budget_init: bool = false,
     detail_return_mode: types.ScreenMode = .browse,
     detail_return_zone: types.FocusZone = .content_grid,
     trailer_muted: bool = true,
@@ -999,6 +1124,8 @@ pub const AppState = struct {
         if (self.detail_item) |*d| d.deinit(self.allocator);
         self.detail_item = null;
         self.resetDetailHistory();
+        self.clearTrail();
+        self.resetWallData();
         self.series.clear(self.allocator);
         self.playback_queue.deinit(self.allocator);
         self.source_picker.deinit(self.allocator);
@@ -1040,6 +1167,7 @@ pub const AppState = struct {
         if (patch.skip_segments) |v| self.skip_segments_mode = v;
         if (patch.tray_hint_uses) |v| self.tray_hint_uses = v;
         if (patch.reduced_motion) |v| self.setReducedMotion(v);
+        if (patch.lights_out) |v| self.setLightsOut(v, false);
 
         if (patch.sub_default) |v| self.subtitle_default = v;
         if (patch.sub_lang) |v| self.subtitle_lang = v;
@@ -2180,13 +2308,15 @@ pub const AppState = struct {
                 .series_seasons => self.series.seasons.len > 0,
                 else => false,
             },
-            .detail => z == .detail_actions,
+            .detail => z == .detail_actions or (z == .detail_connections and self.detail_conn_count > 0),
+            .connection_wall => z == .wall_grid or (z == .wall_siblings and self.wall.sibling_count > 0),
             .browse => if (self.drawer.open)
                 z == .drawer
             else switch (self.section) {
                 .search => switch (z) {
                     .search_keyboard, .search_filters => true,
                     .search_results => self.gridCount() > 0,
+                    .search_hops => self.searchHops().len > 0,
                     else => false,
                 },
                 .settings => switch (z) {
@@ -2208,6 +2338,7 @@ pub const AppState = struct {
         return switch (self.screen_mode) {
             .series_detail => .series_episodes,
             .detail => .detail_actions,
+            .connection_wall => .wall_grid,
             .browse => if (self.drawer.open)
                 .drawer
             else if (self.section.isBrowsable() and self.tabHasCategoryStrip(self.tab))
@@ -3383,6 +3514,10 @@ pub const AppState = struct {
         const sec = self.section.railSectionKey();
         if (self.tabHasCategoryStrip(self.tab)) {
             const cat = self.selectedCategory(self.tab) orelse return "";
+            if (std.mem.eql(u8, cat.id, ENDS_BEFORE_FEED)) {
+                // The brain has no timezone: the TV sends its own frozen budget (0 = nothing fits).
+                return std.fmt.bufPrint(buf, "tonight:fits:movies:{d}", .{self.endsBeforeBudget() orelse 0}) catch "";
+            }
             const n = @min(cat.id.len, buf.len);
             @memcpy(buf[0..n], cat.id[0..n]);
             return buf[0..n];
@@ -3582,6 +3717,8 @@ pub const AppState = struct {
         switch (self.screen_mode) {
             .detail => if (self.detail_item) |*d| return d,
             .series_detail => if (self.series.item) |*s| return s,
+            // The wall stands on the Monolith canvas: no art backdrop.
+            .connection_wall => return null,
             .browse => {},
         }
         if (self.section == .settings) return null;
@@ -3666,6 +3803,10 @@ pub const AppState = struct {
         search_key_idx: usize,
         search_filter: types.SearchFilter,
         detail_action_idx: usize,
+        detail_conn_idx: usize,
+        wall_focus_idx: usize,
+        wall_sibling_idx: usize,
+        search_hop_idx: usize,
         season_idx: usize,
         episode_idx: usize,
         settings_tab: types.SettingsTab,
@@ -3699,6 +3840,10 @@ pub const AppState = struct {
             .search_key_idx = self.search_key_idx,
             .search_filter = self.search_filter,
             .detail_action_idx = self.detail_action_idx,
+            .detail_conn_idx = self.detail_conn_idx,
+            .wall_focus_idx = self.wall.focus_idx,
+            .wall_sibling_idx = self.wall.sibling_idx,
+            .search_hop_idx = self.search_hop_idx,
             .season_idx = self.season_idx,
             .episode_idx = self.episode_idx,
             .settings_tab = self.settings_tab,
@@ -3859,7 +4004,10 @@ pub const AppState = struct {
             .search_keyboard => self.handleSearchKeyboardDpad(action),
             .search_filters => self.handleSearchFiltersDpad(action),
             .search_results => self.handleContentGridDpad(action),
+            .search_hops => self.handleSearchHopsDpad(action),
             .detail_actions => self.handleDetailDpad(action),
+            .detail_connections => self.handleDetailConnectionsDpad(action),
+            .wall_siblings, .wall_grid => self.handleWallDpad(action),
             .series_seasons => self.handleSeasonsDpad(action),
             .series_episodes => self.handleEpisodesDpad(action),
             .source_picker => self.handleSourcePickerDpad(action),
@@ -3918,6 +4066,10 @@ pub const AppState = struct {
         if (self.detail_item) |*d| d.deinit(self.allocator);
         self.detail_item = null;
         self.resetDetailHistory();
+        // Home collapses the Detail ⇄ Wall trail.
+        self.clearTrail();
+        self.resetWallData();
+        self.detail_conn_count = 0;
         self.series.clear(self.allocator);
         self.screen_mode = .browse;
         self.drawer.set(false, self.reduced_motion);
@@ -4288,6 +4440,8 @@ pub const AppState = struct {
                 n += 1;
                 buf[n] = .reduced_motion;
                 n += 1;
+                buf[n] = .lights_out;
+                n += 1;
             },
             .subtitles => {
                 buf[n] = .sub_default;
@@ -4375,6 +4529,7 @@ pub const AppState = struct {
                 .s15 => 1,
                 .s30 => 2,
             },
+            .lights_out => self.lights_out.index(),
             .skip_segments => switch (self.skip_segments_mode) {
                 .ask => 0,
                 .auto_intros => 1,
@@ -4466,6 +4621,7 @@ pub const AppState = struct {
                 self.skip_segments_mode = next;
                 self.emitPlaybackSettings();
             },
+            .lights_out => self.setLightsOut(types.LightsOut.fromIndex(idx), true),
             .sub_default => {
                 const opts = [_]types.SubtitleDefaultMode{ .on, .forced_only, .off };
                 const next = opts[@min(idx, opts.len - 1)];
@@ -4687,6 +4843,7 @@ pub const AppState = struct {
                 self.skip_segments_mode = self.skip_segments_mode.next();
                 self.emitPlaybackSettings();
             },
+            .lights_out => self.setLightsOut(self.lights_out.next(), true),
             .reduced_motion => {
                 self.setReducedMotion(!self.reduced_motion);
                 self.emitPlaybackSettings();
@@ -4760,6 +4917,7 @@ pub const AppState = struct {
         self.skip_segments_mode = .ask;
         self.tray_hint_uses = 0;
         self.setReducedMotion(false);
+        self.setLightsOut(.default, false);
         self.subtitle_default = .on;
         self.subtitle_lang = .device_default;
         self.subtitle_style = .minimal;
@@ -5035,6 +5193,10 @@ pub const AppState = struct {
                 }
             },
             .up, .back => self.focus_zone = .search_keyboard,
+            .down => if (self.searchHops().len > 0) {
+                self.search_hop_idx = @min(self.search_hop_idx, self.searchHops().len - 1);
+                self.focus_zone = .search_hops;
+            },
             .select => self.enterSearchResults(),
             else => {},
         }
@@ -5068,6 +5230,10 @@ pub const AppState = struct {
         self.focus_zone = .detail_actions;
         self.detail_action_idx = 0;
         self.trailer_muted = trailer_muted;
+        // A fresh Detail starts a fresh trail.
+        self.clearTrail();
+        self.resetWallData();
+        self.beginDetailConnections();
         if (self.detail_item.?.hasTrailer()) self.emitPlayTrailer(&self.detail_item.?, trailer_muted, true);
         self.syncFocusTargets(false);
     }
@@ -5077,6 +5243,8 @@ pub const AppState = struct {
         if (self.detail_item) |*d| d.deinit(self.allocator);
         self.detail_item = null;
         self.resetDetailHistory();
+        self.detail_conn_count = 0;
+        self.clearTrail();
         if (self.detail_return_mode == .series_detail and self.series.item != null) {
             self.screen_mode = .series_detail;
             self.focus_zone = .series_episodes;
@@ -5095,6 +5263,570 @@ pub const AppState = struct {
         self.syncFocusTargets(false);
     }
 
+    // ---------------------------------------------------------------- Connection Strip & Wall (Wave 3A)
+    /// Clears the strip and asks the shell for this Detail's connections.
+    fn beginDetailConnections(self: *AppState) void {
+        self.detail_conn_count = 0;
+        self.detail_conn_idx = 0;
+        self.detail_conn_return_action = 0;
+        self.detail_conns_want = true;
+    }
+
+    /// Next-frame half of `beginDetailConnections`: the trailer cue always leaves first.
+    fn flushDetailConnectionsRequest(self: *AppState) void {
+        if (!self.detail_conns_want) return;
+        self.detail_conns_want = false;
+        if (self.screen_mode != .detail) return;
+        if (self.detail_item) |*d| self.emitLoadConnections(d.id);
+    }
+
+    fn emitLoadConnections(self: *AppState, media_id: []const u8) void {
+        var buf: [256]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        w.writeAll("{\"cmd\":\"load_connections\",\"media_id\":") catch return;
+        std.json.encodeJsonString(media_id, .{}, w) catch return;
+        w.writeAll("}") catch return;
+        self.pushCommand(fbs.getWritten());
+    }
+
+    fn emitOpenConnection(self: *AppState, c: *const types.ConnectionRef) void {
+        var buf: [384]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        w.writeAll("{\"cmd\":\"open_connection\",\"kind\":") catch return;
+        std.json.encodeJsonString(c.kind(), .{}, w) catch return;
+        w.writeAll(",\"id\":") catch return;
+        std.json.encodeJsonString(c.id(), .{}, w) catch return;
+        w.writeAll(",\"role\":") catch return;
+        std.json.encodeJsonString(c.role.wire(), .{}, w) catch return;
+        w.writeAll(",\"name\":") catch return;
+        std.json.encodeJsonString(c.name(), .{}, w) catch return;
+        w.writeAll("}") catch return;
+        self.pushCommand(fbs.getWritten());
+    }
+
+    /// `{media_id, connections}` from the shell. Only the open Detail takes it, and a late answer
+    /// never moves focus.
+    pub fn setConnectionsJson(self: *AppState, json_bytes: []const u8) !void {
+        const payload = try json_parse.parseConnectionsPayload(self.allocator, json_bytes);
+        const item = if (self.detail_item) |*d| d else return;
+        if (!mediaIdsMatch(item.id, payload.mediaId())) return;
+        var n: usize = 0;
+        for (payload.slice()) |c| {
+            if (c.titles < MIN_CONNECTION_TITLES) continue;
+            if (n == self.detail_conns.len) break;
+            self.detail_conns[n] = c;
+            n += 1;
+        }
+        self.detail_conn_count = n;
+        if (n == 0) {
+            if (self.focus_zone == .detail_connections) self.returnToDetailActions();
+            self.detail_conn_idx = 0;
+        } else if (self.detail_conn_idx >= n) {
+            self.detail_conn_idx = n - 1;
+        }
+    }
+
+    pub fn detailConnections(self: *const AppState) []const types.ConnectionRef {
+        return self.detail_conns[0..self.detail_conn_count];
+    }
+
+    fn enterDetailConnections(self: *AppState, action_idx: usize) void {
+        if (self.detail_conn_count == 0) return;
+        self.detail_conn_return_action = action_idx;
+        self.detail_conn_idx = 0;
+        self.focus_zone = .detail_connections;
+    }
+
+    fn returnToDetailActions(self: *AppState) void {
+        self.focus_zone = .detail_actions;
+        self.detail_action_idx = self.detail_conn_return_action;
+    }
+
+    fn handleDetailConnectionsDpad(self: *AppState, action: types.DpadAction) void {
+        const n = self.detail_conn_count;
+        if (n == 0) {
+            self.returnToDetailActions();
+            if (action == .back and !self.trailBack()) self.closeDetail();
+            return;
+        }
+        const idx = @min(self.detail_conn_idx, n - 1);
+        switch (action) {
+            .left => if (idx > 0) {
+                self.detail_conn_idx = idx - 1;
+            } else {
+                self.returnToDetailActions();
+            },
+            .right => if (idx + 1 < n) {
+                self.detail_conn_idx = idx + 1;
+            },
+            .up => self.returnToDetailActions(),
+            .select => self.openDetailConnection(idx),
+            .play_pause => self.runDetailAction(.play),
+            .trailer => self.runDetailAction(.trailer_audio),
+            .back => if (!self.trailBack()) self.closeDetail(),
+            else => {},
+        }
+    }
+
+    /// Detail → Wall: the Detail item moves into the trail, the trailer's video hole comes down
+    /// BEFORE the first wall frame, and any pending Remove/Undo is final.
+    fn openDetailConnection(self: *AppState, idx: usize) void {
+        if (idx >= self.detail_conn_count) return;
+        const item = self.detail_item orelse return;
+        self.stopTrailerIfActive();
+        self.pushTrail(.{ .detail = .{
+            .item = item,
+            .action_idx = self.detail_action_idx,
+            .conns = self.detail_conns,
+            .conn_count = self.detail_conn_count,
+            .conn_idx = idx,
+            .conn_return_action = self.detail_conn_return_action,
+            .trailer_muted = self.trailer_muted,
+        } });
+        self.detail_item = null;
+        self.resetDetailHistory();
+        const conn = self.detail_conns[idx];
+        self.enterWall(conn, item.id, self.detail_conns[0..self.detail_conn_count]);
+    }
+
+    fn pushTrail(self: *AppState, frame: TrailFrame) void {
+        if (self.trail_len == TRAIL_MAX) {
+            // Deepest history goes first; Home and Back still work on what is left.
+            freeTrailFrame(self.allocator, &self.trail[0]);
+            std.mem.copyForwards(TrailFrame, self.trail[0 .. TRAIL_MAX - 1], self.trail[1..TRAIL_MAX]);
+            self.trail_len -= 1;
+        }
+        self.trail[self.trail_len] = frame;
+        self.trail_len += 1;
+    }
+
+    fn freeTrailFrame(allocator: std.mem.Allocator, frame: *TrailFrame) void {
+        switch (frame.*) {
+            .detail => |*f| f.item.deinit(allocator),
+            .wall => {},
+        }
+    }
+
+    fn clearTrail(self: *AppState) void {
+        for (self.trail[0..self.trail_len]) |*f| freeTrailFrame(self.allocator, f);
+        self.trail_len = 0;
+    }
+
+    /// `Back  Dune: Part Two` / `Back  Denis Villeneuve`: where Back goes on the trail.
+    pub fn trailBackLabel(self: *const AppState) ?[]const u8 {
+        if (self.trail_len == 0) return null;
+        return switch (self.trail[self.trail_len - 1]) {
+            .detail => |*f| f.item.title,
+            .wall => |*f| f.conn.name(),
+        };
+    }
+
+    fn resetWallData(self: *AppState) void {
+        if (self.wall.data) |*d| d.deinit(self.allocator);
+        if (self.wall.pending) |*p| p.deinit(self.allocator);
+        self.wall.data = null;
+        self.wall.pending = null;
+        self.wall.swapping = false;
+        self.wall.want = .{};
+        self.wall.sibling_count = 0;
+        self.wall.content.snap(false);
+    }
+
+    fn enterWall(self: *AppState, conn: types.ConnectionRef, origin_id: []const u8, siblings: []const types.ConnectionRef) void {
+        if (self.screen_mode == .browse) self.wall_return_zone = self.focus_zone;
+        self.stopTrailerIfActive();
+        self.resetWallData();
+        self.wall.want = conn;
+        self.wall.origin.set(origin_id);
+        for (siblings) |*sib| {
+            if (sib.sameAs(&conn)) continue;
+            if (self.wall.sibling_count == MAX_WALL_SIBLINGS) break;
+            self.wall.siblings[self.wall.sibling_count] = sib.*;
+            self.wall.sibling_count += 1;
+        }
+        self.wall.sibling_idx = 0;
+        self.wall.focus_idx = 0;
+        self.wall.user_moved = false;
+        self.wall.restore_focus.clear();
+        self.wall.scroll_y.snap(0.0);
+        self.screen_mode = .connection_wall;
+        self.focus_zone = .wall_grid;
+        self.emitOpenConnection(&conn);
+        self.syncFocusTargets(true);
+    }
+
+    /// One Connection Wall answer from the shell (`?local=1` first, then the enriched one).
+    pub fn setConnectionWallJson(self: *AppState, json_bytes: []const u8) !void {
+        var data = try json_parse.parseConnectionWall(self.allocator, json_bytes);
+        if (self.wall.want.id_len == 0 or !data.conn.sameAs(&self.wall.want)) {
+            data.deinit(self.allocator);
+            return;
+        }
+        if (self.wall.swapping) {
+            if (self.wall.pending) |*p| p.deinit(self.allocator);
+            self.wall.pending = data;
+            return;
+        }
+        self.installWallData(data);
+    }
+
+    fn installWallData(self: *AppState, data: types.ConnectionWallData) void {
+        // A richer answer keeps the viewer on the same film (never yanks focus).
+        var keep = IdBuf{};
+        if (self.wall.restore_focus.len > 0) {
+            keep = self.wall.restore_focus;
+        } else if (self.wall.user_moved) {
+            if (self.wallFocusedItem()) |it| keep.set(it.id);
+        }
+        if (self.wall.data) |*old| old.deinit(self.allocator);
+        self.wall.data = data;
+        const items = self.wall.items();
+        var found = false;
+        if (keep.len > 0) {
+            for (items, 0..) |*it, i| {
+                if (mediaIdsMatch(it.id, keep.get())) {
+                    self.wall.focus_idx = i;
+                    found = true;
+                    break;
+                }
+            }
+            if (found) self.wall.restore_focus.clear();
+        } else if (!self.wall.user_moved) {
+            // First answer: land on the film you came from, if it is on this wall.
+            self.wall.focus_idx = 0;
+            for (items, 0..) |*it, i| {
+                if (self.wall.isOrigin(it)) {
+                    self.wall.focus_idx = i;
+                    break;
+                }
+            }
+        }
+        if (items.len == 0) {
+            self.wall.focus_idx = 0;
+        } else if (self.wall.focus_idx >= items.len) {
+            self.wall.focus_idx = items.len - 1;
+        }
+        self.wall.content.set(true, false);
+        if (self.screen_mode == .connection_wall) self.syncFocusTargets(false);
+    }
+
+    pub fn wallItems(self: *const AppState) []const types.MediaItem {
+        return self.wall.items();
+    }
+
+    pub fn wallFocusedItem(self: *const AppState) ?*const types.MediaItem {
+        const items = self.wall.items();
+        if (items.len == 0) return null;
+        return &items[@min(self.wall.focus_idx, items.len - 1)];
+    }
+
+    pub fn wallSiblings(self: *const AppState) []const types.ConnectionRef {
+        return self.wall.siblings[0..self.wall.sibling_count];
+    }
+
+    /// The node on screen: the answer's own name once it lands, the request's until then.
+    pub fn wallConn(self: *const AppState) *const types.ConnectionRef {
+        if (self.wall.data) |*d| return &d.conn;
+        return &self.wall.want;
+    }
+
+    /// Content opacity for the sibling swap crossfade.
+    pub fn wallContentAlpha(self: *const AppState) f32 {
+        return self.wall.content.eased();
+    }
+
+    fn stepWall(self: *AppState, dt: f32) void {
+        self.wall.content.stepFade(dt, self.reduced_motion);
+        self.wall.scroll_y.step(dt, self.reduced_motion);
+        if (self.wall.swapping and self.wall.content.progress <= 0.0) {
+            // The old wall is fully out: show the new one (or wait for it on the bare canvas).
+            self.wall.swapping = false;
+            if (self.wall.data) |*d| d.deinit(self.allocator);
+            self.wall.data = null;
+            if (self.wall.pending) |p| {
+                self.wall.pending = null;
+                self.installWallData(p);
+            }
+        }
+    }
+
+    fn syncWallTargets(self: *AppState, snap: bool) void {
+        const items = self.wall.items();
+        const in_grid = self.focus_zone == .wall_grid;
+        const focus_slot = cardSlot(self.wall.focus_idx);
+        const s = snap or self.reduced_motion;
+        for (0..MAX_CARD_ANIM) |i| {
+            const is_focused = in_grid and items.len > 0 and i == focus_slot;
+            self.card_anims[i].scale.setTarget(if (is_focused) FOCUS_SCALE_TARGET else 1.0, s);
+            self.card_anims[i].luminance.setTarget(if (is_focused) 1.0 else if (in_grid) UNFOCUSED_DIM else OUT_OF_GRID_DIM, s);
+            self.card_anims[i].halo.setTarget(if (is_focused) 1.0 else 0.0, s);
+        }
+        const row = if (items.len == 0) 0 else @min(self.wall.focus_idx, items.len - 1) / WALL_COLS;
+        self.wall.scroll_y.setTarget(@as(f32, @floatFromInt(row)) * POSTER_ROW_PITCH, s);
+        self.syncBackdrop(snap);
+    }
+
+    fn handleWallDpad(self: *AppState, action: types.DpadAction) void {
+        const items = self.wall.items();
+        const n = items.len;
+        if (self.focus_zone == .wall_siblings) {
+            const sc = self.wall.sibling_count;
+            if (sc == 0) {
+                self.focus_zone = .wall_grid;
+                return;
+            }
+            const si = @min(self.wall.sibling_idx, sc - 1);
+            switch (action) {
+                .left => if (si > 0) {
+                    self.wall.sibling_idx = si - 1;
+                },
+                .right => if (si + 1 < sc) {
+                    self.wall.sibling_idx = si + 1;
+                },
+                .down => if (n > 0) {
+                    self.focus_zone = .wall_grid;
+                    self.syncFocusTargets(false);
+                },
+                .select => self.swapWall(si),
+                .back => self.wallBack(),
+                else => {},
+            }
+            return;
+        }
+        const idx = if (n == 0) 0 else @min(self.wall.focus_idx, n - 1);
+        const before = idx;
+        switch (action) {
+            .left => if (idx % WALL_COLS > 0) {
+                self.wall.focus_idx = idx - 1;
+            },
+            .right => if (idx % WALL_COLS + 1 < WALL_COLS and idx + 1 < n) {
+                self.wall.focus_idx = idx + 1;
+            },
+            .up => if (idx >= WALL_COLS) {
+                self.wall.focus_idx = idx - WALL_COLS;
+            } else if (self.wall.sibling_count > 0) {
+                self.focus_zone = .wall_siblings;
+                self.syncFocusTargets(false);
+            },
+            .down => if (n > 0) {
+                if (idx + WALL_COLS < n) {
+                    self.wall.focus_idx = idx + WALL_COLS;
+                } else if (idx / WALL_COLS < (n - 1) / WALL_COLS) {
+                    self.wall.focus_idx = n - 1;
+                }
+            },
+            .select => self.openWallItem(),
+            .back => self.wallBack(),
+            else => {},
+        }
+        if (self.wall.focus_idx != before) {
+            self.wall.user_moved = true;
+            self.wall.restore_focus.clear();
+            self.syncFocusTargets(false);
+        }
+    }
+
+    /// Sibling selected: swap the wall in place (no trail push), crossfading through the canvas.
+    fn swapWall(self: *AppState, si: usize) void {
+        if (si >= self.wall.sibling_count) return;
+        const next = self.wall.siblings[si];
+        // The wall you left becomes the sibling in its place: one OK swaps back.
+        self.wall.siblings[si] = self.wallConn().*;
+        self.wall.want = next;
+        if (self.wall.pending) |*p| p.deinit(self.allocator);
+        self.wall.pending = null;
+        self.wall.swapping = true;
+        self.wall.content.set(false, false);
+        self.wall.focus_idx = 0;
+        self.wall.user_moved = false;
+        self.wall.restore_focus.clear();
+        self.emitOpenConnection(&next);
+    }
+
+    /// Wall → Detail of the focused film; Back returns to this exact poster.
+    fn openWallItem(self: *AppState) void {
+        const focused = self.wallFocusedItem() orelse return;
+        const copy = focused.clone(self.allocator) catch return;
+        var frame = WallFrame{
+            .conn = self.wallConn().*,
+            .siblings = self.wall.siblings,
+            .sibling_count = self.wall.sibling_count,
+            .sibling_idx = self.wall.sibling_idx,
+            .origin = self.wall.origin,
+            .focus = .{},
+            .focus_idx = self.wall.focus_idx,
+            .zone = self.focus_zone,
+        };
+        frame.focus.set(focused.id);
+        self.pushTrail(.{ .wall = frame });
+        if (self.detail_item) |*old| old.deinit(self.allocator);
+        self.detail_item = copy;
+        self.resetDetailHistory();
+        // detail_return_mode / detail_return_zone still point where the trail began.
+        self.screen_mode = .detail;
+        self.focus_zone = .detail_actions;
+        self.detail_action_idx = 0;
+        self.trailer_muted = true;
+        self.beginDetailConnections();
+        if (self.detail_item.?.hasTrailer()) self.emitPlayTrailer(&self.detail_item.?, true, true);
+        self.syncFocusTargets(false);
+    }
+
+    fn wallBack(self: *AppState) void {
+        if (self.trailBack()) return;
+        // Opened from Search's Entity Hops: step back out to Browse.
+        self.resetWallData();
+        self.screen_mode = .browse;
+        self.restoreScreenFocus(self.wall_return_zone);
+        self.syncFocusTargets(false);
+    }
+
+    /// Pops one trail frame, restoring that screen's exact focus. False when the trail is empty.
+    fn trailBack(self: *AppState) bool {
+        if (self.trail_len == 0) return false;
+        self.trail_len -= 1;
+        switch (self.trail[self.trail_len]) {
+            .detail => |f| self.restoreDetailFrame(f),
+            .wall => |f| self.restoreWallFrame(f),
+        }
+        return true;
+    }
+
+    fn restoreDetailFrame(self: *AppState, f: DetailFrame) void {
+        self.stopTrailerIfActive();
+        self.resetWallData();
+        if (self.detail_item) |*old| old.deinit(self.allocator);
+        self.detail_item = f.item;
+        self.resetDetailHistory();
+        self.detail_action_idx = f.action_idx;
+        self.detail_conns = f.conns;
+        self.detail_conn_count = f.conn_count;
+        self.detail_conn_idx = @min(f.conn_idx, f.conn_count -| 1);
+        self.detail_conn_return_action = f.conn_return_action;
+        self.trailer_muted = f.trailer_muted;
+        self.screen_mode = .detail;
+        self.focus_zone = if (f.conn_count > 0) .detail_connections else .detail_actions;
+        if (self.detail_item.?.hasTrailer()) self.emitPlayTrailer(&self.detail_item.?, self.trailer_muted, true);
+        self.syncFocusTargets(false);
+    }
+
+    fn restoreWallFrame(self: *AppState, f: WallFrame) void {
+        self.stopTrailerIfActive();
+        if (self.detail_item) |*d| d.deinit(self.allocator);
+        self.detail_item = null;
+        self.resetDetailHistory();
+        self.detail_conn_count = 0;
+        const warm = if (self.wall.data) |*d| d.conn.sameAs(&f.conn) and !self.wall.swapping else false;
+        if (!warm) {
+            self.resetWallData();
+            self.emitOpenConnection(&f.conn);
+        }
+        self.wall.want = f.conn;
+        self.wall.siblings = f.siblings;
+        self.wall.sibling_count = f.sibling_count;
+        self.wall.sibling_idx = f.sibling_idx;
+        self.wall.origin = f.origin;
+        self.wall.focus_idx = f.focus_idx;
+        self.wall.user_moved = true;
+        self.wall.restore_focus = f.focus;
+        if (warm) {
+            const items = self.wall.items();
+            for (items, 0..) |*it, i| {
+                if (mediaIdsMatch(it.id, f.focus.get())) {
+                    self.wall.focus_idx = i;
+                    break;
+                }
+            }
+            self.wall.restore_focus.clear();
+            self.wall.content.snap(true);
+        }
+        self.screen_mode = .connection_wall;
+        self.focus_zone = if (f.zone == .wall_siblings and f.sibling_count > 0) .wall_siblings else .wall_grid;
+        self.syncFocusTargets(true);
+    }
+
+    // ---------------------------------------------------------------- Search Entity Hops
+    pub fn searchHops(self: *const AppState) []const types.ConnectionRef {
+        if (self.home) |*h| return h.search_hops[0..h.search_hop_count];
+        return &.{};
+    }
+
+    fn handleSearchHopsDpad(self: *AppState, action: types.DpadAction) void {
+        const hops = self.searchHops();
+        if (hops.len == 0) {
+            self.focus_zone = .search_filters;
+            return;
+        }
+        const idx = @min(self.search_hop_idx, hops.len - 1);
+        switch (action) {
+            .up => if (idx > 0) {
+                self.search_hop_idx = idx - 1;
+            } else {
+                self.focus_zone = .search_filters;
+            },
+            .down => if (idx + 1 < hops.len) {
+                self.search_hop_idx = idx + 1;
+            },
+            .left => self.openDrawer(),
+            .right => self.enterSearchResults(),
+            .select => {
+                self.search_hop_idx = idx;
+                self.enterWall(hops[idx], "", &.{});
+            },
+            .back => self.focus_zone = .search_keyboard,
+            else => {},
+        }
+    }
+
+    // ---------------------------------------------------------------- Tonight's Screening Plan
+    /// The lens the Lists strip has selected (Browse only).
+    pub fn tonightLens(self: *const AppState) TonightLens {
+        if (!self.section.isBrowsable() or !self.tabHasCategoryStrip(self.tab)) return .none;
+        const cat = self.selectedCategory(self.tab) orelse return .none;
+        return tonightLensFor(cat.id);
+    }
+
+    /// Strip label: the Ends Before lens follows `Lights out`.
+    pub fn categoryLabel(self: *const AppState, cat: CategoryRef) []const u8 {
+        if (std.mem.eql(u8, cat.id, ENDS_BEFORE_FEED)) return self.lights_out.lensLabel();
+        return cat.label;
+    }
+
+    fn nowMinutes(self: *const AppState) u16 {
+        return @as(u16, self.clock.hour) * 60 + self.clock.minute;
+    }
+
+    /// Minutes a film may run tonight (frozen while the grid has focus).
+    pub fn endsBeforeBudget(self: *const AppState) ?u16 {
+        if (self.tonight_budget_init) return self.tonight_budget;
+        return self.lights_out.budget(self.nowMinutes());
+    }
+
+    fn refreshTonightBudget(self: *AppState, force: bool) void {
+        // Frozen while the viewer is in the grid or anything above it, so the wall under them
+        // never reshuffles as the clock ticks.
+        if (!force and !(self.screen_mode == .browse and self.focus_zone != .content_grid)) return;
+        const next = self.lights_out.budget(self.nowMinutes());
+        if (self.tonight_budget_init and next == self.tonight_budget) return;
+        const had = self.tonight_budget_init;
+        self.tonight_budget = next;
+        self.tonight_budget_init = true;
+        if (had and self.screen_mode == .browse and self.tonightLens() == .ends_before) self.onCategoryChanged();
+    }
+
+    pub fn setLightsOut(self: *AppState, v: types.LightsOut, emit: bool) void {
+        const changed = v != self.lights_out;
+        self.lights_out = v;
+        if (emit and changed) {
+            var buf: [64]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "{{\"cmd\":\"set_lights_out\",\"mins\":{d}}}", .{v.mins()}) catch return;
+            self.pushCommand(msg);
+        }
+        if (changed) self.refreshTonightBudget(true);
+    }
+
     fn handleDetailDpad(self: *AppState, action: types.DpadAction) void {
         var abuf: [6]types.DetailAction = undefined;
         const actions = self.detailActions(&abuf);
@@ -5111,7 +5843,13 @@ pub const AppState = struct {
                 if (!on_remove and idx % 2 == 1) self.detail_action_idx = idx - 1;
             },
             .right => {
-                if (!on_remove and idx % 2 == 0 and idx + 1 < grid_count) self.detail_action_idx = idx + 1;
+                if (!on_remove and idx % 2 == 0 and idx + 1 < grid_count) {
+                    self.detail_action_idx = idx + 1;
+                } else {
+                    // Right from the right action column, a lone button on an odd last row, or
+                    // the Remove row steps onto the Connection Strip.
+                    self.enterDetailConnections(idx);
+                }
             },
             .up => {
                 if (on_remove) {
@@ -5123,8 +5861,10 @@ pub const AppState = struct {
                 }
             },
             .down => {
+                var moved = false;
                 if (!on_remove and grid_count > 0) {
                     const last_grid_row = (grid_count - 1) / 2;
+                    moved = true;
                     if (idx + 2 < grid_count) {
                         self.detail_action_idx = idx + 2;
                     } else if (idx / 2 < last_grid_row) {
@@ -5133,13 +5873,17 @@ pub const AppState = struct {
                     } else if (has_remove) {
                         // Drop from the last playback row onto the full-width bottom Remove/Undo row.
                         self.detail_action_idx = grid_count;
+                    } else {
+                        moved = false;
                     }
                 }
+                // Down from the bottom action row steps onto the Connection Strip.
+                if (!moved) self.enterDetailConnections(idx);
             },
             .select => self.runDetailAction(actions[idx]),
             .play_pause => self.runDetailAction(.play),
             .trailer => self.runDetailAction(.trailer_audio),
-            .back => self.closeDetail(),
+            .back => if (!self.trailBack()) self.closeDetail(),
             else => {},
         }
     }
@@ -6765,6 +7509,10 @@ pub const AppState = struct {
     }
 
     fn syncFocusTargets(self: *AppState, snap: bool) void {
+        if (self.screen_mode == .connection_wall) {
+            self.syncWallTargets(snap);
+            return;
+        }
         const in_grid = (self.focus_zone == .content_grid and self.section.isBrowsable()) or
             self.focus_zone == .search_results;
         const count = self.gridCount();
@@ -6857,6 +7605,9 @@ pub const AppState = struct {
             ca.luminance.step(dt, self.reduced_motion);
             ca.halo.step(dt, self.reduced_motion);
         }
+        self.stepWall(dt);
+        self.flushDetailConnectionsRequest();
+        self.refreshTonightBudget(false);
         for (&self.episode_expand) |*e| e.step(dt, self.reduced_motion);
         self.episode_scroll_y.step(dt, self.reduced_motion);
         self.drawer.step(dt, self.reduced_motion);
@@ -7197,6 +7948,13 @@ pub const AppState = struct {
         return false;
     }
 
+    /// Wave 3A transitions that need full-rate frames: a Connection Wall fading out for a
+    /// sibling swap (including the dip while the new answer waits in `pending`), fading in,
+    /// or scrolling. Without these, a dirty-mode shell would stall on the old wall.
+    fn wave3aNeedsFrame(self: *const AppState) bool {
+        return self.wall.swapping or !self.wall.content.isSettled() or !self.wall.scroll_y.isSettled();
+    }
+
     /// Steady states that only need a slow cadence: the paused 25 s House Lights arm timer and
     /// the lit plate's pixel drift (at most ~0.4 px/s). The shell renders these at ~4 Hz instead
     /// of 60, so a paused film costs almost nothing.
@@ -7213,6 +7971,7 @@ pub const AppState = struct {
             (self.resume_prompt.open and self.resume_prompt.resolving)) return true;
 
         if (self.wave2aNeedsFrame()) return true;
+        if (self.wave3aNeedsFrame()) return true;
 
         if (!self.source_picker.scroll_y.isSettled() or !self.source_picker.overlay_alpha.isSettled() or
             !self.source_picker.cue_lamp.isSettled() or

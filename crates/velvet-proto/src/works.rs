@@ -157,8 +157,9 @@ string_enum! {
     /// * `X sequel_to Y` — X comes after Y; `X prequel_to Y` — X comes before Y.
     /// * `X side_story_of / spin_off_of / alternative_of / summary_of /
     ///   compilation_of Y` — X relates to the main work Y.
-    /// * `work directed_by / written_by / scored_by / produced_by /
-    ///   distributed_by person|studio` — credits pointing away from the work.
+    /// * `work directed_by / created_by / shot_by / written_by / scored_by /
+    ///   produced_by / distributed_by person|studio` — credits pointing away
+    ///   from the work.
     /// * `person acted_in work` — the one credit pointing at the work.
     /// * `work in_collection collection`.
     pub enum EdgeKind {
@@ -177,6 +178,12 @@ string_enum! {
         ProducedBy => "produced_by",
         DistributedBy => "distributed_by",
         InCollection => "in_collection",
+        /// `work created_by person` — a series' creator (showrunner); the
+        /// TV counterpart of `directed_by`.
+        CreatedBy => "created_by",
+        /// `work shot_by person` — director of photography. Recall and
+        /// Connection Walls only; never a Detail strip slot.
+        ShotBy => "shot_by",
     }
 }
 
@@ -184,6 +191,8 @@ impl EdgeKind {
     /// Credit edges (people and companies behind a work).
     pub const CREDITS: &'static [Self] = &[
         Self::DirectedBy,
+        Self::CreatedBy,
+        Self::ShotBy,
         Self::WrittenBy,
         Self::ActedIn,
         Self::ScoredBy,
@@ -611,7 +620,7 @@ mod tests {
         assert_enum_contract(EdgeNodeKind::ALL, EdgeNodeKind::as_str, EdgeNodeKind::parse);
         assert_enum_contract(UnitKind::ALL, UnitKind::as_str, UnitKind::parse);
         assert_enum_contract(WatchCut::ALL, WatchCut::as_str, WatchCut::parse);
-        assert_eq!(EdgeKind::ALL.len(), 15);
+        assert_eq!(EdgeKind::ALL.len(), 17);
         assert_eq!(EntityKind::ALL.len(), 9);
         assert!(EdgeKind::CREDITS.iter().all(|k| !k.is_relation()));
     }

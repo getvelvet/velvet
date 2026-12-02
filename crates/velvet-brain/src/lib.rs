@@ -3,6 +3,7 @@ mod anime_crosswalk;
 mod anime_enrich;
 pub mod cli;
 pub mod config;
+pub mod connections;
 pub mod demo;
 mod debrid_play;
 mod embed;
@@ -23,6 +24,7 @@ pub mod subsync;
 pub mod subtitles;
 mod throw;
 mod tickets;
+pub mod tonight;
 pub mod trailer;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -122,6 +124,9 @@ pub struct BrainState {
     pub preflight: Arc<preflight::PreflightService>,
     /// Cue-Clock subtitle auto-sync leases, LAN stream memory and cue indexes.
     pub subsync: Arc<subsync::SubSyncService>,
+    /// Wave 3A: which (TV, film) pairs last resolved to a verified cached
+    /// 2160p print ("4K ready" on Tonight reason lines and walls).
+    pub prints: connections::PrintLedger,
 }
 
 /// Custom-addon manifest probes allowed per minute across all callers
@@ -327,6 +332,7 @@ impl BrainState {
             secrets: RwLock::new(secrets),
             secret_updates: Mutex::new(()),
             resolve_traces: Mutex::new(VecDeque::with_capacity(32)),
+            prints: connections::PrintLedger::default(),
             setup_tokens: setup::SetupTokens::default(),
             device_auth: setup::DeviceAuth::default(),
             provider_http,
@@ -1375,13 +1381,23 @@ impl BrainState {
         request: StreamResolveRequest,
     ) -> Result<StreamResolveResponse> {
         let started = Instant::now();
-        let device_id = request
+        let device_id: Option<String> = request
             .device_id
             .as_ref()
             .map(|id| id.chars().take(256).collect());
-        let media_id = request.media_id.chars().take(256).collect();
+        let media_id: String = request.media_id.chars().take(256).collect();
         let title = request.title.chars().take(512).collect();
+        // "4K ready" speaks for one (TV, film): only the film this resolve actually scrapes.
+        let print_claim = connections::PrintClaim::for_request(&request);
         let result = self.resolve_streams_inner(request, started).await;
+        if let (Some(claim), Some(device), Ok(response)) =
+            (print_claim.as_ref(), device_id.as_deref(), result.as_ref())
+            && let Some(film) = claim.verify(self).await
+        {
+            let ready = connections::verified_cached_4k(self, response, Some(&film)).await;
+            // `started` predates the resolve: a slower, older resolve never overwrites a newer verdict.
+            self.prints.record(device, claim.media_id(), ready, started);
+        }
         let resolved = result.as_ref().ok();
         let selected = resolved.and_then(|r| r.auto_play.as_ref());
         let trace = ResolveTrace {
@@ -2440,18 +2456,29 @@ impl BrainState {
         }
         // Native `al:` / `work:` ids never reach TMDb: not by their own number and
         // not through a (possibly stale) client hint, so a TV card can never
-        // re-poison `al:206814` with an unrelated TMDb show.
+        // re-poison `al:206814` with an unrelated TMDb show. Likewise, a TMDb
+        // catalog id (`movie:<n>` / `series:<n>`) always takes precedence over a
+        // client hint so one film's metadata can never be persisted under another.
         let tmdb_id = if velvet_db::is_native_media_id(media_id) {
             None
         } else {
-            tmdb_hint
+            velvet_db::parse_tmdb_media_id(media_id)
+                .or(tmdb_hint)
                 .or_else(|| cached.as_ref().and_then(|c| c.ids.tmdb))
-                .or_else(|| velvet_db::parse_tmdb_media_id(media_id))
         };
         let Some(tmdb_id) = tmdb_id else {
             return cached.map(Hydration::Ready);
         };
-        let feed = format!("details:{}:{tmdb_id}", kind.tmdb_path());
+        let (feed_path, merge_kind) = if media_id.starts_with("movie:") {
+            ("movie", MediaKind::Movie)
+        } else if media_id.starts_with("series:") {
+            ("tv", MediaKind::Series)
+        } else if media_id.starts_with("anime:") {
+            ("tv", MediaKind::Anime)
+        } else {
+            (kind.tmdb_path(), kind)
+        };
+        let feed = format!("details:{feed_path}:{tmdb_id}");
         let detailed = match self.plugins.fetch_feed(&feed, 1).await {
             Ok(mut items) => items.drain(..).next(),
             Err(err) => {
@@ -2463,7 +2490,7 @@ impl BrainState {
             return cached.map(Hydration::Ready);
         };
         let observed_at = chrono::Utc::now();
-        let merged = merge_hydrated(cached, detailed, media_id, kind);
+        let merged = merge_hydrated(cached, detailed, media_id, merge_kind);
         Some(Hydration::Fetched { merged, marker, observed_at })
     }
 
@@ -2653,6 +2680,17 @@ fn merge_hydrated(
     let Some(existing) = cached else {
         return detailed;
     };
+    let expected_tmdb = velvet_db::parse_tmdb_media_id(media_id);
+    if (existing.kind == MediaKind::Movie) != (detailed.kind == MediaKind::Movie)
+        || (existing.ids.tmdb.is_some()
+            && detailed.ids.tmdb.is_some()
+            && existing.ids.tmdb != detailed.ids.tmdb)
+        || (expected_tmdb.is_some()
+            && existing.ids.tmdb.is_some()
+            && existing.ids.tmdb != expected_tmdb)
+    {
+        return detailed;
+    }
     if existing.kind == MediaKind::Anime {
         detailed.kind = MediaKind::Anime;
     }
@@ -3377,6 +3415,9 @@ mod tests {
             airing: None,
             poster_has_title: true,
             backdrop_is_composed: false,
+            connections: Vec::new(),
+            run: None,
+            print_ready: None,
         }
     }
 
@@ -3483,6 +3524,143 @@ mod tests {
             evidence: preflight::EVIDENCE_HDR | preflight::EVIDENCE_TRACKS_COMPLETE,
             probed_at: chrono::Utc::now(),
         }
+    }
+
+    #[tokio::test]
+    async fn four_k_ready_needs_a_measured_2160p_picture_not_a_2160p_name() {
+        let (brain, dir) = v2_brain().await;
+        let device = DeviceProfile::fire_tv_aftdct31("optical");
+        let name = "Film.2024.2160p.BluRay.REMUX.HDR10.HEVC.TrueHD.7.1-GRP";
+        let request = v2_request(MediaKind::Movie, "Film", None, None);
+        let resolve = |brain: Arc<BrainState>| {
+            let request = request.clone();
+            let device = device.clone();
+            async move {
+                let ranked = brain
+                    .rank_with_goose_v2(
+                        vec![v2_candidate("uhd", name, 'a', 50_000_000_000)],
+                        &request,
+                        &device,
+                        Some("en"),
+                        (7200, true),
+                        (None, None),
+                    )
+                    .await;
+                velvet_proto::StreamResolveResponse {
+                    elapsed_ms: 0,
+                    auto_play: ranked.first().cloned(),
+                    candidates: ranked,
+                    original_language: None,
+                }
+            }
+        };
+        // The probe read the container and its audio but never the picture.
+        let mut audio_only = remux_facts('a');
+        audio_only.width = None;
+        audio_only.height = None;
+        audio_only.vcodec = None;
+        brain.db.upsert_release_facts(&audio_only).await.unwrap();
+        let named = resolve(brain.clone()).await;
+        let winner = named.auto_play.as_ref().unwrap();
+        assert!(
+            connections::claims_cached_4k(winner),
+            "facts exist and the name says 2160p, so the Why word alone would certify it"
+        );
+        let film = connections::VerifiedFilm {
+            title: "Film".into(),
+            alt_titles: Vec::new(),
+            year: Some(2024),
+        };
+        assert!(!connections::verified_cached_4k(&brain, &named, Some(&film)).await);
+
+        // Once the stored probe measured 3840x2160, the same winner earns the label.
+        let mut measured = remux_facts('a');
+        measured.probed_at = chrono::Utc::now() + chrono::Duration::seconds(1);
+        brain.db.upsert_release_facts(&measured).await.unwrap();
+        let verified = resolve(brain.clone()).await;
+        assert!(connections::verified_cached_4k(&brain, &verified, Some(&film)).await);
+        // Title-only scrapers (Nyaa) and mismatched years never earn the label.
+        let mut nyaa_win = verified.clone();
+        nyaa_win.auto_play.as_mut().unwrap().provider = "nyaa".into();
+        assert!(!connections::verified_cached_4k(&brain, &nyaa_win, Some(&film)).await);
+        let other_year = connections::VerifiedFilm {
+            title: "Film".into(),
+            alt_titles: Vec::new(),
+            year: Some(1999),
+        };
+        assert!(!connections::verified_cached_4k(&brain, &verified, Some(&other_year)).await);
+        // A winner the TV would not auto-play never counts.
+        let no_winner = velvet_proto::StreamResolveResponse { auto_play: None, ..verified };
+        assert!(!connections::verified_cached_4k(&brain, &no_winner, Some(&film)).await);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_print_claim_needs_the_clients_imdb_id_to_be_this_films() {
+        let (brain, dir) = v2_brain().await;
+        let mut arrival = item("movie:329865", MediaKind::Movie);
+        arrival.title = "Arrival".into();
+        arrival.year = Some(2016);
+        arrival.ids = ExternalIds { tmdb: Some(329865), imdb: Some("tt2543164".into()), trakt: None };
+        brain.db.upsert_catalog_item(&arrival).await.unwrap();
+        let claim = |media_id: &str, title: &str, year: Option<u16>, imdb: Option<&str>| {
+            let mut request = v2_request(MediaKind::Movie, title, None, None);
+            request.media_id = media_id.into();
+            request.year = year;
+            request.ids = ExternalIds { tmdb: None, imdb: imdb.map(str::to_string), trakt: None };
+            connections::PrintClaim::for_request(&request).unwrap()
+        };
+        assert!(claim("movie:329865", "Arrival", Some(2016), None).agrees(&brain).await, "hydrated from the media id itself");
+        assert!(claim("movie:329865", "Arrival", Some(2016), Some("TT2543164")).agrees(&brain).await);
+        assert!(
+            !claim("movie:329865", "Arrival", Some(2016), Some("tt15239678")).agrees(&brain).await,
+            "an IMDb id for another film would scrape that film"
+        );
+        assert!(
+            !claim("movie:329865", "Interstellar", Some(2016), None).agrees(&brain).await,
+            "a spoofed title would let Nyaa return another film's 4K print"
+        );
+        assert!(
+            !claim("movie:329865", "Arrival", Some(2014), None).agrees(&brain).await,
+            "a mismatched year would scrape a different film"
+        );
+        assert!(
+            !claim("movie:1", "Arrival", Some(2016), Some("tt2543164")).agrees(&brain).await,
+            "an id the brain can't place records nothing"
+        );
+        // A poisoned catalog row whose stored TMDb id disagrees with `movie:<id>` is refused.
+        let mut poisoned = item("movie:999", MediaKind::Movie);
+        poisoned.title = "Arrival".into();
+        poisoned.year = Some(2016);
+        poisoned.ids = ExternalIds { tmdb: Some(329865), imdb: Some("tt2543164".into()), trakt: None };
+        brain.db.upsert_catalog_item(&poisoned).await.unwrap();
+        assert!(
+            !claim("movie:999", "Arrival", Some(2016), Some("tt2543164")).agrees(&brain).await,
+            "a catalog row with another film's TMDb id must never verify this claim"
+        );
+        // A non-movie row persisted under `movie:<id>` is refused even if its TMDb id matches,
+        // and refreshing it with a movie row without an IMDb id must drop the old series IMDb id.
+        let mut wrong_kind = item("movie:777", MediaKind::Series);
+        wrong_kind.title = "Arrival".into();
+        wrong_kind.year = Some(2016);
+        wrong_kind.ids = ExternalIds { tmdb: Some(777), imdb: Some("tt9999999".into()), trakt: None };
+        brain.db.upsert_catalog_item(&wrong_kind).await.unwrap();
+        assert!(
+            !claim("movie:777", "Arrival", Some(2016), None).agrees(&brain).await,
+            "a non-movie catalog row must never verify a movie claim"
+        );
+        let mut refreshed = item("movie:777", MediaKind::Movie);
+        refreshed.title = "Arrival".into();
+        refreshed.year = Some(2016);
+        refreshed.ids = ExternalIds { tmdb: Some(777), imdb: None, trakt: None };
+        let hydrated = merge_hydrated(Some(wrong_kind.clone()), refreshed.clone(), "movie:777", MediaKind::Movie);
+        assert_eq!(hydrated.ids.imdb, None, "hydration must not inherit a series row's IMDb id");
+        brain.db.upsert_catalog_item(&refreshed).await.unwrap();
+        assert!(
+            !claim("movie:777", "Arrival", Some(2016), Some("tt9999999")).agrees(&brain).await,
+            "catalog refresh must not carry a poisoned series row's IMDb id onto a movie row"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

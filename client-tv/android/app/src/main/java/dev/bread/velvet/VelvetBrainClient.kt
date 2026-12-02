@@ -543,6 +543,52 @@ class VelvetBrainClient(
         execute(api, Request.Builder().url(url).build(), parse = ::JSONArray, done = done)
     }
 
+    /**
+     * `RecallResponse`: sub-50 ms local works and Entity Hops (`Director · Denis Villeneuve`).
+     * Search paints this first, then merges [search] without moving focus.
+     */
+    fun recall(query: String, done: (Result<JSONObject>) -> Unit) {
+        val url = apiUrl("recall")?.newBuilder()?.addQueryParameter("q", query)?.build()
+            ?: return done(Result.failure(IOException("Bad brain URL")))
+        execute(api, Request.Builder().url(url).build(), parse = ::JSONObject, done = done)
+    }
+
+    /** The Detail Connection Strip: `Vec<WorkConnection>` for one title (at most four). */
+    fun fetchMediaConnections(mediaId: String, done: (Result<JSONArray>) -> Unit) {
+        val url = apiUrl("media", mediaId, "connections")
+            ?: return done(Result.failure(IOException("Bad brain URL")))
+        execute(api, Request.Builder().url(url).build(), parse = ::JSONArray, done = done)
+    }
+
+    /**
+     * `ConnectionWall` for `kind`/`id` (`person` + `tmdb:person:137427`). [localOnly] answers from
+     * the brain's own graph for the first paint; the full answer adds provider titles.
+     */
+    fun fetchConnectionWall(
+        kind: String,
+        id: String,
+        role: String?,
+        localOnly: Boolean,
+        done: (Result<ParsedPayload>) -> Unit,
+    ) {
+        if (kind == "." || kind == ".." || id == "." || id == "..") {
+            return done(Result.failure(IOException("Bad connection id")))
+        }
+        val url = apiUrl("connections", kind, id)?.newBuilder()?.apply {
+            if (!role.isNullOrEmpty()) addQueryParameter("role", role)
+            if (localOnly) addQueryParameter("local", "1")
+        }?.build() ?: return done(Result.failure(IOException("Bad brain URL")))
+        execute(
+            if (localOnly) api else slow,
+            Request.Builder().url(url).build(),
+            parse = { raw ->
+                val json = JSONObject(raw)
+                ParsedPayload(raw = raw, json = json, artPlan = ArtworkPlan.forFeedPage(json))
+            },
+            done = done,
+        )
+    }
+
     fun fetchMedia(mediaId: String, done: (Result<JSONObject>) -> Unit) {
         val url = "$baseUrl/api/v1/media".toHttpUrlOrNull()?.newBuilder()?.addPathSegment(mediaId)?.build()
             ?: return done(Result.failure(IOException("Bad brain URL")))

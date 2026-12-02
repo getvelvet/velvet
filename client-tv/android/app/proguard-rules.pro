@@ -1,5 +1,5 @@
 # JNI symbol names are derived from this class and its external functions. `{ *; }` keeps every
-# member, so all 29 native entry points (scripts/check-contracts.py verifies them) survive R8 unrenamed.
+# member, so all 32 native entry points (scripts/check-contracts.py verifies them) survive R8 unrenamed.
 -keep class dev.bread.velvet.VelvetNativeBridge { *; }
 -keepclasseswithmembernames class * {
     native <methods>;

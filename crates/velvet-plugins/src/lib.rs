@@ -2947,6 +2947,9 @@ fn media_item_from_wit(item: wit_types::CatalogItem, provider: &str) -> MediaIte
         airing: None,
         poster_has_title: true,
         backdrop_is_composed: false,
+        connections: Vec::new(),
+        run: None,
+        print_ready: None,
     }
 }
 

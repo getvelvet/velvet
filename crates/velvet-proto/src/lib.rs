@@ -11,6 +11,9 @@ pub use works::*;
 pub mod throw;
 pub use throw::*;
 
+pub mod connections;
+pub use connections::*;
+
 /// Canonical media type across Velvet brain, plugins, TV client, and web remote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -208,6 +211,18 @@ pub struct MediaItem {
     /// Defaults to `false` and is omitted from JSON when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub backdrop_is_composed: bool,
+    /// Wave 3A: high-signal crew/collection connections for the Detail
+    /// Connection Strip (at most four, fixed slot order; see
+    /// [`connections::select_connections`]). Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub connections: Vec<WorkConnection>,
+    /// Run facts for series cards on the One-Weekend Miniseries lens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<SeriesRun>,
+    /// `"4K ready"` only when a verified cached print exists for the
+    /// requesting TV. Per-device and never persisted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print_ready: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -58,6 +58,11 @@ const MONTHS = [_][]const u8{
     "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 };
 
+const FULL_MONTHS = [_][]const u8{
+    "January", "February", "March",     "April",   "May",      "June",
+    "July",    "August",   "September", "October", "November", "December",
+};
+
 pub const WallClock = struct {
     hour: u8 = 21, // 0..23
     minute: u8 = 15, // 0..59
@@ -164,6 +169,19 @@ pub const WallClock = struct {
             return std.fmt.bufPrint(buf, "{s} {d}", .{ mon, item_date.day }) catch "";
         }
         return std.fmt.bufPrint(buf, "{s} {d}, {d}", .{ mon, item_date.day, item_date.year }) catch "";
+    }
+
+    /// Watch dates on a Connection Wall: "today" / "yesterday" / weekday within a week,
+    /// otherwise the month and year ("March 2024").
+    pub fn formatMonthYear(self: *const WallClock, epoch_secs: i64, buf: []u8) []const u8 {
+        if (epoch_secs <= 0) return "";
+        const local_epoch = epoch_secs + @as(i64, self.utc_offset_secs);
+        const item_days = @divFloor(local_epoch, 86400);
+        const today_days = daysFromCivil(self.year, self.month, self.day);
+        if (today_days - item_days <= 6) return self.formatRelativeDate(epoch_secs, buf);
+        const item_date = civilFromDays(item_days);
+        const mon = FULL_MONTHS[std.math.clamp(item_date.month, 1, 12) - 1];
+        return std.fmt.bufPrint(buf, "{s} {d}", .{ mon, item_date.year }) catch "";
     }
 
     /// Formats an airing UTC epoch relative to the local wall clock in 12-hour living-room time:

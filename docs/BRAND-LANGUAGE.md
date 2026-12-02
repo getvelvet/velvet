@@ -525,6 +525,8 @@ attention.
 | House Lights drift | Text block wanders ±12px × ±8px over 180s × 127s (≤0.4px/s), whole pixels | `house_drift_secs` |
 | Credit Dark | Waits 240ms behind Up Next, then 700ms in. **160ms** out on dismiss, suppression, seek-out or OSD wake. Snaps off on item change | `credit_dark` |
 | The Print (Source Picker) | 700ms dwell, then 220ms in, 100ms out. Slot reserved, so nothing jumps | `print_fade` |
+| Connection Wall swap | Sibling chosen: content dips **140ms** out to the Monolith canvas, the new wall installs at the floor, **140ms** back in (280ms total). No stack push; 80ms each way under reduced motion | `wall.content` (`Tween`) |
+| Phone Connection Sheet swap | Content fades in over `280ms` (`--glide`); the sheet itself stays put | `.connection-body[data-swap]` |
 
 **Reduced motion is a first-class mode, not a degraded one.** It's a TV Settings row ("Reduced
 motion") and a phone OS preference:
@@ -565,6 +567,34 @@ parallax: it moves one text block on a paused screen, never layers against each 
 - Studio and network names are set in title case, as the house writes them (`Warner Bros.`,
   `Apple TV`, `Disney+`, `Laika`, `Starz`). Capitals are kept only for true marks: `A24`, `NEON`,
   `HBO`, `FX`, `AMC`, `BBC`.
+- **Detail Connection Strip** at `x=750, y=880`, `1080px` wide, up to four slots in fixed order
+  (director or creator, composer, studio, collection), split evenly with a 48px gap. Role in
+  Pewter micro-caps (`DIRECTED BY`, `MUSIC BY`, `STUDIO`, `PART OF`), name in Newsreader 30
+  (fitted down to 24), Stone at rest and Ivory with a 2px champagne underline when focused.
+  Down from the bottom action row (or Right from the right column) enters slot 0; Up returns to
+  the remembered action; Right from a lone button on an odd last row enters it too. Hint:
+  `OK  See all films` (`See all titles` for series).
+- **Connection Wall** is full screen on the Monolith canvas, with `velvet │ ← Connections` in the
+  top bar. The trailer `video_hole` is torn down first. Role line at `y=150` in Champagne
+  micro-caps (`DIRECTOR`, `COMPOSER`), name at `y=180` in Newsreader 72 (fitted down to 44), and
+  sibling connections right-aligned in 30px Stone. The line at `y=272` (`272..306`) reads
+  `11 films · 4 watched` at rest and the focused film (`Arrival · 2016 · 1h 56m · Watched March
+  2024`) on the grid, at most four segments with later ones dropped. The 6-column grid starts at
+  `y=344` (`256×384`, pitch 424) with peekFade: its clip opens at `y=316`, clear of that line,
+  leaving ~20px above the 1.06× focused poster's ring and bloom. The film you came from carries
+  an 8px Champagne dot inside a 2px Mineral Obsidian ring, so it holds on bright key art. The
+  Back hint names the trail (`Back  Dune: Part Two`, `Back  Denis Villeneuve`) and restores exact
+  focus; Home collapses the trail.
+- **Search Entity Hops** sit under the search field: role in micro-caps over the name in
+  Newsreader 28, with a person's count after a middle dot (`Denis Villeneuve · 6 titles`). A
+  focused hop's hints read `Back  Keyboard`, `OK  See all titles`, `Right  Results`.
+- **Tonight's Screening Plan** keeps the six tabs. Time lenses lead the Lists strip:
+  `Ends Before 11 PM` (follows the `Lights out` setting, default 11:00 PM, 10-minute margin,
+  budget frozen while the grid has focus), `Under 95 Minutes`, `One-Weekend Miniseries`. On a
+  lens the metadata line is lens-led: the lead segment in Bold Ivory (`Ends at 10:43 PM`,
+  `1h 28m`, `6 episodes`), the rest in Stone, at most four segments on one line. `4K ready`
+  appears only for a verified cached print on this TV. Empty:
+  `Nothing ends before 11 tonight` · `Try Under 95 Minutes.`
 
 **Do**
 - Keep **one** metadata line (`Year · Cert · Runtime · Ends at`) and **two** synopsis lines on Browse.
@@ -639,6 +669,12 @@ scale, not brackets in other colors.
   comes from the playing poster (§3.4) and resets to champagne when idle.
 - **Icons:** 24-unit line icons, `22px`, `stroke-width 1.9`, round caps and joins. Only play,
   pause and stop are solid.
+- **Connections:** Title Detail chips mirror the TV strip: role in Pewter micro-caps
+  (`10.5px`, Bold, `+0.12em`) over the name in Newsreader 17 Stone, Ivory when pressed. The
+  Connection Sheet sits on the canvas with a Champagne micro-caps role and a Newsreader 30 name;
+  the origin film keeps an 8px Champagne dot.
+- **Tonight:** a leading `Tonight` chip with lights-out picks. Each poster on a Tonight shelf gets
+  exactly one 12px muted reason line (`Ends at 10:43 PM`), never two.
 
 **Do:** keep the D-pad in the thumb zone. Mirror TV state honestly ("Connecting…", "No TV
 connected"). Keep diagnostics behind "Brain details".

@@ -1002,6 +1002,9 @@ pub(crate) async fn work_to_media_item(state: &BrainState, work: &WorkRecord, me
         poster_has_title: work.poster_url.is_none(),
         // A raw AniList banner / cover becomes a composed 16:9 backdrop.
         backdrop_is_composed: work.backdrop_url.is_some() || work.poster_url.is_some(),
+        connections: Vec::new(),
+        run: None,
+        print_ready: None,
     }
 }
 
@@ -1107,6 +1110,9 @@ async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> (MediaI
         poster_has_title: item.poster_url.is_none(),
         // A raw AniList banner / cover becomes a composed 16:9 backdrop.
         backdrop_is_composed: item.backdrop_url.is_some() || item.poster_url.is_some(),
+        connections: Vec::new(),
+        run: None,
+        print_ready: None,
     };
     let mut warm = LensWarm::default();
     match ext.tmdb_link {
@@ -2075,6 +2081,9 @@ pub async fn fetch_work_detail(
         poster_has_title: work.poster_url.is_none(),
         // A raw AniList banner / cover becomes a composed 16:9 backdrop.
         backdrop_is_composed: work.backdrop_url.is_some() || work.poster_url.is_some(),
+        connections: Vec::new(),
+        run: None,
+        print_ready: None,
     };
     // Detail open: hydrate linked TMDb art (16:9 backdrop, clearlogo, titled poster).
     let art_tmdb = match tmdb_id {

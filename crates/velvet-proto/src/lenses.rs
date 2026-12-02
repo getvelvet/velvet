@@ -1181,6 +1181,13 @@ pub enum CreditRole {
     Studio,
     Distributor,
     Cast,
+    /// A series' creator (TMDb `created_by`): `work created_by person`.
+    Creator,
+    /// Membership in a film collection (TMDb `belongs_to_collection`):
+    /// `work in_collection collection`. `entity_id` names the collection.
+    Collection,
+    /// Director of photography: `work shot_by person`.
+    Cinematographer,
 }
 
 /// A work named by one primary alias (namespace, kind, id, and the exact

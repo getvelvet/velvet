@@ -617,6 +617,9 @@ async fn apply_credit(conn: &Connection, provider: &str, c: &CreditEvidence) -> 
         CreditRole::Studio => (EdgeKind::ProducedBy, EdgeNodeKind::Studio),
         CreditRole::Distributor => (EdgeKind::DistributedBy, EdgeNodeKind::Studio),
         CreditRole::Cast => (EdgeKind::ActedIn, EdgeNodeKind::Person),
+        CreditRole::Creator => (EdgeKind::CreatedBy, EdgeNodeKind::Person),
+        CreditRole::Collection => (EdgeKind::InCollection, EdgeNodeKind::Collection),
+        CreditRole::Cinematographer => (EdgeKind::ShotBy, EdgeNodeKind::Person),
     };
     let mut edge = if kind == EdgeKind::ActedIn {
         EntityEdge::new(EdgeNodeKind::Person, entity, kind, EdgeNodeKind::Work, work)
@@ -626,6 +629,11 @@ async fn apply_credit(conn: &Connection, provider: &str, c: &CreditEvidence) -> 
     edge.ordinal = c.ordinal.map(i64::from);
     edge.metadata = edge_metadata(provider, &c.name, c.character.as_deref());
     VelvetDb::tx_upsert_edge(conn, &edge).await?;
+    // High-signal nodes get a searchable display name in the same
+    // transaction (recall + Connection Walls); cast and writers do not.
+    if velvet_proto::ConnectionRole::from_edge(kind).is_some() {
+        crate::works::tx_upsert_entity_name(conn, dst, entity, &c.name).await?;
+    }
     out.edges = 1;
     Ok(out)
 }

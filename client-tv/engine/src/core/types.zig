@@ -115,6 +115,128 @@ pub const AnimeAiringInfo = struct {
     episode_count: ?u32 = null,
 };
 
+/// `velvet_proto::SeriesRun`: an ended series' whole run.
+pub const SeriesRun = struct {
+    episodes: u16 = 0,
+    total_mins: u32 = 0,
+    finished_year: ?u16 = null,
+};
+
+/// `velvet_proto::ConnectionRole`: why a person, studio or collection is connected to a title.
+pub const ConnectionRole = enum {
+    directed_by,
+    created_by,
+    scored_by,
+    produced_by,
+    in_collection,
+    shot_by,
+
+    pub fn fromWire(s: []const u8) ?ConnectionRole {
+        inline for (@typeInfo(ConnectionRole).@"enum".fields) |f| {
+            if (std.mem.eql(u8, s, f.name)) return @enumFromInt(f.value);
+        }
+        return null;
+    }
+
+    pub fn wire(self: ConnectionRole) []const u8 {
+        return @tagName(self);
+    }
+
+    /// Detail strip micro-caps (`DIRECTED BY`, `MUSIC BY`, `STUDIO`, `PART OF`).
+    pub fn caption(self: ConnectionRole) []const u8 {
+        return switch (self) {
+            .directed_by => "DIRECTED BY",
+            .created_by => "CREATED BY",
+            .scored_by => "MUSIC BY",
+            .produced_by => "STUDIO",
+            .in_collection => "PART OF",
+            .shot_by => "SHOT BY",
+        };
+    }
+
+    /// Wall role line and Entity Hop noun (`DIRECTOR`, `COMPOSER`, ...).
+    pub fn noun(self: ConnectionRole) []const u8 {
+        return switch (self) {
+            .directed_by => "Director",
+            .created_by => "Creator",
+            .scored_by => "Composer",
+            .produced_by => "Studio",
+            .in_collection => "Collection",
+            .shot_by => "Cinematographer",
+        };
+    }
+
+    pub fn isPerson(self: ConnectionRole) bool {
+        return switch (self) {
+            .directed_by, .created_by, .scored_by, .shot_by => true,
+            .produced_by, .in_collection => false,
+        };
+    }
+};
+
+pub const MAX_DETAIL_CONNECTIONS: usize = 4;
+pub const MAX_SEARCH_HOPS: usize = 3;
+
+/// One connection (`velvet_proto::WorkConnection` / `EntityHop`) held by value in fixed
+/// buffers, so the Detail strip, wall siblings, search hops and the back trail copy it freely.
+pub const ConnectionRef = struct {
+    role: ConnectionRole = .directed_by,
+    titles: u32 = 0,
+    kind_len: u8 = 0,
+    kind_buf: [16]u8 = undefined,
+    id_len: u8 = 0,
+    id_buf: [64]u8 = undefined,
+    name_len: u8 = 0,
+    name_buf: [96]u8 = undefined,
+
+    pub fn init(role: ConnectionRole, kind_s: []const u8, id_s: []const u8, name_s: []const u8, titles: u32) ?ConnectionRef {
+        // A truncated id would address the wrong node: refuse it rather than cut it.
+        if (id_s.len == 0 or id_s.len > 64 or kind_s.len == 0 or kind_s.len > 16) return null;
+        var out = ConnectionRef{ .role = role, .titles = titles };
+        @memcpy(out.kind_buf[0..kind_s.len], kind_s);
+        out.kind_len = @intCast(kind_s.len);
+        @memcpy(out.id_buf[0..id_s.len], id_s);
+        out.id_len = @intCast(id_s.len);
+        const n = utf8FloorLen(name_s, out.name_buf.len);
+        @memcpy(out.name_buf[0..n], name_s[0..n]);
+        out.name_len = @intCast(n);
+        return out;
+    }
+
+    pub fn kind(self: *const ConnectionRef) []const u8 {
+        return self.kind_buf[0..self.kind_len];
+    }
+
+    pub fn id(self: *const ConnectionRef) []const u8 {
+        return self.id_buf[0..self.id_len];
+    }
+
+    pub fn name(self: *const ConnectionRef) []const u8 {
+        return self.name_buf[0..self.name_len];
+    }
+
+    /// Same node in the same role (a composer who also directed is two connections).
+    pub fn sameAs(self: *const ConnectionRef, other: *const ConnectionRef) bool {
+        return self.role == other.role and std.mem.eql(u8, self.id(), other.id()) and
+            std.mem.eql(u8, self.kind(), other.kind());
+    }
+};
+
+/// One Connection Wall answer (`velvet_proto::ConnectionWall`); owns its items.
+pub const ConnectionWallData = struct {
+    conn: ConnectionRef = .{},
+    total: u32 = 0,
+    watched: u32 = 0,
+    enriched: bool = false,
+    items: []MediaItem = &.{},
+
+    pub fn deinit(self: *ConnectionWallData, allocator: std.mem.Allocator) void {
+        for (self.items) |*it| it.deinit(allocator);
+        if (self.items.len > 0) allocator.free(self.items);
+        self.items = &.{};
+    }
+};
+
 pub const MediaItem = struct {
     id: []u8,
     ids: ExternalIds = .{},
@@ -144,6 +266,10 @@ pub const MediaItem = struct {
     /// True when `backdrop_path` is a raw AniList banner / cover composed for the left-text
     /// hero window (no TMDb 16:9 backdrop replaced it): the detail stage takes `landscape_path`.
     backdrop_is_composed: bool = false,
+    /// Ended-series run (`velvet_proto::SeriesRun`): the One-Weekend Miniseries lens leads with it.
+    run: ?SeriesRun = null,
+    /// `print_ready == "4K ready"`: a verified cached 4K print exists for THIS TV.
+    print_ready: bool = false,
 
     pub fn deinit(self: *MediaItem, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
@@ -180,6 +306,8 @@ pub const MediaItem = struct {
             .airing = self.airing,
             .poster_has_title = self.poster_has_title,
             .backdrop_is_composed = self.backdrop_is_composed,
+            .run = self.run,
+            .print_ready = self.print_ready,
             .ids = .{ .tmdb = self.ids.tmdb, .trakt = self.ids.trakt },
         };
         errdefer out.deinit(allocator);
@@ -287,6 +415,9 @@ pub const HomeRail = struct {
 pub const HomeSnapshot = struct {
     brain_name: []u8,
     rails: []HomeRail = &.{},
+    /// Entity Hops from local recall (`entities` on the lead search rail): `Director · Denis Villeneuve`.
+    search_hops: [MAX_SEARCH_HOPS]ConnectionRef = undefined,
+    search_hop_count: usize = 0,
 
     pub fn deinit(self: *HomeSnapshot, allocator: std.mem.Allocator) void {
         allocator.free(self.brain_name);
@@ -496,6 +627,8 @@ pub const ScreenMode = enum {
     browse,
     series_detail,
     detail,
+    /// Full-screen Crew/Connection Wall (Monolith canvas, no video hole).
+    connection_wall,
 };
 
 pub const FocusZone = enum {
@@ -508,7 +641,11 @@ pub const FocusZone = enum {
     search_keyboard,
     search_filters,
     search_results,
+    search_hops,
     detail_actions,
+    detail_connections,
+    wall_siblings,
+    wall_grid,
     series_seasons,
     series_episodes,
     source_picker,
@@ -557,6 +694,7 @@ pub const SettingsRowId = enum {
     match_frame_rate,
     instant_trailer,
     reduced_motion,
+    lights_out,
     // Subtitles
     sub_default,
     sub_lang,
@@ -591,6 +729,7 @@ pub const SettingsRowId = enum {
             .seek_step => "WATCHING",
             .match_frame_rate => "PICTURE",
             .instant_trailer => "BROWSING & MOTION",
+            .lights_out => "TONIGHT",
             .sub_default => "TRACK DEFAULTS",
             .sub_style => "APPEARANCE",
             .sub_stream_styling => "SEMANTICS",
@@ -620,6 +759,7 @@ pub const SettingsRowId = enum {
             .nav_sound => 7,
             .seek_step => 3,
             .skip_segments => 4,
+            .lights_out => 4,
             .sub_default => 3,
             .sub_lang => 5,
             .sub_style => 4,
@@ -1408,6 +1548,101 @@ pub const AudioLanguagePref = enum {
             .es => .fr,
             .fr => .original,
         };
+    }
+};
+
+/// `Lights out` (Settings › Playback › Tonight): when the evening ends. Minutes after the
+/// evening's midnight (1440 = midnight), matching `velvet_proto::LIGHTS_OUT_PICKS`.
+pub const LightsOut = enum(u16) {
+    p1030 = 22 * 60 + 30,
+    p1100 = 23 * 60,
+    p1130 = 23 * 60 + 30,
+    midnight = 24 * 60,
+
+    pub const default: LightsOut = .p1100;
+    /// Ends Before keeps this much slack before lights out.
+    pub const MARGIN_MINS: u16 = 10;
+    /// Budgets round down to this step so the feed key stays warm while the clock ticks.
+    pub const BUCKET_MINS: u16 = 5;
+
+    pub fn mins(self: LightsOut) u16 {
+        return @intFromEnum(self);
+    }
+
+    pub fn fromMins(n: u64) ?LightsOut {
+        inline for (@typeInfo(LightsOut).@"enum".fields) |f| {
+            if (n == f.value) return @enumFromInt(f.value);
+        }
+        return null;
+    }
+
+    /// Settings value: `10:30 PM`, `11:00 PM`, `11:30 PM`, `Midnight`.
+    pub fn label(self: LightsOut) []const u8 {
+        return switch (self) {
+            .p1030 => "10:30 PM",
+            .p1100 => "11:00 PM",
+            .p1130 => "11:30 PM",
+            .midnight => "Midnight",
+        };
+    }
+
+    /// Lens label: `Ends Before 11 PM`, `Ends Before 10:30 PM`, `Ends Before Midnight`.
+    pub fn lensLabel(self: LightsOut) []const u8 {
+        return switch (self) {
+            .p1030 => "Ends Before 10:30 PM",
+            .p1100 => "Ends Before 11 PM",
+            .p1130 => "Ends Before 11:30 PM",
+            .midnight => "Ends Before Midnight",
+        };
+    }
+
+    /// Empty-state words: `Nothing ends before 11 tonight`.
+    pub fn emptyLabel(self: LightsOut) []const u8 {
+        return switch (self) {
+            .p1030 => "Nothing ends before 10:30 tonight",
+            .p1100 => "Nothing ends before 11 tonight",
+            .p1130 => "Nothing ends before 11:30 tonight",
+            .midnight => "Nothing ends before midnight tonight",
+        };
+    }
+
+    pub fn next(self: LightsOut) LightsOut {
+        return switch (self) {
+            .p1030 => .p1100,
+            .p1100 => .p1130,
+            .p1130 => .midnight,
+            .midnight => .p1030,
+        };
+    }
+
+    pub fn index(self: LightsOut) usize {
+        return switch (self) {
+            .p1030 => 0,
+            .p1100 => 1,
+            .p1130 => 2,
+            .midnight => 3,
+        };
+    }
+
+    pub fn fromIndex(idx: usize) LightsOut {
+        return switch (idx) {
+            0 => .p1030,
+            1 => .p1100,
+            2 => .p1130,
+            else => .midnight,
+        };
+    }
+
+    /// Minutes a film may run to end `MARGIN_MINS` before lights out at `now_mins` (local
+    /// minutes since midnight). Before 05:00 counts as the same evening. Rounded down to
+    /// `BUCKET_MINS`; null under 30 minutes. Mirrors `velvet_proto::ends_before_budget`.
+    pub fn budget(self: LightsOut, now_mins: u16) ?u16 {
+        const now: u32 = if (now_mins < 5 * 60) @as(u32, now_mins) + 24 * 60 else now_mins;
+        const end: u32 = @as(u32, self.mins()) -| MARGIN_MINS;
+        if (end <= now) return null;
+        const left = (end - now) / BUCKET_MINS * BUCKET_MINS;
+        if (left < 30) return null;
+        return @intCast(@min(left, 600));
     }
 };
 

@@ -159,6 +159,8 @@ class MainActivity :
     private var homeText: String? = null
     private var home: JSONObject? = null
     private var searchResults: Pair<String, JSONArray>? = null
+    /** Entity Hops from local recall for the query in [searchResults]. */
+    private var searchEntities: Pair<String, JSONArray>? = null
     private val mediaIndex = HashMap<String, JSONObject>()
 
     /** Titles from feeds and series screens. A home refresh rebuilds the index, not these. */
@@ -232,6 +234,8 @@ class MainActivity :
     private var searchGeneration = 0
     // These outlive cancelPending(): pressing play must not strand a screen that is loading.
     private var feedGeneration = 0
+    /** A newer wall request orphans an older wall's answers. */
+    private var wallGeneration = 0
     private var feedAppendGeneration = 0
     private var seriesGeneration = 0
     private var seasonGeneration = 0
@@ -674,6 +678,14 @@ class MainActivity :
         preferences().edit().putString(PREF_NAV_SOUND, sound.wire).apply()
     }
 
+    private fun loadLightsOut(): Int =
+        preferences().getInt(PREF_LIGHTS_OUT, EngineCommand.DEFAULT_LIGHTS_OUT_MINS)
+            .takeIf { it in EngineCommand.LIGHTS_OUT_PICKS } ?: EngineCommand.DEFAULT_LIGHTS_OUT_MINS
+
+    private fun saveLightsOut(mins: Int) {
+        preferences().edit().putInt(PREF_LIGHTS_OUT, mins).apply()
+    }
+
     private fun loadTrayHintUses(): Int =
         preferences().getInt(PREF_TRAY_HINT_USES, 0).coerceIn(0, TRAY_HINT_RETIRE_USES)
 
@@ -710,6 +722,7 @@ class MainActivity :
             .put("match_frame_rate", pb.matchFrameRate)
             .put("reduced_motion", pb.reducedMotion)
             .put("tray_hint_uses", loadTrayHintUses())
+            .put("lights_out_mins", loadLightsOut())
             .put("sub_default", sub.defaultMode.wire)
             .put("sub_lang", sub.language.wire)
             .put("sub_style", sub.style.wire)
@@ -1834,6 +1847,12 @@ class MainActivity :
             }
             is EngineCommand.RemoveHistory -> removeHistory(command)
             is EngineCommand.RestoreHistory -> restoreHistory(command)
+            is EngineCommand.LoadConnections -> loadConnections(command.mediaId)
+            is EngineCommand.OpenConnection -> openConnection(command)
+            is EngineCommand.SetLightsOut -> {
+                saveLightsOut(command.mins)
+                syncSettingsToEngine()
+            }
             EngineCommand.StopPlayback -> stopEverything()
             EngineCommand.Exit -> moveTaskToBack(true)
         }
@@ -1885,6 +1904,7 @@ class MainActivity :
         val defaultCaptions = CaptionSettings()
         saveNavSound(NavSound.DEFAULT)
         saveTrayHintUses(0)
+        preferences().edit().remove(PREF_LIGHTS_OUT).apply()
         saveCaptionSettings(defaultCaptions)
         subtitles.setSettings(defaultCaptions)
         subtitles.setSafeRect(CaptionSafeRect.restingFor(defaultCaptions.position), animate = false)
@@ -1956,7 +1976,8 @@ class MainActivity :
     private fun publishHome(newSearch: Boolean = false) {
         val search = searchResults
         val json = if (search != null) {
-            SearchRail.compose(homeText, search.first, search.second, lead = newSearch)
+            val hops = searchEntities?.takeIf { it.first == search.first }?.second
+            SearchRail.compose(homeText, search.first, search.second, lead = newSearch, entities = hops)
         } else {
             homeText
         }
@@ -2069,18 +2090,73 @@ class MainActivity :
         val generation = ++searchGeneration
         if (query.isBlank()) {
             searchResults = null
+            searchEntities = null
             publishHome()
             return
         }
-        brain.search(query.trim()) { result ->
+        val q = query.trim()
+        // Local recall paints first (sub-50 ms); the brain's full search merges in behind it,
+        // appending only new titles so the focused poster never moves.
+        val paint = SearchPaint()
+        brain.recall(q) { result ->
+            if (generation != searchGeneration) return@recall
+            result.onSuccess { body ->
+                val works = body.optJSONArray("works") ?: JSONArray()
+                val entities = body.optJSONArray("entities") ?: JSONArray()
+                // An empty recall paints nothing; the provider's answer (or its failure) speaks.
+                val rail = paint.onRecall(searchResults?.takeIf { it.first == q }?.second, works, entities)
+                    ?: return@onSuccess
+                searchEntities = q to entities
+                for (item in works.objects()) item.str("id")?.let { mediaIndex.putIfAbsent(it, item) }
+                searchResults = q to rail
+                // Same query either way: the engine keeps focus, it just gets the richer rail.
+                publishHome(newSearch = true)
+                requestSearchArt(works)
+            }
+        }
+        brain.search(q) { result ->
             if (generation != searchGeneration) return@search
             result.onSuccess { results ->
                 for (item in results.objects()) item.str("id")?.let { mediaIndex.putIfAbsent(it, item) }
-                searchResults = query.trim() to results
+                searchResults = q to paint.onRemote(searchResults?.takeIf { it.first == q }?.second, results)
                 publishHome(newSearch = true)
                 requestSearchArt(results)
-                if (engine == null) showNotice("${results.length()} results for “${query.trim()}”")
-            }.onFailure { showNotice("Search failed: ${it.message}") }
+                if (engine == null) showNotice("${searchResults?.second?.length() ?: 0} results for “$q”")
+            }.onFailure {
+                if (paint.shouldNoticeFailure()) showNotice("Search failed: ${it.message}")
+            }
+        }
+    }
+
+    // ---- Connections (Detail strip and Connection Wall) -----------------------------------
+
+    private fun loadConnections(mediaId: String) {
+        brain.fetchMediaConnections(mediaId) { result ->
+            result.onSuccess { list ->
+                engine?.setConnectionsJson(
+                    JSONObject().put("media_id", mediaId).put("connections", list).toString(),
+                )
+            }
+        }
+    }
+
+    /** Local graph first for an instant wall, then the enriched answer; the engine keeps focus. */
+    private fun openConnection(command: EngineCommand.OpenConnection) {
+        val generation = ++wallGeneration
+        fun deliver(payload: VelvetBrainClient.ParsedPayload) {
+            payload.json.optJSONArray("items")?.objects()?.forEach(::indexBrowsed)
+            engine?.setConnectionWallJson(payload.raw)
+            if (engine != null) artwork.prefetchNext(payload.artPlan, newScreen = true)
+        }
+        brain.fetchConnectionWall(command.kind, command.id, command.role, localOnly = true) { local ->
+            if (generation != wallGeneration) return@fetchConnectionWall
+            local.onSuccess(::deliver)
+            brain.fetchConnectionWall(command.kind, command.id, command.role, localOnly = false) { full ->
+                if (generation != wallGeneration) return@fetchConnectionWall
+                full.onSuccess(::deliver).onFailure {
+                    if (local.isFailure) showNotice("Could not load ${command.name.ifEmpty { "this wall" }}: ${it.message}")
+                }
+            }
         }
     }
 
@@ -4776,6 +4852,7 @@ class MainActivity :
         private const val PREF_SKIP_SEGMENTS = "skip_segments"
         private const val PREF_MATCH_FRAME_RATE = "match_frame_rate"
         private const val PREF_NAV_SOUND = "nav_sound"
+        private const val PREF_LIGHTS_OUT = "lights_out_mins"
         private const val PREF_TRAY_HINT_USES = "tray_hint_uses"
         private const val TRAY_HINT_RETIRE_USES = 2
 

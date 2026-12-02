@@ -122,6 +122,17 @@ class ShellSeamTest {
             historyActions += JSONObject(json)
         }
 
+        val connections = CopyOnWriteArrayList<JSONObject>()
+        val walls = CopyOnWriteArrayList<JSONObject>()
+
+        override fun setConnectionsJson(json: String) {
+            connections += JSONObject(json)
+        }
+
+        override fun setConnectionWallJson(json: String) {
+            walls += JSONObject(json)
+        }
+
         override fun notifyTrailerStopped() {
             trailerStops++
         }
@@ -166,6 +177,8 @@ class ShellSeamTest {
         json("""{"removal_id":"$removalId","media_id":"series:7","restored_rows":5,"latest_progress":null}""")
     }
     @Volatile private var feedReply: ((String) -> MockResponse?)? = null
+    @Volatile private var searchReply: () -> MockResponse = { json("[]") }
+    @Volatile private var recallReply: () -> MockResponse = { json("{}") }
 
     private fun json(body: String) = MockResponse().setHeader("Content-Type", "application/json").setBody(body)
 
@@ -194,7 +207,17 @@ class ShellSeamTest {
                     path == "/api/v1/discovery" -> json("""{"categories":[]}""")
                     path == "/api/v1/home" -> homeReply()
                     path == "/api/v1/pairing" -> pairingReply()
-                    path.startsWith("/api/v1/search") -> json("[]")
+                    path.startsWith("/api/v1/search") -> searchReply()
+                    path.startsWith("/api/v1/recall") -> recallReply()
+                    path == "/api/v1/media/movie:693134/connections" -> json(
+                        """[{"role":"directed_by","kind":"person","id":"tmdb:person:137427","name":"Denis Villeneuve","titles":6},
+                        {"role":"scored_by","kind":"person","id":"tmdb:person:947","name":"Hans Zimmer","titles":3}]""",
+                    )
+                    path.startsWith("/api/v1/connections/person/tmdb:person:947") -> json(
+                        """{"role":"scored_by","kind":"person","id":"tmdb:person:947","name":"Hans Zimmer",
+                        "enriched":${!path.contains("local=1")},"total":1,"watched":0,
+                        "items":[{"id":"movie:693134","kind":"movie","title":"Dune: Part Two","poster_path":"/art/d2.jpg"}]}""",
+                    )
                     path == "/api/v1/streams/resolve" -> resolveReply()
                     path == "/api/v1/streams/play" -> playStreamReply(requests.last().second)
                     path == "/api/v1/media/movie:444" -> staleMediaReply()
@@ -643,6 +666,52 @@ class ShellSeamTest {
     }
 
     // ---- Lost GL context ------------------------------------------------------------------
+
+    @Test
+    fun searchPaintsLocalRecallFirstThenAppendsTheBrainsSearch() {
+        activity.onHome(HOME, JSONObject(HOME), false)
+        recallReply = {
+            json(
+                """{"query":"villeneuve","elapsed_us":900,
+                "works":[{"id":"movie:329865","kind":"movie","title":"Arrival"},{"id":"movie:438631","kind":"movie","title":"Dune"}],
+                "entities":[{"role":"directed_by","kind":"person","id":"tmdb:person:137427","name":"Denis Villeneuve","titles":6}]}""",
+            )
+        }
+        searchReply = {
+            json("""[{"id":"movie:438631","kind":"movie","title":"Dune"},{"id":"movie:2","kind":"movie","title":"Two"}]""")
+                .setBodyDelay(400, java.util.concurrent.TimeUnit.MILLISECONDS)
+        }
+        activity.onRemoteCommand(RemoteCommand.SearchText("villeneuve"))
+        fun searchRail(home: JSONObject) = home.getJSONArray("rails").getJSONObject(0).takeIf { it.getString("id") == "search" }
+        await("local recall first") { engine.homes.any { searchRail(it)?.getJSONArray("items")?.length() == 2 } }
+        val local = engine.homes.first { searchRail(it) != null }.let(::searchRail)!!
+        assertEquals("Denis Villeneuve", local.getJSONArray("entities").getJSONObject(0).getString("name"))
+        await("remote merged behind") { searchRail(engine.homes.last())?.getJSONArray("items")?.length() == 3 }
+        val merged = searchRail(engine.homes.last())!!
+        val ids = (0 until merged.getJSONArray("items").length()).map { merged.getJSONArray("items").getJSONObject(it).getString("id") }
+        assertEquals(listOf("movie:329865", "movie:438631", "movie:2"), ids)
+        assertTrue(merged.has("entities"))
+    }
+
+    @Test
+    fun connectionCommandsFetchTheStripBothWallAnswersAndPersistLightsOut() {
+        command("""{"cmd":"load_connections","media_id":"movie:693134"}""")
+        await("strip") { engine.connections.isNotEmpty() }
+        val strip = engine.connections.last()
+        assertEquals("movie:693134", strip.getString("media_id"))
+        assertEquals("Hans Zimmer", strip.getJSONArray("connections").getJSONObject(1).getString("name"))
+
+        command("""{"cmd":"open_connection","kind":"person","id":"tmdb:person:947","role":"scored_by","name":"Hans Zimmer"}""")
+        await("local then enriched wall") { engine.walls.size >= 2 }
+        assertFalse(engine.walls[0].getBoolean("enriched"))
+        assertTrue(engine.walls[1].getBoolean("enriched"))
+        val wallRequests = requests.map { it.first }.filter { it.contains("/api/v1/connections/") }
+        assertTrue(wallRequests.first().contains("local=1"))
+        assertTrue(wallRequests.first().contains("role=scored_by"))
+
+        command("""{"cmd":"set_lights_out","mins":1440}""")
+        await("lights out hydrated") { engine.settingsJsons.lastOrNull()?.optInt("lights_out_mins") == 1440 }
+    }
 
     @Test
     fun republishingAfterALostContextDoesNotPutSearchInFront() {

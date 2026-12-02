@@ -21,6 +21,7 @@ pub const COLOR_PEWTER = rgba(142, 135, 125, 255); // #8E877D
 pub const COLOR_DIVIDER = rgba(242, 239, 234, 36); // 0.14
 pub const COLOR_ACCENT = rgba(233, 218, 187, 255); // #E9DABB quiet champagne
 pub const COLOR_ON_ACCENT = rgba(18, 16, 14, 255);
+pub const COLOR_OBSIDIAN = rgba(10, 9, 8, 255); // #0A0908 Mineral Obsidian (canvas; rings on bright art)
 // Functional state tokens (§3.3: muted, >= 4.5:1 on obsidian/espresso, single-job each)
 pub const COLOR_ONLINE = rgba(154, 200, 162, 255); // #9AC8A2 sage (online / connected)
 pub const COLOR_WARN = rgba(230, 193, 132, 255); // #E6C184 warm amber (warning / armed reset)

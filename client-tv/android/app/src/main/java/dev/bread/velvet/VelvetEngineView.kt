@@ -111,6 +111,12 @@ interface EngineLink {
 
     fun setHistoryActionJson(json: String) = Unit
 
+    /** `{"media_id":...,"connections":[...]}` for the open Detail's Connection Strip. */
+    fun setConnectionsJson(json: String) = Unit
+
+    /** One Connection Wall answer (local first, then enriched). */
+    fun setConnectionWallJson(json: String) = Unit
+
     /** A trailer the engine asked for is over, and it was not the engine that stopped it. */
     fun notifyTrailerStopped()
 
@@ -358,6 +364,18 @@ class VelvetEngineView(
     /** Queued, not sticky: one-shot history action results must not replay on surface recreate. */
     override fun setHistoryActionJson(json: String) {
         ops.add { VelvetNativeBridge.nativeSetHistoryActionJson(json) }
+        scheduleRender()
+    }
+
+    /** Queued: a strip answer belongs to the Detail that asked for it, never a later one. */
+    override fun setConnectionsJson(json: String) {
+        ops.add { VelvetNativeBridge.nativeSetConnectionsJson(json) }
+        scheduleRender()
+    }
+
+    /** Queued: the engine drops answers for any wall it is no longer showing. */
+    override fun setConnectionWallJson(json: String) {
+        ops.add { VelvetNativeBridge.nativeSetConnectionWallJson(json) }
         scheduleRender()
     }
 

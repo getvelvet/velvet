@@ -147,11 +147,14 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
         )
         .route("/api/v1/search", get(search))
+        .route("/api/v1/recall", get(recall))
+        .route("/api/v1/connections/{kind}/{id}", get(connection_wall))
         .route(
             "/api/v1/throw/resolve",
             post(crate::throw::resolve_route).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/api/v1/media/{id}", get(media_detail))
+        .route("/api/v1/media/{id}/connections", get(media_connections))
         .route("/api/v1/streams/resolve", post(resolve_stream))
         .route("/api/v1/streams/play", post(play_stream))
         .route("/api/v1/streams/release", post(release_stream))
@@ -579,20 +582,113 @@ async fn home(
 #[derive(Debug, Deserialize)]
 struct FeedPageParams {
     page: Option<u32>,
+    /// The TV a Phone Remote browses for (a TV bearer always wins).
+    device: Option<String>,
 }
 
 async fn feed_page(
     State(state): State<Arc<BrainState>>,
+    access: Option<Extension<ClientAccess>>,
     AxumPath(feed): AxumPath<String>,
     Query(params): Query<FeedPageParams>,
 ) -> Result<Json<velvet_proto::FeedPageResponse>, ApiError> {
     if crate::series::is_unknown_shelf_feed(&feed) {
         return Err(api_error(StatusCode::BAD_REQUEST, "unknown studio or network shelf"));
     }
-    crate::series::fetch_feed_page(&state, &feed, params.page.unwrap_or(1))
+    let mut page = crate::series::fetch_feed_page(&state, &feed, params.page.unwrap_or(1))
         .await
-        .map(Json)
-        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))
+        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
+    // "4K ready" is per TV and never cached with the page.
+    if crate::tonight::is_tonight_feed(&feed) {
+        let device = requesting_device(access.as_deref(), params.device.as_deref());
+        state.prints.apply(device.as_deref(), &mut page.items);
+    }
+    Ok(Json(page))
+}
+
+#[derive(Debug, Deserialize)]
+struct RecallParams {
+    q: String,
+    device: Option<String>,
+}
+
+/// Sub-50 ms local-first recall: works and Entity Hops from the local graph,
+/// never a provider call. Clients render this first, then merge `/search`.
+async fn recall(
+    State(state): State<Arc<BrainState>>,
+    access: Option<Extension<ClientAccess>>,
+    Query(params): Query<RecallParams>,
+) -> Response {
+    if params.q.len() > 256 {
+        return api_error(StatusCode::BAD_REQUEST, "query too long").into_response();
+    }
+    let device = requesting_device(access.as_deref(), params.device.as_deref());
+    let body = crate::connections::recall(&state, &params.q, device.as_deref()).await;
+    ([(header::CACHE_CONTROL, "private, no-store")], Json(body)).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ConnectionWallParams {
+    role: Option<String>,
+    /// `1` answers from the local graph only (instant first paint).
+    local: Option<u8>,
+    device: Option<String>,
+}
+
+/// A full-screen Connection Wall: `kind` is `person`, `studio` or
+/// `collection`; `id` a provider-scoped node id (`tmdb:person:137427`).
+async fn connection_wall(
+    State(state): State<Arc<BrainState>>,
+    access: Option<Extension<ClientAccess>>,
+    AxumPath((kind, id)): AxumPath<(String, String)>,
+    Query(params): Query<ConnectionWallParams>,
+) -> Result<Response, ApiError> {
+    let kind = velvet_proto::EdgeNodeKind::parse(&kind)
+        .filter(|k| *k != velvet_proto::EdgeNodeKind::Work)
+        .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "kind must be person, studio or collection"))?;
+    if id.trim().is_empty() || id.len() > 256 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid connection id"));
+    }
+    let role = match params.role.as_deref().filter(|r| !r.is_empty()) {
+        Some(raw) => Some(
+            velvet_proto::ConnectionRole::parse(raw)
+                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "unknown connection role"))?,
+        ),
+        None => None,
+    };
+    // Kind, id prefix and role must name one node before any provider is asked
+    // or graph metadata is written (`person` + `tmdb:company:1` never dispatches).
+    if !crate::connections::wall_node_agrees(kind, &id, role) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "connection id does not match its kind and role",
+        ));
+    }
+    let device = requesting_device(access.as_deref(), params.device.as_deref());
+    let wall = crate::connections::connection_wall(
+        &state,
+        kind,
+        &id,
+        role,
+        params.local == Some(1),
+        device.as_deref(),
+    )
+    .await
+    .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
+    .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "connection not found"))?;
+    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(wall)).into_response())
+}
+
+/// The Detail Connection Strip for one title (hydrating a cold graph for a
+/// few seconds at most).
+async fn media_connections(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Vec<velvet_proto::WorkConnection>>, ApiError> {
+    if id.trim().is_empty() || id.len() > 256 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid media id"));
+    }
+    Ok(Json(crate::connections::media_connections(&state, &id).await))
 }
 
 async fn anime_discovery(
@@ -859,13 +955,18 @@ async fn media_detail(
     if let Ok(Some(progress)) = state.db.latest_media_progress(&item.id, item.kind).await {
         item.progress = Some(progress);
     }
+    crate::connections::attach_known_connections(&state, &mut item).await;
     Ok(Json(item))
 }
 
 async fn resolve_stream(
     State(state): State<Arc<BrainState>>,
-    Json(request): Json<StreamResolveRequest>,
+    access: Option<Extension<ClientAccess>>,
+    Json(mut request): Json<StreamResolveRequest>,
 ) -> Result<Json<velvet_proto::StreamResolveResponse>, ApiError> {
+    // A device-bound TV bearer always speaks for its own TV: a forged `device_id`
+    // never reaches another TV's print ledger, caps or trace.
+    request.device_id = requesting_device(access.as_deref(), request.device_id.as_deref());
     state
         .resolve_streams(request)
         .await
@@ -4426,6 +4527,85 @@ mod tests {
             "debrid resolve failed: realdebrid: real-debrid: torrent is not cached, HTTP 429 too many requests"
         ));
         assert!(is_rate_limited("HTTP 429 Too Many Requests"));
+    }
+
+    #[tokio::test]
+    async fn an_enrolled_tv_resolves_only_for_itself() {
+        let (base, state, dir) = test_server_with(|c| c.require_auth = true).await;
+        let client = reqwest::Client::new();
+        let tv_code = crate::identity::load_tv_pair_code(&dir).unwrap();
+        let enrolled: serde_json::Value = client
+            .post(format!("{base}/api/v1/pairing/exchange"))
+            .json(&json!({"code": tv_code, "role": "tv", "device_id": "tv-1"}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let tv_token = enrolled["token"].as_str().unwrap();
+        let arrival = MediaItem {
+            id: "movie:329865".into(),
+            ids: velvet_proto::ExternalIds { tmdb: Some(329865), imdb: None, trakt: None },
+            kind: velvet_proto::MediaKind::Movie,
+            title: "Arrival".into(),
+            year: Some(2016),
+            premiered: None,
+            overview: String::new(),
+            rating: None,
+            rating_source: None,
+            mdblist_score: None,
+            runtime_mins: None,
+            certification: None,
+            director: None,
+            genres: Vec::new(),
+            poster_path: None,
+            landscape_path: None,
+            backdrop_path: None,
+            clearlogo_path: None,
+            trailer_youtube_key: None,
+            original_language: None,
+            palette: velvet_proto::AdaptivePalette::default(),
+            progress: None,
+            up_next: None,
+            work_id: None,
+            airing: None,
+            poster_has_title: true,
+            backdrop_is_composed: false,
+            connections: Vec::new(),
+            run: None,
+            print_ready: None,
+        };
+        state.db.upsert_catalog_item(&arrival).await.unwrap();
+        // Another TV's verified print, which a forged `device_id` must never touch.
+        let earlier = std::time::Instant::now();
+        state.prints.record("tv-2", "movie:329865", true, earlier);
+        state.prints.record("tv-1", "movie:329865", true, earlier);
+        let res = client
+            .post(format!("{base}/api/v1/streams/resolve"))
+            .bearer_auth(tv_token)
+            .json(&json!({
+                "media_id": "movie:329865", "ids": {"tmdb": null, "imdb": null, "trakt": null},
+                "kind": "movie", "title": "Arrival", "year": 2016, "season": null, "episode": null,
+                "device_id": "tv-2"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(res.status().is_success(), "{}", res.status());
+        let trace = state.resolve_traces().pop().unwrap();
+        assert_eq!(trace.device_id.as_deref(), Some("tv-1"), "the bearer's TV, not the claimed one");
+        assert!(
+            state.prints.is_ready("tv-2", "movie:329865"),
+            "the forged device keeps its own verdict"
+        );
+        assert!(
+            !state.prints.is_ready("tv-1", "movie:329865"),
+            "the enrolled TV's own resolve found no verified print and cleared its badge"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

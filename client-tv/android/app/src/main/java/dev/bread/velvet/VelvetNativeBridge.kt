@@ -249,6 +249,12 @@ object VelvetNativeBridge {
     /** Watch history mutation result (remove/restore/external_remove) JSON for the engine. */
     external fun nativeSetHistoryActionJson(json: String)
 
+    /** `{"media_id":...,"connections":[...]}` for the open Detail's Connection Strip. */
+    external fun nativeSetConnectionsJson(json: String)
+
+    /** One `GET /api/v1/connections/{kind}/{id}` answer (local first, then enriched). */
+    external fun nativeSetConnectionWallJson(json: String)
+
     /** Pending [NavSound.code] cue to play for this frame (`0` when silent). */
     external fun nativePollNavSound(): Int
 

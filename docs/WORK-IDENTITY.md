@@ -100,6 +100,25 @@ Titles are bounded at 1,024 bytes when written: on create, or when an update cha
 
 A partial merged receipt reports its whole unit range in `ResumePoint`.
 
+## Crew & collection graph and local recall (Wave 3A)
+
+The graph only holds what the household touches. Opening a title's Detail (or a Tonight lens row) hydrates *that* title's director or creator, composer, cinematographer, studio or network, and collection, plus the provider's title count for each, then stops. Nothing walks outward from there. A title's graph is re-read at most every 14 days; a cold Detail waits at most 4 s for it before answering. Brain side: [`velvet-brain/src/connections.rs`](../crates/velvet-brain/src/connections.rs). Read side: [`velvet-db/src/works/graph.rs`](../crates/velvet-db/src/works/graph.rs). Wire types: [`velvet-proto/src/connections.rs`](../crates/velvet-proto/src/connections.rs).
+
+| Table | Holds |
+| :--- | :--- |
+| `entity_names` | Display name, folded `norm_name` and provider title count for every credit node (`person`, `studio`, `collection`), written in the same transaction as the edge that introduced it. |
+| `entity_name_tokens` | Prefix-searchable name tokens, so "deakins" or "evan call" is one index range scan. |
+
+**Connections on a title.** `select_connections` keeps one node per fixed slot, in this order: director or creator, composer, studio, collection. Cinematographers never take a slot. Nodes with fewer than two titles are dropped, and a title gets at most four. Detail payloads carry the result as `connections` (omitted when empty), and `GET /api/v1/media/{id}/connections` returns the same list as a bare JSON array.
+
+**Connection Walls.** `GET /api/v1/connections/{kind}/{id}?role=&local=1&device=`, where `kind` is `person`, `studio` or `collection`. Kind, id and role must name one node or the brain answers `400` before asking any provider: `person` takes `tmdb:person:<n>` or `anilist:staff:<n>` (`al:staff:<n>`) with a person role, `studio` takes `tmdb:company:<n>`, `tmdb:network:<n>` or `anilist:studio:<n>` (`al:studio:<n>`) with `produced_by`, and `collection` takes `tmdb:collection:<n>` with `in_collection`. With `local=1` it answers from the local graph only (the instant first paint). Without it, one cached provider call (a filmography, a collection, a company's newest page) enriches the wall, waiting at most 5 s before answering locally with `enriched: false`. People come back newest first, collections in release order, with a ready summary (`11 films · 4 watched`).
+
+**Recall.** `GET /api/v1/recall?q=` is the sub-50 ms local-first tier: title tokens, entity names, works reached through a matched entity, and spoiler-safe tags, every probe an index range scan and never a provider call. It returns up to 12 `works` plus Entity Hops (`Director · Denis Villeneuve — 6 titles`, `Studio · A24`) and `elapsed_us`. TV and Phone Remote paint it first, then merge `/api/v1/search` without moving a painted row.
+
+**"4K ready".** `print_ready` is set only when this TV's last resolve of that film picked a cached, unvetoed winner whose stored `release_facts` row measured a 2160p picture. A `2160p` file name beside container or audio facts is not enough. The ledger is in memory and per device: a restart forgets, and a later resolve without one clears it. Each verdict is bound to the TV's own enrolled id (a TV bearer can't write for another TV) and to the film actually scraped (`movie:<tmdb>` or a native `work:<id>` whose client-named TMDb, IMDb and work ids all agree), and stamped with when its resolve started, so a slow older resolve never undoes a newer one.
+
+**Tonight pages** are cached for six hours, except a page whose detail lookups failed upstream and came out empty or under-filled: that one is served as-is and rebuilt on the next request.
+
 ## Connection safety
 
 `VelvetDb::lock_conn` repairs whatever a cancelled request future left on the shared connection:

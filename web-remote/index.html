@@ -185,6 +185,7 @@
       <div class="chips shelf-chips" id="shelf-chips" role="radiogroup" aria-label="Shelf picks" hidden></div>
       <p class="search-status browse-status" id="browse-status" role="status"></p>
       <button type="button" class="text-button" id="browse-retry" hidden>Try again</button>
+      <button type="button" class="text-button" id="browse-alt" hidden>Show Under 95 Minutes</button>
       <ul class="poster-grid" id="browse-grid" aria-label="Titles"></ul>
       <button type="button" class="btn-secondary browse-more" id="browse-more" hidden>More titles</button>
     </section>
@@ -218,6 +219,7 @@
     </div>
     <div class="sheet-body">
       <section class="throw-card" id="throw-card" aria-label="Link" aria-live="polite" hidden></section>
+      <ul class="hops" id="search-hops" aria-label="People, studios and collections" hidden></ul>
       <p class="search-status" id="search-status" role="status">Type a title, or paste an IMDb, TMDb, Letterboxd, AniList or MyAnimeList link.</p>
       <button type="button" class="text-button" id="search-retry" hidden>Try again</button>
       <button type="button" class="text-button" id="show-on-tv" hidden>Show these results on the TV</button>
@@ -244,6 +246,7 @@
         <svg class="icon"><use href="#i-play"/></svg><span class="btn-label btn-play-label" id="title-play-label">Play on TV</span>
       </button>
       <p class="title-hint no-tv-hint" id="title-play-hint" hidden></p>
+      <div class="conn-chips" id="title-connections" role="group" aria-label="Connections" hidden></div>
 
       <section class="episodes" id="title-episodes" aria-labelledby="episodes-heading" hidden>
         <h3 class="rail-heading" id="episodes-heading">Episodes</h3>
@@ -263,6 +266,23 @@
         <button type="button" class="text-button" id="prints-retry" hidden>Try again</button>
         <ul class="print-list" id="print-list"></ul>
       </details>
+    </div>
+  </dialog>
+
+  <dialog class="sheet connection-sheet" id="connection-sheet" aria-labelledby="connection-heading">
+    <div class="sheet-head connection-head">
+      <div class="sheet-title-wrap">
+        <p class="eyebrow" id="connection-role"></p>
+        <h2 id="connection-heading"></h2>
+      </div>
+      <button type="button" class="icon-button" data-close aria-label="Close connections"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="sheet-body connection-body">
+      <div class="conn-chips connection-siblings" id="connection-siblings" role="group" aria-label="Also on this title" hidden></div>
+      <p class="connection-summary" id="connection-summary" role="status"></p>
+      <p class="title-hint no-tv-hint" hidden></p>
+      <button type="button" class="text-button" id="connection-retry" hidden>Try again</button>
+      <ul class="poster-grid" id="connection-grid" aria-label="Titles"></ul>
     </div>
   </dialog>
 

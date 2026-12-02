@@ -30,6 +30,7 @@
 //! In-memory state ([`WorkIndex`]) only changes after a confirmed COMMIT.
 
 mod api;
+mod graph;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -51,6 +52,8 @@ use super::{
     DbCache, VelvetDb, canonical_history_key, commit_or_rollback, item_is_anime, nullable_text,
     parse_timestamp, read, write,
 };
+pub use graph::{ConnectionMembers, MAX_RECALL_HOPS, RecallHits, RecallVia, RecallWork};
+pub(crate) use graph::tx_upsert_entity_name;
 use text::title_tokens;
 pub(crate) use text::{normalize_title, sort_title_for};
 
@@ -313,6 +316,7 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     )
     .await
     .context("failed to seed the work id sequence")?;
+    graph::migrate(conn).await?;
     Ok(())
 }
 
@@ -2357,6 +2361,8 @@ fn edge_endpoints(kind: EdgeKind) -> (&'static [EdgeNodeKind], &'static [EdgeNod
         | EdgeKind::SummaryOf
         | EdgeKind::CompilationOf => (WORK, WORK),
         EdgeKind::DirectedBy
+        | EdgeKind::CreatedBy
+        | EdgeKind::ShotBy
         | EdgeKind::WrittenBy
         | EdgeKind::ScoredBy
         | EdgeKind::ProducedBy

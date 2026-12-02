@@ -2089,6 +2089,98 @@ button {
   .poster-grid { grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); }
 }
 
+/* ---------- Connections: the phone's strip, hops and sheet (Wave 3A) ---------- */
+/* Role in Pewter micro-caps over the name in Newsreader: Stone at rest, Ivory when pressed. */
+.conn-chips {
+  flex: none; /* a scrolling row inside a flex column must never shrink */
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  margin: 0 -16px;
+  padding: 2px 16px;
+  scroll-padding-inline: 16px;
+}
+.conn-chips::-webkit-scrollbar { display: none; }
+.conn-chip {
+  flex: none;
+  max-width: 72%;
+  min-height: 56px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
+  padding: 8px 14px 9px;
+  border-radius: 14px;
+  border: 1px solid var(--divider);
+  background: var(--canvas);
+  text-align: left;
+  transition: transform var(--press) var(--ease-out), border-color var(--press);
+}
+.conn-role {
+  color: var(--control-border);
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.2;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.conn-name {
+  color: var(--muted);
+  font: 400 17px/1.2 var(--font-display);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: color var(--press);
+}
+.conn-chip:active { transform: scale(0.97); border-color: var(--accent); }
+.conn-chip:active .conn-name, .conn-chip:focus-visible .conn-name { color: var(--text); }
+.conn-chip:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+
+.hops { flex: none; display: flex; flex-direction: column; gap: 8px; margin: 4px 0 6px; }
+.hop-open {
+  width: 100%;
+  min-height: 56px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--divider);
+  background: var(--canvas);
+  text-align: left;
+}
+.hop-open:active { border-color: var(--accent); }
+.hop-open:active .hop-name { color: var(--text); }
+.hop-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+.hop-name { color: var(--muted); font: 400 18px/1.2 var(--font-display); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hop-count { flex: none; color: var(--control-border); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+
+.connection-sheet { height: calc(100dvh - env(safe-area-inset-top, 0px) - 12px); max-height: none; background: var(--canvas); }
+.connection-head { align-items: flex-start; padding-top: 18px; }
+.connection-head .eyebrow { margin-bottom: 4px; }
+.connection-head h2 { font: 500 30px/1.1 var(--font-display); overflow-wrap: anywhere; }
+.connection-body { display: flex; flex-direction: column; gap: 12px; }
+.connection-body[data-swap="true"] { animation: fade-in var(--glide) var(--ease-out); }
+.connection-summary { color: var(--muted); font-size: 14px; font-variant-numeric: tabular-nums; }
+.connection-summary:empty { display: none; }
+.connection-sheet .no-tv-hint { margin-top: 0; }
+.grid-item[data-origin="true"] .tile-art { box-shadow: 0 0 0 1px rgb(233 218 187 / 0.4) inset; }
+.origin-dot {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px rgb(10 9 8 / 0.6);
+}
+/* Tonight shelves: one muted reason line, never two. */
+.tile-reason { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition-duration: 1ms !important; }
   .sheet[open] { animation: fade-in 80ms linear !important; }
@@ -2096,7 +2188,7 @@ button {
   .now-next:active, .search-open:active, .key:active, .play-on-tv:active, .ok.pressing,
   .btn-primary:active, .btn-secondary:active, .btn-ghost:active,
   .setup-banner-cta:active, .audio-option:active, .modebar [role="tab"]:active, .chip:active,
-  .tile:active, .btn-play:active, .print-play:active { transform: none; }
+  .tile:active, .btn-play:active, .print-play:active, .conn-chip:active { transform: none; }
   .throw-card { animation: none !important; }
 }
 @keyframes fade-in { from { opacity: 0; } }

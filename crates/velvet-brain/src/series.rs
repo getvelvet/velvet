@@ -202,7 +202,10 @@ fn feed_page_ttl_secs(feed: &str) -> u64 {
 
 fn build_discovery_catalog() -> DiscoveryCatalog {
     let cats = vec![
-        // Movies — Curated Lists
+        // Movies — Curated Lists. Tonight's time lenses lead (Wave 3A); the
+        // TV relabels "Ends Before" from its own Lights out setting.
+        cat("tonight:ends_before:movies", "Ends Before 11 PM", "list", "movies"),
+        cat("tonight:under95:movies", "Under 95 Minutes", "list", "movies"),
         cat("trending_movies", "Trending Now", "list", "movies"),
         cat("popular_movies", "Popular Movies", "list", "movies"),
         cat("boxoffice_movies", "Box Office Top 10", "list", "movies"),
@@ -242,7 +245,8 @@ fn build_discovery_catalog() -> DiscoveryCatalog {
         cat("studio:movie:5|34", "Sony Pictures", "studio", "movies"),
         cat("studio:movie:420", "Marvel Studios", "studio", "movies"),
         cat("studio:movie:1", "Lucasfilm", "studio", "movies"),
-        // TV Shows — Curated Lists
+        // TV Shows — Curated Lists (Tonight's miniseries lens leads).
+        cat("tonight:miniseries:tv", "One-Weekend Miniseries", "list", "tv"),
         cat("trending_tv", "Trending Shows", "list", "tv"),
         cat("popular_tv", "Popular Shows", "list", "tv"),
         cat("top_rated_tv", "Top Rated Shows", "list", "tv"),
@@ -321,6 +325,9 @@ pub async fn fetch_feed_page(
     let page = page.max(1);
     if feed.starts_with("lens:") {
         return crate::anime::fetch_lens_feed(state, feed, page).await;
+    }
+    if crate::tonight::is_tonight_feed(feed) {
+        return crate::tonight::fetch_tonight_feed(state, feed, page).await;
     }
     if is_unknown_shelf_feed(feed) {
         bail!("unknown studio or network shelf");
@@ -1548,7 +1555,7 @@ fn season_ttl_at(raw: &str, today: chrono::NaiveDate) -> u64 {
 
 /// TMDb JSON cached in `brain_kv` with a payload-dependent TTL. Serves the
 /// stale copy when TMDb is unreachable or errors.
-async fn fetch_tmdb_cached(
+pub(crate) async fn fetch_tmdb_cached(
     state: &BrainState,
     kv_key: &str,
     path: &str,
@@ -2295,6 +2302,9 @@ mod tests {
             airing: None,
             poster_has_title: true,
             backdrop_is_composed: false,
+            connections: Vec::new(),
+            run: None,
+            print_ready: None,
         };
         let page = CachedFeedPage {
             has_more: true,
@@ -2351,6 +2361,9 @@ mod tests {
             airing: None,
             poster_has_title: true,
             backdrop_is_composed: false,
+            connections: Vec::new(),
+            run: None,
+            print_ready: None,
         };
         let out = dedupe_by_id(vec![make("movie:1"), make("movie:2"), make("movie:1")]);
         let ids: Vec<&str> = out.iter().map(|i| i.id.as_str()).collect();
@@ -2399,6 +2412,9 @@ mod tests {
                 airing: None,
                 poster_has_title: true,
                 backdrop_is_composed: false,
+                connections: Vec::new(),
+                run: None,
+                print_ready: None,
             }],
         };
         state
