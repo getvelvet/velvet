@@ -40,6 +40,42 @@ fn at(minute: i64) -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 10, 1, 12, 0, 0).unwrap() + Duration::minutes(minute)
 }
 
+#[tokio::test]
+async fn rating_migration_preserves_the_timestamp_and_rejects_a_delayed_score() {
+    let (db, path) = open("ratings-withdrawal").await;
+    let work = db.create_work(&WorkRecord::new(EntityKind::Movie, WorkDomain::Movie, "Film")).await.unwrap();
+    {
+        let conn = db.lock_conn().await.unwrap();
+        conn.execute_batch(
+            "DROP TABLE work_ratings;
+             CREATE TABLE work_ratings (
+                 work_id INTEGER NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
+                 source TEXT NOT NULL, score_100 INTEGER NOT NULL, votes INTEGER,
+                 observed_at TEXT NOT NULL, PRIMARY KEY (work_id, source)
+             );",
+        ).await.unwrap();
+        write_work_rating(&conn, work, "anilist", Some(86), &at(1).to_rfc3339()).await.unwrap();
+    }
+    drop(db);
+    let db = VelvetDb::open(&path).await.unwrap();
+    assert_eq!(db.work_rating(work, "anilist").await.unwrap(), Some(86));
+    {
+        let conn = db.lock_conn().await.unwrap();
+        write_work_rating(&conn, work, "anilist", None, &at(3).to_rfc3339()).await.unwrap();
+        write_work_rating(&conn, work, "anilist", Some(90), &at(2).to_rfc3339()).await.unwrap();
+        let mut rows = conn.query(
+            "SELECT score_100, observed_at FROM work_ratings WHERE work_id = ?1 AND source = 'anilist'",
+            (work,),
+        ).await.unwrap();
+        let row = rows.next().await.unwrap().unwrap();
+        assert!(matches!(row.get_value(0).unwrap(), TursoValue::Null));
+        assert_eq!(row.get::<String>(1).unwrap(), at(3).to_rfc3339());
+    }
+    assert_eq!(db.work_rating(work, "anilist").await.unwrap(), None);
+    drop(db);
+    cleanup(&path);
+}
+
 fn ep(
     media_id: &str,
     kind: MediaKind,

@@ -582,6 +582,10 @@ fn parseSeasons(allocator: std.mem.Allocator, val: ?std.json.Value) ![]types.Sea
             .episode_count = if (getU64(o, "episode_count")) |n| @intCast(@min(n, 65535)) else 0,
             .watched_count = if (getU64(o, "watched_count")) |n| @intCast(@min(n, 65535)) else 0,
             .in_progress_episode = if (getU64(o, "in_progress_episode")) |n| @intCast(@min(n, 65535)) else null,
+            .rating = if (getF64(o, "rating")) |score|
+                if (score > 0 and score <= 10) @floatCast(score) else null
+            else
+                null,
         };
         errdefer s.deinit(allocator);
         s.overview = try allocator.dupe(u8, getStrRaw(o, "overview"));

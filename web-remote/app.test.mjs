@@ -627,3 +627,45 @@ test("Choose print for a spine film resolves the film itself, never the parent s
   const noYear = plain(api.streamResolveBody(parent, { ...target, year: null }, parentItem, null));
   assert.equal(noYear.year, null);
 });
+
+test("playback failures show TorBox's limit on the phone for the selected TV", async () => {
+  const remote = loadRemoteHelpers();
+  const { api } = remote;
+  await api.connect();
+  const { device } = skipFixture();
+  reportPlayback(remote, device, null);
+  remote.socket.receive({ type: "playback_failed", device_id: "another-tv", code: "TORBOX_MONTHLY_LIMIT" });
+  const toast = remote.elementById("toast");
+  assert.equal(toast.textContent, "");
+  remote.socket.receive({ type: "playback_failed", device_id: device.device_id, code: "TORBOX_MONTHLY_LIMIT" });
+  assert.equal(toast.textContent, "TorBox has reached its monthly download limit.");
+  assert.equal(api.codedPlaybackMessage({ codedMessage: "Wait for the provider." }), "Wait for the provider.");
+  assert.equal(api.codedPlaybackMessage(new Error("HTTP 502")), null);
+});
+
+test("phone title detail appends trusted provenance and clears withheld scores", () => {
+  const { api } = loadRemoteHelpers();
+  const title = api.titleFromItem({ id: "al:1", kind: "anime", rating: 8.6, rating_source: "anilist" });
+  assert.equal(api.titleScore(title), "★\u00A08.6");
+  assert.equal(api.titleScore(title, true), "★\u00A08.6\u00A0·\u00A0AniList");
+  const withheld = api.mergeTitle(title, { id: "al:1", kind: "anime", rating_source: "anilist" });
+  assert.equal(api.titleScore(withheld, true), null);
+  const tmdb = api.titleFromItem({ id: "movie:1", rating: 8.7, rating_source: "tmdb" });
+  assert.equal(api.titleScore(tmdb, true), "★\u00A08.7\u00A0·\u00A0TMDb");
+  const unknown = api.titleFromItem({ id: "movie:1", rating: 8.7, rating_source: "custom" });
+  assert.equal(api.titleScore(unknown, true), "★\u00A08.7");
+});
+
+test("TorBox monthly limit has a clear message and preserves the recovery hint", async () => {
+  const { api } = loadRemoteHelpers({
+    fetchImpl: async () => ({
+      ok: false, status: 429,
+      json: async () => ({ code: "TORBOX_MONTHLY_LIMIT", error: "MONTHLY_LIMIT", hint: "Try another source or wait for your TorBox allowance to reset." }),
+    }),
+  });
+  await assert.rejects(api.getJson("/api/v1/streams/play"), (err) => {
+    assert.equal(err.message, "TorBox has reached its monthly download limit.");
+    assert.equal(err.hint, "Try another source or wait for your TorBox allowance to reset.");
+    return true;
+  });
+});

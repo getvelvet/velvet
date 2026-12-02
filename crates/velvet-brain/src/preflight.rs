@@ -1130,6 +1130,7 @@ pub struct PreflightService {
     prober: Prober,
     pub budget: budget::DebridBudgetPool,
     pub memo: oracle::ResolveMemo,
+    pub(crate) debrid_routes: crate::debrid_play::DebridRoutes,
     /// Hashes already in the user's debrid clouds (never cache truth).
     pub accounts: Arc<accounts::AccountSnapshots>,
     attempts: Mutex<Bounded<String, PlaybackAttempt>>,
@@ -1155,6 +1156,7 @@ impl PreflightService {
             prober,
             budget: budget::DebridBudgetPool::default(),
             memo: oracle::ResolveMemo::default(),
+            debrid_routes: crate::debrid_play::DebridRoutes::default(),
             accounts: Arc::default(),
             attempts: Mutex::new(Bounded::new(ATTEMPT_CAPACITY)),
             by_filename: Mutex::new(Bounded::new(FILENAME_CAPACITY)),

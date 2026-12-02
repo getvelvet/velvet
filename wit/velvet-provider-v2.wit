@@ -502,7 +502,7 @@ interface debrid-provider {
 
     /// `file-idx` is ALWAYS the 0-based position in the torrent (Stremio
     /// `fileIdx`, Velvet `release_facts.file_idx`), and `none` when the
-    /// provider cannot establish torrent order (Premiumize).
+    /// provider cannot establish torrent order (e.g. Premiumize or TorBox).
     /// `provider-file-id` is the provider's own opaque id for the file
     /// (Real-Debrid: its 1-based file id; Premiumize: the in-torrent path).
     record inventory-file {
@@ -528,11 +528,10 @@ interface debrid-provider {
         file-idx-hint: option<u32>,
     }
 
-    /// One exact file. At least one of `file-idx` / `provider-file-id` is
-    /// set; the selected file must match every field that is set. A provider
-    /// whose file ids are scoped to one torrent record (Real-Debrid) also
-    /// needs `file-path`, the stable in-torrent identity, and fails closed
-    /// without it, since `resolve` may select on a new record.
+    /// One exact file, identified by an index, a provider file id, or both
+    /// path and byte length. The selected file must match every supplied
+    /// field. Providers whose ids are local to an account record also
+    /// require the stable in-torrent path to resolve an exact file.
     record exact-file {
         file-idx: option<u32>,
         provider-file-id: option<string>,

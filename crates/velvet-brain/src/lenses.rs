@@ -197,6 +197,7 @@ mod tests {
             next_airing_episode: None,
             original_language: None,
             overview: None,
+            rating: None,
             genres: vec!["Drama".into()],
             tags: vec![],
             poster_url: None,

@@ -250,7 +250,6 @@ const CREDENTIAL_ROUTES: &[(&str, &[MethodRoutes])] = &[
             ("DELETE", &["/rest/1.0/torrents/delete/"]),
         ],
     ),
-    ("torbox", &[("GET", &["/v1/api/"]), ("POST", &["/v1/api/"])]),
     ("alldebrid", &[("GET", &["/v4/"]), ("POST", &["/v4/"])]),
 ];
 
@@ -524,6 +523,11 @@ pub(crate) enum QueryValue {
     Count(u32),
     /// An info hash (40 hex or 32 base32), at most `max` repeats of the key.
     Hash { max: usize },
+    HashList,
+    Decimal(u64),
+    Bool,
+    Literal(&'static str),
+    Ip,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -540,6 +544,31 @@ const fn route(methods: &'static [&'static str], path: RouteMatch) -> Route {
 const GET: &[&str] = &["GET", "HEAD"];
 const GET_POST: &[&str] = &["GET", "HEAD", "POST"];
 const POST: &[&str] = &["POST"];
+
+pub(crate) const TORBOX_LINK: &str = "/v1/api/torrents/requestdl";
+pub(crate) const TORBOX_CREATE: &str = "/v1/api/torrents/createtorrent";
+pub(crate) const TORBOX_CONTROL: &str = "/v1/api/torrents/controltorrent";
+const TORBOX_CHECK: Route = Route {
+    methods: &["GET"],
+    path: RouteMatch::Exact("/v1/api/torrents/checkcached"),
+    query: Query::Keys(&[
+        ("hash", QueryValue::HashList),
+        ("format", QueryValue::Literal("object")),
+        ("list_files", QueryValue::Bool),
+    ]),
+};
+const TORBOX_LIST: Route = Route {
+    methods: &["GET"],
+    path: RouteMatch::Exact("/v1/api/torrents/mylist"),
+    query: Query::Keys(&[
+        ("id", QueryValue::Decimal(u64::MAX)),
+        ("bypass_cache", QueryValue::Bool),
+        ("offset", QueryValue::Decimal(1_000_000)),
+        ("limit", QueryValue::Count(1000)),
+    ]),
+};
+const TORBOX_USER: Route =
+    Route { methods: &["GET"], path: RouteMatch::Exact("/v1/api/user/me"), query: Query::None };
 
 /// v2 credentialed routes for standard and mutating calls.
 const V2_CREDENTIAL_ROUTES: &[(&str, &[Route])] = &[
@@ -565,7 +594,27 @@ const V2_CREDENTIAL_ROUTES: &[(&str, &[Route])] = &[
             route(&["DELETE"], RouteMatch::Pattern(&[Seg::Lit("rest"), Seg::Lit("1.0"), Seg::Lit("torrents"), Seg::Lit("delete"), Seg::Id])),
         ],
     ),
-    ("torbox", &[route(GET_POST, RouteMatch::Prefix("/v1/api/"))]),
+    (
+        "torbox",
+        &[
+            TORBOX_CHECK,
+            TORBOX_LIST,
+            TORBOX_USER,
+            Route { methods: POST, path: RouteMatch::Exact(TORBOX_CREATE), query: Query::None },
+            Route { methods: POST, path: RouteMatch::Exact(TORBOX_CONTROL), query: Query::None },
+            Route {
+                methods: &["GET"],
+                path: RouteMatch::Exact(TORBOX_LINK),
+                query: Query::Keys(&[
+                    ("torrent_id", QueryValue::Decimal(u64::MAX)),
+                    ("file_id", QueryValue::Decimal(u64::MAX)),
+                    ("zip_link", QueryValue::Literal("false")),
+                    ("redirect", QueryValue::Literal("false")),
+                    ("user_ip", QueryValue::Ip),
+                ]),
+            },
+        ],
+    ),
     ("alldebrid", &[route(GET_POST, RouteMatch::Prefix("/v4/"))]),
 ];
 
@@ -610,18 +659,27 @@ const READ_ONLY_ROUTES: &[(&str, &[Route])] = &[
             query: Query::Keys(&[("items[]", QueryValue::Hash { max: 100 })]),
         }],
     ),
-    (
-        "torbox",
-        &[
-            route(GET, RouteMatch::Exact("/v1/api/torrents/checkcached")),
-            route(GET, RouteMatch::Exact("/v1/api/torrents/mylist")),
-        ],
-    ),
+    ("torbox", &[TORBOX_CHECK, TORBOX_LIST, TORBOX_USER]),
     (
         "alldebrid",
         &[route(GET, RouteMatch::Exact("/v4/magnet/status")), route(GET, RouteMatch::Exact("/v4/user"))],
     ),
 ];
+
+pub(crate) fn existing_playback_route(slot: Option<&str>, method: &str, url: &Url) -> bool {
+    match slot {
+        Some("premiumize") => method == "POST" && url.path() == "/api/transfer/directdl",
+        Some("realdebrid") => {
+            (method == "POST" && url.path() == "/rest/1.0/unrestrict/link")
+                || v2_route_allowed(READ_ONLY_ROUTES, "realdebrid", method, url).is_ok()
+        }
+        Some("torbox") => {
+            (method == "GET" && url.path() == TORBOX_LINK)
+                || v2_route_allowed(READ_ONLY_ROUTES, "torbox", method, url).is_ok()
+        }
+        _ => false,
+    }
+}
 
 /// An account record a mutating call can create, and the route that
 /// deletes one. After an upstream rate limit, the only request a call may
@@ -631,16 +689,41 @@ pub(crate) struct CreatedRecord {
     /// A successful `POST` here answers JSON whose `id_field` names the record.
     pub(crate) create_path: &'static str,
     pub(crate) id_field: &'static str,
-    /// `DELETE <delete_prefix><id>` removes it.
-    pub(crate) delete_prefix: &'static str,
+    pub(crate) delete: DeleteRecord,
 }
 
-pub(crate) const CREATED_RECORDS: &[CreatedRecord] = &[CreatedRecord {
-    slot: "realdebrid",
-    create_path: "/rest/1.0/torrents/addMagnet",
-    id_field: "id",
-    delete_prefix: "/rest/1.0/torrents/delete/",
-}];
+pub(crate) enum DeleteRecord {
+    PathPrefix(&'static str),
+    TorBoxControl,
+}
+
+pub(crate) const CREATED_RECORDS: &[CreatedRecord] = &[
+    CreatedRecord {
+        slot: "realdebrid",
+        create_path: "/rest/1.0/torrents/addMagnet",
+        id_field: "id",
+        delete: DeleteRecord::PathPrefix("/rest/1.0/torrents/delete/"),
+    },
+    CreatedRecord {
+        slot: "torbox",
+        create_path: TORBOX_CREATE,
+        id_field: "/data/torrent_id",
+        delete: DeleteRecord::TorBoxControl,
+    },
+];
+
+pub(crate) fn torbox_create_is_cache_only(headers: &[(String, String)], body: Option<&[u8]>) -> bool {
+    const BOUNDARY: &str = "velvet-torbox-cache-only";
+    const PREFIX: &str = "--velvet-torbox-cache-only\r\nContent-Disposition: form-data; name=\"magnet\"\r\n\r\nmagnet:?xt=urn:btih:";
+    const SUFFIX: &str = "\r\n--velvet-torbox-cache-only\r\nContent-Disposition: form-data; name=\"add_only_if_cached\"\r\n\r\ntrue\r\n--velvet-torbox-cache-only--\r\n";
+    let expected = format!("multipart/form-data; boundary={BOUNDARY}");
+    let mut types = headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+    types.next().is_some_and(|(_, value)| *value == expected)
+        && types.next().is_none()
+        && body.and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|s| s.strip_prefix(PREFIX)?.strip_suffix(SUFFIX))
+            .is_some_and(is_hash_segment)
+}
 
 fn is_hash_segment(seg: &str) -> bool {
     (seg.len() == 40 && seg.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -701,6 +784,18 @@ fn query_matches(rule: Query, url: &Url) -> bool {
                             && v.parse::<u32>().is_ok_and(|n| (1..=max).contains(&n))
                     }
                     QueryValue::Hash { max } => counts[pos] <= max && is_hash_segment(&v),
+                    QueryValue::HashList => {
+                        counts[pos] == 1
+                            && v.split(',').count() <= 100
+                            && v.split(',').all(is_hash_segment)
+                    }
+                    QueryValue::Decimal(max) => counts[pos] == 1
+                        && v.len() <= 20
+                        && v.bytes().all(|b| b.is_ascii_digit())
+                        && v.parse::<u64>().is_ok_and(|n| n <= max),
+                    QueryValue::Bool => counts[pos] == 1 && matches!(v.as_ref(), "true" | "false"),
+                    QueryValue::Literal(value) => counts[pos] == 1 && v == value,
+                    QueryValue::Ip => counts[pos] == 1 && v.parse::<std::net::IpAddr>().is_ok(),
                 }
             })
         }
@@ -774,6 +869,16 @@ pub(crate) fn credential_injections_v2(
                 "credential for auth slot '{slot}' cannot be protected (needs {V2_MIN_SECRET_BYTES}+ URL-safe characters)"
             ));
         }
+    }
+    if slot == "torbox" && url.path() == TORBOX_LINK {
+        // Only the host can supply the token. Refuse omitted flags because
+        // upstream defaults can change and a redirect must never be requested.
+        let keys: Vec<_> = url.query_pairs().map(|(key, _)| key.into_owned()).collect();
+        if ["torrent_id", "file_id", "zip_link", "redirect"].iter().any(|key| !keys.iter().any(|k| k == key)) {
+            return Err("TorBox requestdl requires a file and explicit non-redirect flags".into());
+        }
+        let token = secret_for_slot(slot, secrets).ok_or("TorBox credential is not configured")?;
+        return Ok(vec![Injection::Query { key: "token", value: token.to_owned() }]);
     }
     injections_for(slot, secrets)
 }
@@ -1338,6 +1443,61 @@ mod v2_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn torbox_create_body_cannot_drop_or_override_the_cache_only_flag() {
+        let headers = vec![("content-type".into(), "multipart/form-data; boundary=velvet-torbox-cache-only".into())];
+        let hash = "a".repeat(40);
+        let body = format!(concat!(
+            "--velvet-torbox-cache-only\r\nContent-Disposition: form-data; name=\"magnet\"\r\n\r\n",
+            "magnet:?xt=urn:btih:{}\r\n--velvet-torbox-cache-only\r\n",
+            "Content-Disposition: form-data; name=\"add_only_if_cached\"\r\n\r\n",
+            "true\r\n--velvet-torbox-cache-only--\r\n"
+        ), hash);
+        assert!(torbox_create_is_cache_only(&headers, Some(body.as_bytes())));
+        assert!(!torbox_create_is_cache_only(&headers, Some(body.replace("true", "false").as_bytes())));
+        assert!(!torbox_create_is_cache_only(&headers, Some(b"add_only_if_cached=true")));
+        assert!(!torbox_create_is_cache_only(&[], Some(body.as_bytes())));
+    }
+
+    #[test]
+    fn torbox_slots_accept_only_the_exact_routes_and_safe_query_values() {
+        let secrets = SecretConfig {
+            extra_slots: [("torbox".into(), "torbox-test-long-key".into())].into(),
+            ..Default::default()
+        };
+        let roles = ["debrid".to_owned()];
+        let request = |method: &str, path: &str, read_only| {
+            let url = Url::parse(&format!("https://api.torbox.app/v1/api/{path}")).unwrap();
+            credential_injections_v2("torbox", method, &url, "torbox", &roles, read_only, &secrets)
+        };
+        let hash = "0123456789abcdef0123456789abcdef01234567";
+        assert!(request("GET", &format!("torrents/checkcached?hash={hash}%2C{hash}&format=object&list_files=true"), true).is_ok());
+        assert!(request("GET", "torrents/mylist?id=42&bypass_cache=true&offset=0&limit=100", true).is_ok());
+        assert!(request("GET", "user/me", false).is_ok());
+        assert!(request("POST", "torrents/createtorrent", false).is_ok());
+        assert!(request("POST", "torrents/createtorrent", true).is_err());
+        for path in [
+            "user/me?token=forged",
+            "user/refreshtoken",
+            "torrents/mylist/anything",
+            "torrents/mylist?api_key=forged",
+            "torrents/mylist?limit=100&limit=100",
+            "torrents/mylist?offset=-1",
+            "torrents/checkcached?hash=not-a-hash&format=object",
+            "torrents/requestdl?torrent_id=42&zip_link=false&redirect=false",
+            "torrents/requestdl?torrent_id=42&file_id=0&zip_link=false&redirect=true",
+            "torrents/requestdl?torrent_id=42&file_id=0&zip_link=false&redirect=false&%74oken=forged",
+            "torrents/requestdl?torrent_id=42&file_id=0&zip_link=false&redirect=false&user_ip=hostname",
+        ] {
+            assert!(request("GET", path, false).is_err(), "{path}");
+        }
+        let link = "torrents/requestdl?torrent_id=42&file_id=0&zip_link=false&redirect=false&user_ip=198.51.100.5";
+        assert!(request("GET", link, true).is_err());
+        assert_eq!(request("GET", link, false).unwrap(), [
+            Injection::Query { key: "token", value: "torbox-test-long-key".to_owned() },
+        ]);
+    }
+
     use super::*;
 
     fn allow(hosts: &[&str]) -> Vec<String> {

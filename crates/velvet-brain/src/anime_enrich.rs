@@ -398,8 +398,47 @@ pub(crate) async fn unify_anime_cards(state: &BrainState, items: &mut [MediaItem
             }
         }
     }
+    refresh_crosswalk_ratings(state, items).await;
     clear_uncovered_legacy_work_ids(state, items).await;
     latinize_anime_titles(state, items, bg).await;
+}
+
+/// Use the same cour that Work Detail will open for a saved TMDb bookmark.
+pub(crate) async fn refresh_crosswalk_ratings(state: &BrainState, items: &mut [MediaItem]) {
+    let ids: Vec<_> = items.iter()
+        .filter(|item| item.kind != MediaKind::Movie && is_anime_card(item) && item.work_id.is_none())
+        .map(|item| item.id.as_str())
+        .collect();
+    let linked = state.db.native_work_ids_for_media(&ids).await.unwrap_or_default();
+    for item in items {
+        let Some(tmdb) = velvet_db::parse_tmdb_media_id(&item.id) else { continue };
+        let anime_film = item.kind == MediaKind::Movie && (item.work_id.is_some()
+            || item.genres.iter().any(|genre| genre.eq_ignore_ascii_case("anime") || genre.eq_ignore_ascii_case("animation")));
+        let work = if anime_film {
+            // Films are linked as whole works and have no episode spans.
+            if let Some(id) = item.work_id {
+                Some(id)
+            } else {
+                state.db.resolve_work_id("tmdb", "movie", &tmdb.to_string(), None).await.ok().flatten()
+            }
+        } else if is_anime_card(item) {
+            match item.work_id.or_else(|| linked.get(&item.id).copied()) {
+                Some(root) => crate::anime_crosswalk::linked_work_for_progress(state, tmdb, root).await,
+                None => None,
+            }
+        } else {
+            continue;
+        };
+        let work = match work {
+            Some(id) => state.db.get_work(id).await.ok().flatten(),
+            None => None,
+        };
+        if let Some(work) = work.filter(|work| work.domain == velvet_proto::WorkDomain::Anime) {
+            (item.rating, item.rating_source) = crate::anime::display_rating(&state.db, &work).await;
+        } else if item.kind != MediaKind::Movie || item.genres.iter().any(|genre| genre.eq_ignore_ascii_case("anime")) {
+            (item.rating, item.rating_source) = (None, Some(velvet_proto::RatingSource::Anilist));
+        }
+    }
 }
 
 /// A legacy TMDb anime card keeps opening the legacy TMDb view while its
@@ -580,6 +619,7 @@ mod tests {
             next_airing_episode: None,
             original_language: None,
             overview: None,
+            rating: None,
             genres: vec![],
             tags: vec![],
             poster_url: thumb.map(str::to_string),
@@ -596,6 +636,83 @@ mod tests {
                 .collect(),
             confidence: 1.0,
         }
+    }
+
+    #[tokio::test]
+    async fn native_and_crosswalk_cards_take_each_works_own_anilist_score() {
+        use velvet_proto::{EntityAlias, RatingSource, WorkDomain};
+        let root = tempfile::tempdir().unwrap();
+        let state = BrainState::new(
+            crate::config::BrainConfig {
+                data_dir: root.path().join("db"),
+                plugins_dir: root.path().join("plugins"),
+                ..Default::default()
+            },
+            velvet_plugins::SecretConfig::default(),
+        ).await.unwrap();
+        let mut cour: WorkEvidence = serde_json::from_value(serde_json::json!({
+            "ids":{"anilist":84},"kind":"cour","domain":"anime","title":"An Anime Cour",
+            "rating":8.6,"confidence":1.0
+        })).unwrap();
+        state.db.import_evidence("anilist", &[cour.clone()], &[], &[]).await.unwrap();
+        let work_id = state.db.resolve_work_id("anilist", "anime", "84", None).await.unwrap().unwrap();
+        let work = state.db.get_work(work_id).await.unwrap().unwrap();
+        cour.rating = Some(7.2);
+        state.db.import_evidence("tmdb", &[cour.clone()], &[], &[]).await.unwrap();
+        assert_eq!(crate::anime::display_rating(&state.db, &work).await, (Some(8.6), Some(RatingSource::Anilist)));
+        for domain in [WorkDomain::Movie, WorkDomain::Tv] {
+            let mut item = work.clone();
+            item.domain = domain;
+            assert_eq!(crate::anime::display_rating(&state.db, &item).await, (Some(7.2), Some(RatingSource::Tmdb)));
+        }
+        let mut franchise = work.clone();
+        franchise.entity_kind = EntityKind::Franchise;
+        assert_eq!(crate::anime::display_rating(&state.db, &franchise).await, (None, None));
+
+        let mut alias = EntityAlias::new("tmdb", "tv", "123", work_id);
+        alias.provenance = crate::anime_crosswalk::CROSSWALK_PROVENANCE.into();
+        state.db.upsert_alias(&alias).await.unwrap();
+        let native = crate::anime::work_to_media_item(&state, &work, None).await;
+        let mut legacy = MediaItem { id: "anime:123".into(), work_id: None, rating: Some(7.2),
+            rating_source: Some(RatingSource::Tmdb), ..native.clone() };
+        refresh_crosswalk_ratings(&state, std::slice::from_mut(&mut legacy)).await;
+        assert_eq!((legacy.rating, legacy.rating_source), (native.rating, native.rating_source));
+
+        cour.rating = None;
+        state.db.import_evidence("anilist", &[cour], &[], &[]).await.unwrap();
+        refresh_crosswalk_ratings(&state, std::slice::from_mut(&mut legacy)).await;
+        assert_eq!(legacy.rating, None);
+    }
+
+    #[tokio::test]
+    async fn tmdb_anime_films_use_the_linked_anilist_rating() {
+        use velvet_proto::{EntityAlias, RatingSource, lenses::WorkEvidence};
+        let root = tempfile::tempdir().unwrap();
+        let state = BrainState::new(
+            crate::config::BrainConfig {
+                data_dir: root.path().join("db"),
+                plugins_dir: root.path().join("plugins"),
+                ..Default::default()
+            },
+            velvet_plugins::SecretConfig::default(),
+        ).await.unwrap();
+        let film: WorkEvidence = serde_json::from_value(serde_json::json!({
+            "ids":{"anilist":85},"kind":"movie","domain":"anime","title":"An Anime Film",
+            "rating":8.9,"confidence":1.0
+        })).unwrap();
+        state.db.import_evidence("anilist", &[film], &[], &[]).await.unwrap();
+        let id = state.db.resolve_work_id("anilist", "anime", "85", None).await.unwrap().unwrap();
+        let work = state.db.get_work(id).await.unwrap().unwrap();
+        let mut alias = EntityAlias::new("tmdb", "movie", "456", id);
+        alias.provenance = crate::anime_crosswalk::CROSSWALK_PROVENANCE.into();
+        state.db.upsert_alias(&alias).await.unwrap();
+        let mut legacy = crate::anime::work_to_media_item(&state, &work, Some("movie:456".into())).await;
+        legacy.work_id = None;
+        legacy.genres = vec!["Animation".into()];
+        legacy.rating = Some(7.2);
+        legacy.rating_source = Some(RatingSource::Tmdb);
+        refresh_crosswalk_ratings(&state, std::slice::from_mut(&mut legacy)).await;
+        assert_eq!((legacy.rating, legacy.rating_source), (Some(8.9), Some(RatingSource::Anilist)));
     }
 
     #[test]

@@ -3088,8 +3088,9 @@ class MainActivity :
         protectedSkipOffsetSecs: Double = 0.0,
         suppressAutoSkip: Boolean = startAtSecs > 0.0,
     ) {
-        fun start(url: String, playResponse: JSONObject? = null) {
+        fun start(url: String, playResponse: JSONObject? = null, lease: PlaybackLease? = null) {
             if (!resumed) {
+                lease?.release(brain::releasePlaybackLease)
                 cancelPending()
                 return
             }
@@ -3106,6 +3107,7 @@ class MainActivity :
                 fileIdx = candidate.intOrNull("file_idx"),
                 print = PlaybackInfoPayloads.cleanPrint(candidate.str("print")),
                 printVerified = PlaybackInfoPayloads.printVerified(candidate.longOrNull("why")),
+                lease = lease,
             ).apply { this.protectedSkipOffsetSecs = protectedSkipOffsetSecs }
             if (!startPlayback(session, startAtSecs, suppressAutoSkip = suppressAutoSkip) && !tryNextAutoFallback(generation)) {
                 finishPendingPlay()
@@ -3122,20 +3124,37 @@ class MainActivity :
         }
         if (!resumePromptOpen) showNotice("Preparing the stream…", persist = true)
         brain.playStream(StreamPayloads.playRequest(candidate, context, profile.deviceId)) { result ->
-            if (generation != playGeneration) return@playStream
-            if (!resumed) {
-                cancelPending()
+            val playResponse = result.getOrNull()
+            val lease = PlaybackLease.fromResponse(playResponse)
+            if (generation != playGeneration || !resumed) {
+                lease?.release(brain::releasePlaybackLease)
+                if (generation == playGeneration) cancelPending()
                 return@playStream
             }
-            val playResponse = result.getOrNull()
             val url = playResponse?.let { StreamPayloads.playableUrl(it) }
             if (url != null) {
-                start(url, playResponse)
-            } else if (!tryNextAutoFallback(generation)) {
-                finishPendingPlay()
-                closeResumePromptOverlay()
-                releaseHeldFallbackPlayback()
-                showNotice("Could not open that source: ${result.exceptionOrNull()?.message ?: "no playable URL"}")
+                start(url, playResponse, lease)
+            } else {
+                lease?.release(brain::releasePlaybackLease)
+                if (!tryNextAutoFallback(generation)) {
+                    finishPendingPlay()
+                    closeResumePromptOverlay()
+                    releaseHeldFallbackPlayback()
+                    val error = result.exceptionOrNull()
+                    val brainError = error as? BrainHttpFailure
+                    val notice = if (brainError?.code == "TORBOX_MONTHLY_LIMIT" && brainError.serverMessage != null) {
+                        listOfNotNull(brainError.serverMessage, brainError.hint).joinToString(" ")
+                    } else {
+                        "Could not open that source: ${error?.message ?: "no playable URL"}"
+                    }
+                    showNotice(notice)
+                    if (brainError?.code == "TORBOX_MONTHLY_LIMIT") {
+                        brain.sendEvent(JSONObject()
+                            .put("type", "playback_failed")
+                            .put("device_id", profile.deviceId)
+                            .put("code", brainError.code))
+                    }
+                }
             }
         }
     }
@@ -3166,7 +3185,10 @@ class MainActivity :
         suppressAutoSkip: Boolean = startAtSecs > 0.0,
     ): Boolean {
         val wasPlaying = playback.mode == VelvetPlaybackController.Mode.MEDIA
-        if (!resumed || !startOrAdopt(session, startAtSecs)) return false
+        if (!resumed || !startOrAdopt(session, startAtSecs)) {
+            session.lease?.release(brain::releasePlaybackLease)
+            return false
+        }
         autoFallbackSession = session.takeIf { playGeneration == autoPlayFallbackGen }
         finishPendingPlay()
         detailNavGeneration++
@@ -4270,6 +4292,7 @@ class MainActivity :
         ended: Boolean,
         firstFrameRendered: Boolean,
     ) {
+        session.lease?.release(brain::releasePlaybackLease)
         forgetSources()
         sourcePickerOpen = false
         pickerMayBeOpen = false
@@ -4283,7 +4306,7 @@ class MainActivity :
         val wasForcedWatched = session === forcedWatchedSession
         forcedWatchedSession = null
         if (ended || (firstFrameRendered && !wasForcedWatched)) {
-            reportProgress(session, positionSecs, durationSecs, ended, refreshAfter = true, forceWatched = ended)
+            reportProgress(session, positionSecs, durationSecs, ended, refreshAfter = true, forceWatched = ended, playbackStopped = true)
         }
         val queue = playbackQueue
         if (ended && queue != null) {
@@ -4373,6 +4396,7 @@ class MainActivity :
             .put("result", result)
             .put("device_id", profile.deviceId)
         if (!playbackId.isNullOrBlank()) body.put("playback_id", playbackId)
+        session.lease?.let { body.put("lease_id", it.id) }
         if (!infoHash.isNullOrBlank()) body.put("info_hash", infoHash)
         if (session.fileIdx != null) body.put("file_idx", session.fileIdx)
         if (ctx != null) {
@@ -4398,6 +4422,9 @@ class MainActivity :
         if (mode == VelvetPlaybackController.Mode.TRAILER) {
             endTrailer()
             if (!lastTrailerMuted) showNotice("Trailer unavailable")
+        }
+        if (mode == VelvetPlaybackController.Mode.MEDIA) {
+            (failedSession ?: playback.session)?.lease?.release(brain::releasePlaybackLease)
         }
         if (mode == VelvetPlaybackController.Mode.MEDIA && !playPending) {
             // Classify strictly by Media3 PlaybackException error code ranges:
@@ -4430,6 +4457,7 @@ class MainActivity :
         ended: Boolean = false,
         refreshAfter: Boolean = false,
         forceWatched: Boolean = false,
+        playbackStopped: Boolean = false,
     ) {
         val context = session.context ?: return
         val protectUntil = minOf(
@@ -4479,6 +4507,8 @@ class MainActivity :
         val canonicalKey = MediaIds.canonicalTitleKey(context.effectiveWireMediaId, tmdbId)
         responses.invalidate(title)
         progressGate.onProgressStarted(canonicalKey)
+        if (playbackStopped) report.put("playback_stopped", true)
+        session.lease?.let { report.put("lease_id", it.id) }
         brain.postProgress(
             report,
             onFinally = { progressGate.onProgressFinished(canonicalKey) },

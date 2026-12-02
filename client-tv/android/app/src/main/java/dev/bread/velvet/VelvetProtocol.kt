@@ -866,7 +866,7 @@ object StreamPayloads {
         if (isNativeWork && wireEpisode != null && wireEpisode > 0) {
             body.put("unit", wireEpisode)
         }
-        for (key in listOf("info_hash", "file_idx", "provider", "debrid_provider")) {
+        for (key in listOf("info_hash", "file_idx", "provider")) {
             if (!candidate.isNull(key)) body.put(key, candidate.get(key))
         }
         return body.put("candidate", candidate)
@@ -1733,6 +1733,7 @@ object WorkDetailAdapter {
                     .put("work_title", entry.str("title") ?: JSONObject.NULL)
                     .put("overview", "")
                     .put("episode_count", epCount)
+                    .putOpt("rating", entry.doubleOrNull("rating"))
                     .put("poster_path", entry.str("poster_path") ?: JSONObject.NULL)
                     .put("watched_count", entry.optInt("watched_count", 0))
                     .put("in_progress_episode", entry.intOrNull("in_progress_unit") ?: JSONObject.NULL)

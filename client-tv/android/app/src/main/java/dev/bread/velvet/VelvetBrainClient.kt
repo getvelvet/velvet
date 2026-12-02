@@ -219,10 +219,10 @@ class VelvetBrainClient(
     private var allowRepin = false
 
     private data class Trust(val fingerprint: String, val token: String?)
-    private class HttpFailure(val status: Int, path: String) : IOException("HTTP $status $path")
+
 
     /** True when [error] is the Brain answering `404 Not Found` (not a network failure). */
-    fun isNotFound(error: Throwable): Boolean = error is HttpFailure && error.status == 404
+    fun isNotFound(error: Throwable): Boolean = error is BrainHttpFailure && error.status == 404
 
     private class Backoff {
         private var delayMs = 1_000L
@@ -336,7 +336,7 @@ class VelvetBrainClient(
                 fetchPairing()
                 openSocket()
             }.onFailure {
-                if (it is HttpFailure && it.status == 401) {
+                if (it is BrainHttpFailure && it.status == 401) {
                     requestEnrollment(proof)
                 } else {
                     sessionFailed(it)
@@ -376,7 +376,7 @@ class VelvetBrainClient(
                         require(token.matches(Regex("[0-9a-f]{64}"))) { "Invalid TV credential" }
                     }
                 }.getOrElse {
-                    val message = when ((it as? HttpFailure)?.status) {
+                    val message = when ((it as? BrainHttpFailure)?.status) {
                         403 -> "That code was rejected. Read the current TV pairing code on the Brain host."
                         409 -> "This TV ID is already enrolled. Clear Velvet’s app storage to enroll with a new ID."
                         429 -> "Too many pairing attempts. Wait a minute and try again."
@@ -647,7 +647,7 @@ class VelvetBrainClient(
             }.build()
             val pageJson = slow.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    throw HttpFailure(resp.code, url.encodedPath)
+                    throw BrainHttpFailure.read(resp.code, url.encodedPath, null)
                 }
                 val body = resp.body ?: throw IOException("Empty units response")
                 JSONObject(BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES))
@@ -751,7 +751,7 @@ class VelvetBrainClient(
                     }.build()
                     val nextPage = slow.newCall(nextReq).execute().use { resp ->
                         if (!resp.isSuccessful) {
-                            throw HttpFailure(resp.code, nextUrl.encodedPath)
+                            throw BrainHttpFailure.read(resp.code, nextUrl.encodedPath, null)
                         }
                         val body = resp.body ?: throw IOException("Empty units page response")
                         JSONObject(BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES))
@@ -880,6 +880,23 @@ class VelvetBrainClient(
         }
     }
 
+    fun releasePlaybackLease(body: JSONObject) {
+        if (!verified) return
+        val url = BrainUrls.resolve(baseUrl, "/api/v1/streams/release") ?: return
+        releasePlaybackLease(url, bearer, body)
+    }
+
+    private fun releasePlaybackLease(url: String, token: String?, body: JSONObject) {
+        val request = Request.Builder()
+            .url(url)
+            .post(body.toString().toRequestBody(JSON))
+            .apply { if (token != null) header("Authorization", "Bearer $token") }
+            .build()
+        executeRequest(api, request, toBrain = false, parse = { it }) { result ->
+            result.onFailure { Log.d(TAG, "Playback lease release failed: ${it.message}") }
+        }
+    }
+
     /** Reports playback outcome (`ok` / `decode_error` / `network_error`) to close the Goose v2 truth loop. */
     fun postPlaybackOutcome(body: JSONObject) {
         if (!verified) return
@@ -916,7 +933,23 @@ class VelvetBrainClient(
     }
 
     fun playStream(request: JSONObject, done: (Result<JSONObject>) -> Unit) {
-        post(slow, "/api/v1/streams/play", request, parse = ::JSONObject, done = done)
+        if (!verified) return done(Result.failure(IOException("Waiting for Brain verification")))
+        val url = BrainUrls.resolve(baseUrl, "/api/v1/streams/play")
+            ?: return done(Result.failure(IOException("Bad brain URL")))
+        val releaseUrl = BrainUrls.resolve(baseUrl, "/api/v1/streams/release") ?: return
+        val token = bearer
+        val play = Request.Builder().url(url).post(request.toString().toRequestBody(JSON))
+            .apply { if (token != null) header("Authorization", "Bearer $token") }
+            .build()
+        executeRequest(
+            slow, play, toBrain = true, parse = ::JSONObject,
+            onDiscarded = { response ->
+                // A play can finish after stop() or a Brain change. Release on
+                // the original connection, without sending its token to the new Brain.
+                PlaybackLease.fromResponse(response)?.release { releasePlaybackLease(releaseUrl, token, it) }
+            },
+            done = done,
+        )
     }
 
     fun searchSubtitles(request: JSONObject, done: (Result<JSONObject>) -> Unit) {
@@ -1005,7 +1038,7 @@ class VelvetBrainClient(
         val url = BrainUrls.resolve(baseUrl, path) ?: return done(Result.failure(IOException("Bad Brain URL")))
         val request = Request.Builder().url(url).post(body.toString().toRequestBody(JSON))
         if (token != null) request.header("Authorization", "Bearer $token")
-        executeRequest(api, request.build(), publish, { it }, done)
+        executeRequest(api, request.build(), publish, { it }, done = done)
     }
 
     /** Brain API call: gated on verification, carries the enrolled bearer to the Brain only. */
@@ -1023,7 +1056,7 @@ class VelvetBrainClient(
         } else {
             request
         }
-        executeRequest(client, authenticated, toBrain, parse, done)
+        executeRequest(client, authenticated, toBrain, parse, done = done)
     }
 
     /**
@@ -1035,6 +1068,7 @@ class VelvetBrainClient(
         request: Request,
         toBrain: Boolean,
         parse: (String) -> T,
+        onDiscarded: (T) -> Unit = {},
         done: (Result<T>) -> Unit,
     ) {
         val expected = epoch
@@ -1051,7 +1085,7 @@ class VelvetBrainClient(
                             if (body == null) "" else BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES)
                         } else {
                             return finish(
-                                Result.failure(HttpFailure(it.code, request.url.encodedPath)),
+                                Result.failure(BrainHttpFailure.read(it.code, request.url.encodedPath, it.body)),
                                 networkError = null,
                             )
                         }
@@ -1072,7 +1106,10 @@ class VelvetBrainClient(
 
             private fun finish(result: Result<T>, networkError: String?) {
                 main.post {
-                    if (expected != epoch) return@post
+                    if (expected != epoch) {
+                        result.onSuccess(onDiscarded)
+                        return@post
+                    }
                     if (toBrain) {
                         reachable = networkError == null
                         lastError = networkError ?: result.exceptionOrNull()?.message

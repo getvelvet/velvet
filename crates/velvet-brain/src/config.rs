@@ -9,6 +9,19 @@ use velvet_plugins::{AddonSecret, SecretConfig};
 
 pub(crate) const ADMIN_TOKEN_FILE: &str = "admin.token";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DebridIpPolicy {
+    SingleIp,
+    MultiIp,
+    Conservative,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DebridProviderConfig {
+    pub ip_policy: DebridIpPolicy,
+}
+
 #[derive(Debug, Clone)]
 pub struct BrainConfig {
     pub name: String,
@@ -37,6 +50,7 @@ pub struct BrainConfig {
     /// alternative titles). `None` = `https://api.themoviedb.org/3`. Never
     /// read from config files: an internal seam for local test doubles.
     pub tmdb_api_base: Option<String>,
+    pub debrid: HashMap<String, DebridProviderConfig>,
 }
 
 impl Default for BrainConfig {
@@ -58,7 +72,21 @@ impl Default for BrainConfig {
             builtin_scrapers: true,
             segments_online: true,
             tmdb_api_base: None,
+            debrid: HashMap::new(),
         }
+    }
+}
+
+impl BrainConfig {
+    pub(crate) fn debrid_ip_policy(&self, provider: &str) -> DebridIpPolicy {
+        self.debrid.get(provider).map_or_else(
+            || match provider {
+                "realdebrid" => DebridIpPolicy::SingleIp,
+                "torbox" => DebridIpPolicy::MultiIp,
+                _ => DebridIpPolicy::Conservative,
+            },
+            |config| config.ip_policy,
+        )
     }
 }
 
@@ -478,6 +506,8 @@ struct FileConfig {
     #[serde(default)]
     segments: SegmentsSection,
     #[serde(default)]
+    debrid: HashMap<String, DebridProviderConfig>,
+    #[serde(default)]
     secrets: SecretsPathSection,
 }
 
@@ -543,6 +573,7 @@ struct SecretsFile {
 }
 
 fn apply_brain_file(config: &mut BrainConfig, file: FileConfig) -> Result<()> {
+    config.debrid = file.debrid;
     let b = file.brain;
     config.enable_mdns = b.enable_mdns;
     if let Some(v) = b.name {

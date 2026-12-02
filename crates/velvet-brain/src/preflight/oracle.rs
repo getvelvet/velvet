@@ -368,21 +368,48 @@ pub async fn invalidate_ready(
 // Shared play resolves
 // ---------------------------------------------------------------------------
 
-/// `(debrid id, hash, file index, season, episode)` exactly as the play request
-/// resolves it.
+/// Provider and exact file request, fenced by route class and credential generation.
 pub type ResolveKey = (
     Option<String>,
     String,
     Option<u32>,
     Option<u16>,
     Option<u16>,
+    bool,
+    u64,
 );
 
-type Flight = Shared<BoxFuture<'static, Result<ResolvedPlayback, String>>>;
+type Flight = Shared<
+    BoxFuture<
+        'static,
+        Result<(ResolvedPlayback, Option<velvet_plugins::CreatedTorrentGuard>), String>,
+    >,
+>;
 
 enum Slot {
-    InFlight(u64, Flight),
+    InFlight(u64, std::sync::Arc<std::sync::atomic::AtomicUsize>, Flight),
+    /// A TorBox resolve completed and handed its armed guard to the caller(s)
+    /// for post-resolve bookkeeping. Concurrent callers for the same key share
+    /// the guard while it is alive; if every holder disconnects without calling
+    /// `keep()`, later callers wait for `settled` so they never race the delete.
+    Pending(
+        ResolvedPlayback,
+        std::time::Instant,
+        velvet_plugins::WeakCreatedTorrentGuard,
+        tokio::sync::watch::Receiver<bool>,
+    ),
+    /// Every waiter disconnected before completion; wait for cleanup to finish
+    /// before starting a fresh resolve for the same key.
+    Cleaning(tokio::sync::watch::Receiver<bool>),
     Done(ResolvedPlayback, std::time::Instant),
+}
+
+struct WaiterGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// Single-flight memo for debrid play resolves. A second play of the same file
@@ -407,7 +434,114 @@ fn link_expiring(playback: &ResolvedPlayback) -> bool {
 }
 const MEMO_CAPACITY: usize = 256;
 
+enum ResolveStep {
+    Ready(ResolvedPlayback, Option<velvet_plugins::CreatedTorrentGuard>),
+    WaitCleanup(tokio::sync::watch::Receiver<bool>),
+    AwaitFlight(Flight, WaiterGuard),
+}
+
 impl ResolveMemo {
+    fn spawn_flight<F, Fut>(
+        &self,
+        slots: &mut HashMap<ResolveKey, Slot>,
+        key: &ResolveKey,
+        start: F,
+    ) -> ResolveStep
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<
+                Output = Result<
+                    (ResolvedPlayback, Option<velvet_plugins::CreatedTorrentGuard>),
+                    String,
+                >,
+            > + Send
+            + 'static,
+    {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        if slots.len() >= MEMO_CAPACITY {
+            slots.retain(|_, slot| match slot {
+                Slot::Done(_, at) => at.elapsed() < RESOLVE_REUSE,
+                Slot::Pending(_, _, weak, settled) => weak.upgrade().is_some() || !*settled.borrow(),
+                Slot::Cleaning(settled) => !*settled.borrow(),
+                Slot::InFlight(..) => true,
+            });
+        }
+        let id = {
+            let mut next = self.next_flight.lock().unwrap_or_else(|e| e.into_inner());
+            *next += 1;
+            *next
+        };
+        let waiters = Arc::new(AtomicUsize::new(1));
+        let waiters_for_task = waiters.clone();
+        let work = start();
+        let owner = self.slots.clone();
+        let owner_key = key.clone();
+        let task = tokio::spawn(async move {
+            let outcome = work.await;
+            let mut slots = owner.lock().unwrap_or_else(|e| e.into_inner());
+            let is_current = matches!(
+                slots.get(&owner_key),
+                Some(Slot::InFlight(current, _, _)) if *current == id
+            );
+            match outcome {
+                Ok((_playback, Some(guard)))
+                    if waiters_for_task.load(Ordering::Acquire) == 0 =>
+                {
+                    let settled = guard.settled_rx();
+                    drop(guard);
+                    if is_current {
+                        slots.insert(owner_key, Slot::Cleaning(settled));
+                    }
+                    Err("caller disconnected before resolve completed".into())
+                }
+                Ok((playback, Some(guard))) => {
+                    // Keep the slot occupied with a weak handle until every
+                    // caller either keeps the guard or finishes cleanup.
+                    if is_current {
+                        slots.insert(
+                            owner_key,
+                            Slot::Pending(
+                                playback.clone(),
+                                std::time::Instant::now(),
+                                guard.downgrade(),
+                                guard.settled_rx(),
+                            ),
+                        );
+                    }
+                    Ok((playback, Some(guard)))
+                }
+                Ok((playback, None)) => {
+                    if is_current {
+                        slots.insert(
+                            owner_key,
+                            Slot::Done(playback.clone(), std::time::Instant::now()),
+                        );
+                    }
+                    Ok((playback, None))
+                }
+                Err(err) => {
+                    if is_current {
+                        slots.remove(&owner_key);
+                    }
+                    Err(err)
+                }
+            }
+        });
+        let flight = async move {
+            task.await
+                .unwrap_or_else(|err| Err(format!("resolve task failed: {err}")))
+        }
+        .boxed()
+        .shared();
+        slots.insert(
+            key.clone(),
+            Slot::InFlight(id, waiters.clone(), flight.clone()),
+        );
+        ResolveStep::AwaitFlight(flight, WaiterGuard(waiters))
+    }
     /// Resolve once per key. The flight runs on its own task, which publishes
     /// its result (or drops its slot) as soon as it finishes: a play whose
     /// caller disconnects still completes, releases its debrid permit, and
@@ -421,63 +555,100 @@ impl ResolveMemo {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<ResolvedPlayback, String>> + Send + 'static,
     {
-        let flight = {
-            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            match slots.get(&key) {
-                Some(Slot::Done(playback, at)) if at.elapsed() < RESOLVE_REUSE && !link_expiring(playback) => {
-                    return Ok(playback.clone());
-                }
-                Some(Slot::InFlight(_, flight)) => flight.clone(),
-                _ => {
-                    if slots.len() >= MEMO_CAPACITY {
-                        slots.retain(|_, slot| match slot {
-                            Slot::Done(_, at) => at.elapsed() < RESOLVE_REUSE,
-                            Slot::InFlight(..) => true,
-                        });
+        self.resolve_guarded(key, move || {
+            let fut = start();
+            async move { fut.await.map(|playback| (playback, None)) }
+        })
+        .await
+        .map(|(playback, _)| playback)
+    }
+
+    /// Publish a resolved playback into the memo once the caller has accepted it
+    /// for delivery (e.g. after keeping a newly created TorBox torrent).
+    pub fn publish(&self, key: ResolveKey, playback: ResolvedPlayback) {
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        if slots.len() >= MEMO_CAPACITY {
+            slots.retain(|_, slot| match slot {
+                Slot::Done(_, at) => at.elapsed() < RESOLVE_REUSE,
+                Slot::Pending(_, _, weak, settled) => weak.upgrade().is_some() || !*settled.borrow(),
+                Slot::Cleaning(settled) => !*settled.borrow(),
+                Slot::InFlight(..) => true,
+            });
+        }
+        slots.insert(key, Slot::Done(playback, std::time::Instant::now()));
+    }
+
+    /// Like [`Self::resolve`], but returns any newly created TorBox torrent guard
+    /// still armed so the caller keeps it only once the response is ready to
+    /// deliver. If every caller disconnects before completion, the guard drops
+    /// immediately and deletes the torrent.
+    pub async fn resolve_guarded<F, Fut>(
+        &self,
+        key: ResolveKey,
+        start: F,
+    ) -> Result<(ResolvedPlayback, Option<velvet_plugins::CreatedTorrentGuard>), String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<
+                Output = Result<
+                    (ResolvedPlayback, Option<velvet_plugins::CreatedTorrentGuard>),
+                    String,
+                >,
+            > + Send
+            + 'static,
+    {
+        use std::sync::atomic::Ordering;
+        let mut start = Some(start);
+        let (flight, _waiter) = loop {
+            let step = {
+                let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+                match slots.get(&key) {
+                    Some(Slot::Done(playback, at))
+                        if at.elapsed() < RESOLVE_REUSE && !link_expiring(playback) =>
+                    {
+                        ResolveStep::Ready(playback.clone(), None)
                     }
-                    let id = {
-                        let mut next = self.next_flight.lock().unwrap_or_else(|e| e.into_inner());
-                        *next += 1;
-                        *next
-                    };
-                    let work = start();
-                    let owner = self.slots.clone();
-                    let owner_key = key.clone();
-                    let task = tokio::spawn(async move {
-                        let result = work.await;
-                        let mut slots = owner.lock().unwrap_or_else(|e| e.into_inner());
-                        if matches!(slots.get(&owner_key), Some(Slot::InFlight(current, _)) if *current == id)
+                    Some(Slot::Pending(playback, at, weak, settled)) => {
+                        if at.elapsed() < RESOLVE_REUSE
+                            && !link_expiring(playback)
+                            && let Some(guard) = weak.upgrade()
                         {
-                            match &result {
-                                Ok(playback) => {
-                                    slots.insert(
-                                        owner_key,
-                                        Slot::Done(playback.clone(), std::time::Instant::now()),
-                                    );
-                                }
-                                Err(_) => {
-                                    slots.remove(&owner_key);
-                                }
-                            }
+                            ResolveStep::Ready(playback.clone(), Some(guard))
+                        } else if !*settled.borrow() {
+                            ResolveStep::WaitCleanup(settled.clone())
+                        } else {
+                            slots.remove(&key);
+                            self.spawn_flight(&mut slots, &key, start.take().expect("resolve flight started once"))
                         }
-                        result
-                    });
-                    let flight = async move {
-                        task.await
-                            .unwrap_or_else(|err| Err(format!("resolve task failed: {err}")))
                     }
-                    .boxed()
-                    .shared();
-                    slots.insert(key.clone(), Slot::InFlight(id, flight.clone()));
-                    flight
+                    Some(Slot::Cleaning(settled)) => {
+                        if !*settled.borrow() {
+                            ResolveStep::WaitCleanup(settled.clone())
+                        } else {
+                            slots.remove(&key);
+                            self.spawn_flight(&mut slots, &key, start.take().expect("resolve flight started once"))
+                        }
+                    }
+                    Some(Slot::InFlight(_, waiters, flight)) => {
+                        waiters.fetch_add(1, Ordering::AcqRel);
+                        ResolveStep::AwaitFlight(flight.clone(), WaiterGuard(waiters.clone()))
+                    }
+                    _ => self.spawn_flight(&mut slots, &key, start.take().expect("resolve flight started once")),
                 }
+            };
+            match step {
+                ResolveStep::Ready(playback, guard) => return Ok((playback, guard)),
+                ResolveStep::WaitCleanup(mut rx) => {
+                    let _ = rx.wait_for(|&done| done).await;
+                }
+                ResolveStep::AwaitFlight(flight, waiter) => break (flight, waiter),
             }
         };
         let result = flight.await;
         if result.is_err() {
             // A panicked task never reached its own cleanup.
             let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(Slot::InFlight(_, current)) = slots.get(&key)
+            if let Some(Slot::InFlight(_, _, current)) = slots.get(&key)
                 && current.peek().is_some_and(Result::is_err)
             {
                 slots.remove(&key);

@@ -45,6 +45,8 @@ pub struct FranchiseSpineEntry {
     pub media_id: Option<String>,
     /// Latin-safe display title (never raw CJK that would render `?` on the TV atlas).
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<f32>,
     pub entity_kind: EntityKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub year: Option<u16>,

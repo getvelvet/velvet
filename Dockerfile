@@ -59,7 +59,7 @@ RUN <<'EOF'
 set -euo pipefail
 mkdir -p /out
 shopt -s nullglob
-SHIPPED_PLUGINS=(tmdb trakt anilist torrentio comet torz seadex nyaa premiumize realdebrid)
+SHIPPED_PLUGINS=(tmdb trakt anilist torrentio comet torz seadex nyaa premiumize realdebrid torbox)
 prebuilt=(plugins/dist/*.component.wasm)
 
 all_shipped_present() {

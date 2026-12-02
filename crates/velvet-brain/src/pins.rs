@@ -1,14 +1,15 @@
 //! Pack file classification, source-stable playback and exact URL resolution.
 
 use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Extension, Json, Router};
 use chrono::Utc;
 use futures::future::BoxFuture;
 use serde::Deserialize;
@@ -24,19 +25,12 @@ use velvet_proto::pins::{
 use velvet_proto::{UnitKind, WatchCut};
 
 use crate::BrainState;
-use crate::http::{ApiError, api_error, coded_error};
-use crate::preflight::budget::{DebridBudgetPool, Priority};
+use crate::http::{ApiError, api_error, coded_error, direct_lan_peer, peer_ip};
+use crate::preflight::budget::Priority;
 
-const PREMIUMIZE: &str = "premiumize";
-const PREMIUMIZE_ENDPOINT: &str = "https://www.premiumize.me/api/transfer/directdl";
-const MAX_PROVIDER_BODY: usize = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 1024;
 
 pub(crate) fn routes() -> Router<Arc<BrainState>> {
-    routes_with_endpoint(PREMIUMIZE_ENDPOINT.into())
-}
-
-fn routes_with_endpoint(endpoint: Arc<str>) -> Router<Arc<BrainState>> {
     Router::new()
         .route("/api/v1/pins/{work_id}", get(inspect))
         .route(
@@ -48,17 +42,7 @@ fn routes_with_endpoint(endpoint: Arc<str>) -> Router<Arc<BrainState>> {
         .route("/api/v1/pins/{work_id}/next", post(next))
         .route("/api/v1/pins/{work_id}/quarantine", post(quarantine))
         .route("/api/v1/pins/{work_id}/forgive", post(forgive))
-        .route(
-            "/api/v1/pins/{work_id}/resolve",
-            post(
-                move |State(state): State<Arc<BrainState>>,
-                      Path(work): Path<i64>,
-                      Json(req): Json<PinResolveRequest>| {
-                    let endpoint = endpoint.clone();
-                    async move { resolve(&state, work, req, &endpoint).await }
-                },
-            ),
-        )
+        .route("/api/v1/pins/{work_id}/resolve", post(resolve))
 }
 
 fn pin_error(err: anyhow::Error) -> ApiError {
@@ -248,12 +232,14 @@ async fn forgive(
 }
 
 async fn resolve(
-    state: &BrainState,
-    work: i64,
-    req: PinResolveRequest,
-    endpoint: &str,
+    State(state): State<Arc<BrainState>>,
+    Path(work): Path<i64>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(req): Json<PinResolveRequest>,
 ) -> axum::response::Response {
-    let response = match resolve_pin(state, work, req, endpoint).await {
+    let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
+    let response = match resolve_pin(&state, work, req, lan, peer_ip(connect.as_ref()).filter(|_| !crate::http::forwarded(&headers))).await {
         Ok(response) => Json(response).into_response(),
         Err(error) => error.into_response(),
     };
@@ -264,7 +250,8 @@ async fn resolve_pin(
     state: &BrainState,
     work: i64,
     req: PinResolveRequest,
-    endpoint: &str,
+    lan: bool,
+    peer: Option<IpAddr>,
 ) -> Result<PinResolveResponse, ApiError> {
     valid_work(work)?;
     let (hit, binding, confirm) = match req {
@@ -292,6 +279,8 @@ async fn resolve_pin(
             if let Some(selection) = &mut confirm_pre_resolved {
                 selection.identity = normalize_identity(selection.identity.clone())?;
             }
+            let mut providers = state.plugins.debrid_provider_ids();
+            providers.retain(|provider| state.plugins.supports_exact_resolve(provider));
             let hit = state
                 .db
                 .bind_print_pin(
@@ -302,7 +291,7 @@ async fn resolve_pin(
                     &id,
                     confirm_pre_resolved
                         .as_ref()
-                        .map_or(PinBindMode::Provider(PREMIUMIZE), PinBindMode::Selection),
+                        .map_or(PinBindMode::Providers(&providers), PinBindMode::Selection),
                 )
                 .await
                 .map_err(pin_error)?;
@@ -321,13 +310,27 @@ async fn resolve_pin(
             )
         }
     };
-    let (primary, fallback_url) = if confirm {
-        (None, None)
+    let credits_window = binding.is_none();
+    let provider = &hit.pin.spec.provider_id;
+    let origin = crate::debrid_play::RouteOrigin::from_peer(lan, peer);
+    let reservation = if !confirm
+        && state.config.debrid_ip_policy(provider) == crate::config::DebridIpPolicy::SingleIp
+    {
+        Some(state.preflight.debrid_routes.reserve(provider, origin).map_err(upstream_error)?)
     } else {
-        let credits_window = binding.is_none();
-        let adapter = premiumize_adapter(state, &hit, credits_window, endpoint)?;
-        let (main, fallback) = hedged_exact(&hit, credits_window, &adapter, None).await?;
-        (Some(main), fallback)
+        None
+    };
+    let (primary, fallback_url, mut created_guards) = if confirm {
+        (None, None, Vec::new())
+    } else {
+        if !state.plugins.supports_exact_resolve(provider)
+            || credits_window && !matches!(provider.as_str(), "premiumize" | "realdebrid" | "torbox")
+        {
+            return Err(exact_unavailable());
+        }
+        let adapter = PluginExact { state, credits_window };
+        let (main, fallback, guards) = hedged_exact(&hit, credits_window, &adapter, None).await?;
+        (Some(main), fallback, guards)
     };
     if let Some(id) = binding {
         state
@@ -345,11 +348,27 @@ async fn resolve_pin(
             return Err(pin_error(PinFault::Conflict.into()));
         }
     }
+    for guard in created_guards.drain(..) {
+        guard.keep();
+    }
+    let media_id = format!("work:{}", hit.pin.work_id);
+    let is_episode = hit.unit.unit_kind == UnitKind::Episode;
+    let lease_id = reservation.map(|reservation| reservation.commit(
+        &crate::debrid_play::Viewer {
+            peer,
+            media_id: Some(&media_id),
+            season: is_episode.then_some(1),
+            episode: is_episode.then(|| u16::try_from(hit.unit.unit).ok()).flatten(),
+        },
+        None,
+        credits_window,
+    ).to_string());
     Ok(PinResolveResponse {
         pin_hit: hit,
         resolved_at: Utc::now(),
         primary,
         fallback_url,
+        lease_id,
     })
 }
 
@@ -1038,6 +1057,7 @@ fn infer_placement(
 struct VerifiedUrl {
     identity: FileIdentity,
     url: ResolvedPinUrl,
+    cleanup: Option<velvet_plugins::CreatedTorrentGuard>,
 }
 
 trait ExactResolver: Sync {
@@ -1048,7 +1068,7 @@ trait ExactResolver: Sync {
 async fn check_resolved(
     resolver: &dyn ExactResolver,
     hit: &PinHit,
-) -> Result<ResolvedPinUrl, ApiError> {
+) -> Result<(ResolvedPinUrl, Option<velvet_plugins::CreatedTorrentGuard>), ApiError> {
     let verified = resolver.resolve(hit).await?;
     if verified.identity != hit.identity() {
         return Err(upstream_error("provider did not verify the selected file"));
@@ -1063,28 +1083,38 @@ async fn check_resolved(
             "provider returned an ineligible or expired URL",
         ));
     }
-    Ok(verified.url)
+    Ok((verified.url, verified.cleanup))
 }
+
+type HedgedPinUrls = (
+    ResolvedPinUrl,
+    Option<ResolvedPinUrl>,
+    Vec<velvet_plugins::CreatedTorrentGuard>,
+);
 
 async fn hedged_exact(
     hit: &PinHit,
     credits_window: bool,
     primary: &dyn ExactResolver,
     secondary: Option<&dyn ExactResolver>,
-) -> Result<(ResolvedPinUrl, Option<ResolvedPinUrl>), ApiError> {
+) -> Result<HedgedPinUrls, ApiError> {
     if credits_window && primary.mutates_account() {
         return Err(exact_unavailable());
     }
     let Some(secondary) =
         secondary.filter(|resolver| !resolver.mutates_account() && !primary.mutates_account())
     else {
-        return check_resolved(primary, hit).await.map(|url| (url, None));
+        return check_resolved(primary, hit)
+            .await
+            .map(|(url, cleanup)| (url, None, cleanup.into_iter().collect()));
     };
     let mut first = std::pin::pin!(check_resolved(primary, hit));
     if let Ok(outcome) = timeout(Duration::from_millis(120), &mut first).await {
         return match outcome {
-            Ok(url) => Ok((url, None)),
-            Err(_) => check_resolved(secondary, hit).await.map(|url| (url, None)),
+            Ok((url, cleanup)) => Ok((url, None, cleanup.into_iter().collect())),
+            Err(_) => check_resolved(secondary, hit)
+                .await
+                .map(|(url, cleanup)| (url, None, cleanup.into_iter().collect())),
         };
     }
     let mut second = std::pin::pin!(check_resolved(secondary, hit));
@@ -1094,15 +1124,25 @@ async fn hedged_exact(
         result = &mut second => (result, &mut first),
     };
     match winner {
-        Ok(url) => {
+        Ok((url, cleanup)) => {
+            let mut guards: Vec<_> = cleanup.into_iter().collect();
             let fallback = timeout(Duration::from_millis(35), remaining)
                 .await
                 .ok()
                 .and_then(Result::ok)
-                .filter(|other| other.direct_url != url.direct_url);
-            Ok((url, fallback))
+                .and_then(|(other, other_cleanup)| {
+                    if other.direct_url != url.direct_url {
+                        guards.extend(other_cleanup);
+                        Some(other)
+                    } else {
+                        None
+                    }
+                });
+            Ok((url, fallback, guards))
         }
-        Err(_) => remaining.await.map(|url| (url, None)),
+        Err(_) => remaining
+            .await
+            .map(|(url, cleanup)| (url, None, cleanup.into_iter().collect())),
     }
 }
 
@@ -1119,159 +1159,202 @@ fn exact_unavailable() -> ApiError {
     )
 }
 
-struct Premiumize<'a> {
-    client: &'a reqwest::Client,
-    budget: &'a DebridBudgetPool,
-    endpoint: &'a str,
-    secret: String,
-    priority: Priority,
-}
-
-fn premiumize_adapter<'a>(
+struct PluginExact<'a> {
     state: &'a BrainState,
-    hit: &PinHit,
     credits_window: bool,
-    endpoint: &'a str,
-) -> Result<Premiumize<'a>, ApiError> {
-    if hit.pin.spec.provider_id != PREMIUMIZE {
-        return Err(exact_unavailable());
-    }
-    let secret = velvet_plugins::secret_for_slot(PREMIUMIZE, &state.secrets.read().unwrap())
-        .map(str::to_owned)
-        .ok_or_else(|| {
-            coded_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "PIN_PROVIDER_UNCONFIGURED",
-                "Premiumize is not configured",
-                None,
-            )
-        })?;
-    Ok(Premiumize {
-        client: &state.provider_http,
-        budget: &state.preflight.budget,
-        endpoint,
-        secret,
-        priority: if credits_window {
-            Priority::Background
-        } else {
-            Priority::Interactive
-        },
-    })
 }
 
-#[derive(Deserialize)]
-struct DirectDownload {
-    status: String,
-    #[serde(default)]
-    content: Vec<serde_json::Value>,
-}
-
-impl ExactResolver for Premiumize<'_> {
+impl ExactResolver for PluginExact<'_> {
     fn mutates_account(&self) -> bool {
-        false
+        !self.credits_window
     }
 
     fn resolve<'a>(&'a self, hit: &'a PinHit) -> BoxFuture<'a, Result<VerifiedUrl, ApiError>> {
         Box::pin(async move {
-            let _permit = self
-                .budget
-                .acquire(
-                    &[PREMIUMIZE],
-                    self.priority,
-                    1.0,
-                    Instant::now() + Duration::from_millis(500),
-                )
-                .await
-                .map_err(|_| {
-                    coded_error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "PIN_PROVIDER_BUSY",
-                        "provider resolution budget unavailable",
-                        None,
-                    )
-                })?;
             let identity = hit.identity();
-            let magnet = format!("magnet:?xt=urn:btih:{}", identity.info_hash);
-            let request = self.client.post(self.endpoint).form(&[("src", magnet)]);
-            let request = if self.secret.len() >= 32 {
-                request.bearer_auth(&self.secret)
-            } else {
-                request.query(&[("apikey", self.secret.as_str())])
+            let provider = hit.pin.spec.provider_id.as_str();
+            let budget = &self.state.preflight.budget;
+            let plugins = &self.state.plugins;
+            let priority = if self.credits_window { Priority::Background } else { Priority::Interactive };
+            let acquire_permit = |cost: f64| async move {
+                budget.acquire(
+                    &[provider],
+                    priority,
+                    cost,
+                    Instant::now() + Duration::from_millis(500),
+                ).await.map_err(|_| coded_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "PIN_PROVIDER_BUSY",
+                    "provider resolution budget unavailable",
+                    None,
+                ))
             };
-            let mut response = request
-                .send()
-                .await
-                .map_err(|_| upstream_error("provider request failed"))?;
-            if response.status() == StatusCode::TOO_MANY_REQUESTS {
-                let retry = response
-                    .headers()
-                    .get(header::RETRY_AFTER)
-                    .and_then(|header| header.to_str().ok())
-                    .and_then(|value| value.parse::<u64>().ok())
-                    .unwrap_or(60)
-                    .min(3600);
-                self.budget.penalize(PREMIUMIZE, Duration::from_secs(retry));
-            }
-            if !response.status().is_success()
-                || response
-                    .content_length()
-                    .is_some_and(|bytes| bytes > MAX_PROVIDER_BODY as u64)
-            {
-                return Err(upstream_error("provider inventory unavailable"));
-            }
-            let mut body = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(|_| upstream_error("provider response failed"))?
-            {
-                if chunk.len() > MAX_PROVIDER_BODY - body.len() {
-                    return Err(upstream_error("provider inventory too large"));
+            let mut permit = acquire_permit(
+                f64::from(plugins.resolve_allowance(provider)) + f64::from(provider == "torbox"),
+            ).await?;
+            let mut spent = 0.0;
+            if provider == "torbox" {
+                let (inventory, meter) = plugins.inspect_debrid(provider, &identity.info_hash).await;
+                spent += f64::from(meter.requests);
+                if meter.rate_limited {
+                    budget.penalize(provider, meter.retry_after.unwrap_or(Duration::from_secs(30)));
                 }
-                body.extend_from_slice(&chunk);
+                if meter.monthly_limit {
+                    permit.settle(spent);
+                    return Err(crate::http::torbox_monthly_limit());
+                }
+                let verified = inventory.ok().is_some_and(|inventory| {
+                    let mut files = inventory.files.iter().filter(|file| file.file_path == identity.file_path);
+                    inventory.complete && files.next().is_some_and(|file| file.byte_length == identity.byte_length)
+                        && files.next().is_none()
+                });
+                if !verified {
+                    permit.settle(spent);
+                    return Err(upstream_error("TorBox inventory did not verify the selected file"));
+                }
             }
-            let data: DirectDownload = serde_json::from_slice(&body)
-                .map_err(|_| upstream_error("invalid provider inventory"))?;
-            exact_link(data, identity)
+            let file_path = normalize_path(&identity.file_path)
+                .ok_or_else(|| upstream_error("stored pin has an invalid file path"))?;
+            let pm_id = hit
+                .file
+                .provider_file_id
+                .clone()
+                .or_else(|| Some(identity.file_path.clone()));
+            let selector = velvet_plugins::FileSelector::Exact {
+                file_idx: (provider == "realdebrid").then_some(hit.file.file_idx),
+                provider_file_id: match provider {
+                    "premiumize" => pm_id.clone(),
+                    "realdebrid" => hit.file.provider_file_id.clone(),
+                    _ => None,
+                },
+                file_path: Some(file_path.clone()),
+                byte_length: Some(identity.byte_length),
+            };
+            let hash = identity.info_hash.as_str();
+            let resolve_exact = async |selector: &velvet_plugins::FileSelector| {
+                if self.credits_window {
+                    plugins.resolve_existing_debrid_on(provider, hash, selector).await
+                } else {
+                    plugins.resolve_debrid_on(provider, hash, selector).await
+                }
+            };
+            let record_attempt =
+                |outcome: &velvet_plugins::DebridResolveOutcome,
+                 spent: &mut f64,
+                 monthly_limit: &mut bool,
+                 rate_limited: &mut bool| {
+                    *spent += f64::from(outcome.meter.requests);
+                    if outcome.meter.rate_limited
+                        || matches!(
+                            outcome.result,
+                            Err(velvet_plugins::DebridFailure::RateLimited { .. })
+                        )
+                    {
+                        *rate_limited = true;
+                        budget.penalize(
+                            provider,
+                            outcome.meter.retry_after.unwrap_or(Duration::from_secs(30)),
+                        );
+                    }
+                    if outcome.meter.monthly_limit {
+                        *monthly_limit = true;
+                    }
+                };
+            let mut monthly_limit = false;
+            let mut rate_limited = false;
+            let mut outcome = resolve_exact(&selector).await;
+            record_attempt(&outcome, &mut spent, &mut monthly_limit, &mut rate_limited);
+            if !monthly_limit
+                && !rate_limited
+                && provider == "premiumize"
+                && matches!(outcome.result, Err(velvet_plugins::DebridFailure::NoMatchingFile))
+                && pm_id.as_deref().is_some_and(|id| !id.starts_with('/'))
+            {
+                // Older Premiumize v2 components (6218e93) compare provider_file_id
+                // against the raw path, which may include a leading slash.
+                // Settle the spent permit and acquire a fresh one so retries never
+                // exceed their prepaid budget or bypass a provider cooldown.
+                permit.settle(spent);
+                spent = 0.0;
+                permit = acquire_permit(f64::from(plugins.resolve_allowance(provider))).await?;
+                let with_slash = velvet_plugins::FileSelector::Exact {
+                    file_idx: None,
+                    provider_file_id: Some(format!("/{file_path}")),
+                    file_path: Some(file_path.clone()),
+                    byte_length: Some(identity.byte_length),
+                };
+                outcome = resolve_exact(&with_slash).await;
+                record_attempt(&outcome, &mut spent, &mut monthly_limit, &mut rate_limited);
+            }
+            if !monthly_limit
+                && !rate_limited
+                && provider == "realdebrid"
+                && matches!(outcome.result, Err(velvet_plugins::DebridFailure::Unsupported))
+                && outcome.meter.requests == 0
+            {
+                // RD v2 components without stable torrent ordering refuse the
+                // index before making any request. The other fields still
+                // identify the exact file on those components.
+                let velvet_plugins::FileSelector::Exact { provider_file_id, file_path, byte_length, .. } = selector else {
+                    unreachable!();
+                };
+                let by_path = velvet_plugins::FileSelector::Exact {
+                    file_idx: None,
+                    provider_file_id: provider_file_id.clone(),
+                    file_path: file_path.clone(),
+                    byte_length,
+                };
+                outcome = resolve_exact(&by_path).await;
+                record_attempt(&outcome, &mut spent, &mut monthly_limit, &mut rate_limited);
+                let rd_legacy_miss = matches!(
+                    outcome.result,
+                    Err(velvet_plugins::DebridFailure::NoMatchingFile)
+                ) || (self.credits_window && outcome.meter.mutation_blocked);
+                if !monthly_limit
+                    && !rate_limited
+                    && rd_legacy_miss
+                    && provider_file_id.is_none()
+                    && let Some(one_based) = hit.file.file_idx.checked_add(1)
+                {
+                    // Older RD v2 components (6218e93) require provider_file_id even when
+                    // file_path + byte_length are supplied (and in credits_window mode the
+                    // blocked addMagnet fallback sets `mutation_blocked`); settle and
+                    // re-acquire so the retry stays within budget and respects cooldowns.
+                    permit.settle(spent);
+                    spent = 0.0;
+                    permit = acquire_permit(f64::from(plugins.resolve_allowance(provider))).await?;
+                    let with_rd_id = velvet_plugins::FileSelector::Exact {
+                        file_idx: None,
+                        provider_file_id: Some(one_based.to_string()),
+                        file_path,
+                        byte_length,
+                    };
+                    outcome = resolve_exact(&with_rd_id).await;
+                    record_attempt(&outcome, &mut spent, &mut monthly_limit, &mut rate_limited);
+                }
+            }
+            permit.settle(spent);
+            if monthly_limit {
+                return Err(crate::http::torbox_monthly_limit());
+            }
+            let cleanup = outcome.take_cleanup();
+            let file = outcome.result.map_err(|_| upstream_error("provider could not resolve the selected file"))?;
+            let expires_at = file
+                .expires_at_epoch
+                .and_then(|epoch| i64::try_from(epoch).ok())
+                .and_then(|epoch| chrono::DateTime::from_timestamp(epoch, 0));
+            Ok(VerifiedUrl {
+                identity,
+                url: ResolvedPinUrl {
+                    direct_url: file.direct_url,
+                    provider_id: provider.to_owned(),
+                    headers: file.headers,
+                    expires_at,
+                },
+                cleanup,
+            })
         })
     }
-}
-
-fn exact_link(data: DirectDownload, identity: FileIdentity) -> Result<VerifiedUrl, ApiError> {
-    if data.status != "success" {
-        return Err(upstream_error("provider inventory unavailable"));
-    }
-    let mut matched = data.content.into_iter().filter(|file| {
-        file.get("size").and_then(serde_json::Value::as_u64) == Some(identity.byte_length)
-            && file
-                .get("path")
-                .and_then(serde_json::Value::as_str)
-                .and_then(normalize_path)
-                .is_some_and(|path| path == identity.file_path)
-    });
-    let file = matched
-        .next()
-        .ok_or_else(|| upstream_error("provider inventory is missing the selected file"))?;
-    if matched.next().is_some() {
-        return Err(upstream_error(
-            "provider inventory contains ambiguous file identities",
-        ));
-    }
-    let direct_url = file
-        .get("link")
-        .and_then(serde_json::Value::as_str)
-        .filter(|link| allowed_link(link))
-        .ok_or_else(|| upstream_error("selected file has no eligible download URL"))?
-        .to_owned();
-    Ok(VerifiedUrl {
-        identity,
-        url: ResolvedPinUrl {
-            direct_url,
-            provider_id: PREMIUMIZE.into(),
-            headers: Vec::new(),
-            expires_at: None,
-        },
-    })
 }
 
 fn allowed_link(raw: &str) -> bool {
@@ -1297,9 +1380,7 @@ fn allowed_link(raw: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::extract::Form;
     use serde_json::{Value, json};
-    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use velvet_proto::{EntityKind, WorkDomain, WorkRecord};
 
@@ -2021,77 +2102,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exact_premiumize_verification_uses_full_path_and_length_in_mock_http() {
-        let app = Router::new().route(
-            "/directdl",
-            post(
-                |Query(query): Query<HashMap<String, String>>,
-                 Form(form): Form<HashMap<String, String>>| async move {
-                    assert_eq!(query["apikey"], "fixture");
-                    assert_eq!(form["src"], format!("magnet:?xt=urn:btih:{HASH}"));
-                    Json(json!({"status":"success","content":[
-                        {"path":"Other/E01.mkv","size":500,"link":"https://cdn.example/other"},
-                        {"path":"/./Pack\\E01.mkv","size":500,"link":"https://cdn.example/right",
-                         "stream_link":"https://cdn.example/wrong"}
-                    ]}))
-                },
-            ),
-        );
-        let (origin, task) = server(app).await;
-        let hit = fixture_hit();
-        let client = crate::providers::client().unwrap();
-        let budget = DebridBudgetPool::default();
-        let endpoint = format!("{origin}/directdl");
-        let adapter = Premiumize {
-            client: &client,
-            budget: &budget,
-            endpoint: &endpoint,
-            secret: "fixture".into(),
-            priority: Priority::Background,
-        };
-        let (resolved, fallback) = hedged_exact(&hit, true, &adapter, None).await.ok().unwrap();
-        assert_eq!(resolved.direct_url, "https://cdn.example/right");
-        assert!(fallback.is_none());
-        for body in [
-            json!({"status":"success","content":[{"path":"WrongRoot/Pack/E01.mkv","size":500,"link":"https://cdn.example/wrong"}]}),
-            json!({"status":"success","content":[{"path":"Pack/E01.mkv","size":501,"link":"https://cdn.example/wrong"}]}),
-            json!({"status":"success","content":[{"path":"Pack/E01.mkv","size":500,"link":"https://127.0.0.1/wrong"}]}),
-            json!({"status":"success","content":[{"path":"Pack/E01.mkv","size":500},{"path":"Pack/E01.mkv","size":500,"link":"https://cdn.example/right"}]}),
-        ] {
-            assert!(exact_link(serde_json::from_value(body).unwrap(), hit.identity()).is_err());
-        }
-        task.abort();
-    }
-
-    #[tokio::test]
     async fn premiumize_routes_verify_before_returning_urls_and_preserve_resume() {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let gate = (started.clone(), release.clone(), hold.clone());
-        let (provider, provider_task) = server(Router::new().route("/directdl",
-            post(move |Form(form): Form<HashMap<String,String>>| {
-                let (started, release, hold) = gate.clone();
-                async move {
-                    let hash = form["src"].strip_prefix("magnet:?xt=urn:btih:").unwrap();
+        struct Provider {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            hold: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl velvet_plugins::HttpTransport for Provider {
+            fn send(&self, req: velvet_plugins::OutboundRequest) -> BoxFuture<'static, Result<velvet_plugins::OutboundResponse, String>> {
+                let (started, release, hold) = (self.started.clone(), self.release.clone(), self.hold.clone());
+                Box::pin(async move {
+                    assert_eq!(req.url.path(), "/api/transfer/directdl");
+                    let body = req.body.as_deref().unwrap();
+                    let hash = url::form_urlencoded::parse(body).find(|(k, _)| k == "src")
+                        .and_then(|(_, v)| v.strip_prefix("magnet:?xt=urn:btih:").map(str::to_owned)).unwrap();
                     if hold.load(Ordering::Relaxed) {
                         started.notify_one();
                         release.notified().await;
                     }
-                    Json(json!({"status":"success","content":[
-                        {"path":123,"size":[]},
-                        {"path":"Pack/E01.mkv","size":500,"link":format!("https://cdn.example/{hash}")}
-                    ]}))
-                }
-            }),
-        )).await;
+                    Ok(velvet_plugins::OutboundResponse {
+                        status: 200, headers: vec![], body: serde_json::to_vec(&json!({"status":"success","content":[
+                            {"path":"Other/E01.mkv","size":500,"link":"https://cdn.example/wrong"},
+                            {"path":"/./Pack\\E01.mkv","size":500,"link":format!("https://cdn.example/{hash}")}
+                        ]})).unwrap()
+                    })
+                })
+            }
+        }
         let dir = tempfile::tempdir().unwrap();
-        let (state, work) = test_brain(dir.path()).await;
-        state.secrets.write().unwrap().premiumize_api_key = Some("fixture".into());
-        let (api, api_task) = server(
-            routes_with_endpoint(format!("{provider}/directdl").into()).with_state(state.clone()),
-        )
-        .await;
+        let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/dist");
+        if !dist.join("premiumize.component.wasm").exists() && std::env::var_os("VELVET_SKIP_PLUGINS").is_some() {
+            return;
+        }
+        let state = Arc::new(BrainState::new_with_plugin_transport(
+            crate::config::BrainConfig { data_dir: dir.path().to_owned(), plugins_dir: dist, ..Default::default() },
+            velvet_plugins::SecretConfig { premiumize_api_key: Some("fixture-premiumize-key".into()), ..Default::default() },
+            Arc::new(Provider { started: started.clone(), release: release.clone(), hold: hold.clone() }),
+        ).await.unwrap());
+        let work = state.db.create_work(&WorkRecord::new(EntityKind::Cour, WorkDomain::Anime, "Pin fixture")).await.unwrap();
+        let (api, api_task) = server(crate::http::create_router(state.clone())).await;
         let root = format!("{api}/api/v1/pins/{work}");
         let client = reqwest::Client::new();
         let mut pack = json!({"provider_id":"premiumize","info_hash":HASH,
@@ -2185,7 +2237,6 @@ mod tests {
             format!("https://cdn.example/{HASH}")
         );
         api_task.abort();
-        provider_task.abort();
     }
 
     fn fixture_hit() -> PinHit {
@@ -2221,6 +2272,7 @@ mod tests {
                         headers: Vec::new(),
                         expires_at: None,
                     },
+                    cleanup: None,
                 })
             })
         }
@@ -2254,14 +2306,14 @@ mod tests {
         );
         assert_eq!(mutating.calls.load(Ordering::Relaxed), 0);
         assert_eq!(fast.calls.load(Ordering::Relaxed), 0);
-        let (winner, fallback) = hedged_exact(&hit, false, &mutating, Some(&fast))
+        let (winner, fallback, _) = hedged_exact(&hit, false, &mutating, Some(&fast))
             .await
             .ok()
             .unwrap();
         assert_eq!(winner.direct_url, mutating.url);
         assert!(fallback.is_none());
         assert_eq!(fast.calls.load(Ordering::Relaxed), 0);
-        let (winner, fallback) = hedged_exact(&hit, true, &slow, Some(&fast))
+        let (winner, fallback, _) = hedged_exact(&hit, true, &slow, Some(&fast))
             .await
             .ok()
             .unwrap();

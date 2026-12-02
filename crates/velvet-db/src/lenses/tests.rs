@@ -1592,6 +1592,7 @@ fn work_ev(kind: EntityKind, domain: WorkDomain, title: &str, ids: EvidenceIds) 
         next_airing_episode: None,
         original_language: None,
         overview: None,
+        rating: None,
         genres: vec![],
         tags: vec![],
         poster_url: None,
@@ -2434,4 +2435,23 @@ async fn top_anime_studios_filters_aggregates_in_sql_and_pins_index() {
 
     drop(db);
     cleanup(&path);
+}
+
+#[tokio::test]
+async fn work_ratings_are_independent_by_source_and_cascade() {
+    let (db, _path) = open("ratings").await;
+    let mut cour = work_ev(EntityKind::Cour, WorkDomain::Anime, "Cour", ids(|i| i.anilist = Some(86)));
+    cour.rating = Some(8.6);
+    db.import_evidence("anilist", &[cour.clone()], &[], &[]).await.unwrap();
+    let work = db.resolve_work_id("anilist", "anime", "86", None).await.unwrap().unwrap();
+    cour.rating = Some(7.29);
+    db.import_evidence("tmdb", &[cour.clone()], &[], &[]).await.unwrap();
+    assert_eq!(db.work_rating(work, "anilist").await.unwrap(), Some(86));
+    assert_eq!(db.work_rating(work, "tmdb").await.unwrap(), Some(73));
+    cour.rating = None;
+    db.import_evidence("anilist", &[cour], &[], &[]).await.unwrap();
+    assert_eq!(db.work_rating(work, "anilist").await.unwrap(), None);
+    assert_eq!(db.work_rating(work, "tmdb").await.unwrap(), Some(73));
+    assert!(db.delete_work(work).await.unwrap());
+    assert_eq!(db.work_rating(work, "tmdb").await.unwrap(), None);
 }

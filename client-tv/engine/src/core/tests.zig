@@ -6506,3 +6506,24 @@ test "Sub-sync: escape row sits beneath the active timed track and toggles origi
     const rows2 = app.railSubtitleRows(&rows_buf);
     for (rows2) |r| try std.testing.expect(r != .sync_timing);
 }
+
+test "spine scores parse and only appear when two entries can be compared" {
+    const allocator = std.testing.allocator;
+    var payload = try json_parse.parseSeriesPayload(allocator,
+        \\{"item":{"id":"al:1","title":"Show","kind":"anime"},"work_native":true,
+        \\"seasons":[{"season_number":1,"rating":8.6},{"season_number":2,"rating":9},
+        \\{"season_number":3},{"season_number":4,"rating":11}]}
+    );
+    defer payload.deinit(allocator);
+    const detail = &payload.detail;
+    try std.testing.expectEqual(@as(?f32, 8.6), detail.seasons[0].rating);
+    try std.testing.expectEqual(@as(?f32, 9), detail.seasons[1].rating);
+    try std.testing.expectEqual(@as(?f32, null), detail.seasons[2].rating);
+    try std.testing.expectEqual(@as(?f32, null), detail.seasons[3].rating);
+    try std.testing.expect(types.showSpineRatings(detail.seasons, detail.work_native));
+    detail.work_native = false;
+    try std.testing.expect(!types.showSpineRatings(detail.seasons, detail.work_native));
+    detail.work_native = true;
+    detail.seasons[1].rating = null;
+    try std.testing.expect(!types.showSpineRatings(detail.seasons, detail.work_native));
+}

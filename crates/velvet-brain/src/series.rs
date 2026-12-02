@@ -373,6 +373,7 @@ pub async fn fetch_feed_page(
         tracing::debug!(feed, error = %err, "batched feed progress failed");
     }
     if section == "anime" {
+        crate::anime_enrich::refresh_crosswalk_ratings(state, &mut items).await;
         crate::anime_enrich::clear_uncovered_legacy_work_ids(state, &mut items).await;
     }
 
@@ -476,6 +477,7 @@ async fn build_feed_page(
     cache_key: &str,
 ) -> Result<Arc<CachedFeedPage>> {
     let raw_items = state.plugins.fetch_feed(feed, page).await?;
+    let observed_at = chrono::Utc::now();
     let has_more = raw_items.len() >= 15 && !is_boxoffice;
     let raw_items = dedupe_by_id(raw_items);
     let raw_items = fill_missing_art(state, raw_items).await;
@@ -490,7 +492,7 @@ async fn build_feed_page(
     }
     // Serve and cache the merged rows so previously hydrated fields (Anime
     // kind, clearlogos, IMDb ids, ...) survive bare feed entries.
-    if let Ok(merged) = state.db.upsert_catalog_items(&items).await
+    if let Ok(merged) = state.db.upsert_catalog_items_observed(&items, observed_at).await
         && merged.len() == items.len()
     {
         items = merged;
@@ -606,7 +608,11 @@ pub async fn fetch_series_detail(
             .and_then(crate::subtitles::normalize_lang_code)
     {
         item.original_language = Some(lang);
-        let _ = state.db.upsert_catalog_item(&item).await;
+        // Patch only the language without re-writing a cached rating observation.
+        let mut lang_patch = item.clone();
+        lang_patch.rating = None;
+        lang_patch.rating_source = None;
+        let _ = state.db.upsert_catalog_item(&lang_patch).await;
     }
 
     // 3. Load all per-episode progress rows (anime finishes at 88%) and
@@ -720,6 +726,7 @@ pub async fn fetch_series_detail(
         &next_season_episodes,
     );
 
+    crate::anime_enrich::refresh_crosswalk_ratings(state, std::slice::from_mut(&mut item)).await;
     Ok(SeriesDetailResponse {
         item,
         seasons,
@@ -2269,6 +2276,7 @@ mod tests {
             premiered: None,
             overview: String::new(),
             rating: None,
+            rating_source: None,
             mdblist_score: None,
             runtime_mins: None,
             certification: None,
@@ -2324,6 +2332,7 @@ mod tests {
             premiered: None,
             overview: String::new(),
             rating: None,
+            rating_source: None,
             mdblist_score: None,
             runtime_mins: None,
             certification: None,
@@ -2371,6 +2380,7 @@ mod tests {
                 premiered: None,
                 overview: String::new(),
                 rating: None,
+                rating_source: None,
                 mdblist_score: None,
                 runtime_mins: None,
                 certification: None,

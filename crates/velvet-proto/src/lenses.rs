@@ -1153,6 +1153,9 @@ pub struct WorkEvidence {
     pub original_language: Option<String>,
     #[serde(default)]
     pub overview: Option<String>,
+    /// Provider score on a 0–10 scale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating: Option<f32>,
     #[serde(default)]
     pub genres: Vec<String>,
     #[serde(default)]
@@ -1508,6 +1511,7 @@ mod tests {
             next_airing_episode: None,
             original_language: Some("ja".into()),
             overview: None,
+            rating: None,
             genres: vec!["Fantasy".into()],
             tags: vec![EvidenceTag { slug: "elf".into(), name: "Elf".into(), category: None, rank: 90, spoiler: false }],
             poster_url: None,

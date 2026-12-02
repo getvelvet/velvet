@@ -88,6 +88,15 @@ CREATE TABLE IF NOT EXISTS works (
     updated_at       TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS work_ratings (
+    work_id INTEGER NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    score_100 INTEGER,
+    votes INTEGER,
+    observed_at TEXT NOT NULL,
+    PRIMARY KEY (work_id, source)
+);
+
 -- Durable, monotonic work id allocator: a deleted work's id is never
 -- reassigned, so a delayed alias or receipt can never land on another title.
 CREATE TABLE IF NOT EXISTS work_id_sequence (
@@ -197,6 +206,90 @@ const EDGE_COLS: &str =
 const RECEIPT_COLS: &str = "viewer_id, work_id, unit_kind, season_num, unit_start, unit_end, cut, position_secs, \
     duration_secs, percent, watched, source_print, last_played";
 
+pub(crate) fn score_100(rating: f32) -> Option<u8> {
+    (rating.is_finite() && rating > 0.0 && rating <= 10.0)
+        .then(|| (rating * 10.0).round() as u8)
+        .filter(|score| *score > 0)
+}
+
+pub(crate) async fn write_work_rating(
+    conn: &Connection,
+    work_id: i64,
+    source: &str,
+    rating: Option<u8>,
+    observed_at: &str,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO work_ratings (work_id, source, score_100, observed_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (work_id, source) DO UPDATE SET
+             score_100 = excluded.score_100, votes = excluded.votes, observed_at = excluded.observed_at
+         WHERE excluded.observed_at >= work_ratings.observed_at",
+        (
+            work_id,
+            source.to_owned(),
+            rating.map_or(TursoValue::Null, |score| TursoValue::Integer(i64::from(score))),
+            observed_at.to_owned(),
+        ),
+    ).await?;
+    Ok(())
+}
+
+pub(crate) async fn read_work_rating(conn: &Connection, work_id: i64, source: &str) -> Result<Option<u8>> {
+    let mut rows = conn.query(
+        "SELECT score_100 FROM work_ratings WHERE work_id = ?1 AND source = ?2",
+        (work_id, source.to_owned()),
+    ).await?;
+    let Some(row) = rows.next().await? else { return Ok(None) };
+    Ok(match row.get_value(0)? {
+        TursoValue::Integer(score) if (1..=100).contains(&score) => Some(score as u8),
+        _ => None,
+    })
+}
+
+impl VelvetDb {
+    pub async fn work_rating(&self, work_id: i64, source: &str) -> Result<Option<u8>> {
+        let conn = self.lock_conn().await?;
+        read_work_rating(&conn, work_id, source).await
+    }
+}
+
+// Existing databases used NOT NULL for scores. Keep all observations and
+// their original timestamps while widening the column to store withdrawals.
+async fn migrate_rating_withdrawals(conn: &Connection) -> Result<()> {
+    let mut columns = conn.query("PRAGMA table_info(work_ratings)", ()).await?;
+    let mut score_required = false;
+    while let Some(row) = columns.next().await? {
+        if row.get::<String>(1)? == "score_100" {
+            score_required = row.get::<i64>(3)? != 0;
+        }
+    }
+    drop(columns);
+    if !score_required {
+        return Ok(());
+    }
+    conn.execute("BEGIN IMMEDIATE", ()).await?;
+    let result = conn.execute_batch(
+        "CREATE TABLE work_ratings_nullable (
+            work_id INTEGER NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
+            source TEXT NOT NULL,
+            score_100 INTEGER,
+            votes INTEGER,
+            observed_at TEXT NOT NULL,
+            PRIMARY KEY (work_id, source)
+        );
+        INSERT INTO work_ratings_nullable (work_id, source, score_100, votes, observed_at)
+            SELECT work_id, source, score_100, votes, observed_at FROM work_ratings;
+        DROP TABLE work_ratings;
+        ALTER TABLE work_ratings_nullable RENAME TO work_ratings;",
+    ).await;
+    if let Err(err) = result {
+        let _ = conn.execute("ROLLBACK", ()).await;
+        return Err(err).context("failed to migrate work rating withdrawals");
+    }
+    commit_or_rollback(conn, "failed to commit work rating migration").await
+}
+
 /// Create Foundation 1 objects and require foreign-key enforcement (the
 /// cascades below depend on it).
 pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
@@ -210,6 +303,7 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     };
     drop(rows);
     ensure!(enabled, "PRAGMA foreign_keys must be ON for work cascades");
+    migrate_rating_withdrawals(conn).await?;
     // Seed the id sequence once, from the highest id that exists before any
     // later delete could hide it (works created before the sequence existed).
     conn.execute(

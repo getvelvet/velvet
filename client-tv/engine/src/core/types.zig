@@ -787,12 +787,24 @@ pub const SeasonSummary = struct {
     watched_count: u16 = 0,
     in_progress_episode: ?u16 = null,
 
+    rating: ?f32 = null,
+
     pub fn deinit(self: *SeasonSummary, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
         allocator.free(self.overview);
         if (self.poster_path) |s| allocator.free(s);
     }
 };
+
+pub fn showSpineRatings(seasons: []const SeasonSummary, work_native: bool) bool {
+    if (!work_native) return false;
+    var rated: usize = 0;
+    for (seasons) |season| {
+        if (season.rating != null) rated += 1;
+        if (rated >= 2) return true;
+    }
+    return false;
+}
 
 pub const EpisodeItem = struct {
     season: u16 = 1,

@@ -154,6 +154,15 @@ impl RemoteHub {
                     self.broadcast_device_list();
                 }
             }
+            RemoteEvent::PlaybackFailed { ref device_id, ref code } => {
+                if code == "TORBOX_MONTHLY_LIMIT"
+                    && self.inner.lock().unwrap().devices.get(device_id)
+                        .is_some_and(|device| device.connection_id == Some(source))
+                    && let Ok(message) = serde_json::to_string(&event)
+                {
+                    self.broadcast_where(message, |connection| connection.device_id.is_none());
+                }
+            }
             RemoteEvent::DeviceList { .. } => {
                 self.send_to_connection(source, self.device_list_message());
             }

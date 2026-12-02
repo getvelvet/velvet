@@ -351,6 +351,7 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
         premiered: None,
         overview: String::new(),
         rating: None,
+        rating_source: None,
         mdblist_score: None,
         runtime_mins: None,
         certification: None,

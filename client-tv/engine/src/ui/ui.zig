@@ -3142,6 +3142,7 @@ pub const VelvetUi = struct {
 
         // Season stack (bottom-anchored, windowed to 4 rows)
         const n_seasons = series.seasons.len;
+        const show_spine_ratings = core.types.showSpineRatings(series.seasons, series.work_native);
         if (n_seasons > 0) {
             const visible: usize = @min(n_seasons, 4);
             const stack_h = @as(f32, @floatFromInt(visible)) * S.SEASON_ROW_H;
@@ -3169,7 +3170,8 @@ pub const VelvetUi = struct {
                 } });
                 open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() }, .childGap = 4, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
                 const col = if (focused) theme.COLOR_ACCENT else if (active) theme.COLOR_INK else theme.COLOR_PEWTER;
-                const fit = self.fitText(s.name, theme.FONT_SERIF, theme.SIZE_SEASON, 30, SERIES_LEFT_W - 190);
+                const name_width = SERIES_LEFT_W - 190;
+                const fit = self.fitText(s.name, theme.FONT_SERIF, theme.SIZE_SEASON, 30, name_width);
                 text(fit.s, theme.FONT_SERIF, fit.size, col, 50);
                 open(.{
                     .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(2) } },
@@ -3178,11 +3180,38 @@ pub const VelvetUi = struct {
                 close();
                 close();
                 growX();
+                const count = if (s.episode_count > 0)
+                    self.fmt("{d} of {d}", .{ @min(s.watched_count, s.episode_count), s.episode_count })
+                else
+                    null;
+                if (show_spine_ratings) {
+                    open(.{ .layout = .{
+                        .sizing = .{ .width = clay_wrap.sizingFixed(106), .height = clay_wrap.sizingFit() },
+                        .childGap = 2,
+                        .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT },
+                        .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+                    } });
+                    if (count) |label| text(label, theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_STONE, 24);
+                    if (s.rating) |score| {
+                        open(.{ .layout = .{
+                            .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(24) },
+                            .childGap = 6,
+                            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                        } });
+                        self.icon(.star, 17, theme.N_STONE);
+                        text(self.fmt("{d:.1}", .{score}), theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_STONE, 24);
+                        close();
+                    }
+                    close();
+                } else if (count) |label| {
+                    text(label, theme.FONT_REGULAR, theme.SIZE_METADATA, theme.COLOR_STONE, 35);
+                }
                 if (s.episode_count > 0) {
-                    text(self.fmt("{d} of {d}", .{ @min(s.watched_count, s.episode_count), s.episode_count }), theme.FONT_REGULAR, theme.SIZE_METADATA, theme.COLOR_STONE, 35);
                     const done = s.watched_count >= s.episode_count;
                     const frac = @as(f32, @floatFromInt(s.watched_count)) / @as(f32, @floatFromInt(s.episode_count));
                     self.ring(30, frac, done, 0.9);
+                } else if (show_spine_ratings) {
+                    space(30, 1);
                 }
                 close();
             }

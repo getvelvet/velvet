@@ -151,6 +151,13 @@ pub struct UpNextRef {
     pub air_date: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RatingSource {
+    Anilist,
+    Tmdb,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaItem {
     pub id: String, // e.g. "movie:474350" or "series:94404"
@@ -161,6 +168,9 @@ pub struct MediaItem {
     pub premiered: Option<String>,
     pub overview: String,
     pub rating: Option<f32>,
+    /// Authority for the rating, including when that source withheld its score.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating_source: Option<RatingSource>,
     pub mdblist_score: Option<u8>,
     pub runtime_mins: Option<u16>,
     pub certification: Option<String>,
@@ -692,6 +702,10 @@ pub enum RemoteEvent {
         now_playing: Option<NowPlayingState>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         telemetry: Option<DeviceTelemetry>,
+    },
+    PlaybackFailed {
+        device_id: String,
+        code: String,
     },
     DeviceList {
         devices: Vec<ConnectedDeviceSummary>,

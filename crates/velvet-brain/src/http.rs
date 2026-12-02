@@ -154,6 +154,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/media/{id}", get(media_detail))
         .route("/api/v1/streams/resolve", post(resolve_stream))
         .route("/api/v1/streams/play", post(play_stream))
+        .route("/api/v1/streams/release", post(release_stream))
         .route("/api/v1/playback/outcome", post(playback_outcome))
         .route("/api/v1/subtitles/search", post(search_subtitles))
         // Every reply on the capability route, extractor rejections included, is no-store.
@@ -456,7 +457,7 @@ async fn require_trusted_host(
     next.run(request).await
 }
 
-fn peer_ip(connect: Option<&Extension<ConnectInfo<SocketAddr>>>) -> Option<IpAddr> {
+pub(crate) fn peer_ip(connect: Option<&Extension<ConnectInfo<SocketAddr>>>) -> Option<IpAddr> {
     connect.map(|Extension(ConnectInfo(addr))| addr.ip())
 }
 
@@ -854,6 +855,7 @@ async fn media_detail(
             .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
             .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("media {id} not found")))?,
     };
+    crate::anime_enrich::refresh_crosswalk_ratings(&state, std::slice::from_mut(&mut item)).await;
     if let Ok(Some(progress)) = state.db.latest_media_progress(&item.id, item.kind).await {
         item.progress = Some(progress);
     }
@@ -892,13 +894,13 @@ async fn search_subtitles(
 
 /// A request straight from the viewer's own network (never through a proxy),
 /// or any peer when preflight may reach private hosts (local fixtures).
-fn direct_lan_peer(
+pub(crate) fn direct_lan_peer(
     state: &BrainState,
     connect: Option<&Extension<ConnectInfo<SocketAddr>>>,
     headers: &HeaderMap,
 ) -> bool {
-    let peer = peer_ip(connect).filter(|_| !forwarded(headers));
-    peer.is_some_and(crate::preflight::peer_on_lan) || state.preflight.prober().allows_private()
+    !forwarded(headers)
+        && (peer_ip(connect).is_some_and(crate::preflight::peer_on_lan) || state.preflight.prober().allows_private())
 }
 
 #[derive(Deserialize)]
@@ -1073,96 +1075,161 @@ fn requesting_device(access: Option<&ClientAccess>, claimed: Option<&str>) -> Op
     }
 }
 
-/// One debrid resolve through the interactive debrid budget.
-async fn resolve_debrid_budgeted(
-    state: &Arc<BrainState>,
-    debrid: Option<&str>,
-    info_hash: &str,
+/// A play's route stays fixed across episode-coordinate retries.
+struct DebridPlay<'a> {
+    providers: Vec<String>,
+    hash: &'a str,
     file_idx: Option<u32>,
-    season: Option<u16>,
-    episode: Option<u16>,
-) -> Result<ResolvedPlayback, String> {
-    let providers = match debrid {
-        Some(id) => vec![id.to_string()],
-        None => state.plugins.debrid_provider_ids(),
-    };
-    if providers.is_empty() {
-        return state
-            .plugins
-            .resolve_debrid(debrid, info_hash, file_idx, season, episode)
-            .await
-            .map_err(|err| format!("{err:#}"));
+    origin: crate::debrid_play::RouteOrigin,
+}
+
+const TORBOX_MONTHLY_LIMIT: &str = "TorBox has reached its monthly download limit.";
+
+pub(crate) fn torbox_monthly_limit() -> ApiError {
+    coded_error(StatusCode::TOO_MANY_REQUESTS, "TORBOX_MONTHLY_LIMIT", TORBOX_MONTHLY_LIMIT,
+        Some("Try another source or wait for your TorBox allowance to reset."))
+}
+
+type PlayResolveResult = (
+    ResolvedPlayback,
+    Option<crate::debrid_play::Reservation>,
+    Option<(crate::preflight::oracle::ResolveKey, velvet_plugins::CreatedTorrentGuard)>,
+);
+
+impl DebridPlay<'_> {
+    async fn resolve(
+        &self, state: &Arc<BrainState>, (season, episode): FileCoords,
+    ) -> Result<PlayResolveResult, String> {
+        use crate::config::DebridIpPolicy;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        let mut errors = Vec::new();
+        for provider in &self.providers {
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            let single_ip = state.config.debrid_ip_policy(provider) == DebridIpPolicy::SingleIp;
+            let origin = self.origin;
+            let reservation = if single_ip {
+                match state.preflight.debrid_routes.reserve(provider, origin) {
+                    Ok(reservation) => Some(reservation),
+                    Err(err) => {
+                        errors.push(format!("{provider}: {err}"));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let key = (
+                Some(provider.clone()),
+                crate::preflight::normalize_hash(self.hash),
+                self.file_idx,
+                season,
+                episode,
+                origin.is_lan(),
+                state.plugins.credential_generation(),
+            );
+            let selector = velvet_plugins::FileSelector::heuristic(self.file_idx, season, episode);
+            // Remote single-IP resolves bypass the shared memo so distinct remote IPs
+            // or unknown forwarded peers can never inherit another peer's URL, while
+            // still running on a detached task so caller disconnect preserves provider
+            // cleanup and keeps the single-IP route reservation alive until completion.
+            let result = if single_ip && !origin.is_lan() {
+                let state_for_call = state.clone();
+                let id = provider.clone();
+                let hash = self.hash.to_owned();
+                let flight_reservation = reservation.clone();
+                tokio::spawn(async move {
+                    let _flight_route = flight_reservation;
+                    resolve_debrid_budgeted(&state_for_call, &id, &hash, &selector, deadline).await
+                })
+                .await
+                .unwrap_or_else(|err| Err(format!("resolve task failed: {err}")))
+            } else {
+                let state_for_call = state.clone();
+                let id = provider.clone();
+                let hash = self.hash.to_owned();
+                let flight_reservation = reservation.clone();
+                state.preflight.memo.resolve_guarded(key.clone(), move || async move {
+                    // Keep the caller's single-IP reservation alive even if the caller disconnects.
+                    let _flight_route = flight_reservation;
+                    resolve_debrid_budgeted(&state_for_call, &id, &hash, &selector, deadline).await
+                }).await
+            };
+            match result {
+                Ok((playback, cleanup)) => {
+                    return Ok((playback, reservation, cleanup.map(|guard| (key, guard))));
+                }
+                Err(err) => errors.push(err),
+            }
+        }
+        if errors.is_empty() {
+            return Err("no configured debrid provider has this torrent cached".into());
+        }
+        Err(errors.join("; "))
     }
-    // Each provider is tried in load order under its own budget, so a provider
-    // cooling down after a 429 is skipped quickly instead of holding the play.
-    let total = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+}
+
+/// Resolve on one provider under its own budget. Failures leave other
+/// providers' cache truth and cooldowns untouched.
+async fn resolve_debrid_budgeted(
+    state: &BrainState,
+    provider: &str,
+    info_hash: &str,
+    selector: &velvet_plugins::FileSelector,
+    deadline: tokio::time::Instant,
+) -> Result<(ResolvedPlayback, Option<velvet_plugins::CreatedTorrentGuard>), String> {
+    use velvet_plugins::DebridFailure;
     let started = chrono::Utc::now();
-    let mut errors = Vec::new();
-    for provider in &providers {
-        let wait = (tokio::time::Instant::now() + PROVIDER_BUDGET_WAIT).min(total);
-        // Prepay exactly the upstream requests the plugin host allows one
-        // resolve through this provider (five for a v1 Real-Debrid resolve).
-        let cost = state.plugins.resolve_allowance(provider) as f64;
-        let permit = match state
-            .preflight
-            .budget
-            .acquire(&[provider.as_str()], crate::preflight::budget::Priority::Interactive, cost, wait)
-            .await
-        {
-            Ok(permit) => permit,
-            Err(err) => {
-                errors.push(format!("{provider}: {BUDGET_ERROR_PREFIX}{err}"));
-                continue;
+    let permit = state
+        .preflight
+        .budget
+        .acquire(&[provider], crate::preflight::budget::Priority::Interactive,
+            f64::from(state.plugins.resolve_allowance(provider)), (tokio::time::Instant::now() + PROVIDER_BUDGET_WAIT).min(deadline))
+        .await
+        .map_err(|err| format!("{provider}: {BUDGET_ERROR_PREFIX}{err}"))?;
+    let mut outcome = state.plugins.resolve_debrid_on(provider, info_hash, selector).await;
+    let cleanup = outcome.take_cleanup();
+    let meter = outcome.meter;
+    let failure = outcome.result.as_ref().err();
+    let typed_wait = match failure {
+        Some(DebridFailure::RateLimited { retry_after }) => *retry_after,
+        _ => None,
+    };
+    let message = failure.map(|err| err.legacy_text(matches!(selector, velvet_plugins::FileSelector::Episode { .. })));
+    if meter.rate_limited || message.as_deref().is_some_and(is_rate_limited) {
+        let cooldown = meter.retry_after
+            .or(typed_wait)
+            .or_else(|| message.as_deref().and_then(velvet_plugins::retry_after_from_message))
+            .unwrap_or(RATE_LIMIT_COOLDOWN);
+        state.preflight.budget.penalize(provider, cooldown);
+    }
+    permit.settle(f64::from(meter.requests));
+    let db = state.db.clone();
+    match outcome.result {
+        Ok(playback) => {
+            if !playback.account_scoped {
+                let (provider, hash) = (provider.to_owned(), info_hash.to_owned());
+                tokio::spawn(async move { crate::preflight::oracle::mark_ready(&db, &provider, &hash).await });
             }
-        };
-        let metered = state
-            .plugins
-            .resolve_debrid_metered(Some(provider), info_hash, file_idx, season, episode)
-            .await;
-        let (result, generation, meter) = (metered.result, metered.generation, metered.meter);
-        // A cooldown goes in before the permit refunds and wakes waiters, so
-        // nothing queued for this provider slips out first: the upstream's
-        // own backoff (a 429, or a 503 with Retry-After), else a limit the
-        // plugin only reported in words.
-        let reported = result.as_ref().err().map(|err| format!("{err:#}")).filter(|m| is_rate_limited(m));
-        if meter.rate_limited || reported.is_some() {
-            // The upstream's header wins; else the plugin's own figure.
-            let cooldown = meter
-                .retry_after
-                .or_else(|| reported.as_deref().and_then(velvet_plugins::retry_after_from_message))
-                .unwrap_or(RATE_LIMIT_COOLDOWN);
-            state.preflight.budget.penalize(provider, cooldown);
+            Ok((playback, cleanup))
         }
-        // Unused prepaid requests (an account-ref fast path, an early
-        // failure) go back to this provider's bucket.
-        permit.settle(meter.requests as f64);
-        // Each provider's own answer updates its own cache truth, inside the
-        // flight: a success proves `ready`, a definitive miss clears it.
-        match result {
-            Ok(playback) => {
-                // A play served from the user's own torrent says nothing about
-                // the provider's shared cache.
-                if !playback.account_scoped {
-                    let (db, provider, hash) = (state.db.clone(), provider.clone(), info_hash.to_string());
-                    tokio::spawn(async move { crate::preflight::oracle::mark_ready(&db, &provider, &hash).await });
-                }
-                return Ok(playback);
+        Err(err) => {
+            let message = message.unwrap_or_default();
+            if err == DebridFailure::NotCached || is_definitive_miss(provider, &message) {
+                forget_failed_play(state, provider, info_hash, outcome.generation);
+                let (provider, hash) = (provider.to_owned(), info_hash.to_owned());
+                tokio::spawn(async move {
+                    crate::preflight::oracle::invalidate_ready(&db, &[provider], &hash, started).await;
+                });
             }
-            Err(err) => {
-                let message = format!("{err:#}");
-                if is_definitive_miss(provider, &message) {
-                    forget_failed_play(state, provider, info_hash, generation);
-                    let db = state.db.clone();
-                    let (provider, hash) = (provider.clone(), info_hash.to_string());
-                    tokio::spawn(async move {
-                        crate::preflight::oracle::invalidate_ready(&db, &[provider], &hash, started).await;
-                    });
-                }
-                errors.push(format!("{provider}: {message}"));
+            if meter.monthly_limit {
+                Err(TORBOX_MONTHLY_LIMIT.into())
+            } else {
+                Err(format!("{provider}: {message}"))
             }
         }
     }
-    Err(errors.join("; "))
 }
 
 /// A definitive miss through `provider` under credential `generation`,
@@ -1215,7 +1282,7 @@ fn is_definitive_miss(provider: &str, message: &str) -> bool {
 }
 
 /// A request a reverse proxy forwarded: its socket peer is the proxy, not the TV.
-fn forwarded(headers: &HeaderMap) -> bool {
+pub(crate) fn forwarded(headers: &HeaderMap) -> bool {
     ["forwarded", "x-forwarded-for", "x-real-ip", "tailscale-user-login"]
         .iter()
         .any(|name| headers.contains_key(*name))
@@ -1281,11 +1348,7 @@ async fn play_stream(
             "headers": [],
         })));
     }
-    let debrid = request.debrid_id.or(request.debrid_provider).or_else(|| {
-        candidate
-            .as_ref()
-            .and_then(|candidate| candidate.debrid_provider.clone())
-    });
+    let explicit_provider = request.debrid_id.or(request.debrid_provider);
     let file_idx = request
         .file_idx
         .or_else(|| candidate.as_ref().and_then(|candidate| candidate.file_idx));
@@ -1315,7 +1378,7 @@ async fn play_stream(
         ));
     };
 
-    let missing_key = match debrid.as_deref() {
+    let missing_key = match explicit_provider.as_deref() {
         Some(slot)
             if velvet_plugins::KNOWN_SLOTS
                 .iter()
@@ -1397,23 +1460,18 @@ async fn play_stream(
         (None, None) => (req_season, req_episode),
     };
 
-    // Identical plays (a double press, an automatic retry) share one resolve.
-    let memo_key = (
-        debrid.clone(),
-        crate::preflight::normalize_hash(&info_hash),
-        file_idx,
-        play_season,
-        play_episode,
-    );
-    let mut result: Result<ResolvedPlayback, String> = {
-        let state = state.clone();
-        let debrid = debrid.clone();
-        let hash = info_hash.clone();
-        state.clone().preflight.memo.resolve(memo_key, move || async move {
-            resolve_debrid_budgeted(&state, debrid.as_deref(), &hash, file_idx, play_season, play_episode).await
-        })
-        .await
+    let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
+    let origin = crate::debrid_play::RouteOrigin::from_peer(lan, peer);
+    let providers = match explicit_provider {
+        Some(provider) => vec![provider],
+        None => crate::debrid_play::provider_order(
+            &state, &info_hash, candidate.as_ref().and_then(|item| item.debrid_provider.as_deref()), lan,
+        ).await,
     };
+    let play = DebridPlay {
+        providers, hash: &info_hash, file_idx, origin,
+    };
+    let mut result = play.resolve(&state, (play_season, play_episode)).await;
     if let (Err(err), Some(m)) = (&result, mapped)
         && m.remapped
         && err.to_string().contains("no file matches")
@@ -1421,20 +1479,12 @@ async fn play_stream(
         // Anime batch packs sometimes use absolute numbering (e.g. "- 59") or TMDb's S01E59;
         // retry with absolute episode then original TMDb coordinates before failing.
         if let Some(abs_ep) = m.absolute {
-            result = resolve_debrid_budgeted(&state, debrid.as_deref(), &info_hash, file_idx, None, Some(abs_ep)).await;
+            result = play.resolve(&state, (None, Some(abs_ep))).await;
         }
         if let Err(err2) = &result
             && err2.contains("no file matches")
         {
-            result = resolve_debrid_budgeted(
-                &state,
-                debrid.as_deref(),
-                &info_hash,
-                file_idx,
-                request.season,
-                request.episode,
-            )
-            .await;
+            result = play.resolve(&state, (request.season, request.episode)).await;
         }
     }
     for &(season, episode) in native_plan.iter().skip(1) {
@@ -1442,9 +1492,15 @@ async fn play_stream(
         if !err.contains("no file matches") {
             break;
         }
-        result = resolve_debrid_budgeted(&state, debrid.as_deref(), &info_hash, file_idx, season, episode).await;
+        result = play.resolve(&state, (season, episode)).await;
     }
-    let playback: ResolvedPlayback = result.map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
+    let (playback, reservation, pending_created) = result.map_err(|err| {
+        if err.contains(TORBOX_MONTHLY_LIMIT) {
+            torbox_monthly_limit()
+        } else {
+            api_error(StatusCode::BAD_GATEWAY, err)
+        }
+    })?;
     let playback_id = after_debrid_play(
         &state,
         &info_hash,
@@ -1457,12 +1513,24 @@ async fn play_stream(
         peer,
     )
     .await;
+    if let Some((memo_key, guard)) = pending_created {
+        guard.keep();
+        state.preflight.memo.publish(memo_key, playback.clone());
+    }
+    let lease_id = reservation.map(|reservation| reservation.commit(
+        &crate::debrid_play::Viewer {
+            peer, media_id: request.media_id.as_deref(), season: request.season, episode: req_episode,
+        },
+        playback_id.as_deref(),
+        false,
+    ));
     Ok(Json(json!({
         "direct_url": playback.direct_url,
         "filename": playback.filename,
         "size_bytes": playback.size_bytes,
         "headers": playback.headers,
         "playback_id": playback_id,
+        "lease_id": lease_id,
     })))
 }
 
@@ -1583,8 +1651,23 @@ async fn after_debrid_play(
     Some(state.preflight.register_attempt(info_hash, key, &model))
 }
 
+#[derive(Deserialize)]
+struct StreamRelease {
+    lease_id: uuid::Uuid,
+}
+
+async fn release_stream(
+    State(state): State<Arc<BrainState>>,
+    Json(release): Json<StreamRelease>,
+) -> StatusCode {
+    state.preflight.debrid_routes.release(release.lease_id);
+    StatusCode::NO_CONTENT
+}
+
 #[derive(Debug, Deserialize)]
 struct PlaybackOutcomeRequest {
+    #[serde(default)]
+    lease_id: Option<uuid::Uuid>,
     /// From `/streams/play`. Each attempt records at most one outcome.
     #[serde(default)]
     playback_id: Option<String>,
@@ -1624,6 +1707,14 @@ async fn playback_outcome(
         return Err(api_error(StatusCode::BAD_REQUEST, "drops_per_min must be a finite, non-negative number"));
     }
     let attempt_id = request.playback_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
+    if kind != velvet_db::PlaybackOutcomeKind::Ok {
+        if let Some(lease_id) = request.lease_id {
+            state.preflight.debrid_routes.release(lease_id);
+        }
+        if let Some(id) = attempt_id {
+            state.preflight.debrid_routes.release_failed_attempt(id);
+        }
+    }
     let (info_hash, file_idx, device_model) = match attempt_id {
         Some(id) => match state.preflight.claim_attempt(id) {
             Some(attempt) => (attempt.info_hash, attempt.file_key, attempt.device_model),
@@ -1710,10 +1801,52 @@ async fn trailer(
         .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))
 }
 
+#[derive(Deserialize)]
+struct ProgressUpdate {
+    #[serde(flatten)]
+    progress: WatchProgress,
+    #[serde(default)]
+    playback_stopped: bool,
+    #[serde(default)]
+    lease_id: Option<uuid::Uuid>,
+}
+
 async fn progress(
     State(state): State<Arc<BrainState>>,
-    Json(progress): Json<WatchProgress>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(ProgressUpdate { progress, playback_stopped, lease_id }): Json<ProgressUpdate>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    if let Some(id) = lease_id {
+        if playback_stopped {
+            state.preflight.debrid_routes.release(id);
+        } else {
+            state.preflight.debrid_routes.renew(id);
+        }
+    } else {
+        let stopped = playback_stopped || progress.percent >= 100.0;
+        let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
+        let direct_peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
+        let origin = crate::debrid_play::RouteOrigin::from_peer(lan, direct_peer);
+        let viewer = crate::debrid_play::Viewer {
+            peer: direct_peer,
+            media_id: Some(&progress.media_id),
+            season: progress.season,
+            episode: progress.episode,
+        };
+        let cleared = state.preflight.debrid_routes.progress(origin, &viewer, stopped);
+        if stopped && !cleared && crate::parse_anilist_id(&progress.media_id).is_some()
+            && let Ok(ids) = state.db.native_work_ids_for_media(&[&progress.media_id]).await
+            && let Some(work) = ids.get(&progress.media_id)
+        {
+            // Print Pins can be registered under their internal work id.
+            let _ = state.preflight.debrid_routes.progress(
+                origin,
+                &crate::debrid_play::Viewer { media_id: Some(&format!("work:{work}")), ..viewer },
+                true,
+            );
+        }
+    }
     let target = crate::series::progress_series_season(&progress);
     state
         .upsert_progress(progress)
@@ -1991,7 +2124,7 @@ async fn remote_socket(socket: WebSocket, state: Arc<BrainState>, access: Client
                         }
                     }
                     // The hub accepts state only from the connection that registered the ID.
-                    Ok(event @ (RemoteEvent::DeviceState { .. } | RemoteEvent::DeviceList { .. })) => {
+                    Ok(event @ (RemoteEvent::DeviceState { .. } | RemoteEvent::DeviceList { .. } | RemoteEvent::PlaybackFailed { .. })) => {
                         state.handle_remote_event(connection_id, event).await;
                     }
                     // Device-bound TV bearers may not drive other devices.

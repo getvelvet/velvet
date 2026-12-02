@@ -569,6 +569,10 @@ parallax: it moves one text block on a paused screen, never layers against each 
 **Do**
 - Keep **one** metadata line (`Year · Cert · Runtime · Ends at`) and **two** synopsis lines on Browse.
 - Use real Clearlogos. Fall back to Newsreader set in ivory, never to a generic sans.
+- Show a Stone star and one decimal place in the right metadata column of each rated anime
+  spine entry when at least two entries have AniList scores. Keep TV scores free of provider names, badges, and
+  color coding. Phone Remote Title Detail can add one Stone provenance word, as in
+  `★ 8.6 · AniList`.
 - Show progress as slim champagne bars (4px) or radial rings. Show watched as a quiet check.
 - State hardware truth plainly in source rows: optical badge, cached state, remux, size.
 - Put remote hints at the bottom in 22px Stone, with the key name (`OK`, `Back`) in Bold ivory:

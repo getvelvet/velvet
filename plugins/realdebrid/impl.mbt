@@ -379,7 +379,7 @@ fn choose(
     // RD file ids are scoped to one torrent record, and resolve may select
     // on a new one: the in-torrent path must confirm the file.
     Exact({ file_path: None, .. }) => return Err(Unsupported)
-    Exact({ provider_file_id: Some(id), file_path: Some(path), byte_length, .. }) => {
+    Exact({ provider_file_id, file_path: Some(path), byte_length, .. }) => {
       // The path must name exactly one file of this record.
       let want = strip_slash(path)
       let mut hit : @common.TorrentFile? = None
@@ -391,7 +391,7 @@ fn choose(
             Some(len) => f.size == len
             None => true
           }
-          if f.key.to_string() == id && size_ok && @common.is_video(f.path) {
+          if (provider_file_id is None || provider_file_id == Some(f.key.to_string())) && size_ok && @common.is_video(f.path) {
             hit = Some(f)
           }
         }
@@ -402,7 +402,6 @@ fn choose(
         None
       }
     }
-    Exact(_) => None
     Episode(h) => @common.select_file(files, plus_one(h.file_idx_hint), h.season, Some(h.episode))
     Best(hint) => @common.select_file(files, plus_one(hint), None, None)
   }

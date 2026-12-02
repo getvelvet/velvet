@@ -125,6 +125,7 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
             { "name": "Time Skip", "category": "Setting-Time", "rank": 75, "isGeneralSpoiler": false, "isMediaSpoiler": true }
         ],
         "averageScore": 91,
+        "popularity": 500,
         "coverImage": { "extraLarge": "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx154587.jpg" },
         "bannerImage": "https://s4.anilist.co/file/anilistcdn/media/anime/banner/154587.jpg",
         "trailer": { "id": "Iwr1aLEDpe4", "site": "youtube" },
@@ -250,6 +251,7 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
     let w = &page.works[0];
     assert_eq!(w.ids.anilist, Some(154587));
     assert_eq!(w.ids.mal, Some(52991));
+    assert_eq!(w.rating, Some(9.1));
     assert_eq!(w.kind, EntityKind::Cour);
     assert_eq!(w.domain, WorkDomain::Anime);
     assert_eq!(w.status, Some(WorkStatus::Releasing));

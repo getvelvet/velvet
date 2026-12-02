@@ -19,7 +19,7 @@ let max_tags_per_work = 32
 let max_synonyms_per_work = 8
 
 ///|
-let work_fields = "id idMal format status title{english romaji native} synonyms startDate{year} season seasonYear episodes duration nextAiringEpisode{airingAt episode} genres tags{name category rank isGeneralSpoiler isMediaSpoiler} averageScore coverImage{extraLarge large} bannerImage trailer{id site} studios(isMain:true){nodes{id name isAnimationStudio}}"
+let work_fields = "id idMal format status title{english romaji native} synonyms startDate{year} season seasonYear episodes duration nextAiringEpisode{airingAt episode} genres tags{name category rank isGeneralSpoiler isMediaSpoiler} averageScore popularity coverImage{extraLarge large} bannerImage trailer{id site} studios(isMain:true){nodes{id name isAnimationStudio}}"
 
 ///|
 let max_main_studios_per_work = 3
@@ -429,10 +429,7 @@ fn parse_work(m : Json) -> WorkAssertion? {
     None => @common.get_str(cover, "large")
   }
   let backdrop_url = @common.get_str(m, "bannerImage")
-  let rating = match @common.get_num(m, "averageScore") {
-    Some(s) if s > 0.0 => Some(Float::from_double(s / 10.0))
-    _ => None
-  }
+  let rating = eligible_rating(m)
   let trailer_youtube_key = match @common.get(m, "trailer") {
     Some(tr) if @common.get_str(tr, "site") == Some("youtube") => @common.get_str(tr, "id")
     _ => None
@@ -1233,4 +1230,30 @@ pub fn changes(since : UInt64, p : PageRequest) -> Result[PageResult, ProviderEr
   ignore(since)
   ignore(p)
   Err(Unsupported)
+}
+
+
+///|
+const MIN_POPULARITY = 500U
+
+///|
+fn eligible_rating(media : Json) -> Float? {
+  if @common.get_str(media, "status") == Some("NOT_YET_RELEASED") ||
+    @common.get_uint(media, "popularity").unwrap_or(0U) < MIN_POPULARITY {
+    return None
+  }
+  match @common.get_num(media, "averageScore") {
+    Some(score) if score > 0.0 && score <= 100.0 => Some(Float::from_double(score / 10.0))
+    _ => None
+  }
+}
+
+///|
+test "AniList score requires a released title and slate of viewers" {
+  let media = fn(popularity, status) {
+    @common.parse_json("{\"status\":\"\{status}\",\"popularity\":\{popularity},\"averageScore\":86}").unwrap()
+  }
+  assert_eq(eligible_rating(media(499, "FINISHED")), None)
+  assert_eq(eligible_rating(media(500, "RELEASING")), Some(8.6F))
+  assert_eq(eligible_rating(media(2000, "NOT_YET_RELEASED")), None)
 }

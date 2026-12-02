@@ -122,29 +122,34 @@ pub fn account_hashes(cursor : String?) -> Result[HashPage, DebridError] {
 }
 
 ///|
+fn normalize_path(raw : String) -> String {
+  raw.replace_all(old="\\", new="/").split("/")
+    .filter(fn(part) { !part.is_empty() && part != "." })
+    .map(fn(part) { part.to_owned() }).collect().join("/")
+}
+
+///|
 fn choose(
   files : Array[@common.TorrentFile],
   selector : FileSelector,
 ) -> Result[@common.TorrentFile, DebridError] {
   let found = match selector {
     Exact({ file_idx: Some(_), .. }) => return Err(Unsupported)
-    // The in-torrent path is the exact handle (the provider file id is the
-    // same path); the host re-verifies every field of the served file.
-    Exact({ provider_file_id: Some(path), byte_length, .. }) => {
-      let mut hit : @common.TorrentFile? = None
-      for f in files {
-        let size_ok = match byte_length {
-          Some(len) => f.size == len
-          None => true
+    // The in-torrent path is the exact handle when no stable order is known.
+    Exact({ provider_file_id, file_path, byte_length, .. }) =>
+      match (file_path, provider_file_id) {
+        (Some(path), _) | (None, Some(path)) => {
+          let want = normalize_path(path)
+          let matches = files.filter(fn(f) { f.path == want })
+          match matches {
+            [f] if @common.is_video(f.path) &&
+              (provider_file_id is None || provider_file_id.map(normalize_path) == Some(f.path)) &&
+              (byte_length is None || byte_length == Some(f.size)) => Some(f)
+            _ => None
+          }
         }
-        if f.path == path && size_ok && @common.is_video(f.path) {
-          hit = Some(f)
-          break
-        }
+        _ => None
       }
-      hit
-    }
-    Exact(_) => None
     Episode(h) => @common.select_file(files, h.file_idx_hint, h.season, Some(h.episode))
     Best(hint) => @common.select_file(files, hint, None, None)
   }
@@ -183,9 +188,9 @@ pub fn resolve(
   let content = @common.get_arr(reply.body, "content")
   let files : Array[@common.TorrentFile] = []
   for i, c in content {
-    match (@common.get_str(c, "path"), @common.get_str(c, "link")) {
-      (Some(p), Some(_)) =>
-        files.push({ key: i, path: p, size: @common.get_u64(c, "size").unwrap_or(0) })
+    match @common.get_str(c, "path") {
+      Some(p) =>
+        files.push({ key: i, path: normalize_path(p), size: @common.get_u64(c, "size").unwrap_or(0) })
       _ => ()
     }
   }
@@ -196,7 +201,10 @@ pub fn resolve(
     Ok(f) => f
     Err(e) => return Err(e)
   }
-  let link = @common.get_str(content[chosen.key], "link").unwrap_or("")
+  let link = match @common.get_str(content[chosen.key], "link") {
+    Some(link) => link
+    None => return Err(NoMatchingFile)
+  }
   Ok({
     direct_url: link,
     file: {
@@ -232,6 +240,10 @@ test "exact selection goes by path and never by index" {
   assert_true(choose(files, exact(Some(0U), None, None)) is Err(Unsupported))
   assert_true(choose(files, exact(None, Some("Show/E02.mkv"), Some(20UL))) is Ok({ key: 1, .. }))
   assert_true(choose(files, exact(None, Some("Show/E02.mkv"), Some(21UL))) is Err(NoMatchingFile))
+  assert_true(choose(files, Exact({
+    file_idx: None, provider_file_id: Some("/Show/E02.mkv"),
+    file_path: Some("\\Show\\E02.mkv"), byte_length: Some(20UL),
+  })) is Ok({ key: 1, .. }))
   assert_true(classify(401U, Json::null()) is AuthFailed)
   assert_true(classify(429U, Json::null()) is RateLimited(None))
 }

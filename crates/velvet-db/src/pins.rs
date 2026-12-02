@@ -928,6 +928,7 @@ impl VelvetDb {
 /// Check the intended proof route in the same transaction that binds the file.
 pub enum PinBindMode<'a> {
     Provider(&'a str),
+    Providers(&'a [String]),
     Selection(&'a PinSelection),
 }
 
@@ -936,6 +937,10 @@ impl PinBindMode<'_> {
         match self {
             Self::Provider(provider) => ensure!(
                 hit.pin.spec.provider_id == *provider,
+                PinFault::ProviderUnavailable
+            ),
+            Self::Providers(providers) => ensure!(
+                providers.contains(&hit.pin.spec.provider_id),
                 PinFault::ProviderUnavailable
             ),
             Self::Selection(selection) => {

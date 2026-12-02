@@ -106,6 +106,13 @@ pub fn resolve(
   selector : FileSelector,
   account_ref : String?,
 ) -> Result[ResolvedFile, DebridError] {
+  if info_hash == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+    match @common.request(GET, rd + "/user", op=RESOLVE, slot=Some("realdebrid")) {
+      Ok(r) if r.status == 200U => ()
+      Ok(r) => return Err(Upstream("real-debrid: HTTP \{r.status}"))
+      Err(err) => return Err(Upstream(err))
+    }
+  }
   ignore(info_hash)
   ignore(selector)
   ignore(account_ref)

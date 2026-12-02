@@ -865,6 +865,8 @@ async fn identical_plays_share_one_resolve_and_errors_are_not_memoized() {
         Some(0),
         None,
         None,
+        true,
+        0,
     );
     let run = |calls: Arc<AtomicUsize>| async move {
         calls.fetch_add(1, Ordering::SeqCst);
@@ -883,7 +885,7 @@ async fn identical_plays_share_one_resolve_and_errors_are_not_memoized() {
         .unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    let failing: oracle::ResolveKey = (None, "b".repeat(40), None, Some(1), Some(2));
+    let failing: oracle::ResolveKey = (None, "b".repeat(40), None, Some(1), Some(2), true, 0);
     let attempts = Arc::new(AtomicUsize::new(0));
     for _ in 0..2 {
         let attempts = attempts.clone();
@@ -1018,7 +1020,7 @@ fn the_viewers_language_decides_which_tracks_count() {
 async fn an_abandoned_play_still_finishes_its_resolve() {
     let memo = Arc::new(oracle::ResolveMemo::default());
     let finished = Arc::new(AtomicUsize::new(0));
-    let key: oracle::ResolveKey = (None, "c".repeat(40), Some(0), None, None);
+    let key: oracle::ResolveKey = (None, "c".repeat(40), Some(0), None, None, true, 0);
     let caller = {
         let memo = memo.clone();
         let finished = finished.clone();

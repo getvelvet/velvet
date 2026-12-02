@@ -65,6 +65,8 @@ pub(crate) enum CallMode {
     ReadOnly,
     /// `resolve`: the only call that may mutate a debrid account.
     Mutating,
+    /// Exact playback may sign a link using an existing cloud record.
+    ExistingPlayback,
 }
 
 /// The `op-tag` names, in WIT order.
@@ -114,8 +116,13 @@ pub struct CallMeter {
     retry_after: AtomicU32,
     /// A 429, or a 503 asking for a wait, was received.
     rate_limited: std::sync::atomic::AtomicBool,
+    monthly_limit: std::sync::atomic::AtomicBool,
+    /// ExistingPlayback mode blocked a mutating fallback (e.g. `addMagnet`).
+    mutation_blocked: std::sync::atomic::AtomicBool,
     /// Account records this call created (see [`policy::CREATED_RECORDS`]).
     created: std::sync::Mutex<Vec<String>>,
+    /// Confirmed, still-undeleted TorBox records from this resolve.
+    torbox_created: std::sync::Mutex<Vec<u64>>,
 }
 
 impl CallMeter {
@@ -144,6 +151,10 @@ impl CallMeter {
         if created.len() < 8 {
             created.push(id);
         }
+    }
+
+    pub(crate) fn has_torbox_created(&self) -> bool {
+        !self.torbox_created.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     fn created(&self, id: &str) -> bool {
@@ -183,6 +194,8 @@ impl CallMeter {
             by_op: std::array::from_fn(|i| self.by_op[i].load(Ordering::Relaxed)),
             retry_after: self.retry_after(),
             rate_limited: self.rate_limited.load(Ordering::Relaxed),
+            monthly_limit: self.monthly_limit.load(Ordering::Relaxed),
+            mutation_blocked: self.mutation_blocked.load(Ordering::Relaxed),
         }
     }
 }
@@ -202,6 +215,10 @@ pub struct MeterSnapshot {
     /// `Retry-After`), whatever the guest reported: a backoff signal even
     /// when the call returned partial answers.
     pub rate_limited: bool,
+    /// TorBox reported that the account exhausted its monthly allowance.
+    pub monthly_limit: bool,
+    /// ExistingPlayback mode refused an account-mutating fallback.
+    pub mutation_blocked: bool,
 }
 
 impl MeterSnapshot {
@@ -215,6 +232,8 @@ impl MeterSnapshot {
         }
         self.retry_after = self.retry_after.max(other.retry_after);
         self.rate_limited |= other.rate_limited;
+        self.monthly_limit |= other.monthly_limit;
+        self.mutation_blocked |= other.mutation_blocked;
     }
 
     /// Requests dispatched with this op name.
@@ -232,15 +251,145 @@ pub(crate) struct CallContext {
     /// per-call fetch budget.
     pub(crate) allowance: Option<u32>,
     pub(crate) meter: Arc<CallMeter>,
+    pub(crate) torbox_cleanup: Option<Arc<TorBoxCleanup>>,
 }
 
 impl CallContext {
     pub(crate) fn v1() -> Self {
-        Self { abi: Abi::V1, mode: CallMode::Standard, allowance: None, meter: Arc::default() }
+        Self { abi: Abi::V1, mode: CallMode::Standard, allowance: None, meter: Arc::default(), torbox_cleanup: None }
     }
 
     pub(crate) fn v2(mode: CallMode, allowance: Option<u32>) -> Self {
-        Self { abi: Abi::V2, mode, allowance, meter: Arc::default() }
+        Self { abi: Abi::V2, mode, allowance, meter: Arc::default(), torbox_cleanup: None }
+    }
+}
+
+/// The resolve and its last TorBox mutation share this guard. If the resolve
+/// is dropped during a create, the bounded request can still return the ID
+/// and the last owner cleans it up. The credential snapshot never changes.
+pub(crate) struct TorBoxCleanup {
+    ctx: Arc<crate::HostContext>,
+    meter: Arc<CallMeter>,
+    runtime: tokio::runtime::Handle,
+    keep: std::sync::atomic::AtomicBool,
+    cleanup_started: std::sync::atomic::AtomicBool,
+    settled: Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl std::fmt::Debug for TorBoxCleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TorBoxCleanup").finish_non_exhaustive()
+    }
+}
+
+impl TorBoxCleanup {
+    pub(crate) fn arm(state: &mut PluginState) -> Arc<Self> {
+        let (settled, _) = tokio::sync::watch::channel(false);
+        let cleanup = Arc::new(Self {
+            ctx: state.ctx.clone(),
+            meter: state.call.meter.clone(),
+            runtime: tokio::runtime::Handle::current(),
+            keep: false.into(),
+            cleanup_started: false.into(),
+            settled: Arc::new(settled),
+        });
+        state.call.torbox_cleanup = Some(cleanup.clone());
+        cleanup
+    }
+
+    pub(crate) fn keep(&self) {
+        self.keep.store(true, Ordering::Release);
+        let _ = self.settled.send(true);
+    }
+
+    pub(crate) fn settled_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.settled.subscribe()
+    }
+
+    /// Start the detached bounded TorBox delete at most once. The detached task
+    /// alone signals `settled` on completion, so dropping the awaiting future
+    /// mid-cleanup can never cancel the delete or signal `settled` early.
+    fn start_cleanup(&self) {
+        if self.keep.load(Ordering::Acquire) {
+            let _ = self.settled.send(true);
+            return;
+        }
+        if self.cleanup_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let ids = std::mem::take(&mut *self.meter.torbox_created.lock().unwrap_or_else(|e| e.into_inner()));
+        if ids.is_empty() {
+            let _ = self.settled.send(true);
+            return;
+        }
+        let ctx = self.ctx.clone();
+        let settled = self.settled.clone();
+        self.runtime.spawn(async move {
+            struct SettleOnDrop(Arc<tokio::sync::watch::Sender<bool>>);
+            impl Drop for SettleOnDrop {
+                fn drop(&mut self) {
+                    let _ = self.0.send(true);
+                }
+            }
+            let _done = SettleOnDrop(settled);
+            delete_torbox_ids(&ctx, ids).await;
+        });
+    }
+
+    /// Trigger detached cleanup and wait until it finishes before returning.
+    /// Cancel-safe: dropping this future leaves the detached delete running and
+    /// keeps `settled == false` until the delete completes.
+    pub(crate) async fn cleanup_now(&self) {
+        let mut rx = self.settled_rx();
+        self.start_cleanup();
+        let _ = rx.wait_for(|&done| done).await;
+    }
+}
+
+async fn delete_torbox_ids(ctx: &crate::HostContext, ids: Vec<u64>) {
+    let Ok(mut url) = policy::authorize_url(
+        &format!("https://api.torbox.app{}", policy::TORBOX_CONTROL),
+        &["api.torbox.app".to_owned()],
+    ) else { return };
+    let Ok(injections) = policy::credential_injections_v2(
+        "torbox", "POST", &url, "torbox", &["debrid".to_owned()], false, &ctx.secrets,
+    ) else { return };
+    let mut headers = vec![("content-type".into(), "application/json".into())];
+    policy::apply_injections(&mut url, &mut headers, injections);
+    for id in ids {
+        let request = OutboundRequest {
+            method: "POST".into(),
+            url: url.clone(),
+            headers: headers.clone(),
+            body: Some(serde_json::json!({"torrent_id": id, "operation": "delete"}).to_string().into_bytes()),
+            timeout: Duration::from_millis(1500),
+        };
+        if !send_bounded(ctx, request).await.is_ok_and(|response| torbox_success(&response).is_some()) {
+            tracing::warn!("TorBox could not confirm cleanup of a torrent created by an unsuccessful resolve");
+        }
+    }
+}
+
+impl Drop for TorBoxCleanup {
+    fn drop(&mut self) {
+        self.start_cleanup();
+    }
+}
+
+fn torbox_success(response: &crate::OutboundResponse) -> Option<serde_json::Value> {
+    if !(200..300).contains(&response.status) || response.body.len() > MAX_RESPONSE_BYTES {
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_slice(&response.body).ok()?;
+    (body["success"].as_bool() == Some(true)).then_some(body)
+}
+
+async fn send_bounded(ctx: &crate::HostContext, request: OutboundRequest) -> Result<crate::OutboundResponse, String> {
+    let timeout = request.timeout;
+    match tokio::time::timeout(timeout + crate::transport::TRANSPORT_GRACE, ctx.transport.send_no_redirect(request)).await {
+        Ok(Ok(response)) => Ok(response),
+        Ok(Err(err)) => Err(policy::redact_str(&err, &ctx.redactions)),
+        Err(_) => Err(format!("request timed out after {} ms", timeout.as_millis())),
     }
 }
 
@@ -316,6 +465,12 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
             headers.push(("if-modified-since".into(), value));
         }
     }
+    if state.call.mode == CallMode::ExistingPlayback
+        && !policy::existing_playback_route(req.auth_slot.as_deref(), method, &url)
+    {
+        state.call.meter.mutation_blocked.store(true, Ordering::Relaxed);
+        return refuse("existing playback: account mutation is not permitted".into());
+    }
     if let Some(slot) = req.auth_slot.as_deref() {
         let injections = match policy::credential_injections_v2(
             slot,
@@ -336,13 +491,34 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
     // table above) in a mutating call, of a record this very call created.
     // The remaining work waits for the backoff (answers read are kept).
     let slot = req.auth_slot.as_deref();
-    let cleanup = method == "DELETE"
-        && state.call.mode == CallMode::Mutating
-        && slot.is_some_and(|slot| {
-            policy::CREATED_RECORDS.iter().any(|record| {
-                record.slot == slot && url.path().strip_prefix(record.delete_prefix).is_some_and(|id| meter.created(id))
-            })
-        });
+    let torbox_delete = (slot == Some("torbox") && method == "POST" && url.path() == policy::TORBOX_CONTROL)
+        .then(|| torbox_delete_id(req.body.as_deref())).flatten();
+    let cleanup = state.call.mode == CallMode::Mutating && slot.is_some_and(|slot| {
+        policy::CREATED_RECORDS.iter().any(|record| {
+            if slot != record.slot {
+                return false;
+            }
+            match record.delete {
+                policy::DeleteRecord::PathPrefix(prefix) => {
+                    method == "DELETE" && url.path().strip_prefix(prefix).is_some_and(|id| meter.created(id))
+                }
+                policy::DeleteRecord::TorBoxControl => {
+                    torbox_delete.is_some_and(|id| meter.torbox_created.lock().unwrap_or_else(|e| e.into_inner()).contains(&id))
+                }
+            }
+        })
+    });
+    let torbox_create = slot == Some("torbox") && url.path() == policy::TORBOX_CREATE;
+    if slot == Some("torbox") {
+        if url.path() == policy::TORBOX_CONTROL && !cleanup {
+            return refuse("TorBox cleanup can only delete a torrent created by this call".into());
+        }
+        if torbox_create
+            && !policy::torbox_create_is_cache_only(&headers, req.body.as_deref())
+        {
+            return refuse("TorBox create requires a cache-only magnet".into());
+        }
+    }
     if meter.rate_limited.load(Ordering::Relaxed) && !cleanup {
         return refuse("rate limited by the upstream: no further requests in this call".into());
     }
@@ -364,11 +540,27 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
     // The transport enforces `timeout` itself and, for a 429/503, returns
     // status and headers even when the body stalls past it; the outer guard
     // only backs that up, so it never cuts the rate-limit signal short.
-    let send = crate::transport::RESPONSE_OBSERVER.scope(meter.clone(), state.ctx.transport.send_no_redirect(outbound));
-    let resp = match tokio::time::timeout(timeout + crate::transport::TRANSPORT_GRACE, send).await {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(e)) => return Err(policy::redact_str(&e, needles)),
-        Err(_) => return Err(format!("request timed out after {} ms", timeout.as_millis())),
+    let resp = if (torbox_create || torbox_delete.is_some())
+        && let Some(guard) = state.call.torbox_cleanup.clone()
+    {
+        let meter = meter.clone();
+        tokio::spawn(async move {
+            let response = crate::transport::RESPONSE_OBSERVER
+                .scope(meter.clone(), send_bounded(&guard.ctx, outbound)).await?;
+            if let Some(body) = torbox_success(&response) {
+                let mut ids = meter.torbox_created.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(id) = torbox_delete {
+                    ids.retain(|created| *created != id);
+                } else if let Some(id) = body.pointer("/data/torrent_id").and_then(serde_json::Value::as_u64)
+                    && !ids.contains(&id)
+                {
+                    ids.push(id);
+                }
+            }
+            Ok::<_, String>(response)
+        }).await.map_err(|_| "TorBox mutation task failed".to_string())??
+    } else {
+        crate::transport::RESPONSE_OBSERVER.scope(meter.clone(), send_bounded(&state.ctx, outbound)).await?
     };
     if resp.body.len() > MAX_RESPONSE_BYTES {
         return Err(format!("response exceeds {MAX_RESPONSE_BYTES} bytes"));
@@ -391,6 +583,22 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
     let creating = slot.and_then(|slot| {
         policy::CREATED_RECORDS.iter().find(|r| created_by && r.slot == slot && url_path == r.create_path)
     });
+    if slot == Some("torbox") {
+        let answer = serde_json::from_slice::<serde_json::Value>(&resp.body).ok();
+        if let Some(code) = answer.as_ref().and_then(|a| a["error"].as_str())
+            && matches!(code, "ACTIVE_LIMIT" | "COOLDOWN_LIMIT" | "MONTHLY_LIMIT")
+        {
+            meter.rate_limited.store(true, Ordering::Relaxed);
+            if code == "MONTHLY_LIMIT" {
+                meter.monthly_limit.store(true, Ordering::Relaxed);
+            }
+        }
+        if url_path == policy::TORBOX_LINK && answer.as_ref().and_then(|a| a["data"].as_str())
+            .is_some_and(|url| state.ctx.secret_matcher.contains(url.as_bytes()))
+        {
+            return Err("TorBox download link contains a configured credential".into());
+        }
+    }
     let etag = policy::response_etag(&headers);
     let last_modified = policy::response_last_modified(&headers);
     let not_modified = conditional && resp.status == 304;
@@ -402,12 +610,16 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
     };
     if let Some(record) = creating
         && let Ok(answer) = serde_json::from_slice::<serde_json::Value>(&body)
-        && let Some(id) = answer.get(record.id_field).and_then(|v| v.as_str())
-        && !id.is_empty()
-        && id.len() <= 128
-        && id.bytes().all(|b| b.is_ascii_alphanumeric())
     {
-        meter.record_created(id.to_string());
+        let id = match record.delete {
+            policy::DeleteRecord::PathPrefix(_) => answer[record.id_field].as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+                .map(str::to_owned),
+            policy::DeleteRecord::TorBoxControl => None,
+        };
+        if let Some(id) = id {
+            meter.record_created(id);
+        }
     }
     Ok(h2::Response {
         status: resp.status,
@@ -417,6 +629,17 @@ async fn fetch(state: &mut PluginState, req: h2::Request) -> Result<h2::Response
         last_modified,
         not_modified,
     })
+}
+
+fn torbox_delete_id(body: Option<&[u8]>) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Delete {
+        operation: String,
+        torrent_id: u64,
+    }
+    let delete: Delete = serde_json::from_slice(body?).ok()?;
+    (delete.operation == "delete").then_some(delete.torrent_id)
 }
 
 /// Scrub literal, form-encoded and escaped secret spellings from a v2 body,
@@ -764,9 +987,8 @@ impl std::error::Error for DebridFailure {}
 /// How `resolve` picks a file. See the WIT `file-selector`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileSelector {
-    /// Exactly this file: every set field must match. At least one id must
-    /// be set; `file_path` / `byte_length` are the stable in-torrent identity
-    /// a provider with record-scoped file ids (Real-Debrid) requires.
+    /// Exactly this file. Supply an index, a provider id, or both a path
+    /// and byte length. Every supplied field must match.
     Exact {
         file_idx: Option<u32>,
         provider_file_id: Option<String>,
@@ -795,8 +1017,10 @@ impl FileSelector {
     pub(crate) fn to_wit(&self) -> Result<d2::FileSelector, DebridFailure> {
         Ok(match self {
             Self::Exact { file_idx, provider_file_id, file_path, byte_length } => {
-                if file_idx.is_none() && provider_file_id.is_none() {
-                    return Err(DebridFailure::Host("an exact selector needs a file index or a provider file id".into()));
+                if file_idx.is_none() && provider_file_id.is_none()
+                    && (file_path.as_ref().is_none_or(|p| normalize_path(p).is_empty()) || byte_length.is_none())
+                {
+                    return Err(DebridFailure::Host("an exact selector needs a file index, provider file id, or path and size".into()));
                 }
                 d2::FileSelector::Exact(d2::ExactFile {
                     file_idx: *file_idx,
@@ -820,7 +1044,11 @@ impl FileSelector {
         match self {
             Self::Exact { file_idx, provider_file_id, file_path, byte_length } => {
                 file_idx.is_none_or(|idx| selected.file_idx == Some(idx))
-                    && provider_file_id.as_ref().is_none_or(|id| selected.provider_file_id.as_ref() == Some(id))
+                    && provider_file_id.as_ref().is_none_or(|id| {
+                        selected.provider_file_id.as_deref().is_some_and(|got| {
+                            got == id || (file_path.is_some() && normalize_path(got) == normalize_path(id))
+                        })
+                    })
                     && file_path
                         .as_ref()
                         .is_none_or(|path| selected.file_path.as_deref() == Some(normalize_path(path).as_str()))

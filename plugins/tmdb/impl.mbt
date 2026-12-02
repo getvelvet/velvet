@@ -34,10 +34,48 @@ pub fn meta() -> @types.PluginMeta {
 }
 
 ///|
-fn tmdb_get(path : String) -> Result[Json, String] {
+const MIN_VOTE_COUNT = 50U
+
+///|
+// The guest has no clock. The HTTP Date header gives a conservative UTC
+// cutoff for release dates (also when the upstream serves a cached reply).
+fn response_date(header : String) -> String? {
+  let fields = header.split(" ").map(fn(field) { field.to_owned() }).collect()
+  if fields.length() != 6 || fields[1].length() != 2 || fields[3].length() != 4 {
+    return None
+  }
+  let month = match fields[2] {
+    "Jan" => "01"
+    "Feb" => "02"
+    "Mar" => "03"
+    "Apr" => "04"
+    "May" => "05"
+    "Jun" => "06"
+    "Jul" => "07"
+    "Aug" => "08"
+    "Sep" => "09"
+    "Oct" => "10"
+    "Nov" => "11"
+    "Dec" => "12"
+    _ => return None
+  }
+  Some(fields[3] + "-" + month + "-" + fields[1])
+}
+
+///|
+fn tmdb_get(path : String) -> Result[(Json, String?), String] {
   let sep = if path.contains("?") { "&" } else { "?" }
-  match @common.get_json(api + path + sep + "language=en-US", slot=Some("tmdb")) {
-    Ok(j) => Ok(j)
+  match @common.request("GET", api + path + sep + "language=en-US", slot=Some("tmdb")) {
+    Ok(resp) if resp.status >= 200U && resp.status < 300U => {
+      let mut today = None
+      for header in resp.headers {
+        if header.name.to_lower() == "date" {
+          today = response_date(header.value)
+        }
+      }
+      @common.parse_json(@common.body_text(resp)).map(fn(body) { (body, today) })
+    }
+    Ok(resp) => Err("tmdb: HTTP \{resp.status}")
     Err(e) => Err("tmdb: " + e)
   }
 }
@@ -101,8 +139,24 @@ fn is_anime(j : Json) -> Bool {
 }
 
 ///|
+fn eligible_rating(item : Json, release : String?, today : String?) -> Float? {
+  match @common.get_str(item, "status") {
+    Some("Rumored" | "Planned" | "In Production" | "Post Production" | "Pilot") => return None
+    _ => ()
+  }
+  match (release, today) {
+    (Some(date), Some(now)) if date.length() == 10 && date <= now => ()
+    _ => return None
+  }
+  if @common.get_uint(item, "vote_count").unwrap_or(0U) < MIN_VOTE_COUNT {
+    return None
+  }
+  @common.num_to_float(@common.get_num(item, "vote_average").filter(fn(score) { score > 0.0 && score <= 10.0 }))
+}
+
+///|
 /// `media` is "movie" or "tv".
-fn parse_item(j : Json, media : String, force_anime : Bool) -> @types.CatalogItem? {
+fn parse_item(j : Json, media : String, force_anime : Bool, today : String?) -> @types.CatalogItem? {
   let id = match @common.get_u64(j, "id") {
     Some(id) => id
     None => return None
@@ -153,7 +207,7 @@ fn parse_item(j : Json, media : String, force_anime : Bool) -> @types.CatalogIte
     title,
     year: @common.year_of(date),
     overview: @common.get_str(j, "overview").unwrap_or(""),
-    rating: @common.num_to_float(@common.get_num(j, "vote_average")),
+    rating: eligible_rating(j, date, today),
     runtime_mins: None,
     certification: None,
     genres,
@@ -261,14 +315,14 @@ fn fetch_details(
   } else {
     "videos,images,content_ratings,external_ids"
   }
-  let details = match
+  let (details, today) = match
     tmdb_get(
       "/\{media}/\{id}?append_to_response=\{extra}&include_image_language=en,null",
     ) {
     Ok(d) => d
     Err(e) => return Err(e)
   }
-  let base = match parse_item(details, media, force_anime) {
+  let base = match parse_item(details, media, force_anime, today) {
     Some(b) => b
     None => return Err("tmdb: malformed details for \{media}/\{id}")
   }
@@ -469,7 +523,7 @@ pub fn fetch_feed(
     Some(t) => t
     None => return Err("tmdb: unknown feed '\{feed}'")
   }
-  let body = match tmdb_get(path) {
+  let (body, today) = match tmdb_get(path) {
     Ok(b) => b
     Err(e) => return Err(e)
   }
@@ -479,7 +533,7 @@ pub fn fetch_feed(
   }
   let items : Array[@types.CatalogItem] = []
   for r in results {
-    match parse_item(r, media, anime) {
+    match parse_item(r, media, anime, today) {
       Some(it) => items.push(it)
       None => ()
     }
@@ -509,7 +563,7 @@ pub fn search(
     Some(_) => "/search/tv?query=\{q}&include_adult=false"
     None => "/search/multi?query=\{q}&include_adult=false"
   }
-  let body = match tmdb_get(path) {
+  let (body, today) = match tmdb_get(path) {
     Ok(b) => b
     Err(e) => return Err(e)
   }
@@ -523,7 +577,7 @@ pub fn search(
     if media != "movie" && media != "tv" {
       continue
     }
-    match parse_item(r, media, false) {
+    match parse_item(r, media, false, today) {
       Some(it) =>
         match kind {
           Some(ANIME) =>
@@ -537,4 +591,16 @@ pub fn search(
     }
   }
   Ok(items)
+}
+
+
+///|
+test "TMDb score requires a released title and fifty votes" {
+  let today = response_date("Tue, 01 Dec 2026 02:30:00 GMT")
+  assert_eq(today, Some("2026-12-01"))
+  let item = fn(votes) { @common.parse_json("{\"vote_count\":\{votes},\"vote_average\":8.6}").unwrap() }
+  assert_true(eligible_rating(item(49), Some("2026-12-01"), today) is None)
+  assert_true(eligible_rating(item(50), Some("2026-12-01"), today) is Some(_))
+  assert_true(eligible_rating(item(500), Some("2026-12-02"), today) is None)
+  assert_true(eligible_rating(item(500), None, today) is None)
 }

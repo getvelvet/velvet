@@ -419,6 +419,11 @@ struct Inner {
     caps: Arc<addon_caps::CapsCache>,
     /// Addon subtitle URLs behind opaque tickets (never handed out).
     subtitle_tickets: Arc<Mutex<addon_subtitles::SubtitleTickets>>,
+    /// Per-torrent `(credential_generation, info_hash)` settlement barrier for
+    /// TorBox mutating resolves: blocks overlapping resolves (including across
+    /// LAN/remote or different files in the same torrent) until any newly
+    /// created torrent is either kept or deleted.
+    torbox_pending: Mutex<HashMap<(u64, String), tokio::sync::watch::Receiver<bool>>>,
 }
 
 /// Bounded map of account refs (oldest evicted first).
@@ -902,6 +907,7 @@ impl PluginHost {
             subtitle_tickets: Arc::new(Mutex::new(
                 addon_subtitles::SubtitleTickets::new().context("system randomness unavailable for subtitle tickets")?,
             )),
+            torbox_pending: Mutex::default(),
         };
 
         let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
@@ -1060,7 +1066,7 @@ impl PluginHost {
             inst.velvet_provider_catalog_provider().call_fetch_feed(&mut store, feed, page).await
         })
         .await?;
-        Ok(items.into_iter().take(MAX_GUEST_LIST_ITEMS).map(media_item_from_wit).collect())
+        Ok(items.into_iter().take(MAX_GUEST_LIST_ITEMS).map(|item| media_item_from_wit(item, &plugin.info.id)).collect())
     }
 
     /// Run `call` across `plugins` concurrently with per-plugin `timeout` and
@@ -1142,7 +1148,7 @@ impl PluginHost {
         let mut errors = Vec::new();
         for outcome in outcomes {
             match outcome.result {
-                Ok(items) => results.push(items),
+                Ok(items) => results.push((outcome.id, items)),
                 Err(e) => errors.push(e),
             }
         }
@@ -1151,7 +1157,9 @@ impl PluginHost {
         }
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for item in results.into_iter().flatten().map(media_item_from_wit) {
+        for item in results.into_iter().flat_map(|(id, items)| {
+            items.into_iter().map(move |item| media_item_from_wit(item, &id))
+        }) {
             if seen.insert(dedupe_key(&item)) {
                 out.push(item);
             }
@@ -1914,6 +1922,7 @@ impl PluginHost {
             Some(Abi::V2) => match provider {
                 // directdl, plus one spare.
                 "premiumize" => 2,
+                "torbox" => 6,
                 // account-ref probe + addMagnet, info, selectFiles, info,
                 // unrestrict + cleanup.
                 _ => 7,
@@ -2122,9 +2131,12 @@ impl PluginHost {
                     }
                 }
                 PluginKind::DebridV2(..) => {
-                    let outcome = self.resolve_v2(plugin, &hash, &selector).await;
+                    let mut outcome = self.resolve_v2(plugin, &hash, &selector, CallMode::Mutating).await;
                     meter.absorb(&outcome.meter);
                     *generation = outcome.generation;
+                    if outcome.result.is_ok() {
+                        outcome.retain_created();
+                    }
                     match outcome.result {
                         Ok(playback) => return Ok(playback),
                         Err(failure) => errors.push(format!(
@@ -2147,7 +2159,7 @@ impl PluginHost {
     pub async fn resolve_debrid_on(&self, provider: &str, info_hash: &str, selector: &FileSelector) -> DebridResolveOutcome {
         let generation = self.credential_generation();
         let failed =
-            |failure| DebridResolveOutcome { result: Err(failure), meter: MeterSnapshot::default(), generation };
+            |failure| DebridResolveOutcome { result: Err(failure), meter: MeterSnapshot::default(), generation, cleanup: None };
         let Some(hash) = canonical_info_hash(info_hash) else {
             return failed(DebridFailure::Host("invalid info hash".into()));
         };
@@ -2157,7 +2169,7 @@ impl PluginHost {
         // v1 has no exact selection: only heuristic selectors map onto it,
         // and its requests are metered like any other resolve.
         let (file_idx, season, episode) = match (&plugin.kind, selector) {
-            (PluginKind::DebridV2(..), _) => return self.resolve_v2(&plugin, &hash, selector).await,
+            (PluginKind::DebridV2(..), _) => return self.resolve_v2(&plugin, &hash, selector, CallMode::Mutating).await,
             (_, FileSelector::Exact { .. }) => return failed(DebridFailure::Unsupported),
             (_, FileSelector::Episode { season, episode, file_idx_hint }) => (*file_idx_hint, *season, Some(*episode)),
             (_, FileSelector::Best(hint)) => (*hint, None, None),
@@ -2167,17 +2179,38 @@ impl PluginHost {
             result: metered.result.map_err(|e| DebridFailure::Upstream(cap_str(format!("{e:#}")))),
             meter: metered.meter,
             generation: metered.generation,
+            cleanup: None,
         }
     }
 
-    async fn resolve_v2(&self, plugin: &LoadedPlugin, hash: &str, selector: &FileSelector) -> DebridResolveOutcome {
+    pub fn supports_exact_resolve(&self, provider: &str) -> bool {
+        self.debrids().iter().any(|p| p.info.id == provider && matches!(p.kind, PluginKind::DebridV2(..)))
+    }
+
+    /// Exact playback from an existing record, or a provider's inventory-only
+    /// link endpoint. The host prohibits account writes for this call.
+    pub async fn resolve_existing_debrid_on(&self, provider: &str, info_hash: &str, selector: &FileSelector) -> DebridResolveOutcome {
+        if let Some(hash) = canonical_info_hash(info_hash)
+            && let Some(plugin) = self.debrids().iter().find(|p| p.info.id == provider && matches!(p.kind, PluginKind::DebridV2(..)))
+        {
+            return self.resolve_v2(plugin, &hash, selector, CallMode::ExistingPlayback).await;
+        }
+        DebridResolveOutcome {
+            result: Err(DebridFailure::Unsupported),
+            meter: MeterSnapshot::default(),
+            generation: self.credential_generation(),
+            cleanup: None,
+        }
+    }
+
+    async fn resolve_v2(&self, plugin: &LoadedPlugin, hash: &str, selector: &FileSelector, mode: CallMode) -> DebridResolveOutcome {
         // The ref is looked up under the generation of the credentials this
         // very call runs with: a rotation between the lookup and the store
         // can never hand one account's ref to another account's key.
         let id = plugin.info.id.as_str();
-        let mut store = self.inner.plugin_store_with(plugin, CallMode::Mutating, Some(self.resolve_allowance(id)));
+        let mut store = self.inner.plugin_store_with(plugin, mode, Some(self.resolve_allowance(id)));
         let generation = store.data().ctx.generation;
-        let failed = |failure| DebridResolveOutcome { result: Err(failure), meter: MeterSnapshot::default(), generation };
+        let failed = |failure| DebridResolveOutcome { result: Err(failure), meter: MeterSnapshot::default(), generation, cleanup: None };
         let PluginKind::DebridV2(pre, _) = &plugin.kind else {
             return failed(DebridFailure::Host("not a v2 debrid plugin".into()));
         };
@@ -2189,6 +2222,29 @@ impl PluginHost {
             self.inner.account_refs.lock().unwrap_or_else(|e| e.into_inner()).get(id, hash, generation);
         let meter = store.data().call.meter.clone();
         let needles = store.data().ctx.redactions.clone();
+        let cleanup = if id == "torbox" {
+            loop {
+                let wait = {
+                    let mut pending = self.inner.torbox_pending.lock().unwrap_or_else(|e| e.into_inner());
+                    pending.retain(|_, rx| !*rx.borrow());
+                    if let Some(rx) = pending.get(&(generation, hash.to_owned())) {
+                        Some(rx.clone())
+                    } else {
+                        // Register BOTH Mutating and ExistingPlayback resolves on the
+                        // per-torrent barrier so ExistingPlayback can never race a
+                        // subsequent Mutating create before reading the account list.
+                        let cleanup = v2::TorBoxCleanup::arm(store.data_mut());
+                        pending.insert((generation, hash.to_owned()), cleanup.settled_rx());
+                        break Some(cleanup);
+                    }
+                };
+                if let Some(mut rx) = wait {
+                    let _ = rx.wait_for(|&done| done).await;
+                }
+            }
+        } else {
+            None
+        };
         let res = with_exec_timeout(&self.inner, id, RESOLVE_TIMEOUT, async {
             let inst = pre.instantiate_async(&mut store).await?;
             let answer = inst
@@ -2201,8 +2257,22 @@ impl PluginHost {
         let result = match res {
             Ok(Ok(file)) => {
                 let selected = SelectedFile::from_wit(file.file);
-                if !valid_direct_url(&file.direct_url) {
+                if id == "torbox" && (file.direct_url.contains("[redacted]")
+                    || [&store.data().ctx, &self.inner.context()].iter()
+                        .any(|ctx| ctx.secret_matcher.contains(file.direct_url.as_bytes())))
+                {
+                    Err(DebridFailure::Host("TorBox download link contains a configured credential".into()))
+                } else if id == "torbox" && torbox_placeholder_url(&file.direct_url) {
+                    Err(DebridFailure::NotCached)
+                } else if !valid_direct_url(&file.direct_url) {
                     Err(DebridFailure::Host("invalid direct url".into()))
+                } else if file.expires_at_epoch.is_some_and(|epoch| {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |elapsed| elapsed.as_secs());
+                    epoch <= now
+                }) {
+                    Err(DebridFailure::Host("resolved download link is already expired".into()))
                 } else if !selector.verify(&selected) {
                     Err(DebridFailure::Host("served file does not match the exact selection".into()))
                 } else {
@@ -2212,13 +2282,44 @@ impl PluginHost {
                         size_bytes: Some(selected.byte_length),
                         headers: cap_headers(file.headers),
                         selected: Some(selected),
-                        expires_at_epoch: file.expires_at_epoch,
-                        account_scoped: account_ref.is_some(),
+                        expires_at_epoch: file.expires_at_epoch.or_else(|| {
+                            // TorBox documents a one-hour minimum start window.
+                            (id == "torbox").then(|| std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |elapsed| elapsed.as_secs()) + 3600)
+                        }),
+                        account_scoped: if id == "torbox" { !meter.has_torbox_created() } else { account_ref.is_some() },
                     })
                 }
             }
             Ok(Err(e)) => Err(DebridFailure::from_wit(e, &needles, meter.retry_after())),
             Err(host) => Err(DebridFailure::Host(host)),
+        };
+        drop(store);
+        let cleanup = if result.is_ok() {
+            cleanup.and_then(|cleanup| {
+                if meter.has_torbox_created() {
+                    Some(CreatedTorrentGuard(cleanup))
+                } else {
+                    // Existing TorBox torrent reused: nothing to delete, release the
+                    // per-torrent settlement barrier immediately.
+                    cleanup.keep();
+                    None
+                }
+            })
+        } else {
+            if let Some(cleanup) = cleanup {
+                if Arc::strong_count(&cleanup) == 1 {
+                    // Wait for the bounded delete inline before returning the error so
+                    // an immediate retry cannot race the background deletion.
+                    cleanup.cleanup_now().await;
+                } else {
+                    // An in-flight create task after timeout still owns a handle and
+                    // will clean up and signal `settled` when it finishes.
+                    drop(cleanup);
+                }
+            }
+            None
         };
         // A play through the ref failed (and, having tried the account's own
         // link, the plugin did not fall back to the add flow): the next play
@@ -2230,11 +2331,15 @@ impl PluginHost {
             && account_ref.is_some()
             && sent.requests > 0
             && !sent.rate_limited
-            && !matches!(failure, DebridFailure::RateLimited { .. })
+            && !sent.mutation_blocked
+            && !matches!(
+                failure,
+                DebridFailure::RateLimited { .. } | DebridFailure::NoMatchingFile
+            )
         {
             self.forget_account_ref(id, hash, generation);
         }
-        DebridResolveOutcome { result, meter: sent, generation }
+        DebridResolveOutcome { result, meter: sent, generation, cleanup }
     }
 
     /// A torrent's file inventory from a v2 provider that advertises
@@ -2439,6 +2544,46 @@ pub fn check_cache_allowance(hashes: usize) -> u32 {
     (1 + hashes / 40).min(10) as u32
 }
 
+/// Holds a newly created TorBox torrent until the caller accepts the resolved
+/// URL for delivery. Dropping without [`Self::keep`] deletes the torrent.
+#[derive(Clone)]
+pub struct CreatedTorrentGuard(Arc<v2::TorBoxCleanup>);
+
+/// Non-owning handle to an in-progress [`CreatedTorrentGuard`]. Upgrading while
+/// any caller still holds the guard shares ownership of the torrent; once every
+/// holder drops without calling [`CreatedTorrentGuard::keep`], upgrades return
+/// `None` and the torrent is deleted.
+#[derive(Clone)]
+pub struct WeakCreatedTorrentGuard(std::sync::Weak<v2::TorBoxCleanup>);
+
+impl WeakCreatedTorrentGuard {
+    pub fn upgrade(&self) -> Option<CreatedTorrentGuard> {
+        self.0.upgrade().map(CreatedTorrentGuard)
+    }
+}
+
+impl CreatedTorrentGuard {
+    pub fn keep(self) {
+        self.0.keep();
+    }
+
+    pub fn downgrade(&self) -> WeakCreatedTorrentGuard {
+        WeakCreatedTorrentGuard(Arc::downgrade(&self.0))
+    }
+
+    /// Resolves to `true` once the guard is kept or its background delete
+    /// attempt has finished.
+    pub fn settled_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.0.settled_rx()
+    }
+}
+
+impl std::fmt::Debug for CreatedTorrentGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CreatedTorrentGuard(..)")
+    }
+}
+
 /// A resolve through one provider: the playback or the typed failure, and
 /// what it cost upstream.
 #[derive(Debug)]
@@ -2447,6 +2592,19 @@ pub struct DebridResolveOutcome {
     pub meter: MeterSnapshot,
     /// The credential generation the resolve ran under.
     pub generation: u64,
+    cleanup: Option<CreatedTorrentGuard>,
+}
+
+impl DebridResolveOutcome {
+    pub fn take_cleanup(&mut self) -> Option<CreatedTorrentGuard> {
+        self.cleanup.take()
+    }
+
+    pub fn retain_created(&mut self) {
+        if let Some(guard) = self.cleanup.take() {
+            guard.keep();
+        }
+    }
 }
 
 /// [`PluginHost::resolve_debrid_metered`]: the outcome, what it cost
@@ -2471,6 +2629,25 @@ pub struct AccountHashesOutcome {
 
 fn valid_direct_url(url: &str) -> bool {
     (url.starts_with("https://") || url.starts_with("http://")) && url.len() <= MAX_GUEST_STRING_BYTES
+}
+
+fn torbox_placeholder_url(raw: &str) -> bool {
+    url::Url::parse(raw).ok().is_some_and(|url| {
+        url.path_segments().and_then(|mut segments| segments.next_back()).is_some_and(|name| {
+            // Only the path basename matters. Query strings can contain the same name harmlessly.
+            !name.contains(['&', '=']) && url::form_urlencoded::parse(name.as_bytes()).any(|(name, value)| {
+                value.is_empty() && name.eq_ignore_ascii_case("torrent_not_downloaded.mp4")
+            })
+        })
+    })
+}
+
+#[test]
+fn torbox_download_url_rejects_placeholder_basenames() {
+    assert!(torbox_placeholder_url("https://cdn.example/dir/TORRENT_NOT_DOWNLOADED.MP4?x=1"));
+    assert!(torbox_placeholder_url("https://cdn.example/dir/torrent_not_downloaded%2Emp4"));
+    assert!(!torbox_placeholder_url("https://cdn.example/film.mkv?name=torrent_not_downloaded.mp4"));
+    assert!(!torbox_placeholder_url("https://torrent_not_downloaded.mp4"));
 }
 
 fn cap_headers(headers: Vec<(String, String)>) -> Vec<(String, String)> {
@@ -2734,7 +2911,7 @@ fn media_id(kind: MediaKind, ids: &ExternalIds) -> String {
 
 /// Artwork fields carry the upstream URL; `velvet-artwork` rewrites them to
 /// brain-served pre-sized WebP paths.
-fn media_item_from_wit(item: wit_types::CatalogItem) -> MediaItem {
+fn media_item_from_wit(item: wit_types::CatalogItem, provider: &str) -> MediaItem {
     let kind = media_kind_from_wit(item.kind);
     let ids = ExternalIds {
         tmdb: item.ids.tmdb,
@@ -2751,6 +2928,7 @@ fn media_item_from_wit(item: wit_types::CatalogItem) -> MediaItem {
         premiered: None,
         overview: cap_str(item.overview),
         rating: item.rating,
+        rating_source: (provider == "tmdb").then_some(velvet_proto::RatingSource::Tmdb),
         mdblist_score: None,
         runtime_mins: item.runtime_mins,
         certification: cap_opt_str(item.certification),

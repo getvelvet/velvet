@@ -29,7 +29,7 @@ It doesn't transcode video. 4K HDR and Dolby Vision streams flow straight from D
 - **Headless Brain (`crates/velvet-brain`)** — Rust control plane speaking versioned [`velvet-proto`](crates/velvet-proto/src/lib.rs) over HTTP and WebSocket on `:7420` (LAN or Tailscale). Completely decoupled from any UI so frontends can be swapped without touching the engine.
 - **Database (`crates/velvet-db`)** — Embedded async **Turso DB** (`turso` 0.8) for watch history, Continue Watching, warm catalogs, artwork palettes, pairing tokens, and device profiles. External watch history imports through `POST /api/v1/progress/batch`, `velvet-brain import`, and MCP `velvet_import_history`.
 - **Stream Parser & Optical Ranker (`crates/velvet-ranker`)** — Written in **Goose** (`aardappel/goose`), compiled to zero-allocation C, and linked into Rust via `cc`. Scores release titles against each TV's hardware (Dolby Vision, HDR10, AV1, HEVC, and Fire TV optical S/PDIF vs HDMI eARC).
-- **Sandboxed Provider Plugins (`crates/velvet-plugins` + `plugins/`)** — Seven **MoonBit** WebAssembly Components targeting [`wit/velvet-provider.wit`](wit/velvet-provider.wit) inside **Wasmtime 51**: `tmdb`, `trakt`, `torrentio`, `comet`, `torz`, `premiumize`, and `realdebrid`. Plugins use capability-gated HTTP where the host injects API keys only on allowlisted domains and redacts echoes. Bring your own Stremio addons too (AIOStreams, self-hosted Comet, MediaFusion, your own Torrentio): a host-side client scrapes them next to the plugins, so their secret URLs never enter a plugin. See [Custom Stremio addons](docs/PLUGINS.md#custom-stremio-addons).
+- **Sandboxed Provider Plugins (`crates/velvet-plugins` + `plugins/`)** — **MoonBit** WebAssembly components run in **Wasmtime 51**. The bundled plugins are `tmdb`, `trakt`, `anilist`, `torrentio`, `comet`, `torz`, `seadex`, `nyaa`, `premiumize`, `realdebrid`, and `torbox`. Plugins use capability-gated HTTP where the host injects API keys only on allowlisted domains and redacts echoes. Bring your own Stremio addons too (AIOStreams, self-hosted Comet, MediaFusion, your own Torrentio): a host-side client scrapes them next to the plugins, so their secret URLs never enter a plugin. See [Custom Stremio addons](docs/PLUGINS.md#custom-stremio-addons).
 - **TV Client (`client-tv/engine` + `client-tv/android`)** — Modular **Zig + Clay + OpenGL ES 3.2** cinema UI (`core/`, `ui/`, `render/`, `platform/`) with a build-time pre-baked font atlas and GLES 3.0 compiled shader binary cache. Wrapped in a zero-GMS Kotlin + **Media3 (`ExoPlayer`)** shell (`armeabi-v7a` + `arm64-v8a`) with zero-copy `SurfaceView` playback and native **Projection Glass** subtitles.
 - **Phone Pairing & Web Remote (`web-remote/`)** — Pure-Zig QR modal and 6-digit code in TV Settings, paired with a self-hosted, zero-install mobile PWA served directly from the brain at `/remote` (device switching, live Now Playing + scrub, D-pad, phone-keyboard search, send-to-TV, and a built-in `/remote#setup` wizard & live Diagnostics sheet).
 - **Brand Identity (`assets/brand/` + `docs/BRAND-LANGUAGE.md`)** — **Parted Curtain** identity system (`velvet` lowercase Newsreader wordmark on wide/UI surfaces; standalone Parted Curtain `V` on icons, favicons, and title cards).
@@ -47,7 +47,7 @@ Velvet is deliberately narrow. Here's what it runs on, what it does and doesn't 
 
 ### What Velvet is (and isn't)
 
-- **Debrid streaming, and only that.** Releases come from the bundled scrapers (Torrentio, Comet, Torz) and from [your own Stremio addons](docs/PLUGINS.md#custom-stremio-addons) (AIOStreams, MediaFusion, a self-hosted Comet or Torrentio, including one on your LAN). Torrent results resolve through Velvet's own debrid plugins, Real-Debrid (device-code sign-in) or Premiumize (API key on the setup page). An addon in debrid mode plays through its own debrid account instead, so TorBox or AllDebrid work that way; Velvet has no native TorBox or AllDebrid plugin yet, even though the setup page takes their keys.
+- **Debrid streaming, and only that.** Releases come from the bundled scrapers (Torrentio, Comet, Torz) and from [your own Stremio addons](docs/PLUGINS.md#custom-stremio-addons) (AIOStreams, MediaFusion, a self-hosted Comet or Torrentio, including one on your LAN). Torrent results resolve through Velvet's Real-Debrid, Premiumize, or TorBox plugin. The Phone Remote takes API keys on the setup page, and Real-Debrid also supports device-code sign-in. Debrid-mode addons play through the account configured in the addon, including AllDebrid.
 - **Not a Plex or Jellyfin replacement.** No local library, NAS scanner or SMB/NFS shares, and no Plex, Jellyfin, Radarr, Sonarr or Usenet integration. The brain never serves or proxies video: for a debrid-mode addon it follows the addon's link to the debrid file URL and hands only that to the TV. The TV player won't open stream URLs on your own network ([network limits](client-tv/android/README.md#network-limits)).
 - **Talks to third parties on your behalf:** TMDb and Trakt for metadata, the scrapers and addons you enable, your debrid service, and OpenSubtitles for online subtitles (title IDs, episode numbers, and release file names, never your keys).
 
@@ -144,6 +144,13 @@ velvet-brain setup-url               # short-lived /remote#setup link for TMDb, 
 cp velvet.example.toml velvet.toml
 # Put your API keys in secrets.toml (chmod 600, gitignored) or VELVET_* env vars
 ```
+
+Set up TorBox for cached torrent streaming in the Phone Remote at `/remote#setup`.
+Velvet tries TorBox first away from home and can try another provider when a source
+fails. It only adds torrents to TorBox when they’re already cached. To override a provider's IP policy, set
+`ip_policy = "single_ip"`, `"multi_ip"`, or `"conservative"` under
+`[debrid.<provider-id>]` in `velvet.toml`.
+
 
 #### 2. Build the full stack
 

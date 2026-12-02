@@ -4,6 +4,7 @@ mod anime_enrich;
 pub mod cli;
 pub mod config;
 pub mod demo;
+mod debrid_play;
 mod embed;
 pub(crate) mod episode_map;
 mod pins;
@@ -525,7 +526,7 @@ impl BrainState {
     }
 
     /// Only debrid slots backed by a loaded debrid plugin (or the built-in
-    /// shipped plugins `realdebrid` / `premiumize` when no debrid plugins are
+    /// shipped Real-Debrid, Premiumize and TorBox plugins when no debrid plugins are
     /// loaded yet, e.g. in unit tests) count toward playback readiness.
     fn secrets_have_debrid_for_plugins(secrets: &SecretConfig, plugins: &PluginHost) -> bool {
         let loaded = plugins.loaded_plugins();
@@ -539,7 +540,7 @@ impl BrainState {
                 return false;
             }
             if loaded_debrid_ids.is_empty() {
-                matches!(spec.name, "realdebrid" | "premiumize")
+                matches!(spec.name, "realdebrid" | "premiumize" | "torbox")
             } else {
                 loaded_debrid_ids.contains(&spec.name)
             }
@@ -550,7 +551,7 @@ impl BrainState {
         secret_for_slot("tmdb", secrets).is_none()
             || !KNOWN_SLOTS.iter().any(|spec| {
                 spec.role == "debrid"
-                    && matches!(spec.name, "realdebrid" | "premiumize")
+                    && matches!(spec.name, "realdebrid" | "premiumize" | "torbox")
                     && secret_for_slot(spec.name, secrets).is_some()
             })
     }
@@ -1017,14 +1018,17 @@ impl BrainState {
         // rails are still written in position order.
         let fetched = futures::future::join_all(sections.iter().map(|&(_, _, feed, _)| async move {
             match self.plugins.fetch_feed(feed, 1).await {
-                Ok(items) if !items.is_empty() => Ok(self.materialize_catalog_items(items).await),
-                other => other,
+                Ok(items) => {
+                    let observed_at = chrono::Utc::now();
+                    Ok((self.materialize_catalog_items(items).await, observed_at))
+                }
+                Err(err) => Err(err),
             }
         }))
         .await;
         for ((position, section, feed, title), result) in sections.into_iter().zip(fetched) {
             match result {
-                Ok(mut items) if !items.is_empty() => {
+                Ok((mut items, observed_at)) if !items.is_empty() => {
                     if section == "anime" {
                         anime_enrich::unify_anime_cards(self, &mut items, None).await;
                     }
@@ -1038,7 +1042,7 @@ impl BrainState {
                     // Atomically upsert warm-{section} and delete demo-{section}
                     // so concurrent home reads never see both merged together.
                     self.db
-                        .replace_demo_with_warm_rail(&rail, position, &format!("demo-{section}"))
+                        .replace_demo_with_warm_rail_observed(&rail, position, &format!("demo-{section}"), observed_at)
                         .await?;
                     inserted = true;
                 }
@@ -1174,8 +1178,9 @@ impl BrainState {
     /// the catalog are stored right away (so detail lookups find them), and
     /// full materialization + catalog upsert run in the background.
     pub async fn defer_catalog_items(self: &Arc<Self>, items: Vec<MediaItem>) -> Vec<MediaItem> {
+        let observed_at = chrono::Utc::now();
         if !self.config.prewarm_artwork {
-            let _ = self.db.upsert_catalog_items(&items).await;
+            let _ = self.db.upsert_catalog_items_observed(&items, observed_at).await;
             return items;
         }
         let mut deferred: Vec<MediaItem> = items
@@ -1212,11 +1217,11 @@ impl BrainState {
                 Err(_) => {}
             }
         }
-        let _ = self.db.upsert_catalog_items(&series::dedupe_by_id(fresh)).await;
+        let _ = self.db.upsert_catalog_items_observed(&series::dedupe_by_id(fresh), observed_at).await;
         let state = self.clone();
         tokio::spawn(async move {
             let materialized = series::dedupe_by_id(state.materialize_catalog_items(items).await);
-            let _ = state.db.upsert_catalog_items(&materialized).await;
+            let _ = state.db.upsert_catalog_items_observed(&materialized, observed_at).await;
         });
         deferred
     }
@@ -2351,7 +2356,7 @@ impl BrainState {
     ) -> Option<MediaItem> {
         match self.hydrate_details(media_id, kind, tmdb_hint).await? {
             Hydration::Ready(item) => Some(item),
-            Hydration::Fetched { merged, marker } => self.finish_hydration(merged, &marker).await,
+            Hydration::Fetched { merged, marker, observed_at } => self.finish_hydration(merged, &marker, observed_at).await,
         }
     }
 
@@ -2366,13 +2371,13 @@ impl BrainState {
     ) -> Option<MediaItem> {
         match self.hydrate_details(media_id, kind, tmdb_hint).await? {
             Hydration::Ready(item) => Some(item),
-            Hydration::Fetched { merged, marker } => {
+            Hydration::Fetched { merged, marker, observed_at } => {
                 let job = format!("hydrate-art:{media_id}");
                 if self.try_begin_job(&job) {
                     let state = self.clone();
                     let background = merged.clone();
                     tokio::spawn(async move {
-                        let _ = state.finish_hydration(background, &marker).await;
+                        let _ = state.finish_hydration(background, &marker, observed_at).await;
                         state.end_job(&job);
                     });
                 }
@@ -2381,12 +2386,12 @@ impl BrainState {
         }
     }
 
-    async fn finish_hydration(&self, merged: MediaItem, marker: &str) -> Option<MediaItem> {
+    async fn finish_hydration(&self, merged: MediaItem, marker: &str, observed_at: chrono::DateTime<chrono::Utc>) -> Option<MediaItem> {
         let merged = self
             .materialize_catalog_items(vec![merged])
             .await
             .pop()?;
-        if self.db.upsert_catalog_item(&merged).await.is_ok() {
+        if self.db.upsert_catalog_item_observed(&merged, observed_at).await.is_ok() {
             let marker_value = if non_blank(merged.ids.imdb.as_deref()) {
                 HYDRATION_MARKER_WITH_IMDB
             } else {
@@ -2457,8 +2462,9 @@ impl BrainState {
         let Some(detailed) = detailed else {
             return cached.map(Hydration::Ready);
         };
+        let observed_at = chrono::Utc::now();
         let merged = merge_hydrated(cached, detailed, media_id, kind);
-        Some(Hydration::Fetched { merged, marker })
+        Some(Hydration::Fetched { merged, marker, observed_at })
     }
 
     pub async fn upsert_progress(&self, progress: WatchProgress) -> Result<()> {
@@ -2598,7 +2604,7 @@ enum Hydration {
     /// Cached item is complete (or recently re-checked): nothing to do.
     Ready(MediaItem),
     /// Fresh TMDb details merged; artwork + persistence still pending.
-    Fetched { merged: MediaItem, marker: String },
+    Fetched { merged: MediaItem, marker: String, observed_at: chrono::DateTime<chrono::Utc> },
 }
 
 fn non_blank(value: Option<&str>) -> bool {
@@ -3352,6 +3358,7 @@ mod tests {
             premiered: None,
             overview: "cached overview".into(),
             rating: None,
+            rating_source: None,
             mdblist_score: None,
             runtime_mins: None,
             certification: None,

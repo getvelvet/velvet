@@ -308,6 +308,13 @@
     return headers;
   }
 
+  const TORBOX_MONTHLY_LIMIT_MESSAGE = "TorBox has reached its monthly download limit.";
+
+  function codedPlaybackMessage(error) {
+    if (error?.code === "TORBOX_MONTHLY_LIMIT") return TORBOX_MONTHLY_LIMIT_MESSAGE;
+    return cleanString(error?.codedMessage) || null;
+  }
+
   async function apiJson(path, { method = "GET", body, signal, timeoutMs = 15000, includeSetupToken = true } = {}) {
     const timeout = AbortSignal.timeout ? AbortSignal.timeout(timeoutMs) : null;
     const signals = [signal, timeout].filter(Boolean);
@@ -323,7 +330,9 @@
       try { data = await response.json(); } catch { data = null; }
     }
     if (!response.ok) {
-      const detail = typeof data?.error === "string" && data.error.trim()
+      const monthlyLimit = data?.code === "TORBOX_MONTHLY_LIMIT" || data?.error === "MONTHLY_LIMIT";
+      const detail = monthlyLimit ? TORBOX_MONTHLY_LIMIT_MESSAGE
+        : typeof data?.error === "string" && data.error.trim()
         ? data.error.trim()
         : typeof data?.message === "string" && data.message.trim()
           ? data.message.trim()
@@ -333,6 +342,7 @@
       err.code = typeof data?.code === "string" ? data.code : null;
       err.hint = typeof data?.hint === "string" && data.hint.trim() ? data.hint.trim() : null;
       err.detail = detail;
+      err.codedMessage = monthlyLimit ? detail : null;
       throw err;
     }
     return data;
@@ -586,7 +596,13 @@
   }
 
   function handleEvent(event) {
-    if (!event || typeof event !== "object" || event.type !== "device_list" || !Array.isArray(event.devices)) return;
+    if (!event || typeof event !== "object") return;
+    if (event.type === "playback_failed" && event.device_id === activeDevice()?.id) {
+      const message = codedPlaybackMessage(event);
+      if (message) toast(message);
+      return;
+    }
+    if (event.type !== "device_list" || !Array.isArray(event.devices)) return;
     const listed = new Set();
     for (const entry of event.devices) {
       if (!entry || !entry.device_id) continue;
@@ -1375,7 +1391,8 @@
       backdrop: cleanString(item.backdrop_path) || cleanString(item.backdrop_url) || cleanString(item.landscape_path),
       overview: cleanString(item.overview) || "",
       runtime: positiveInt(item.runtime_mins),
-      rating: Number.isFinite(item.rating) && item.rating > 0 ? item.rating : null,
+      rating: Number.isFinite(item.rating) && item.rating > 0 && item.rating <= 10 ? item.rating : null,
+      ratingSource: item.rating_source === "anilist" ? "AniList" : item.rating_source === "tmdb" ? "TMDb" : null,
       workId: positiveInt(item.work_id),
       ids: item.ids && typeof item.ids === "object" ? item.ids : null,
       genres: Array.isArray(item.genres) ? item.genres.filter((g) => typeof g === "string").slice(0, 3) : [],
@@ -1404,12 +1421,18 @@
     return h ? (m ? `${h}h ${m}m` : `${h}h`) : `${m}m`;
   }
 
+  function titleScore(title, withSource = false) {
+    if (!title.rating) return null;
+    const score = `★\u00A0${title.rating.toFixed(1)}`;
+    return withSource && title.ratingSource ? `${score}\u00A0·\u00A0${title.ratingSource}` : score;
+  }
+
   function titleMeta(title) {
     return [
       KIND_LABEL[title.kind],
       title.year,
       formatRuntime(title.runtime),
-      title.rating ? `★ ${title.rating.toFixed(1)}` : null,
+      titleScore(title),
     ].filter(Boolean).join(" · ");
   }
 
@@ -2071,7 +2094,7 @@
   function renderTitleHeader(title) {
     setText($("title-heading"), title.title);
     setText($("title-kicker"), KIND_LABEL[title.kind] || "");
-    setText($("title-meta"), [title.year, formatRuntime(title.runtime), title.genres.join(", ") || null].filter(Boolean).join(" · "));
+    setText($("title-meta"), [title.year, formatRuntime(title.runtime), title.genres.join(", ") || null, titleScore(title, true)].filter(Boolean).join(" · "));
     const overview = $("title-overview");
     setText(overview, title.overview);
     overview.hidden = !title.overview;
@@ -2113,7 +2136,8 @@
       backdrop: fresh.backdrop || base.backdrop,
       overview: fresh.overview || base.overview,
       runtime: fresh.runtime ?? base.runtime,
-      rating: fresh.rating ?? base.rating,
+      rating: fresh.ratingSource || fresh.rating !== null ? fresh.rating : base.rating,
+      ratingSource: fresh.ratingSource || fresh.rating !== null ? fresh.ratingSource : base.ratingSource,
       genres: fresh.genres.length ? fresh.genres : base.genres,
       ids: fresh.ids || base.ids,
       workId: base.workId || fresh.workId,
@@ -2558,7 +2582,7 @@
       list.replaceChildren(...candidates.map((c) => printRow(c, target, c.id === autoId, gen, key)));
     } catch (error) {
       if (gen !== detail.printsGen || abort.signal.aborted) return;
-      setText(status, "Couldn’t find prints. Check your Velvet Brain and try again.");
+      setText(status, codedPlaybackMessage(error) || "Couldn’t find prints. Check your Velvet Brain and try again.");
       $("prints-retry").hidden = false;
     }
   }
@@ -3195,7 +3219,7 @@
       linkLabel: "Get API key",
     },
     torbox: {
-      desc: "Cached torrent and usenet debrid streaming.",
+      desc: "Cached torrent streaming. Velvet tries it first away from home.",
       placeholder: "Paste TorBox API key",
       linkLabel: "Get API key",
     },
@@ -5898,13 +5922,14 @@
   if (typeof globalThis !== "undefined" && globalThis.__VELVET_TEST_HOOK__) {
     globalThis.__VELVET_TEST_HOOK__({
       parseLocationIntent,
+      getJson,
       safeExternalUrl,
       clock,
       exchangePairCode,
       connect,
       looksLikeThrowInput,
       throwView,
-      titleFromItem,
+      titleFromItem, titleScore, mergeTitle, codedPlaybackMessage,
       playFields,
       formatEpisodeTag,
       shelfGroupsFor,

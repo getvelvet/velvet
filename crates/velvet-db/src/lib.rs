@@ -759,11 +759,15 @@ impl VelvetDb {
     }
 
     pub async fn upsert_catalog_item(&self, item: &MediaItem) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
+        self.upsert_catalog_item_observed(item, Utc::now()).await
+    }
+
+    pub async fn upsert_catalog_item_observed(&self, item: &MediaItem, observed_at: DateTime<Utc>) -> Result<()> {
+        let observed_at = observed_at.to_rfc3339();
         let conn = self.lock_conn().await?;
         let items = std::slice::from_ref(item);
         if !works::catalog_may_promote(&self.cache, items) {
-            upsert_catalog_items_conn(&conn, items, &now).await?;
+            upsert_catalog_items_conn(&conn, items, &Utc::now().to_rfc3339(), &observed_at).await?;
             return Ok(());
         }
         // A tv-domain legacy title: decide anime promotion from the merged
@@ -772,7 +776,7 @@ impl VelvetDb {
             .await
             .context("failed to begin catalog upsert")?;
         let result = async {
-            let merged = upsert_catalog_items_conn(&conn, items, &now).await?;
+            let merged = upsert_catalog_items_conn(&conn, items, &Utc::now().to_rfc3339(), &observed_at).await?;
             works::promote_catalog_domains(&conn, &self.cache, &merged).await
         }
         .await;
@@ -796,16 +800,20 @@ impl VelvetDb {
     /// other enriched metadata. Returns the merged items (as persisted) in
     /// input order so callers can serve the enriched copies.
     pub async fn upsert_catalog_items(&self, items: &[MediaItem]) -> Result<Vec<MediaItem>> {
+        self.upsert_catalog_items_observed(items, Utc::now()).await
+    }
+
+    pub async fn upsert_catalog_items_observed(&self, items: &[MediaItem], observed_at: DateTime<Utc>) -> Result<Vec<MediaItem>> {
         if items.is_empty() {
             return Ok(Vec::new());
         }
-        let now = Utc::now().to_rfc3339();
+        let observed_at = observed_at.to_rfc3339();
         let conn = self.lock_conn().await?;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin catalog upsert")?;
         let result = async {
-            let merged = upsert_catalog_items_conn(&conn, items, &now).await?;
+            let merged = upsert_catalog_items_conn(&conn, items, &Utc::now().to_rfc3339(), &observed_at).await?;
             let pending = works::promote_catalog_domains(&conn, &self.cache, &merged).await?;
             Ok::<_, anyhow::Error>((merged, pending))
         }
@@ -890,7 +898,7 @@ impl VelvetDb {
             .context("failed to begin home rail transaction")?;
         let mut promoted = works::PendingIndex::default();
         let result: Result<()> = async {
-            let merged_items = upsert_catalog_items_conn(&conn, &rail.items, &now).await?;
+            let merged_items = upsert_catalog_items_conn(&conn, &rail.items, &now, &now).await?;
             promoted = works::promote_catalog_domains(&conn, &self.cache, &merged_items).await?;
             let merged_rail = HomeRail {
                 items: merged_items,
@@ -945,6 +953,16 @@ impl VelvetDb {
         position: i64,
         demo_rail_id: &str,
     ) -> Result<()> {
+        self.replace_demo_with_warm_rail_observed(rail, position, demo_rail_id, Utc::now()).await
+    }
+
+    pub async fn replace_demo_with_warm_rail_observed(
+        &self,
+        rail: &HomeRail,
+        position: i64,
+        demo_rail_id: &str,
+        observed_at: DateTime<Utc>,
+    ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
         let conn = self.lock_conn().await?;
         conn.execute("BEGIN IMMEDIATE", ())
@@ -952,7 +970,7 @@ impl VelvetDb {
             .context("failed to begin warm rail transaction")?;
         let mut promoted = works::PendingIndex::default();
         let result: Result<()> = async {
-            let merged_items = upsert_catalog_items_conn(&conn, &rail.items, &now).await?;
+            let merged_items = upsert_catalog_items_conn(&conn, &rail.items, &now, &observed_at.to_rfc3339()).await?;
             promoted = works::promote_catalog_domains(&conn, &self.cache, &merged_items).await?;
             let merged_rail = HomeRail {
                 items: merged_items,
@@ -2903,6 +2921,7 @@ fn fallback_item_for_progress(progress: &WatchProgress) -> MediaItem {
         premiered: None,
         overview: String::new(),
         rating: None,
+        rating_source: None,
         mdblist_score: None,
         runtime_mins: None,
         certification: None,
@@ -2947,6 +2966,7 @@ fn native_fallback_item(media_id: &str, work: &velvet_proto::works::WorkRecord) 
         premiered: None,
         overview: work.overview.clone().unwrap_or_default(),
         rating: None,
+        rating_source: None,
         mdblist_score: None,
         runtime_mins: work.runtime_mins,
         certification: None,
@@ -3156,7 +3176,10 @@ pub fn merge_catalog_item(existing: MediaItem, mut incoming: MediaItem) -> Media
     if incoming.overview.trim().is_empty() {
         incoming.overview = existing.overview;
     }
-    incoming.rating = incoming.rating.or(existing.rating);
+    if incoming.rating_source.is_none() && (incoming.rating.is_none() || existing.rating_source.is_some()) {
+        incoming.rating = existing.rating;
+        incoming.rating_source = existing.rating_source;
+    }
     incoming.mdblist_score = incoming.mdblist_score.or(existing.mdblist_score);
     incoming.runtime_mins = incoming.runtime_mins.or(existing.runtime_mins);
     incoming.certification =
@@ -3212,6 +3235,7 @@ async fn upsert_catalog_items_conn(
     conn: &Connection,
     items: &[MediaItem],
     now: &str,
+    observed_at: &str,
 ) -> Result<Vec<MediaItem>> {
     if items.is_empty() {
         return Ok(Vec::new());
@@ -3258,6 +3282,28 @@ async fn upsert_catalog_items_conn(
             None => item.clone(),
         };
         merged.up_next = None;
+        if item.rating_source == Some(velvet_proto::RatingSource::Tmdb)
+            && let Some(tmdb) = item.ids.tmdb
+        {
+            // The v1 TMDb catalog carries an already vote-gated score. Associate
+            // it only with a unique, confirmed whole-work alias.
+            let kind = if item.kind == MediaKind::Movie { "movie" } else { "tv" };
+            let mut rows = conn.query(
+                "SELECT DISTINCT work_id FROM entity_aliases WHERE namespace = 'tmdb'
+                 AND entity_kind = ?1 AND external_id = ?2 AND state = 'confirmed'
+                 AND span_json IS NULL LIMIT 2",
+                (kind.to_owned(), tmdb.to_string()),
+            ).await?;
+            if let Some(row) = rows.next().await?
+                && rows.next().await?.is_none()
+            {
+                let work_id = row.get(0)?;
+                drop(rows);
+                works::write_work_rating(conn, work_id, "tmdb", item.rating.and_then(works::score_100), observed_at).await?;
+                merged.rating = works::read_work_rating(conn, work_id, "tmdb").await?
+                    .map(|score| f32::from(score) / 10.0);
+            }
+        }
         let payload = serde_json::to_string(&merged).context("failed to encode catalog item")?;
         conn.execute(
             r#"
@@ -3359,6 +3405,7 @@ mod tests {
             premiered: None,
             overview: "overview".into(),
             rating: None,
+            rating_source: None,
             mdblist_score: None,
             runtime_mins: None,
             certification: None,
@@ -4147,6 +4194,7 @@ mod tests {
             premiered: None,
             overview: String::new(),
             rating: None,
+            rating_source: None,
             mdblist_score: None,
             runtime_mins: None,
             certification: None,
@@ -4206,6 +4254,7 @@ mod tests {
             premiered: Some("2026-11-26".into()),
             overview: "A sunless future.".into(),
             rating: Some(8.2),
+            rating_source: None,
             mdblist_score: Some(84),
             runtime_mins: Some(25),
             certification: Some("TV-MA".into()),
@@ -4242,6 +4291,7 @@ mod tests {
             premiered: None,
             overview: "Updated synopsis.".into(),
             rating: Some(8.5),
+            rating_source: None,
             mdblist_score: None,
             runtime_mins: None,
             certification: None,
@@ -4362,6 +4412,7 @@ mod tests {
             premiered: None,
             overview: String::new(),
             rating: None,
+            rating_source: None,
             mdblist_score: None,
             runtime_mins: None,
             certification: None,

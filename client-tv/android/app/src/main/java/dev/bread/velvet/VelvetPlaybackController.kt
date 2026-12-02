@@ -87,6 +87,7 @@ class VelvetPlaybackController(
         val print: String? = null,
         /** `why & 1`: the Print was read from the file, not inferred from the release name. */
         val printVerified: Boolean = false,
+        val lease: PlaybackLease? = null,
     ) {
         /**
          * Cumulative seconds jumped forward via Skip Intro / Skip Recap in this session.

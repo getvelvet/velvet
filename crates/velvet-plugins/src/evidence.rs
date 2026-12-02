@@ -540,6 +540,7 @@ fn work(w: e2::WorkAssertion) -> Option<WorkEvidence> {
         next_airing_episode: w.next_airing_episode,
         original_language: w.original_language.map(cap_str),
         overview: w.overview.map(cap_str),
+        rating: w.rating.filter(|score| score.is_finite() && *score > 0.0 && *score <= 10.0),
         genres: w.genres.into_iter().take(MAX_GENRES).map(cap_str).collect(),
         tags: w.tags.into_iter().take(MAX_TAGS).filter_map(tag).collect(),
         poster_url: url(w.poster_url),

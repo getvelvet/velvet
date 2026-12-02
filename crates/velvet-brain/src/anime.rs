@@ -923,6 +923,21 @@ async fn work_external_ids(state: &BrainState, work_id: i64) -> WorkExternalIds 
     WorkExternalIds { anilist, tmdb, imdb, tmdb_link }
 }
 
+/// Anime scores belong to each individual work, even when several cours
+/// share one TMDb show. Franchise and non-title graph nodes have no score.
+pub(crate) async fn display_rating(db: &velvet_db::VelvetDb, work: &WorkRecord) -> (Option<f32>, Option<velvet_proto::RatingSource>) {
+    use velvet_proto::{RatingSource, WorkDomain};
+    if matches!(work.entity_kind, EntityKind::Franchise) {
+        return (None, None);
+    }
+    let (key, source) = match work.domain {
+        WorkDomain::Anime => ("anilist", RatingSource::Anilist),
+        WorkDomain::Movie | WorkDomain::Tv => ("tmdb", RatingSource::Tmdb),
+    };
+    let rating = db.work_rating(work.work_id, key).await.ok().flatten().map(|score| f32::from(score) / 10.0);
+    (rating, Some(source))
+}
+
 /// TV card for one native work (Continue Watching / History hydration and
 /// lens feeds share it): Latin-safe title, AniList art (textless cover →
 /// `poster_has_title: false`), airing metadata and `work_id`. `media_id`
@@ -942,6 +957,7 @@ pub(crate) async fn work_to_media_item(state: &BrainState, work: &WorkRecord, me
     let sched = state.db.work_schedule(work.work_id).await.ok().flatten();
     let tags = state.db.work_tags(work.work_id, false).await.unwrap_or_default();
     let backdrop = work.backdrop_url.clone().or_else(|| work.poster_url.clone());
+    let (rating, rating_source) = display_rating(&state.db, work).await;
     MediaItem {
         id,
         ids: ExternalIds {
@@ -954,7 +970,8 @@ pub(crate) async fn work_to_media_item(state: &BrainState, work: &WorkRecord, me
         year: work.year,
         premiered: None,
         overview: work.overview.clone().unwrap_or_default(),
-        rating: None,
+        rating,
+        rating_source,
         mdblist_score: None,
         runtime_mins: work.runtime_mins,
         certification: None,
@@ -1052,6 +1069,10 @@ async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> (MediaI
         season_year: item.season_year,
     });
 
+    let (rating, rating_source) = match &work_rec {
+        Some(work) => display_rating(&state.db, work).await,
+        None => (None, None),
+    };
     let mut media = MediaItem {
         id,
         ids: ExternalIds {
@@ -1064,7 +1085,8 @@ async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> (MediaI
         year: item.year,
         premiered: None,
         overview,
-        rating: None,
+        rating,
+        rating_source,
         mdblist_score: None,
         runtime_mins: item.runtime_mins,
         certification: None,
@@ -1853,6 +1875,11 @@ pub async fn fetch_work_detail(
             mal_id: w_mal,
             media_id: w_media,
             title: disp_title,
+            rating: if w.entity_kind == EntityKind::Franchise {
+                None
+            } else {
+                state.db.work_rating(wid, "anilist").await.ok().flatten().map(|score| f32::from(score) / 10.0)
+            },
             entity_kind: w.entity_kind,
             year: w.year,
             season: sched.as_ref().and_then(|s| s.season),
@@ -2001,6 +2028,7 @@ pub async fn fetch_work_detail(
         .unwrap_or_else(|| format!("work:{work_id}"));
     let backdrop = work.backdrop_url.clone().or_else(|| work.poster_url.clone());
 
+    let (rating, rating_source) = display_rating(&state.db, &work).await;
     let mut raw_item = MediaItem {
         id: media_id,
         ids: ExternalIds {
@@ -2017,7 +2045,8 @@ pub async fn fetch_work_detail(
         year: work.year,
         premiered: None,
         overview: work.overview.clone().unwrap_or_default(),
-        rating: None,
+        rating,
+        rating_source,
         mdblist_score: None,
         runtime_mins: work.runtime_mins,
         certification: None,

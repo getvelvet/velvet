@@ -270,6 +270,7 @@ fn slugify(raw: &str) -> String {
 /// A work assertion validated into Foundation 1 shapes.
 struct WorkPlan {
     record: WorkRecord,
+    rating: Option<u8>,
     aliases: Vec<Asserted>,
     titles: Vec<WorkTitle>,
     tags: Vec<WorkTag>,
@@ -356,6 +357,7 @@ impl WorkPlan {
         };
         Some(Self {
             record,
+            rating: w.rating.and_then(crate::works::score_100),
             aliases,
             titles,
             tags,
@@ -442,7 +444,7 @@ async fn insert_aliases(
     Ok(n)
 }
 
-async fn apply_work(conn: &Connection, provider: &str, plan: &WorkPlan) -> Result<Outcome> {
+async fn apply_work(conn: &Connection, provider: &str, plan: &WorkPlan, observed_at: &str) -> Result<Outcome> {
     let mut out = Outcome::default();
     let mut matched = BTreeSet::new();
     // Aliases the graph already holds (on the one matched work) are not
@@ -504,6 +506,9 @@ async fn apply_work(conn: &Connection, provider: &str, plan: &WorkPlan) -> Resul
             (id, legacy)
         }
     };
+    if plan.rating.is_some() || matches!(provider, "anilist" | "tmdb") {
+        crate::works::write_work_rating(conn, work_id, provider, plan.rating, observed_at).await?;
+    }
     // Every asserted identity is kept (dropping one could split the work
     // later); a scrape's alias read is capped instead.
     out.aliases = insert_aliases(conn, &fresh, work_id, provider).await?;
@@ -715,13 +720,14 @@ impl VelvetDb {
             is_vocab(provider) && !RESERVED_PROVENANCE.contains(&provider),
             "evidence provider id must be 1-32 chars of [a-z0-9_-] and not a reserved provenance"
         );
+        let observed_at = chrono::Utc::now().to_rfc3339();
         let mut report = ImportReport::default();
         for w in works {
             let Some(plan) = WorkPlan::from_evidence(w) else {
                 continue;
             };
             self.lens_write_tx("import work evidence", async |conn: &Connection| {
-                apply_work(conn, provider, &plan).await
+                apply_work(conn, provider, &plan, &observed_at).await
             })
             .await?
             .add_to(&mut report);

@@ -706,6 +706,8 @@ pub const SeriesState = struct {
     media_id_buf: [96]u8 = undefined,
     media_id_len: usize = 0,
 
+    work_native: bool = false,
+
     pub fn mediaId(self: *const SeriesState) []const u8 {
         return self.media_id_buf[0..self.media_id_len];
     }
@@ -732,6 +734,7 @@ pub const SeriesState = struct {
         self.loading_secs = 0.0;
         self.tmdb_id = 0;
         self.work_id = null;
+        self.work_native = false;
         self.fallback_tmdb_id = 0;
         self.media_id_len = 0;
     }
@@ -1669,6 +1672,7 @@ pub const AppState = struct {
                 self.series.clear(self.allocator);
                 self.series.item = d.item;
                 self.series.seasons = d.seasons;
+                self.series.work_native = d.work_native;
                 self.series.episodes = d.episodes;
                 self.series.next_up = d.next_up;
                 self.series.active_season = d.active_season;

@@ -123,13 +123,19 @@ impl BudgetPermit {
     /// permit, so a refund can never happen twice, and a bucket never exceeds
     /// its capacity.
     pub fn settle(self, used: f64) {
-        let refund = self.charged - used;
-        if refund.is_finite() && refund > 0.0 {
+        let delta = self.charged - used;
+        if delta.is_finite() && delta != 0.0 {
             let burst = self.inner.config.burst;
             let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
             for provider in &self.providers {
                 if let Some(bucket) = state.buckets.get_mut(provider) {
-                    bucket.tokens = (bucket.tokens + refund.min(self.charged)).min(burst);
+                    if delta > 0.0 {
+                        bucket.tokens = (bucket.tokens + delta.min(self.charged)).min(burst);
+                    } else {
+                        // Any upstream calls beyond the prepaid charge still debit
+                        // remaining tokens in the bucket down to empty.
+                        bucket.tokens = (bucket.tokens + delta).max(0.0);
+                    }
                 }
             }
         }
@@ -785,5 +791,36 @@ mod tests {
         }
         assert!(peak.load(Ordering::SeqCst) <= 3);
         assert_eq!(pool.available(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settle_overrun_debits_excess_tokens() {
+        let pool = DebridBudgetPool::new(BudgetConfig {
+            permits: 2,
+            reserve_permits: 0,
+            rate_per_sec: 1.0,
+            burst: 8.0,
+            reserve_tokens: 0.0,
+        });
+        let permit = pool
+            .acquire(&["rd"], Priority::Interactive, 5.0, soon(1))
+            .await
+            .unwrap();
+        // Bucket had 8.0 - 5.0 = 3.0; overspending by 3.0 (used 8.0) drains the remaining 3.0.
+        permit.settle(8.0);
+        // Immediate acquire for 1.0 must fail before refill.
+        assert_eq!(
+            pool.acquire(&["rd"], Priority::Interactive, 1.0, Instant::now())
+                .await
+                .err(),
+            Some(BudgetError::TimedOut)
+        );
+        // After 1s of refill at 1.0/s, 1.0 token is available again.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(
+            pool.acquire(&["rd"], Priority::Interactive, 1.0, Instant::now())
+                .await
+                .is_ok()
+        );
     }
 }

@@ -56,6 +56,7 @@ PLUGINS=(
   "torz:torz:scraper-plugin:$DIST:prod:v1"
   "premiumize:premiumize:debrid-plugin:$DIST:prod:v2"
   "realdebrid:realdebrid:debrid-plugin:$DIST:prod:v2"
+  "torbox:torbox:debrid-plugin:$DIST:prod:v2"
   "anilist:anilist:evidence-plugin:$DIST:prod:v2"
   "seadex:seadex:scraper-plugin:$DIST:prod:v2"
   "nyaa:nyaa:scraper-plugin:$DIST:prod:v2"
@@ -83,7 +84,8 @@ PLUGINS=(
 default_budget() {
   case "$1" in
     realdebrid) echo 133000 ;;
-    premiumize) echo 118394 ;;
+    premiumize) echo 118600 ;;
+    torbox) echo 134000 ;;
     *) echo 262144 ;;
   esac
 }

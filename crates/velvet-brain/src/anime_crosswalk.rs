@@ -875,6 +875,10 @@ pub(crate) async fn legacy_progress_covered(state: &BrainState, tmdb_id: u64) ->
 /// newest row isn't covered by any span (the legacy view keeps it).
 pub(crate) async fn resolve_tmdb_anime(state: &BrainState, tmdb_id: u64) -> Option<i64> {
     let root = link_tmdb_show(state, tmdb_id).await?;
+    linked_work_for_progress(state, tmdb_id, root).await
+}
+
+pub(crate) async fn linked_work_for_progress(state: &BrainState, tmdb_id: u64, root: i64) -> Option<i64> {
     let Some((season, episode)) = newest_legacy_row(state, tmdb_id).await else {
         return Some(root);
     };
@@ -1074,6 +1078,7 @@ mod tests {
             next_airing_episode: None,
             original_language: None,
             overview: None,
+            rating: None,
             genres: vec![],
             tags: vec![],
             poster_url: None,

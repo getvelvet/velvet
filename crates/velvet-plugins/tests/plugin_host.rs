@@ -464,7 +464,13 @@ async fn tmdb_feed_injects_key_enriches_heroes_and_redacts_echo() {
                 tmdb_list_item(624860, "The Matrix Resurrections", &format!("leaked {TMDB_KEY} here {}", escaped(TMDB_KEY))),
             ]}))
         } else if let Some(id) = path.strip_prefix("/3/movie/") {
-            Reply::json(tmdb_details(id.parse().unwrap()))
+            let id = id.parse().unwrap();
+            let mut detail = tmdb_details(id);
+            detail["vote_count"] = json!(if id == 604 { 49 } else { 50 });
+            if id == 605 {
+                detail["release_date"] = json!("2030-01-01");
+            }
+            Reply::json(detail).header("date", "Tue, 01 Dec 2026 00:00:00 GMT")
         } else {
             Reply::status(404, "{}")
         }
@@ -485,6 +491,9 @@ async fn tmdb_feed_injects_key_enriches_heroes_and_redacts_echo() {
     assert_eq!(matrix.poster_path.as_deref(), Some("https://image.tmdb.org/t/p/w500/p.jpg"));
     assert!(matrix.genres.contains(&"Action".to_string()));
     assert!((matrix.rating.unwrap() - 8.2).abs() < 1e-4);
+    assert_eq!(matrix.rating_source, Some(velvet_proto::RatingSource::Tmdb));
+    assert_eq!(items[1].rating, None, "49 votes withhold the score");
+    assert_eq!(items[2].rating, None, "an upcoming release withholds the score");
 
     // Only the first three (hero candidates) are enriched.
     let fourth = &items[3];

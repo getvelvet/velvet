@@ -195,6 +195,8 @@ pub struct PinResolveResponse {
     pub primary: Option<ResolvedPinUrl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_url: Option<ResolvedPinUrl>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

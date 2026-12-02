@@ -238,7 +238,7 @@ fn next_steps(report: &Value) -> ToolResult<Vec<String>> {
         .collect();
     let is_active_debrid = |slot: &str| {
         if loaded_debrid_ids.is_empty() {
-            matches!(slot, "realdebrid" | "premiumize")
+            matches!(slot, "realdebrid" | "premiumize" | "torbox")
         } else {
             loaded_debrid_ids.contains(&slot)
         }

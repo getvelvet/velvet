@@ -205,6 +205,7 @@ fn demo_item(seed: &DemoSeed, artwork: &DemoArtworkSet) -> MediaItem {
         premiered: Some(format!("{}-01-01", seed.year)),
         overview: seed.overview.into(),
         rating: Some(seed.rating),
+        rating_source: None,
         mdblist_score: Some((seed.rating * 10.0) as u8),
         runtime_mins: seed.runtime,
         certification: Some("PG-13".into()),
