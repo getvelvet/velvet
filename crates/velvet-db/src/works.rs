@@ -272,8 +272,7 @@ async fn migrate_rating_withdrawals(conn: &Connection) -> Result<()> {
     if !score_required {
         return Ok(());
     }
-    conn.execute("BEGIN IMMEDIATE", ()).await?;
-    let result = conn.execute_batch(
+    conn.execute_batch(
         "CREATE TABLE work_ratings_nullable (
             work_id INTEGER NOT NULL REFERENCES works(work_id) ON DELETE CASCADE,
             source TEXT NOT NULL,
@@ -286,16 +285,11 @@ async fn migrate_rating_withdrawals(conn: &Connection) -> Result<()> {
             SELECT work_id, source, score_100, votes, observed_at FROM work_ratings;
         DROP TABLE work_ratings;
         ALTER TABLE work_ratings_nullable RENAME TO work_ratings;",
-    ).await;
-    if let Err(err) = result {
-        let _ = conn.execute("ROLLBACK", ()).await;
-        return Err(err).context("failed to migrate work rating withdrawals");
-    }
-    commit_or_rollback(conn, "failed to commit work rating migration").await
+    ).await.context("failed to migrate work rating withdrawals")
 }
 
 /// Create Foundation 1 objects and require foreign-key enforcement (the
-/// cascades below depend on it).
+/// cascades below depend on it). Runs inside the schema transaction.
 pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)
         .await

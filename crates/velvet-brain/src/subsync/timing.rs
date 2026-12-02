@@ -70,16 +70,17 @@ pub fn retime(text: &str, format: SubFormat, model: &Model) -> String {
             SubFormat::Srt | SubFormat::Vtt => match arrow_line(line) {
                 Some((start, end, middle, tail)) => {
                     let (s, e) = map_span(model, start, end);
-                    let sep = if format == SubFormat::Srt { ',' } else { '.' };
-                    out.push_str(&leading_ws(line));
-                    out.push_str(&format_hmsf(s, sep));
+                    let sep = if format == SubFormat::Srt { b',' } else { b'.' };
+                    let indent = line.trim_start_matches([' ', '\t']);
+                    out.push_str(&line[..line.len() - indent.len()]);
+                    push_hmsf(&mut out, s, sep);
                     out.push_str(middle);
-                    out.push_str(&format_hmsf(e, sep));
+                    push_hmsf(&mut out, e, sep);
                     out.push_str(tail);
                 }
                 // WebVTT karaoke timestamps (`<00:01:02.345>`) inside cue text move too.
                 None if format == SubFormat::Vtt && line.contains('<') => {
-                    out.push_str(&retime_inline_vtt(line, model));
+                    retime_inline_vtt(&mut out, line, model);
                 }
                 None => out.push_str(line),
             },
@@ -87,7 +88,7 @@ pub fn retime(text: &str, format: SubFormat, model: &Model) -> String {
                 Some(dialogue) => match dialogue.span() {
                     Some((start, end)) => {
                         let (s, e) = map_span(model, start, end);
-                        out.push_str(&dialogue.rewrite(&format_ass(s), &format_ass(e)));
+                        dialogue.rewrite(&mut out, s, e);
                     }
                     None => out.push_str(line),
                 },
@@ -104,27 +105,29 @@ pub fn retime(text: &str, format: SubFormat, model: &Model) -> String {
 /// leave them running at the old rate, so such files only ever get offsets.
 pub fn has_timed_overrides(text: &str, format: SubFormat) -> bool {
     format == SubFormat::Ass
-        && ["\\k", "\\K", "\\t(", "\\move(", "\\fad"]
-            .iter()
-            .any(|tag| text.contains(tag))
+        && text.split('\\').skip(1).any(|tail| {
+            tail.starts_with(['k', 'K'])
+                || tail.starts_with("t(")
+                || tail.starts_with("move(")
+                || tail.starts_with("fad")
+        })
 }
 
 /// Rewrite every `<timestamp>` tag in a WebVTT cue text line; other tags stay verbatim.
-fn retime_inline_vtt(line: &str, model: &Model) -> String {
-    let mut out = String::with_capacity(line.len() + 8);
+fn retime_inline_vtt(out: &mut String, line: &str, model: &Model) {
     let mut rest = line;
     while let Some(open) = rest.find('<') {
         out.push_str(&rest[..open]);
         let tail = &rest[open..];
         let Some(close) = tail.find('>') else {
             out.push_str(tail);
-            return out;
+            return;
         };
         let inner = &tail[1..close];
         match parse_hmsf(inner).filter(|_| inner.contains(':') && inner.contains('.')) {
             Some(t) => {
                 out.push('<');
-                out.push_str(&format_hmsf(model.apply(t), '.'));
+                push_hmsf(out, model.apply(t), b'.');
                 out.push('>');
             }
             None => out.push_str(&tail[..=close]),
@@ -132,7 +135,6 @@ fn retime_inline_vtt(line: &str, model: &Model) -> String {
         rest = &tail[close + 1..];
     }
     out.push_str(rest);
-    out
 }
 
 fn map_span(model: &Model, start: i64, end: i64) -> (i64, i64) {
@@ -151,15 +153,21 @@ fn split_ending(raw: &str) -> (&str, &str) {
     }
 }
 
-fn leading_ws(line: &str) -> String {
-    line.chars()
-        .take_while(|c| *c == ' ' || *c == '\t')
-        .collect()
-}
-
 /// A SubRip/WebVTT timing line: `start --> end[ settings]`. Returns both times, the exact text
 /// between the two timestamps (` --> `) and everything after the end timestamp.
 fn arrow_line(line: &str) -> Option<(i64, i64, &str, &str)> {
+    // The usual SubRip/WebVTT grammar uses fixed-width ASCII clocks. Keep
+    // the flexible parser for indent, Unicode whitespace and shorter clocks.
+    let bytes = line.as_bytes();
+    if bytes.get(12..17) == Some(b" --> ")
+        && matches!(bytes.get(29), None | Some(b' ' | b'\t'))
+        && let Some((start, end)) = bytes.get(..29).and_then(|b| {
+            Some((fixed_hmsf(&b[..12])?, fixed_hmsf(&b[17..])?))
+        })
+    {
+        // Both clocks and the literal arrow were checked as ASCII.
+        return Some((start, end, &line[12..17], &line[29..]));
+    }
     let arrow = line.find("-->")?;
     let left = line[..arrow].trim_end();
     let start_tok = left.trim_start();
@@ -181,81 +189,136 @@ fn arrow_line(line: &str) -> Option<(i64, i64, &str, &str)> {
     ))
 }
 
+fn fixed_hmsf(bytes: &[u8]) -> Option<i64> {
+    let [h0, h1, b':', m0, m1, b':', s0, s1, b',' | b'.', f0, f1, f2] = *bytes else {
+        return None;
+    };
+    let d = |n: u8| n.wrapping_sub(b'0');
+    let [h0, h1, m0, m1, s0, s1, f0, f1, f2] = [h0, h1, m0, m1, s0, s1, f0, f1, f2].map(d);
+    if h0 > 9 || h1 > 9 || m0 > 5 || m1 > 9 || s0 > 5 || s1 > 9 || f0 > 9 || f1 > 9 || f2 > 9 {
+        return None;
+    }
+    let pair = |a, b| 10 * i64::from(a) + i64::from(b);
+    Some(((pair(h0, h1) * 60 + pair(m0, m1)) * 60 + pair(s0, s1)) * 1000
+        + 100 * i64::from(f0) + pair(f1, f2))
+}
+
 /// `[H+:]MM:SS[,.]f{1,3}` (or without a fraction) to milliseconds.
 fn parse_hmsf(token: &str) -> Option<i64> {
+    if let Some(ms) = fixed_hmsf(token.as_bytes()) {
+        return Some(ms);
+    }
     let (clock, frac) = match token.find([',', '.']) {
         Some(i) => (&token[..i], Some(&token[i + 1..])),
         None => (token, None),
     };
-    let parts: Vec<&str> = clock.split(':').collect();
-    let (h, m, s) = match parts.as_slice() {
-        [h, m, s] => (*h, *m, *s),
-        [m, s] => ("0", *m, *s),
-        _ => return None,
+    let (first, rest) = clock.split_once(':')?;
+    let (h, m, s) = match rest.split_once(':') {
+        Some((m, s)) => (number(first, 4)?, m, s),
+        None => (0, first, rest),
     };
-    let num = |v: &str, max_len: usize| -> Option<i64> {
-        (!v.is_empty() && v.len() <= max_len && v.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| v.parse().ok())?
-    };
-    let (h, m, s) = (num(h, 4)?, num(m, 2)?, num(s, 2)?);
-    if m >= 60 || s >= 60 {
-        return None;
-    }
-    let ms = match frac {
-        None => 0,
-        Some(f) if (1..=3).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit()) => {
-            let v: i64 = f.parse().ok()?;
-            v * 10i64.pow(3 - f.len() as u32)
-        }
-        Some(_) => return None,
-    };
-    Some(((h * 60 + m) * 60 + s) * 1000 + ms)
-}
-
-fn format_hmsf(ms: i64, sep: char) -> String {
-    let ms = ms.max(0);
-    let (h, rem) = (ms / 3_600_000, ms % 3_600_000);
-    let (m, rem) = (rem / 60_000, rem % 60_000);
-    let (s, f) = (rem / 1000, rem % 1000);
-    format!("{h:02}:{m:02}:{s:02}{sep}{f:03}")
+    clock_ms(h, m, s, 2, frac)
 }
 
 /// ASS `H:MM:SS.cc` (centiseconds) to milliseconds.
 fn parse_ass_time(token: &str) -> Option<i64> {
     let token = token.trim();
+    if let [h, b':', m0, m1, b':', s0, s1, b'.', f0, f1] = *token.as_bytes() {
+        let d = |n: u8| n.wrapping_sub(b'0');
+        let [h, m0, m1, s0, s1, f0, f1] = [h, m0, m1, s0, s1, f0, f1].map(d);
+        if h <= 9 && m0 <= 5 && m1 <= 9 && s0 <= 5 && s1 <= 9 && f0 <= 9 && f1 <= 9 {
+            let pair = |a, b| 10 * i64::from(a) + i64::from(b);
+            return Some(((i64::from(h) * 60 + pair(m0, m1)) * 60 + pair(s0, s1)) * 1000
+                + 10 * pair(f0, f1));
+        }
+    }
     let (clock, frac) = token.split_once('.')?;
-    let parts: Vec<&str> = clock.split(':').collect();
-    let [h, m, s] = parts.as_slice() else {
-        return None;
-    };
-    let num = |v: &str| -> Option<i64> {
-        (!v.is_empty() && v.len() <= 3 && v.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| v.parse().ok())?
-    };
-    let (h, m, s) = (num(h)?, num(m)?, num(s)?);
-    if m >= 60
-        || s >= 60
-        || frac.is_empty()
-        || frac.len() > 3
-        || !frac.bytes().all(|b| b.is_ascii_digit())
-    {
+    let (h, rest) = clock.split_once(':')?;
+    let (m, s) = rest.split_once(':')?;
+    clock_ms(number(h, 3)?, m, s, 3, Some(frac))
+}
+
+fn clock_ms(h: i64, m: &str, s: &str, width: usize, frac: Option<&str>) -> Option<i64> {
+    let (m, s) = (number(m, width)?, number(s, width)?);
+    if m >= 60 || s >= 60 {
         return None;
     }
-    let f: i64 = frac.parse().ok()?;
-    let ms = match frac.len() {
-        1 => f * 100,
-        2 => f * 10,
-        _ => f,
+    let ms = match frac {
+        None => 0,
+        Some(f) => match f.len() {
+            1 => number(f, 1)? * 100,
+            2 => number(f, 2)? * 10,
+            3 => number(f, 3)?,
+            _ => return None,
+        },
     };
     Some(((h * 60 + m) * 60 + s) * 1000 + ms)
 }
 
-fn format_ass(ms: i64) -> String {
+fn number(token: &str, max_len: usize) -> Option<i64> {
+    if token.is_empty() || token.len() > max_len {
+        return None;
+    }
+    let mut value = 0;
+    for b in token.bytes() {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        value = value * 10 + i64::from(d);
+    }
+    Some(value)
+}
+
+fn push_hmsf(out: &mut String, ms: i64, sep: u8) {
+    push_clock(out, ms.max(0) as u64, 1000, 2, sep);
+}
+
+fn push_ass(out: &mut String, ms: i64) {
     let cs = (ms.max(0) + 5) / 10;
-    let (h, rem) = (cs / 360_000, cs % 360_000);
-    let (m, rem) = (rem / 6_000, rem % 6_000);
-    let (s, c) = (rem / 100, rem % 100);
-    format!("{h}:{m:02}:{s:02}.{c:02}")
+    if cs < 0 {
+        // Keep the signed formatting for a saturated (out-of-range) model.
+        use std::fmt::Write;
+        let (h, rem) = (cs / 360_000, cs % 360_000);
+        let (m, rem) = (rem / 6_000, rem % 6_000);
+        let (s, c) = (rem / 100, rem % 100);
+        write!(out, "{h}:{m:02}:{s:02}.{c:02}").expect("format into String");
+    } else {
+        push_clock(out, cs as u64, 100, 1, b'.');
+    }
+}
+
+#[inline]
+fn push_clock(out: &mut String, time: u64, units: u64, hour_width: usize, sep: u8) {
+    let seconds = time / units;
+    let mut hour = seconds / 3600;
+    let minute = seconds / 60 % 60;
+    let second = seconds % 60;
+    let frac = time % units;
+    let digit = |n| b'0' + n as u8;
+    assert!(sep.is_ascii() && matches!(units, 100 | 1000));
+    // Hours can grow past the input format's nominal width after retiming.
+    let mut buf = [b'0'; 25];
+    let base = 15;
+    let mut start = base;
+    loop {
+        start -= 1;
+        buf[start] = digit(hour % 10);
+        hour /= 10;
+        if hour == 0 && base - start >= hour_width {
+            break;
+        }
+    }
+    buf[base..base + 9].copy_from_slice(&[
+        b':', digit(minute / 10), digit(minute % 10),
+        b':', digit(second / 10), digit(second % 10), sep,
+        digit((frac / (units / 10)) % 10), digit((frac / (units / 100)) % 10),
+    ]);
+    buf[base + 9] = digit(frac % 10);
+    let end = base + 9 + usize::from(units == 1000);
+    // SAFETY: callers supply an ASCII separator; all other bytes are ASCII
+    // punctuation or generated from single decimal digits.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[start..end]) });
 }
 
 /// Tracks the `[Events]` `Format:` line so `Dialogue:` fields are read by name.
@@ -294,19 +357,17 @@ impl Dialogue<'_> {
         Some((start, end))
     }
 
-    fn rewrite(&self, start: &str, end: &str) -> String {
-        let (first, second, first_txt, second_txt) = if self.start.0 < self.end.0 {
+    fn rewrite(&self, out: &mut String, start: i64, end: i64) {
+        let (first, second, first_ms, second_ms) = if self.start.0 < self.end.0 {
             (self.start, self.end, start, end)
         } else {
             (self.end, self.start, end, start)
         };
-        let mut out = String::with_capacity(self.line.len() + 4);
         out.push_str(&self.line[..first.0]);
-        out.push_str(first_txt);
+        push_ass(out, first_ms);
         out.push_str(&self.line[first.1..second.0]);
-        out.push_str(second_txt);
+        push_ass(out, second_ms);
         out.push_str(&self.line[second.1..]);
-        out
     }
 }
 
@@ -315,23 +376,26 @@ impl AssFields {
     fn observe<'a>(&mut self, line: &'a str) -> Option<Dialogue<'a>> {
         let trimmed = line.trim_start();
         if trimmed.starts_with('[') {
-            self.in_events = trimmed.to_ascii_lowercase().starts_with("[events]");
+            self.in_events = strip_prefix_ci(trimmed, "[events]").is_some();
             return None;
         }
         if !self.in_events {
             return None;
         }
         if let Some(rest) = strip_prefix_ci(trimmed, "format:") {
-            let names: Vec<String> = rest
-                .split(',')
-                .map(|n| n.trim().to_ascii_lowercase())
-                .collect();
-            if let (Some(start), Some(end)) = (
-                names.iter().position(|n| n == "start"),
-                names.iter().position(|n| n == "end"),
-            ) {
+            let (mut start, mut end, mut count) = (None, None, 0);
+            for (i, name) in rest.split(',').enumerate() {
+                let name = name.trim();
+                if name.eq_ignore_ascii_case("start") {
+                    start.get_or_insert(i);
+                } else if name.eq_ignore_ascii_case("end") {
+                    end.get_or_insert(i);
+                }
+                count += 1;
+            }
+            if let (Some(start), Some(end)) = (start, end) {
                 *self = Self {
-                    count: names.len(),
+                    count,
                     start,
                     end,
                     in_events: true,
@@ -342,25 +406,24 @@ impl AssFields {
         let rest = strip_prefix_ci(trimmed, "dialogue:")?;
         let body_at = line.len() - rest.len();
         // Text is the last field and may contain commas: split at most `count - 1` times.
-        let mut ranges = Vec::with_capacity(self.count);
+        let (mut start, mut end) = (None, None);
         let mut cursor = body_at;
-        for _ in 0..self.count.saturating_sub(1) {
-            let comma = line[cursor..].find(',')? + cursor;
-            ranges.push((cursor, comma));
-            cursor = comma + 1;
+        let mut fields = rest.splitn(self.count, ',');
+        for i in 0..self.count {
+            let field = fields.next()?;
+            if i == self.start || i == self.end {
+                let trimmed = field.trim_start();
+                let at = cursor + field.len() - trimmed.len();
+                let range = (at, at + trimmed.trim_end().len());
+                if i == self.start {
+                    start = Some(range);
+                } else {
+                    end = Some(range);
+                }
+            }
+            cursor += field.len() + 1;
         }
-        ranges.push((cursor, line.len()));
-        // A whitespace-only field trims to an empty range at its end, never an inverted one.
-        let trim = |(a, b): (usize, usize)| {
-            let field = &line[a..b];
-            let lead = field.len() - field.trim_start().len();
-            (a + lead, a + lead + field.trim().len())
-        };
-        Some(Dialogue {
-            line,
-            start: trim(*ranges.get(self.start)?),
-            end: trim(*ranges.get(self.end)?),
-        })
+        Some(Dialogue { line, start: start?, end: end? })
     }
 }
 
@@ -375,6 +438,19 @@ mod tests {
     use super::*;
 
     const SRT: &str = "1\r\n00:00:01,000 --> 00:00:02,500\r\nHello, there.\r\n\r\n2\r\n00:01:00,250 --> 00:01:03,000\r\n- Who?\r\n- Me.\r\n";
+
+    #[test]
+    fn clock_writer_matches_padded_decimal_at_component_boundaries() {
+        for ms in [0, 5, 9, 999, 59_999, 3_599_999, 3_600_000, 360_000_000, i64::MAX - 5] {
+            let mut out = String::new();
+            push_hmsf(&mut out, ms, b',');
+            assert_eq!(out, format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000));
+            out.clear();
+            push_ass(&mut out, ms);
+            let cs = (ms + 5) / 10;
+            assert_eq!(out, format!("{}:{:02}:{:02}.{:02}", cs / 360_000, cs / 6000 % 60, cs / 100 % 60, cs % 100));
+        }
+    }
 
     #[test]
     fn srt_spans_and_retime_keep_everything_but_timestamps() {

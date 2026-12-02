@@ -161,34 +161,17 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
         }
     }
     drop(rows);
-    if named.is_empty() {
-        return Ok(());
+    // The outer schema transaction includes this backfill.
+    for ((kind, id), name) in &named {
+        let Some(kind) = EdgeNodeKind::parse(kind) else {
+            continue;
+        };
+        tx_upsert_entity_name(conn, kind, id, name).await?;
     }
-    conn.execute("BEGIN IMMEDIATE", ()).await?;
-    let result: Result<()> = async {
-        for ((kind, id), name) in &named {
-            let Some(kind) = EdgeNodeKind::parse(kind) else {
-                continue;
-            };
-            tx_upsert_entity_name(conn, kind, id, name).await?;
-        }
-        Ok(())
+    if !named.is_empty() {
+        tracing::info!(names = named.len(), "backfilled entity names from credit edges");
     }
-    .await;
-    match result {
-        Ok(()) => {
-            conn.execute("COMMIT", ()).await?;
-            tracing::info!(
-                names = named.len(),
-                "backfilled entity names from credit edges"
-            );
-            Ok(())
-        }
-        Err(err) => {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            Err(err)
-        }
-    }
+    Ok(())
 }
 
 /// Insert or rename one entity and rebuild its name tokens. Must run inside

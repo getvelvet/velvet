@@ -498,6 +498,33 @@ impl VelvetDb {
         Ok(out)
     }
 
+    /// Aliases grouped by work, in the same order as `get_aliases_for_work`.
+    pub async fn get_aliases_for_works(&self, work_ids: &[i64]) -> Result<HashMap<i64, Vec<EntityAlias>>> {
+        let mut unique = work_ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut out: HashMap<i64, Vec<EntityAlias>> = HashMap::with_capacity(unique.len());
+        if unique.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.lock_conn().await?;
+        for chunk in unique.chunks(IN_CHUNK) {
+            let mut params: Vec<TursoValue> = chunk.iter().copied().map(int).collect();
+            let sql = format!(
+                "SELECT {ALIAS_COLS} FROM entity_aliases WHERE work_id {} \
+                 ORDER BY work_id, namespace, entity_kind, external_id, alias_id",
+                padded_in(1, chunk.len(), &mut params)
+            );
+            let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
+            while let Some(row) = rows.next().await? {
+                if let Some(alias) = decode_alias(&row)? {
+                    out.entry(alias.work_id).or_default().push(alias);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Every alias of one external id (all works, all spans, all states).
     pub async fn aliases_for_external(
         &self,
@@ -755,7 +782,8 @@ impl VelvetDb {
                 let mut rows = conn
                     .prepare_cached(
                         "SELECT t.work_id, MIN(length(t.token)) AS len, MIN(w.sort_title) AS st \
-                         FROM work_title_tokens t JOIN works w ON w.work_id = t.work_id \
+                         FROM work_title_tokens t INDEXED BY sqlite_autoindex_work_title_tokens_1 \
+                         CROSS JOIN works w ON w.work_id = t.work_id \
                          WHERE t.token >= ?1 AND t.token < ?2 AND (?3 IS NULL OR w.domain = ?3) \
                          GROUP BY t.work_id ORDER BY len, st, t.work_id LIMIT ?4",
                     )
@@ -2419,6 +2447,11 @@ async fn word_matches(
     domain: &TursoValue,
     limit: i64,
 ) -> Result<Vec<(i64, String)>> {
+    if terms.len() > 1
+        && let Some(ranked) = intersect_word_postings(conn, terms, domain, limit).await?
+    {
+        return Ok(ranked);
+    }
     let mut params: Vec<TursoValue> = Vec::new();
     let bound = |alias: &str, term: &str, params: &mut Vec<TursoValue>| -> String {
         params.push(text(term));
@@ -2434,15 +2467,20 @@ async fn word_matches(
             None => format!("{alias}.token >= ?{lo}"),
         }
     };
+    // Drive from the token range. Correlated checks must instead seek within
+    // the current work, not rescan the global range for the next term.
     let mut sql = String::from(
-        "SELECT t0.work_id, w.sort_title FROM work_title_tokens t0 JOIN works w ON w.work_id = t0.work_id WHERE ",
+        "SELECT t0.work_id, w.sort_title \
+         FROM work_title_tokens t0 INDEXED BY sqlite_autoindex_work_title_tokens_1 \
+         CROSS JOIN works w ON w.work_id = t0.work_id WHERE ",
     );
     sql.push_str(&bound("t0", &terms[0], &mut params));
     for (i, term) in terms.iter().enumerate().skip(1) {
         let alias = format!("t{i}");
         let cond = bound(&alias, term, &mut params);
         sql.push_str(&format!(
-            " AND EXISTS (SELECT 1 FROM work_title_tokens {alias} WHERE {alias}.work_id = t0.work_id AND {cond})"
+            " AND EXISTS (SELECT 1 FROM work_title_tokens {alias} INDEXED BY idx_work_title_tokens_work \
+             WHERE {alias}.work_id = t0.work_id AND {cond})"
         ));
     }
     params.push(domain.clone());
@@ -2466,6 +2504,78 @@ async fn word_matches(
         out.push((col_i64(&row, 0)?, col_text(&row, 1)?));
     }
     Ok(out)
+}
+
+/// On modest posting lists, intersect covering index scans without either
+/// correlated seeks or SQLite's ephemeral B-trees. Larger lists fall back
+/// to SQL without accumulating an unbounded set of IDs in Rust.
+async fn intersect_word_postings(
+    conn: &Connection,
+    terms: &[String],
+    domain: &TursoValue,
+    limit: i64,
+) -> Result<Option<Vec<(i64, String)>>> {
+    let started_tx = conn.is_autocommit().unwrap_or(false);
+    if started_tx {
+        conn.execute("BEGIN", ()).await?;
+    }
+    let result = intersect_word_postings_inner(conn, terms, domain, limit).await;
+    if started_tx && !conn.is_autocommit().unwrap_or(true) {
+        let end_sql = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        let _ = conn.execute(end_sql, ()).await;
+    }
+    result
+}
+
+async fn intersect_word_postings_inner(
+    conn: &Connection,
+    terms: &[String],
+    domain: &TursoValue,
+    limit: i64,
+) -> Result<Option<Vec<(i64, String)>>> {
+    const POSTING_LIMIT: usize = 4096;
+    let mut prior: Option<HashSet<i64>> = None;
+    let mut stmt = conn.prepare_cached(
+        "SELECT work_id FROM work_title_tokens INDEXED BY sqlite_autoindex_work_title_tokens_1 \
+         WHERE token >= ?1 AND token < ?2 LIMIT ?3",
+    ).await?;
+    for term in terms {
+        let Some(hi) = prefix_successor(term) else { return Ok(None) };
+        let mut rows = stmt.query((term.as_str(), hi, (POSTING_LIMIT + 1) as i64)).await?;
+        let mut next = HashSet::new();
+        let mut read = 0;
+        while let Some(row) = rows.next().await? {
+            read += 1;
+            if read > POSTING_LIMIT {
+                return Ok(None);
+            }
+            let id = col_i64(&row, 0)?;
+            if prior.as_ref().is_none_or(|ids| ids.contains(&id)) {
+                next.insert(id);
+            }
+        }
+        if next.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        prior = Some(next);
+    }
+    let ids: Vec<_> = prior.into_iter().flatten().collect();
+    let mut ranked = Vec::new();
+    for chunk in ids.chunks(IN_CHUNK) {
+        let mut params = vec![domain.clone()];
+        params.extend(chunk.iter().copied().map(int));
+        let list = padded_in(2, chunk.len(), &mut params);
+        let mut rows = conn.prepare_cached(format!(
+            "SELECT work_id, sort_title, length(sort_title) FROM works \
+             WHERE work_id {list} AND (?1 IS NULL OR domain = ?1)",
+        )).await?.query(params).await?;
+        while let Some(row) = rows.next().await? {
+            ranked.push((col_i64(&row, 2)?, col_text(&row, 1)?, col_i64(&row, 0)?));
+        }
+    }
+    ranked.sort_unstable();
+    ranked.truncate(limit as usize);
+    Ok(Some(ranked.into_iter().map(|(_, title, id)| (id, title)).collect()))
 }
 
 /// Rebuild the search tokens of one work from its canonical title and

@@ -796,8 +796,233 @@ pub fn resolution_tier(width: Option<i64>, height: Option<i64>) -> u16 {
     }
 }
 
-fn lang_code(raw: Option<&str>) -> Option<String> {
-    raw.and_then(crate::subtitles::normalize_lang_code)
+fn lang_code(raw: Option<&str>) -> Option<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    let raw = raw?.trim();
+    let primary = raw.split(['-', '_']).next()?;
+    // Ordinary lowercase ISO-639-1 codes are already normalized. Leave aliases,
+    // undetermined tags, and other forms to the shared normalizer.
+    if primary.len() == 2
+        && primary.bytes().all(|b| b.is_ascii_lowercase())
+        && !matches!(primary, "iw" | "cn" | "xx")
+    {
+        Some(Cow::Borrowed(primary))
+    } else {
+        crate::subtitles::normalize_lang_code(raw).map(Cow::Owned)
+    }
+}
+
+#[derive(Deserialize)]
+struct TrackText<'a>(#[serde(borrow)] std::borrow::Cow<'a, str>);
+
+// Validate all the fields of the persisted types, even the ones truth doesn't use.
+// This keeps the empty-inventory fallback for any malformed track in the array.
+#[derive(Deserialize)]
+struct TruthAudio<'a> {
+    #[serde(rename = "track_idx")]
+    _track_idx: u32,
+    #[serde(borrow)]
+    codec: TrackText<'a>,
+    #[serde(default)]
+    channels: Option<u8>,
+    #[serde(default, borrow)]
+    lang: Option<TrackText<'a>>,
+    #[serde(default, borrow, rename = "title")]
+    _title: Option<TrackText<'a>>,
+    #[serde(default)]
+    is_default: bool,
+    #[serde(default)]
+    is_commentary: bool,
+}
+
+#[derive(Deserialize)]
+struct TruthSub<'a> {
+    #[serde(rename = "track_idx")]
+    _track_idx: u32,
+    #[serde(borrow)]
+    codec: TrackText<'a>,
+    #[serde(default, borrow)]
+    lang: Option<TrackText<'a>>,
+    #[serde(default, borrow, rename = "title")]
+    _title: Option<TrackText<'a>>,
+    #[serde(default, rename = "is_default")]
+    _is_default: bool,
+    #[serde(default)]
+    is_forced: bool,
+    #[serde(default, rename = "is_sdh")]
+    _is_sdh: bool,
+}
+
+/// Fast path for the compact field order emitted by `AudioTrackJson` and
+/// `SubTrackJson`. Escapes, reordered fields, and other JSON forms fall back
+/// to serde; no result from an incomplete or malformed array escapes.
+struct CompactTracks<'a>(&'a str);
+
+impl<'a> CompactTracks<'a> {
+    fn take(&mut self, prefix: &str) -> bool {
+        if let Some(tail) = self.0.strip_prefix(prefix) {
+            self.0 = tail;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn uint(&mut self) -> Option<u32> {
+        let first = self.0.as_bytes().first()?.wrapping_sub(b'0');
+        if first > 9 {
+            return None;
+        }
+        self.0 = &self.0[1..];
+        let mut value = u32::from(first);
+        if first != 0 {
+            for b in self.0.bytes() {
+                let digit = b.wrapping_sub(b'0');
+                if digit > 9 {
+                    break;
+                }
+                value = value.checked_mul(10)?.checked_add(u32::from(digit))?;
+                self.0 = &self.0[1..];
+            }
+        }
+        Some(value)
+    }
+
+    fn text(&mut self) -> Option<TrackText<'a>> {
+        if !self.take("\"") {
+            return None;
+        }
+        let end = self.0.bytes().position(|b| b < b' ' || matches!(b, b'"' | b'\\'))?;
+        if self.0.as_bytes()[end] != b'"' {
+            return None;
+        }
+        let (value, tail) = self.0.split_at(end);
+        self.0 = &tail[1..];
+        Some(TrackText(value.into()))
+    }
+
+    fn optional_text(&mut self, key: &str) -> Option<Option<TrackText<'a>>> {
+        if self.take(key) { Some(Some(self.text()?)) } else { Some(None) }
+    }
+
+    fn flag(&mut self, key: &str) -> Option<bool> {
+        if !self.take(key) {
+            return None;
+        }
+        if self.take("false") { Some(false) } else if self.take("true") { Some(true) } else { None }
+    }
+
+    fn track_head(&mut self) -> Option<(u32, TrackText<'a>)> {
+        if !self.take("{\"track_idx\":") {
+            return None;
+        }
+        let index = self.uint()?;
+        self.take(",\"codec\":").then_some(())?;
+        Some((index, self.text()?))
+    }
+
+    fn audio(&mut self) -> Option<TruthAudio<'a>> {
+        let (index, codec) = self.track_head()?;
+        let channels = if self.take(",\"channels\":") { Some(u8::try_from(self.uint()?).ok()?) } else { None };
+        let lang = self.optional_text(",\"lang\":")?;
+        let title = self.optional_text(",\"title\":")?;
+        let is_default = self.flag(",\"is_default\":")?;
+        let is_commentary = self.flag(",\"is_commentary\":")?;
+        self.take("}").then_some(TruthAudio { _track_idx: index, codec, channels, lang, _title: title, is_default, is_commentary })
+    }
+
+    fn sub(&mut self) -> Option<TruthSub<'a>> {
+        let (index, codec) = self.track_head()?;
+        let lang = self.optional_text(",\"lang\":")?;
+        let title = self.optional_text(",\"title\":")?;
+        let is_default = self.flag(",\"is_default\":")?;
+        let is_forced = self.flag(",\"is_forced\":")?;
+        let is_sdh = self.flag(",\"is_sdh\":")?;
+        self.take("}").then_some(TruthSub { _track_idx: index, codec, lang, _title: title, _is_default: is_default, is_forced, _is_sdh: is_sdh })
+    }
+
+    fn fold<T, A: Default>(mut self, parse: fn(&mut Self) -> Option<T>, f: &mut impl FnMut(&mut A, T)) -> Option<A> {
+        if !self.take("[") {
+            return None;
+        }
+        let mut acc = A::default();
+        if self.0 == "]" {
+            return Some(acc);
+        }
+        loop {
+            f(&mut acc, parse(&mut self)?);
+            if !self.take(",") {
+                return (self.0 == "]").then_some(acc);
+            }
+        }
+    }
+}
+
+fn fold_stored_tracks<'de, T: Deserialize<'de>, A: Default>(
+    json: &'de str,
+    parse: fn(&mut CompactTracks<'de>) -> Option<T>,
+    mut f: impl FnMut(&mut A, T),
+) -> A {
+    CompactTracks(json).fold(parse, &mut f).unwrap_or_else(|| fold_tracks(json, f))
+}
+
+/// Decode a complete inventory into an accumulator without materializing a Vec.
+fn fold_tracks<'de, T, A, F>(json: &'de str, f: F) -> A
+where
+    T: Deserialize<'de>,
+    A: Default,
+    F: FnMut(&mut A, T),
+{
+    struct Fold<T, A, F>(F, std::marker::PhantomData<(T, A)>);
+    impl<'de, T, A, F> serde::de::Visitor<'de> for Fold<T, A, F>
+    where
+        T: Deserialize<'de>,
+        A: Default,
+        F: FnMut(&mut A, T),
+    {
+        type Value = A;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("an array of tracks")
+        }
+
+        fn visit_seq<S: serde::de::SeqAccess<'de>>(mut self, mut seq: S) -> Result<A, S::Error> {
+            let mut acc = A::default();
+            while let Some(track) = seq.next_element()? {
+                (self.0)(&mut acc, track);
+            }
+            Ok(acc)
+        }
+    }
+    let mut de = serde_json::Deserializer::from_str(json);
+    let folded = serde::Deserializer::deserialize_seq(&mut de, Fold(f, std::marker::PhantomData));
+    folded.and_then(|acc| de.end().map(|()| acc)).unwrap_or_default()
+}
+
+#[derive(Default)]
+struct AudioChoice {
+    rank: u8,
+    mask: u16,
+    best_channels: u8,
+    optical_channels: u8,
+    lossless_channels: u8,
+    per_codec: [(bool, u8); 10],
+}
+
+#[derive(Default)]
+struct AudioEvidence {
+    choice: AudioChoice,
+    undetermined: bool,
+    target: bool,
+    original: bool,
+}
+
+#[derive(Default)]
+struct SubEvidence {
+    undetermined: bool,
+    target: bool,
+    signs: bool,
+    styled: bool,
 }
 
 /// Reduce stored facts to what the kernel needs for this viewer. Only tracks
@@ -810,33 +1035,17 @@ pub fn truth_from_facts(
     kind: MediaKind,
     size_trusted: bool,
 ) -> ContainerTruth {
-    let audio: Vec<AudioTrackJson> =
-        serde_json::from_str(&row.audio_tracks_json).unwrap_or_default();
-    let subs: Vec<SubTrackJson> = serde_json::from_str(&row.sub_tracks_json).unwrap_or_default();
-    let anime = kind == MediaKind::Anime;
     let original = langs.original.as_deref();
-    // The language a dub would be in, and the language the viewer listens in.
-    let target_audio = if anime {
-        langs
-            .audio
-            .clone()
-            .filter(|a| Some(a.as_str()) != original)
-            .unwrap_or_else(|| langs.subtitle.clone())
+    let chosen = langs.audio.as_deref();
+    // The dub language may differ from the language the TV actually plays.
+    let target_audio = if kind == MediaKind::Anime {
+        chosen.filter(|a| Some(*a) != original)
     } else {
-        langs
-            .audio
-            .clone()
-            .or_else(|| langs.original.clone())
-            .unwrap_or_else(|| langs.subtitle.clone())
-    };
-    // The language the TV plays, for every kind (SettingsConfig.kt): a chosen
-    // language then English, or the work's original language for "Original".
-    // Dub availability is tracked separately (`has_target_audio`).
-    let wants: Vec<&str> = match langs.audio.as_deref() {
-        Some(chosen) if chosen != "en" => vec![chosen, "en"],
-        Some(chosen) => vec![chosen],
-        None => original.into_iter().collect(),
-    };
+        chosen.or(original)
+    }
+    .unwrap_or(&langs.subtitle);
+    let primary = chosen.or(original);
+    let english_fallback = chosen.is_some_and(|lang| lang != "en");
 
     let mut truth = ContainerTruth {
         container: match row.container.as_str() {
@@ -902,48 +1111,31 @@ pub fn truth_from_facts(
         }
     }
 
-    // The TV picks a language first (its preference order), then the best
-    // codec for the output within that language, so only that language's
-    // tracks can describe what plays. Mirrors TrackCatalog's audio choice.
-    let main: Vec<&AudioTrackJson> = audio.iter().filter(|t| !t.is_commentary).collect();
-    let chosen: Vec<&AudioTrackJson> = wants
-        .iter()
-        .find_map(|want| {
-            let matching: Vec<&AudioTrackJson> = main
-                .iter()
-                .copied()
-                .filter(|t| lang_code(t.lang.as_deref()).as_deref() == Some(*want))
-                .collect();
-            (!matching.is_empty()).then_some(matching)
-        })
-        .or_else(|| {
-            let untagged_default: Vec<&AudioTrackJson> = main
-                .iter()
-                .copied()
-                .filter(|t| t.is_default && lang_code(t.lang.as_deref()).is_none())
-                .collect();
-            (!untagged_default.is_empty()).then_some(untagged_default)
-        })
-        .unwrap_or_else(|| {
-            let defaults: Vec<&AudioTrackJson> =
-                main.iter().copied().filter(|t| t.is_default).collect();
-            if defaults.is_empty() {
-                main.clone()
-            } else {
-                defaults
-            }
-        });
-    let mut audio_langs: HashSet<String> = HashSet::new();
-    for track in &audio {
-        if !track.is_commentary
-            && let Some(lang) = lang_code(track.lang.as_deref())
-        {
-            audio_langs.insert(lang);
+    // The TV picks the language before the codec, so discard the accumulated
+    // codec evidence whenever a higher-priority track group appears.
+    let audio = fold_stored_tracks(&row.audio_tracks_json, CompactTracks::audio, |audio: &mut AudioEvidence, track| {
+        if track.is_commentary {
+            return;
         }
-    }
-    let mut per_codec = [(false, 0u8); 10];
-    for track in chosen {
-        let codec = AudioCodec::parse(&track.codec);
+        let lang = lang_code(track.lang.as_ref().map(|s| s.0.as_ref()));
+        let lang = lang.as_deref();
+        audio.target |= lang == Some(target_audio);
+        audio.original |= lang.is_some() && lang == original;
+        audio.undetermined |= lang.is_none();
+        let rank = match lang {
+            Some(_) if lang == primary => 4,
+            Some("en") if english_fallback => 3,
+            None if track.is_default => 2,
+            _ => u8::from(track.is_default),
+        };
+        let choice = &mut audio.choice;
+        if rank < choice.rank {
+            return;
+        }
+        if rank > choice.rank {
+            *choice = AudioChoice { rank, ..AudioChoice::default() };
+        }
+        let codec = AudioCodec::parse(&track.codec.0);
         let bit = match codec {
             AudioCodec::Aac => AUDIO_AAC,
             AudioCodec::Ac3 => AUDIO_AC3,
@@ -956,26 +1148,27 @@ pub fn truth_from_facts(
             AudioCodec::Opus => AUDIO_OPUS,
             AudioCodec::Mp3 | AudioCodec::Vorbis | AudioCodec::Other => AUDIO_OTHER,
         };
-        truth.audio_codec_mask |= bit;
+        choice.mask |= bit;
         let channels = track.channels.unwrap_or(0);
-        truth.best_channels = truth.best_channels.max(channels);
-        // Within one codec the TV takes the default track, then the most
-        // channels (TrackCatalog.bestQuality), so that track's count is kept.
-        let index = bit.trailing_zeros() as usize;
-        if (track.is_default, channels) > per_codec[index] {
-            per_codec[index] = (track.is_default, channels);
-        }
+        choice.best_channels = choice.best_channels.max(channels);
+        // Within one codec the TV takes the default track, then the most channels.
+        let slot = &mut choice.per_codec[bit.trailing_zeros() as usize];
+        *slot = (*slot).max((track.is_default, channels));
         if matches!(codec, AudioCodec::Ac3 | AudioCodec::Dts | AudioCodec::Pcm) {
-            truth.optical_channels = truth.optical_channels.max(channels);
+            choice.optical_channels = choice.optical_channels.max(channels);
         }
         if matches!(
             codec,
             AudioCodec::Pcm | AudioCodec::Flac | AudioCodec::TrueHd | AudioCodec::DtsHd
         ) {
-            truth.lossless_channels = truth.lossless_channels.max(channels);
+            choice.lossless_channels = choice.lossless_channels.max(channels);
         }
-    }
-    for (index, &(is_default, channels)) in per_codec.iter().enumerate() {
+    });
+    truth.audio_codec_mask = audio.choice.mask;
+    truth.best_channels = audio.choice.best_channels;
+    truth.optical_channels = audio.choice.optical_channels;
+    truth.lossless_channels = audio.choice.lossless_channels;
+    for (index, (is_default, channels)) in audio.choice.per_codec.into_iter().enumerate() {
         truth.channels_by_codec[index] = channels;
         let bit = 1u16 << index;
         if truth.audio_codec_mask & bit != 0 && is_default {
@@ -988,32 +1181,29 @@ pub fn truth_from_facts(
             }
         }
     }
-    truth.has_target_audio = audio_langs.contains(&target_audio);
-    truth.has_dual_audio = original.is_some_and(|o| audio_langs.contains(o) && o != target_audio)
-        && truth.has_target_audio;
-    // An undetermined track might be the one the viewer wants (Matroska's
-    // schema default is English, and muxers omit it), so it never lets the
-    // inventory prove that a target track is absent.
-    let undetermined_sub = subs
-        .iter()
-        .any(|t| !t.is_forced && lang_code(t.lang.as_deref()).is_none());
-    let undetermined_audio = main.iter().any(|t| lang_code(t.lang.as_deref()).is_none());
-    for sub in &subs {
-        if lang_code(sub.lang.as_deref()).as_deref() != Some(langs.subtitle.as_str()) {
-            continue;
-        }
-        if sub.is_forced {
-            // Signs & Songs never cover the full dialogue.
-            truth.has_signs_songs = true;
-        } else {
-            truth.has_target_sub = true;
-            if SubCodec::parse(&sub.codec) == SubCodec::Ass {
-                truth.has_styled_sub = true;
+    truth.has_target_audio = audio.target;
+    truth.has_dual_audio = audio.original && original != Some(target_audio) && audio.target;
+    let subs = fold_stored_tracks(&row.sub_tracks_json, CompactTracks::sub, |subs: &mut SubEvidence, track| {
+        match lang_code(track.lang.as_ref().map(|s| s.0.as_ref())).as_deref() {
+            None if !track.is_forced => subs.undetermined = true,
+            Some(lang) if lang == langs.subtitle => {
+                if track.is_forced {
+                    subs.signs = true; // Signs & Songs never cover the full dialogue.
+                } else {
+                    subs.target = true;
+                    subs.styled |= SubCodec::parse(&track.codec.0) == SubCodec::Ass;
+                }
             }
+            _ => {}
         }
-    }
-    if (undetermined_sub && !truth.has_target_sub)
-        || (undetermined_audio && !truth.has_target_audio)
+    });
+    truth.has_target_sub = subs.target;
+    truth.has_signs_songs = subs.signs;
+    truth.has_styled_sub = subs.styled;
+    // Undetermined tracks may be the ones the viewer wants, so they prevent
+    // the inventory from proving that those languages are absent.
+    if (subs.undetermined && !truth.has_target_sub)
+        || (audio.undetermined && !truth.has_target_audio)
     {
         truth.tracks_complete = false;
     }
@@ -1384,3 +1574,56 @@ impl PreflightService {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod truth_decode_tests {
+    use super::*;
+
+    #[test]
+    fn track_fold_validates_the_whole_array_and_decodes_escaped_strings() {
+        let json = r#"[{"track_idx":1,"codec":"a\u0061c","lang":"en"}]"#;
+        let read = |json: &str| fold_tracks(json, |value: &mut String, track: TruthAudio<'_>| {
+            assert!(matches!(track.codec.0, std::borrow::Cow::Owned(_)));
+            let lang = track.lang.unwrap();
+            assert!(matches!(lang.0, std::borrow::Cow::Borrowed(_)));
+            value.push_str(&track.codec.0);
+        });
+        assert_eq!(read(json), "aac");
+        assert_eq!(read(&format!("{json} trailing")), "");
+        assert_eq!(read(r#"[{"track_idx":1,"codec":"a\u0061c","lang":"en"},{"track_idx":2,"codec":"aac","title":123}]"#), "");
+    }
+
+    #[test]
+    fn compact_track_fold_agrees_with_serde_for_saved_and_imported_rows() {
+        let compact = r#"[{"track_idx":4294967295,"codec":"aac","channels":255,"lang":"en","title":"日本語","is_default":true,"is_commentary":false}]"#;
+        for json in [
+            compact.to_owned(),
+            format!(" {compact} "),
+            compact.replace("日本語", r#"\u65e5"#),
+            compact.replace("4294967295", "4294967296"),
+            compact.replace("255", "256"),
+            compact.replace("4294967295", "01"),
+            format!("{},{{}}]", compact.trim_end_matches(']')),
+            r#"[{"codec":"aac","track_idx":1,"lang":null}]"#.to_owned(),
+        ] {
+            let record = |out: &mut Vec<_>, track: TruthAudio<'_>| {
+                out.push((track._track_idx, track.codec.0.into_owned(), track.channels,
+                    track.lang.map(|lang| lang.0.into_owned()), track._title.map(|title| title.0.into_owned()),
+                    track.is_default, track.is_commentary));
+            };
+            assert_eq!(fold_stored_tracks(&json, CompactTracks::audio, record), fold_tracks(&json, record), "{json}");
+        }
+    }
+
+    #[test]
+    fn borrowed_language_path_matches_the_shared_normalizer() {
+        for first in b'a'..=b'z' {
+            for second in b'a'..=b'z' {
+                let code = format!("{}{}", char::from(first), char::from(second));
+                for raw in [code.clone(), format!(" {code}_US ")] {
+                    assert_eq!(lang_code(Some(&raw)).as_deref(), crate::subtitles::normalize_lang_code(&raw).as_deref());
+                }
+            }
+        }
+    }
+}

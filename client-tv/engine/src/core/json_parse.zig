@@ -2,26 +2,61 @@ const std = @import("std");
 const types = @import("types.zig");
 const clock = @import("clock.zig");
 
-fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const val = obj.get(key) orelse return null;
-    return switch (val) {
-        .string => |s| if (s.len > 0) s else null,
-        else => null,
-    };
+const JsonScanner = @import("json_scan.zig").Scanner;
+
+fn parseDocument(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(std.json.Value) {
+    var arena = try allocator.create(std.heap.ArenaAllocator);
+    errdefer allocator.destroy(arena);
+    arena.* = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    var source = JsonScanner{ .bytes = bytes };
+    const value = try std.json.Value.jsonParse(arena.allocator(), &source, .{ .max_value_len = bytes.len });
+    if (try source.nextAllocMax(arena.allocator(), .alloc_if_needed, bytes.len) != .end_of_document) return error.SyntaxError;
+    return .{ .arena = arena, .value = value };
 }
 
-fn getStrRaw(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const val = obj.get(key) orelse return "";
-    return switch (val) {
+test "complete-input tokenizer keeps JSON grammar and Unicode validation" {
+    const a = std.testing.allocator;
+    const invalid = [_][]const u8{
+        "",         "{",           "[1,]",           "{\"a\": [],}",  "{\"a\" 1}",   "[{} {}]",             "{\"a\":falsex}",
+        "[01]",     "[-01]",       "[+1]",           "[1.]",          "[1e+]",       "[tru]",               "false false",
+        "null\x00", "[\"bad\t\"]", "[\"\xc0\xaf\"]", "[\"\\uD800\"]", "[\"\\x20\"]", "[\"no closing quote", "{\"a\":1,\"\\u0061\":2}",
+    };
+    for (invalid) |input| {
+        if (parseDocument(a, input)) |parsed| {
+            parsed.deinit();
+            return error.AcceptedMalformedJson;
+        } else |_| {}
+    }
+    var doc = try parseDocument(a, " { \"\\u0061\" : [ null, {}, [], -0, 1.5e+2, \"Café\\n\\uD83D\\uDE00\" ] } \t\r\n");
+    defer doc.deinit();
+    const items = doc.value.object.get("a").?.array.items;
+    try std.testing.expectEqual(@as(usize, 6), items.len);
+    try std.testing.expectEqual(@as(f64, 150), items[4].float);
+    try std.testing.expectEqualStrings("Café\n😀", items[5].string);
+    var deep = try parseDocument(a, "[" ** 64 ++ "{}" ++ "]" ** 64);
+    defer deep.deinit();
+}
+
+fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const s = getStrRaw(obj, key);
+    return if (s.len != 0) s else null;
+}
+
+// Share hash lookup and type checking between all field readers rather than
+// expanding them into each JSON payload parser. Inspect map values in place.
+noinline fn getStrRaw(obj: std.json.ObjectMap, key: []const u8) []const u8 {
+    const val = obj.getPtr(key) orelse return "";
+    return switch (val.*) {
         .string => |s| s,
         else => "",
     };
 }
 
 /// Non-finite / out-of-range JSON numbers never reach `@intFromFloat` (it would trap or be UB).
-fn getU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
-    const val = obj.get(key) orelse return null;
-    return switch (val) {
+noinline fn getU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
+    const val = obj.getPtr(key) orelse return null;
+    return switch (val.*) {
         .integer => |n| if (n >= 0) @intCast(n) else null,
         .float => |f| if (f >= 0) types.floatToIntClamped(u64, f) else null,
         .number_string => |ns| std.fmt.parseInt(u64, ns, 10) catch null,
@@ -29,9 +64,9 @@ fn getU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
     };
 }
 
-fn getI64(obj: std.json.ObjectMap, key: []const u8) ?i64 {
-    const val = obj.get(key) orelse return null;
-    return switch (val) {
+noinline fn getI64(obj: std.json.ObjectMap, key: []const u8) ?i64 {
+    const val = obj.getPtr(key) orelse return null;
+    return switch (val.*) {
         .integer => |n| n,
         .float => |f| types.floatToIntClamped(i64, f),
         .number_string => |ns| std.fmt.parseInt(i64, ns, 10) catch null,
@@ -39,18 +74,18 @@ fn getI64(obj: std.json.ObjectMap, key: []const u8) ?i64 {
     };
 }
 
-fn getI32(obj: std.json.ObjectMap, key: []const u8) ?i32 {
-    const val = obj.get(key) orelse return null;
-    return switch (val) {
+noinline fn getI32(obj: std.json.ObjectMap, key: []const u8) ?i32 {
+    const val = obj.getPtr(key) orelse return null;
+    return switch (val.*) {
         .integer => |n| @intCast(std.math.clamp(n, std.math.minInt(i32), std.math.maxInt(i32))),
         .float => |f| types.floatToIntClamped(i32, f),
         else => null,
     };
 }
 
-fn getF64(obj: std.json.ObjectMap, key: []const u8) ?f64 {
-    const val = obj.get(key) orelse return null;
-    return switch (val) {
+noinline fn getF64(obj: std.json.ObjectMap, key: []const u8) ?f64 {
+    const val = obj.getPtr(key) orelse return null;
+    return switch (val.*) {
         .float => |f| if (std.math.isFinite(f)) f else null,
         .integer => |n| @floatFromInt(n),
         else => null,
@@ -58,16 +93,12 @@ fn getF64(obj: std.json.ObjectMap, key: []const u8) ?f64 {
 }
 
 fn getBool(obj: std.json.ObjectMap, key: []const u8) bool {
-    const val = obj.get(key) orelse return false;
-    return switch (val) {
-        .bool => |b| b,
-        else => false,
-    };
+    return getOptBool(obj, key) orelse false;
 }
 
-fn getOptBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
-    const val = obj.get(key) orelse return null;
-    return switch (val) {
+noinline fn getOptBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
+    const val = obj.getPtr(key) orelse return null;
+    return switch (val.*) {
         .bool => |b| b,
         else => null,
     };
@@ -171,7 +202,7 @@ fn parseProgress(val: ?std.json.Value) ?types.WatchProgress {
 
 /// Parses shell history remove/restore/external_remove notification JSON.
 pub fn parseHistoryAction(allocator: std.mem.Allocator, json_bytes: []const u8) !types.HistoryActionPayload {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidHistoryAction;
     const root = parsed.value.object;
@@ -265,7 +296,7 @@ pub const ConnectionsPayload = struct {
 };
 
 pub fn parseConnectionsPayload(allocator: std.mem.Allocator, json_bytes: []const u8) !ConnectionsPayload {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidConnectionsPayload;
     const o = parsed.value.object;
@@ -280,7 +311,7 @@ pub fn parseConnectionsPayload(allocator: std.mem.Allocator, json_bytes: []const
 
 /// `GET /api/v1/connections/{kind}/{id}` (`velvet_proto::ConnectionWall`).
 pub fn parseConnectionWall(allocator: std.mem.Allocator, json_bytes: []const u8) !types.ConnectionWallData {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidConnectionWall;
     const o = parsed.value.object;
@@ -372,7 +403,7 @@ fn parseMediaItem(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.
 
 /// Parses `velvet_proto::HomeSnapshot` JSON cleanly with defensive defaults.
 pub fn parseHomeSnapshot(allocator: std.mem.Allocator, json_bytes: []const u8) !types.HomeSnapshot {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidHomeSnapshot;
@@ -467,7 +498,7 @@ fn parseStreamCandidate(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !
 
 /// Parses `velvet_proto::StreamResolveResponse` JSON (plus optional shell-added target/control fields).
 pub fn parseStreamResolveResponse(allocator: std.mem.Allocator, json_bytes: []const u8) !types.StreamResolveResponse {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidStreamsResponse;
@@ -521,7 +552,7 @@ pub fn parseStreamResolveResponse(allocator: std.mem.Allocator, json_bytes: []co
 
 /// Parses a shell-triggered Resume / Start Fresh prompt payload (or `{"close":true}`).
 pub fn parseResumePrompt(allocator: std.mem.Allocator, json_bytes: []const u8) !types.ResumePromptPayload {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidResumePrompt;
@@ -574,7 +605,7 @@ fn parseItemsArray(allocator: std.mem.Allocator, val: ?std.json.Value) ![]types.
 
 /// Parses `velvet_proto::FeedPageResponse` (infinite Browse / Genre / List walls).
 pub fn parseFeedPage(allocator: std.mem.Allocator, json_bytes: []const u8) !types.FeedPage {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidFeedPage;
     const root = parsed.value.object;
@@ -595,7 +626,7 @@ pub fn parseFeedPage(allocator: std.mem.Allocator, json_bytes: []const u8) !type
 
 /// Parses `velvet_proto::DiscoveryCatalog` (Genres & curated Lists per section).
 pub fn parseDiscovery(allocator: std.mem.Allocator, json_bytes: []const u8) !types.DiscoveryCatalog {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidDiscovery;
     const root = parsed.value.object;
@@ -702,7 +733,7 @@ fn parseSeasons(allocator: std.mem.Allocator, val: ?std.json.Value) ![]types.Sea
 
 /// Parses EITHER `SeriesDetailResponse` (has `item`/`seasons`) OR `SeasonEpisodesResponse` (has `season` + `episodes`).
 pub fn parseSeriesPayload(allocator: std.mem.Allocator, json_bytes: []const u8) !types.SeriesPayload {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidSeriesPayload;
     const root = parsed.value.object;
@@ -765,7 +796,7 @@ pub fn parseSeriesPayload(allocator: std.mem.Allocator, json_bytes: []const u8) 
 
 /// Parses `velvet_proto::PairingInfo` JSON.
 pub fn parsePairingInfo(allocator: std.mem.Allocator, json_bytes: []const u8) !types.PairingInfo {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidPairingInfo;
     const root = parsed.value.object;
@@ -787,7 +818,7 @@ pub fn parsePairingInfo(allocator: std.mem.Allocator, json_bytes: []const u8) !t
 
 /// Parses active episodic playback queue + tray state from the Android shell.
 pub fn parsePlaybackQueuePayload(allocator: std.mem.Allocator, json_bytes: []const u8) !types.PlaybackQueuePayload {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidPlaybackQueuePayload;
@@ -966,7 +997,7 @@ pub fn parseVideoGeometry(allocator: std.mem.Allocator, json_bytes: []const u8) 
 
 /// Parses a partial or full Settings + Runtime JSON payload from the Android shell.
 pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) !SettingsPatch {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidSettingsPayload;
     const o = parsed.value.object;
@@ -1034,7 +1065,7 @@ pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) 
 /// Parses `PlaybackTracksJson` pushed from Android (`VelvetPlaybackController`) whenever
 /// tracks load, selection changes, or external subtitles arrive.
 pub fn parsePlaybackTracks(allocator: std.mem.Allocator, json_bytes: []const u8) !types.PlaybackTracksPayload {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidPlaybackTracksPayload;
     const o = parsed.value.object;
@@ -1152,7 +1183,7 @@ pub fn parsePlaybackTracks(allocator: std.mem.Allocator, json_bytes: []const u8)
 /// `{"chapters":[{"start":0.0,"title":"Prologue"},...],"print":"4K · …"|null,"print_verified":bool}`.
 /// Chapters are kept ascending, deduped within 0.5 s, capped at 128, with display-ready titles.
 pub fn parsePlaybackInfo(allocator: std.mem.Allocator, json_bytes: []const u8) !types.PlaybackInfoPayload {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidPlaybackInfoPayload;
     const root = parsed.value.object;

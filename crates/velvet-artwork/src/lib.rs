@@ -14,6 +14,13 @@ pub use image;
 use velvet_proto::AdaptivePalette;
 use velvet_proto::net::is_public_ip;
 
+mod ambient;
+mod jpeg_encode;
+mod jpeg_stream;
+#[cfg(target_arch = "x86_64")]
+mod packed_rgb;
+mod resample;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArtworkVariant {
     Poster,
@@ -120,7 +127,7 @@ pub fn pre_size(img: &DynamicImage, variant: ArtworkVariant) -> DynamicImage {
         ArtworkVariant::Clearlogo => img.thumbnail(width, height),
         ArtworkVariant::Backdrop => frame_backdrop(img, width, height),
         ArtworkVariant::Landscape => frame_landscape(img, width, height),
-        ArtworkVariant::Poster => img.resize_to_fill(width, height, FilterType::Lanczos3),
+        ArtworkVariant::Poster => resample::fill(img, width, height),
     }
 }
 
@@ -131,15 +138,8 @@ pub const BACKDROP_ULTRAWIDE_MIN_ASPECT: f32 = 2.35;
 /// Folded into the cache key of non-TMDb backdrops and landscapes whose
 /// framing changed (see [`artwork_cache_key`]) so older crops regenerate.
 pub const BACKDROP_FRAMING_VERSION: &str = "frame-v3";
-/// Brightness of the blurred ambient canvas behind composed backdrops.
-const AMBIENT_BRIGHTNESS: f32 = 0.31;
-/// Luma ceiling (0..255) of that canvas: pale art (snowy banners) falls to a
-/// deep tint that reads as Mineral Obsidian, never a gray bar.
+/// Luma ceiling (0..255) of the blurred backdrop canvas.
 const AMBIENT_MAX_LUMA: f32 = 15.0;
-/// Mineral Obsidian (`#0A0908`), the TV canvas the ambient leans toward.
-const OBSIDIAN: [f32; 3] = [10.0, 9.0, 8.0];
-/// How far the ambient canvas blends toward Mineral Obsidian (warm undertone).
-const OBSIDIAN_BIAS: f32 = 0.35;
 /// Portrait covers are scaled past full height so the upper body fills the
 /// hero stage (the TV only shows the top ~half of the backdrop there).
 const PORTRAIT_OVERSCALE: f32 = 1.12;
@@ -170,24 +170,60 @@ const LANDSCAPE_PORTRAIT_TOP_BIAS: f32 = 0.18;
 pub fn frame_backdrop(img: &DynamicImage, width: u32, height: u32) -> DynamicImage {
     let (src_w, src_h) = (img.width().max(1), img.height().max(1));
     let aspect = src_w as f32 / src_h as f32;
-    if (BACKDROP_PORTRAIT_MAX_ASPECT..=BACKDROP_ULTRAWIDE_MIN_ASPECT).contains(&aspect) {
-        return img.resize_to_fill(width, height, FilterType::Lanczos3);
+    let Some(layout) = BackdropLayout::new(aspect, (width, height)) else {
+        return resample::fill(img, width, height);
+    };
+    let (fw, fh) = layout.foreground;
+    let fg = resample::window(img, (fw, fh), (0, 0, fw, fh.min(height)), FilterType::Lanczos3).into_rgb8();
+    let (sw, sh) = layout.ambient_source();
+    let small = resample::exact(img, sw, sh, FilterType::Triangle).into_rgb8();
+    layout.compose(&fg, &small)
+}
+
+struct BackdropLayout {
+    canvas: (u32, u32),
+    foreground: (u32, u32),
+    ambient_window: (u32, u32, u32, u32),
+    left: u32,
+    feather: Feather,
+}
+
+impl BackdropLayout {
+    fn new(aspect: f32, (width, height): (u32, u32)) -> Option<Self> {
+        if (BACKDROP_PORTRAIT_MAX_ASPECT..=BACKDROP_ULTRAWIDE_MIN_ASPECT).contains(&aspect) {
+            None
+        } else if aspect > BACKDROP_ULTRAWIDE_MIN_ASPECT {
+            let band_h = ((width as f32 / aspect).round() as u32).clamp(1, height);
+            let bottom = (band_h as f32 * 0.22).clamp(8.0, 72.0);
+            let hidden = band_h.saturating_sub(bottom.ceil() as u32);
+            Some(Self {
+                canvas: (width, height), foreground: (width, band_h),
+                ambient_window: (0, hidden, width, height - hidden),
+                left: 0, feather: Feather { bottom, ..Feather::NONE },
+            })
+        } else {
+            let fg_h = ((height as f32 * PORTRAIT_OVERSCALE).round() as u32).max(1);
+            let fg_w = ((fg_h as f32 * aspect).round() as u32).clamp(1, width);
+            let left = width - fg_w;
+            let soft = (fg_w as f32 * 0.16).clamp(16.0, 96.0);
+            let visible = left + fg_w.min(soft.ceil() as u32);
+            Some(Self {
+                canvas: (width, height), foreground: (fg_w, fg_h),
+                ambient_window: (0, 0, visible, height),
+                left, feather: Feather { left: soft, ..Feather::NONE },
+            })
+        }
     }
-    let mut canvas = ambient_canvas(img, width, height);
-    if aspect > BACKDROP_ULTRAWIDE_MIN_ASPECT {
-        let band_h = ((width as f32 / aspect).round() as u32).clamp(1, height);
-        let band = img.resize_exact(width, band_h, FilterType::Lanczos3).to_rgb8();
-        let bottom = (band_h as f32 * 0.22).clamp(8.0, 72.0);
-        composite_feathered(&mut canvas, &band, 0, 0, Feather { bottom, ..Feather::NONE });
-    } else {
-        let fg_h = ((height as f32 * PORTRAIT_OVERSCALE).round() as u32).max(1);
-        let fg_w = ((fg_h as f32 * aspect).round() as u32).clamp(1, width);
-        let fg = img.resize_exact(fg_w, fg_h, FilterType::Lanczos3).to_rgb8();
-        let left = width - fg_w;
-        let soft = (fg_w as f32 * 0.16).clamp(16.0, 96.0);
-        composite_feathered(&mut canvas, &fg, left, 0, Feather { left: soft, ..Feather::NONE });
+
+    fn ambient_source(&self) -> (u32, u32) {
+        ((self.canvas.0 / 10).max(2), (self.canvas.1 / 10).max(2))
     }
-    DynamicImage::ImageRgb8(canvas)
+
+    fn compose(self, fg: &RgbImage, small: &RgbImage) -> DynamicImage {
+        let mut canvas = ambient_canvas(small, self.canvas, self.ambient_window);
+        composite_feathered(&mut canvas, fg, self.left, 0, self.feather);
+        DynamicImage::ImageRgb8(canvas)
+    }
 }
 
 /// 640×360 landscape framing (Continue Watching cards, the Detail stage, episode
@@ -196,41 +232,37 @@ pub fn frame_backdrop(img: &DynamicImage, width: u32, height: u32) -> DynamicIma
 pub fn frame_landscape(img: &DynamicImage, width: u32, height: u32) -> DynamicImage {
     let aspect = img.width().max(1) as f32 / img.height().max(1) as f32;
     if aspect >= BACKDROP_PORTRAIT_MAX_ASPECT {
-        return img.resize_to_fill(width, height, FilterType::Lanczos3);
+        return resample::fill(img, width, height);
     }
     let scale = (width as f32 / img.width().max(1) as f32).max(height as f32 / img.height().max(1) as f32);
     let scaled_w = ((img.width() as f32 * scale).ceil() as u32).max(width);
     let scaled_h = ((img.height() as f32 * scale).ceil() as u32).max(height);
-    let scaled = img.resize_exact(scaled_w, scaled_h, FilterType::Lanczos3);
     let x = (scaled_w - width) / 2;
     let y = ((scaled_h - height) as f32 * LANDSCAPE_PORTRAIT_TOP_BIAS).round() as u32;
-    scaled.crop_imm(x, y, width, height)
+    resample::window(img, (scaled_w, scaled_h), (x, y, width, height), FilterType::Lanczos3)
 }
 
 /// Heavily blurred, darkened stretch of the source: the palette matches the
 /// art organically and there are never hard letterbox bars. Luma is capped
 /// and the result leans toward warm Mineral Obsidian, so pale art can never
 /// read as a neutral gray band.
-fn ambient_canvas(img: &DynamicImage, width: u32, height: u32) -> RgbImage {
-    // Blur at 1/10 scale (cheap), then upscale smoothly.
-    let small_w = (width / 10).max(2);
-    let small_h = (height / 10).max(2);
-    let small = img.resize_exact(small_w, small_h, FilterType::Triangle).to_rgb8();
-    // Heavy blur: a bright detail stretched to full height must read as a soft
-    // glow, never a streak.
-    let blurred = image::imageops::blur(&small, 9.0);
-    let mut canvas = image::imageops::resize(&blurred, width, height, FilterType::Triangle);
-    for px in canvas.pixels_mut() {
-        let [r, g, b] = px.0.map(f32::from);
-        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        let scale = if luma * AMBIENT_BRIGHTNESS > AMBIENT_MAX_LUMA {
-            AMBIENT_MAX_LUMA / luma
-        } else {
-            AMBIENT_BRIGHTNESS
-        };
-        for (c, base) in px.0.iter_mut().zip(OBSIDIAN) {
-            let dark = f32::from(*c) * scale;
-            *c = (dark + (base - dark) * OBSIDIAN_BIAS).round().clamp(0.0, 255.0) as u8;
+fn ambient_canvas(small: &RgbImage, (width, height): (u32, u32), (x, y, w, h): (u32, u32, u32, u32)) -> RgbImage {
+    // Heavy blur at 1/10 scale: a bright detail stretched to full height
+    // must read as a soft glow, never a streak.
+    let blurred = image::imageops::blur(small, 9.0);
+    let mut ambient = resample::window(&DynamicImage::ImageRgb8(blurred), (width, height), (x, y, w, h), FilterType::Triangle).into_rgb8();
+    ambient::tint(&mut ambient);
+    if (w, h) == (width, height) {
+        return ambient;
+    }
+    let mut canvas = RgbImage::new(width, height);
+    if w != 0 && h != 0 {
+        let rows: &mut [u8] = canvas.as_mut();
+        for (dst, src) in rows.chunks_exact_mut(width as usize * 3).skip(y as usize)
+            .zip(ambient.as_raw().chunks_exact(w as usize * 3))
+        {
+            let start = x as usize * 3;
+            dst[start..start + src.len()].copy_from_slice(src);
         }
     }
     canvas
@@ -261,24 +293,42 @@ fn composite_feathered(canvas: &mut RgbImage, fg: &RgbImage, left: u32, top: u32
     }
     let (fw, fh) = fg.dimensions();
     let (cw, ch) = canvas.dimensions();
-    for y in 0..fh {
-        let cy = top + y;
-        if cy >= ch {
-            break;
-        }
+    let visible_w = fw.min(cw.saturating_sub(left)) as usize;
+    let visible_h = fh.min(ch.saturating_sub(top)) as usize;
+    if visible_w == 0 || visible_h == 0 {
+        return;
+    }
+    let start = left as usize * 3;
+    let canvas_rows: &mut [u8] = canvas.as_mut();
+    let a_left = |x: usize| ramp(x as f32 + 0.5, feather.left);
+    let a_right = |x: usize| ramp(fw as f32 - x as f32 - 0.5, feather.right);
+    let opaque_start = (0..visible_w).find(|&x| a_left(x) == 1.0).unwrap_or(visible_w);
+    let opaque_end = (opaque_start..visible_w).rev().find(|&x| a_right(x) == 1.0)
+        .map_or(opaque_start, |x| x + 1);
+    for (y, (dst, src)) in canvas_rows.chunks_exact_mut(cw as usize * 3).skip(top as usize)
+        .zip(fg.as_raw().chunks_exact(fw as usize * 3)).take(visible_h).enumerate()
+    {
         let ay = ramp(y as f32 + 0.5, feather.top) * ramp(fh as f32 - y as f32 - 0.5, feather.bottom);
-        for x in 0..fw {
-            let cx = left + x;
-            if cx >= cw {
-                break;
+        let dst = &mut dst[start..start + visible_w * 3];
+        let src = &src[..visible_w * 3];
+        let mut blend = |lo: usize, hi: usize| {
+            let dp = dst[lo * 3..hi * 3].as_chunks_mut::<3>().0;
+            let sp = src[lo * 3..hi * 3].as_chunks::<3>().0;
+            for (x, (dp, sp)) in (lo..hi).zip(dp.iter_mut().zip(sp)) {
+                let a = ay * a_left(x) * a_right(x);
+                for (d, &s) in dp.iter_mut().zip(sp) {
+                    let blended = f32::from(s) * a + f32::from(*d) * (1.0 - a);
+                    *d = blended.round() as u8;
+                }
             }
-            let a = ay * ramp(x as f32 + 0.5, feather.left) * ramp(fw as f32 - x as f32 - 0.5, feather.right);
-            let src = fg.get_pixel(x, y).0;
-            let dst = canvas.get_pixel_mut(cx, cy);
-            for (d, s) in dst.0.iter_mut().zip(src) {
-                let blended = f32::from(s) * a + f32::from(*d) * (1.0 - a);
-                *d = blended.round().clamp(0.0, 255.0) as u8;
-            }
+        };
+        if ay == 1.0 {
+            blend(0, opaque_start);
+            blend(opaque_end, visible_w);
+            let interior = opaque_start * 3..opaque_end * 3;
+            dst[interior.clone()].copy_from_slice(&src[interior]);
+        } else {
+            blend(0, visible_w);
         }
     }
 }
@@ -323,8 +373,22 @@ pub fn encode_artwork(img: &DynamicImage, variant: ArtworkVariant) -> Result<Vec
 }
 
 pub fn encode_jpeg(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
-    let rgb = img.to_rgb8();
-    let mut out = Vec::with_capacity((rgb.width() * rgb.height() / 8) as usize);
+    if let Some(rgba) = img.as_rgba8()
+        && let Some(bytes) = jpeg_encode::encode_rgba(rgba, quality)
+    {
+        return Ok(bytes);
+    }
+    let owned;
+    let rgb = if let Some(rgb) = img.as_rgb8() {
+        rgb
+    } else {
+        owned = img.to_rgb8();
+        &owned
+    };
+    if let Some(bytes) = jpeg_encode::encode(rgb, quality) {
+        return Ok(bytes);
+    }
+    let mut out = Vec::new();
     JpegEncoder::new_with_quality(&mut out, quality)
         .write_image(rgb.as_raw(), rgb.width(), rgb.height(), ExtendedColorType::Rgb8)
         .context("failed to encode JPEG")?;
@@ -594,7 +658,13 @@ pub fn sweep_legacy_artwork(
 }
 
 pub fn encode_webp(img: &DynamicImage) -> Result<Vec<u8>> {
-    let rgba = img.to_rgba8();
+    let owned;
+    let rgba = if let Some(rgba) = img.as_rgba8() {
+        rgba
+    } else {
+        owned = img.to_rgba8();
+        &owned
+    };
     let mut out = Vec::new();
     WebPEncoder::new_lossless(&mut out)
         .write_image(
@@ -607,14 +677,72 @@ pub fn encode_webp(img: &DynamicImage) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Decode untrusted image bytes and pre-size directly for `variant`.
+///
+/// Equivalent to `decode_limited(bytes)` followed by `pre_size(&img, variant)`,
+/// allowing supported decoders to stream rows directly into the resampler.
+pub fn decode_and_pre_size(bytes: &[u8], variant: ArtworkVariant) -> Result<DynamicImage> {
+    if let Some(img) = jpeg_stream::pre_size(bytes, variant) {
+        return Ok(img);
+    }
+    let img = decode_limited(bytes)?;
+    Ok(pre_size(&img, variant))
+}
+
 pub fn cache_image_bytes(
     data_dir: &Path,
     variant: ArtworkVariant,
     key: &[u8],
     bytes: &[u8],
 ) -> Result<CachedArtwork> {
-    let img = decode_limited(bytes)?;
-    cache_image(data_dir, variant, key, &img)
+    let hash = sha256_hex(key);
+    let path = artwork_cache_path(data_dir, variant, &hash);
+    if let CachedProbe::Valid(width, height) = inspect_cached_artwork(&path, variant) {
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(MAX_ARTWORK_DIMENSION);
+        limits.max_image_height = Some(MAX_ARTWORK_DIMENSION);
+        limits.max_alloc = Some(MAX_ARTWORK_ALLOC);
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format()
+            .context("failed to sniff source artwork format")?;
+        reader.limits(limits);
+        let (src_w, src_h) = reader
+            .into_dimensions()
+            .context("failed to decode source artwork")?;
+        if src_w == 0
+            || src_h == 0
+            || src_w > MAX_ARTWORK_DIMENSION
+            || src_h > MAX_ARTWORK_DIMENSION
+        {
+            return Err(anyhow!(
+                "source artwork dimensions out of bounds: {src_w}x{src_h}"
+            ));
+        }
+        remember_cached(&path, (width, height));
+        return Ok(CachedArtwork {
+            variant,
+            sha256: hash,
+            path,
+            width,
+            height,
+        });
+    }
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("artwork cache path has no parent: {}", path.display()))?;
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("failed to create artwork cache directory {}", parent.display()))?;
+    let resized = decode_and_pre_size(bytes, variant)?;
+    let encoded = encode_artwork(&resized, variant)?;
+    write_atomic(&path, &encoded)?;
+    remember_cached(&path, (resized.width(), resized.height()));
+    Ok(CachedArtwork {
+        variant,
+        sha256: hash,
+        path,
+        width: resized.width(),
+        height: resized.height(),
+    })
 }
 
 /// Fast O(1) integrity + header-dimension probe for a cached artwork file
@@ -1014,58 +1142,59 @@ pub fn extract_adaptive_palette_from_path(path: &Path) -> Result<AdaptivePalette
 }
 
 pub fn extract_adaptive_palette(img: &DynamicImage) -> AdaptivePalette {
-    // Opaque artwork decodes to RGB8 (JPEG): sample it directly instead of
-    // copying the whole frame into a new RGBA buffer.
     match img {
-        DynamicImage::ImageRgb8(rgb) => {
-            palette_from_pixels(rgb.width(), rgb.height(), |x, y| {
-                let p = rgb.get_pixel(x, y).0;
-                [p[0], p[1], p[2], 255]
-            })
-        }
-        DynamicImage::ImageRgba8(rgba) => palette_from_pixels(rgba.width(), rgba.height(), |x, y| rgba.get_pixel(x, y).0),
+        DynamicImage::ImageRgb8(rgb) => palette_from_pixels(rgb.width(), rgb.height(), rgb.as_raw().as_chunks::<3>().0),
+        DynamicImage::ImageRgba8(rgba) => palette_from_pixels(rgba.width(), rgba.height(), rgba.as_raw().as_chunks::<4>().0),
         other => {
             let rgba = other.to_rgba8();
-            palette_from_pixels(rgba.width(), rgba.height(), |x, y| rgba.get_pixel(x, y).0)
+            palette_from_pixels(rgba.width(), rgba.height(), rgba.as_raw().as_chunks::<4>().0)
         }
     }
 }
 
-fn palette_from_pixels(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8; 4]) -> AdaptivePalette {
+fn palette_from_pixels<const C: usize>(width: u32, height: u32, pixels: &[[u8; C]]) -> AdaptivePalette {
     if width == 0 || height == 0 {
         return AdaptivePalette::default();
     }
 
     let sample_count = width as u64 * height as u64;
     let step = ((sample_count / 12_000).max(1) as f64).sqrt().ceil() as u32;
-    let mut buckets: HashMap<(u8, u8, u8), Bucket> = HashMap::new();
-    let mut total_weight = 0.0f32;
-    let mut average = [0.0f32; 3];
-
-    for y in (0..height).step_by(step as usize) {
-        for x in (0..width).step_by(step as usize) {
-            let px = pixel(x, y);
-            if px[3] < 128 {
+    // Dense lookup, sparse accumulators: zero denotes an untouched bin.
+    let mut slots = [0u16; 4096];
+    let mut buckets = Vec::<Bucket>::new();
+    for row in pixels.chunks_exact(width as usize).take(height as usize).step_by(step as usize) {
+        for px in row.iter().step_by(step as usize) {
+            if C == 4 && px[3] < 128 {
                 continue;
             }
-            let (h, s, l) = rgb_to_hsl(px[0], px[1], px[2]);
-            let _ = h;
+            let (r, g, b) = (px[0], px[1], px[2]);
+            let max = f32::from(r.max(g).max(b)) / 255.0;
+            let min = f32::from(r.min(g).min(b)) / 255.0;
+            let l = (max + min) / 2.0;
+            let s = if max == min {
+                0.0
+            } else if l > 0.5 {
+                (max - min) / (2.0 - max - min)
+            } else {
+                (max - min) / (max + min)
+            };
             let vibrance = (0.12 + s).powi(2) * (1.0 - (l - 0.52).abs() * 0.72).max(0.16);
-            total_weight += vibrance;
-            average[0] += f32::from(px[0]) * vibrance;
-            average[1] += f32::from(px[1]) * vibrance;
-            average[2] += f32::from(px[2]) * vibrance;
-            let key = (px[0] >> 4, px[1] >> 4, px[2] >> 4);
-            let bucket = buckets.entry(key).or_default();
+            let key = (usize::from(r >> 4) << 8) | (usize::from(g >> 4) << 4) | usize::from(b >> 4);
+            let slot = &mut slots[key];
+            if *slot == 0 {
+                buckets.push(Bucket::default());
+                *slot = buckets.len() as u16;
+            }
+            let bucket = &mut buckets[usize::from(*slot - 1)];
             bucket.weight += vibrance;
-            bucket.r += f32::from(px[0]) * vibrance;
-            bucket.g += f32::from(px[1]) * vibrance;
-            bucket.b += f32::from(px[2]) * vibrance;
+            bucket.r += f32::from(r) * vibrance;
+            bucket.g += f32::from(g) * vibrance;
+            bucket.b += f32::from(b) * vibrance;
         }
     }
 
     let dominant = buckets
-        .values()
+        .iter()
         .max_by(|a, b| {
             a.weight
                 .partial_cmp(&b.weight)
@@ -1077,15 +1206,6 @@ fn palette_from_pixels(width: u32, height: u32, pixel: impl Fn(u32, u32) -> [u8;
                 (bucket.g / bucket.weight).round() as u8,
                 (bucket.b / bucket.weight).round() as u8,
             ]
-        })
-        .or_else(|| {
-            (total_weight > 0.0).then(|| {
-                [
-                    (average[0] / total_weight).round() as u8,
-                    (average[1] / total_weight).round() as u8,
-                    (average[2] / total_weight).round() as u8,
-                ]
-            })
         })
         .unwrap_or([233, 218, 187]);
 

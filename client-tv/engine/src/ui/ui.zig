@@ -184,7 +184,7 @@ pub const VelvetUi = struct {
     }
 
     fn fmt(self: *VelvetUi, comptime format: []const u8, args: anytype) []const u8 {
-        return std.fmt.allocPrint(self.frame_arena.allocator(), format, args) catch "";
+        return @import("frame_format.zig").allocPrint(self.frame_arena.allocator(), format, args);
     }
 
     /// Copies into the frame arena; on OOM returns a static empty string (never the caller's stack slice).
@@ -290,7 +290,9 @@ pub const VelvetUi = struct {
         return s;
     }
 
-    fn open(decl: clay.Clay_ElementDeclaration) void {
+    // Keep the wide Clay declarations and text configuration out of the callers'
+    // generated layout code; these helpers are shared across every screen.
+    noinline fn open(decl: clay.Clay_ElementDeclaration) void {
         clay_wrap.openElement(decl);
     }
 
@@ -312,7 +314,7 @@ pub const VelvetUi = struct {
     }
 
     /// Opens an absolutely-positioned block (caller closes).
-    fn openAbs(x: f32, y: f32, w: f32, h: f32, z: i16, dir: c_uint, gap: u16) void {
+    noinline fn openAbs(x: f32, y: f32, w: f32, h: f32, z: i16, dir: c_uint, gap: u16) void {
         open(.{
             .layout = .{
                 .sizing = fixed(w, h),
@@ -323,7 +325,7 @@ pub const VelvetUi = struct {
         });
     }
 
-    fn text(s: []const u8, font: u16, size: u16, color: clay.Clay_Color, line_h: u16) void {
+    noinline fn text(s: []const u8, font: u16, size: u16, color: clay.Clay_Color, line_h: u16) void {
         clay_wrap.text(s, .{
             .textColor = color,
             .fontId = font,
@@ -354,7 +356,7 @@ pub const VelvetUi = struct {
         } } });
     }
 
-    fn textWrap(s: []const u8, font: u16, size: u16, color: clay.Clay_Color, line_h: u16) void {
+    noinline fn textWrap(s: []const u8, font: u16, size: u16, color: clay.Clay_Color, line_h: u16) void {
         clay_wrap.text(s, .{
             .textColor = color,
             .fontId = font,
@@ -364,7 +366,7 @@ pub const VelvetUi = struct {
         });
     }
 
-    fn space(w: f32, h: f32) void {
+    noinline fn space(w: f32, h: f32) void {
         open(.{ .layout = .{ .sizing = fixed(w, h) } });
         close();
     }
@@ -379,7 +381,7 @@ pub const VelvetUi = struct {
         close();
     }
 
-    fn rect(w: f32, h: f32, color: clay.Clay_Color, radius: f32) void {
+    noinline fn rect(w: f32, h: f32, color: clay.Clay_Color, radius: f32) void {
         open(.{
             .layout = .{ .sizing = fixed(w, h) },
             .backgroundColor = color,
@@ -388,7 +390,7 @@ pub const VelvetUi = struct {
         close();
     }
 
-    fn customBox(self: *VelvetUi, w: f32, h: f32, elem: custom.CustomElement) void {
+    noinline fn customBox(self: *VelvetUi, w: f32, h: f32, elem: custom.CustomElement) void {
         open(.{
             .layout = .{ .sizing = fixed(w, h) },
             .custom = .{ .customData = self.allocCustom(elem) },

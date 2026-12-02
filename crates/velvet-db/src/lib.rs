@@ -412,6 +412,17 @@ impl VelvetDb {
 
     async fn migrate(&self) -> Result<()> {
         let conn = self.lock_conn().await?;
+        // Commit schema creation and its compatibility fixups together. Fresh
+        // files otherwise commit every table and index in its own transaction.
+        conn.execute("BEGIN IMMEDIATE", ()).await?;
+        if let Err(err) = Self::migrate_schema(&conn).await {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            return Err(err);
+        }
+        commit_or_rollback(&conn, "failed to commit Turso schema migration").await
+    }
+
+    async fn migrate_schema(conn: &Connection) -> Result<()> {
         conn
             .execute_batch(
                 r#"
@@ -472,7 +483,9 @@ impl VelvetDb {
                 CREATE TABLE IF NOT EXISTS enrolled_devices (
                     token_hash TEXT PRIMARY KEY,
                     device_name TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'remote',
+                    device_id TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS history_tombstones (
@@ -541,13 +554,13 @@ impl VelvetDb {
             )
             .await?;
         }
-        works::migrate(&conn).await?;
-        pins::migrate(&conn).await?;
+        works::migrate(conn).await?;
+        pins::migrate(conn).await?;
         conn.execute_batch(plans::SCHEMA)
             .await
             .context("failed to migrate the plan schema")?;
-        lenses::init_schema(&conn).await?;
-        releases::init_schema(&conn).await?;
+        lenses::init_schema(conn).await?;
+        releases::init_schema(conn).await?;
         Ok(())
     }
 
@@ -861,6 +874,35 @@ impl VelvetDb {
         serde_json::from_str(&payload)
             .with_context(|| format!("catalog item {id} contains invalid JSON"))
             .map(Some)
+    }
+
+    /// Fetch existing catalog items by id, skipping individually malformed payloads.
+    pub async fn get_catalog_items(&self, ids: &[&str]) -> Result<HashMap<String, MediaItem>> {
+        let mut unique = ids.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut out = HashMap::with_capacity(unique.len());
+        if unique.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.lock_conn().await?;
+        for chunk in unique.chunks(500) {
+            let sql = format!(
+                "SELECT id, payload FROM catalog_items WHERE id {}",
+                in_clause(chunk.len())
+            );
+            let params: Vec<TursoValue> = chunk.iter().map(|&id| TursoValue::Text(id.into())).collect();
+            let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
+            while let Some(row) = rows.next().await? {
+                let id: String = row.get(0)?;
+                if let Ok(payload) = row.get::<String>(1)
+                    && let Ok(item) = serde_json::from_str(&payload)
+                {
+                    out.insert(id, item);
+                }
+            }
+        }
+        Ok(out)
     }
 
     pub async fn search_catalog(
@@ -1492,6 +1534,61 @@ impl VelvetDb {
             };
             if let Some(wid) = found {
                 out.insert(media_id.to_string(), wid);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Like `native_work_ids_for_media`, but resolves the legacy shows in
+    /// one query per chunk instead of probing the aliases once per card.
+    pub async fn native_work_ids_for_cards(&self, media_ids: &[&str]) -> Result<HashMap<String, i64>> {
+        let mut native = Vec::new();
+        let mut shows = Vec::new();
+        for &id in media_ids {
+            if is_native_media_id(id) {
+                native.push(id);
+            } else if !id.starts_with("movie:") && let Some(tmdb) = parse_tmdb_media_id(id) {
+                shows.push((id, tmdb.to_string()));
+            }
+        }
+        let mut out = self.native_work_ids_for_media(&native).await?;
+        if shows.is_empty() {
+            return Ok(out);
+        }
+        let mut ids: Vec<_> = shows.iter().map(|(_, tmdb)| tmdb.as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let conn = self.lock_conn().await?;
+        let mut best = HashMap::new();
+        for chunk in ids.chunks(500) {
+            let sql = format!(
+                "SELECT t.external_id, t.work_id, t.span_json FROM entity_aliases AS t \
+                 WHERE t.namespace = 'tmdb' AND t.entity_kind = 'tv' AND t.external_id {} \
+                   AND t.state = 'confirmed' AND t.provenance != 'seed' \
+                   AND EXISTS (SELECT 1 FROM entity_aliases AS a WHERE a.work_id = t.work_id \
+                               AND a.namespace = 'anilist' AND a.state = 'confirmed') \
+                   AND EXISTS (SELECT 1 FROM works AS w WHERE w.work_id = t.work_id \
+                               AND w.entity_kind IN ('cour', 'series', 'ona', 'short'))",
+                in_clause(chunk.len())
+            );
+            let params: Vec<_> = chunk.iter().map(|&id| TursoValue::Text(id.into())).collect();
+            let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
+            while let Some(row) = rows.next().await? {
+                let id: String = row.get(0)?;
+                let wid: i64 = row.get(1)?;
+                let span = nullable_text(row.get_value(2)?)
+                    .and_then(|raw| serde_json::from_str::<velvet_proto::works::AliasSpan>(&raw).ok());
+                let rank = match span {
+                    None => (0, 0, wid),
+                    Some(s) => (u32::from(s.season.unwrap_or(1)) + 1, s.ep_start.unwrap_or(1), wid),
+                };
+                let previous = best.entry(id).or_insert(rank);
+                *previous = (*previous).min(rank);
+            }
+        }
+        for (media, tmdb) in shows {
+            if let Some(&(_, _, wid)) = best.get(&tmdb) {
+                out.insert(media.to_string(), wid);
             }
         }
         Ok(out)
@@ -3271,20 +3368,24 @@ async fn upsert_catalog_items_conn(
     if items.is_empty() {
         return Ok(Vec::new());
     }
-    let mut unique_ids: Vec<String> = Vec::with_capacity(items.len());
+    let mut unique_ids = Vec::with_capacity(items.len());
     let mut seen = HashSet::with_capacity(items.len());
+    let mut duplicates = HashSet::new();
     for item in items {
-        if seen.insert(item.id.as_str()) {
-            unique_ids.push(item.id.clone());
+        let id = item.id.as_str();
+        if seen.insert(id) {
+            unique_ids.push(id);
+        } else {
+            duplicates.insert(id);
         }
     }
-    let mut existing_map: HashMap<String, MediaItem> = HashMap::with_capacity(unique_ids.len());
+    let mut existing_map: HashMap<String, MediaItem> = HashMap::new();
     for chunk in unique_ids.chunks(500) {
         let sql = format!(
             "SELECT id, payload FROM catalog_items WHERE id {}",
             in_clause(chunk.len())
         );
-        let params: Vec<TursoValue> = chunk.iter().cloned().map(TursoValue::Text).collect();
+        let params: Vec<TursoValue> = chunk.iter().map(|id| TursoValue::Text((*id).into())).collect();
         let mut rows = conn
             .query(&sql, params)
             .await
@@ -3306,6 +3407,12 @@ async fn upsert_catalog_items_conn(
         }
     }
 
+    let mut lookup_alias = None;
+    let mut upsert = conn.prepare_cached(
+        "INSERT INTO catalog_items(id, kind, payload, updated_at) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(id) DO UPDATE SET kind = excluded.kind, payload = excluded.payload,
+             updated_at = excluded.updated_at",
+    ).await.context("failed to prepare catalog item upsert")?;
     let mut merged_items = Vec::with_capacity(items.len());
     for item in items {
         let mut merged = match existing_map.remove(&item.id) {
@@ -3319,12 +3426,15 @@ async fn upsert_catalog_items_conn(
             // The v1 TMDb catalog carries an already vote-gated score. Associate
             // it only with a unique, confirmed whole-work alias.
             let kind = if item.kind == MediaKind::Movie { "movie" } else { "tv" };
-            let mut rows = conn.query(
-                "SELECT DISTINCT work_id FROM entity_aliases WHERE namespace = 'tmdb'
-                 AND entity_kind = ?1 AND external_id = ?2 AND state = 'confirmed'
-                 AND span_json IS NULL LIMIT 2",
-                (kind.to_owned(), tmdb.to_string()),
-            ).await?;
+            let stmt = match &mut lookup_alias {
+                Some(stmt) => stmt,
+                None => lookup_alias.insert(conn.prepare_cached(
+                    "SELECT DISTINCT work_id FROM entity_aliases WHERE namespace = 'tmdb'
+                     AND entity_kind = ?1 AND external_id = ?2 AND state = 'confirmed'
+                     AND span_json IS NULL LIMIT 2",
+                ).await?),
+            };
+            let mut rows = stmt.query((kind, tmdb.to_string())).await?;
             if let Some(row) = rows.next().await?
                 && rows.next().await?.is_none()
             {
@@ -3336,25 +3446,12 @@ async fn upsert_catalog_items_conn(
             }
         }
         let payload = serde_json::to_string(&merged).context("failed to encode catalog item")?;
-        conn.execute(
-            r#"
-            INSERT INTO catalog_items(id, kind, payload, updated_at)
-            VALUES (?1, ?2, ?3, ?4)
-            ON CONFLICT(id) DO UPDATE SET
-                kind = excluded.kind,
-                payload = excluded.payload,
-                updated_at = excluded.updated_at
-            "#,
-            (
-                merged.id.clone(),
-                merged.kind.as_str().to_string(),
-                payload,
-                now.to_string(),
-            ),
-        )
-        .await
-        .context("failed to upsert catalog item")?;
-        existing_map.insert(merged.id.clone(), merged.clone());
+        upsert.execute((merged.id.as_str(), merged.kind.as_str(), payload, now))
+            .await
+            .context("failed to upsert catalog item")?;
+        if duplicates.contains(merged.id.as_str()) {
+            existing_map.insert(merged.id.clone(), merged.clone());
+        }
         merged_items.push(merged);
     }
     Ok(merged_items)

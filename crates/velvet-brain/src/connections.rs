@@ -64,7 +64,8 @@ fn graph_ttl(_: &str) -> u64 {
 /// Which (TV, film) pairs last resolved to a verified, cached 2160p print.
 #[derive(Default)]
 struct LedgerState {
-    verdicts: HashMap<(String, String), PrintVerdict>,
+    devices: HashMap<String, HashMap<String, PrintVerdict>>,
+    len: usize,
     /// Highest `started_at` among live entries evicted at capacity; any late
     /// in-flight resolve older than or equal to this floor is dropped so
     /// capacity eviction can never break monotonic ordering.
@@ -96,62 +97,73 @@ impl PrintLedger {
         if inner.eviction_floor.is_some_and(|floor| started_at <= floor) {
             return;
         }
-        let key = (device_id.to_string(), media_id.to_string());
-        if inner
-            .verdicts
-            .get(&key)
-            .is_some_and(|v| v.started_at > started_at)
-        {
+        let verdict = PrintVerdict { started_at, ready };
+        if let Some(previous) = inner.devices.get_mut(device_id).and_then(|films| films.get_mut(media_id)) {
+            if started_at >= previous.started_at {
+                *previous = verdict;
+            }
             return;
         }
-        if !inner.verdicts.contains_key(&key) && inner.verdicts.len() >= PRINT_LEDGER_CAP {
-            // Drop expired verdicts first.
-            inner
-                .verdicts
-                .retain(|_, v| v.started_at.elapsed() < PRINT_READY_TTL);
-            if inner.verdicts.len() >= PRINT_LEDGER_CAP
-                && let Some((oldest_key, oldest_started)) = inner
-                    .verdicts
-                    .iter()
-                    .min_by_key(|(_, v)| v.started_at)
-                    .map(|(k, v)| (k.clone(), v.started_at))
+        if inner.len >= PRINT_LEDGER_CAP {
+            let mut len = 0;
+            inner.devices.retain(|_, films| {
+                films.retain(|_, v| v.started_at.elapsed() < PRINT_READY_TTL);
+                len += films.len();
+                !films.is_empty()
+            });
+            inner.len = len;
+            if len >= PRINT_LEDGER_CAP
+                && let Some((device, film, oldest_started)) = inner.devices.iter()
+                    .flat_map(|(device, films)| films.iter().map(move |(film, v)| (device, film, v.started_at)))
+                    .min_by_key(|&(_, _, started)| started)
+                    .map(|(d, f, started)| (d.clone(), f.clone(), started))
             {
                 if started_at <= oldest_started {
                     return;
                 }
-                inner.verdicts.remove(&oldest_key);
+                if let Some(films) = inner.devices.get_mut(&device) {
+                    films.remove(&film);
+                    if films.is_empty() {
+                        inner.devices.remove(&device);
+                    }
+                }
+                inner.len -= 1;
                 inner.eviction_floor = Some(
-                    inner
-                        .eviction_floor
-                        .map_or(oldest_started, |f| f.max(oldest_started)),
+                    inner.eviction_floor.map_or(oldest_started, |f| f.max(oldest_started)),
                 );
             }
         }
-        inner
-            .verdicts
-            .insert(key, PrintVerdict { started_at, ready });
+        if let Some(films) = inner.devices.get_mut(device_id) {
+            films.insert(media_id.to_string(), verdict);
+        } else {
+            inner.devices.insert(device_id.to_string(), HashMap::from([(media_id.to_string(), verdict)]));
+        }
+        inner.len += 1;
     }
 
     pub fn is_ready(&self, device_id: &str, media_id: &str) -> bool {
         let inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        inner
-            .verdicts
-            .get(&(device_id.to_string(), media_id.to_string()))
+        inner.devices.get(device_id).and_then(|films| films.get(media_id))
             .is_some_and(|v| v.ready && v.started_at.elapsed() < PRINT_READY_TTL)
     }
 
     /// Set `print_ready` on every film this TV holds a verified print for
     /// (and clear any stale value on the rest).
     pub fn apply(&self, device_id: Option<&str>, items: &mut [MediaItem]) {
-        for item in items {
-            item.print_ready = match device_id {
-                Some(device)
-                    if item.kind == MediaKind::Movie && self.is_ready(device, &item.id) =>
-                {
-                    Some(PRINT_READY_LABEL.to_string())
+        if let Some(device) = device_id.filter(|_| !items.is_empty()) {
+            let inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(films) = inner.devices.get(device) {
+                let now = Instant::now();
+                for item in items {
+                    let ready = item.kind == MediaKind::Movie && films.get(item.id.as_str())
+                        .is_some_and(|v| v.ready && now.duration_since(v.started_at) < PRINT_READY_TTL);
+                    item.print_ready = ready.then(|| PRINT_READY_LABEL.to_string());
                 }
-                _ => None,
-            };
+                return;
+            }
+        }
+        for item in items {
+            item.print_ready = None;
         }
     }
 }
@@ -1414,20 +1426,35 @@ fn media_ids_for(
 pub async fn works_to_media_items(state: &Arc<BrainState>, works: &[WorkRecord]) -> Vec<MediaItem> {
     let mut out = Vec::with_capacity(works.len());
     let mut fresh = Vec::new();
+    let work_ids: Vec<_> = works.iter().map(|work| work.work_id).collect();
+    let aliases = state.db.get_aliases_for_works(&work_ids).await;
+    let mut media_ids = Vec::with_capacity(works.len());
     for work in works {
-        let aliases = state
-            .db
-            .get_aliases_for_work(work.work_id)
-            .await
-            .unwrap_or_default();
-        let ids = media_ids_for(work, &aliases);
-        let mut found = None;
-        for (id, _, _) in &ids {
-            if let Ok(Some(item)) = state.db.get_catalog_item(id).await {
-                found = Some(item);
-                break;
+        let ids = match &aliases {
+            Ok(aliases) => media_ids_for(work, aliases.get(&work.work_id).map_or(&[], Vec::as_slice)),
+            Err(_) => {
+                let aliases = state.db.get_aliases_for_work(work.work_id).await.unwrap_or_default();
+                media_ids_for(work, &aliases)
             }
-        }
+        };
+        media_ids.push(ids);
+    }
+    let catalog_ids: Vec<_> = media_ids.iter().flatten().map(|(id, _, _)| id.as_str()).collect();
+    let catalog = state.db.get_catalog_items(&catalog_ids).await;
+    for (work, ids) in works.iter().zip(media_ids) {
+        let found = match &catalog {
+            Ok(catalog) => ids.iter().find_map(|(id, _, _)| catalog.get(id).cloned()),
+            Err(_) => {
+                let mut found = None;
+                for (id, _, _) in &ids {
+                    if let Ok(Some(item)) = state.db.get_catalog_item(id).await {
+                        found = Some(item);
+                        break;
+                    }
+                }
+                found
+            }
+        };
         if let Some(mut item) = found {
             item.work_id = Some(work.work_id);
             out.push(item);
@@ -1581,11 +1608,8 @@ async fn provider_wall(
     Some((items, name))
 }
 
-fn date_key(item: &MediaItem) -> (u16, String) {
-    (
-        item.year.unwrap_or(0),
-        item.premiered.clone().unwrap_or_default(),
-    )
+fn date_key(item: &MediaItem) -> (u16, &str) {
+    (item.year.unwrap_or(0), item.premiered.as_deref().unwrap_or_default())
 }
 
 /// Normalize short AniList aliases (`al:staff:<n>`, `al:studio:<n>`) to the
@@ -1670,7 +1694,7 @@ pub async fn connection_wall(
             (ka.0 == 0, ka).cmp(&(kb.0 == 0, kb))
         });
     } else {
-        items.sort_by_key(|a| std::cmp::Reverse(date_key(a)));
+        items.sort_by(|a, b| date_key(b).cmp(&date_key(a)));
     }
     let mut seen = HashSet::new();
     items.retain(|i| seen.insert(i.id.clone()));

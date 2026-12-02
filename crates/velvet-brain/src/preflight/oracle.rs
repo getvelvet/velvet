@@ -43,6 +43,59 @@ pub struct CachePlan {
 /// Decide from fresh rows alone. `providers` is the configured debrid list in
 /// load order; rows for providers no longer configured are ignored.
 pub fn plan(hashes: &[String], providers: &[String], fresh: &[CacheStateRow]) -> CachePlan {
+    if hashes.is_empty() || providers.is_empty() || fresh.is_empty() {
+        return CachePlan { ask: hashes.to_vec(), ..CachePlan::default() };
+    }
+    if providers.len() > u64::BITS as usize {
+        return plan_many_providers(hashes, providers, fresh);
+    }
+    let positions: HashMap<&str, u64> = if providers.len() > 8 {
+        let mut positions = HashMap::with_capacity(providers.len());
+        for (i, provider) in providers.iter().enumerate() {
+            *positions.entry(provider.as_str()).or_insert(0) |= 1u64 << i;
+        }
+        positions
+    } else {
+        HashMap::new()
+    };
+    let all = u64::MAX >> (u64::BITS as usize - providers.len());
+    let mut known: HashMap<&str, (u64, u64)> = HashMap::with_capacity(hashes.len());
+    for row in fresh {
+        if !matches!(row.state, CacheState::Ready | CacheState::Unavailable) {
+            continue;
+        }
+        let bits = if positions.is_empty() {
+            providers.iter().zip(0..).fold(0, |bits, (p, i)| {
+                bits | (u64::from(p == &row.provider_id) << i)
+            })
+        } else {
+            positions.get(row.provider_id.as_str()).copied().unwrap_or(0)
+        };
+        if bits != 0 {
+            let (ready, unavailable) = known.entry(row.info_hash.as_str()).or_default();
+            match row.state {
+                CacheState::Ready => *ready |= bits,
+                CacheState::Unavailable => *unavailable |= bits,
+                _ => unreachable!(),
+            }
+        }
+    }
+    let mut out = CachePlan { cached: HashMap::with_capacity(known.len().min(hashes.len())), ..CachePlan::default() };
+    for hash in hashes {
+        match known.get(hash.as_str()).copied() {
+            Some((ready, _)) if ready != 0 => {
+                out.cached.insert(hash.clone(), providers[ready.trailing_zeros() as usize].clone());
+            }
+            Some((_, unavailable)) if unavailable == all => {
+                out.known_uncached.insert(hash.clone());
+            }
+            _ => out.ask.push(hash.clone()),
+        }
+    }
+    out
+}
+
+fn plan_many_providers(hashes: &[String], providers: &[String], fresh: &[CacheStateRow]) -> CachePlan {
     let mut ready: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut unavailable: HashMap<&str, HashSet<&str>> = HashMap::new();
     for row in fresh {
@@ -85,8 +138,8 @@ pub fn absorb(
     check: &DebridCacheCheck,
     now: DateTime<Utc>,
 ) -> (HashMap<String, String>, Vec<CacheStateRow>) {
-    let mut found: HashMap<String, String> = HashMap::new();
-    let mut rows = Vec::new();
+    let mut found = HashMap::<&str, &str>::with_capacity(check.hashes.len());
+    let mut rows = Vec::with_capacity(check.hashes.len());
     let ready_until = now + chrono::Duration::from_std(READY_TTL).unwrap_or_default();
     let unavailable_until = now + chrono::Duration::from_std(UNAVAILABLE_TTL).unwrap_or_default();
     for (provider, outcome) in &check.outcomes {
@@ -94,7 +147,7 @@ pub fn absorb(
         for (hash, answer) in check.hashes.iter().zip(answers) {
             let (state, expires_at) = match answer {
                 CacheAnswer::Ready => {
-                    found.entry(hash.clone()).or_insert_with(|| provider.clone());
+                    found.entry(hash).or_insert(provider);
                     (CacheState::Ready, ready_until)
                 }
                 CacheAnswer::Unavailable => (CacheState::Unavailable, unavailable_until),
@@ -109,7 +162,7 @@ pub fn absorb(
             });
         }
     }
-    (found, rows)
+    (found.into_iter().map(|(hash, provider)| (hash.to_owned(), provider.to_owned())).collect(), rows)
 }
 
 /// Budget tokens for one cache check: exactly the upstream requests the
@@ -122,6 +175,9 @@ pub fn check_cost(hashes: usize) -> f64 {
 /// provider whose `unavailable` is still fresh isn't asked again because
 /// another provider is unsure.
 pub fn asks_for(provider: &str, ask: &[String], fresh: &[CacheStateRow]) -> Vec<String> {
+    if ask.is_empty() {
+        return Vec::new();
+    }
     let answered: HashSet<&str> = fresh
         .iter()
         .filter(|row| row.provider_id == provider && matches!(row.state, CacheState::Ready | CacheState::Unavailable))

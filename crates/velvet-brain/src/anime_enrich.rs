@@ -399,16 +399,17 @@ pub(crate) async fn unify_anime_cards(state: &BrainState, items: &mut [MediaItem
         .filter(|i| i.work_id.is_none() && i.kind != MediaKind::Movie && is_anime_card(i))
         .map(|i| i.id.as_str())
         .collect();
-    if !ids.is_empty()
-        && let Ok(found) = state.db.native_work_ids_for_media(&ids).await
-    {
+    let found = state.db.native_work_ids_for_cards(&ids).await;
+    if let Ok(found) = &found {
         for item in items.iter_mut().filter(|i| i.work_id.is_none()) {
             if let Some(&wid) = found.get(&item.id) {
                 item.work_id = Some(wid);
             }
         }
+        apply_crosswalk_ratings(state, items, &HashMap::new(), bg).await;
+    } else {
+        refresh_crosswalk_ratings(state, items, bg).await;
     }
-    refresh_crosswalk_ratings(state, items, bg).await;
     clear_uncovered_legacy_work_ids(state, items).await;
     latinize_anime_titles(state, items, bg).await;
 }
@@ -464,10 +465,23 @@ pub(crate) fn card_rating(score: CardScore, tmdb: Option<f32>) -> (Option<f32>, 
 /// confirmed miss → the TMDb score, labelled TMDb.
 pub(crate) async fn refresh_crosswalk_ratings(state: &BrainState, items: &mut [MediaItem], bg: Option<&Arc<BrainState>>) {
     let ids: Vec<_> = items.iter()
-        .filter(|item| item.kind != MediaKind::Movie && is_anime_card(item) && item.work_id.is_none())
+        .filter(|item| item.kind != MediaKind::Movie && is_anime_card(item) && item.work_id.is_none()
+            && velvet_db::parse_tmdb_media_id(&item.id).is_some())
         .map(|item| item.id.as_str())
         .collect();
-    let linked = state.db.native_work_ids_for_media(&ids).await.unwrap_or_default();
+    let linked = match state.db.native_work_ids_for_cards(&ids).await {
+        Ok(linked) => linked,
+        Err(_) => state.db.native_work_ids_for_media(&ids).await.unwrap_or_default(),
+    };
+    apply_crosswalk_ratings(state, items, &linked, bg).await;
+}
+
+async fn apply_crosswalk_ratings(
+    state: &BrainState,
+    items: &mut [MediaItem],
+    linked: &HashMap<String, i64>,
+    bg: Option<&Arc<BrainState>>,
+) {
     let mut warm: Vec<u64> = Vec::new();
     for item in items {
         let Some(tmdb) = velvet_db::parse_tmdb_media_id(&item.id) else { continue };

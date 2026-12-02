@@ -218,6 +218,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/sim_main.zig"),
         .target = b.graph.host,
         .optimize = optimize,
+        .strip = optimize == .ReleaseFast,
     });
     sim.root_module.addAnonymousImport("baked_atlas", .{ .root_source_file = baked_atlas });
     // The simulator's own synthetic Clearlogos rasterize with NotoSans Bold (host only).
@@ -225,8 +226,9 @@ pub fn build(b: *std.Build) void {
     sim.addIncludePath(b.path("deps"));
     sim.addCSourceFiles(.{
         .files = &.{ "deps/c_impl.c", "deps/stb_write_impl.c" },
-        .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
+        .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD", "-ffunction-sections", "-fdata-sections" },
     });
+    sim.link_gc_sections = true;
     sim.linkLibC();
     sim.linkSystemLibrary("EGL");
     sim.linkSystemLibrary("GLESv2");

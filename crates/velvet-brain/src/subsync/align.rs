@@ -168,20 +168,19 @@ impl Budget {
         Self(std::cell::Cell::new(MAX_PAIR_VISITS))
     }
 
-    /// Spend one visit; `false` once the allowance is gone.
-    fn spend(&self) -> bool {
+    /// Charge the whole scan, including its first out-of-window pair when present.
+    fn spend_scan(&self, visits: usize) -> bool {
         let left = self.0.get();
-        if left == 0 {
-            return false;
-        }
-        self.0.set(left - 1);
-        true
+        self.0.set(left.saturating_sub(visits as u64));
+        left > visits as u64
     }
 
     fn exhausted(&self) -> bool {
         self.0.get() == 0
     }
 }
+
+type Pair = (i64, i64, f64);
 
 struct Candidate {
     alignment: Alignment,
@@ -197,20 +196,29 @@ pub fn align_with(ext: &[i64], reference: &[i64], params: Params) -> Verdict {
         return Verdict::Rejected("too few cues");
     }
     let (first, last) = (ext[0], ext[ext.len() - 1]);
-    let quarter = |t: i64| -> usize {
-        let span = (last - first).max(1) as i128;
-        ((4 * (t - first) as i128 / span) as usize).min(3)
-    };
-    let denom = ext.len().min(reference.len()) as f64;
+    let span = (last - first).max(1) as u128;
+    let cuts = [1, 2, 3].map(|q| first + (span * q).div_ceil(4) as i64);
+    let capacity = ext.len().min(reference.len());
+    let denom = capacity as f64;
     let budget = Budget::new();
-    let identity_score = matches(&ext, &reference, Model::IDENTITY, &budget).len() as f64 / denom;
+    let reference_clock: Vec<f64> = reference.iter().map(|&r| r as f64).collect();
+    let scan = PairScan { ext: &ext, reference: &reference, clock: &reference_clock, budget: &budget };
+    let mut pairs = Vec::with_capacity(capacity);
+    scan.matches(Model::IDENTITY, &mut pairs);
+    let identity_score = pairs.len() as f64 / denom;
 
+    let mut refit_pairs = Vec::new();
+    let mut best_pairs = Vec::new();
+    let mut best_visits = 0;
+    let mut best_idx = 0;
+    let mut residuals = Vec::with_capacity(capacity);
     let mut candidates: Vec<Candidate> = Vec::with_capacity(RATIOS.len());
     let mut votes = vec![0u32; BINS];
+    let packed = pack_reference(&reference);
     for &(num, den) in &RATIOS {
         let ratio = f64::from(num) / f64::from(den);
         votes.iter_mut().for_each(|v| *v = 0);
-        vote(&ext, &reference, ratio, &mut votes, &budget);
+        vote(&ext, &reference_clock, packed.as_deref(), ratio, &mut votes, &budget);
         if budget.exhausted() {
             return Verdict::Rejected("too dense to time");
         }
@@ -222,34 +230,41 @@ pub fn align_with(ext: &[i64], reference: &[i64], params: Params) -> Verdict {
             ratio,
             offset_ms: center,
         };
-        let pairs = matches(&ext, &reference, model, &budget);
+        scan.matches(model, &mut pairs);
         if pairs.is_empty() {
             continue;
         }
-        let mut residuals: Vec<f64> = pairs.iter().map(|p| p.2).collect();
+        residuals.clear();
+        residuals.extend(pairs.iter().map(|p| p.2));
         model.offset_ms += median(&mut residuals);
-        let mut pairs = matches(&ext, &reference, model, &budget);
+        let mut visits = scan.matches(model, &mut pairs);
         if let Some(refit) = refit(&pairs, ratio) {
-            let refit_pairs = matches(&ext, &reference, refit, &budget);
+            let refit_visits = scan.matches(refit, &mut refit_pairs);
             if refit_pairs.len() >= pairs.len() {
                 model = refit;
-                pairs = refit_pairs;
+                std::mem::swap(&mut pairs, &mut refit_pairs);
+                visits = refit_visits;
             }
         }
         if model.offset_ms.abs() > WINDOW_MS as f64 + INLIER_TOL_MS {
             continue;
         }
-        let mut quarters = [0usize; 4];
-        for &(s, _, _) in &pairs {
-            quarters[quarter(s)] += 1;
+        let ends = quarter_ends(&pairs, cuts, |p| p.0);
+        let quarters = quarter_counts(ends);
+        // More matches wins; ties keep the earlier (simpler) ratio.
+        let inliers = pairs.len();
+        if candidates.is_empty() || inliers > best_pairs.len() {
+            best_idx = candidates.len();
+            best_visits = visits;
+            std::mem::swap(&mut pairs, &mut best_pairs);
         }
         candidates.push(Candidate {
             alignment: Alignment {
                 model,
                 ratio_num: num,
                 ratio_den: den,
-                inliers: pairs.len(),
-                score: pairs.len() as f64 / denom,
+                inliers,
+                score: inliers as f64 / denom,
                 identity_score,
                 uniqueness: f64::from(peak) / f64::from(runner.max(1)),
             },
@@ -260,17 +275,9 @@ pub fn align_with(ext: &[i64], reference: &[i64], params: Params) -> Verdict {
     if budget.exhausted() {
         return Verdict::Rejected("too dense to time");
     }
-    // More matches wins; ties keep the earlier (simpler) ratio.
-    let Some(best_idx) = (0..candidates.len()).reduce(|b, i| {
-        if candidates[i].alignment.inliers > candidates[b].alignment.inliers {
-            i
-        } else {
-            b
-        }
-    }) else {
+    let Some(best) = candidates.get(best_idx) else {
         return Verdict::Rejected("no consistent offset");
     };
-    let best = &candidates[best_idx];
     let a = &best.alignment;
     if a.score < params.min_score {
         return Verdict::Rejected("low confidence");
@@ -292,26 +299,22 @@ pub fn align_with(ext: &[i64], reference: &[i64], params: Params) -> Verdict {
     }
 
     // The whole runtime must agree, not just a stretch of it.
-    let mut ext_quarters = [0usize; 4];
-    for &s in &ext {
-        ext_quarters[quarter(s)] += 1;
-    }
+    let ext_quarters = quarter_counts(quarter_ends(&ext, cuts, |&s| s));
     for (cues, matched) in ext_quarters.iter().zip(best.quarters) {
         if *cues >= QUARTER_MIN_CUES && (matched as f64) < MIN_QUARTER_COVERAGE * *cues as f64 {
             return Verdict::Rejected("partial match");
         }
     }
     // Held-out view: each quarter's own residuals must centre on the model.
-    let pairs = matches(&ext, &reference, a.model, &budget);
-    if budget.exhausted() {
+    // Reuse the winner's pairs but charge the same pair visits as a repeated scan.
+    if !budget.spend_scan(best_visits) {
         return Verdict::Rejected("too dense to time");
     }
-    for q in 0..4 {
-        let mut residuals: Vec<f64> = pairs
-            .iter()
-            .filter(|p| quarter(p.0) == q)
-            .map(|p| p.2)
-            .collect();
+    let mut start = 0;
+    for count in best.quarters {
+        residuals.clear();
+        residuals.extend(best_pairs[start..start + count].iter().map(|p| p.2));
+        start += count;
         if residuals.len() >= 5 && median(&mut residuals).abs() > MAX_QUARTER_BIAS_MS {
             return Verdict::Rejected("timing discontinuity");
         }
@@ -332,6 +335,15 @@ pub fn align_with(ext: &[i64], reference: &[i64], params: Params) -> Verdict {
     Verdict::Shift(a.clone())
 }
 
+fn quarter_ends<T>(cues: &[T], cuts: [i64; 3], stamp: impl Fn(&T) -> i64) -> [usize; 4] {
+    let [a, b, c] = cuts.map(|cut| cues.partition_point(|p| stamp(p) < cut));
+    [a, b, c, cues.len()]
+}
+
+fn quarter_counts([a, b, c, d]: [usize; 4]) -> [usize; 4] {
+    [a, b - a, c - b, d - c]
+}
+
 /// Sorted, deduplicated, non-negative, capped.
 fn prepare(raw: &[i64]) -> Vec<i64> {
     let mut v: Vec<i64> = raw.iter().copied().filter(|t| *t >= 0).collect();
@@ -341,99 +353,203 @@ fn prepare(raw: &[i64]) -> Vec<i64> {
     v
 }
 
+// Pack the quotient and remainder in a radix-64 clock. Subtracting two clocks
+// borrows into the quotient exactly when the later remainder is smaller.
+const PACK_LIMIT: i64 = 1 << 30;
+
+fn pack_time(t: i32) -> i32 {
+    (t.div_euclid(BIN_MS as i32) << 6) | t.rem_euclid(BIN_MS as i32)
+}
+
+fn pack_reference(reference: &[i64]) -> Option<Vec<i32>> {
+    (reference.last().copied().unwrap_or(0) <= PACK_LIMIT)
+        .then(|| reference.iter().map(|&r| pack_time(r as i32)).collect())
+}
+
 /// Vote every reference start within the window of each scaled external start.
-fn vote(ext: &[i64], reference: &[i64], ratio: f64, votes: &mut [u32], budget: &Budget) {
+fn vote(
+    ext: &[i64],
+    reference: &[f64],
+    packed: Option<&[i32]>,
+    ratio: f64,
+    votes: &mut [u32],
+    budget: &Budget,
+) {
     let window = WINDOW_MS as f64;
+    let (mut lo, mut hi) = (0, 0);
     for &s in ext {
         let center = ratio * s as f64;
-        let lo = reference.partition_point(|&r| (r as f64) < center - window);
-        for &r in &reference[lo..] {
-            if !budget.spend() {
-                return;
-            }
-            let d = r as f64 - center;
-            if d > window {
-                break;
-            }
-            let bin = ((d + window) / BIN_MS as f64).floor();
-            if bin >= 0.0 {
-                let idx = (bin as usize).min(BINS - 1);
-                votes[idx] = votes[idx].saturating_add(1);
+        if let Some(clock) = packed
+            && center <= PACK_LIMIT as f64 + window
+        {
+            let floor = center as i32;
+            let frac = center - f64::from(floor);
+            // Integral clocks are exact in this range. Otherwise leave a margin
+            // many ULPs wider than the two rounded vote operations (±120000 ms)
+            // before replacing the floating-point floors with integer arithmetic.
+            if frac == 0.0 || (1e-9..=1.0 - 1e-9).contains(&frac) {
+                let start_time = floor + i32::from(frac != 0.0) - WINDOW_MS as i32;
+                let end_time = floor + WINDOW_MS as i32;
+                let start = pack_time(start_time);
+                let end = pack_time(end_time);
+                while clock.get(lo).is_some_and(|&r| r < start) {
+                    lo += 1;
+                }
+                hi = hi.max(lo);
+                while clock.get(hi).is_some_and(|&r| r <= end) {
+                    hi += 1;
+                }
+                if !budget.spend_scan(hi - lo + usize::from(hi < clock.len())) {
+                    return;
+                }
+                // SAFETY: pack_reference preserves the sorted order and the
+                // window keeps each clock within 120000 ms of start_time.
+                unsafe { vote_packed(&clock[lo..hi], start, votes) };
+                continue;
             }
         }
+        while reference.get(lo).is_some_and(|&r| r < center - window) {
+            lo += 1;
+        }
+        hi = hi.max(lo);
+        while reference.get(hi).is_some_and(|&r| r - center <= window) {
+            hi += 1;
+        }
+        if !budget.spend_scan(hi - lo + usize::from(hi < reference.len())) {
+            return;
+        }
+        for &r in &reference[lo..hi] {
+            let delta = (r - center) + window;
+            if delta >= 0.0 {
+                // For a bin width of 40, the predecessor of an exact bin boundary is
+                // at least 0.8 quotient ULPs away after division. Thus rounding the
+                // quotient cannot cross the boundary, and truncation can precede division.
+                let idx = (delta as u32 / BIN_MS as u32) as usize;
+                votes[idx] += 1; // All ratios together spend fewer than u32::MAX visits.
+            }
+        }
+    }
+}
+
+/// Update the histogram from a sorted, already-clipped packed window.
+/// `clock` must be sorted, and subtracting `start` must not overflow.
+#[inline]
+unsafe fn vote_packed(clock: &[i32], start: i32, votes: &mut [u32]) {
+    let bin = |r: i32| ((r - start) >> 6) as usize;
+    if let (Some(&first), Some(&last)) = (clock.first(), clock.last()) {
+        assert!(bin(first) <= bin(last) && bin(last) < votes.len());
+    }
+    let mut vote = |r| {
+        // SAFETY: the sorted clock makes all indices lie between the two
+        // checked end indices. Each access is exclusive to this increment.
+        unsafe { *votes.get_unchecked_mut(bin(r)) += 1 };
+    };
+    let (groups, tail) = clock.as_chunks::<4>();
+    for &[a, b, c, d] in groups {
+        vote(a);
+        vote(b);
+        vote(c);
+        vote(d);
+    }
+    for &r in tail {
+        vote(r);
     }
 }
 
 /// The smoothed (3-bin) peak, its bin, and the strongest smoothed peak at least a second away.
 fn peaks(votes: &[u32]) -> Option<(usize, u32, u32)> {
-    let smooth = |i: usize| -> u32 {
-        let left = if i > 0 { votes[i - 1] } else { 0 };
-        let right = votes.get(i + 1).copied().unwrap_or(0);
-        left.saturating_add(votes[i]).saturating_add(right)
-    };
-    let (best_bin, best) = (0..votes.len())
-        .map(|i| (i, smooth(i)))
-        .max_by_key(|&(i, v)| (v, std::cmp::Reverse(i)))?;
+    // Even the sum of all bins is bounded by MAX_PAIR_VISITS.
+    let mut smooth = [0; BINS];
+    smooth[0] = votes[0] + votes[1];
+    smooth[BINS - 1] = votes[BINS - 2] + votes[BINS - 1];
+    for (out, &[a, b, c]) in smooth[1..BINS - 1].iter_mut().zip(votes.array_windows()) {
+        *out = a + b + c;
+    }
+    let (mut best_bin, mut best) = (0, 0);
+    for (i, &value) in smooth.iter().enumerate() {
+        if value > best {
+            (best_bin, best) = (i, value);
+        }
+    }
     if best == 0 {
         return None;
     }
-    let runner = (0..votes.len())
-        .filter(|&i| i.abs_diff(best_bin) >= RUNNER_GAP_BINS)
-        .map(smooth)
-        .max()
-        .unwrap_or(0);
-    Some((best_bin, best, runner))
+    let left_end = (best_bin + 1).saturating_sub(RUNNER_GAP_BINS);
+    let right_start = (best_bin + RUNNER_GAP_BINS).min(BINS);
+    let left = smooth[..left_end].iter().copied().max().unwrap_or(0);
+    let right = smooth[right_start..].iter().copied().max().unwrap_or(0);
+    Some((best_bin, best, left.max(right)))
 }
 
-/// One-to-one, order-preserving matches `(external, reference, residual)`: each external start
-/// (in order) takes the nearest still-unused reference start after the previous match, within
-/// the tolerance. No reference cue is ever counted twice, so scores stay within 0..=1.
-fn matches(ext: &[i64], reference: &[i64], model: Model, budget: &Budget) -> Vec<(i64, i64, f64)> {
-    let mut out = Vec::new();
-    let mut next = 0usize;
-    for &s in ext {
-        let p = model.ratio * s as f64 + model.offset_ms;
-        let lo = next + reference[next..].partition_point(|&r| (r as f64) < p - INLIER_TOL_MS);
-        let mut chosen: Option<(usize, f64)> = None;
-        for (j, &r) in reference.iter().enumerate().skip(lo) {
-            if !budget.spend() {
-                return out;
+struct PairScan<'a> {
+    ext: &'a [i64],
+    reference: &'a [i64],
+    clock: &'a [f64],
+    budget: &'a Budget,
+}
+
+impl PairScan<'_> {
+    /// One-to-one, order-preserving matches `(external, reference, residual)`.
+    /// Each external start takes the nearest still-unused reference start after
+    /// the previous match, within the tolerance. Returns the visits charged.
+    fn matches(&self, model: Model, out: &mut Vec<Pair>) -> usize {
+        let Self { ext, reference, clock, budget } = *self;
+        let before = budget.0.get();
+        out.clear();
+        let mut lo = 0usize;
+        for &s in ext {
+            let p = model.ratio * s as f64 + model.offset_ms;
+            // Every model used here has a positive ratio. A reference start skipped
+            // as too early remains too early for all subsequent external starts.
+            while clock.get(lo).is_some_and(|&r| r < p - INLIER_TOL_MS) {
+                lo += 1;
             }
-            let d = r as f64 - p;
-            if d > INLIER_TOL_MS {
+            if lo == clock.len() {
                 break;
             }
-            if chosen.is_none_or(|(_, best)| d.abs() < best.abs()) {
-                chosen = Some((j, d));
+            let end = (lo + budget.0.get() as usize).min(clock.len());
+            let mut visits = 0;
+            let (mut chosen, mut residual) = (lo, f64::INFINITY);
+            for &r in &clock[lo..end] {
+                let d = r - p;
+                let j = lo + visits;
+                visits += 1;
+                if d > INLIER_TOL_MS {
+                    break;
+                }
+                if d.abs() < residual.abs() {
+                    chosen = j;
+                    residual = d;
+                }
             }
-        }
-        if let Some((j, residual)) = chosen {
-            out.push((s, reference[j], residual));
-            next = j + 1;
-            if next >= reference.len() {
+            if !budget.spend_scan(visits) {
                 break;
             }
+            if residual.is_finite() {
+                out.push((s, reference[chosen], residual));
+                lo = chosen + 1;
+            }
         }
+        (before - budget.0.get()) as usize
     }
-    out
 }
 
 fn median(values: &mut [f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
-    values.sort_unstable_by(f64::total_cmp);
-    let mid = values.len() / 2;
-    if values.len() % 2 == 1 {
-        values[mid]
+    let len = values.len();
+    let (lower, middle, _) = values.select_nth_unstable_by(len / 2, f64::total_cmp);
+    if len % 2 == 1 {
+        *middle
     } else {
-        (values[mid - 1] + values[mid]) / 2.0
+        (lower.iter().copied().max_by(f64::total_cmp).expect("nonempty lower half") + *middle) / 2.0
     }
 }
 
 /// Least-squares `(ratio, offset)` over matched pairs, kept only near the candidate ratio and over
 /// a span long enough (ten minutes) for a slope to mean anything.
-fn refit(pairs: &[(i64, i64, f64)], candidate: f64) -> Option<Model> {
+fn refit(pairs: &[Pair], candidate: f64) -> Option<Model> {
     if pairs.len() < MIN_CUES {
         return None;
     }
@@ -467,6 +583,49 @@ fn refit(pairs: &[(i64, i64, f64)], candidate: f64) -> Option<Model> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vote_scan_matches_reference_bins_and_budget() {
+        let mut starts: Vec<_> = (0..800).map(|i| i * 40).collect();
+        starts.extend([60_000, 120_000, PACK_LIMIT - 80_000, PACK_LIMIT - 60_000]);
+        check_vote_scan(&starts);
+        starts.extend([1 << 43, 1 << 53, i64::MAX]);
+        check_vote_scan(&starts);
+    }
+
+    fn check_vote_scan(starts: &[i64]) {
+        let mut reference: Vec<_> = starts.to_vec();
+        reference.extend(starts.iter().map(|&r| r.saturating_add(60_000)));
+        reference.sort_unstable();
+        let packed = pack_reference(&reference);
+        let reference: Vec<_> = reference.into_iter().map(|r| r as f64).collect();
+        let ratios = RATIOS.map(|(num, den)| f64::from(num) / f64::from(den));
+        for ratio in ratios.into_iter().chain([1.0f64.next_down(), 1.0f64.next_up()]) {
+            let mut expected = vec![0; BINS];
+            let mut visits = 0;
+            let window = WINDOW_MS as f64;
+            for &s in starts {
+                let center = ratio * s as f64;
+                let lo = reference.partition_point(|&r| r < center - window);
+                for &r in &reference[lo..] {
+                    visits += 1;
+                    let d = r - center;
+                    if d > window {
+                        break;
+                    }
+                    let bin = ((d + window) / BIN_MS as f64).floor();
+                    if bin >= 0.0 {
+                        expected[(bin as usize).min(BINS - 1)] += 1;
+                    }
+                }
+            }
+            let budget = Budget::new();
+            let mut actual = vec![0; BINS];
+            vote(starts, &reference, packed.as_deref(), ratio, &mut actual, &budget);
+            assert_eq!(actual, expected, "ratio {ratio}");
+            assert_eq!(budget.0.get(), MAX_PAIR_VISITS - visits);
+        }
+    }
 
     /// Deterministic dialogue-like cue starts: gaps of 0.8–7 s from a fixed LCG, ~42 minutes.
     fn reference_cues(seed: u64, n: usize) -> Vec<i64> {
