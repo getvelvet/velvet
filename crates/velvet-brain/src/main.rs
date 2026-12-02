@@ -133,13 +133,13 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
             None,
         )?;
         // The startup receipt has already been written to stdout.
-        if let Err(error) = http::serve(listener, state).await {
+        if let Err(error) = http::serve_until(listener, state, http::shutdown_signal()).await {
             tracing::error!(%error, "brain stopped");
             return Ok(1);
         }
         return Ok(0);
     }
-    http::serve(listener, state).await.map(|()| 0)
+    http::serve_until(listener, state, http::shutdown_signal()).await.map(|()| 0)
 }
 
 #[cfg(unix)]

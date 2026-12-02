@@ -1,4 +1,7 @@
 mod admin;
+mod drain;
+#[cfg(test)]
+mod handoff_tests;
 pub(crate) use admin::{ADMIN_HEADER, SETUP_HEADER};
 
 use std::net::{IpAddr, SocketAddr};
@@ -166,11 +169,14 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
             get(subtitle_sync_status).layer(axum::middleware::map_response(no_store_async)),
         )
         .route("/api/v1/trailer/{kind}/{tmdb_id}", get(trailer))
-        .route("/api/v1/progress", post(progress))
+        .route("/api/v1/progress", post(crate::playhead::progress))
         .route("/api/v1/progress/batch", post(progress_batch))
         .route("/api/v1/history/remove", post(history_remove))
         .route("/api/v1/history/restore", post(history_restore))
         .route("/api/v1/devices/register", post(register_device))
+        .route("/api/v1/devices/{device_id}/audience", post(set_audience))
+        .merge(crate::plans::routes())
+        .merge(crate::watch::routes::control_routes())
         .merge(crate::pins::routes())
         .merge(admin::routes())
         .layer(compression())
@@ -189,10 +195,15 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         // Same-origin and cross-origin <img> loads never need CORS.
         .route("/api/v1/artwork/{variant}/{filename}", get(artwork))
         .route("/api/v1/subtitles/file/{filename}", get(subtitle_file))
+        // Watch Here media: no bearer (a native <video> cannot send one), the session
+        // capability instead; outside CORS and compression.
+        .merge(crate::watch::routes::media_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_trusted_host,
         ))
+        // Outside every check: a 401, 403 or 404 on a plan or Watch Here path is private too.
+        .layer(middleware::from_fn(private_route_headers))
         // Spans record the path only: query strings can carry one-time
         // WebSocket tickets and must never reach logs.
         .layer(
@@ -1053,6 +1064,26 @@ async fn subtitle_sync_status(
         .into_response()
 }
 
+/// Plans and Watch Here sessions carry capabilities, and even a refusal says whether one
+/// exists: every reply on those paths — a bearer `401`, a host `403`, a `404` — is never
+/// cached and sends no Referer onward.
+fn is_private_route(path: &str) -> bool {
+    ["/api/v1/plans", "/api/v1/watch"]
+        .iter()
+        .any(|prefix| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+}
+
+async fn private_route_headers(request: Request, next: Next) -> Response {
+    let private = is_private_route(request.uri().path());
+    let mut response = next.run(request).await;
+    if private {
+        let headers = response.headers_mut();
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+        headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+    }
+    response
+}
+
 async fn no_store_async(response: Response) -> Response {
     no_store(response)
 }
@@ -1404,6 +1435,15 @@ fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
     coded_error(status, code, err, Some(hint))
 }
 
+/// A resolved play, plus the server-owned source a later catch may read from.
+struct PlayOutcome {
+    body: serde_json::Value,
+    /// Set when the brain resolved the source itself.
+    source: Option<crate::playhead::ResolvedSource>,
+}
+
+/// Every play mints a `playback_id` and takes the household playhead lease for its
+/// unit (Wave 3B, `docs/HANDOFF.md`), whichever path resolved it.
 async fn play_stream(
     State(state): State<Arc<BrainState>>,
     access: Option<Extension<ClientAccess>>,
@@ -1411,6 +1451,40 @@ async fn play_stream(
     headers: HeaderMap,
     Json(request): Json<StreamPlayRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = crate::playhead::principal(&state, access.as_ref().map(|Extension(a)| a), &headers, peer_ip(connect.as_ref()));
+    let media_id = request.media_id.clone();
+    let season = request.season;
+    let episode = request
+        .episode
+        .or_else(|| request.unit.filter(|&u| u > 0).and_then(|u| u16::try_from(u).ok()));
+    let claimed = request.device_id.clone();
+    let outcome = play_stream_inner(state.clone(), access, connect, headers, request).await?;
+    let mut body = outcome.body;
+    let attempt_id = body.get("playback_id").and_then(|v| v.as_str()).map(str::to_owned);
+    let playback_id = crate::playhead::after_play(
+        &state,
+        &principal,
+        crate::playhead::PlayStarted {
+            media_id: media_id.as_deref(),
+            season,
+            episode,
+            claimed_device: claimed.as_deref(),
+            attempt_id,
+            source: outcome.source,
+        },
+    )
+    .await;
+    body["playback_id"] = json!(playback_id);
+    Ok(Json(body))
+}
+
+async fn play_stream_inner(
+    state: Arc<BrainState>,
+    access: Option<Extension<ClientAccess>>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    request: StreamPlayRequest,
+) -> Result<PlayOutcome, ApiError> {
     let peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
     if let (Some(ep), Some(u)) = (request.episode, request.unit)
         && u > 0
@@ -1442,12 +1516,22 @@ async fn play_stream(
             .resolve_playback(stream_id)
             .await
             .map_err(|err| playback_error(err.for_remote()))?;
-        return Ok(Json(json!({
-            "direct_url": playback.direct_url,
-            "filename": playback.filename,
-            "size_bytes": playback.size_bytes,
-            "headers": [],
-        })));
+        return Ok(PlayOutcome {
+            body: json!({
+                "direct_url": playback.direct_url,
+                "filename": playback.filename,
+                "size_bytes": playback.size_bytes,
+                "headers": [],
+            }),
+            source: Some(crate::playhead::ResolvedSource {
+                url: playback.direct_url.clone(),
+                headers: Vec::new(),
+                filename: playback.filename.clone(),
+                size_bytes: playback.size_bytes,
+                info_hash: None,
+                file_key: None,
+            }),
+        });
     }
     let explicit_provider = request.debrid_id.or(request.debrid_provider);
     let file_idx = request
@@ -1466,12 +1550,16 @@ async fn play_stream(
 
     let Some(info_hash) = info_hash.filter(|hash| !hash.trim().is_empty()) else {
         if let Some(direct_url) = direct_url {
-            return Ok(Json(json!({
-                "direct_url": direct_url,
-                "filename": candidate.as_ref().and_then(|candidate| candidate.filename.clone()),
-                "size_bytes": candidate.as_ref().map(|candidate| candidate.size_bytes),
-                "headers": [],
-            })));
+            // A client-supplied URL is never relayed or remuxed by the brain.
+            return Ok(PlayOutcome {
+                body: json!({
+                    "direct_url": direct_url,
+                    "filename": candidate.as_ref().and_then(|candidate| candidate.filename.clone()),
+                    "size_bytes": candidate.as_ref().map(|candidate| candidate.size_bytes),
+                    "headers": [],
+                }),
+                source: None,
+            });
         }
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -1602,7 +1690,7 @@ async fn play_stream(
             api_error(StatusCode::BAD_GATEWAY, err)
         }
     })?;
-    let playback_id = after_debrid_play(
+    let (file_key, playback_id) = after_debrid_play(
         &state,
         &info_hash,
         candidate.as_ref(),
@@ -1625,14 +1713,24 @@ async fn play_stream(
         playback_id.as_deref(),
         false,
     ));
-    Ok(Json(json!({
-        "direct_url": playback.direct_url,
-        "filename": playback.filename,
-        "size_bytes": playback.size_bytes,
-        "headers": playback.headers,
-        "playback_id": playback_id,
-        "lease_id": lease_id,
-    })))
+    Ok(PlayOutcome {
+        body: json!({
+            "direct_url": playback.direct_url,
+            "filename": playback.filename,
+            "size_bytes": playback.size_bytes,
+            "headers": playback.headers,
+            "playback_id": playback_id,
+            "lease_id": lease_id,
+        }),
+        source: Some(crate::playhead::ResolvedSource {
+            url: playback.direct_url.clone(),
+            headers: playback.headers.clone(),
+            filename: playback.filename.clone(),
+            size_bytes: playback.size_bytes,
+            info_hash: Some(info_hash.clone()),
+            file_key,
+        }),
+    })
 }
 
 /// `(season, episode)` handed to debrid file selection.
@@ -1693,7 +1791,7 @@ fn native_file_plan(
 /// Byte-truth bookkeeping after a successful debrid play (cache truth is
 /// updated inside the resolve flight): pick the canonical file key for the file actually served, register
 /// a playback attempt, remember the filename for subtitle lookups, and probe
-/// the container in the background. Returns the attempt id.
+/// the container in the background. Returns the file key and the attempt id.
 #[allow(clippy::too_many_arguments)]
 async fn after_debrid_play(
     state: &Arc<BrainState>,
@@ -1705,7 +1803,7 @@ async fn after_debrid_play(
     (season, episode): (Option<u16>, Option<u16>),
     device_id: Option<&str>,
     peer: Option<IpAddr>,
-) -> Option<String> {
+) -> (Option<i64>, Option<String>) {
     use crate::preflight::{file_key, normalized_basename};
     // A debrid may serve another file than the index asked for when an
     // episode match wins, so a series index only keys facts when the served
@@ -1721,10 +1819,13 @@ async fn after_debrid_play(
             Some(file_key(kind, None, season, episode)).filter(|k| *k != -1)
         }
         _ => Some(file_key(kind, file_idx, season, episode)),
-    }?;
+    };
+    let Some(key) = key else {
+        return (None, None);
+    };
     if kind != MediaKind::Movie && key == -1 {
         // A pack with neither an index nor episode coordinates: ambiguous.
-        return None;
+        return (None, None);
     }
     if let Some(name) = playback.filename.as_deref() {
         state.preflight.remember_filename(name, info_hash, key);
@@ -1748,8 +1849,8 @@ async fn after_debrid_play(
     let model = match device_id {
         Some(id) => state.db.get_device(id).await.ok().flatten().map(|profile| profile.model),
         None => None,
-    }?;
-    Some(state.preflight.register_attempt(info_hash, key, &model))
+    };
+    (Some(key), model.map(|model| state.preflight.register_attempt(info_hash, key, &model)))
 }
 
 #[derive(Deserialize)]
@@ -1902,67 +2003,6 @@ async fn trailer(
         .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))
 }
 
-#[derive(Deserialize)]
-struct ProgressUpdate {
-    #[serde(flatten)]
-    progress: WatchProgress,
-    #[serde(default)]
-    playback_stopped: bool,
-    #[serde(default)]
-    lease_id: Option<uuid::Uuid>,
-}
-
-async fn progress(
-    State(state): State<Arc<BrainState>>,
-    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
-    headers: HeaderMap,
-    Json(ProgressUpdate { progress, playback_stopped, lease_id }): Json<ProgressUpdate>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    if let Some(id) = lease_id {
-        if playback_stopped {
-            state.preflight.debrid_routes.release(id);
-        } else {
-            state.preflight.debrid_routes.renew(id);
-        }
-    } else {
-        let stopped = playback_stopped || progress.percent >= 100.0;
-        let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
-        let direct_peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
-        let origin = crate::debrid_play::RouteOrigin::from_peer(lan, direct_peer);
-        let viewer = crate::debrid_play::Viewer {
-            peer: direct_peer,
-            media_id: Some(&progress.media_id),
-            season: progress.season,
-            episode: progress.episode,
-        };
-        let cleared = state.preflight.debrid_routes.progress(origin, &viewer, stopped);
-        if stopped && !cleared && crate::parse_anilist_id(&progress.media_id).is_some()
-            && let Ok(ids) = state.db.native_work_ids_for_media(&[&progress.media_id]).await
-            && let Some(work) = ids.get(&progress.media_id)
-        {
-            // Print Pins can be registered under their internal work id.
-            let _ = state.preflight.debrid_routes.progress(
-                origin,
-                &crate::debrid_play::Viewer { media_id: Some(&format!("work:{work}")), ..viewer },
-                true,
-            );
-        }
-    }
-    let target = crate::series::progress_series_season(&progress);
-    state
-        .upsert_progress(progress)
-        .await
-        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
-    if let Some((tmdb_id, season)) = target
-        && !state.air_ledger_covers(tmdb_id, season)
-        && state.has_secret("tmdb")
-    {
-        tokio::spawn(async move {
-            crate::series::rebuild_air_ledger(&state, tmdb_id, season).await;
-        });
-    }
-    Ok(Json(json!({ "ok": true })))
-}
 
 /// Largest progress batch accepted in a single HTTP request.
 const MAX_PROGRESS_BATCH: usize = 5_000;
@@ -2001,6 +2041,8 @@ async fn progress_batch(
         }
     }
     let received = items.len();
+    // A batch (history import) never overwrites a unit whose fenced receipt is newer:
+    // the database checks that inside the batch's own write transaction.
     let upserted = state
         .db
         .upsert_watch_progress_batch(&items)
@@ -2211,34 +2253,40 @@ async fn remote_socket(socket: WebSocket, state: Arc<BrainState>, access: Client
         }
     });
 
-    while let Some(message) = receiver.next().await {
-        match message {
-            Ok(Message::Text(text)) => {
-                match serde_json::from_str::<RemoteEvent>(&text) {
-                    Ok(RemoteEvent::RegisterDevice { profile }) => {
-                        if state
-                            .register_device(profile, Some(connection_id), &access)
-                            .await
-                            .is_err()
-                        {
-                            tracing::warn!("could not register WebSocket device");
+    let mut ws_sever = state.hub.sever_rx();
+    tokio::select! {
+        _ = ws_sever.wait_for(|&cut| cut) => {}
+        _ = async {
+            while let Some(message) = receiver.next().await {
+                match message {
+                    Ok(Message::Text(text)) => {
+                        match serde_json::from_str::<RemoteEvent>(&text) {
+                            Ok(RemoteEvent::RegisterDevice { profile }) => {
+                                if state
+                                    .register_device(profile, Some(connection_id), &access)
+                                    .await
+                                    .is_err()
+                                {
+                                    tracing::warn!("could not register WebSocket device");
+                                }
+                            }
+                            // The hub accepts state only from the connection that registered the ID.
+                            Ok(event @ (RemoteEvent::DeviceState { .. } | RemoteEvent::DeviceList { .. } | RemoteEvent::PlaybackFailed { .. })) => {
+                                state.handle_remote_event(connection_id, event).await;
+                            }
+                            // Device-bound TV bearers may not drive other devices.
+                            Ok(event) if !matches!(access, ClientAccess::Enrolled(EnrolledRole::Tv(_))) => {
+                                state.handle_remote_event(connection_id, event).await;
+                            }
+                            _ => {}
                         }
                     }
-                    // The hub accepts state only from the connection that registered the ID.
-                    Ok(event @ (RemoteEvent::DeviceState { .. } | RemoteEvent::DeviceList { .. } | RemoteEvent::PlaybackFailed { .. })) => {
-                        state.handle_remote_event(connection_id, event).await;
-                    }
-                    // Device-bound TV bearers may not drive other devices.
-                    Ok(event) if !matches!(access, ClientAccess::Enrolled(EnrolledRole::Tv(_))) => {
-                        state.handle_remote_event(connection_id, event).await;
-                    }
-                    _ => {}
+                    Ok(Message::Close(_)) => break,
+                    Ok(_) => {}
+                    Err(_) => break,
                 }
             }
-            Ok(Message::Close(_)) => break,
-            Ok(_) => {}
-            Err(_) => break,
-        }
+        } => {}
     }
     state.hub.disconnect(connection_id);
     writer.abort();
@@ -2481,15 +2529,139 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
 }
 
 pub async fn serve(listener: tokio::net::TcpListener, state: Arc<BrainState>) -> Result<()> {
+    serve_until(listener, state, std::future::pending()).await
+}
+
+/// How long in-flight requests may finish once shutdown starts. Watch Here relays are
+/// cancelled first, but a stalled client connection must never hold the brain open.
+pub const SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::from_secs(4);
+/// Once connections are severed, how long their tasks get to notice and end.
+const SEVER_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Serve until `shutdown` resolves. Shutdown stops accepting and cancels every `/file`
+/// relay at once (header waits included) while the remux children are reaped alongside;
+/// in-flight requests then drain for at most [`SHUTDOWN_GRACE`]. Every connection still
+/// open after that — or after the server returned, like an upgraded WebSocket — is severed
+/// (its reads and writes fail, so its task ends), and the service-owned scratch is swept
+/// before this returns.
+pub async fn serve_until(
+    listener: tokio::net::TcpListener,
+    state: Arc<BrainState>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> Result<()> {
+    use axum::serve::ListenerExt;
+
     let addr = listener.local_addr()?;
     state.note_bound_addr(addr);
     let _advertisement = crate::mdns::advertise(&state.config, addr, state.brain_id());
-    axum::serve(
-        listener,
-        create_router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .await
-    .context("HTTP server failed")
+    // Probed once at boot: diagnostics only.
+    if let Some(version) = state.watch.probe().await {
+        tracing::info!(%version, "ffmpeg found for Watch Here remux");
+    }
+    state.watch.spawn_reaper();
+    // Tonight's audience decays at 4 AM even when nobody touches the TV: every screen hears.
+    let sweeper = state.hub.spawn_audience_sweeper();
+    let hub = state.hub.clone();
+    let watch = state.watch.clone();
+    let (sever, severing) = tokio::sync::watch::channel(false);
+    let begun = Arc::new(tokio::sync::Notify::new());
+    let reaping: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
+    let graceful = {
+        let watch = watch.clone();
+        let begun = begun.clone();
+        let reaping = reaping.clone();
+        async move {
+            shutdown.await;
+            // Relays end now; the listener stops as soon as this returns, so the children
+            // are reaped alongside the drain rather than ahead of it.
+            watch.cancel_relays();
+            let reaper = tokio::spawn({
+                let watch = watch.clone();
+                async move { watch.shutdown().await }
+            });
+            *reaping.lock().unwrap() = Some(reaper);
+            begun.notify_one();
+        }
+    };
+    let listener = drain::SeveringListener::new(listener, severing).tap_io(|_| {});
+    let server = std::future::IntoFuture::into_future(
+        axum::serve(listener, create_router(state).into_make_service_with_connect_info::<SocketAddr>())
+            .with_graceful_shutdown(graceful),
+    );
+    tokio::pin!(server);
+    let drained = async {
+        begun.notified().await;
+        tokio::time::sleep(SHUTDOWN_GRACE).await;
+    };
+    let served = tokio::select! {
+        served = &mut server => served.context("HTTP server failed"),
+        () = drained => {
+            tracing::warn!("in-flight requests did not finish within the shutdown grace; closing their connections");
+            sever.send_replace(true);
+            hub.sever_all();
+            match tokio::time::timeout(SEVER_GRACE, &mut server).await {
+                Ok(served) => served.context("HTTP server failed"),
+                Err(_) => {
+                    tracing::warn!("a connection outlived its severing; returning anyway");
+                    Ok(())
+                }
+            }
+        }
+    };
+    // Whatever is still connected (an upgraded WebSocket the drain never waits for) ends
+    // here: nothing outlives the server.
+    sever.send_replace(true);
+    hub.sever_all();
+    sweeper.abort();
+    let reaper = reaping.lock().unwrap().take();
+    if let Some(reaper) = reaper {
+        let _ = reaper.await;
+    }
+    watch.shutdown().await;
+    served
+}
+
+/// `SIGINT` / `SIGTERM`: stop accepting, finish in-flight requests, reap children.
+pub async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(_) => std::future::pending::<()>().await,
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = ctrl_c => {},
+        () = terminate => {},
+    }
+}
+
+/// `POST /api/v1/devices/{id}/audience`: Tonight's audience for a TV (decays when the TV
+/// sleeps or at 4 AM).
+async fn set_audience(
+    State(state): State<Arc<BrainState>>,
+    access: Option<Extension<ClientAccess>>,
+    AxumPath(device_id): AxumPath<String>,
+    Json(request): Json<velvet_proto::AudienceRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // A device-bound TV credential sets only its own room's audience.
+    if let Some(Extension(ClientAccess::Enrolled(EnrolledRole::Tv(own)))) = access.as_ref()
+        && *own != device_id
+    {
+        return Err(api_error(StatusCode::FORBIDDEN, "a TV credential can only act on its own room"));
+    }
+    let audience = crate::playhead::audience_or_everyone(Some(request.audience));
+    if !state.hub.set_audience(&device_id, audience.clone()) {
+        return Err(api_error(StatusCode::CONFLICT, "that TV is asleep"));
+    }
+    Ok(Json(json!({"ok": true, "audience": audience})))
 }
 
 #[cfg(test)]

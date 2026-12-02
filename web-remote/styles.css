@@ -539,12 +539,13 @@ button {
 }
 .key:active { transform: scale(0.96); box-shadow: 0 0 0 1px var(--accent) inset; }
 
-/* Without a reachable TV the controls read as unavailable but stay focusable. */
+/* Without a reachable TV the controls read as unavailable but stay focusable. The phone's own
+   player (.watch) never dims: it plays here whether or not the TV is awake. */
 .app[data-ready="false"] .dpad,
 .app[data-ready="false"] .cluster,
-.app[data-ready="false"] .transport,
-.app[data-ready="false"] .scrub,
-.app[data-ready="false"] .now-next { opacity: 0.58; }
+.app[data-ready="false"] #now-live .transport,
+.app[data-ready="false"] #now-live .scrub,
+.app[data-ready="false"] #now-live .now-next { opacity: 0.58; }
 .app[data-ready="false"] .dpad {
   box-shadow:
     0 0 0 1px var(--divider),
@@ -567,12 +568,31 @@ button {
   font-size: 14px;
   text-align: center;
   pointer-events: none;
-  z-index: 20;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 14px;
 }
+.toast:not(:popover-open) { display: none; }
 .toast:popover-open { animation: drop-in var(--glide) var(--ease-out); }
 @supports not selector(:popover-open) {
-  .toast:empty { display: none; }
+  .toast { display: flex; }
+  .toast[data-empty="true"] { display: none; }
 }
+.toast-text { min-width: 0; }
+.toast-action {
+  pointer-events: auto;
+  flex: none;
+  min-height: 44px;
+  margin: -12px -10px -12px 0;
+  padding: 0 12px;
+  border-radius: 999px;
+  color: var(--accent-text);
+  font-weight: 600;
+  transition: transform var(--press) var(--ease-out), background-color var(--press);
+}
+.toast-action[hidden] { display: none; }
+.toast-action:active { transform: scale(0.96); background: var(--surface); }
 @keyframes drop-in { from { opacity: 0; transform: translateY(-8px); } }
 
 /* ---------- Sheets ---------- */
@@ -2192,3 +2212,301 @@ button {
   .throw-card { animation: none !important; }
 }
 @keyframes fade-in { from { opacity: 0; } }
+
+/* ---------- Wave 3B: room bar, the catch and the bedside player ---------- */
+/* The room you're steering and who's watching tonight: a second header line, so the
+   landscape grid keeps its rows. */
+.top { flex-wrap: wrap; }
+.room-row { flex: 1 0 100%; display: flex; min-width: 0; }
+.room-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  max-width: 100%;
+  margin: 0 0 -6px -10px;
+  padding: 0 10px;
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  transition: transform var(--press) var(--ease-out), background-color var(--press), color var(--press);
+}
+.room-bar[hidden] { display: none; }
+.room-bar-text { display: inline-flex; gap: 6px; min-width: 0; white-space: nowrap; }
+.room-bar-room { overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.room-bar-audience { flex: none; }
+.room-bar[data-audience="guest"] .room-bar-audience,
+.room-bar[data-audience="viewer"] .room-bar-audience { color: var(--accent-text); }
+.room-bar-chevron { width: 16px; height: 16px; flex: none; }
+.room-bar:active { transform: scale(0.97); background: var(--surface); }
+
+/* Tonight's audience. */
+.audience-sheet { max-height: 88dvh; }
+.audience-list { display: flex; flex-direction: column; gap: 8px; }
+.audience-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 56px;
+  padding: 10px 14px 10px 16px;
+  border-radius: 14px;
+  border: 1px solid var(--divider);
+  background: var(--control);
+  text-align: left;
+  transition: transform var(--press) var(--ease-out), border-color var(--press);
+}
+.audience-option[aria-checked="true"] { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.audience-option:active { transform: scale(0.98); }
+.audience-option-copy { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 3px; }
+.audience-option-title { font: 500 15px/1.3 var(--font-body); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.audience-option-detail { font-size: 13px; line-height: 1.35; color: var(--muted); }
+.audience-check { width: 20px; height: 20px; flex: none; color: var(--accent); opacity: 0; transition: opacity var(--press); }
+.audience-option[aria-checked="true"] .audience-check { opacity: 1; }
+.audience-add { display: flex; gap: 8px; margin-top: 12px; }
+.audience-add input {
+  flex: 1;
+  min-width: 0;
+  height: 48px;
+  padding: 0 14px;
+  border-radius: 12px;
+  border: 1px solid var(--divider);
+  background: var(--canvas);
+  color: var(--text);
+  font: 16px/1 var(--font-body);
+}
+.audience-add input::placeholder { color: var(--muted); }
+.audience-add-button { min-height: 48px; }
+.audience-note { margin-top: 14px; color: var(--muted); font-size: 13px; line-height: 1.4; }
+
+/* The catch row adds one truthful line under its title. */
+.now-next-detail {
+  font-size: 12.5px;
+  line-height: 1.3;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.now-next:disabled { opacity: 0.58; }
+.now-next:disabled:active { transform: none; border-color: var(--divider); }
+
+/* While the phone is the screen, the card is the player and the D-pad steps aside. The picture
+   leads, so the poster accent steps down to a quiet champagne (it beats the inline retint) and
+   the card loses its glow. */
+.app[data-here="true"] .thumb-zone { display: none; }
+.app[data-here="true"] { --media-accent: rgba(216, 184, 120, 0.62) !important; }
+.app[data-here="true"] .now,
+.app[data-here="true"] .now[data-active="true"] { border-color: transparent; box-shadow: none; }
+.app[data-here="true"] #watch-scrub::-webkit-slider-runnable-track {
+  background: linear-gradient(to right, rgb(216 184 120 / 0.44) var(--fill), var(--control) var(--fill));
+}
+.app[data-here="true"] #watch-scrub::-webkit-slider-thumb { box-shadow: 0 0 0 3px rgb(216 184 120 / 0.16); }
+.app[data-here="true"] #watch-scrub::-moz-range-progress { background: rgb(216 184 120 / 0.44); }
+html.watch-rotated, body.watch-rotated { overflow: hidden; }
+.watch[hidden] { display: none; }
+.watch { padding: 0 0 12px; }
+.watch-stage {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  border-radius: 21px 21px 0 0;
+  background: #000;
+}
+.watch-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; background: #000; }
+.watch-video::cue {
+  color: #dcd6cc;
+  background: rgb(10 9 8 / 0.62);
+  font-family: var(--font-body);
+  line-height: 1.3;
+}
+.watch-hold {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  translate: -50% 0;
+  max-width: calc(100% - 32px);
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: rgb(10 9 8 / 0.72);
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+.watch-hold:empty { display: none; }
+.watch[data-state="handoff"] .watch-hold,
+.watch[data-state="opening"] .watch-hold { bottom: 50%; translate: -50% 50%; background: transparent; }
+
+/* The play disc is a champagne ring, never a solid disc or a poster glow. */
+.watch-disc {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  translate: -50% -50%;
+  width: 64px;
+  height: 64px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1.5px solid var(--accent);
+  background: rgb(10 9 8 / 0.42);
+  color: var(--accent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--glide) var(--ease-out), transform var(--press) var(--ease-out);
+}
+.watch-disc .icon { width: 26px; height: 26px; }
+.watch[data-state="paused"] .watch-disc { opacity: 1; pointer-events: auto; }
+.watch-disc:active { transform: scale(0.94); }
+.watch-upright {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  background: rgb(10 9 8 / 0.6);
+  color: var(--muted);
+}
+.watch-upright[hidden] { display: none; }
+/* The stage is turned, so its top and right edges sit on the screen's right and bottom (90°)
+   or left and top (270°) edges: pad from those insets. */
+.watch[data-rotate="90"] .watch-upright {
+  top: calc(env(safe-area-inset-right, 0px) + 10px);
+  right: calc(env(safe-area-inset-bottom, 0px) + 10px);
+}
+.watch[data-rotate="270"] .watch-upright {
+  top: calc(env(safe-area-inset-left, 0px) + 10px);
+  right: calc(env(safe-area-inset-top, 0px) + 10px);
+}
+.watch-fullscreen {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  background: rgb(10 9 8 / 0.6);
+  color: var(--muted);
+}
+.watch-fullscreen[hidden] { display: none; }
+.watch-stage:fullscreen { aspect-ratio: auto; width: 100%; height: 100%; border-radius: 0; }
+
+.watch-body { padding: 12px 12px 0; }
+.watch-truth {
+  margin-top: 3px;
+  font-size: 12.5px;
+  line-height: 1.3;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.watch-truth:empty { display: none; }
+.watch .scrub { margin-top: 10px; }
+.watch-transport { justify-content: center; gap: 22px; }
+.watch-transport .round-button { background: transparent; color: var(--muted); }
+.watch-transport .round-button:active { background: var(--control); color: var(--text); }
+.watch-ring {
+  width: 60px;
+  height: 60px;
+  border: 1.5px solid var(--accent);
+}
+.watch-transport .watch-ring { color: var(--accent); }
+.watch-ring .icon { width: 26px; height: 26px; }
+/* The disc and the ring are outlines at about 60% champagne; while the disc is up (paused),
+   the transport ring steps back so there is one play control in view. */
+.app[data-here="true"] .watch-disc,
+.app[data-here="true"] .watch-ring {
+  border-color: color-mix(in srgb, var(--accent) 62%, transparent);
+  color: color-mix(in srgb, var(--accent) 62%, transparent);
+}
+.app[data-here="true"] .watch[data-state="paused"] .watch-transport .watch-ring {
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: color-mix(in srgb, var(--accent) 44%, transparent);
+}
+.watch button:disabled { opacity: 0.45; }
+.watch button:disabled:active { transform: none; filter: none; }
+.watch-chips { display: flex; justify-content: space-between; gap: 4px; margin-top: 8px; }
+.watch-chips .chip-button { max-width: none; }
+.watch-chips .chip-button[aria-disabled="true"] { opacity: 0.5; }
+.watch-chips .chip-value { color: var(--muted); }
+.watch-actions { display: flex; flex-direction: column; gap: 4px; margin-top: 2px; }
+.watch-send .icon:first-child { color: var(--accent); }
+.watch-open-row { display: flex; align-items: center; gap: 4px; }
+.watch-open {
+  flex: 1;
+  min-width: 0;
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 14px;
+  border-radius: 14px;
+  color: var(--muted);
+  font-size: 14px;
+  text-align: left;
+  transition: transform var(--press) var(--ease-out), background-color var(--press);
+}
+.watch-open .icon { width: 18px; height: 18px; flex: none; }
+.watch-open span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.watch-open:active { transform: scale(0.98); background: var(--control); }
+.watch-open-more[hidden] { display: none; }
+
+/* Rotate: the stage turns 90° and fills the phone, for watching on your side. */
+.watch[data-rotate="90"] .watch-stage,
+.watch[data-rotate="270"] .watch-stage {
+  position: fixed;
+  z-index: 30;
+  top: 50%;
+  left: 50%;
+  width: 100dvh;
+  height: 100vw;
+  aspect-ratio: auto;
+  border-radius: 0;
+  translate: -50% -50%;
+  rotate: 90deg;
+}
+.watch[data-rotate="270"] .watch-stage { rotate: -90deg; }
+.app[data-here="true"]:has(.watch[data-rotate="90"]),
+.app[data-here="true"]:has(.watch[data-rotate="270"]) { overflow: hidden; }
+
+/* Open with… */
+.player-sheet { max-height: 70dvh; }
+.player-list { display: flex; flex-direction: column; gap: 8px; }
+.player-option {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 52px;
+  padding: 0 16px;
+  border-radius: 14px;
+  border: 1px solid var(--divider);
+  background: var(--control);
+  color: var(--text);
+  font-size: 15px;
+  text-align: left;
+  transition: transform var(--press) var(--ease-out);
+}
+.player-option .icon { width: 18px; height: 18px; color: var(--muted); flex: none; }
+.player-option-name { flex: 1; }
+.player-option .player-option-check { color: var(--accent); }
+.player-option:active { transform: scale(0.98); }
+
+/* On a computer or tablet the stage expands (a 16:9 picture as wide as the window leaves room
+   for everything under it: the title, scrub, transport, chips and Send row, ~560px, so the
+   whole player fits a 1280×800 screen without scrolling); on a phone the app stays at most
+   460px wide. */
+@media (min-width: 768px) {
+  .app[data-here="true"] { max-width: clamp(460px, calc((100dvh - 560px) * 16 / 9 + 34px), 1040px); }
+  .app[data-here="true"] .watch-body { max-width: 560px; margin: 0 auto; }
+}
+
+@media (orientation: landscape) and (max-height: 520px) {
+  .app[data-here="true"] .now { grid-column: 1 / -1; }
+  .app[data-here="true"] .watch:not([data-rotate="90"]):not([data-rotate="270"]) .watch-stage { max-height: 70dvh; aspect-ratio: auto; height: 70dvh; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .room-bar:active, .audience-option:active, .watch-disc:active, .watch-open:active,
+  .player-option:active, .toast-action:active { transform: none; }
+}

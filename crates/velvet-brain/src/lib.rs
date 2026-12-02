@@ -9,6 +9,8 @@ mod debrid_play;
 mod embed;
 pub(crate) mod episode_map;
 mod pins;
+pub(crate) mod plans;
+pub(crate) mod playhead;
 mod segments;
 pub mod http;
 mod identity;
@@ -26,6 +28,7 @@ mod throw;
 mod tickets;
 pub mod tonight;
 pub mod trailer;
+pub mod watch;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -124,6 +127,9 @@ pub struct BrainState {
     pub preflight: Arc<preflight::PreflightService>,
     /// Cue-Clock subtitle auto-sync leases, LAN stream memory and cue indexes.
     pub subsync: Arc<subsync::SubSyncService>,
+    /// Watch Here sessions, server-owned sources and the remux supervisor
+    /// (Wave 3B, `docs/HANDOFF.md`).
+    pub watch: Arc<watch::WatchService>,
     /// Wave 3A: which (TV, film) pairs last resolved to a verified cached
     /// 2160p print ("4K ready" on Tonight reason lines and walls).
     pub prints: connections::PrintLedger,
@@ -327,6 +333,7 @@ impl BrainState {
             .clone()
             .unwrap_or_else(|| infer_lan_url(&config.bind_addr));
         let remote_root = std::fs::canonicalize(&config.web_remote_dir).ok();
+        let watch = Arc::new(watch::WatchService::new(&config.data_dir)?);
         Ok(Self {
             config,
             secrets: RwLock::new(secrets),
@@ -372,6 +379,7 @@ impl BrainState {
             addon_probes: Mutex::new(VecDeque::new()),
             preflight: Arc::new(preflight::PreflightService::new()?),
             subsync: Arc::new(subsync::SubSyncService::new()),
+            watch,
         })
     }
 
@@ -381,6 +389,7 @@ impl BrainState {
         self.preflight = Arc::new(preflight::PreflightService::with_prober(
             preflight::Prober::for_local_testing(),
         ));
+        self.watch.set_allow_private(true);
         self
     }
 

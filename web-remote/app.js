@@ -37,6 +37,60 @@
   let preferredDeviceId = readPreference("velvet.device");
   let selectedId = preferredDeviceId;
 
+  /** Watch here: the phone's own playback of a caught title (see "Watch here" below). */
+  const watchVideo = $("watch-video");
+  const watch = {
+    session: null, // WatchSession from the brain once committed
+    opening: null, // { title, subtitle, art } while the catch is being set up
+    lane: null, // { kind: "direct" | "native" | "mse" | "handoff", src, mime }
+    feeder: null,
+    pendingSeek: null, // media time to seek to once metadata loads
+    claimed: false,
+    claiming: false,
+    seq: 0,
+    reportTimer: 0,
+    reportChain: Promise.resolve(),
+    skipPauseReport: false,
+    hold: "",
+    holdTimer: 0,
+    sleep: { step: "off", until: 0, bookmark: null, timer: 0 },
+    resumeAt: null,
+    rotate: 0,
+    subId: -1,
+    sending: false,
+    busy: false,
+    wakeLock: null,
+    scrubbing: false,
+    catchPlan: null, // { key, at, failed?, preview, ... } for the truth line
+    planning: null,
+    pausedAt: 0, // when the phone last paused, so an idled-out event session resumes first
+    audience: null, // the audience this phone inherited (`velvet.audience`), kept past 4 AM
+  };
+
+  const CATCH_REWIND_SECS = 5; // mirrors velvet-brain plans::CATCH_REWIND_SECS
+  const SEND_REWIND_SECS = 5;
+  const UNDO_TOAST_MS = 6000;
+  const WATCH_REPORT_MS = 10000;
+  const WATCH_FORWARD_SECS = 30;
+  const WATCH_BEHIND_SECS = 30;
+  const CATCH_PLAN_RETRY_MS = 30000;
+  const WATCHED_PERCENT = 90; // mirrors the TV's WATCHED_PERCENT_TV
+  const SLEEP_STEPS = ["off", 15, 30, 45, "episode"];
+  const ROTATE_STEPS = [0, 90, 270];
+  const MAX_VIEWERS = 8;
+  const GUEST_DETAIL = "Nothing tonight is saved to history. Ends when the TV sleeps.";
+  /** Players that take a stream URL; `platforms: null` runs everywhere. */
+  const PLAYERS = [
+    { id: "infuse", name: "Infuse", platforms: ["ios", "macos"] },
+    { id: "vlc", name: "VLC", platforms: null },
+    { id: "iina", name: "IINA", platforms: ["macos"] },
+  ];
+  /** What this screen is, for copy ("this phone") and the players it can open. */
+  const hereScreen = { platform: platformOf(), form: formFactorOf() };
+  // The audience a catch handed this phone outlives the page, like the session's own.
+  watch.audience = readStoredAudience();
+  let audienceRendered = ""; // the audience sheet's last render key
+
   /* ---------- Small helpers ---------- */
 
   function readPreference(key) {
@@ -123,20 +177,44 @@
   }
 
   let toastTimer = 0;
-  function toast(message) {
+  let toastActionHandler = null;
+  /** A short status line; `action` adds one button (Undo) for the toast's lifetime. */
+  function toast(message, { action = "", onAction = null, ms = 2400 } = {}) {
     const node = $("toast");
-    node.textContent = message;
+    const text = $("toast-text") || node;
+    const button = $("toast-action");
+    text.textContent = message;
+    node.dataset.empty = "false";
+    toastActionHandler = action && typeof onAction === "function" ? onAction : null;
+    if (button) {
+      button.textContent = toastActionHandler ? action : "";
+      button.hidden = !toastActionHandler;
+    }
     // A popover sits in the top layer, so it stays visible above an open sheet.
     if (node.showPopover) {
       if (node.matches(":popover-open")) node.hidePopover();
       node.showPopover();
     }
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      if (node.hidePopover && node.matches(":popover-open")) node.hidePopover();
-      else node.textContent = "";
-    }, 2400);
+    toastTimer = setTimeout(hideToast, ms);
   }
+
+  function hideToast() {
+    const node = $("toast");
+    clearTimeout(toastTimer);
+    toastActionHandler = null;
+    const button = $("toast-action");
+    if (button) button.hidden = true;
+    if (node.hidePopover && node.matches(":popover-open")) node.hidePopover();
+    node.dataset.empty = "true";
+    ($("toast-text") || node).textContent = "";
+  }
+
+  $("toast-action")?.addEventListener("click", () => {
+    const handler = toastActionHandler;
+    hideToast();
+    if (handler) handler();
+  });
 
   /** Brain artwork paths are relative to the brain, which is this page's origin. */
   function artworkUrl(path) {
@@ -342,6 +420,7 @@
       err.code = typeof data?.code === "string" ? data.code : null;
       err.hint = typeof data?.hint === "string" && data.hint.trim() ? data.hint.trim() : null;
       err.detail = detail;
+      err.body = data;
       err.codedMessage = monthlyLimit ? detail : null;
       throw err;
     }
@@ -597,6 +676,10 @@
 
   function handleEvent(event) {
     if (!event || typeof event !== "object") return;
+    if (event.type === "playhead_moved") {
+      onPlayheadMoved(event);
+      return;
+    }
     if (event.type === "playback_failed" && event.device_id === activeDevice()?.id) {
       const message = codedPlaybackMessage(event);
       if (message) toast(message);
@@ -611,6 +694,8 @@
         name: entry.name || "TV",
         model: entry.model || "",
         online: entry.online === true,
+        // The brain decays a TV's audience at 4 AM and when it sleeps.
+        audience: normalizeAudience(entry.audience),
         ...(typeof entry.screen === "string" ? { screen: entry.screen } : {}),
         ...(entry.online === true ? nowPlayingChanges(entry.device_id, entry.now_playing) : { nowPlaying: null }),
       });
@@ -711,8 +796,12 @@
     render();
   }
 
-  /** Arrow keys move within a radio group, as the ARIA pattern expects. */
-  function radioKeys(container) {
+  /**
+   * Arrow keys move within a radio group, as the ARIA pattern expects. With `select: false`
+   * they only move focus (a roving tabindex), and Enter, Space or a click chooses: for groups
+   * where choosing sends something to the TV.
+   */
+  function radioKeys(container, { select = true } = {}) {
     container.addEventListener("keydown", (event) => {
       const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
       if (!step) return;
@@ -721,8 +810,9 @@
       if (index < 0) return;
       event.preventDefault();
       const next = radios[(index + step + radios.length) % radios.length];
+      if (!select) for (const radio of radios) radio.tabIndex = radio === next ? 0 : -1;
       next.focus();
-      next.click();
+      if (select) next.click();
     });
   }
   radioKeys($("devices"));
@@ -1077,11 +1167,22 @@
 
   function renderNowPlaying() {
     const device = activeDevice();
+    if (watchActive()) {
+      $("now").dataset.active = "true";
+      $("now-live").hidden = true;
+      $("now-idle").hidden = true;
+      $("watch").hidden = false;
+      renderWatch();
+      return;
+    }
+    $("watch").hidden = true;
+    app.dataset.here = "false";
     const playing = device?.online ? device.nowPlaying : null;
     $("now").dataset.active = String(Boolean(playing));
     $("now-live").hidden = !playing;
     $("now-idle").hidden = Boolean(playing);
     renderContextualAction(playing);
+    renderCatchRow(device, playing);
 
     if (!playing) {
       scrubbing = false;
@@ -1137,6 +1238,7 @@
     const linkNode = $("link-state");
     if (linkNode.dataset.state) setLinkState(linkNode.dataset.state);
     renderDevices();
+    renderRoomBar();
     renderNowPlaying();
     refreshTvLabels();
     // A TV joining or leaving moves step 3 of the setup strip.
@@ -1326,12 +1428,23 @@
   // Desktop: the keyboard drives the TV whenever nothing else wants the keys.
   document.addEventListener("keydown", (event) => {
     if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+    // Watching on your side, Escape turns the picture upright; it never reaches the TV.
+    if (event.key === "Escape" && watch.rotate !== 0 && watchActive()) {
+      event.preventDefault();
+      setRotation(0);
+      return;
+    }
     if (document.querySelector("dialog[open]")) return;
+    const focused = typeof Element !== "undefined" && event.target instanceof Element ? event.target : document.body;
+    if (focused?.closest?.('input, textarea, select, [role="radiogroup"]')) return;
+    if ((event.key === "Enter" || event.key === " ") && focused?.closest?.("button, a")) return;
+    // Watching here, the keys are this screen's player: nothing reaches the TV.
+    if (watchActive()) {
+      watchKey(event);
+      return;
+    }
     // Browse is for the phone only: keys scroll the page instead of driving the TV.
     if (app.dataset.mode === "browse") return;
-    const focused = event.target instanceof Element ? event.target : document.body;
-    if (focused.closest('input, textarea, select, [role="radiogroup"]')) return;
-    if ((event.key === "Enter" || event.key === " ") && focused.closest("button, a")) return;
     if (event.key === "/") {
       event.preventDefault();
       openSearch();
@@ -1346,6 +1459,28 @@
     event.preventDefault();
     sendDpad(action, event.repeat);
   });
+
+  /**
+   * A key while watching on this screen: Space or K plays and pauses, ← and → skip 15 s, F
+   * goes full screen where it can. Escape only ever turns the picture upright (above) and is
+   * otherwise left to the browser. The TV's keys (↑ ↓ Enter Backspace H T) do nothing here.
+   */
+  function watchKey(event) {
+    const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+    const local = {
+      " ": () => togglePlay(),
+      k: () => togglePlay(),
+      ArrowLeft: () => seekBy(-15),
+      ArrowRight: () => seekBy(15),
+      f: () => { if (fullscreenSupported()) toggleFullscreen(); },
+    }[key];
+    if (local) {
+      event.preventDefault();
+      local();
+      return;
+    }
+    if (["ArrowUp", "ArrowDown", "Enter", "Backspace", "h", "t"].includes(key)) event.preventDefault();
+  }
 
   /* ---------- Sheets ---------- */
 
@@ -6456,6 +6591,1571 @@
     applyLocationIntent({ fromHashChange: true });
   });
 
+  /* ---------- Watch here: the catch, the bedside player and tonight's audience ---------- */
+
+  /* Pure helpers (exported to the tests). */
+
+  function normalizeAudience(raw) {
+    if (!raw || typeof raw !== "object") return { kind: "everyone" };
+    if (raw.kind === "guest") return { kind: "guest" };
+    if (raw.kind === "viewer" && typeof raw.name === "string") {
+      const name = raw.name.trim().replace(/\s+/g, " ").slice(0, 32);
+      if (name) return { kind: "viewer", name };
+    }
+    return { kind: "everyone" };
+  }
+
+  function audienceLabel(raw) {
+    const audience = normalizeAudience(raw);
+    if (audience.kind === "guest") return "Guest night";
+    return audience.kind === "viewer" ? audience.name : "Everyone";
+  }
+
+  /** Mirrors velvet_proto::Audience::viewer_id ("guest" saves nothing). */
+  function viewerIdFor(raw) {
+    const audience = normalizeAudience(raw);
+    if (audience.kind === "guest") return "guest";
+    return audience.kind === "viewer" ? `viewer:${audience.name.toLowerCase()}` : "household";
+  }
+
+  function sameAudience(a, b) {
+    return viewerIdFor(a) === viewerIdFor(b);
+  }
+
+  function audienceOptions(viewers, current) {
+    const names = Array.isArray(viewers) ? [...viewers] : [];
+    const now = normalizeAudience(current);
+    if (now.kind === "viewer" && !names.some((n) => n.toLowerCase() === now.name.toLowerCase())) names.unshift(now.name);
+    return [
+      { kind: "everyone" },
+      ...names.slice(0, MAX_VIEWERS).map((name) => ({ kind: "viewer", name })),
+      { kind: "guest" },
+    ];
+  }
+
+  function audienceDetail(option) {
+    return normalizeAudience(option).kind === "guest" ? GUEST_DETAIL : "";
+  }
+
+  function kindFor(mediaId, season) {
+    const prefix = String(mediaId || "").split(":")[0].toLowerCase();
+    if (prefix === "movie") return "movie";
+    if (["anime", "kitsu", "anilist", "mal", "anidb"].includes(prefix)) return "anime";
+    if (prefix === "series" || Number.isInteger(season)) return "series";
+    return "movie";
+  }
+
+  /** The `Continue on this phone` row for a TV, or null when there is nothing to catch. */
+  function catchRowFor(device, plan) {
+    const playing = device?.online ? device.nowPlaying : null;
+    if (!playing || !playing.media_id) return null;
+    if (plan?.failed || plan?.preview?.lane === "unavailable") return null;
+    const startSecs = Math.max(0, (Number(playing.position_secs) || 0) - CATCH_REWIND_SECS);
+    return {
+      title: `Watch here · ${clock(startSecs)}`,
+      truth: plan?.preview?.truth || "Checking what plays here…",
+      startSecs,
+    };
+  }
+
+  /** "ios" | "macos" | "android" | "windows" | "linux" | "other", from what the browser says. */
+  function platformOf(nav = globalThis.navigator) {
+    const ua = String(nav?.userAgent || "");
+    const touch = Number(nav?.maxTouchPoints) > 1;
+    if (/iPhone|iPod|iPad/.test(ua) || (/Macintosh/.test(ua) && touch)) return "ios";
+    if (/Android/.test(ua)) return "android";
+    if (/Macintosh|Mac OS X/.test(ua)) return "macos";
+    if (/Windows/.test(ua)) return "windows";
+    if (/Linux|CrOS|X11/.test(ua)) return "linux";
+    return "other";
+  }
+
+  /** "phone" | "tablet" | "computer". A browser that says nothing is taken for a phone. */
+  function formFactorOf(nav = globalThis.navigator) {
+    const ua = String(nav?.userAgent || "");
+    if (!ua) return "phone";
+    if (nav?.userAgentData?.mobile === true) return "phone";
+    if (/iPhone|iPod|Mobi|Android.+Mobile/.test(ua)) return "phone";
+    if (/iPad|Android|Tablet/.test(ua) || (/Macintosh/.test(ua) && Number(nav?.maxTouchPoints) > 1)) return "tablet";
+    return "computer";
+  }
+
+  function hereNoun(form) {
+    return form === "computer" ? "this computer" : form === "tablet" ? "this device" : "this phone";
+  }
+
+  /** Infuse on iOS and macOS, IINA on macOS, VLC everywhere. */
+  function playersFor(platform) {
+    return PLAYERS.filter((p) => !p.platforms || p.platforms.includes(platform));
+  }
+
+  function openLabel(players, rememberedId) {
+    const remembered = players.find((p) => p.id === rememberedId);
+    if (remembered) return `Open in ${remembered.name}`;
+    return players.length ? `Open in ${players.map((p) => p.name).join(" / ")}` : "Open in another app";
+  }
+
+  function isMovieSession(session) {
+    return Boolean(session) && kindFor(session.media_id, session.season) === "movie";
+  }
+
+  /** Why the Night mix chip is off: the direct lane plays the file as is. */
+  function nightMixNote(session) {
+    return session?.lane === "direct" ? "Night mix isn’t available in direct playback" : "Night mix isn’t available for this print";
+  }
+
+  /** The brain's reaper runs every few seconds: resume this long before idle teardown can. */
+  const RESUME_MARGIN_SECS = 15;
+
+  /**
+   * An event session idles out after `idle_secs` unwatched; playing again restarts it first.
+   * Answered with a margin, so a play just before the teardown never races the reaper (a
+   * segment that is gone anyway sends the player through `/resume` too).
+   */
+  function needsResume(session, pausedAt, now) {
+    if (!session || session.lane !== "remux" || session.playlist !== "event" || !(pausedAt > 0)) return false;
+    const idle = Number(session.idle_secs) || 60;
+    return now - pausedAt >= Math.max(0, idle - RESUME_MARGIN_SECS) * 1000;
+  }
+
+  /** What the audience sheet shows; it is rebuilt only when this changes. */
+  function audienceRenderKey(device, viewers, current) {
+    return JSON.stringify([device?.id || "", device?.name || "", [...(viewers || [])].sort(), viewerIdFor(current)]);
+  }
+
+  function readStoredAudience() {
+    try {
+      const raw = readPreference("velvet.audience");
+      return raw ? normalizeAudience(JSON.parse(raw)) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function sendBackStart(position) {
+    return Math.max(0, (Number(position) || 0) - SEND_REWIND_SECS);
+  }
+
+  function rotateNext(degrees) {
+    const index = ROTATE_STEPS.indexOf(degrees);
+    return ROTATE_STEPS[(index + 1) % ROTATE_STEPS.length];
+  }
+
+  function rotateLabel(degrees) {
+    return degrees === 90 ? "Right" : degrees === 270 ? "Left" : "Off";
+  }
+
+  function sleepNext(step) {
+    const index = SLEEP_STEPS.indexOf(step);
+    return SLEEP_STEPS[(index + 1) % SLEEP_STEPS.length];
+  }
+
+  function sleepChipValue(sleep, now, movie = false) {
+    if (!sleep || sleep.step === "off") return "Off";
+    if (sleep.step === "episode") return movie ? "End of film" : "End of episode";
+    const left = Math.max(0, sleep.until - now);
+    return `${Math.max(1, Math.ceil(left / 60000))} min`;
+  }
+
+  function sleepDue(sleep, now, ended = false) {
+    if (!sleep || sleep.step === "off") return false;
+    if (sleep.step === "episode") return Boolean(ended);
+    return now >= sleep.until;
+  }
+
+  /** A fenced progress report for the phone's lease (`/api/v1/progress`). */
+  function progressBody(session, { position, duration, seq, audience, bookmark = null }) {
+    const pos = Math.max(0, Number(position) || 0);
+    const dur = Number(duration) > 0 ? Number(duration) : Number(session.duration_secs) > 0 ? Number(session.duration_secs) : null;
+    const percent = dur ? Math.min(100, Math.max(0, (pos / dur) * 100)) : 0;
+    const timed = bookmark !== null && Number.isFinite(bookmark);
+    const body = {
+      media_id: session.media_id,
+      kind: kindFor(session.media_id, session.season),
+      title: session.title || "",
+      season: Number.isInteger(session.season) ? session.season : null,
+      episode: Number.isInteger(session.episode) ? session.episode : null,
+      position_secs: pos,
+      duration_secs: dur,
+      percent,
+      // A sleep timer never marks anything watched.
+      watched: !timed && percent >= WATCHED_PERCENT,
+      last_played: new Date().toISOString(),
+      playback_id: session.playback_id,
+      event_seq: seq,
+      viewer_id: viewerIdFor(audience ?? session.audience),
+    };
+    if (timed) body.timer_bookmark_secs = Math.max(0, bookmark);
+    return body;
+  }
+
+  function mseSupports(mime) {
+    try {
+      return typeof globalThis.MediaSource?.isTypeSupported === "function" && globalThis.MediaSource.isTypeSupported(mime);
+    } catch {
+      return false;
+    }
+  }
+
+  /** What this browser can decode, for the brain's lane planner. */
+  function screenCaps(video = watchVideo) {
+    const can = (type) => {
+      try {
+        return typeof video?.canPlayType === "function" && video.canPlayType(type) !== "";
+      } catch {
+        return false;
+      }
+    };
+    const either = (type) => can(type) || mseSupports(type);
+    const audio = [];
+    if (either('audio/mp4; codecs="ac-3"')) audio.push("ac3");
+    if (either('audio/mp4; codecs="ec-3"')) audio.push("eac3");
+    if (either('audio/mp4; codecs="opus"')) audio.push("opus");
+    if (either('audio/mp4; codecs="flac"')) audio.push("flac");
+    if (can("audio/mpeg")) audio.push("mp3");
+    const nativeHls = can("application/vnd.apple.mpegurl");
+    const mse = mseSupports('video/mp4; codecs="avc1.640028,mp4a.40.2"');
+    const containers = [];
+    if (can("video/mp4")) containers.push("mp4");
+    if (can("video/webm")) containers.push("webm");
+    if (nativeHls || mse) containers.push("hls_fmp4");
+    const caps = {
+      device_class: "browser",
+      native_hls: nativeHls,
+      mse,
+      hevc: either('video/mp4; codecs="hvc1.1.6.L120.90"'),
+      av1: either('video/mp4; codecs="av01.0.08M.08"'),
+      hdr_display: window.matchMedia?.("(dynamic-range: high)")?.matches === true,
+      audio_decode: audio,
+      containers,
+    };
+    const screenInfo = globalThis.screen;
+    const shortSide = screenInfo ? Math.min(screenInfo.width || 0, screenInfo.height || 0) * (globalThis.devicePixelRatio || 1) : 0;
+    if (shortSide > 0) caps.max_height = Math.min(4320, Math.round(shortSide));
+    return caps;
+  }
+
+  /** How this screen plays a session: the file itself, native HLS, the MSE feeder, or another app. */
+  function watchLaneFor(session, caps, supports = mseSupports) {
+    if (!session?.url) return { kind: "handoff" };
+    if (session.lane === "direct") return { kind: "direct", src: session.url };
+    if (session.lane === "remux") {
+      if (caps.native_hls) return { kind: "native", src: session.url };
+      if (caps.mse && session.mime && supports(session.mime)) return { kind: "mse", src: session.url, mime: session.mime };
+    }
+    return { kind: "handoff" };
+  }
+
+  /** A media playlist: init segment, segments on the media timeline, and whether it is complete. */
+  function parseMediaPlaylist(text, baseUrl) {
+    let init = null;
+    let sequence = 0;
+    let ended = false;
+    let duration = null;
+    let start = 0;
+    const segments = [];
+    for (const raw of String(text || "").split(/\r?\n/)) {
+      const line = raw.trim();
+      if (!line) continue;
+      if (line.startsWith("#EXT-X-MAP:")) {
+        const uri = /URI="([^"]+)"/.exec(line);
+        if (uri) init = new URL(uri[1], baseUrl).href;
+      } else if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
+        sequence = Number.parseInt(line.slice(22), 10) || 0;
+      } else if (line.startsWith("#EXTINF:")) {
+        duration = Number.parseFloat(line.slice(8));
+      } else if (line === "#EXT-X-ENDLIST") {
+        ended = true;
+      } else if (!line.startsWith("#")) {
+        const length = Number.isFinite(duration) && duration > 0 ? duration : 0;
+        segments.push({ url: new URL(line, baseUrl).href, start, duration: length, sn: sequence + segments.length });
+        start += length;
+        duration = null;
+      }
+    }
+    return { init, segments, ended, total: start };
+  }
+
+  /** Index of the segment that holds media time `t` (binary search). */
+  function segmentIndexAt(segments, t) {
+    let lo = 0;
+    let hi = segments.length - 1;
+    let found = 0;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (segments[mid].start <= t + 0.01) {
+        found = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return found;
+  }
+
+  function playerIdFor(template) {
+    const scheme = String(template || "").split(":")[0].toLowerCase();
+    return PLAYERS.find((p) => scheme.startsWith(p.id))?.id || null;
+  }
+
+  function playerHref(template, absoluteUrl) {
+    return String(template).replace("{url}", encodeURIComponent(absoluteUrl));
+  }
+
+  function idempotencyKey() {
+    try {
+      if (typeof globalThis.crypto?.randomUUID === "function") return globalThis.crypto.randomUUID();
+    } catch { /* fall through */ }
+    return `k-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+  }
+
+  /* A zero-dependency fMP4 feeder: HLS media playlist → MediaSource, ~30 s ahead. */
+
+  function createFeeder(video, { src, mime, vod, startAt, onFatal, onGone }) {
+    const mediaSource = new globalThis.MediaSource();
+    const objectUrl = URL.createObjectURL(mediaSource);
+    const playlistUrl = new URL(src, location.href).href;
+    let buffer = null;
+    let playlist = null;
+    let next = -1;
+    let initUrl = null;
+    let busy = false;
+    let stopped = false;
+    let controller = null;
+    let inflight = -1;
+    let timer = 0;
+    let pollAt = 0;
+    let failures = 0;
+    let durationSet = false;
+
+    const ranges = () => (buffer ? buffer.buffered : video.buffered);
+    function isBuffered(t) {
+      const r = ranges();
+      for (let i = 0; i < r.length; i++) if (r.start(i) <= t && t < r.end(i)) return true;
+      return false;
+    }
+    function bufferedAhead() {
+      const t = video.currentTime;
+      const r = ranges();
+      for (let i = 0; i < r.length; i++) if (r.start(i) <= t + 0.3 && r.end(i) > t) return r.end(i) - t;
+      return 0;
+    }
+    function update(run) {
+      return new Promise((resolve, reject) => {
+        const cleanup = () => {
+          buffer.removeEventListener("updateend", onEnd);
+          buffer.removeEventListener("error", onError);
+        };
+        const onEnd = () => { cleanup(); resolve(); };
+        const onError = () => { cleanup(); reject(new Error("append failed")); };
+        buffer.addEventListener("updateend", onEnd);
+        buffer.addEventListener("error", onError);
+        try {
+          run();
+        } catch (err) {
+          cleanup();
+          reject(err);
+        }
+      });
+    }
+    async function evict(keep = WATCH_BEHIND_SECS) {
+      const r = ranges();
+      const end = video.currentTime - keep;
+      if (!r.length || end <= r.start(0) + 1) return;
+      await update(() => buffer.remove(0, end));
+    }
+    async function append(bytes) {
+      try {
+        await update(() => buffer.appendBuffer(bytes));
+      } catch (err) {
+        if (err?.name !== "QuotaExceededError") throw err;
+        await evict(5);
+        await update(() => buffer.appendBuffer(bytes));
+      }
+    }
+    async function fetchBytes(url) {
+      controller = new AbortController();
+      const response = await fetch(url, { signal: controller.signal, credentials: "same-origin", cache: "no-store" });
+      if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { status: response.status });
+      return new Uint8Array(await response.arrayBuffer());
+    }
+    async function refresh() {
+      const response = await fetch(playlistUrl, { credentials: "same-origin", cache: "no-store" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      playlist = parseMediaPlaylist(await response.text(), playlistUrl);
+      pollAt = performance.now() + 2000;
+      if (next < 0) next = segmentIndexAt(playlist.segments, startAt || 0);
+    }
+    function queue(ms) {
+      clearTimeout(timer);
+      if (!stopped) timer = setTimeout(step, ms);
+    }
+    async function step() {
+      if (stopped || busy || !buffer) return;
+      busy = true;
+      let again = 500;
+      // Paused, the feeder fills from the playlist it has, then rests until poked: no 2 s
+      // playlist poll keeps an idle session's ffmpeg awake.
+      const resting = video.paused !== false && playlist !== null;
+      try {
+        if (!playlist || (!resting && !playlist.ended && performance.now() >= pollAt)) await refresh();
+        if (vod && !durationSet && playlist.ended && playlist.total > 0 && mediaSource.readyState === "open") {
+          try { mediaSource.duration = playlist.total; } catch { /* a late duration is cosmetic */ }
+          durationSet = true;
+        }
+        if (playlist.init && playlist.init !== initUrl) {
+          await append(await fetchBytes(playlist.init));
+          initUrl = playlist.init;
+        }
+        const segments = playlist.segments;
+        while (next < segments.length && isBuffered(segments[next].start + segments[next].duration / 2)) next++;
+        if (next < segments.length && bufferedAhead() < WATCH_FORWARD_SECS) {
+          inflight = next;
+          const bytes = await fetchBytes(segments[next].url);
+          inflight = -1;
+          await append(bytes);
+          next++;
+          await evict();
+          again = 0;
+        } else if (playlist.ended && next >= segments.length && mediaSource.readyState === "open" && !buffer.updating) {
+          try { mediaSource.endOfStream(); } catch { /* already ended */ }
+        }
+        failures = 0;
+      } catch (err) {
+        if (err?.status === 404 && !vod && onGone && !stopped) {
+          // A growing playlist's segment is gone: the brain tore that generation down (an
+          // idle pause, a restart). No retry can bring it back; the player resumes here.
+          stopped = true;
+          onGone(err);
+        } else if (err?.name !== "AbortError" && !stopped) {
+          failures += 1;
+          again = 1500;
+          if (failures > 5) {
+            stopped = true;
+            onFatal?.(err);
+          }
+        } else again = 0;
+      } finally {
+        busy = false;
+        inflight = -1;
+      }
+      if (resting && again !== 0) return;
+      queue(again);
+    }
+    mediaSource.addEventListener("sourceopen", () => {
+      if (stopped) return;
+      try {
+        buffer = mediaSource.addSourceBuffer(mime);
+        buffer.mode = "segments";
+      } catch (err) {
+        stopped = true;
+        onFatal?.(err);
+        return;
+      }
+      queue(0);
+    }, { once: true });
+    video.src = objectUrl;
+    return {
+      seeking() {
+        if (!playlist) return;
+        const index = segmentIndexAt(playlist.segments, video.currentTime);
+        // The first seek after metadata usually lands on the segment already in flight.
+        if (index !== inflight) {
+          controller?.abort();
+          next = index;
+        }
+        queue(0);
+      },
+      poke() {
+        if (!busy) queue(0);
+      },
+      destroy() {
+        stopped = true;
+        clearTimeout(timer);
+        controller?.abort();
+        try {
+          if (mediaSource.readyState === "open") mediaSource.endOfStream();
+        } catch { /* closing anyway */ }
+        URL.revokeObjectURL(objectUrl);
+      },
+    };
+  }
+
+  /* Session state and the stage. */
+
+  function watchActive() {
+    return Boolean(watch.session || watch.opening);
+  }
+
+  function watchOffset() {
+    return Number(watch.session?.offset_secs) || 0;
+  }
+
+  function watchPath(session, tail = "") {
+    return `/api/v1/watch/${encodeURIComponent(session.sid)}${tail}`;
+  }
+
+  function titleTime() {
+    const media = watch.pendingSeek !== null ? watch.pendingSeek : Number(watchVideo.currentTime) || 0;
+    return media + watchOffset();
+  }
+
+  function watchDuration() {
+    const known = Number(watch.session?.duration_secs);
+    if (known > 0) return known;
+    const media = Number(watchVideo.duration);
+    return Number.isFinite(media) && media > 0 ? media + watchOffset() : 0;
+  }
+
+  function seekTitle(seconds) {
+    if (!watch.session || watch.lane?.kind === "handoff") return;
+    const duration = watchDuration();
+    const target = Math.max(0, Math.min(duration > 0 ? duration - 1 : Infinity, seconds)) - watchOffset();
+    const media = Math.max(0, target);
+    if (watch.pendingSeek !== null) watch.pendingSeek = media;
+    else watchVideo.currentTime = media;
+    renderWatchTimes();
+  }
+
+  function seekBy(delta) {
+    seekTitle(titleTime() + delta);
+  }
+
+  function setHold(text) {
+    watch.hold = text || "";
+    setText($("watch-hold"), watch.hold);
+  }
+
+  function primeVideo() {
+    // iOS only lets a page start sound from a tap: claim the element now, inside the tap.
+    try {
+      watchVideo.muted = false;
+      const attempt = watchVideo.play?.();
+      attempt?.catch?.(() => {});
+    } catch { /* nothing to unlock */ }
+  }
+
+  function tryPlay() {
+    try {
+      const attempt = watchVideo.play?.();
+      attempt?.catch?.((err) => {
+        if (err?.name === "NotAllowedError") {
+          setHold("Tap play to start");
+          renderWatch();
+        }
+      });
+    } catch { /* stays paused; the disc remains */ }
+  }
+
+  function pauseVideo({ report = true } = {}) {
+    // Only a playing video fires "pause"; a stale flag would swallow the next real report.
+    if (!report && watchVideo.paused === false) watch.skipPauseReport = true;
+    try { watchVideo.pause?.(); } catch { /* already stopped */ }
+  }
+
+  function detachMedia() {
+    watch.feeder?.destroy();
+    watch.feeder = null;
+    watch.pendingSeek = null;
+    for (const track of watchVideo.querySelectorAll?.("track") || []) track.remove?.();
+    try {
+      watchVideo.removeAttribute?.("src");
+      watchVideo.load?.();
+    } catch { /* nothing loaded */ }
+  }
+
+  function attachSession(session, { at = null, autoplay = true } = {}) {
+    detachMedia();
+    const lane = watchLaneFor(session, screenCaps());
+    watch.lane = lane;
+    if (lane.kind === "handoff") {
+      setHold(session.truth || "This print plays best in another app");
+      renderWatch();
+      return;
+    }
+    const titleStart = at !== null ? at : Number(session.start_secs) || 0;
+    const mediaStart = Math.max(0, titleStart - (Number(session.offset_secs) || 0));
+    watch.pendingSeek = mediaStart;
+    clearTimeout(watch.holdTimer);
+    setHold("Getting it ready…");
+    const src = new URL(lane.src, location.href).href;
+    if (lane.kind === "mse") {
+      watch.feeder = createFeeder(watchVideo, {
+        src,
+        mime: lane.mime,
+        vod: session.playlist === "vod",
+        startAt: mediaStart,
+        onFatal: () => {
+          setHold("This print won’t play here");
+          renderWatch();
+        },
+        onGone: () => {
+          if (watch.session !== session) return;
+          // One resume per teardown: a print whose segments keep vanishing stops here.
+          const now = Date.now();
+          if (now - (watch.goneAt || 0) < 10000) {
+            setHold("This print won’t play here");
+            renderWatch();
+            return;
+          }
+          watch.goneAt = now;
+          resumeHere(titleTime());
+        },
+      });
+    } else {
+      watchVideo.src = src;
+    }
+    addSubtitleTracks(session);
+    if (autoplay) tryPlay();
+    renderWatch();
+  }
+
+  function addSubtitleTracks(session) {
+    for (const track of watchVideo.querySelectorAll?.("track") || []) track.remove?.();
+    for (const sub of session.subtitles || []) {
+      const track = document.createElement("track");
+      track.kind = "subtitles";
+      track.label = sub.label || "Subtitles";
+      if (sub.lang) track.srclang = sub.lang;
+      track.id = `watch-sub-${sub.id}`;
+      track.src = new URL(sub.vtt_url, location.href).href;
+      watchVideo.append(track);
+    }
+    applySubs();
+  }
+
+  function applySubs() {
+    const list = watchVideo.textTracks;
+    if (!list) return;
+    for (let i = 0; i < list.length; i++) {
+      const track = list[i];
+      track.mode = track.id === `watch-sub-${watch.subId}` ? "showing" : "disabled";
+    }
+  }
+
+  async function refreshSessionInfo(session) {
+    try {
+      const info = await getJson(watchPath(session));
+      if (watch.session?.sid !== session.sid || !Array.isArray(info?.subtitles)) return;
+      watch.session.subtitles = info.subtitles;
+      addSubtitleTracks(watch.session);
+      renderWatch();
+    } catch { /* subtitles stay as they are */ }
+  }
+
+  function setMediaSession(session) {
+    const media = navigator.mediaSession;
+    if (!media) return;
+    try {
+      if (typeof globalThis.MediaMetadata === "function") {
+        const artwork = session.artwork ? [{ src: session.artwork, sizes: "342x513", type: "image/jpeg" }] : [];
+        media.metadata = new globalThis.MediaMetadata({
+          title: session.title || "",
+          artist: session.subtitle || "",
+          album: "Velvet",
+          artwork,
+        });
+      }
+      const handlers = {
+        play: () => playHere(),
+        pause: () => pauseVideo(),
+        seekbackward: (details) => seekBy(-(details?.seekOffset || 15)),
+        seekforward: (details) => seekBy(details?.seekOffset || 15),
+        seekto: (details) => seekTitle((Number(details?.seekTime) || 0) + watchOffset()),
+        stop: () => stopWatching(),
+      };
+      for (const [action, handler] of Object.entries(handlers)) {
+        try { media.setActionHandler(action, handler); } catch { /* unsupported action */ }
+      }
+    } catch { /* Media Session is a nicety */ }
+  }
+
+  function clearMediaSession() {
+    const media = navigator.mediaSession;
+    if (!media) return;
+    try {
+      media.metadata = null;
+      for (const action of ["play", "pause", "seekbackward", "seekforward", "seekto", "stop"]) {
+        try { media.setActionHandler(action, null); } catch { /* unsupported action */ }
+      }
+    } catch { /* ignore */ }
+  }
+
+  async function acquireWakeLock() {
+    if (watch.wakeLock || typeof navigator.wakeLock?.request !== "function") return;
+    try {
+      const lock = await navigator.wakeLock.request("screen");
+      watch.wakeLock = lock;
+      lock.addEventListener?.("release", () => {
+        if (watch.wakeLock === lock) watch.wakeLock = null;
+      });
+    } catch {
+      watch.wakeLock = null;
+    }
+  }
+
+  function releaseWakeLock() {
+    const lock = watch.wakeLock;
+    watch.wakeLock = null;
+    try { lock?.release?.(); } catch { /* already released */ }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && watch.session && watchVideo.paused === false) acquireWakeLock();
+  });
+
+  /* The catch. */
+
+  function catchKey(device, playing) {
+    return `${device.id}|${playing.playback_id || ""}|${playing.media_id}`;
+  }
+
+  /** Plan once per playback so the row can tell the truth before anyone taps it. */
+  function maybePlanCatch(device, playing) {
+    const key = catchKey(device, playing);
+    const known = watch.catchPlan;
+    if (known?.key === key && !(known.failed && Date.now() - known.at > CATCH_PLAN_RETRY_MS)) return;
+    if (watch.planning === key) return;
+    watch.planning = key;
+    apiJson("/api/v1/plans", {
+      method: "POST",
+      body: { intent: "catch", from: device.id, screen: screenCaps() },
+      includeSetupToken: false,
+      timeoutMs: 8000,
+    })
+      .then((plan) => { watch.catchPlan = { ...plan, key, at: Date.now() }; })
+      .catch(() => { watch.catchPlan = { key, at: Date.now(), failed: true }; })
+      .finally(() => {
+        if (watch.planning === key) watch.planning = null;
+        renderNowPlaying();
+      });
+  }
+
+  function renderCatchRow(device, playing) {
+    const row = $("catch-here");
+    if (!playing || !device) {
+      row.hidden = true;
+      return;
+    }
+    maybePlanCatch(device, playing);
+    const plan = watch.catchPlan?.key === catchKey(device, playing) ? watch.catchPlan : null;
+    const view = catchRowFor(device, plan);
+    row.hidden = !view;
+    if (!view) return;
+    setText($("catch-title"), view.title);
+    setText($("catch-truth"), view.truth);
+    const kicker = `Continue on ${hereNoun(hereScreen.form)}`;
+    setText($("catch-kicker"), kicker);
+    setAttr(row, "aria-label", `${kicker}. ${view.title}. ${view.truth}`);
+    row.disabled = watch.busy;
+  }
+
+  async function catchHere() {
+    const device = activeDevice();
+    const playing = device?.online ? device.nowPlaying : null;
+    if (!playing || watch.busy || watchActive()) return;
+    watch.busy = true;
+    haptic();
+    primeVideo();
+    const art = $("now-art");
+    watch.opening = {
+      title: playing.title || "",
+      subtitle: playing.subtitle || "",
+      art: art && !art.hidden && art.src ? art.src : null,
+    };
+    watch.lane = null;
+    setHold("Getting it ready…");
+    render();
+    try {
+      const key = idempotencyKey();
+      const plan = await apiJson("/api/v1/plans", {
+        method: "POST",
+        body: { intent: "catch", from: device.id, screen: screenCaps(), idempotency_key: key },
+        includeSetupToken: false,
+        timeoutMs: 10000,
+      });
+      if (plan?.preview?.lane === "unavailable") {
+        throw Object.assign(new Error("unavailable"), { friendly: plan.preview.truth || "This one only plays on the TV" });
+      }
+      const commit = await apiJson(`/api/v1/plans/${encodeURIComponent(plan.plan_id)}/commit`, {
+        method: "POST",
+        body: { idempotency_key: key },
+        includeSetupToken: false,
+        timeoutMs: 20000,
+      });
+      if (commit?.state !== "confirmed" || !commit.watch) {
+        throw Object.assign(new Error("stale"), { friendly: `${device.name} changed what it’s showing — try again` });
+      }
+      startWatch(commit.watch, watch.opening);
+    } catch (err) {
+      watch.opening = null;
+      watch.busy = false; // before render, so the row is tappable again at once
+      detachMedia();
+      setHold("");
+      toast(err?.friendly || (err?.code === "STALE" ? `${device.name} changed what it’s showing — try again` : "Couldn’t start it here"));
+      render();
+    } finally {
+      watch.busy = false;
+    }
+  }
+
+  function startWatch(session, opening) {
+    watch.session = { ...session, artwork: session.artwork || opening?.art || null };
+    watch.opening = null;
+    watch.claimed = false;
+    watch.seq = 0;
+    watch.resumeAt = null;
+    watch.subId = -1;
+    watch.sleep = { step: "off", until: 0, bookmark: null, timer: 0 };
+    watch.pausedAt = 0;
+    // The phone keeps the audience it inherited, even past 4 AM and after the TV sleeps.
+    watch.audience = normalizeAudience(session.audience ?? watch.audience);
+    watch.session.audience = watch.audience;
+    writePreference("velvet.audience", JSON.stringify(watch.audience));
+    setMediaSession(watch.session);
+    attachSession(watch.session);
+    render();
+    refreshSessionInfo(watch.session);
+  }
+
+  function claimHere() {
+    const session = watch.session;
+    if (!session || watch.claimed || watch.claiming) return Promise.resolve(null);
+    watch.claiming = true;
+    return apiJson(watchPath(session, "/claim"), {
+      method: "POST",
+      body: { position_secs: titleTime() },
+      includeSetupToken: false,
+      timeoutMs: 8000,
+    })
+      .then((lease) => {
+        if (watch.session !== session) return null;
+        watch.claimed = true;
+        scheduleReport();
+        return lease;
+      })
+      .catch((err) => {
+        if (watch.session !== session) return null;
+        // The TV restarted it (or another screen took it) before this first frame: the
+        // brain kept their lease, so this screen pauses rather than playing over it.
+        if (err?.status === 409 && err.code === "SUPERSEDED") ownershipMoved(err.body?.owner_name);
+        else toast(`Couldn’t pause ${session.from_name || "the TV"}`);
+        return null;
+      })
+      .finally(() => { watch.claiming = false; });
+  }
+
+  /** First frame on the phone: only now does the TV pause. */
+  function onFirstFrame() {
+    const session = watch.session;
+    if (!session || watch.claimed) return;
+    claimHere().then((lease) => {
+      if (!lease || watch.session !== session) return;
+      toast(`Moved to ${hereNoun(hereScreen.form)}`, { action: "Undo", onAction: () => undoCatch(session), ms: UNDO_TOAST_MS });
+    });
+  }
+
+  async function undoCatch(session) {
+    if (watch.session !== session) return;
+    const position = titleTime();
+    pauseVideo({ report: false });
+    try {
+      await apiJson(watchPath(session, "/release"), {
+        method: "POST",
+        body: { undo: true, position_secs: position },
+        includeSetupToken: false,
+        timeoutMs: 8000,
+      });
+      endWatch();
+      toast(`Back on ${session.from_name || "the TV"}`);
+    } catch {
+      toast(`Couldn’t reach ${session.from_name || "the TV"}`);
+      tryPlay();
+    }
+  }
+
+  function scheduleReport() {
+    clearInterval(watch.reportTimer);
+    watch.reportTimer = setInterval(() => {
+      if (watchVideo.paused === false) reportProgress();
+    }, WATCH_REPORT_MS);
+  }
+
+  /** Reports go one at a time, so the brain sees event_seq in order. */
+  function reportProgress({ bookmark = null } = {}) {
+    const session = watch.session;
+    if (!session || !watch.claimed) return Promise.resolve(null);
+    watch.seq += 1;
+    const body = progressBody(session, {
+      position: titleTime(),
+      duration: watchDuration(),
+      seq: watch.seq,
+      audience: session.audience,
+      bookmark,
+    });
+    const run = () =>
+      apiJson("/api/v1/progress", { method: "POST", body, includeSetupToken: false, timeoutMs: 8000 })
+        .then((reply) => {
+          if (reply?.applied === false && reply.reason === "superseded" && watch.session === session) {
+            ownershipMoved(reply.owner_name);
+          }
+          return reply;
+        })
+        .catch(() => null);
+    watch.reportChain = watch.reportChain.then(run, run);
+    return watch.reportChain;
+  }
+
+  /** Another screen took the playhead: pause here, calmly. */
+  function ownershipMoved(ownerName) {
+    if (!watch.session) return;
+    watch.claimed = false;
+    clearInterval(watch.reportTimer);
+    pauseVideo({ report: false });
+    releaseWakeLock();
+    setHold(`Playing on ${ownerName || "another screen"} now`);
+    renderWatch();
+  }
+
+  function onPlayheadMoved(event) {
+    const session = watch.session;
+    if (!session || !watch.claimed || !event || event.playback_id === session.playback_id) return;
+    // When the brain names the lease that was replaced, only the screen playing under it lost it.
+    if (event.prev_playback_id && event.prev_playback_id !== session.playback_id) return;
+    if (event.media_id !== session.media_id) return;
+    if ((event.season ?? null) !== (session.season ?? null) || (event.episode ?? null) !== (session.episode ?? null)) return;
+    ownershipMoved(event.owner_name);
+  }
+
+  async function stopWatching() {
+    const session = watch.session;
+    if (!session) {
+      endWatch();
+      return;
+    }
+    const position = titleTime();
+    pauseVideo({ report: false });
+    await reportProgress();
+    apiJson(watchPath(session, "/release"), {
+      method: "POST",
+      body: { position_secs: position },
+      includeSetupToken: false,
+      timeoutMs: 8000,
+    }).catch(() => {});
+    endWatch();
+  }
+
+  function endWatch() {
+    // Leaving the player leaves full screen with it, never a full-screen empty stage.
+    if (document.fullscreenElement) {
+      try {
+        document.exitFullscreen?.()?.catch?.(() => {});
+      } catch { /* stays as it is */ }
+    }
+    clearInterval(watch.reportTimer);
+    clearTimeout(watch.sleep.timer);
+    clearTimeout(watch.holdTimer);
+    detachMedia();
+    releaseWakeLock();
+    clearMediaSession();
+    watch.session = null;
+    watch.opening = null;
+    watch.lane = null;
+    watch.claimed = false;
+    watch.resumeAt = null;
+    watch.rotate = 0;
+    watch.sending = false;
+    watch.sleep = { step: "off", until: 0, bookmark: null, timer: 0 };
+    setHold("");
+    $("watch").dataset.rotate = "0";
+    render();
+  }
+
+  /* Send to the TV: pos − 5 s, and the phone keeps playing until the TV's first frame. */
+
+  async function sendBack() {
+    const session = watch.session;
+    if (!session || watch.sending) return;
+    const to = session.from_device || selectedId;
+    const tv = devices.get(to);
+    const name = tv?.name || session.from_name || "the TV";
+    if (!tv?.online) {
+      toast(`${name} is off`);
+      return;
+    }
+    watch.sending = true;
+    haptic();
+    renderWatch();
+    try {
+      const key = idempotencyKey();
+      const plan = await apiJson("/api/v1/plans", {
+        method: "POST",
+        body: { intent: "throw", to, session: session.sid, start_secs: sendBackStart(titleTime()), idempotency_key: key },
+        includeSetupToken: false,
+        timeoutMs: 8000,
+      });
+      if (plan?.preconditions?.online === false) {
+        toast(`${name} is off`);
+        return;
+      }
+      const commit = await apiJson(`/api/v1/plans/${encodeURIComponent(plan.plan_id)}/commit`, {
+        method: "POST",
+        body: { idempotency_key: key },
+        includeSetupToken: false,
+        timeoutMs: 15000,
+      });
+      if (watch.session !== session) return;
+      if (commit?.state === "confirmed") {
+        const position = titleTime();
+        pauseVideo({ report: false });
+        await reportProgress();
+        apiJson(watchPath(session, "/release"), {
+          method: "POST",
+          body: { position_secs: position },
+          includeSetupToken: false,
+          timeoutMs: 8000,
+        }).catch(() => {});
+        endWatch();
+        toast(`Back on ${name}`);
+      } else if (commit?.state === "sent_unconfirmed") {
+        toast(`${name} hasn’t started yet — still playing here`);
+      } else {
+        toast(`${name} is off`);
+      }
+    } catch (err) {
+      toast(err?.code === "STALE" ? `${name} changed what it’s showing — try again` : `Couldn’t reach ${name}`);
+    } finally {
+      watch.sending = false;
+      renderWatch();
+    }
+  }
+
+  /* Open in Infuse / VLC / IINA (asked once). */
+
+  function herePlayers() {
+    return playersFor(hereScreen.platform);
+  }
+
+  function rememberedPlayer() {
+    const id = readPreference("velvet.player");
+    return herePlayers().some((p) => p.id === id) ? id : null;
+  }
+
+  function openElsewhere() {
+    if (!watch.session) return;
+    const remembered = rememberedPlayer();
+    if (remembered) launchPlayer(remembered);
+    else openPlayerSheet();
+  }
+
+  function openPlayerSheet() {
+    const list = $("player-list");
+    const remembered = rememberedPlayer();
+    list.replaceChildren(...herePlayers().map((player) => {
+      const button = element("button", "player-option");
+      button.type = "button";
+      button.append(svgIcon("i-external"), element("span", "player-option-name", player.name));
+      if (player.id === remembered) button.append(svgIcon("i-check", "player-option-check"));
+      button.addEventListener("click", () => {
+        writePreference("velvet.player", player.id);
+        $("player-sheet").close?.();
+        launchPlayer(player.id);
+      });
+      return button;
+    }));
+    openSheet($("player-sheet"));
+  }
+
+  async function launchPlayer(id) {
+    const session = watch.session;
+    if (!session) return;
+    try {
+      const ticket = await apiJson(watchPath(session, "/handoff"), { method: "POST", includeSetupToken: false, timeoutMs: 8000 });
+      const template = (ticket?.players || []).find((t) => playerIdFor(t) === id);
+      if (!template || typeof ticket.url !== "string") throw new Error("no player");
+      const absolute = new URL(ticket.url, location.href).href;
+      pauseVideo();
+      // Opening it elsewhere is the "first frame" for the TV: it pauses now.
+      if (!watch.claimed) await claimHere();
+      renderWatch();
+      window.location.href = playerHref(template, absolute);
+    } catch {
+      toast("Couldn’t open it in another app");
+    }
+  }
+
+  /* Chips: Sleep · Subs · Audio · Rotate. */
+
+  function cycleSleep() {
+    if (!watch.session) return;
+    clearTimeout(watch.sleep.timer);
+    const step = sleepNext(watch.sleep.step);
+    watch.sleep = { step, until: 0, bookmark: null, timer: 0 };
+    if (step !== "off") {
+      watch.sleep.bookmark = titleTime();
+      if (typeof step === "number") {
+        watch.sleep.until = Date.now() + step * 60000;
+        watch.sleep.timer = setTimeout(() => checkSleep(false), step * 60000);
+      }
+    }
+    haptic();
+    renderWatch();
+  }
+
+  function checkSleep(ended) {
+    if (sleepDue(watch.sleep, Date.now(), ended)) fireSleep();
+  }
+
+  /** Sleep: pause, let the screen sleep, never mark it watched, remember where the timer was set. */
+  function fireSleep() {
+    const bookmark = watch.sleep.bookmark;
+    clearTimeout(watch.sleep.timer);
+    watch.sleep = { step: "off", until: 0, bookmark: null, timer: 0 };
+    pauseVideo({ report: false });
+    releaseWakeLock();
+    watch.resumeAt = Number.isFinite(bookmark) ? bookmark : null;
+    renderWatch();
+    return reportProgress({ bookmark: Number.isFinite(bookmark) ? bookmark : titleTime() });
+  }
+
+  function resumeFromTimer() {
+    if (watch.resumeAt === null) return;
+    const at = watch.resumeAt;
+    watch.resumeAt = null;
+    if (needsResume(watch.session, watch.pausedAt, Date.now())) resumeHere(at);
+    else {
+      seekTitle(at);
+      tryPlay();
+    }
+    renderWatch();
+  }
+
+  /** Play, restarting an idled-out event session at the viewer's place first. */
+  function playHere() {
+    if (needsResume(watch.session, watch.pausedAt, Date.now())) resumeHere(titleTime());
+    else tryPlay();
+  }
+
+  /** `/resume`: the brain restarts the event playlist at `at`; the new offset maps its zero. */
+  async function resumeHere(at) {
+    const session = watch.session;
+    if (!session) return;
+    watch.pausedAt = 0;
+    setHold("Getting it ready…");
+    try {
+      const next = await apiJson(watchPath(session, "/resume"), {
+        method: "POST",
+        body: { position_secs: at },
+        includeSetupToken: false,
+        timeoutMs: 8000,
+      });
+      if (watch.session !== session || !next?.sid) return;
+      watch.session = { ...session, ...next, subtitles: next.subtitles?.length ? next.subtitles : session.subtitles, artwork: session.artwork, audience: session.audience };
+      attachSession(watch.session, { at, autoplay: true });
+    } catch {
+      if (watch.session !== session) return;
+      setHold("");
+      seekTitle(at);
+      tryPlay();
+    }
+  }
+
+  function cycleSubs() {
+    const tracks = watch.session?.subtitles || [];
+    if (!tracks.length) {
+      toast("No subtitles for this one yet");
+      return;
+    }
+    const ids = [-1, ...tracks.map((t) => t.id)];
+    watch.subId = ids[(ids.indexOf(watch.subId) + 1) % ids.length];
+    applySubs();
+    haptic();
+    renderWatch();
+  }
+
+  async function cycleAudio() {
+    const session = watch.session;
+    if (!session) return;
+    if (!session.night_mix_available) {
+      toast(nightMixNote(session));
+      return;
+    }
+    const night = !session.night_mix;
+    const at = titleTime();
+    const wasPlaying = watchVideo.paused === false;
+    try {
+      // An event playlist restarts the new mix here; the reply's offset_secs maps its zero.
+      const next = await apiJson(watchPath(session, "/audio"), {
+        method: "POST",
+        body: { night, position_secs: at },
+        includeSetupToken: false,
+        timeoutMs: 8000,
+      });
+      if (watch.session !== session || !next?.sid) return;
+      watch.pausedAt = 0;
+      watch.session = { ...session, ...next, subtitles: next.subtitles?.length ? next.subtitles : session.subtitles, artwork: session.artwork, audience: session.audience };
+      attachSession(watch.session, { at, autoplay: wasPlaying });
+      toast(night ? "Night mix on" : "Night mix off");
+    } catch {
+      toast("Couldn’t switch the audio");
+    }
+  }
+
+  function setRotation(degrees) {
+    watch.rotate = degrees;
+    $("watch").dataset.rotate = String(degrees);
+    haptic();
+    renderWatch();
+  }
+
+  /** While the stage is turned it is the whole screen: the page underneath never scrolls. */
+  function syncRotatedRoot(rotated) {
+    for (const root of [document.documentElement, document.body]) root?.classList?.toggle("watch-rotated", rotated);
+  }
+
+  function fullscreenSupported() {
+    const stage = $("watch-stage");
+    return hereScreen.form === "computer" && typeof stage?.requestFullscreen === "function" && document.fullscreenEnabled !== false;
+  }
+
+  function toggleFullscreen() {
+    try {
+      if (document.fullscreenElement) document.exitFullscreen?.()?.catch?.(() => {});
+      else $("watch-stage").requestFullscreen?.()?.catch?.(() => {});
+    } catch { /* stays as it is */ }
+  }
+
+  /* Render. */
+
+  function truthLine(session) {
+    if (!session) return "";
+    const parts = [session.truth || ""];
+    const audience = normalizeAudience(session.audience ?? watch.audience);
+    if (audience.kind !== "everyone") parts.push(audienceLabel(audience));
+    return parts.filter(Boolean).join(" · ");
+  }
+
+  function renderWatchTimes() {
+    if (!watch.session) return;
+    const position = titleTime();
+    const duration = watchDuration();
+    const watchScrub = $("watch-scrub");
+    if (!watch.scrubbing) {
+      const max = String(Math.max(1, Math.round(duration)));
+      if (watchScrub.max !== max) watchScrub.max = max;
+      watchScrub.value = String(Math.round(position));
+    }
+    const shown = watch.scrubbing ? Number(watchScrub.value) || 0 : position;
+    watchScrub.style.setProperty("--fill", duration > 0 ? `${Math.min(100, (shown / duration) * 100)}%` : "0%");
+    setAttr(watchScrub, "aria-valuetext", `${clock(shown)} of ${clock(duration)}`);
+    setText($("watch-position"), clock(watch.scrubbing ? Number(watchScrub.value) : position));
+    setText($("watch-duration"), duration > 0 ? clock(duration) : "");
+    const playing = watchVideo.paused === false;
+    setText($("watch-ends"), playing && duration > position ? `Ends at ${timeFmt.format(new Date(Date.now() + (duration - position) * 1000))}` : "");
+    setText($("watch-sleep-value"), sleepChipValue(watch.sleep, Date.now(), isMovieSession(watch.session)));
+    const media = navigator.mediaSession;
+    if (media && typeof media.setPositionState === "function" && duration > 0) {
+      try {
+        media.setPositionState({ duration: Math.max(duration - watchOffset(), 0.1), position: Math.min(Math.max(0, position - watchOffset()), Math.max(duration - watchOffset(), 0.1)), playbackRate: 1 });
+      } catch { /* position outside the known duration */ }
+    }
+  }
+
+  function renderWatch() {
+    const node = $("watch");
+    const active = watchActive();
+    app.dataset.here = String(active);
+    syncRotatedRoot(active && watch.rotate !== 0);
+    if (!active) return;
+    const session = watch.session;
+    const handoff = watch.lane?.kind === "handoff";
+    const paused = watchVideo.paused !== false;
+    node.dataset.rotate = String(watch.rotate);
+    node.dataset.state = !session ? "opening" : handoff ? "handoff" : paused ? "paused" : "playing";
+    setText($("watch-title"), session?.title || watch.opening?.title || "");
+    setText($("watch-subtitle"), session?.subtitle || watch.opening?.subtitle || "");
+    setText($("watch-truth"), truthLine(session));
+    setText($("watch-hold"), watch.hold);
+
+    const playLabel = paused ? "Play" : "Pause";
+    for (const [button, icon] of [[$("watch-play"), $("watch-play-icon")], [$("watch-disc"), $("watch-disc-icon")]]) {
+      setAttr(icon, "href", paused ? "#i-play" : "#i-pause");
+      setAttr(button, "aria-label", playLabel);
+      button.disabled = !session || handoff;
+    }
+    $("watch-back").disabled = !session || handoff;
+    $("watch-forward").disabled = !session || handoff;
+    $("watch-scrub").disabled = !session || handoff;
+    $("watch-upright").hidden = watch.rotate === 0;
+    // The disc is only there while paused; playing, it is out of the tab order too.
+    const disc = $("watch-disc");
+    const discShown = node.dataset.state === "paused";
+    // Hiding the disc while it has focus would strand keyboard focus on a hidden control:
+    // it moves to the play button, which does the same job.
+    if (!discShown && document.activeElement === disc) $("watch-play").focus?.();
+    disc.tabIndex = discShown ? 0 : -1;
+    setAttr(disc, "aria-hidden", String(!discShown));
+    const fullscreen = $("watch-fullscreen");
+    fullscreen.hidden = !fullscreenSupported();
+    if (!fullscreen.hidden) {
+      const full = Boolean(document.fullscreenElement);
+      setAttr(fullscreen, "aria-label", full ? "Exit full screen" : "Full screen");
+      setAttr($("watch-fullscreen-icon"), "href", full ? "#i-shrink" : "#i-expand");
+    }
+
+    const sleepValue = sleepChipValue(watch.sleep, Date.now(), isMovieSession(session));
+    setText($("watch-sleep-value"), sleepValue);
+    setAttr($("watch-sleep"), "aria-label", `Sleep timer: ${sleepValue}`);
+    const subs = session?.subtitles || [];
+    const sub = subs.find((t) => t.id === watch.subId);
+    const subsValue = sub ? sub.label : subs.length ? "Off" : "None";
+    setText($("watch-subs-value"), subsValue);
+    setAttr($("watch-subs"), "aria-label", `Subtitles: ${subsValue}`);
+    setAttr($("watch-subs"), "aria-disabled", String(!subs.length));
+    const nightOk = Boolean(session?.night_mix_available);
+    const audioValue = session?.night_mix ? "Night mix" : "Original";
+    setText($("watch-audio-value"), audioValue);
+    setAttr($("watch-audio"), "aria-disabled", String(!nightOk));
+    setAttr($("watch-audio"), "aria-label", nightOk ? `Audio: ${audioValue}. Night mix ${session?.night_mix ? "on" : "off"}` : `Audio: original. ${nightMixNote(session)}`);
+    const rotateValue = rotateLabel(watch.rotate);
+    setText($("watch-rotate-value"), rotateValue);
+    setAttr($("watch-rotate"), "aria-label", `Rotate the picture: ${rotateValue}`);
+
+    const resume = $("watch-resume");
+    resume.hidden = watch.resumeAt === null;
+    if (watch.resumeAt !== null) setText($("watch-resume-label"), `Resume at ${clock(watch.resumeAt)}`);
+
+    const tvId = session?.from_device || selectedId;
+    const tv = devices.get(tvId);
+    const name = tv?.name || session?.from_name || "the TV";
+    const off = !tv?.online;
+    const send = $("watch-send");
+    send.disabled = !session || off || watch.sending;
+    setText($("watch-send-label"), off ? `${name} is off` : watch.sending ? `Sending to ${name}…` : `Send to ${name}`);
+
+    const players = herePlayers();
+    const remembered = rememberedPlayer();
+    setText($("watch-open-label"), openLabel(players, remembered));
+    $("watch-open").disabled = !session;
+    $("watch-open-more").hidden = !remembered || players.length < 2;
+    renderWatchTimes();
+  }
+
+  /* Tonight's audience: the room bar and its sheet. */
+
+  function readViewers() {
+    try {
+      const list = JSON.parse(readPreference("velvet.viewers") || "[]");
+      if (!Array.isArray(list)) return [];
+      return list
+        .filter((n) => typeof n === "string" && n.trim())
+        .map((n) => n.trim().slice(0, 32))
+        .slice(0, MAX_VIEWERS);
+    } catch {
+      return [];
+    }
+  }
+
+  function rememberViewer(raw) {
+    const name = String(raw || "").trim().replace(/\s+/g, " ").slice(0, 32);
+    if (!name) return null;
+    const list = readViewers().filter((n) => n.toLowerCase() !== name.toLowerCase());
+    list.unshift(name);
+    writePreference("velvet.viewers", JSON.stringify(list.slice(0, MAX_VIEWERS)));
+    return name;
+  }
+
+  function renderRoomBar() {
+    const bar = $("room-bar");
+    const device = activeDevice();
+    const session = watch.session;
+    bar.hidden = !device && !session;
+    if (bar.hidden) return;
+    // Watching here, the bar names what this phone saves under: the audience it inherited,
+    // which it keeps when the TV sleeps (and decays), so it always agrees with the truth line.
+    const audience = normalizeAudience(session ? session.audience ?? watch.audience : device.audience);
+    const label = audienceLabel(audience);
+    const room = device?.name || session?.from_name || "the TV";
+    setText($("room-bar-room"), room);
+    setText($("room-bar-audience"), label);
+    if (bar.dataset.audience !== audience.kind) bar.dataset.audience = audience.kind;
+    setAttr(bar, "aria-label", `Tonight’s audience on ${room}: ${label}`);
+    if ($("audience-sheet").open) renderAudienceSheet();
+  }
+
+  function renderAudienceSheet() {
+    const device = activeDevice();
+    const current = normalizeAudience(device?.audience);
+    setText($("audience-room"), device ? device.name : "");
+    setText($("audience-note"), device ? `${device.name} goes back to Everyone at 4 AM or when it sleeps.` : "");
+    const list = $("audience-list");
+    const viewers = readViewers();
+    // Device lists arrive every few seconds; rebuilding the radios each time would drop focus.
+    const key = audienceRenderKey(device, viewers, current);
+    if (key === audienceRendered) return;
+    audienceRendered = key;
+    const hadFocus = Boolean(document.activeElement) && list.contains?.(document.activeElement) === true;
+    list.replaceChildren(...audienceOptions(viewers, current).map((option) => {
+      const selected = sameAudience(option, current);
+      const button = element("button", "audience-option");
+      button.type = "button";
+      button.setAttribute("role", "radio");
+      button.setAttribute("aria-checked", String(selected));
+      button.tabIndex = selected ? 0 : -1;
+      const copy = element("span", "audience-option-copy");
+      copy.append(element("span", "audience-option-title", audienceLabel(option)));
+      const detail = audienceDetail(option);
+      if (detail) copy.append(element("span", "audience-option-detail", detail));
+      button.append(copy, svgIcon("i-check", "audience-check"));
+      button.addEventListener("click", () => chooseAudience(option));
+      return button;
+    }));
+    if (hadFocus) list.querySelector?.('[aria-checked="true"]')?.focus?.();
+  }
+
+  function openAudienceSheet() {
+    const device = activeDevice();
+    if (!device) return;
+    renderAudienceSheet();
+    openSheet($("audience-sheet"));
+  }
+
+  async function chooseAudience(option) {
+    const device = activeDevice();
+    if (!device?.online) {
+      toast(device ? `${device.name} is asleep` : "No TV connected");
+      return;
+    }
+    const audience = normalizeAudience(option);
+    const previous = device.audience;
+    device.audience = audience;
+    haptic();
+    renderRoomBar();
+    renderAudienceSheet();
+    try {
+      const reply = await apiJson(`/api/v1/devices/${encodeURIComponent(device.id)}/audience`, {
+        method: "POST",
+        body: { audience },
+        includeSetupToken: false,
+        timeoutMs: 8000,
+      });
+      device.audience = normalizeAudience(reply?.audience ?? audience);
+      $("audience-sheet").close?.();
+      if (audience.kind === "guest") toast(`Guest night on ${device.name}`);
+    } catch {
+      device.audience = previous;
+      toast(`Couldn’t reach ${device.name}`);
+    }
+    renderRoomBar();
+  }
+
+  /* Wiring. */
+
+  $("room-bar").addEventListener("click", () => {
+    haptic();
+    openAudienceSheet();
+  });
+  // Arrows only move focus here: choosing an audience changes the TV, so it takes Enter, Space or a tap.
+  radioKeys($("audience-list"), { select: false });
+  $("audience-add").addEventListener("submit", (event) => {
+    event.preventDefault?.();
+    const input = $("audience-name");
+    const name = rememberViewer(input.value);
+    if (!name) return;
+    input.value = "";
+    chooseAudience({ kind: "viewer", name });
+  });
+
+  $("catch-here").addEventListener("click", () => catchHere());
+  const togglePlay = () => {
+    if (!watch.session || watch.lane?.kind === "handoff") return;
+    haptic();
+    if (watchVideo.paused === false) pauseVideo();
+    else {
+      if (watch.hold === "Tap play to start") setHold("");
+      playHere();
+    }
+  };
+  $("watch-play").addEventListener("click", togglePlay);
+  $("watch-disc").addEventListener("click", togglePlay);
+  // A tap on the picture itself plays or pauses, upright or turned; its buttons keep their own jobs.
+  $("watch-stage").addEventListener("click", (event) => {
+    if (event?.target?.closest?.("button")) return;
+    togglePlay();
+  });
+  $("watch-fullscreen").addEventListener("click", () => toggleFullscreen());
+  document.addEventListener("fullscreenchange", () => renderWatch());
+  $("watch-back").addEventListener("click", () => { haptic(); seekBy(-15); });
+  $("watch-forward").addEventListener("click", () => { haptic(); seekBy(15); });
+  $("watch-stop").addEventListener("click", () => { haptic(); stopWatching(); });
+  $("watch-sleep").addEventListener("click", cycleSleep);
+  $("watch-subs").addEventListener("click", cycleSubs);
+  $("watch-audio").addEventListener("click", cycleAudio);
+  $("watch-rotate").addEventListener("click", () => setRotation(rotateNext(watch.rotate)));
+  $("watch-upright").addEventListener("click", () => setRotation(0));
+  $("watch-resume").addEventListener("click", resumeFromTimer);
+  $("watch-send").addEventListener("click", sendBack);
+  $("watch-open").addEventListener("click", openElsewhere);
+  $("watch-open-more").addEventListener("click", openPlayerSheet);
+  const watchScrub = $("watch-scrub");
+  watchScrub.addEventListener("input", () => {
+    watch.scrubbing = true;
+    renderWatchTimes();
+  });
+  watchScrub.addEventListener("change", () => {
+    watch.scrubbing = false;
+    seekTitle(Number(watchScrub.value) || 0);
+  });
+
+  watchVideo.addEventListener("loadedmetadata", () => {
+    if (watch.pendingSeek === null) return;
+    const target = watch.pendingSeek;
+    watch.pendingSeek = null;
+    try { watchVideo.currentTime = target; } catch { /* the feeder catches up */ }
+  });
+  watchVideo.addEventListener("seeking", () => watch.feeder?.seeking());
+  watchVideo.addEventListener("timeupdate", () => {
+    watch.feeder?.poke();
+    renderWatchTimes();
+  });
+  watchVideo.addEventListener("waiting", () => {
+    clearTimeout(watch.holdTimer);
+    watch.holdTimer = setTimeout(() => {
+      if (watch.session && !watch.hold) setHold("Loading…");
+    }, 700);
+  });
+  watchVideo.addEventListener("playing", () => {
+    watch.pausedAt = 0;
+    watch.feeder?.poke();
+    clearTimeout(watch.holdTimer);
+    if (watch.hold === "Loading…" || watch.hold === "Getting it ready…" || watch.hold === "Tap play to start" || watch.hold.startsWith("Playing on ")) setHold("");
+    acquireWakeLock();
+    renderWatch();
+    if (!watch.claimed && watch.session) {
+      if (typeof watchVideo.requestVideoFrameCallback === "function") watchVideo.requestVideoFrameCallback(() => onFirstFrame());
+      else onFirstFrame();
+    }
+  });
+  watchVideo.addEventListener("pause", () => {
+    watch.pausedAt = Date.now();
+    releaseWakeLock();
+    if (watch.skipPauseReport) watch.skipPauseReport = false;
+    else reportProgress();
+    renderWatch();
+  });
+  watchVideo.addEventListener("ended", () => {
+    if (watch.sleep.step === "episode") {
+      checkSleep(true);
+      return;
+    }
+    releaseWakeLock();
+    reportProgress();
+    renderWatch();
+  });
+  watchVideo.addEventListener("error", () => {
+    if (!watch.session) return;
+    setHold("This print won’t play here");
+    renderWatch();
+  });
+
   /* ---------- Start ---------- */
 
   if (typeof globalThis !== "undefined" && globalThis.__VELVET_TEST_HOOK__) {
@@ -6484,6 +8184,37 @@
       setMode,
       runSearch,
       get searchValue() { return searchInput.value; },
+      normalizeAudience,
+      audienceLabel,
+      viewerIdFor,
+      audienceOptions,
+      audienceDetail,
+      kindFor,
+      catchRowFor,
+      sendBackStart,
+      rotateNext,
+      rotateLabel,
+      sleepNext,
+      sleepChipValue,
+      sleepDue,
+      progressBody,
+      screenCaps,
+      watchLaneFor,
+      parseMediaPlaylist,
+      segmentIndexAt,
+      playerIdFor,
+      playerHref,
+      platformOf,
+      formFactorOf,
+      hereNoun,
+      playersFor,
+      openLabel,
+      nightMixNote,
+      needsResume,
+      audienceRenderKey,
+      createFeeder,
+      fireSleep,
+      get watchState() { return watch; },
       get searchView() { return { query: searchView.query, ids: searchView.items.map((i) => i.id), hops: searchView.hops.map((h) => h.name) }; },
       mergeSearchResults,
       connectionChips,

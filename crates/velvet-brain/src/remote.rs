@@ -39,9 +39,29 @@ fn clamp_telemetry(telemetry: &mut DeviceTelemetry) {
     clamp_opt_string(&mut telemetry.last_error, 512);
 }
 
+struct SeverChannel(tokio::sync::watch::Sender<bool>);
+
+impl Default for SeverChannel {
+    fn default() -> Self {
+        Self(tokio::sync::watch::channel(false).0)
+    }
+}
+
+type PlanBaseline = (u64, Option<String>);
+
 #[derive(Clone, Default)]
 pub struct RemoteHub {
     inner: Arc<Mutex<HubInner>>,
+    /// Fires on every device-list change (plan commits wait on it for confirmation).
+    changed: Arc<tokio::sync::Notify>,
+    /// One commit at a time per device: a second plan for the same TV re-checks the room
+    /// only after the first one's dispatch settled.
+    commit_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Shutdown sever signal for upgraded WebSocket tasks even while awaiting non-I/O work.
+    sever: Arc<SeverChannel>,
+    /// `(before_rev, before_playback_id)` captured right before dispatching each Play/Throw
+    /// plan so `GET /plans/{id}` reconciliation requires a genuinely new playback/revision.
+    plan_baselines: Arc<Mutex<HashMap<String, PlanBaseline>>>,
 }
 
 #[derive(Default)]
@@ -59,6 +79,48 @@ struct ConnectionEntry {
 struct DeviceEntry {
     summary: ConnectedDeviceSummary,
     connection_id: Option<Uuid>,
+    /// When Tonight's audience was chosen (it decays at the next 4 AM).
+    audience_set: Option<chrono::DateTime<chrono::Local>>,
+}
+
+impl DeviceEntry {
+    /// The summary as every screen sees it (an audience only counts while it has a time).
+    fn live_summary(&self) -> ConnectedDeviceSummary {
+        let mut summary = self.summary.clone();
+        if self.audience_set.is_none() {
+            summary.audience = None;
+        }
+        summary
+    }
+
+    /// Materialize the 4 AM decay: an audience whose boundary passed is cleared *and* the
+    /// room's revision moves, so a plan made under the old audience is stale even when
+    /// nobody waited for the sweep. Returns whether it decayed.
+    fn decay(&mut self, now: chrono::DateTime<chrono::Local>) -> bool {
+        match self.audience_set {
+            Some(set) if audience_expired(set, now) => {
+                self.audience_set = None;
+                self.summary.audience = None;
+                self.summary.room_rev = self.summary.room_rev.wrapping_add(1).max(1);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Tonight's audience set at `set` has lapsed by `now`: a 4 AM boundary passed.
+pub(crate) fn audience_expired(set: chrono::DateTime<chrono::Local>, now: chrono::DateTime<chrono::Local>) -> bool {
+    use chrono::{Duration, NaiveTime, TimeZone};
+    let four = NaiveTime::from_hms_opt(4, 0, 0).expect("valid time");
+    let mut boundary = set.date_naive().and_time(four);
+    if set.naive_local() >= boundary {
+        boundary += Duration::days(1);
+    }
+    match chrono::Local.from_local_datetime(&boundary).earliest() {
+        Some(boundary) => now >= boundary,
+        None => now.naive_local() >= boundary,
+    }
 }
 
 impl RemoteHub {
@@ -88,6 +150,26 @@ impl RemoteHub {
         self.inner.lock().unwrap().connections.len()
     }
 
+    pub fn sever_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.sever.0.subscribe()
+    }
+
+    pub fn sever_all(&self) {
+        self.sever.0.send_replace(true);
+    }
+
+    pub fn remember_plan_baseline(&self, plan_id: &str, before_rev: u64, before_playback: Option<String>) {
+        let mut map = self.plan_baselines.lock().unwrap();
+        if map.len() >= 256 && !map.contains_key(plan_id) {
+            map.clear();
+        }
+        map.insert(plan_id.to_string(), (before_rev, before_playback));
+    }
+
+    pub fn plan_baseline(&self, plan_id: &str) -> Option<(u64, Option<String>)> {
+        self.plan_baselines.lock().unwrap().get(plan_id).cloned()
+    }
+
     pub fn disconnect(&self, connection_id: Uuid) {
         let device_id = {
             let mut inner = self.inner.lock().unwrap();
@@ -101,6 +183,11 @@ impl RemoteHub {
             {
                 device.connection_id = None;
                 device.summary.online = false;
+                // A TV that sleeps ends Guest night (and any named audience).
+                if device.summary.audience.take().is_some() {
+                    device.summary.room_rev = device.summary.room_rev.wrapping_add(1).max(1);
+                }
+                device.audience_set = None;
             }
             device_id
         };
@@ -135,6 +222,7 @@ impl RemoteHub {
                         return;
                     }
                     let before = entry.summary.clone();
+                    let room_moved = room_key(&before) != room_key_of(&screen, now_playing.as_ref());
                     if entry.summary.profile.is_none() {
                         entry.summary.name = device_name;
                     }
@@ -146,6 +234,9 @@ impl RemoteHub {
                     entry.summary.online = true;
                     entry.summary.now_playing = now_playing;
                     entry.summary.screen = Some(screen).filter(|s| !s.is_empty());
+                    if room_moved {
+                        entry.summary.room_rev = entry.summary.room_rev.wrapping_add(1).max(1);
+                    }
                     // TVs report state on every screen change and playback
                     // tick; only fan out a device list when it changed.
                     before != entry.summary
@@ -216,10 +307,149 @@ impl RemoteHub {
             }
             let entry = upsert_profile(&mut inner, profile);
             entry.summary.online = true;
+            entry.summary.room_rev = entry.summary.room_rev.wrapping_add(1).max(1);
             entry.connection_id = Some(connection_id);
         }
         self.broadcast_device_list();
         true
+    }
+
+    /// One device's live summary. A read past 4 AM decays a lapsed audience first (room
+    /// revision bumped, every screen told), never just hides it.
+    pub fn device(&self, device_id: &str) -> Option<ConnectedDeviceSummary> {
+        let (summary, decayed) = {
+            let mut inner = self.inner.lock().unwrap();
+            let device = inner.devices.get_mut(device_id)?;
+            let decayed = device.decay(chrono::Local::now());
+            (device.live_summary(), decayed)
+        };
+        if decayed {
+            self.broadcast_device_list();
+        }
+        Some(summary)
+    }
+
+    /// Set Tonight's audience on a connected TV (`Everyone` clears it). `false` when the
+    /// TV is not connected: an audience only lives while its TV is awake.
+    pub fn set_audience(&self, device_id: &str, audience: velvet_proto::Audience) -> bool {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(device) = inner.devices.get_mut(device_id).filter(|d| d.connection_id.is_some()) else {
+                return false;
+            };
+            device.decay(chrono::Local::now());
+            let before = device.live_summary().audience;
+            if audience.kind == velvet_proto::AudienceKind::Everyone {
+                device.summary.audience = None;
+                device.audience_set = None;
+            } else {
+                device.summary.audience = Some(audience);
+                device.audience_set = Some(chrono::Local::now());
+            }
+            // Whose history a play lands in is part of the room: a plan made before the
+            // audience changed is stale.
+            if device.live_summary().audience != before {
+                device.summary.room_rev = device.summary.room_rev.wrapping_add(1).max(1);
+            }
+        }
+        self.broadcast_device_list();
+        true
+    }
+
+    /// Decay every audience whose 4 AM boundary passed, bumping each room's revision and
+    /// telling every screen (so no phone stays on "Guest night"). Returns how many decayed.
+    pub fn expire_audiences(&self) -> usize {
+        let decayed = {
+            let mut inner = self.inner.lock().unwrap();
+            let now = chrono::Local::now();
+            inner.devices.values_mut().filter_map(|device| device.decay(now).then_some(())).count()
+        };
+        if decayed > 0 {
+            self.broadcast_device_list();
+        }
+        decayed
+    }
+
+    /// Check for a lapsed audience every minute while the brain runs.
+    pub fn spawn_audience_sweeper(&self) -> tokio::task::JoinHandle<()> {
+        let hub = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                hub.expire_audiences();
+            }
+        })
+    }
+
+    /// The commit lock for `device_id` (see [`Self::commit_locks`]).
+    pub fn commit_lock(&self, device_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.commit_locks.lock().unwrap();
+        if locks.len() > 256 {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        locks.entry(device_id.to_string()).or_default().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backdate_audience_for_tests(&self, device_id: &str, hours: i64) {
+        if let Some(device) = self.inner.lock().unwrap().devices.get_mut(device_id) {
+            device.audience_set = device.audience_set.map(|at| at - chrono::Duration::hours(hours));
+        }
+    }
+
+    /// Tonight's audience on a TV (Everyone unless one is set and still current).
+    pub fn audience(&self, device_id: &str) -> velvet_proto::Audience {
+        self.device(device_id).and_then(|d| d.audience).unwrap_or_default()
+    }
+
+    /// Send a command to one registered, connected device. `false` when it is offline.
+    pub fn send_to_device(&self, device_id: &str, event: &RemoteEvent) -> bool {
+        let destination = self
+            .inner
+            .lock()
+            .unwrap()
+            .devices
+            .get(device_id)
+            .and_then(|device| device.connection_id);
+        match destination {
+            Some(id) => {
+                self.send_to_connection(id, serde_json::to_string(event).unwrap_or_else(|_| "{}".into()));
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Wait (at most `timeout`) until `ready` holds for `device_id`'s summary, re-checking
+    /// on every device-list change. Returns whether it held.
+    pub async fn wait_for_device(
+        &self,
+        device_id: &str,
+        timeout: std::time::Duration,
+        ready: impl Fn(&ConnectedDeviceSummary) -> bool,
+    ) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.changed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.device(device_id).is_some_and(|summary| ready(&summary)) {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return self.device(device_id).is_some_and(|summary| ready(&summary));
+            }
+        }
+    }
+
+    /// The household playhead moved: every screen hears it (TVs pause a superseded
+    /// unit; phones refresh their Catch row).
+    pub fn broadcast_playhead_moved(&self, event: &RemoteEvent) {
+        if let Ok(message) = serde_json::to_string(event) {
+            self.broadcast_raw(message);
+        }
     }
 
     /// Drop any live route for a TV ID that was just enrolled, so only its
@@ -252,14 +482,24 @@ impl RemoteHub {
     }
 
     pub fn list_devices(&self) -> Vec<ConnectedDeviceSummary> {
-        let mut devices: Vec<_> = self
-            .inner
-            .lock()
-            .unwrap()
-            .devices
-            .values()
-            .map(|entry| entry.summary.clone())
-            .collect();
+        let (mut devices, decayed) = {
+            let mut inner = self.inner.lock().unwrap();
+            let now = chrono::Local::now();
+            let mut decayed = false;
+            let devices: Vec<_> = inner
+                .devices
+                .values_mut()
+                .map(|device| {
+                    decayed |= device.decay(now);
+                    device.live_summary()
+                })
+                .collect();
+            (devices, decayed)
+        };
+        if decayed {
+            // Every screen hears the decay (the list it builds finds nothing left to decay).
+            self.broadcast_device_list();
+        }
         devices.sort_unstable_by(|a, b| {
             a.name
                 .cmp(&b.name)
@@ -336,6 +576,7 @@ impl RemoteHub {
     }
 
     fn broadcast_device_list(&self) {
+        self.changed.notify_waiters();
         if self.connection_count() != 0 {
             self.broadcast_raw(self.device_list_message());
         }
@@ -414,13 +655,32 @@ fn upsert_profile(inner: &mut HubInner, profile: DeviceProfile) -> &mut DeviceEn
                 screen: None,
                 telemetry: None,
                 profile: None,
+                room_rev: 0,
+                audience: None,
             },
             connection_id: None,
+            audience_set: None,
         });
     entry.summary.name.clone_from(&profile.name);
     entry.summary.model.clone_from(&profile.model);
     entry.summary.profile = Some(profile);
     entry
+}
+
+/// What a room revision tracks: the playing item, its `playback_id` and the screen.
+fn room_key(summary: &ConnectedDeviceSummary) -> (Option<String>, Option<String>, Option<String>) {
+    room_key_of(summary.screen.as_deref().unwrap_or_default(), summary.now_playing.as_ref())
+}
+
+fn room_key_of(
+    screen: &str,
+    now_playing: Option<&velvet_proto::NowPlayingState>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    (
+        now_playing.map(|n| n.media_id.clone()),
+        now_playing.and_then(|n| n.playback_id.clone()),
+        Some(screen.to_string()).filter(|s| !s.is_empty()),
+    )
 }
 
 fn target_device_id(event: &RemoteEvent) -> Option<&str> {
@@ -448,6 +708,39 @@ fn target_device_id(event: &RemoteEvent) -> Option<&str> {
 mod tests {
     use super::*;
     use velvet_proto::{DeviceProfile, DpadAction};
+
+    /// Past 4 AM a plain read decays a lapsed audience for real: the room revision moves
+    /// (so a plan made under it is stale without waiting for the minute sweep) and every
+    /// screen hears the new list. A second read changes nothing.
+    #[tokio::test]
+    async fn reading_past_four_am_materializes_the_decay_and_moves_the_room() {
+        use velvet_proto::{Audience, AudienceKind};
+        let hub = RemoteHub::default();
+        let (tv, mut tv_rx) = hub.connect().unwrap();
+        assert!(hub.register_device(tv, DeviceProfile::fire_tv_aftdct31("tv")));
+        assert!(hub.set_audience("tv", Audience { kind: AudienceKind::Viewer, name: Some("Sam".into()) }));
+        let planned = hub.device("tv").unwrap().room_rev;
+        hub.backdate_audience_for_tests("tv", 30);
+        while tv_rx.try_recv().is_ok() {}
+
+        let read = hub.device("tv").unwrap();
+        assert!(read.audience.is_none(), "the audience decayed");
+        assert!(read.room_rev > planned, "and the room moved with it");
+        let told = tv_rx.try_recv().expect("every screen hears the decay");
+        assert!(told.contains("\"device_list\"") && !told.contains("Sam"), "{told}");
+        assert_eq!(hub.device("tv").unwrap().room_rev, read.room_rev, "a second read moves nothing");
+        assert!(tv_rx.try_recv().is_err());
+        assert_eq!(hub.expire_audiences(), 0, "nothing left for the sweep");
+
+        // The list read decays too.
+        assert!(hub.set_audience("tv", Audience { kind: AudienceKind::Guest, name: None }));
+        let before = hub.device("tv").unwrap().room_rev;
+        hub.backdate_audience_for_tests("tv", 30);
+        let listed = hub.list_devices().into_iter().find(|d| d.device_id == "tv").unwrap();
+        assert!(listed.audience.is_none());
+        assert!(listed.room_rev > before);
+        assert_eq!(hub.audience("tv").kind, AudienceKind::Everyone);
+    }
 
     #[tokio::test]
     async fn two_connections_cannot_claim_the_same_live_device() {
@@ -736,6 +1029,8 @@ mod tests {
                 device_name: "Living Room".into(),
                 screen: "player".into(),
                 now_playing: Some(velvet_proto::NowPlayingState {
+                    season: None,
+                    episode: None,
                     media_id: "series:77001".into(),
                     title: "The Glass Coast".into(),
                     subtitle: Some("S1 · E3 · Tide Gate".into()),
@@ -763,6 +1058,8 @@ mod tests {
                 device_name: "Living Room".into(),
                 screen: "player".into(),
                 now_playing: Some(velvet_proto::NowPlayingState {
+                    season: None,
+                    episode: None,
                     media_id: "movie:9001".into(),
                     title: "Constantine".into(),
                     subtitle: None,

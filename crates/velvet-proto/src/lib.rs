@@ -11,6 +11,9 @@ pub use works::*;
 pub mod throw;
 pub use throw::*;
 
+pub mod watch;
+pub use watch::*;
+
 pub mod connections;
 pub use connections::*;
 
@@ -395,6 +398,33 @@ pub struct DeviceProfile {
     /// The player follows Matroska ordered-chapter editions (Media3 does not).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub supports_ordered_chapters: bool,
+    /// Unified Screen Profile class (`tv` or `browser`). Absent means a TV.
+    #[serde(default, skip_serializing_if = "DeviceClass::is_tv")]
+    pub device_class: DeviceClass,
+    /// Audio codecs the client decodes itself (`aac`, `ac3`, `eac3`, `opus`, `flac`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_decode: Vec<String>,
+    /// The screen can show HDR (a browser on an HDR laptop panel, an HDR TV).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hdr_display: bool,
+    /// Containers the client plays natively (`mp4`, `mkv`, `hls_fmp4`, `webm`, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub containers: Vec<String>,
+}
+
+/// What kind of screen a [`DeviceProfile`] describes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceClass {
+    #[default]
+    Tv,
+    Browser,
+}
+
+impl DeviceClass {
+    pub fn is_tv(&self) -> bool {
+        *self == Self::Tv
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -426,6 +456,10 @@ impl DeviceProfile {
             max_bitrate_mbps: 65,
             has_hi10p_hw: false,
             supports_ordered_chapters: false,
+            device_class: DeviceClass::Tv,
+            audio_decode: Vec::new(),
+            hdr_display: false,
+            containers: Vec::new(),
         }
     }
 
@@ -445,6 +479,10 @@ impl DeviceProfile {
             max_bitrate_mbps: 65,
             has_hi10p_hw: false,
             supports_ordered_chapters: false,
+            device_class: DeviceClass::Tv,
+            audio_decode: Vec::new(),
+            hdr_display: false,
+            containers: Vec::new(),
         }
     }
 }
@@ -695,6 +733,10 @@ pub enum RemoteEvent {
         season: Option<u16>,
         episode: Option<u16>,
         stream_id: Option<String>,
+        /// Start here instead of the stored bookmark (a Throw back from a phone
+        /// lands on its exact playhead). Additive: older TVs ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start_secs: Option<f64>,
     },
     PlaybackControl {
         target_device_id: String,
@@ -727,6 +769,31 @@ pub enum RemoteEvent {
     },
     HistoryRemoved {
         media_id: String,
+    },
+    /// The playhead for one unit changed hands (fenced lease, see `docs/HANDOFF.md`).
+    /// The household's goes to every screen; a named viewer's only to the TVs whose lease
+    /// it was (or is now). A screen still playing that unit under `prev_playback_id`
+    /// pauses cleanly instead of reporting over it.
+    PlayheadMoved {
+        media_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        season: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        episode: Option<u16>,
+        position_secs: f64,
+        owner_name: String,
+        playback_id: String,
+        #[serde(default)]
+        epoch: i64,
+        /// The TV that now owns the playhead, when it is one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        owner_device: Option<String>,
+        /// The lease this one replaced: only the screen playing under it yields.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prev_playback_id: Option<String>,
+        /// Whose playhead it is (`household` or `viewer:<name>`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        viewer_id: Option<String>,
     },
 }
 
@@ -781,6 +848,11 @@ pub struct NowPlayingState {
     pub audio_track: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subtitle_track: Option<String>,
+    /// The playing unit (Wave 3B: a catch lands on the same episode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode: Option<u16>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -797,6 +869,17 @@ pub struct ConnectedDeviceSummary {
     pub telemetry: Option<DeviceTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<DeviceProfile>,
+    /// Room revision: bumped whenever the playing item, its `playback_id` or the
+    /// screen changes. Plans pin it as a precondition (`409` when it moved).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub room_rev: u64,
+    /// Tonight's audience on this TV when it is not Everyone (decays on sleep / 4 AM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<Audience>,
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

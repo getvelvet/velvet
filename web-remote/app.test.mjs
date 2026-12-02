@@ -14,7 +14,7 @@ const ROOT = path.resolve(HERE, "..");
  * as in a browser), stable `querySelector` children, and dialogs that open
  * and close (firing `close` on a later task).
  */
-function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", dom = false } = {}) {
+function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", dom = false, navigator: nav = {}, globals = {}, preset = {} } = {}) {
   const source = fs.readFileSync(path.join(HERE, "app.js"), "utf8");
   let documentObj = null;
   const noopEl = () => {
@@ -100,7 +100,8 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
     receive(event) { this.listeners.get("message")({ data: JSON.stringify(event) }); }
   }
   let exported = null;
-  const storage = new Map();
+  const storage = new Map(Object.entries(preset));
+  const docListeners = new Map();
   const parsedHref = new URL(href);
   const locationObj = {
     href: parsedHref.href,
@@ -135,7 +136,12 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
     Object,
     setTimeout,
     clearTimeout,
-    setInterval,
+    // Periodic work (progress reports) must never keep a failed test file alive.
+    setInterval: (...args) => {
+      const timer = setInterval(...args);
+      timer.unref?.();
+      return timer;
+    },
     clearInterval,
     console,
     fetch: fetchImpl || (async () => ({ ok: false, status: 500, json: async () => ({}) })),
@@ -146,7 +152,10 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
       querySelectorAll: () => [],
       createElement: () => noopEl(),
       createElementNS: () => noopEl(),
-      addEventListener() {},
+      addEventListener(type, handler) {
+        if (!docListeners.has(type)) docListeners.set(type, []);
+        docListeners.get(type).push(handler);
+      },
       visibilityState: "visible",
     },
     window: {
@@ -157,7 +166,7 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
     },
     location: locationObj,
     history: historyObj,
-    navigator: { vibrate() {} },
+    navigator: { vibrate() {}, ...nav },
     localStorage: {
       getItem: (k) => (storage.has(k) ? storage.get(k) : null),
       setItem: (k, v) => storage.set(k, String(v)),
@@ -169,11 +178,15 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
       removeItem() {},
     },
     __VELVET_TEST_HOOK__: (api) => { exported = api; },
+    ...globals,
   };
   sandbox.globalThis = sandbox;
   vm.runInNewContext(source, sandbox, { filename: "web-remote/app.js" });
   assert.ok(exported, "app.js did not invoke __VELVET_TEST_HOOK__");
-  return { api: exported, storage, elementById, replacedUrls, get socket() { return socket; }, focused: () => documentObj.activeElement };
+  const documentDispatch = (type, event = {}) => {
+    for (const handler of docListeners.get(type) || []) handler(event);
+  };
+  return { api: exported, storage, elementById, replacedUrls, sandbox, documentDispatch, get socket() { return socket; }, focused: () => documentObj.activeElement };
 }
 
 test("parseLocationIntent extracts fragment setup tokens and scrubs legacy query tokens", () => {
@@ -675,9 +688,949 @@ test("Choose print for a spine film resolves the film itself, never the parent s
   assert.equal(noYear.year, null);
 });
 
+/* ---------- Wave 3B: Watch here, the playhead lease and tonight's audience ---------- */
+
+const settle = async (rounds = 12) => {
+  for (let i = 0; i < rounds; i++) await new Promise((resolve) => setImmediate(resolve));
+};
+
+function jsonReply(status, body) {
+  return { ok: status >= 200 && status < 300, status, headers: { get: () => "application/json" }, json: async () => body };
+}
+
+const TV = { device_id: "tv-1", name: "Living Room", model: "Shield", online: true };
+const IPHONE = { userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1", maxTouchPoints: 5 };
+const IPAD = { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15", maxTouchPoints: 5 };
+const MAC = { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15", maxTouchPoints: 0 };
+const PIXEL = { userAgent: "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36", maxTouchPoints: 5 };
+const WINDOWS = { userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", maxTouchPoints: 0 };
+const PLAYING = {
+  media_id: "series:1399",
+  title: "Winter Is Coming",
+  subtitle: "S1 · E1",
+  position_secs: 4360,
+  duration_secs: 7440,
+  paused: false,
+  stream_badge: "1080p",
+  playback_id: "tv-play-1",
+  season: 1,
+  episode: 1,
+};
+const SESSION = {
+  sid: "s1",
+  playback_id: "phone-1",
+  lane: "direct",
+  url: "/api/v1/watch/s1/file?c=cap&v=0",
+  start_secs: 4355,
+  duration_secs: 7440,
+  title: "Winter Is Coming",
+  subtitle: "S1 · E1",
+  truth: "Same print",
+  from_device: "tv-1",
+  from_name: "Living Room",
+  audience: { kind: "everyone" },
+  media_id: "series:1399",
+  season: 1,
+  episode: 1,
+  idle_secs: 60,
+};
+
+function textReply(status, text) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: () => "application/vnd.apple.mpegurl" },
+    text: async () => text,
+    arrayBuffer: async () => new TextEncoder().encode(text).buffer,
+  };
+}
+
+/**
+ * A remote whose brain answers from `routes` ("METHOD /path" → (body) => [status, reply]); a
+ * string reply is served as text or bytes (playlists and segments).
+ */
+function watchRemote(routes = {}, options = {}) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const path = String(url).replace(/^https?:\/\/[^/]+/, "");
+    const method = init.method || "GET";
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    calls.push({ path, method, body });
+    const handler = routes[`${method} ${path.split("?")[0]}`];
+    if (!handler) return jsonReply(404, { error: "not found" });
+    const [status, reply] = handler(body, calls);
+    return typeof reply === "string" ? textReply(status, reply) : jsonReply(status, reply);
+  };
+  const remote = loadRemoteHelpers({ fetchImpl, ...options });
+  const video = remote.elementById("watch-video");
+  Object.assign(video, { paused: true, currentTime: 0, duration: Number.NaN, plays: 0, pauses: 0 });
+  video.play = async () => { video.plays += 1; video.paused = false; };
+  video.pause = () => { video.pauses += 1; video.paused = true; };
+  const sent = (suffix) => calls.filter((c) => c.path.split("?")[0].endsWith(suffix));
+  return { remote, calls, video, sent, storage: remote.storage };
+}
+
+function catchRoutes(overrides = {}) {
+  return {
+    "POST /api/v1/plans": (body) => [200, body.intent === "catch"
+      ? { plan_id: "p-catch", intent: "catch", risk: "medium", effects: [], preconditions: { room_rev: 3, online: true }, preview: { lane: "direct", truth: "Same print", start_secs: 4355, audience: { kind: "everyone" } } }
+      : { plan_id: "p-throw", intent: "throw", risk: "medium", effects: [], preconditions: { room_rev: 3, online: true }, preview: { audience: { kind: "everyone" } } }],
+    "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", command_id: "c1", state: "confirmed", watch: SESSION }],
+    "POST /api/v1/plans/p-throw/commit": () => [200, { plan_id: "p-throw", command_id: "c2", state: "confirmed" }],
+    "GET /api/v1/watch/s1": () => [200, { ...SESSION, subtitles: [{ id: 1, label: "English", lang: "en", vtt_url: "/api/v1/watch/s1/subs/1.vtt?c=cap", playlist_url: "/api/v1/watch/s1/subs/1.m3u8?c=cap" }] }],
+    "POST /api/v1/watch/s1/claim": (body) => [200, { playback_id: "phone-1", epoch: 2, owner_name: "iPhone", position_secs: body.position_secs }],
+    "POST /api/v1/watch/s1/release": () => [200, { ok: true, lease: null }],
+    "POST /api/v1/progress": () => [200, { ok: true, applied: true }],
+    ...overrides,
+  };
+}
+
+/** TV playing → tap Watch here → first frame on the phone. */
+async function caught(routes, options) {
+  const harness = watchRemote(routes || catchRoutes(), options);
+  const { remote, video } = harness;
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+  await settle();
+  remote.elementById("catch-here").dispatch("click");
+  await settle();
+  video.dispatch("loadedmetadata");
+  video.dispatch("playing");
+  await settle();
+  return harness;
+}
+
+test("Watch here: the row tells the truth, buffers at pos−5s and pauses the TV only after the phone's first frame", async () => {
+  const { remote, calls, video, sent } = watchRemote(catchRoutes());
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+  await settle();
+
+  const row = remote.elementById("catch-here");
+  assert.equal(row.hidden, false);
+  assert.equal(remote.elementById("catch-title").textContent, "Watch here · 1:12:35");
+  assert.equal(remote.elementById("catch-truth").textContent, "Same print");
+  const preview = sent("/api/v1/plans")[0];
+  assert.equal(preview.body.intent, "catch");
+  assert.equal(preview.body.from, "tv-1");
+  assert.equal(preview.body.screen.device_class, "browser");
+  assert.equal(preview.body.idempotency_key, undefined, "the lazy preview never commits");
+
+  row.dispatch("click");
+  await settle();
+  const [, planned] = sent("/api/v1/plans");
+  const [commit] = sent("/commit");
+  assert.ok(planned.body.idempotency_key);
+  assert.equal(commit.body.idempotency_key, planned.body.idempotency_key);
+  assert.equal(remote.elementById("watch").hidden, false, "the now card becomes the player");
+  assert.equal(remote.elementById("now-live").hidden, true);
+  assert.equal(video.src, "http://127.0.0.1:7420/api/v1/watch/s1/file?c=cap&v=0");
+  assert.equal(remote.elementById("watch-truth").textContent, "Same print");
+  assert.equal(remote.elementById("watch-send-label").textContent, "Send to Living Room");
+  assert.equal(sent("/claim").length, 0, "the TV keeps playing until the phone shows a frame");
+
+  video.dispatch("loadedmetadata");
+  assert.equal(video.currentTime, 4355, "buffered from five seconds before the TV's position");
+  video.dispatch("playing");
+  await settle();
+  const [claim] = sent("/claim");
+  assert.equal(claim.body.position_secs, 4355);
+  assert.equal(remote.elementById("toast-text").textContent, "Moved to this phone");
+  assert.equal(remote.elementById("toast-action").textContent, "Undo");
+  assert.equal(remote.elementById("toast-action").hidden, false);
+  assert.ok(calls.some((c) => c.method === "GET" && c.path === "/api/v1/watch/s1"), "subtitles are fetched after the catch");
+  assert.equal(remote.elementById("watch-subs-value").textContent, "Off");
+
+  remote.elementById("toast-action").dispatch("click");
+  await settle();
+  const [release] = sent("/release");
+  assert.deepEqual(release.body, { undo: true, position_secs: 4355 });
+  assert.equal(remote.elementById("watch").hidden, true);
+  assert.equal(remote.elementById("toast-text").textContent, "Back on Living Room");
+  assert.equal(remote.api.watchState.session, null);
+});
+
+test("Watch here hides when nothing on this phone can play it, and a failed catch leaves the TV alone", async () => {
+  const unavailable = catchRoutes({
+    "POST /api/v1/plans": () => [200, { plan_id: "p-x", intent: "catch", preconditions: { room_rev: 1, online: true }, preview: { lane: "unavailable", truth: "This one only plays on the TV", audience: { kind: "everyone" } } }],
+  });
+  const { remote, sent } = watchRemote(unavailable);
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+  await settle();
+  assert.equal(remote.elementById("catch-here").hidden, true);
+  assert.equal(sent("/commit").length, 0);
+
+  const api = remote.api;
+  assert.equal(api.catchRowFor({ online: true, nowPlaying: PLAYING }, null).truth, "Checking what plays here…");
+  assert.equal(api.catchRowFor({ online: true, nowPlaying: PLAYING }, { failed: true }), null);
+  assert.equal(api.catchRowFor({ online: false, nowPlaying: PLAYING }, null), null);
+  assert.equal(api.catchRowFor({ online: true, nowPlaying: { ...PLAYING, position_secs: 3 } }, null).startSecs, 0);
+
+  const stale = catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [409, { error: "stale", code: "STALE", state: "stale", diff: ["Living Room changed what it is showing"] }],
+  });
+  const second = watchRemote(stale);
+  await second.remote.api.connect();
+  second.remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+  await settle();
+  second.remote.elementById("catch-here").dispatch("click");
+  await settle();
+  assert.equal(second.remote.elementById("watch").hidden, true);
+  assert.equal(second.remote.elementById("toast-text").textContent, "Living Room changed what it’s showing — try again");
+  assert.equal(second.sent("/claim").length, 0);
+});
+
+test("the phone's progress is fenced: superseded or moved elsewhere pauses here, calmly", async () => {
+  let reply = { ok: true, applied: true };
+  const { remote, video, sent } = await caught(catchRoutes({ "POST /api/v1/progress": () => [200, reply] }));
+
+  video.currentTime = 4400;
+  video.paused = false;
+  video.dispatch("pause");
+  await settle();
+  const [first] = sent("/api/v1/progress");
+  assert.equal(first.body.playback_id, "phone-1");
+  assert.equal(first.body.event_seq, 1);
+  assert.equal(first.body.viewer_id, "household");
+  assert.equal(first.body.kind, "series");
+  assert.equal(first.body.season, 1);
+  assert.equal(first.body.position_secs, 4400);
+  assert.equal(first.body.watched, false);
+
+  // Our own lease broadcast is not a move.
+  remote.socket.receive({ type: "playhead_moved", media_id: "series:1399", season: 1, episode: 1, position_secs: 4400, owner_name: "iPhone", playback_id: "phone-1", epoch: 2 });
+  assert.equal(remote.elementById("watch-hold").textContent, "");
+  // Another episode moving is not ours either.
+  remote.socket.receive({ type: "playhead_moved", media_id: "series:1399", season: 1, episode: 2, position_secs: 10, owner_name: "Living Room", playback_id: "tv-play-9", epoch: 1 });
+  assert.equal(remote.elementById("watch-hold").textContent, "");
+
+  reply = { ok: true, applied: false, reason: "superseded", owner_name: "Living Room" };
+  video.paused = false;
+  video.dispatch("pause");
+  await settle();
+  assert.equal(sent("/api/v1/progress")[1].body.event_seq, 2);
+  assert.equal(remote.elementById("watch-hold").textContent, "Playing on Living Room now");
+  assert.equal(remote.api.watchState.claimed, false);
+
+  // Claim again, then the TV takes it back over the socket.
+  video.paused = false;
+  video.dispatch("playing");
+  await settle();
+  assert.equal(remote.api.watchState.claimed, true);
+  const pausesBefore = video.pauses;
+  video.paused = false;
+  remote.socket.receive({ type: "playhead_moved", media_id: "series:1399", season: 1, episode: 1, position_secs: 4410, owner_name: "Living Room", playback_id: "tv-play-2", epoch: 4, owner_device: "tv-1" });
+  assert.equal(video.pauses, pausesBefore + 1);
+  assert.equal(remote.elementById("watch-hold").textContent, "Playing on Living Room now");
+
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+  assert.equal(remote.elementById("watch").hidden, true);
+  assert.equal(sent("/release").at(-1).body.undo, undefined);
+});
+
+test("Sleep pauses, never marks watched, tags the timer bookmark and offers Doze Rewind", async () => {
+  const { remote, video, sent } = await caught();
+  const api = remote.api;
+  assert.deepEqual(["off", 15, 30, 45, "episode"].map(api.sleepNext), [15, 30, 45, "episode", "off"]);
+  assert.equal(api.sleepChipValue({ step: "off" }, 0), "Off");
+  assert.equal(api.sleepChipValue({ step: 15, until: 15 * 60000 }, 60000), "14 min");
+  assert.equal(api.sleepChipValue({ step: "episode" }, 0), "End of episode");
+  assert.equal(api.sleepDue({ step: 15, until: 1000 }, 999), false);
+  assert.equal(api.sleepDue({ step: 15, until: 1000 }, 1000), true);
+  assert.equal(api.sleepDue({ step: "episode" }, 10 ** 12), false);
+  assert.equal(api.sleepDue({ step: "episode" }, 0, true), true);
+
+  const chip = remote.elementById("watch-sleep");
+  const value = remote.elementById("watch-sleep-value");
+  video.currentTime = 4380;
+  chip.dispatch("click");
+  assert.equal(value.textContent, "15 min");
+  chip.dispatch("click");
+  chip.dispatch("click");
+  chip.dispatch("click");
+  assert.equal(value.textContent, "End of episode");
+  chip.dispatch("click");
+  assert.equal(value.textContent, "Off");
+  chip.dispatch("click");
+  assert.equal(value.textContent, "15 min");
+  assert.equal(api.watchState.sleep.bookmark, 4380);
+
+  video.currentTime = 7000; // dozed off; the episode played on
+  video.paused = false;
+  await api.fireSleep();
+  await settle();
+  assert.equal(video.paused, true);
+  const report = sent("/api/v1/progress").at(-1).body;
+  assert.equal(report.timer_bookmark_secs, 4380);
+  assert.equal(report.position_secs, 7000);
+  assert.equal(report.watched, false, "94% through, but a sleep timer never marks watched");
+  assert.equal(value.textContent, "Off");
+  assert.equal(remote.elementById("watch-resume").hidden, false);
+  assert.equal(remote.elementById("watch-resume-label").textContent, "Resume at 1:13:00");
+
+  const plays = video.plays;
+  remote.elementById("watch-resume").dispatch("click");
+  assert.equal(video.currentTime, 4380);
+  assert.equal(video.plays, plays + 1);
+  assert.equal(remote.elementById("watch-resume").hidden, true);
+
+  const plain = api.progressBody(SESSION, { position: 7000, duration: 7440, seq: 9, audience: { kind: "everyone" } });
+  assert.equal(plain.watched, true);
+  assert.equal("timer_bookmark_secs" in plain, false);
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+test("Rotate turns the stage 90° for watching on your side", async () => {
+  const { remote } = await caught();
+  const api = remote.api;
+  assert.deepEqual([0, 90, 270].map(api.rotateNext), [90, 270, 0]);
+  const watchNode = remote.elementById("watch");
+  const chip = remote.elementById("watch-rotate");
+  const upright = remote.elementById("watch-upright");
+  assert.equal(watchNode.dataset.rotate, "0");
+  assert.equal(upright.hidden, true);
+  chip.dispatch("click");
+  assert.equal(watchNode.dataset.rotate, "90");
+  assert.equal(remote.elementById("watch-rotate-value").textContent, "Right");
+  assert.equal(upright.hidden, false);
+  chip.dispatch("click");
+  assert.equal(watchNode.dataset.rotate, "270");
+  assert.equal(remote.elementById("watch-rotate-value").textContent, "Left");
+  upright.dispatch("click");
+  assert.equal(watchNode.dataset.rotate, "0");
+  assert.equal(remote.elementById("watch-rotate-value").textContent, "Off");
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+test("Send to Living Room plans a throw from pos−5s and hands over only once the TV confirms", async () => {
+  const { remote, video, sent } = await caught();
+  assert.equal(remote.api.sendBackStart(3), 0);
+  video.currentTime = 5000;
+  remote.elementById("watch-send").dispatch("click");
+  await settle();
+  const throwPlan = sent("/api/v1/plans").find((c) => c.body.intent === "throw");
+  assert.equal(throwPlan.body.to, "tv-1");
+  assert.equal(throwPlan.body.session, "s1");
+  assert.equal(throwPlan.body.start_secs, 4995);
+  const commit = sent("/api/v1/plans/p-throw/commit")[0];
+  assert.equal(commit.body.idempotency_key, throwPlan.body.idempotency_key);
+  assert.equal(video.paused, true);
+  const release = sent("/release").at(-1);
+  assert.equal(release.body.undo, undefined);
+  assert.equal(release.body.position_secs, 5000);
+  assert.equal(remote.elementById("watch").hidden, true);
+  assert.equal(remote.elementById("toast-text").textContent, "Back on Living Room");
+
+  // Unconfirmed: the phone keeps playing.
+  const unconfirmed = await caught(catchRoutes({
+    "POST /api/v1/plans/p-throw/commit": () => [200, { plan_id: "p-throw", command_id: "c3", state: "sent_unconfirmed" }],
+  }));
+  unconfirmed.video.paused = false;
+  unconfirmed.remote.elementById("watch-send").dispatch("click");
+  await settle();
+  assert.equal(unconfirmed.video.paused, false);
+  assert.equal(unconfirmed.remote.elementById("watch").hidden, false);
+  assert.equal(unconfirmed.remote.elementById("toast-text").textContent, "Living Room hasn’t started yet — still playing here");
+
+  // The TV falls asleep: the button says so and does nothing.
+  unconfirmed.remote.socket.receive({ type: "device_list", devices: [{ ...TV, online: false, now_playing: null }] });
+  const send = unconfirmed.remote.elementById("watch-send");
+  assert.equal(send.disabled, true);
+  assert.equal(unconfirmed.remote.elementById("watch-send-label").textContent, "Living Room is off");
+  unconfirmed.remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+test("Open in Infuse / VLC / IINA asks once, then opens the revocable ticket directly", async () => {
+  const routes = catchRoutes({
+    "POST /api/v1/watch/s1/handoff": () => [200, {
+      url: "/api/v1/watch/s1/file?c=ticket",
+      expires_in: 14400,
+      players: ["infuse://x-callback-url/play?url={url}", "vlc-x-callback://x-callback-url/stream?url={url}", "iina://weblink?url={url}"],
+    }],
+  });
+  const { remote, storage, sent } = await caught(routes, { navigator: MAC });
+  const api = remote.api;
+  assert.equal(api.playerIdFor("vlc-x-callback://x-callback-url/stream?url={url}"), "vlc");
+  assert.equal(api.playerHref("iina://weblink?url={url}", "http://brain/a b"), "iina://weblink?url=http%3A%2F%2Fbrain%2Fa%20b");
+  assert.equal(remote.elementById("watch-open-label").textContent, "Open in Infuse / VLC / IINA");
+  remote.elementById("watch-open").dispatch("click");
+  await settle();
+  assert.equal(sent("/handoff").length, 0, "the first tap asks which app");
+
+  storage.set("velvet.player", "infuse");
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+  const again = await caught(routes, { navigator: MAC });
+  again.storage.set("velvet.player", "infuse");
+  again.remote.elementById("watch-open").dispatch("click");
+  await settle();
+  assert.equal(again.sent("/handoff").length, 1);
+  assert.equal(again.remote.api.watchState.claimed, true, "the TV pauses when the other app opens");
+  again.remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+test("Tonight's audience: the room bar, Guest night, named viewers and the brain's 4 AM decay", async () => {
+  const routes = {
+    "POST /api/v1/devices/tv-1/audience": (body) => [200, { ok: true, audience: body.audience }],
+  };
+  const { remote, storage, sent } = watchRemote(routes);
+  const api = remote.api;
+  assert.equal(api.audienceLabel({ kind: "guest" }), "Guest night");
+  assert.equal(api.audienceLabel({ kind: "viewer", name: "  Sam " }), "Sam");
+  assert.equal(api.audienceLabel({ kind: "viewer", name: "" }), "Everyone");
+  assert.equal(api.audienceLabel(null), "Everyone");
+  assert.equal(api.viewerIdFor({ kind: "viewer", name: "Sam" }), "viewer:sam");
+  assert.equal(api.viewerIdFor({ kind: "guest" }), "guest");
+  assert.equal(api.viewerIdFor({ kind: "everyone" }), "household");
+  assert.equal(api.audienceDetail({ kind: "guest" }), "Nothing tonight is saved to history. Ends when the TV sleeps.");
+  assert.deepEqual(plain(api.audienceOptions(["Sam"], { kind: "viewer", name: "Robin" })).map(api.audienceLabel), ["Everyone", "Robin", "Sam", "Guest night"]);
+
+  await remote.api.connect();
+  const bar = remote.elementById("room-bar");
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: null, audience: { kind: "guest" } }] });
+  assert.equal(bar.hidden, false);
+  assert.equal(remote.elementById("room-bar-room").textContent, "Living Room");
+  assert.equal(remote.elementById("room-bar-audience").textContent, "Guest night");
+  assert.equal(bar.getAttribute("aria-label"), "Tonight’s audience on Living Room: Guest night");
+  // The brain decays a TV's audience at 4 AM or when it sleeps; the bar follows.
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: null }] });
+  assert.equal(remote.elementById("room-bar-audience").textContent, "Everyone");
+
+  remote.elementById("audience-name").value = "  Sam ";
+  remote.elementById("audience-add").dispatch("submit", { preventDefault() {} });
+  await settle();
+  const [chosen] = sent("/api/v1/devices/tv-1/audience");
+  assert.deepEqual(chosen.body, { audience: { kind: "viewer", name: "Sam" } });
+  assert.deepEqual(JSON.parse(storage.get("velvet.viewers")), ["Sam"]);
+  assert.equal(remote.elementById("room-bar-audience").textContent, "Sam");
+
+  // A guest catch inherits the audience: the phone keeps it and writes nothing.
+  const guestSession = { ...SESSION, audience: { kind: "guest" } };
+  const guest = await caught(catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", command_id: "c1", state: "confirmed", watch: guestSession }],
+    "POST /api/v1/progress": () => [200, { ok: true, applied: false, reason: "guest" }],
+  }));
+  assert.equal(guest.storage.get("velvet.audience"), JSON.stringify({ kind: "guest" }));
+  assert.equal(guest.remote.elementById("watch-truth").textContent, "Same print · Guest night");
+  guest.video.paused = false;
+  guest.video.dispatch("pause");
+  await settle();
+  assert.equal(guest.sent("/api/v1/progress").at(-1).body.viewer_id, "guest");
+  assert.equal(guest.remote.elementById("watch-hold").textContent, "", "a guest reply is not a move");
+  guest.remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+test("the MSE feeder's playlist parser and lane choice match the brain's HLS output", () => {
+  const { api } = loadRemoteHelpers();
+  const base = "http://127.0.0.1:7420/api/v1/watch/s1/index.m3u8?c=cap&v=0";
+  const vod = api.parseMediaPlaylist([
+    "#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-TARGETDURATION:3", "#EXT-X-PLAYLIST-TYPE:VOD", "#EXT-X-MEDIA-SEQUENCE:0",
+    '#EXT-X-MAP:URI="init.mp4?c=cap&v=0"',
+    "#EXTINF:2.000,", "seg/0.m4s?c=cap&v=0",
+    "#EXTINF:2.000,", "seg/1.m4s?c=cap&v=0",
+    "#EXTINF:1.500,", "seg/2.m4s?c=cap&v=0",
+    "#EXT-X-ENDLIST",
+  ].join("\n"), base);
+  assert.equal(vod.init, "http://127.0.0.1:7420/api/v1/watch/s1/init.mp4?c=cap&v=0");
+  assert.equal(vod.ended, true);
+  assert.equal(vod.total, 5.5);
+  assert.deepEqual(plain(vod.segments.map((s) => [s.start, s.sn])), [[0, 0], [2, 1], [4, 2]]);
+  assert.equal(vod.segments[1].url, "http://127.0.0.1:7420/api/v1/watch/s1/seg/1.m4s?c=cap&v=0");
+  assert.equal(api.segmentIndexAt(vod.segments, 0), 0);
+  assert.equal(api.segmentIndexAt(vod.segments, 3.9), 1);
+  assert.equal(api.segmentIndexAt(vod.segments, 4), 2);
+  assert.equal(api.segmentIndexAt(vod.segments, 99), 2);
+  const event = api.parseMediaPlaylist("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MAP:URI=\"ev/1/init.mp4\"\n#EXTINF:2.0,\nev/1/0.m4s\n", base);
+  assert.equal(event.ended, false);
+  assert.equal(event.segments.length, 1);
+
+  const remux = { ...SESSION, lane: "remux", url: "/api/v1/watch/s1/index.m3u8?c=cap&v=0", mime: 'video/mp4; codecs="avc1.640028,mp4a.40.2"' };
+  assert.equal(api.watchLaneFor(remux, { native_hls: true }).kind, "native");
+  assert.equal(api.watchLaneFor(remux, { mse: true }, () => true).kind, "mse");
+  assert.equal(api.watchLaneFor(remux, { mse: true }, () => false).kind, "handoff");
+  assert.equal(api.watchLaneFor(SESSION, {}).kind, "direct");
+  assert.equal(api.watchLaneFor({ ...SESSION, lane: "handoff", url: undefined }, { native_hls: true }).kind, "handoff");
+  assert.equal(api.kindFor("movie:603"), "movie");
+  assert.equal(api.kindFor("kitsu:1"), "anime");
+  assert.equal(api.kindFor("tt0944947", 1), "series");
+  const caps = api.screenCaps();
+  assert.equal(caps.device_class, "browser");
+  assert.equal(caps.native_hls, false, "no guessing when the browser can't say");
+});
+
+test("Wave 3B contract fixtures: a thrown start, the playhead moving and tonight's audience", async () => {
+  const events = JSON.parse(fs.readFileSync(path.join(ROOT, "testdata/contract/remote_events.json"), "utf8"));
+  const thrown = events.findLast((e) => e.type === "play_media");
+  const moved = events.findLast((e) => e.type === "playhead_moved");
+  const room = events.findLast((e) => e.type === "device_list");
+  assert.equal(thrown.start_secs, 4313.5);
+  assert.equal(moved.playback_id, "phone-1");
+
+  const remote = loadRemoteHelpers();
+  await remote.api.connect();
+  remote.socket.receive(room);
+  assert.equal(remote.elementById("room-bar-audience").textContent, "Guest night");
+  assert.equal(remote.elementById("catch-title").textContent, "Watch here · 1:11:53");
+  remote.socket.receive(moved); // nothing is playing here: ignored
+  assert.equal(remote.api.watchState.session, null);
+  await settle();
+});
+
+/* ---------- Wave 3B sign-off: the bedside player, the audience sheet and the polish ---------- */
+
+/** A MediaSource stand-in: each append adds one 2 s segment (the init segment adds none). */
+function fakeMse() {
+  const sources = [];
+  class FakeSourceBuffer {
+    mode = "segments";
+    updating = false;
+    appends = 0;
+    listeners = new Map();
+    get buffered() {
+      const end = Math.max(0, this.appends - 1) * 2;
+      return { length: end > 0 ? 1 : 0, start: () => 0, end: () => end };
+    }
+    addEventListener(type, handler) { this.listeners.set(type, handler); }
+    removeEventListener(type) { this.listeners.delete(type); }
+    appendBuffer() {
+      this.appends += 1;
+      setTimeout(() => this.listeners.get("updateend")?.(), 0);
+    }
+    remove() { setTimeout(() => this.listeners.get("updateend")?.(), 0); }
+  }
+  class MediaSource {
+    static isTypeSupported() { return true; }
+    readyState = "open";
+    listeners = new Map();
+    constructor() { sources.push(this); }
+    addEventListener(type, handler) { this.listeners.set(type, handler); }
+    open() { this.listeners.get("sourceopen")?.(); }
+    addSourceBuffer() { return new FakeSourceBuffer(); }
+    endOfStream() {}
+  }
+  class TestURL extends URL {
+    static createObjectURL() { return "blob:velvet"; }
+    static revokeObjectURL() {}
+  }
+  return { MediaSource, URL: TestURL, sources };
+}
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test("the bedside player: a tap on the picture plays or pauses, Escape turns it upright, and the disc leaves the tab order while playing", async () => {
+  const { remote, video } = await caught();
+  const { sandbox, documentDispatch } = remote;
+  const stage = remote.elementById("watch-stage");
+  const disc = remote.elementById("watch-disc");
+  assert.equal(video.paused, false);
+  assert.equal(remote.elementById("watch").dataset.state, "playing");
+  assert.equal(disc.tabIndex, -1, "playing: the hidden disc can't take focus");
+  assert.equal(disc.getAttribute("aria-hidden"), "true");
+
+  stage.dispatch("click", { target: { closest: () => null } });
+  assert.equal(video.paused, true, "a tap on the picture pauses");
+  video.dispatch("pause");
+  await settle();
+  assert.equal(remote.elementById("watch").dataset.state, "paused");
+  assert.equal(disc.tabIndex, 0);
+  assert.equal(disc.getAttribute("aria-hidden"), "false");
+  const plays = video.plays;
+  stage.dispatch("click", { target: { closest: (sel) => (sel === "button" ? disc : null) } });
+  assert.equal(video.plays, plays, "a tap on one of the stage's buttons is that button's");
+  stage.dispatch("click", { target: { closest: () => null } });
+  assert.equal(video.plays, plays + 1, "a tap on the picture plays");
+
+  // Turned on your side: the page under the stage stops scrolling; Escape turns it back.
+  const roots = new Set();
+  const classList = { toggle: (name, on) => (on ? roots.add(name) : roots.delete(name)) };
+  sandbox.document.documentElement = { classList };
+  sandbox.document.body = { classList };
+  remote.elementById("watch-rotate").dispatch("click");
+  assert.equal(remote.elementById("watch").dataset.rotate, "90");
+  assert.ok(roots.has("watch-rotated"));
+  video.paused = false;
+  stage.dispatch("click", { target: { closest: () => null } });
+  assert.equal(video.paused, true, "the turned picture takes taps too");
+  const sentBefore = remote.socket.sent.length;
+  let prevented = false;
+  documentDispatch("keydown", { key: "Escape", preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(remote.elementById("watch").dataset.rotate, "0");
+  assert.equal(roots.has("watch-rotated"), false);
+  assert.equal(remote.socket.sent.length, sentBefore, "Escape never sends Back to the TV while it turns the picture upright");
+
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+test("watching here, the keyboard is the player's: nothing reaches the TV, Space and arrows act on this screen", async () => {
+  const { remote, video } = await caught();
+  const { sandbox, documentDispatch } = remote;
+  sandbox.document.querySelector = () => null; // no sheet open
+  const sentBefore = remote.socket.sent.length;
+  const press = (key, extra = {}) => {
+    let prevented = false;
+    documentDispatch("keydown", { key, preventDefault() { prevented = true; }, ...extra });
+    return prevented;
+  };
+  assert.equal(video.paused, false);
+  assert.equal(press(" "), true);
+  assert.equal(video.paused, true, "Space pauses here");
+  const plays = video.plays;
+  assert.equal(press("k"), true);
+  await settle();
+  assert.equal(video.plays, plays + 1, "K plays here");
+  video.currentTime = 4400;
+  press("ArrowLeft");
+  assert.equal(video.currentTime, 4385, "← skips back 15 s here");
+  press("ArrowRight");
+  press("ArrowRight");
+  assert.equal(video.currentTime, 4415, "→ skips ahead 15 s here");
+  for (const key of ["ArrowUp", "ArrowDown", "Enter", "Backspace", "h", "t"]) {
+    assert.equal(press(key), true, `${key} is swallowed`);
+  }
+  press("Enter", { shiftKey: true });
+  press("f"); // no full screen on a phone: nothing happens
+  const pausedBefore = video.paused;
+  assert.equal(press("Escape"), false, "upright, Escape is the browser's");
+  assert.equal(video.paused, pausedBefore);
+  assert.equal(remote.socket.sent.length, sentBefore, "no key sent anything to the TV");
+
+  // The disc hides while playing: if it had focus, focus moves to the play button.
+  video.paused = true;
+  video.dispatch("pause");
+  await settle();
+  const disc = remote.elementById("watch-disc");
+  let focusedPlay = 0;
+  remote.elementById("watch-play").focus = () => { focusedPlay += 1; };
+  sandbox.document.activeElement = disc;
+  video.paused = false;
+  video.dispatch("playing");
+  await settle();
+  assert.equal(disc.getAttribute("aria-hidden"), "true");
+  assert.equal(focusedPlay, 1, "focus never stays on the hidden disc");
+
+  // Leaving the player leaves full screen with it.
+  let exited = 0;
+  sandbox.document.fullscreenElement = remote.elementById("watch-stage");
+  sandbox.document.exitFullscreen = () => { exited += 1; return Promise.resolve(); };
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+  assert.equal(exited, 1);
+  assert.equal(remote.api.watchState.session, null);
+});
+
+test("a delayed first claim the brain refuses (the TV restarted) pauses here instead of playing over it", async () => {
+  const routes = catchRoutes({
+    "POST /api/v1/watch/s1/claim": () => [409, { error: "the playhead moved to another screen", code: "SUPERSEDED", reason: "superseded", owner_name: "Living Room" }],
+  });
+  const { remote, video, sent } = await caught(routes);
+  assert.equal(sent("/claim").length, 1);
+  assert.equal(remote.api.watchState.claimed, false);
+  assert.equal(video.paused, true, "this screen paused");
+  assert.equal(remote.elementById("watch-hold").textContent, "Playing on Living Room now");
+  assert.notEqual(remote.elementById("toast-text").textContent, "Moved to this phone");
+  assert.equal(sent("/progress").length, 0, "nothing is reported over the TV's lease");
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+test("an event segment that is gone (the brain tore the generation down) resumes at the viewer's place once", async () => {
+  const mse = fakeMse();
+  const REMUX = {
+    ...SESSION,
+    lane: "remux",
+    playlist: "event",
+    url: "/api/v1/watch/s1/index.m3u8?c=cap&v=0",
+    mime: 'video/mp4; codecs="avc1.640028,mp4a.40.2"',
+    offset_secs: 4355,
+  };
+  const playlist = '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MAP:URI="ev/1/init.mp4"\n#EXTINF:2.0,\nev/1/0.m4s\n#EXTINF:2.0,\nev/1/1.m4s\n';
+  let gone = true;
+  const routes = catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", command_id: "c1", state: "confirmed", watch: REMUX }],
+    "GET /api/v1/watch/s1": () => [200, REMUX],
+    "GET /api/v1/watch/s1/index.m3u8": () => [200, playlist],
+    "GET /api/v1/watch/s1/ev/1/init.mp4": () => [200, "init"],
+    "GET /api/v1/watch/s1/ev/1/0.m4s": () => [200, "seg0"],
+    "GET /api/v1/watch/s1/ev/1/1.m4s": () => (gone ? [404, { error: "not found" }] : [200, "seg1"]),
+    "POST /api/v1/watch/s1/resume": (body) => {
+      gone = false;
+      return [200, { ...REMUX, start_secs: body.position_secs, offset_secs: body.position_secs }];
+    },
+  });
+  const harness = watchRemote(routes, { globals: { MediaSource: mse.MediaSource, URL: mse.URL } });
+  const { remote, video, sent } = harness;
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+  await settle();
+  remote.elementById("catch-here").dispatch("click");
+  await settle();
+  mse.sources.at(-1).open();
+  video.dispatch("loadedmetadata");
+  video.paused = false;
+  await sleep(60);
+  const [resume] = sent("/resume");
+  assert.ok(resume, "the vanished segment sent the player through /resume");
+  assert.equal(sent("/resume").length, 1, "once, not a loop");
+  assert.equal(sent("/1.m4s").length, 1, "no retry of a segment that can't come back");
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+test("Tonight's audience sheet: device lists don't rebuild it, arrows only move focus, and Enter or a tap chooses", async () => {
+  const routes = { "POST /api/v1/devices/tv-1/audience": (body) => [200, { ok: true, audience: body.audience }] };
+  const { remote, sent } = watchRemote(routes, { preset: { "velvet.viewers": JSON.stringify(["Sam", "Robin"]) } });
+  const { api, sandbox } = remote;
+  assert.equal(api.audienceRenderKey({ id: "tv-1", name: "Living Room" }, ["Sam", "Robin"], null), api.audienceRenderKey({ id: "tv-1", name: "Living Room" }, ["Robin", "Sam"], { kind: "everyone" }));
+  assert.notEqual(api.audienceRenderKey({ id: "tv-1", name: "Living Room" }, ["Sam"], null), api.audienceRenderKey({ id: "tv-1", name: "Living Room" }, ["Sam"], { kind: "guest" }));
+
+  await api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: null }] });
+  const list = remote.elementById("audience-list");
+  let builds = 0;
+  let radios = [];
+  list.replaceChildren = (...nodes) => {
+    builds += 1;
+    radios = nodes;
+    for (const radio of nodes) radio.focus = () => { sandbox.document.activeElement = radio; };
+  };
+  list.querySelectorAll = () => radios;
+  list.querySelector = () => radios.find((r) => r.getAttribute("aria-checked") === "true");
+  list.contains = (node) => radios.includes(node);
+  const sheet = remote.elementById("audience-sheet");
+  sheet.showModal = () => { sheet.open = true; };
+  remote.elementById("room-bar").dispatch("click");
+  assert.equal(builds, 1);
+  assert.equal(radios.length, 4, "Everyone, Sam, Robin, Guest night");
+
+  // The TV's heartbeat brings the same room: nothing is rebuilt, focus stays put.
+  sandbox.document.activeElement = radios[0];
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: null }] });
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: null }] });
+  assert.equal(builds, 1);
+  assert.equal(sandbox.document.activeElement, radios[0]);
+
+  // Arrows move focus only: nothing is sent, the sheet stays open.
+  list.dispatch("keydown", { key: "ArrowDown", preventDefault() {} });
+  assert.equal(sandbox.document.activeElement, radios[1]);
+  assert.equal(radios[1].tabIndex, 0);
+  assert.equal(radios[0].tabIndex, -1);
+  list.dispatch("keydown", { key: "ArrowUp", preventDefault() {} });
+  list.dispatch("keydown", { key: "ArrowUp", preventDefault() {} });
+  assert.equal(sandbox.document.activeElement, radios[3], "wraps to Guest night");
+  assert.equal(sent("/audience").length, 0, "moving through the choices changes nothing on the TV");
+  assert.equal(sheet.open, true);
+
+  // Enter or Space on a radio button is its click: that chooses.
+  radios[1].dispatch("click");
+  await settle();
+  assert.deepEqual(sent("/audience")[0].body, { audience: { kind: "viewer", name: "Sam" } });
+  assert.equal(builds, 2, "a real change rebuilds once");
+  assert.equal(sandbox.document.activeElement, radios.find((r) => r.getAttribute("aria-checked") === "true"), "focus lands on the new choice");
+});
+
+test("a guest catch keeps its audience: from storage on load, and on the room bar once the TV sleeps", async () => {
+  const fresh = loadRemoteHelpers({ preset: { "velvet.audience": JSON.stringify({ kind: "guest" }) } });
+  assert.deepEqual(plain(fresh.api.watchState.audience), { kind: "guest" });
+  assert.equal(loadRemoteHelpers({ preset: { "velvet.audience": "{nope" } }).api.watchState.audience, null);
+
+  const guestSession = { ...SESSION, audience: { kind: "guest" } };
+  const { remote, storage } = await caught(catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", command_id: "c1", state: "confirmed", watch: guestSession }],
+    "POST /api/v1/progress": () => [200, { ok: true, applied: false, reason: "guest" }],
+  }));
+  assert.equal(storage.get("velvet.audience"), JSON.stringify({ kind: "guest" }));
+  assert.equal(remote.elementById("room-bar-audience").textContent, "Guest night");
+  // The TV sleeps: the brain decays its audience, but this phone is still saving nothing.
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, online: false, now_playing: null }] });
+  assert.equal(remote.elementById("room-bar-audience").textContent, "Guest night");
+  assert.equal(remote.elementById("room-bar-room").textContent, "Living Room");
+  assert.equal(remote.elementById("watch-truth").textContent, "Same print · Guest night");
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+  assert.equal(remote.elementById("room-bar-audience").textContent, "Everyone", "back to the TV's own audience once the phone stops");
+});
+
+test("an event session: the paused feeder stops polling, the Night mix restarts at the viewer, and a long pause resumes there", async () => {
+  let clock = 1000;
+  const mse = fakeMse();
+  const REMUX = {
+    ...SESSION,
+    lane: "remux",
+    playlist: "event",
+    url: "/api/v1/watch/s1/index.m3u8?c=cap&v=0",
+    mime: 'video/mp4; codecs="avc1.640028,mp4a.40.2"',
+    offset_secs: 4355,
+    night_mix_available: true,
+    night_mix: false,
+  };
+  const playlist = '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MAP:URI="ev/1/init.mp4"\n#EXTINF:2.0,\nev/1/0.m4s\n';
+  const routes = catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", command_id: "c1", state: "confirmed", watch: REMUX }],
+    "GET /api/v1/watch/s1": () => [200, REMUX],
+    "GET /api/v1/watch/s1/index.m3u8": () => [200, playlist],
+    "GET /api/v1/watch/s1/ev/1/init.mp4": () => [200, "init"],
+    "GET /api/v1/watch/s1/ev/1/0.m4s": () => [200, "seg0"],
+    "POST /api/v1/watch/s1/audio": (body) => [200, { ...REMUX, night_mix: body.night, start_secs: body.position_secs, offset_secs: body.position_secs }],
+    "POST /api/v1/watch/s1/resume": (body) => [200, { ...REMUX, start_secs: body.position_secs, offset_secs: body.position_secs }],
+  });
+  const harness = watchRemote(routes, { globals: { MediaSource: mse.MediaSource, URL: mse.URL, performance: { now: () => clock } } });
+  const { remote, video, sent } = harness;
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+  await settle();
+  remote.elementById("catch-here").dispatch("click");
+  await settle();
+  assert.equal(remote.api.watchState.lane.kind, "mse");
+  mse.sources.at(-1).open();
+  video.dispatch("loadedmetadata");
+  await sleep(30);
+  const polls = () => sent("/index.m3u8").length;
+  assert.equal(polls(), 1);
+  assert.equal(sent("/0.m4s").length, 1);
+
+  // Playing, the event playlist is polled every 2 s.
+  clock += 2500;
+  await sleep(600);
+  assert.equal(polls(), 2, "playing polls the growing playlist");
+
+  // Paused: no poll, however long it sits.
+  video.paused = true;
+  video.dispatch("pause");
+  clock += 60000;
+  await sleep(700);
+  assert.equal(polls(), 2, "a paused phone never polls, so an idle session stays parked");
+
+  // Night mix: the brain restarts the event at the viewer's place; the offset maps it.
+  video.currentTime = 30;
+  remote.elementById("watch-audio").dispatch("click");
+  await settle();
+  const [audio] = sent("/audio");
+  assert.deepEqual(audio.body, { night: true, position_secs: 4385 });
+  assert.equal(remote.api.watchState.session.offset_secs, 4385);
+  assert.equal(remote.api.watchState.pendingSeek, 0, "the new playlist starts at the viewer's place");
+  video.dispatch("loadedmetadata");
+
+  // A pause longer than the idle teardown: play goes through /resume at the title time.
+  video.paused = true;
+  video.currentTime = 12;
+  remote.api.watchState.pausedAt = Date.now() - 61000;
+  remote.elementById("watch-play").dispatch("click");
+  await settle();
+  const [resume] = sent("/resume");
+  assert.deepEqual(resume.body, { position_secs: 4397 });
+  assert.equal(remote.api.watchState.session.offset_secs, 4397);
+  assert.equal(video.paused, false);
+
+  const api = remote.api;
+  const now = Date.now();
+  assert.equal(api.needsResume(REMUX, now - 44000, now), false, "a short pause plays on");
+  assert.equal(api.needsResume(REMUX, now - 46000, now), true, "15 s before the teardown it already resumes");
+  assert.equal(api.needsResume(REMUX, now - 59000, now), true, "never racing the reaper at the edge");
+  assert.equal(api.needsResume({ ...REMUX, playlist: "vod" }, 1, Date.now()), false, "a VOD playlist respawns on its own");
+  assert.equal(api.needsResume(SESSION, 1, Date.now()), false, "the direct lane never idles out");
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+test("polish: the copy and players follow the platform, the sleep chip knows films, and a failed catch frees the row", async () => {
+  const { api } = loadRemoteHelpers();
+  assert.deepEqual([IPHONE, IPAD, MAC, PIXEL, WINDOWS, {}].map(api.platformOf), ["ios", "ios", "macos", "android", "windows", "other"]);
+  assert.deepEqual([IPHONE, IPAD, MAC, PIXEL, WINDOWS, {}].map(api.formFactorOf), ["phone", "tablet", "computer", "phone", "computer", "phone"]);
+  assert.equal(api.formFactorOf({ userAgent: "Mozilla/5.0 (Linux; Android 15; SM-X910) AppleWebKit/537.36 Chrome/131.0 Safari/537.36" }), "tablet");
+  assert.deepEqual(["phone", "tablet", "computer"].map(api.hereNoun), ["this phone", "this device", "this computer"]);
+  const names = (platform) => plain(api.playersFor(platform).map((p) => p.name));
+  assert.deepEqual(names("ios"), ["Infuse", "VLC"]);
+  assert.deepEqual(names("macos"), ["Infuse", "VLC", "IINA"]);
+  assert.deepEqual(names("android"), ["VLC"]);
+  assert.deepEqual(names("windows"), ["VLC"]);
+  assert.equal(api.openLabel(api.playersFor("macos"), null), "Open in Infuse / VLC / IINA");
+  assert.equal(api.openLabel(api.playersFor("ios"), "iina"), "Open in Infuse / VLC", "a player this platform lacks is never remembered");
+  assert.equal(api.openLabel(api.playersFor("ios"), "infuse"), "Open in Infuse");
+  assert.equal(api.sleepChipValue({ step: "episode" }, 0, true), "End of film");
+  assert.equal(api.sleepChipValue({ step: "episode" }, 0, false), "End of episode");
+  assert.equal(api.nightMixNote({ lane: "direct" }), "Night mix isn’t available in direct playback");
+  assert.equal(api.nightMixNote({ lane: "remux" }), "Night mix isn’t available for this print");
+
+  // On a Mac: "this computer", a full-screen button, and the film's own sleep label.
+  const movie = { ...SESSION, media_id: "movie:603", season: null, episode: null, title: "The Matrix", subtitle: null };
+  const routes = catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", command_id: "c1", state: "confirmed", watch: movie }],
+    "GET /api/v1/watch/s1": () => [200, movie],
+  });
+  const harness = watchRemote(routes, { navigator: MAC });
+  const { remote } = harness;
+  let fullscreens = 0;
+  remote.elementById("watch-stage").requestFullscreen = async () => { fullscreens += 1; };
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: { ...PLAYING, media_id: "movie:603", season: null, episode: null } }] });
+  await settle();
+  assert.equal(remote.elementById("catch-kicker").textContent, "Continue on this computer");
+  assert.match(remote.elementById("catch-here").getAttribute("aria-label"), /^Continue on this computer\. /);
+  remote.elementById("catch-here").dispatch("click");
+  await settle();
+  harness.video.dispatch("loadedmetadata");
+  harness.video.dispatch("playing");
+  await settle();
+  assert.equal(remote.elementById("toast-text").textContent, "Moved to this computer");
+  const button = remote.elementById("watch-fullscreen");
+  assert.equal(button.hidden, false);
+  button.dispatch("click");
+  assert.equal(fullscreens, 1);
+  for (let i = 0; i < 4; i++) remote.elementById("watch-sleep").dispatch("click");
+  assert.equal(remote.elementById("watch-sleep-value").textContent, "End of film");
+  assert.equal(remote.elementById("watch-audio").getAttribute("aria-label"), "Audio: original. Night mix isn’t available in direct playback");
+  remote.elementById("watch-audio").dispatch("click");
+  assert.equal(remote.elementById("toast-text").textContent, "Night mix isn’t available in direct playback");
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+
+  // On an iPhone: "this phone", no full-screen button, Infuse and VLC only.
+  const phone = await caught(catchRoutes(), { navigator: IPHONE });
+  assert.equal(phone.remote.elementById("catch-kicker").textContent, "Continue on this phone");
+  assert.equal(phone.remote.elementById("watch-fullscreen").hidden, true);
+  assert.equal(phone.remote.elementById("watch-open-label").textContent, "Open in Infuse / VLC");
+  phone.remote.elementById("watch-stop").dispatch("click");
+  await settle();
+
+  // A failed catch: the row is tappable again in the same render, not on the next tick.
+  const stale = watchRemote(catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [409, { error: "stale", code: "STALE", state: "stale", diff: [] }],
+  }));
+  await stale.remote.api.connect();
+  stale.remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+  await settle();
+  const row = stale.remote.elementById("catch-here");
+  row.dispatch("click");
+  await settle();
+  assert.equal(stale.remote.api.watchState.busy, false);
+  assert.equal(row.disabled, false);
+});
+
+test("the watch-here styles: a quiet champagne, no card glow, the turned stage's insets, and dimming that never reaches the player", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  assert.ok(css.includes('.app[data-here="true"] { --media-accent: rgba(216, 184, 120, 0.62) !important; }'));
+  assert.match(css, /\.app\[data-here="true"\] \.now,\s*\.app\[data-here="true"\] \.now\[data-active="true"\] \{ border-color: transparent; box-shadow: none; \}/);
+  assert.match(css, /\.app\[data-here="true"\] #watch-scrub::-webkit-slider-thumb \{ box-shadow: 0 0 0 3px rgb\(216 184 120 \/ 0\.16\); \}/);
+  assert.ok(css.includes("html.watch-rotated, body.watch-rotated { overflow: hidden; }"));
+  assert.match(css, /\.watch\[data-rotate="90"\] \.watch-upright \{\s*top: calc\(env\(safe-area-inset-right, 0px\) \+ 10px\);\s*right: calc\(env\(safe-area-inset-bottom, 0px\) \+ 10px\);/);
+  assert.match(css, /\.watch\[data-rotate="270"\] \.watch-upright \{\s*top: calc\(env\(safe-area-inset-left, 0px\) \+ 10px\);\s*right: calc\(env\(safe-area-inset-top, 0px\) \+ 10px\);/);
+  // Dimming for a sleeping TV is scoped to the TV's controls; the phone's own player stays lit.
+  const dims = [...css.matchAll(/\.app\[data-ready="false"\] ([^,{]+)/g)].map((m) => m[1].trim());
+  assert.deepEqual(dims, [".dpad", ".cluster", "#now-live .transport", "#now-live .scrub", "#now-live .now-next", ".dpad"]);
+});
+
 /* ---------- Wave 3A: local-first recall, connections, Tonight ---------- */
 
-const jsonReply = (body, { status = 200, delayMs = 0 } = {}) => new Promise((resolve) => {
+const w3aJsonReply = (body, { status = 200, delayMs = 0 } = {}) => new Promise((resolve) => {
   setTimeout(() => resolve({
     ok: status >= 200 && status < 300,
     status,
@@ -685,7 +1638,7 @@ const jsonReply = (body, { status = 200, delayMs = 0 } = {}) => new Promise((res
     json: async () => body,
   }), delayMs);
 });
-const settle = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
+const w3aSettle = (ms = 30) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const VILLENEUVE = { role: "directed_by", kind: "person", id: "tmdb:person:137427", name: "Denis Villeneuve", titles: 6 };
 
@@ -695,7 +1648,7 @@ test("search paints local recall first, then appends provider hits without movin
     calls.push(String(url));
     if (String(url).startsWith("/api/v1/recall")) {
       // Recall answers after the provider here; local rows must still lead.
-      return jsonReply({
+      return w3aJsonReply({
         query: "villeneuve",
         works: [
           { id: "movie:329865", kind: "movie", title: "Arrival", year: 2016 },
@@ -705,7 +1658,7 @@ test("search paints local recall first, then appends provider hits without movin
         elapsed_us: 900,
       }, { delayMs: 40 });
     }
-    return jsonReply([
+    return w3aJsonReply([
       { id: "movie:693134", kind: "movie", title: "Dune: Part Two" },
       { id: "movie:438631", kind: "movie", title: "Dune" },
       { id: "movie:329865", kind: "movie", title: "Arrival" },
@@ -714,7 +1667,7 @@ test("search paints local recall first, then appends provider hits without movin
   const remote = loadRemoteHelpers({ fetchImpl });
   remote.elementById("search-input").value = "villeneuve";
   remote.api.runSearch();
-  await settle(120);
+  await w3aSettle(120);
   assert.ok(calls[0].startsWith("/api/v1/recall?q=villeneuve"), calls[0]);
   assert.ok(calls[1].startsWith("/api/v1/search?q=villeneuve"), calls[1]);
   const view = plain(remote.api.searchView);
@@ -727,23 +1680,23 @@ test("search paints local recall first, then appends provider hits without movin
 test("an older brain without /recall still searches, and a failed provider keeps local rows", async () => {
   const older = loadRemoteHelpers({
     fetchImpl: (url) => (String(url).startsWith("/api/v1/recall")
-      ? jsonReply({ error: "not found" }, { status: 404 })
-      : jsonReply([{ id: "movie:438631", kind: "movie", title: "Dune" }])),
+      ? w3aJsonReply({ error: "not found" }, { status: 404 })
+      : w3aJsonReply([{ id: "movie:438631", kind: "movie", title: "Dune" }])),
   });
   older.elementById("search-input").value = "dune";
   older.api.runSearch();
-  await settle();
+  await w3aSettle();
   assert.deepEqual(plain(older.api.searchView).ids, ["movie:438631"]);
   assert.equal(older.elementById("search-status").textContent, "1 result");
 
   const offline = loadRemoteHelpers({
     fetchImpl: (url) => (String(url).startsWith("/api/v1/recall")
-      ? jsonReply({ query: "arr", works: [{ id: "movie:329865", kind: "movie", title: "Arrival" }], entities: [] })
-      : jsonReply({ error: "rate limited" }, { status: 429 })),
+      ? w3aJsonReply({ query: "arr", works: [{ id: "movie:329865", kind: "movie", title: "Arrival" }], entities: [] })
+      : w3aJsonReply({ error: "rate limited" }, { status: 429 })),
   });
   offline.elementById("search-input").value = "arr";
   offline.api.runSearch();
-  await settle();
+  await w3aSettle();
   assert.deepEqual(plain(offline.api.searchView).ids, ["movie:329865"]);
   assert.equal(offline.elementById("search-status").textContent, "1 result · Couldn’t search further.");
   assert.equal(offline.elementById("search-retry").hidden, false);
@@ -794,9 +1747,9 @@ test("Connection Sheet paints local works first, then settles into the brain's c
   const fetchImpl = (url) => {
     calls.push(String(url));
     if (String(url).includes("local=1")) {
-      return jsonReply({ ...VILLENEUVE, items: [{ id: "movie:329865", kind: "movie", title: "Arrival" }], total: 1, watched: 1, summary: "1 film · 1 watched", enriched: false });
+      return w3aJsonReply({ ...VILLENEUVE, items: [{ id: "movie:329865", kind: "movie", title: "Arrival" }], total: 1, watched: 1, summary: "1 film · 1 watched", enriched: false });
     }
-    return jsonReply({
+    return w3aJsonReply({
       ...VILLENEUVE,
       items: [
         { id: "movie:693134", kind: "movie", title: "Dune: Part Two" },
@@ -812,7 +1765,7 @@ test("Connection Sheet paints local works first, then settles into the brain's c
   const remote = loadRemoteHelpers({ fetchImpl });
   const [conn, zimmer] = plain(remote.api.connectionChips([VILLENEUVE, { role: "scored_by", kind: "person", id: "tmdb:person:947", name: "Hans Zimmer", titles: 9 }]));
   remote.api.openConnection(conn, { siblings: [conn, zimmer], origin: { mediaId: "movie:693134", kind: "movie", ids: null } });
-  await settle();
+  await w3aSettle();
   assert.equal(calls[0], "/api/v1/connections/person/tmdb%3Aperson%3A137427?role=directed_by&local=1");
   assert.equal(calls[1], "/api/v1/connections/person/tmdb%3Aperson%3A137427?role=directed_by");
   const view = plain(remote.api.wallView);
@@ -827,10 +1780,10 @@ test("Connection Sheet paints local works first, then settles into the brain's c
 const villeneuveWall = ({ fullDelayMs = 0 } = {}) => (url) => {
   const u = String(url);
   if (u.startsWith("/api/v1/connections/") && u.includes("local=1")) {
-    return jsonReply({ ...VILLENEUVE, items: [{ id: "movie:329865", kind: "movie", title: "Arrival" }], summary: "1 film" });
+    return w3aJsonReply({ ...VILLENEUVE, items: [{ id: "movie:329865", kind: "movie", title: "Arrival" }], summary: "1 film" });
   }
   if (u.startsWith("/api/v1/connections/")) {
-    return jsonReply({
+    return w3aJsonReply({
       ...VILLENEUVE,
       items: [
         { id: "movie:693134", kind: "movie", title: "Dune: Part Two" },
@@ -840,15 +1793,15 @@ const villeneuveWall = ({ fullDelayMs = 0 } = {}) => (url) => {
       summary: "3 films",
     }, { delayMs: fullDelayMs });
   }
-  if (u.endsWith("/connections")) return jsonReply([VILLENEUVE]);
-  return jsonReply({ id: "movie:335984", kind: "movie", title: "Blade Runner 2049" });
+  if (u.endsWith("/connections")) return w3aJsonReply([VILLENEUVE]);
+  return w3aJsonReply({ id: "movie:335984", kind: "movie", title: "Blade Runner 2049" });
 };
 
 test("the canonical reorder reuses painted tiles and keeps scroll and keyboard focus", async () => {
   const remote = loadRemoteHelpers({ dom: true, fetchImpl: villeneuveWall({ fullDelayMs: 60 }) });
   const [conn] = plain(remote.api.connectionChips([VILLENEUVE]));
   remote.api.openConnection(conn);
-  await settle(30);
+  await w3aSettle(30);
   const grid = remote.elementById("connection-grid");
   assert.deepEqual(grid.children.map((li) => li.dataset.id), ["movie:329865"]);
   const arrival = grid.children[0];
@@ -856,7 +1809,7 @@ test("the canonical reorder reuses painted tiles and keeps scroll and keyboard f
   arrivalButton.focus();
   const body = remote.elementById("connection-sheet").querySelector(".sheet-body");
   body.scrollTop = 240;
-  await settle(100);
+  await w3aSettle(100);
   assert.deepEqual(grid.children.map((li) => li.dataset.id), ["movie:693134", "movie:329865", "movie:335984"]);
   assert.equal(grid.children[1], arrival, "the painted Arrival tile is moved, not rebuilt");
   assert.equal(body.scrollTop, 240);
@@ -885,7 +1838,7 @@ test("a Connection Sheet poster opens Title Detail, and its crew chip hops back 
   const remote = loadRemoteHelpers({ dom: true, fetchImpl: (url) => { calls.push(String(url)); return wallFetch(url); } });
   const [conn] = plain(remote.api.connectionChips([VILLENEUVE]));
   remote.api.openConnection(conn);
-  await settle(40);
+  await w3aSettle(40);
   const wallSheet = remote.elementById("connection-sheet");
   const titleSheet = remote.elementById("title-sheet");
   const grid = remote.elementById("connection-grid");
@@ -894,7 +1847,7 @@ test("a Connection Sheet poster opens Title Detail, and its crew chip hops back 
   // Detail, not playback: the living room keeps playing.
   assert.equal(titleSheet.open, true);
   assert.equal(wallSheet.open, true);
-  await settle(40);
+  await w3aSettle(40);
   assert.ok(calls.includes("/api/v1/media/movie%3A335984"), calls.join("\n"));
   assert.ok(!(remote.socket?.sent ?? []).some((m) => /play/.test(m?.type ?? m?.cmd ?? "")));
   // Title → Connection: the wall beneath comes forward with the new node.
@@ -906,12 +1859,12 @@ test("a Connection Sheet poster opens Title Detail, and its crew chip hops back 
 test("clearing search also clears its Entity Hops", async () => {
   const remote = loadRemoteHelpers({
     fetchImpl: (url) => (String(url).startsWith("/api/v1/recall")
-      ? jsonReply({ query: "villeneuve", works: [], entities: [VILLENEUVE] })
-      : jsonReply([])),
+      ? w3aJsonReply({ query: "villeneuve", works: [], entities: [VILLENEUVE] })
+      : w3aJsonReply([])),
   });
   remote.elementById("search-input").value = "villeneuve";
   remote.api.runSearch();
-  await settle();
+  await w3aSettle();
   assert.deepEqual(plain(remote.api.searchView).hops, ["Denis Villeneuve"]);
   assert.equal(remote.elementById("search-hops").hidden, false);
   remote.elementById("search-input").value = "v";
@@ -921,7 +1874,7 @@ test("clearing search also clears its Entity Hops", async () => {
 });
 
 test("a tight Ends Before budget with no fits shows the calm Tonight copy and Under 95", async () => {
-  const remote = loadRemoteHelpers({ fetchImpl: () => jsonReply({ items: [], has_more: false }) });
+  const remote = loadRemoteHelpers({ fetchImpl: () => w3aJsonReply({ items: [], has_more: false }) });
   remote.api.renderShelfGroups(remote.api.shelfGroupsFor("movies", [
     { id: "tonight:ends_before:movies", label: "Ends Before 11 PM", section: "movies", group: "list" },
     { id: "tonight:under95:movies", label: "Under 95 Minutes", section: "movies", group: "list" },
@@ -994,7 +1947,7 @@ test("playback failures show TorBox's limit on the phone for the selected TV", a
   const { device } = skipFixture();
   reportPlayback(remote, device, null);
   remote.socket.receive({ type: "playback_failed", device_id: "another-tv", code: "TORBOX_MONTHLY_LIMIT" });
-  const toast = remote.elementById("toast");
+  const toast = remote.elementById("toast-text");
   assert.equal(toast.textContent, "");
   remote.socket.receive({ type: "playback_failed", device_id: device.device_id, code: "TORBOX_MONTHLY_LIMIT" });
   assert.equal(toast.textContent, "TorBox has reached its monthly download limit.");

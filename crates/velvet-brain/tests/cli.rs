@@ -891,7 +891,11 @@ async fn mcp_subcommand_roundtrips_against_live_brain() {
 
     let list: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(list["id"], 2);
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 13);
+    for name in ["velvet_plan", "velvet_commit", "velvet_plan_status", "velvet_play_on_tv"] {
+        assert!(tools.iter().any(|t| t["name"] == name), "missing {name}");
+    }
 
     let doctor: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(doctor["id"], 3);

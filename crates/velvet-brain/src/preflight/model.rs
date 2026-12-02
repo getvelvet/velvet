@@ -397,4 +397,7 @@ pub struct ContainerFacts {
     pub tracks_complete: bool,
     /// Matroska `StereoMode` (0x53B8) > 0 on the main video track: a 3D print.
     pub stereo_3d: bool,
+    /// MP4 only: the main video track's sample entry (`hvc1`, `hev1`, `avc1`…). Apple
+    /// players take HEVC in MP4 only as `hvc1`, so the Watch Here direct lane needs it.
+    pub video_sample_entry: Option<[u8; 4]>,
 }

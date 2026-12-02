@@ -8,12 +8,16 @@
 //! This reader is only ever driven lazily for one file (never by facts probes). It reads
 //! the EBML/Segment headers, `Info` (the timestamp scale), `Tracks` (which tracks are
 //! subtitles) and exactly one `Cues` element, bounded by [`MAX_CUES_BYTES`].
+//!
+//! The same index lists every **video keyframe** (mkvmerge and FFmpeg both cue each one),
+//! which is what gives a catching phone a full VOD timeline: Watch Here cuts its HLS
+//! segments exactly at these timestamps (`watch::hls`).
 
 use super::super::model::{SparseBytes, SubTrack};
 use super::{
     Children, Got, Hdr, ID_CUES, ID_INFO, ID_TIMESTAMP_SCALE, ID_TRACK_ENTRY, ID_TRACKS, MAX_NEED,
-    TRACK_SUBTITLE, fetch, leaves, need_window, open_segment, parse_track_entry, read_header,
-    read_seek_index, sub_track, uint, walk_segment,
+    TRACK_SUBTITLE, TRACK_VIDEO, fetch, leaves, need_window, open_segment, parse_track_entry,
+    read_header, read_seek_index, sub_track, uint, walk_segment,
 };
 
 /// The largest `Cues` element (header included) auto-sync will fetch.
@@ -24,6 +28,8 @@ const MAX_HEADER: u64 = 12;
 const MAX_CUE_POINTS: u32 = 250_000;
 /// Subtitle cue positions kept across all tracks.
 const MAX_SUB_POSITIONS: usize = 120_000;
+/// Video keyframes kept (a 48 h file cued every second).
+const MAX_KEYFRAMES: usize = 200_000;
 /// Cue times past two days are corrupt, not cinema.
 const MAX_CUE_MS: i64 = 48 * 3_600_000;
 
@@ -59,6 +65,8 @@ impl CueTrack {
 pub struct CueIndex {
     /// Enabled subtitle tracks with at least one cue, in track order.
     pub tracks: Vec<CueTrack>,
+    /// Cued keyframes of the main (first enabled) video track, ascending ms, deduplicated.
+    pub keyframes_ms: Vec<i64>,
     /// Size of the `Cues` element that was read (header included).
     pub cues_bytes: u64,
 }
@@ -105,9 +113,13 @@ pub fn read_cues(bytes: &SparseBytes) -> CueStep {
     }
 
     let mut subs = None;
+    let mut video = None;
     match scan.tracks.or(seek.tracks) {
         Some(at) => match fetch(bytes, at, ID_TRACKS, MAX_NEED) {
-            (Got::Full(payload), _) => subs = Some(subtitle_tracks(payload)),
+            (Got::Full(payload), _) => {
+                subs = Some(subtitle_tracks(payload));
+                video = video_track(payload);
+            }
             (_, None) => return CueStep::Fail("matroska Tracks unreadable"),
             (_, more) => need = need.or(more),
         },
@@ -183,9 +195,10 @@ pub fn read_cues(bytes: &SparseBytes) -> CueStep {
         return CueStep::Fail("matroska Info or Tracks missing");
     };
     let payload = &in_hand[cues.len..total_len as usize];
-    match cue_times(payload, scale, &subs) {
-        Some(tracks) => CueStep::Done(CueIndex {
+    match cue_times(payload, scale, &subs, video) {
+        Some((tracks, keyframes_ms)) => CueStep::Done(CueIndex {
             tracks,
+            keyframes_ms,
             cues_bytes: total_len,
         }),
         None => CueStep::Fail("matroska Cues malformed"),
@@ -209,9 +222,22 @@ fn subtitle_tracks(payload: &[u8]) -> Vec<SubTrack> {
         .collect()
 }
 
-/// Per-subtitle-track cue times. `None` when the index is structurally broken (a torn
-/// `CuePoint` or no clean end); a few unusable points are skipped, not fatal.
-fn cue_times(payload: &[u8], scale_ns: u64, subs: &[SubTrack]) -> Option<Vec<CueTrack>> {
+/// The main video track's number: the first enabled video track.
+fn video_track(payload: &[u8]) -> Option<u64> {
+    Children::new(payload)
+        .filter(|c| c.complete && c.id == ID_TRACK_ENTRY)
+        .map(|entry| parse_track_entry(entry.data))
+        .find(|t| t.kind == TRACK_VIDEO && t.enabled && t.number > 0)
+        .map(|t| u64::from(t.number))
+}
+
+type CueTimes = (Vec<CueTrack>, Vec<i64>);
+
+/// Per-subtitle-track cue times and the main video track's keyframes. `None` when the
+/// index is structurally broken (a torn `CuePoint` or no clean end); a few unusable
+/// points are skipped, not fatal.
+fn cue_times(payload: &[u8], scale_ns: u64, subs: &[SubTrack], video: Option<u64>) -> Option<CueTimes> {
+    let mut keyframes: Vec<i64> = Vec::new();
     let mut per_track: Vec<Vec<(i64, Option<i64>)>> = vec![Vec::new(); subs.len()];
     // Track number -> slot, built once (a position lookup must not rescan the track list).
     let mut slots: std::collections::HashMap<u64, usize> = std::collections::HashMap::with_capacity(subs.len());
@@ -249,6 +275,13 @@ fn cue_times(payload: &[u8], scale_ns: u64, subs: &[SubTrack]) -> Option<Vec<Cue
                     _ => {}
                 }
             }
+            if track.is_some() && track == video {
+                if keyframes.len() == MAX_KEYFRAMES {
+                    return None;
+                }
+                keyframes.push(start);
+                continue;
+            }
             let Some(slot) = track.and_then(|n| slots.get(&n).copied()) else {
                 continue;
             };
@@ -262,8 +295,10 @@ fn cue_times(payload: &[u8], scale_ns: u64, subs: &[SubTrack]) -> Option<Vec<Cue
     if !points.clean() {
         return None;
     }
-    Some(
-        subs.iter()
+    keyframes.sort_unstable();
+    keyframes.dedup();
+    let tracks = subs
+        .iter()
             .zip(per_track)
             .filter(|(_, cues)| !cues.is_empty())
             .map(|(sub, mut cues)| {
@@ -274,8 +309,8 @@ fn cue_times(payload: &[u8], scale_ns: u64, subs: &[SubTrack]) -> Option<Vec<Cue
                     cues,
                 }
             })
-            .collect(),
-    )
+            .collect();
+    Some((tracks, keyframes))
 }
 
 fn to_ms(ticks: u64, scale_ns: u64) -> Option<i64> {
@@ -472,6 +507,8 @@ mod tests {
         );
         assert_eq!(index.tracks[0].spans()[2], (70_500, 73_500));
         assert_eq!(index.tracks[1].starts(), [64_000, 65_900]);
+        // The video track's cues are its keyframes (Watch Here's VOD segment grid).
+        assert_eq!(index.keyframes_ms, [0, 64_000]);
     }
 
     #[test]

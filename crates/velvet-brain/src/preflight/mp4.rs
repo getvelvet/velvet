@@ -851,6 +851,7 @@ fn apply_video(main: &Trak, movie: &Movie, facts: &mut ContainerFacts) {
     let cfg = entry.config.unwrap_or_default();
     let vcodec = video_codec(entry.format, entry.object_type);
     facts.vcodec = vcodec;
+    facts.video_sample_entry = vcodec.map(|_| entry.format);
     let entry_size = (entry.width > 0 && entry.height > 0)
         .then(|| (u32::from(entry.width), u32::from(entry.height)));
     let size = entry_size.or(main.tkhd_size.filter(|(w, h)| *w > 0 && *h > 0));
@@ -1467,6 +1468,8 @@ mod tests {
             (facts.width, facts.height, facts.bit_depth),
             (Some(3840), Some(2160), Some(10))
         );
+        // The sample entry is kept: Safari takes `hvc1` but not `hev1` in a file.
+        assert_eq!(facts.video_sample_entry, Some(*b"hvc1"));
         // dvh1 profile 5
         let p5 = visual(
             b"dvh1",
@@ -1492,6 +1495,7 @@ mod tests {
         .concat();
         let facts = done(parse_mp4(&sparse(&f)));
         assert_eq!((facts.hdr, facts.hdr_evidence), (HdrFormat::Hlg, true));
+        assert_eq!(facts.video_sample_entry, Some(*b"hev1"));
     }
 
     #[test]

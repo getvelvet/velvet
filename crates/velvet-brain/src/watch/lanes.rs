@@ -1,0 +1,553 @@
+//! The **Lane Planner**: a pure decision from byte-truth facts, the catching screen and the
+//! brain's environment to one way of playing a print on a phone or computer.
+//!
+//! * `Direct` — a verified seekable MP4 whose codecs the screen decodes (SDR, or HDR on an
+//!   HDR display). Bytes go through the brain's ranged proxy; a CDN URL only for a viewer
+//!   on the brain's own LAN (same public IP, so an IP-locked debrid link still works).
+//! * `Remux` — video stream-copied into fragmented-MP4 HLS (`hvc1`-tagged HEVC, Dolby
+//!   Vision profile 7 with its RPU/EL NAL units stripped, profile 8 played as its base
+//!   layer; profile 5 never), audio copied when the screen decodes it or made stereo AAC,
+//!   optionally the night mix. A full VOD timeline when the MKV has `Cues`, otherwise an
+//!   honest event playlist that grows as it is made.
+//! * `Sibling` — the active print can't play here at all (Dolby Vision 5, HDR on an SDR
+//!   panel, a codec the screen lacks): a timing-identical lighter print plays instead.
+//! * `Handoff` — no in-browser lane: a ranged ticket for Infuse / VLC / IINA.
+//!
+//! Viewer copy never names a lane, a container or a tool.
+
+use velvet_proto::{ScreenCaps, WatchLane};
+
+use crate::preflight::{AudioCodec, ContainerFacts, CuesState, HdrFormat, VideoCodec};
+use crate::preflight::model::Container;
+
+/// Facts about one print, as the planner needs them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SourceFacts {
+    pub container: Container,
+    pub vcodec: Option<VideoCodec>,
+    pub bit_depth: Option<u8>,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<(u32, u32)>,
+    pub duration_ms: Option<u64>,
+    pub hdr: HdrFormat,
+    pub dv_profile: Option<u8>,
+    /// Main audio first (default track), then the rest.
+    pub audio: Vec<(AudioCodec, Option<u8>)>,
+    /// MP4 visual sample entry (`hvc1`, `hev1`, `avc1`, `dvh1`, ...).
+    pub sample_entry: Option<[u8; 4]>,
+    pub cues: CuesState,
+    pub size_bytes: Option<u64>,
+    /// Came from a byte probe (not guessed from a file name).
+    pub verified: bool,
+}
+
+impl SourceFacts {
+    pub fn from_container(facts: &ContainerFacts, sample_entry: Option<[u8; 4]>) -> Self {
+        let mut audio: Vec<_> = facts
+            .audio_tracks
+            .iter()
+            .filter(|t| !t.is_commentary)
+            .map(|t| (t.is_default, t.codec, t.channels))
+            .collect();
+        // Default track first, stable otherwise.
+        audio.sort_by_key(|(default, _, _)| !*default);
+        Self {
+            container: facts.container,
+            vcodec: facts.vcodec,
+            bit_depth: facts.bit_depth,
+            width: facts.width,
+            height: facts.height,
+            fps: facts.fps_num.zip(facts.fps_den),
+            duration_ms: facts.duration_ms,
+            hdr: facts.hdr,
+            dv_profile: facts.dv_profile,
+            audio: audio.into_iter().map(|(_, codec, ch)| (codec, ch)).collect(),
+            sample_entry,
+            cues: facts.cues,
+            size_bytes: facts.size_bytes,
+            verified: true,
+        }
+    }
+
+    fn is_hdr(&self) -> bool {
+        // Profile 5 has no HDR10 base layer; it is handled before this gate.
+        !matches!(self.hdr, HdrFormat::Sdr)
+    }
+
+    /// "4K HDR10", "1080p", "720p Dolby Vision".
+    pub fn print_label(&self) -> String {
+        let res = match self.height.unwrap_or(0).max(self.width.unwrap_or(0) * 9 / 16) {
+            h if h >= 2000 => "4K",
+            h if h >= 1400 => "1440p",
+            h if h >= 1000 => "1080p",
+            h if h >= 700 => "720p",
+            0 => "",
+            _ => "SD",
+        };
+        let range = match self.hdr {
+            HdrFormat::Sdr => "",
+            HdrFormat::Hlg => "HLG",
+            HdrFormat::Hdr10 => "HDR10",
+            HdrFormat::Hdr10Plus => "HDR10+",
+            HdrFormat::Dv | HdrFormat::DvHdr10 => "Dolby Vision",
+        };
+        [res, range].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
+    }
+}
+
+/// Where the viewer is relative to the brain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Locality {
+    /// A direct RFC1918 peer: behind the brain's own NAT, same public IP.
+    Lan,
+    /// Tailscale (CGNAT) or any forwarded request.
+    Tailnet,
+    Remote,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Env {
+    /// `ffmpeg` was found and probed at boot.
+    pub ffmpeg: bool,
+    pub locality: Locality,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectVia {
+    /// Ranged through `/api/v1/watch/{sid}/file`.
+    Brain,
+    /// The resolved CDN URL itself (LAN only).
+    Cdn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoCopy {
+    /// Retag HEVC as `hvc1` (Safari refuses `hev1` in HLS/MP4).
+    pub tag_hvc1: bool,
+    /// Strip Dolby Vision RPU (62) and EL (63) NAL units: profile 7 → its HDR10 base.
+    pub strip_dv: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AudioPlan {
+    Copy,
+    /// Stereo AAC-LC 48 kHz 160 kb/s; `night` adds the dialogue-forward mix.
+    Aac { night: bool },
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaylistKind {
+    /// Full timeline from MKV `Cues` keyframes.
+    Vod,
+    /// Grows as segments are made (no keyframe index).
+    Event,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SiblingReason {
+    DolbyVision5,
+    HdrOnSdr,
+    Codec,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    Direct { via: DirectVia },
+    Remux { video: VideoCopy, audio: AudioPlan, playlist: PlaylistKind },
+    Sibling { reason: SiblingReason },
+    Handoff,
+    Unavailable,
+}
+
+impl Lane {
+    pub fn wire(self) -> WatchLane {
+        match self {
+            Self::Direct { .. } => WatchLane::Direct,
+            Self::Remux { .. } => WatchLane::Remux,
+            Self::Sibling { .. } => WatchLane::Sibling,
+            Self::Handoff => WatchLane::Handoff,
+            Self::Unavailable => WatchLane::Unavailable,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LanePlan {
+    pub lane: Lane,
+    /// Viewer truth line.
+    pub truth: String,
+    pub print: String,
+    /// MSE `addSourceBuffer` type for HLS lanes.
+    pub mime: Option<String>,
+}
+
+fn decodes(screen: &ScreenCaps, codec: AudioCodec) -> bool {
+    let name = match codec {
+        AudioCodec::Aac => return true,
+        AudioCodec::Mp3 => "mp3",
+        AudioCodec::Ac3 => "ac3",
+        AudioCodec::Eac3 => "eac3",
+        AudioCodec::Opus => "opus",
+        AudioCodec::Flac => "flac",
+        _ => return false,
+    };
+    screen.audio_decode.iter().any(|c| c.eq_ignore_ascii_case(name))
+}
+
+/// The video codec decodes on this screen at this bit depth.
+fn video_decodes(src: &SourceFacts, screen: &ScreenCaps) -> bool {
+    match src.vcodec {
+        // 10-bit H.264 (Hi10P) has no hardware decoder in any browser.
+        Some(VideoCodec::Avc) => src.bit_depth.unwrap_or(8) <= 8,
+        Some(VideoCodec::Hevc) => screen.hevc,
+        Some(VideoCodec::Av1) => screen.av1,
+        _ => false,
+    }
+}
+
+fn screen_plays_hls(screen: &ScreenCaps) -> bool {
+    screen.native_hls || screen.mse
+}
+
+/// "This print plays best in Infuse" on Apple screens, VLC elsewhere.
+pub fn handoff_truth(screen: &ScreenCaps) -> String {
+    let player = if screen.native_hls { "Infuse" } else { "VLC" };
+    format!("This print plays best in {player}")
+}
+
+fn mime_for(src: &SourceFacts, audio: AudioPlan) -> String {
+    let video = match src.vcodec {
+        Some(VideoCodec::Hevc) => "hvc1.2.4.L153.B0",
+        Some(VideoCodec::Av1) => "av01.0.08M.10",
+        _ => "avc1.640028",
+    };
+    let audio = match audio {
+        AudioPlan::None => None,
+        AudioPlan::Aac { .. } => Some("mp4a.40.2"),
+        AudioPlan::Copy => Some(match src.audio.first().map(|a| a.0) {
+            Some(AudioCodec::Ac3) => "ac-3",
+            Some(AudioCodec::Eac3) => "ec-3",
+            Some(AudioCodec::Opus) => "opus",
+            Some(AudioCodec::Flac) => "flac",
+            Some(AudioCodec::Mp3) => "mp4a.40.34",
+            _ => "mp4a.40.2",
+        }),
+    };
+    match audio {
+        Some(a) => format!("video/mp4; codecs=\"{video},{a}\""),
+        None => format!("video/mp4; codecs=\"{video}\""),
+    }
+}
+
+/// Plan one print for one screen.
+pub fn plan_lane(src: &SourceFacts, screen: &ScreenCaps, env: &Env, night: bool) -> LanePlan {
+    let print = src.print_label();
+    let plan = |lane: Lane, truth: String, mime: Option<String>| LanePlan { lane, truth, print: print.clone(), mime };
+
+    // Dolby Vision 5 carries no HDR10 base layer: never copied, never stripped.
+    if src.dv_profile == Some(5) {
+        return plan(Lane::Sibling { reason: SiblingReason::DolbyVision5 }, handoff_truth(screen), None);
+    }
+    if src.is_hdr() && !screen.hdr_display {
+        return plan(Lane::Sibling { reason: SiblingReason::HdrOnSdr }, handoff_truth(screen), None);
+    }
+    if !video_decodes(src, screen) {
+        return plan(Lane::Sibling { reason: SiblingReason::Codec }, handoff_truth(screen), None);
+    }
+    let main_audio = src.audio.first().map(|a| a.0);
+    let audio_ok = main_audio.is_none_or(|codec| decodes(screen, codec));
+
+    // Direct: verified seekable MP4, decodable codecs, Safari-safe HEVC tag.
+    let mp4_ok = src.container == Container::Mp4
+        && src.verified
+        && match src.vcodec {
+            Some(VideoCodec::Hevc) => src.sample_entry.is_some_and(|e| &e == b"hvc1"),
+            Some(VideoCodec::Avc) => src.sample_entry.is_none_or(|e| matches!(&e, b"avc1" | b"avc3")),
+            _ => true,
+        }
+        && src.dv_profile.is_none();
+    if mp4_ok && audio_ok && !night {
+        let via = if env.locality == Locality::Lan { DirectVia::Cdn } else { DirectVia::Brain };
+        return plan(Lane::Direct { via }, "Same print".into(), None);
+    }
+
+    if env.ffmpeg && screen_plays_hls(screen) && matches!(src.container, Container::Mkv | Container::Mp4) {
+        let video = VideoCopy {
+            tag_hvc1: src.vcodec == Some(VideoCodec::Hevc),
+            strip_dv: src.dv_profile == Some(7),
+        };
+        let audio = match main_audio {
+            None => AudioPlan::None,
+            Some(AudioCodec::Ac3 | AudioCodec::Eac3) if audio_ok && !night && screen.native_hls => AudioPlan::Copy,
+            Some(AudioCodec::Aac) if !night => AudioPlan::Copy,
+            Some(_) => AudioPlan::Aac { night },
+        };
+        let playlist = if src.container == Container::Mkv && src.cues == CuesState::Present {
+            PlaylistKind::Vod
+        } else {
+            PlaylistKind::Event
+        };
+        let truth = match audio {
+            AudioPlan::Aac { night: true } => "Same print · Night mix",
+            AudioPlan::Aac { night: false } => "Same print · Stereo for headphones",
+            AudioPlan::Copy | AudioPlan::None => "Same print",
+        };
+        let mime = Some(mime_for(src, audio));
+        return plan(Lane::Remux { video, audio, playlist }, truth.into(), mime);
+    }
+    plan(Lane::Handoff, handoff_truth(screen), None)
+}
+
+/// Same cut: running times within 2 s and the same frame-rate family (23.976/24,
+/// 25/50, 29.97/30/59.94/60), so a playhead lands on the same frame of story.
+pub fn timing_sibling(active: &SourceFacts, other: &SourceFacts) -> bool {
+    let (Some(a), Some(b)) = (active.duration_ms, other.duration_ms) else {
+        return false;
+    };
+    if a.abs_diff(b) > 2_000 {
+        return false;
+    }
+    match (fps_family(active.fps), fps_family(other.fps)) {
+        (Some(x), Some(y)) => x == y,
+        // An unknown rate only matches an unknown rate with a near-identical runtime.
+        (None, None) => a.abs_diff(b) <= 500,
+        _ => false,
+    }
+}
+
+fn fps_family(fps: Option<(u32, u32)>) -> Option<u8> {
+    let (num, den) = fps?;
+    if den == 0 {
+        return None;
+    }
+    let rate = f64::from(num) / f64::from(den);
+    Some(match rate {
+        r if (23.0..24.5).contains(&r) || (47.0..48.5).contains(&r) => 24,
+        r if (24.5..25.5).contains(&r) || (49.0..50.5).contains(&r) => 25,
+        r if (29.0..30.5).contains(&r) || (59.0..60.5).contains(&r) => 30,
+        _ => 0,
+    })
+}
+
+/// Pick the best timing sibling that plays in a browser lane (not another sibling or a
+/// hand-off): the lightest file at the highest resolution the screen shows.
+pub fn pick_sibling(
+    active: &SourceFacts,
+    candidates: &[SourceFacts],
+    screen: &ScreenCaps,
+    env: &Env,
+) -> Option<(usize, LanePlan)> {
+    let max_h = u32::from(screen.max_height.unwrap_or(1080));
+    candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| timing_sibling(active, c))
+        .map(|(i, c)| (i, c, plan_lane(c, screen, env, false)))
+        .filter(|(_, _, p)| matches!(p.lane, Lane::Direct { .. } | Lane::Remux { .. }))
+        .max_by_key(|(_, c, _)| {
+            let h = c.height.unwrap_or(0);
+            // Prefer the screen's own height, then lighter files.
+            (h.min(max_h), std::cmp::Reverse(c.size_bytes.unwrap_or(u64::MAX)))
+        })
+        .map(|(i, c, mut p)| {
+            let label = c.print_label();
+            p.truth = if label.is_empty() { "Lighter print".into() } else { format!("Lighter print · {label}") };
+            p.print = label;
+            (i, p)
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn safari() -> ScreenCaps {
+        ScreenCaps {
+            native_hls: true,
+            hevc: true,
+            hdr_display: true,
+            audio_decode: vec!["aac".into(), "ac3".into(), "eac3".into()],
+            containers: vec!["mp4".into(), "hls_fmp4".into()],
+            max_height: Some(1170),
+            ..Default::default()
+        }
+    }
+
+    fn chrome_sdr() -> ScreenCaps {
+        ScreenCaps {
+            mse: true,
+            audio_decode: vec!["aac".into(), "opus".into(), "flac".into()],
+            containers: vec!["mp4".into(), "webm".into()],
+            max_height: Some(1080),
+            ..Default::default()
+        }
+    }
+
+    fn env(locality: Locality) -> Env {
+        Env { ffmpeg: true, locality }
+    }
+
+    fn mkv_hevc() -> SourceFacts {
+        SourceFacts {
+            container: Container::Mkv,
+            vcodec: Some(VideoCodec::Hevc),
+            bit_depth: Some(10),
+            width: Some(3840),
+            height: Some(2160),
+            fps: Some((24000, 1001)),
+            duration_ms: Some(7_200_000),
+            hdr: HdrFormat::Hdr10,
+            audio: vec![(AudioCodec::Eac3, Some(6))],
+            cues: CuesState::Present,
+            size_bytes: Some(70_000_000_000),
+            verified: true,
+            ..Default::default()
+        }
+    }
+
+    fn mp4_avc() -> SourceFacts {
+        SourceFacts {
+            container: Container::Mp4,
+            vcodec: Some(VideoCodec::Avc),
+            bit_depth: Some(8),
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some((24000, 1001)),
+            duration_ms: Some(7_200_400),
+            audio: vec![(AudioCodec::Aac, Some(2))],
+            sample_entry: Some(*b"avc1"),
+            size_bytes: Some(4_000_000_000),
+            verified: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn verified_mp4_with_decodable_codecs_plays_direct_lan_cdn_tailnet_brain() {
+        let lan = plan_lane(&mp4_avc(), &chrome_sdr(), &env(Locality::Lan), false);
+        assert_eq!(lan.lane, Lane::Direct { via: DirectVia::Cdn });
+        assert_eq!(lan.truth, "Same print");
+        let tail = plan_lane(&mp4_avc(), &chrome_sdr(), &env(Locality::Tailnet), false);
+        assert_eq!(tail.lane, Lane::Direct { via: DirectVia::Brain });
+        let remote = plan_lane(&mp4_avc(), &chrome_sdr(), &env(Locality::Remote), false);
+        assert_eq!(remote.lane, Lane::Direct { via: DirectVia::Brain });
+        // Unverified (a guess from a name) never goes Direct.
+        let guessed = SourceFacts { verified: false, ..mp4_avc() };
+        assert!(matches!(plan_lane(&guessed, &chrome_sdr(), &env(Locality::Lan), false).lane, Lane::Remux { .. }));
+    }
+
+    #[test]
+    fn hevc_is_tagged_hvc1_and_hev1_mp4_is_remuxed_not_direct() {
+        let hev1 = SourceFacts {
+            vcodec: Some(VideoCodec::Hevc),
+            sample_entry: Some(*b"hev1"),
+            hdr: HdrFormat::Sdr,
+            ..mp4_avc()
+        };
+        let plan = plan_lane(&hev1, &safari(), &env(Locality::Lan), false);
+        assert!(matches!(
+            plan.lane,
+            Lane::Remux { video: VideoCopy { tag_hvc1: true, strip_dv: false }, audio: AudioPlan::Copy, playlist: PlaylistKind::Event }
+        ));
+        let hvc1 = SourceFacts { sample_entry: Some(*b"hvc1"), ..hev1 };
+        assert_eq!(plan_lane(&hvc1, &safari(), &env(Locality::Lan), false).lane, Lane::Direct { via: DirectVia::Cdn });
+        let mkv = plan_lane(&mkv_hevc(), &safari(), &env(Locality::Tailnet), false);
+        assert!(matches!(mkv.lane, Lane::Remux { video: VideoCopy { tag_hvc1: true, .. }, playlist: PlaylistKind::Vod, .. }));
+        assert!(mkv.mime.unwrap().contains("hvc1"));
+    }
+
+    #[test]
+    fn dolby_vision_7_is_stripped_8_plays_its_base_and_5_is_excluded() {
+        let dv7 = SourceFacts { dv_profile: Some(7), hdr: HdrFormat::DvHdr10, ..mkv_hevc() };
+        assert!(matches!(
+            plan_lane(&dv7, &safari(), &env(Locality::Lan), false).lane,
+            Lane::Remux { video: VideoCopy { tag_hvc1: true, strip_dv: true }, .. }
+        ));
+        let dv8 = SourceFacts { dv_profile: Some(8), hdr: HdrFormat::DvHdr10, ..mkv_hevc() };
+        assert!(matches!(
+            plan_lane(&dv8, &safari(), &env(Locality::Lan), false).lane,
+            Lane::Remux { video: VideoCopy { tag_hvc1: true, strip_dv: false }, .. }
+        ));
+        let dv5 = SourceFacts { dv_profile: Some(5), hdr: HdrFormat::Dv, ..mkv_hevc() };
+        let plan = plan_lane(&dv5, &safari(), &env(Locality::Lan), false);
+        assert_eq!(plan.lane, Lane::Sibling { reason: SiblingReason::DolbyVision5 });
+        assert_eq!(plan.truth, "This print plays best in Infuse");
+    }
+
+    #[test]
+    fn safari_copies_ac3_eac3_chrome_gets_stereo_aac_and_night_mix_always_transcodes() {
+        let safari_plan = plan_lane(&mkv_hevc(), &safari(), &env(Locality::Lan), false);
+        assert!(matches!(safari_plan.lane, Lane::Remux { audio: AudioPlan::Copy, .. }));
+        assert!(safari_plan.mime.unwrap().contains("ec-3"));
+        assert_eq!(safari_plan.truth, "Same print");
+
+        let sdr_avc_eac3 = SourceFacts {
+            container: Container::Mkv,
+            audio: vec![(AudioCodec::Eac3, Some(6))],
+            ..mp4_avc()
+        };
+        let chrome = plan_lane(&sdr_avc_eac3, &chrome_sdr(), &env(Locality::Tailnet), false);
+        assert!(matches!(chrome.lane, Lane::Remux { audio: AudioPlan::Aac { night: false }, .. }));
+        assert_eq!(chrome.truth, "Same print · Stereo for headphones");
+        assert!(chrome.mime.unwrap().contains("mp4a.40.2"));
+
+        let night = plan_lane(&mkv_hevc(), &safari(), &env(Locality::Lan), true);
+        assert!(matches!(night.lane, Lane::Remux { audio: AudioPlan::Aac { night: true }, .. }));
+        assert_eq!(night.truth, "Same print · Night mix");
+        // Night mix never plays Direct (it needs the brain's mix).
+        let direct_night = plan_lane(&mp4_avc(), &chrome_sdr(), &env(Locality::Lan), true);
+        assert!(matches!(direct_night.lane, Lane::Remux { audio: AudioPlan::Aac { night: true }, .. }));
+    }
+
+    #[test]
+    fn hdr_on_an_sdr_laptop_or_missing_codec_asks_for_a_timing_sibling() {
+        let plan = plan_lane(&mkv_hevc(), &chrome_sdr(), &env(Locality::Lan), false);
+        assert_eq!(plan.lane, Lane::Sibling { reason: SiblingReason::HdrOnSdr });
+        let sdr_hevc = SourceFacts { hdr: HdrFormat::Sdr, ..mkv_hevc() };
+        assert_eq!(
+            plan_lane(&sdr_hevc, &chrome_sdr(), &env(Locality::Lan), false).lane,
+            Lane::Sibling { reason: SiblingReason::Codec }
+        );
+        let hi10p = SourceFacts { bit_depth: Some(10), ..mp4_avc() };
+        assert_eq!(
+            plan_lane(&hi10p, &chrome_sdr(), &env(Locality::Lan), false).lane,
+            Lane::Sibling { reason: SiblingReason::Codec }
+        );
+
+        // A 1080p SDR print 0.4 s longer at the same rate is a sibling; a 25 fps PAL print
+        // or a different cut (+3 min) is not.
+        let candidates = vec![
+            SourceFacts { duration_ms: Some(7_380_000), ..mp4_avc() },
+            SourceFacts { fps: Some((25, 1)), ..mp4_avc() },
+            mp4_avc(),
+        ];
+        let (idx, sibling) = pick_sibling(&mkv_hevc(), &candidates, &chrome_sdr(), &env(Locality::Lan)).unwrap();
+        assert_eq!(idx, 2);
+        assert_eq!(sibling.truth, "Lighter print · 1080p");
+        assert!(pick_sibling(&mkv_hevc(), &candidates[..2], &chrome_sdr(), &env(Locality::Lan)).is_none());
+    }
+
+    #[test]
+    fn without_ffmpeg_or_hls_the_viewer_is_offered_an_external_player() {
+        let no_ffmpeg = Env { ffmpeg: false, locality: Locality::Lan };
+        let plan = plan_lane(&mkv_hevc(), &safari(), &no_ffmpeg, false);
+        assert_eq!(plan.lane, Lane::Handoff);
+        assert_eq!(plan.truth, "This print plays best in Infuse");
+        let no_hls = ScreenCaps { mse: false, ..chrome_sdr() };
+        let sdr_avc_mkv = SourceFacts { container: Container::Mkv, ..mp4_avc() };
+        let plan = plan_lane(&sdr_avc_mkv, &no_hls, &env(Locality::Lan), false);
+        assert_eq!(plan.lane, Lane::Handoff);
+        assert_eq!(plan.truth, "This print plays best in VLC");
+        for lane in [plan.lane, Lane::Unavailable] {
+            let _ = lane.wire();
+        }
+        // No viewer copy ever names the machinery.
+        for truth in [plan.truth, plan_lane(&mkv_hevc(), &safari(), &env(Locality::Lan), true).truth] {
+            for jargon in ["Remux", "HLS", "ffmpeg", "remux", "hls"] {
+                assert!(!truth.contains(jargon), "{truth}");
+            }
+        }
+    }
+}

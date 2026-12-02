@@ -1,0 +1,1359 @@
+//! Wave 3B over the wire: the overnight TV → phone → TV lease story, the catch with its
+//! first-frame claim and Undo, Tonight's audience, media capabilities and hand-off
+//! tickets, path traversal, and `Plan → Commit` idempotency, replay and staleness.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::Router;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+use velvet_plugins::SecretConfig;
+use velvet_proto::{DeviceProfile, NowPlayingState, RemoteEvent};
+
+use crate::BrainState;
+use crate::config::BrainConfig;
+use crate::watch::lanes::{DirectVia, Lane, LanePlan};
+use crate::watch::{NewSession, SessionMeta, SourceRecord};
+
+const MOVIE: &str = "movie:603";
+
+async fn server() -> (String, Arc<BrainState>, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("velvet-handoff-test-{}-{}", std::process::id(), Uuid::new_v4().simple()));
+    let config = BrainConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: dir.clone(),
+        plugins_dir: dir.join("plugins"),
+        secrets_path: dir.join("secrets.toml"),
+        ..Default::default()
+    };
+    let state = Arc::new(BrainState::new(config, SecretConfig::default()).await.unwrap().with_local_preflight());
+    state.initialize().await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let served = state.clone();
+    tokio::spawn(async move {
+        let _ = super::serve(listener, served).await;
+    });
+    (format!("http://{addr}"), state, dir)
+}
+
+/// 256 KiB of known bytes behind a ranged server (the "CDN").
+async fn cdn() -> (String, Vec<u8>) {
+    let bytes: Vec<u8> = (0..256 * 1024u32).map(|i| (i % 251) as u8).collect();
+    let served = Arc::new(bytes.clone());
+    let app = Router::new().route(
+        "/print.mkv",
+        get(move |headers: HeaderMap| {
+            let bytes = served.clone();
+            async move {
+                let total = bytes.len() as u64;
+                match crate::watch::proxy::parse_range(headers.get(header::RANGE).and_then(|v| v.to_str().ok())) {
+                    Ok(crate::watch::proxy::ByteRange::Span(a, b)) if a < total => {
+                        let b = b.min(total - 1);
+                        (
+                            StatusCode::PARTIAL_CONTENT,
+                            [(header::CONTENT_RANGE, format!("bytes {a}-{b}/{total}"))],
+                            bytes[a as usize..=b as usize].to_vec(),
+                        )
+                            .into_response()
+                    }
+                    Ok(crate::watch::proxy::ByteRange::From(a)) if a < total => (
+                        StatusCode::PARTIAL_CONTENT,
+                        [(header::CONTENT_RANGE, format!("bytes {a}-{}/{total}", total - 1))],
+                        bytes[a as usize..].to_vec(),
+                    )
+                        .into_response(),
+                    Ok(crate::watch::proxy::ByteRange::Full) => (StatusCode::OK, bytes.to_vec()).into_response(),
+                    _ => (StatusCode::RANGE_NOT_SATISFIABLE, [(header::CONTENT_RANGE, format!("bytes */{total}"))]).into_response(),
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/print.mkv"), bytes)
+}
+
+/// An in-process TV on the hub: its id and the messages the brain sends it.
+struct Tv {
+    conn: Uuid,
+    rx: mpsc::Receiver<String>,
+}
+
+fn tv(state: &BrainState, id: &str, name: &str) -> Tv {
+    let (conn, rx) = state.hub.connect().unwrap();
+    let mut profile = DeviceProfile::fire_tv_aftdct31(id);
+    profile.name = name.into();
+    state.hub.handle_event(conn, RemoteEvent::RegisterDevice { profile });
+    Tv { conn, rx }
+}
+
+fn now_playing(position: f64, playback_id: Option<&str>, paused: bool) -> NowPlayingState {
+    NowPlayingState {
+        media_id: MOVIE.into(),
+        title: "The Matrix".into(),
+        subtitle: None,
+        position_secs: position,
+        duration_secs: 8160.0,
+        paused,
+        stream_badge: "4K".into(),
+        playback_id: playback_id.map(str::to_owned),
+        next_episode: None,
+        skip_offer: None,
+        audio_track: None,
+        subtitle_track: None,
+        season: None,
+        episode: None,
+    }
+}
+
+fn report(state: &BrainState, tv: &Tv, id: &str, np: Option<NowPlayingState>, screen: &str) {
+    state.hub.handle_event(
+        tv.conn,
+        RemoteEvent::DeviceState {
+            device_id: id.into(),
+            device_name: "Living Room".into(),
+            screen: screen.into(),
+            now_playing: np,
+            telemetry: None,
+        },
+    );
+}
+
+/// The next message of `kind` the TV received (skipping device lists and the like).
+async fn next_of(rx: &mut mpsc::Receiver<String>, kind: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let raw = rx.recv().await.expect("hub closed");
+            let value: Value = serde_json::from_str(&raw).unwrap();
+            if value["type"] == kind {
+                return value;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("no {kind} message"))
+}
+
+/// The next `playhead_moved` naming `playback_id` (earlier moves are skipped).
+async fn moved_to(rx: &mut mpsc::Receiver<String>, playback_id: &str) -> Value {
+    loop {
+        let moved = next_of(rx, "playhead_moved").await;
+        if moved["playback_id"] == playback_id {
+            return moved;
+        }
+    }
+}
+
+fn progress(position: f64, extra: Value) -> Value {
+    let mut body = json!({
+        "media_id": MOVIE,
+        "kind": "movie",
+        "title": "The Matrix",
+        "season": null,
+        "episode": null,
+        "position_secs": position,
+        "duration_secs": 8160.0,
+        "percent": (position / 8160.0 * 100.0),
+        "watched": false,
+        "last_played": chrono::Utc::now().to_rfc3339(),
+    });
+    for (k, v) in extra.as_object().unwrap() {
+        body[k] = v.clone();
+    }
+    body
+}
+
+async fn post(client: &reqwest::Client, url: String, body: Value) -> (StatusCode, Value) {
+    let response = client.post(url).json(&body).send().await.unwrap();
+    let status = response.status();
+    let value = response.json::<Value>().await.unwrap_or(Value::Null);
+    (status, value)
+}
+
+async fn stored_position(state: &BrainState) -> f64 {
+    state.db.watch_progress(MOVIE, None, None).await.unwrap().unwrap().position_secs
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn overnight_tv_to_phone_to_tv_never_clobbers_the_phone_playhead() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let (print, _) = cdn().await;
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+
+    // 1. The TV plays (a model the brain has never benchmarked still gets an id).
+    let (status, play) = post(
+        &client,
+        format!("{base}/api/v1/streams/play"),
+        json!({"media_id": MOVIE, "direct_url": "https://cdn.example/m.mkv", "device_id": "tv-lr"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{play}");
+    let tv_id = play["playback_id"].as_str().unwrap().to_string();
+    assert!(!tv_id.is_empty());
+    let (_, applied) = post(&client, format!("{base}/api/v1/progress"), progress(4320.0, json!({"playback_id": tv_id, "event_seq": 1, "device_id": "tv-lr"}))).await;
+    assert_eq!(applied["applied"], true, "{applied}");
+    assert_eq!(stored_position(&state).await, 4320.0);
+
+    // A brain-resolved print stands behind that play (as a debrid resolve would leave it).
+    state.watch.remember_source(SourceRecord::new(
+        tv_id.clone(),
+        print,
+        Vec::new(),
+        Some("print.mkv".into()),
+        Some(256 * 1024),
+        None,
+        None,
+        (Some(MOVIE.into()), None, None),
+    ));
+    report(&state, &lr, "tv-lr", Some(now_playing(4330.0, Some(&tv_id), false)), "player");
+
+    // 2. The phone catches at 1:12 and takes the playhead on its first frame.
+    let (status, plan) = post(
+        &client,
+        format!("{base}/api/v1/plans"),
+        json!({"intent": "catch", "from": "tv-lr", "screen": {"mse": true, "audio_decode": ["aac"]}, "idempotency_key": "catch-1"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    assert_eq!(plan["preview"]["start_secs"], 4325.0, "five seconds before the TV");
+    assert_eq!(plan["risk"], "medium");
+    assert!(plan["effects"][1].as_str().unwrap().contains("Pauses Living Room"));
+    let plan_id = plan["plan_id"].as_str().unwrap();
+    let (status, commit) = post(&client, format!("{base}/api/v1/plans/{plan_id}/commit"), json!({"idempotency_key": "catch-1"})).await;
+    assert_eq!(status, StatusCode::OK, "{commit}");
+    assert_eq!(commit["state"], "confirmed");
+    let watch = &commit["watch"];
+    let sid = watch["sid"].as_str().unwrap();
+    let phone_id = watch["playback_id"].as_str().unwrap().to_string();
+    assert_eq!(watch["from_device"], "tv-lr");
+    // Nothing changes on the TV until the phone's first frame.
+    assert!(lr.rx.try_recv().map_or(true, |m| !m.contains("playback_control")));
+    let (status, lease) = post(&client, format!("{base}/api/v1/watch/{sid}/claim"), json!({"position_secs": 4325.0})).await;
+    assert_eq!(status, StatusCode::OK, "{lease}");
+    assert_eq!(lease["epoch"], 2);
+    let moved = moved_to(&mut lr.rx, &phone_id).await;
+    assert!(moved.get("owner_device").is_none(), "a phone is not a TV");
+    let pause = next_of(&mut lr.rx, "playback_control").await;
+    assert_eq!(pause["action"], "pause");
+
+    // 3. The phone watches on to 1:48 in bed.
+    let (_, applied) = post(&client, format!("{base}/api/v1/progress"), progress(6480.0, json!({"playback_id": phone_id, "event_seq": 1}))).await;
+    assert_eq!(applied["applied"], true, "{applied}");
+
+    // 4. Morning: the TV wakes and reports its stale 1:12 (fenced and unfenced). Never a 4xx.
+    let (status, stale) = post(&client, format!("{base}/api/v1/progress"), progress(4320.0, json!({"playback_id": tv_id, "event_seq": 2, "device_id": "tv-lr"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stale["applied"], false);
+    assert_eq!(stale["reason"], "superseded");
+    let (status, legacy) = post(&client, format!("{base}/api/v1/progress"), progress(4320.0, json!({"device_id": "tv-lr"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy["reason"], "superseded");
+    // A history batch import cannot reach back over it either.
+    let mut old = progress(4320.0, json!({}));
+    old["last_played"] = json!((chrono::Utc::now() - chrono::Duration::hours(3)).to_rfc3339());
+    let (status, _) = post(&client, format!("{base}/api/v1/progress/batch"), json!([old])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(stored_position(&state).await, 6480.0, "1:48 survives the night");
+    // Reordered phone reports are dropped too — as stale: the phone still holds the lease.
+    let (_, reordered) = post(&client, format!("{base}/api/v1/progress"), progress(6000.0, json!({"playback_id": phone_id, "event_seq": 1}))).await;
+    assert_eq!(reordered["applied"], false);
+    assert_eq!(reordered["reason"], "stale", "an owner's late report never reads as a lost lease");
+    assert_eq!(stored_position(&state).await, 6480.0);
+
+    // The TV starting it again is a new play: a new id, the lease moves back.
+    let (_, again) = post(
+        &client,
+        format!("{base}/api/v1/streams/play"),
+        json!({"media_id": MOVIE, "direct_url": "https://cdn.example/m.mkv", "device_id": "tv-lr"}),
+    )
+    .await;
+    let back_id = again["playback_id"].as_str().unwrap();
+    assert_ne!(back_id, tv_id);
+    let moved = moved_to(&mut lr.rx, back_id).await;
+    assert_eq!(moved["owner_device"], "tv-lr");
+    assert_eq!(moved["epoch"], 3);
+    let (_, applied) = post(&client, format!("{base}/api/v1/progress"), progress(6485.0, json!({"playback_id": back_id, "event_seq": 1, "device_id": "tv-lr"}))).await;
+    assert_eq!(applied["applied"], true);
+    state.watch.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_tv_build_still_saves_progress_under_its_own_lease() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    // It plays with its device_id, then reports with neither a device_id nor a playback_id.
+    let (status, play) = post(
+        &client,
+        format!("{base}/api/v1/streams/play"),
+        json!({"media_id": MOVIE, "direct_url": "https://cdn.example/m.mkv", "device_id": "old-tv"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{play}");
+    let (status, legacy) = post(&client, format!("{base}/api/v1/progress"), progress(1200.0, json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(legacy["applied"], true, "{legacy}");
+    assert_eq!(stored_position(&state).await, 1200.0);
+    // A legacy report naming another TV is still fenced off this one's lease.
+    let (_, other) = post(&client, format!("{base}/api/v1/progress"), progress(1300.0, json!({"device_id": "den-tv"}))).await;
+    assert_eq!(other["reason"], "superseded", "{other}");
+    assert_eq!(stored_position(&state).await, 1200.0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undo_gives_the_playhead_back_and_guest_night_saves_nothing_until_the_tv_sleeps() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let (print, _) = cdn().await;
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+    let (_, play) = post(&client, format!("{base}/api/v1/streams/play"), json!({"media_id": MOVIE, "direct_url": "https://x.example/a.mkv", "device_id": "tv-lr"})).await;
+    let tv_id = play["playback_id"].as_str().unwrap().to_string();
+    // The first play announces its owner too.
+    assert_eq!(moved_to(&mut lr.rx, &tv_id).await["epoch"], 1);
+    state.watch.remember_source(SourceRecord::new(tv_id.clone(), print, Vec::new(), None, None, None, None, (Some(MOVIE.into()), None, None)));
+    report(&state, &lr, "tv-lr", Some(now_playing(600.0, Some(&tv_id), false)), "player");
+
+    let (_, plan) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "catch", "from": "tv-lr"})).await;
+    let (_, commit) = post(&client, format!("{base}/api/v1/plans/{}/commit", plan["plan_id"].as_str().unwrap()), json!({})).await;
+    let sid = commit["watch"]["sid"].as_str().unwrap().to_string();
+    post(&client, format!("{base}/api/v1/watch/{sid}/claim"), json!({"position_secs": 595.0})).await;
+    next_of(&mut lr.rx, "playback_control").await;
+
+    // Undo inside the toast: the TV owns it again under its own id, and resumes.
+    let (status, undone) = post(&client, format!("{base}/api/v1/watch/{sid}/release"), json!({"undo": true})).await;
+    assert_eq!(status, StatusCode::OK, "{undone}");
+    assert_eq!(undone["lease"]["playback_id"], tv_id.as_str());
+    let moved = moved_to(&mut lr.rx, &tv_id).await;
+    assert_eq!(moved["owner_device"], "tv-lr");
+    assert_eq!(moved["epoch"], 3, "catch then undo: two changes of hands");
+    let resume = next_of(&mut lr.rx, "playback_control").await;
+    assert_eq!(resume["action"], "play");
+    let (_, applied) = post(&client, format!("{base}/api/v1/progress"), progress(610.0, json!({"playback_id": tv_id, "event_seq": 5, "device_id": "tv-lr"}))).await;
+    assert_eq!(applied["applied"], true);
+    assert!(state.watch.session(&sid).is_none(), "release ends the phone's session");
+
+    // Guest night on the TV: nothing tonight is saved to history.
+    let (status, _) = post(&client, format!("{base}/api/v1/devices/tv-lr/audience"), json!({"audience": {"kind": "guest"}})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(state.hub.device("tv-lr").unwrap().audience.unwrap().kind, velvet_proto::AudienceKind::Guest);
+    let (_, guest) = post(&client, format!("{base}/api/v1/progress"), progress(900.0, json!({"playback_id": tv_id, "event_seq": 6, "device_id": "tv-lr"}))).await;
+    assert_eq!(guest["applied"], false);
+    assert_eq!(guest["reason"], "guest");
+    assert_eq!(stored_position(&state).await, 610.0);
+    // The TV sleeps: Guest night ends, and a sleeping TV cannot be given an audience.
+    state.hub.disconnect(lr.conn);
+    assert!(state.hub.device("tv-lr").unwrap().audience.is_none());
+    let (status, _) = post(&client, format!("{base}/api/v1/devices/tv-lr/audience"), json!({"audience": {"kind": "guest"}})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, applied) = post(&client, format!("{base}/api/v1/progress"), progress(905.0, json!({"playback_id": tv_id, "event_seq": 7, "device_id": "tv-lr"}))).await;
+    assert_eq!(applied["applied"], true);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn tonight_decays_at_four_in_the_morning() {
+    use chrono::{Local, TimeZone};
+    let at = |d: u32, h: u32, m: u32| Local.with_ymd_and_hms(2026, 12, d, h, m, 0).single().unwrap();
+    assert!(!crate::remote::audience_expired(at(1, 21, 0), at(2, 3, 59)));
+    assert!(crate::remote::audience_expired(at(1, 21, 0), at(2, 4, 0)));
+    assert!(!crate::remote::audience_expired(at(2, 1, 0), at(2, 3, 0)));
+    assert!(crate::remote::audience_expired(at(2, 1, 0), at(2, 4, 30)));
+    assert!(!crate::remote::audience_expired(at(2, 5, 0), at(2, 23, 0)));
+}
+
+fn direct_session(state: &BrainState, print: &str) -> Arc<crate::watch::Session> {
+    state
+        .watch
+        .create_session(NewSession {
+            source: SourceRecord::new("src-1".into(), print.into(), Vec::new(), Some("print.mkv".into()), Some(256 * 1024), None, None, (Some(MOVIE.into()), None, None)),
+            plan: LanePlan { lane: Lane::Direct { via: DirectVia::Brain }, truth: "Same print".into(), print: "1080p".into(), mime: None },
+            keyframes_ms: None,
+            start_secs: 0.0,
+            meta: SessionMeta { title: "The Matrix".into(), media_id: MOVIE.into(), ..Default::default() },
+            owner_principal: "lan:127.0.0.1".into(),
+            playback_id: "pb-direct".into(),
+            audio_channels: None,
+        })
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn media_needs_the_session_capability_and_tickets_only_open_the_file() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let (print, bytes) = cdn().await;
+    let session = direct_session(&state, &print);
+    let sid = session.sid.clone();
+    let file = format!("{base}/api/v1/watch/{sid}/file");
+    let cap = session.capability().to_string();
+    let wire = session.wire();
+    assert!(wire.url.as_deref().unwrap().contains("/file?c="), "the capability rides in the query");
+    assert!(!wire.url.as_deref().unwrap().contains(&print), "the upstream never reaches the client");
+
+    // No capability, a wrong one, another session's: all look like nothing is there.
+    assert_eq!(client.get(&file).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(client.get(format!("{file}?c=nope")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(client.get(format!("{base}/api/v1/watch/feedface/file?c={cap}")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+
+    // With it: ranged, private, never cached, no Referer onward.
+    let reply = client.get(format!("{file}?c={cap}")).header(header::RANGE, "bytes=100-199").send().await.unwrap();
+    assert_eq!(reply.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(reply.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert_eq!(reply.headers()["referrer-policy"], "no-referrer");
+    assert_eq!(reply.headers()[header::CONTENT_RANGE], "bytes 100-199/262144");
+    assert_eq!(reply.bytes().await.unwrap().as_ref(), &bytes[100..200]);
+    assert!(session.bytes_served() >= 100, "media bytes renew the idle clock");
+    let head = client.head(format!("{file}?c={cap}")).send().await.unwrap();
+    assert_eq!(head.status(), StatusCode::OK);
+    assert_eq!(head.headers()[header::CONTENT_LENGTH], "262144");
+    let past = client.get(format!("{file}?c={cap}")).header(header::RANGE, "bytes=999999-").send().await.unwrap();
+    assert_eq!(past.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    let multi = client.get(format!("{file}?c={cap}")).header(header::RANGE, "bytes=0-1,5-9").send().await.unwrap();
+    assert_eq!(multi.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    // The cookie works as well as the query (and is minted only through the bearer route).
+    let lease = client.post(format!("{base}/api/v1/watch/{sid}/lease")).send().await.unwrap();
+    assert_eq!(lease.status(), StatusCode::NO_CONTENT);
+    let cookie = lease.headers()[header::SET_COOKIE].to_str().unwrap().to_string();
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict") && cookie.contains(&format!("Path=/api/v1/watch/{sid}/")));
+    let pair = cookie.split(';').next().unwrap().to_string();
+    let with_cookie = client.get(&file).header(header::COOKIE, pair).header(header::RANGE, "bytes=0-9").send().await.unwrap();
+    assert_eq!(with_cookie.status(), StatusCode::PARTIAL_CONTENT);
+
+    // A hand-off ticket: replayable ranges on /file, nothing else, revocable.
+    let (status, ticket) = post(&client, format!("{base}/api/v1/watch/{sid}/handoff"), json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    let url = ticket["url"].as_str().unwrap();
+    assert!(url.starts_with(&format!("/api/v1/watch/{sid}/file?c=")), "the ticket lives in the query, never the path");
+    assert!(ticket["players"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().starts_with("infuse://")));
+    let ticketed = format!("{base}{url}");
+    for _ in 0..2 {
+        let r = client.get(&ticketed).header(header::RANGE, "bytes=10-19").send().await.unwrap();
+        assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    }
+    let t = url.split("c=").nth(1).unwrap();
+    assert_eq!(client.get(format!("{base}/api/v1/watch/{sid}/index.m3u8?c={t}")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(client.get(format!("{base}/api/v1/watch/{sid}/subs/0.vtt?c={t}")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    let (status, _) = post(&client, format!("{base}/api/v1/watch/{sid}/handoff/revoke"), json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(client.get(&ticketed).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        client.get(format!("{file}?c={cap}")).header(header::RANGE, "bytes=0-0").send().await.unwrap().status(),
+        StatusCode::PARTIAL_CONTENT,
+        "revoking tickets leaves the session"
+    );
+
+    // Path traversal and odd names never reach the scratch directory.
+    for path in [
+        format!("seg/..%2F..%2Fetc%2Fpasswd?c={cap}"),
+        format!("seg/1.m4s.tmp?c={cap}"),
+        format!("seg/-1.m4s?c={cap}"),
+        format!("ev/..%2F1/0.m4s?c={cap}"),
+        format!("ev/1/..%2F..%2Findex.m3u8?c={cap}"),
+        format!("subs/..%2F0.vtt?c={cap}"),
+        format!("subs/9999.vtt?c={cap}"),
+    ] {
+        let status = client.get(format!("{base}/api/v1/watch/{sid}/{path}")).send().await.unwrap().status();
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+    }
+
+    // Ending the session kills every capability.
+    let (status, _) = post(&client, format!("{base}/api/v1/watch/{sid}/end"), json!({})).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(client.get(format!("{file}?c={cap}")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_catch_never_relays_a_client_supplied_url() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let lr = tv(&state, "tv-lr", "Living Room");
+    // The TV played a URL a client handed it: the brain mints a lease but keeps no source.
+    let (_, play) = post(&client, format!("{base}/api/v1/streams/play"), json!({"media_id": MOVIE, "direct_url": "http://169.254.169.254/latest/meta-data", "device_id": "tv-lr"})).await;
+    let tv_id = play["playback_id"].as_str().unwrap().to_string();
+    assert!(state.watch.source(&tv_id).is_none());
+    report(&state, &lr, "tv-lr", Some(now_playing(60.0, Some(&tv_id), false)), "player");
+    let (_, plan) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "catch", "from": "tv-lr"})).await;
+    assert_eq!(plan["preview"]["lane"], "unavailable");
+    let (status, refused) = post(&client, format!("{base}/api/v1/plans/{}/commit", plan["plan_id"].as_str().unwrap()), json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(state.watch.session_count(), 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plans_are_idempotent_replayable_and_refuse_stale_commits() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+    report(&state, &lr, "tv-lr", Some(now_playing(100.0, Some("p"), false)), "player");
+
+    // The same request under the same key is the same plan; a different one is refused.
+    let stop = json!({"intent": "stop", "to": "tv-lr", "idempotency_key": "stop-1"});
+    let (_, a) = post(&client, format!("{base}/api/v1/plans"), stop.clone()).await;
+    let (_, again) = post(&client, format!("{base}/api/v1/plans"), stop.clone()).await;
+    assert_eq!(a["plan_id"], again["plan_id"]);
+    assert_eq!(a["effects"][0], "Stops Living Room");
+    let (status, clash) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "stop", "to": "tv-bedroom", "idempotency_key": "stop-1"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{clash}");
+    let (status, _) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "stop", "to": "tv-lr", "idempotency_key": "x".repeat(129)})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Commit: dispatched after the commit, confirmed by the TV within 8 s.
+    let plan_id = a["plan_id"].as_str().unwrap().to_string();
+    let hub_state = state.clone();
+    let conn = lr.conn;
+    let mut rx = std::mem::replace(&mut lr.rx, mpsc::channel(1).1);
+    let confirmer = tokio::spawn(async move {
+        let stop = next_of(&mut rx, "playback_control").await;
+        assert_eq!(stop["action"], "stop");
+        hub_state.hub.handle_event(
+            conn,
+            RemoteEvent::DeviceState { device_id: "tv-lr".into(), device_name: "Living Room".into(), screen: "home".into(), now_playing: None, telemetry: None },
+        );
+        rx
+    });
+    let (status, committed) = post(&client, format!("{base}/api/v1/plans/{plan_id}/commit"), json!({"idempotency_key": "stop-1"})).await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(committed["state"], "confirmed");
+    lr.rx = confirmer.await.unwrap();
+    // A retry replays: same command, nothing sent twice.
+    let (_, replay) = post(&client, format!("{base}/api/v1/plans/{plan_id}/commit"), json!({"idempotency_key": "stop-1"})).await;
+    assert_eq!(replay["command_id"], committed["command_id"]);
+    assert_eq!(replay["replayed"], true);
+    assert!(lr.rx.try_recv().map_or(true, |m| !m.contains("playback_control")));
+    let status_reply: Value = client.get(format!("{base}/api/v1/plans/{plan_id}")).send().await.unwrap().json().await.unwrap();
+    assert_eq!(status_reply["state"], "committed");
+    assert_eq!(status_reply["commit_state"], "confirmed");
+    let (status, _) = post(&client, format!("{base}/api/v1/plans/{plan_id}/commit"), json!({"idempotency_key": "other"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "a different key is a different request");
+
+    // The room moved between plan and commit: 409 with the difference, nothing sent.
+    report(&state, &lr, "tv-lr", Some(now_playing(5.0, Some("q"), false)), "player");
+    let (_, b) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "stop", "to": "tv-lr"})).await;
+    report(&state, &lr, "tv-lr", Some(now_playing(5.0, Some("r"), false)), "player");
+    let (status, stale) = post(&client, format!("{base}/api/v1/plans/{}/commit", b["plan_id"].as_str().unwrap()), json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(stale["state"], "stale");
+    assert!(stale["diff"][0].as_str().unwrap().contains("changed what it is showing"), "{stale}");
+
+    // Plans belong to their principal; unknown ones are simply not there.
+    assert_eq!(client.get(format!("{base}/api/v1/plans/nope")).send().await.unwrap().status(), StatusCode::NOT_FOUND);
+    // An offline TV: the plan says so, and the commit sends nothing.
+    let (_, off) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "play", "to": "tv-attic", "media": {"media_id": MOVIE}})).await;
+    assert_eq!(off["preconditions"]["online"], false);
+    assert_eq!(off["effects"][0], "The TV is off");
+    let (_, sent) = post(&client, format!("{base}/api/v1/plans/{}/commit", off["plan_id"].as_str().unwrap()), json!({})).await;
+    assert_eq!(sent["state"], "stale");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+// ---------------------------------------------------------------- governor sign-off fixes
+
+async fn post_raw(client: &reqwest::Client, url: String, body: Value, bearer: Option<&str>) -> (StatusCode, reqwest::header::HeaderMap, Value) {
+    let mut request = client.post(url).json(&body);
+    if let Some(token) = bearer {
+        request = request.bearer_auth(token);
+    }
+    let response = request.send().await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let value = response.json::<Value>().await.unwrap_or(Value::Null);
+    (status, headers, value)
+}
+
+/// Capability-bearing replies are never cached and never leak a Referer.
+fn assert_private(headers: &reqwest::header::HeaderMap, what: &str) {
+    assert_eq!(headers.get(header::CACHE_CONTROL).map(|v| v.to_str().unwrap()), Some("private, no-store"), "{what}");
+    assert_eq!(headers.get("referrer-policy").map(|v| v.to_str().unwrap()), Some("no-referrer"), "{what}");
+}
+
+/// No `kind` message reaches the TV within `ms`.
+async fn none_of(rx: &mut mpsc::Receiver<String>, kind: &str, ms: u64) {
+    let found = tokio::time::timeout(Duration::from_millis(ms), async {
+        loop {
+            let Some(raw) = rx.recv().await else { return false };
+            let value: Value = serde_json::from_str(&raw).unwrap();
+            if value["type"] == kind {
+                return true;
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(!found, "unexpected {kind}");
+}
+
+fn playing(media_id: &str, season: Option<u16>, episode: Option<u16>, playback_id: Option<&str>) -> NowPlayingState {
+    NowPlayingState { media_id: media_id.into(), season, episode, ..now_playing(600.0, playback_id, false) }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tv_credentials_only_act_on_their_own_room() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let code = crate::identity::load_tv_pair_code(&dir).unwrap();
+    let token = state
+        .exchange_pairing("127.0.0.1".parse().unwrap(), &code, "Living Room", velvet_db::EnrolledRole::Tv("tv-lr".into()))
+        .await
+        .unwrap();
+    let lr = tv(&state, "tv-lr", "Living Room");
+    let den = tv(&state, "tv-den", "Den");
+    report(&state, &lr, "tv-lr", Some(now_playing(100.0, Some("p-lr"), false)), "player");
+    report(&state, &den, "tv-den", Some(now_playing(100.0, Some("p-den"), false)), "player");
+    let t = Some(token.as_str());
+    for body in [
+        json!({"intent": "stop", "to": "tv-den"}),
+        json!({"intent": "play", "to": "tv-den", "media": {"media_id": MOVIE}}),
+        json!({"intent": "throw", "to": "tv-den", "media": {"media_id": MOVIE}}),
+        json!({"intent": "catch", "from": "tv-den"}),
+    ] {
+        let (status, _, reply) = post_raw(&client, format!("{base}/api/v1/plans"), body.clone(), t).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body} → {reply}");
+    }
+    let (status, _, _) = post_raw(&client, format!("{base}/api/v1/devices/tv-den/audience"), json!({"audience": {"kind": "guest"}}), t).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "a TV can't set another room's audience");
+    assert!(state.hub.device("tv-den").unwrap().audience.is_none());
+    // Its own room is fine.
+    let (status, _, own) = post_raw(&client, format!("{base}/api/v1/plans"), json!({"intent": "stop", "to": "tv-lr"}), t).await;
+    assert_eq!(status, StatusCode::OK, "{own}");
+    let (status, _, _) = post_raw(&client, format!("{base}/api/v1/devices/tv-lr/audience"), json!({"audience": {"kind": "guest"}}), t).await;
+    assert_eq!(status, StatusCode::OK);
+    // A plan another caller made for the den is not the TV's to commit or read: refused
+    // as another room's (403) before ownership is looked at, never a bare 404.
+    let (_, _, den_plan) = post_raw(&client, format!("{base}/api/v1/plans"), json!({"intent": "stop", "to": "tv-den"}), None).await;
+    let den_id = den_plan["plan_id"].as_str().unwrap();
+    let (status, headers, reply) = post_raw(&client, format!("{base}/api/v1/plans/{den_id}/commit"), json!({}), t).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    assert_private(&headers, "cross-room commit");
+    let read = client.get(format!("{base}/api/v1/plans/{den_id}")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(read.status(), StatusCode::FORBIDDEN);
+    assert_private(read.headers(), "cross-room status");
+    assert!(state.db.get_plan(den_id).await.unwrap().unwrap().command_id.is_none(), "nothing was committed");
+    // A plan in its own room that another caller made is simply not found.
+    let (_, _, lr_plan) = post_raw(&client, format!("{base}/api/v1/plans"), json!({"intent": "stop", "to": "tv-lr"}), None).await;
+    let lr_id = lr_plan["plan_id"].as_str().unwrap();
+    let (status, headers, _) = post_raw(&client, format!("{base}/api/v1/plans/{lr_id}/commit"), json!({}), t).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_private(&headers, "foreign plan");
+    // A bad bearer is refused before any route runs, and that 401 is private too.
+    let (status, headers, _) = post_raw(&client, format!("{base}/api/v1/plans/{den_id}/commit"), json!({}), Some("not-a-token")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_private(&headers, "401 commit");
+    let denied = client.get(format!("{base}/api/v1/watch/feedface")).bearer_auth("not-a-token").send().await.unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    assert_private(denied.headers(), "401 watch");
+    let (status, headers, _) = post_raw(&client, format!("{base}/api/v1/plans"), json!({"intent": "stop", "to": "tv-lr"}), Some("not-a-token")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_private(&headers, "401 plans");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A commit whose request is cancelled while it waits for the room's commit lock still
+/// runs to completion once the lock frees: committed, dispatched and its result stored
+/// (the lock, the transaction and the dispatch are one detached task).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancelled_commit_request_still_commits_dispatches_and_records() {
+    use axum::Extension;
+    use axum::extract::{ConnectInfo, Path, State};
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+    report(&state, &lr, "tv-lr", Some(now_playing(100.0, Some("p1"), false)), "player");
+    let (status, plan) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "stop", "to": "tv-lr"})).await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    let plan_id = plan["plan_id"].as_str().unwrap().to_string();
+
+    let held = state.hub.commit_lock("tv-lr").lock_owned().await;
+    let handler = super::super::plans::commit_plan(
+        State(state.clone()),
+        None,
+        Some(Extension(ConnectInfo("127.0.0.1:5555".parse().unwrap()))),
+        HeaderMap::new(),
+        Path(plan_id.clone()),
+        None,
+    );
+    assert!(tokio::time::timeout(Duration::from_millis(200), handler).await.is_err(), "the request is cancelled mid-wait");
+    assert!(state.db.get_plan(&plan_id).await.unwrap().unwrap().command_id.is_none(), "nothing committed while the lock is held");
+    drop(held);
+
+    let control = next_of(&mut lr.rx, "playback_control").await;
+    assert_eq!(control["action"], "stop", "the dispatch ran with nobody waiting for it");
+    report(&state, &lr, "tv-lr", None, "home");
+    let recorded = async {
+        loop {
+            let stored = state.db.get_plan(&plan_id).await.unwrap().unwrap();
+            if stored.result_json.is_some() {
+                return stored;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let stored = tokio::time::timeout(Duration::from_secs(10), recorded).await.expect("the result is stored");
+    assert_eq!(stored.commit_state.as_deref(), Some("confirmed"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A throw that also hands the TV its audience: the audience change moves the room, so the
+/// confirmation baseline is taken after it, and a TV already showing the title confirms
+/// only with a fresh `playback_id` (the play it was sent), never on the spot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_throw_confirms_only_on_the_tvs_new_play_not_on_its_own_audience_change() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let (print, _) = cdn().await;
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+    report(&state, &lr, "tv-lr", Some(now_playing(100.0, Some("p1"), false)), "player");
+    assert!(state.hub.set_audience("tv-lr", velvet_proto::Audience { kind: velvet_proto::AudienceKind::Guest, name: None }));
+    let session = direct_session(&state, &print);
+    let (status, plan) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "throw", "to": "tv-lr", "session": session.sid})).await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    let plan_id = plan["plan_id"].as_str().unwrap().to_string();
+    let hub_state = state.clone();
+    let conn = lr.conn;
+    let mut rx = std::mem::replace(&mut lr.rx, mpsc::channel(1).1);
+    let responder = tokio::spawn(async move {
+        next_of(&mut rx, "play_media").await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        report(&hub_state, &Tv { conn, rx }, "tv-lr", Some(now_playing(4.0, Some("p2"), false)), "player");
+    });
+    let started = std::time::Instant::now();
+    let (status, committed) = post(&client, format!("{base}/api/v1/plans/{plan_id}/commit"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(committed["state"], "confirmed");
+    assert!(started.elapsed() >= Duration::from_millis(550), "confirmed before the TV played it: {:?}", started.elapsed());
+    assert!(state.hub.device("tv-lr").unwrap().audience.is_none(), "the TV took the session's audience");
+    responder.await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A play of a native anime franchise id at spine season N confirms when the TV reports the
+/// spine's Nth part under its own wire unit (`al:<id>` or `work:<id>`, wire season 1, the
+/// planned episode; a film part with neither).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_anime_play_by_franchise_season_confirms_on_the_mapped_wire_unit() {
+    use velvet_proto::works::{EdgeKind, EntityAlias, EntityEdge, EntityKind, WorkDomain, WorkRecord};
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let work = |kind, title: &str| WorkRecord::new(kind, WorkDomain::Anime, title);
+    let franchise = state.db.create_work(&work(EntityKind::Franchise, "Saga")).await.unwrap();
+    let cour1 = state.db.create_work(&work(EntityKind::Cour, "Saga Part 1")).await.unwrap();
+    let film = state.db.create_work(&work(EntityKind::Movie, "Saga the Movie")).await.unwrap();
+    let cour2 = state.db.create_work(&work(EntityKind::Cour, "Saga Part 2")).await.unwrap();
+    for (w, ordinal) in [(cour1, 1), (film, 2), (cour2, 3)] {
+        state.db.upsert_edge(&EntityEdge::between_works(w, EdgeKind::PartOfFranchise, franchise).with_ordinal(ordinal)).await.unwrap();
+    }
+    state.db.upsert_edge(&EntityEdge::between_works(film, EdgeKind::SequelTo, cour1)).await.unwrap();
+    state.db.upsert_edge(&EntityEdge::between_works(cour2, EdgeKind::SequelTo, film)).await.unwrap();
+    state.db.upsert_alias(&EntityAlias::new("anilist", "anime", "111", cour1)).await.unwrap();
+    state.db.upsert_alias(&EntityAlias::new("anilist", "anime", "222", cour2)).await.unwrap();
+
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+    report(&state, &lr, "tv-lr", None, "home");
+    let cases = [
+        (json!({"media_id": "al:111", "season": 3, "episode": 4}), playing("al:222", Some(1), Some(4), Some("p-cour2"))),
+        (json!({"media_id": format!("work:{cour1}"), "season": 2, "episode": 1}), playing(&format!("work:{film}"), None, None, Some("p-film"))),
+    ];
+    for (media, wire) in cases {
+        let (status, plan) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "play", "to": "tv-lr", "media": media})).await;
+        assert_eq!(status, StatusCode::OK, "{plan}");
+        let plan_id = plan["plan_id"].as_str().unwrap().to_string();
+        let hub_state = state.clone();
+        let conn = lr.conn;
+        let mut rx = std::mem::replace(&mut lr.rx, mpsc::channel(1).1);
+        let (want_id, want_season, want_ep) = (wire.media_id.clone(), wire.season, wire.episode);
+        let responder = tokio::spawn(async move {
+            let sent = next_of(&mut rx, "play_media").await;
+            let tv = Tv { conn, rx };
+            report(&hub_state, &tv, "tv-lr", Some(wire), "player");
+            (sent, tv.rx)
+        });
+        let started = std::time::Instant::now();
+        let (status, committed) = post(&client, format!("{base}/api/v1/plans/{plan_id}/commit"), json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{committed}");
+        assert_eq!(committed["state"], "confirmed", "{media}");
+        assert!(started.elapsed() < Duration::from_secs(4), "{media} waited for a confirmation that came at once");
+        let (sent, rx) = responder.await.unwrap();
+        assert_eq!(sent["media_id"], want_id, "cold TVs receive the resolved part's wire media_id directly");
+        assert_eq!(sent["season"].as_u64(), want_season.map(u64::from));
+        assert_eq!(sent["episode"].as_u64(), want_ep.map(u64::from));
+        lr.rx = rx;
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Throwing a caught anime part back to the TV preserves that part's wire coordinates
+/// (`al:222` S1E4) instead of mapping wire season 1 to franchise position 1 (`al:111`),
+/// and refuses confirmation from the wrong part. A direct play naming `al:222` S1E4 also
+/// stays on `al:222`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn throwing_a_caught_anime_part_preserves_its_wire_unit_for_dispatch_and_confirmation() {
+    use velvet_proto::works::{EdgeKind, EntityAlias, EntityEdge, EntityKind, WorkDomain, WorkRecord};
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let (print, _) = cdn().await;
+    let work = |kind, title: &str| WorkRecord::new(kind, WorkDomain::Anime, title);
+    let franchise = state.db.create_work(&work(EntityKind::Franchise, "Saga")).await.unwrap();
+    let cour1 = state.db.create_work(&work(EntityKind::Cour, "Saga Part 1")).await.unwrap();
+    let film = state.db.create_work(&work(EntityKind::Movie, "Saga the Movie")).await.unwrap();
+    let cour2 = state.db.create_work(&work(EntityKind::Cour, "Saga Part 2")).await.unwrap();
+    for (w, ordinal) in [(cour1, 1), (film, 2), (cour2, 3)] {
+        state.db.upsert_edge(&EntityEdge::between_works(w, EdgeKind::PartOfFranchise, franchise).with_ordinal(ordinal)).await.unwrap();
+    }
+    state.db.upsert_edge(&EntityEdge::between_works(film, EdgeKind::SequelTo, cour1)).await.unwrap();
+    state.db.upsert_edge(&EntityEdge::between_works(cour2, EdgeKind::SequelTo, film)).await.unwrap();
+    state.db.upsert_alias(&EntityAlias::new("anilist", "anime", "111", cour1)).await.unwrap();
+    state.db.upsert_alias(&EntityAlias::new("anilist", "anime", "222", cour2)).await.unwrap();
+
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+    let (status, play) = post(
+        &client,
+        format!("{base}/api/v1/streams/play"),
+        json!({"media_id": "al:222", "season": 1, "episode": 4, "direct_url": "https://cdn.example/c2e4.mkv", "device_id": "tv-lr"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{play}");
+    let tv_id = play["playback_id"].as_str().unwrap().to_string();
+    state.watch.remember_source(SourceRecord::new(
+        tv_id.clone(),
+        print,
+        Vec::new(),
+        Some("c2e4.mkv".into()),
+        None,
+        None,
+        None,
+        (Some("al:222".into()), Some(1), Some(4)),
+    ));
+    report(&state, &lr, "tv-lr", Some(playing("al:222", Some(1), Some(4), Some(&tv_id))), "player");
+
+    let (status, catch_plan) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "catch", "from": "tv-lr"})).await;
+    assert_eq!(status, StatusCode::OK, "{catch_plan}");
+    let (status, caught) = post(&client, format!("{base}/api/v1/plans/{}/commit", catch_plan["plan_id"].as_str().unwrap()), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{caught}");
+    let sid = caught["watch"]["sid"].as_str().unwrap().to_string();
+    assert_eq!(caught["watch"]["media_id"], "al:222");
+    assert_eq!(caught["watch"]["season"], 1);
+    assert_eq!(caught["watch"]["episode"], 4);
+
+    // Throw the caught session back to the TV: must dispatch al:222 S1E4, ignore al:111 S1E4,
+    // and confirm only once the TV reports al:222 S1E4 with a fresh playback_id.
+    let (status, throw_plan) = post(
+        &client,
+        format!("{base}/api/v1/plans"),
+        json!({"intent": "throw", "to": "tv-lr", "session": sid, "start_secs": 420.0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{throw_plan}");
+    let throw_id = throw_plan["plan_id"].as_str().unwrap().to_string();
+
+    let hub_state = state.clone();
+    let conn = lr.conn;
+    let mut rx = std::mem::replace(&mut lr.rx, mpsc::channel(1).1);
+    let responder = tokio::spawn(async move {
+        let sent = next_of(&mut rx, "play_media").await;
+        let tv = Tv { conn, rx };
+        // Wrong part (cour1) must NOT confirm the throw.
+        report(&hub_state, &tv, "tv-lr", Some(playing("al:111", Some(1), Some(4), Some("p-wrong"))), "player");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        // Right part (cour2) confirms immediately.
+        let right_at = std::time::Instant::now();
+        report(&hub_state, &tv, "tv-lr", Some(playing("al:222", Some(1), Some(4), Some("p-right"))), "player");
+        (sent, right_at, tv.rx)
+    });
+
+    let (status, committed) = post(&client, format!("{base}/api/v1/plans/{throw_id}/commit"), json!({})).await;
+    let confirmed_at = std::time::Instant::now();
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(committed["state"], "confirmed", "{committed}");
+    let (sent, right_at, rx) = responder.await.unwrap();
+    assert_eq!(sent["media_id"], "al:222", "must dispatch the caught part, never spine position 1");
+    assert_eq!(sent["season"], 1);
+    assert_eq!(sent["episode"], 4);
+    assert!(confirmed_at >= right_at, "wrong part al:111 must not confirm the throw before al:222 arrives");
+    lr.rx = rx;
+
+    // A direct play naming a concrete later part with wire season 1 also preserves al:222.
+    let (status, direct_plan) = post(
+        &client,
+        format!("{base}/api/v1/plans"),
+        json!({"intent": "play", "to": "tv-lr", "media": {"media_id": "al:222", "season": 1, "episode": 4}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{direct_plan}");
+    let direct_id = direct_plan["plan_id"].as_str().unwrap().to_string();
+    let hub_state = state.clone();
+    let conn = lr.conn;
+    let mut rx = std::mem::replace(&mut lr.rx, mpsc::channel(1).1);
+    let responder = tokio::spawn(async move {
+        let sent = next_of(&mut rx, "play_media").await;
+        let tv = Tv { conn, rx };
+        report(&hub_state, &tv, "tv-lr", Some(playing("al:222", Some(1), Some(4), Some("p-direct"))), "player");
+        (sent, tv.rx)
+    });
+    let (status, committed) = post(&client, format!("{base}/api/v1/plans/{direct_id}/commit"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(committed["state"], "confirmed", "{committed}");
+    let (sent, _rx) = responder.await.unwrap();
+    assert_eq!(sent["media_id"], "al:222");
+    assert_eq!(sent["season"], 1);
+    assert_eq!(sent["episode"], 4);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The anime franchise part: the TV reports its franchise id with wire season 1, but the
+/// play leased the wire unit. The catch must lease (and supersede) that unit, so Undo works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_anime_franchise_catch_supersedes_the_wire_unit_and_undo_restores_it() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let (print, _) = cdn().await;
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+    let (status, play) = post(
+        &client,
+        format!("{base}/api/v1/streams/play"),
+        json!({"media_id": "al:5114", "season": 1, "episode": 3, "direct_url": "https://cdn.example/a.mkv", "device_id": "tv-lr"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{play}");
+    let tv_id = play["playback_id"].as_str().unwrap().to_string();
+    // The print behind it, remembered without its media (the lease names the unit).
+    state.watch.remember_source(SourceRecord::new(tv_id.clone(), print, Vec::new(), Some("print.mkv".into()), None, None, None, (None, None, None)));
+    report(&state, &lr, "tv-lr", Some(playing("anime:31964", Some(1), Some(3), Some(&tv_id))), "player");
+
+    let (_, plan) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "catch", "from": "tv-lr", "screen": {"mse": true, "audio_decode": ["aac"]}})).await;
+    let (status, commit) = post(&client, format!("{base}/api/v1/plans/{}/commit", plan["plan_id"].as_str().unwrap()), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{commit}");
+    let watch = &commit["watch"];
+    assert_eq!(watch["media_id"], "al:5114", "the wire unit, not the franchise");
+    assert_eq!(watch["season"], 1);
+    assert_eq!(watch["episode"], 3);
+    let sid = watch["sid"].as_str().unwrap().to_string();
+    let phone_id = watch["playback_id"].as_str().unwrap().to_string();
+    let (status, lease) = post(&client, format!("{base}/api/v1/watch/{sid}/claim"), json!({"position_secs": 595.0})).await;
+    assert_eq!(status, StatusCode::OK, "{lease}");
+    assert_eq!(lease["epoch"], 2, "the TV's lease was superseded");
+    let caught = state.db.playhead_by_playback(&phone_id).await.unwrap().unwrap();
+    assert_eq!(caught.prev_playback_id.as_deref(), Some(tv_id.as_str()), "Undo knows what to restore");
+    assert!(state.db.playhead_by_playback(&tv_id).await.unwrap().is_none(), "the TV's lease is retired");
+    assert_eq!(next_of(&mut lr.rx, "playback_control").await["action"], "pause");
+    let (status, undone) = post(&client, format!("{base}/api/v1/watch/{sid}/release"), json!({"undo": true})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(undone["lease"]["playback_id"], tv_id.as_str());
+    assert_eq!(next_of(&mut lr.rx, "playback_control").await["action"], "play");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_claim_never_pauses_another_title_and_a_repeat_claim_never_takes_the_lease_back() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let (print, _) = cdn().await;
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+    let play_body = json!({"media_id": MOVIE, "direct_url": "https://cdn.example/m.mkv", "device_id": "tv-lr"});
+    let (_, play) = post(&client, format!("{base}/api/v1/streams/play"), play_body.clone()).await;
+    let tv_id = play["playback_id"].as_str().unwrap().to_string();
+    state.watch.remember_source(SourceRecord::new(tv_id.clone(), print, Vec::new(), Some("print.mkv".into()), None, None, None, (Some(MOVIE.into()), None, None)));
+    report(&state, &lr, "tv-lr", Some(now_playing(600.0, Some(&tv_id), false)), "player");
+    let (_, plan) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "catch", "from": "tv-lr"})).await;
+    let (status, headers, commit) = post_raw(&client, format!("{base}/api/v1/plans/{}/commit", plan["plan_id"].as_str().unwrap()), json!({}), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_private(&headers, "plan commit");
+    let sid = commit["watch"]["sid"].as_str().unwrap().to_string();
+
+    // Before the phone's first frame, the TV moved on to another film.
+    report(&state, &lr, "tv-lr", Some(playing("movie:999", None, None, Some("p-other"))), "player");
+    let (status, headers, lease) = post_raw(&client, format!("{base}/api/v1/watch/{sid}/claim"), json!({"position_secs": 595.0}), None).await;
+    assert_eq!(status, StatusCode::OK, "{lease}");
+    assert_private(&headers, "claim");
+    none_of(&mut lr.rx, "playback_control", 400).await;
+
+    // The TV plays the caught film again: a new id, the lease moves back to it.
+    let (_, again) = post(&client, format!("{base}/api/v1/streams/play"), play_body).await;
+    let back_id = again["playback_id"].as_str().unwrap().to_string();
+    // A repeated claim (a retry, a second tab) is refused and takes nothing back.
+    let (status, _, refused) = post_raw(&client, format!("{base}/api/v1/watch/{sid}/claim"), json!({"position_secs": 700.0}), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["reason"], "superseded");
+    let current = state.db.playhead_by_playback(&back_id).await.unwrap().expect("the TV keeps the lease");
+    assert_eq!(current.owner_device.as_deref(), Some("tv-lr"));
+    none_of(&mut lr.rx, "playback_control", 200).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plans_and_watch_controls_are_private_and_audience_changes_make_plans_stale() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+    report(&state, &lr, "tv-lr", Some(now_playing(100.0, Some("p"), false)), "player");
+
+    let (status, headers, plan) = post_raw(&client, format!("{base}/api/v1/plans"), json!({"intent": "stop", "to": "tv-lr"}), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_private(&headers, "plan create");
+    let plan_id = plan["plan_id"].as_str().unwrap().to_string();
+    let status_reply = client.get(format!("{base}/api/v1/plans/{plan_id}")).send().await.unwrap();
+    assert_private(status_reply.headers(), "plan status");
+
+    // Tonight's audience changed between plan and commit: the plan is stale.
+    let before = state.hub.device("tv-lr").unwrap().room_rev;
+    let (status, _) = post(&client, format!("{base}/api/v1/devices/tv-lr/audience"), json!({"audience": {"kind": "guest"}})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(state.hub.device("tv-lr").unwrap().room_rev > before, "an audience change moves the room");
+    let (status, headers, stale) = post_raw(&client, format!("{base}/api/v1/plans/{plan_id}/commit"), json!({}), None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    assert_private(&headers, "stale commit");
+    // Setting the same audience again moves nothing.
+    let same = state.hub.device("tv-lr").unwrap().room_rev;
+    post(&client, format!("{base}/api/v1/devices/tv-lr/audience"), json!({"audience": {"kind": "guest"}})).await;
+    assert_eq!(state.hub.device("tv-lr").unwrap().room_rev, same);
+
+    // 4 AM: the sweep decays it, bumps the room and tells every screen.
+    post(&client, format!("{base}/api/v1/devices/tv-lr/audience"), json!({"audience": {"kind": "viewer", "name": "Sam"}})).await;
+    while lr.rx.try_recv().is_ok() {}
+    let swept = state.hub.device("tv-lr").unwrap().room_rev;
+    state.hub.backdate_audience_for_tests("tv-lr", 30);
+    assert_eq!(state.hub.expire_audiences(), 1);
+    assert!(state.hub.device("tv-lr").unwrap().audience.is_none());
+    assert!(state.hub.device("tv-lr").unwrap().room_rev > swept);
+    let list = next_of(&mut lr.rx, "device_list").await;
+    assert!(list["devices"].as_array().unwrap().iter().all(|d| d.get("audience").is_none_or(Value::is_null)), "{list}");
+    assert_eq!(state.hub.expire_audiences(), 0, "nothing left to decay");
+
+    // Watch control and ticket replies are private too.
+    let (print, _) = cdn().await;
+    let session = direct_session(&state, &print);
+    let sid = session.sid.clone();
+    let (status, headers, _) = post_raw(&client, format!("{base}/api/v1/watch/{sid}/handoff"), json!({}), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_private(&headers, "handoff ticket");
+    let info = client.get(format!("{base}/api/v1/watch/{sid}")).send().await.unwrap();
+    assert_private(info.headers(), "session info");
+    let (_, headers, _) = post_raw(&client, format!("{base}/api/v1/watch/{sid}/resume"), json!({"position_secs": 10.0}), None).await;
+    assert_private(&headers, "resume");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_play_confirms_only_once_the_planned_episode_is_on() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+    report(&state, &lr, "tv-lr", None, "home");
+    let (_, plan) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "play", "to": "tv-lr", "media": {"media_id": "series:1399", "season": 2, "episode": 5}})).await;
+    let plan_id = plan["plan_id"].as_str().unwrap().to_string();
+    let hub_state = state.clone();
+    let conn = lr.conn;
+    let mut rx = std::mem::replace(&mut lr.rx, mpsc::channel(1).1);
+    let confirmer = tokio::spawn(async move {
+        next_of(&mut rx, "play_media").await;
+        let tv = Tv { conn, rx };
+        // The wrong episode of the right show plays first: not a confirmation.
+        report(&hub_state, &tv, "tv-lr", Some(playing("series:1399", Some(2), Some(4), Some("p1"))), "player");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        report(&hub_state, &tv, "tv-lr", Some(playing("tv:1399", Some(2), Some(5), Some("p2"))), "player");
+    });
+    let started = std::time::Instant::now();
+    let (status, committed) = post(&client, format!("{base}/api/v1/plans/{plan_id}/commit"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(committed["state"], "confirmed");
+    assert!(started.elapsed() >= Duration::from_millis(850), "confirmed on the wrong episode after {:?}", started.elapsed());
+    confirmer.await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_keyed_catch_replays_after_the_tv_stops_and_commit_keys_must_match() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let (print, _) = cdn().await;
+    let lr = tv(&state, "tv-lr", "Living Room");
+    state.watch.remember_source(SourceRecord::new("p-tv".into(), print, Vec::new(), Some("print.mkv".into()), None, None, None, (Some(MOVIE.into()), None, None)));
+    report(&state, &lr, "tv-lr", Some(now_playing(600.0, Some("p-tv"), false)), "player");
+    let catch = json!({"intent": "catch", "from": "tv-lr", "idempotency_key": "catch-k"});
+    let (status, first) = post(&client, format!("{base}/api/v1/plans"), catch.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    // The TV stopped; the phone's retry (timed out the first time) still gets its plan.
+    report(&state, &lr, "tv-lr", None, "home");
+    let (status, retry) = post(&client, format!("{base}/api/v1/plans"), catch).await;
+    assert_eq!(status, StatusCode::OK, "{retry}");
+    assert_eq!(retry["plan_id"], first["plan_id"]);
+    let (status, _) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "catch", "from": "tv-lr", "night_mix": true, "idempotency_key": "catch-k"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "another payload under the key");
+    // A plan made without a key can't be committed under one.
+    let (_, unkeyed) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "stop", "to": "tv-lr"})).await;
+    let (status, refused) = post(&client, format!("{base}/api/v1/plans/{}/commit", unkeyed["plan_id"].as_str().unwrap()), json!({"idempotency_key": "made-up"})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_catch_never_offers_or_relays_a_source_on_a_private_address() {
+    let (base, state, dir) = server().await;
+    state.watch.set_allow_private(false);
+    let client = reqwest::Client::new();
+    let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = hits.clone();
+    let app = Router::new().route(
+        "/print.mkv",
+        get(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { "bytes" }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let print = format!("http://{}/print.mkv", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let lr = tv(&state, "tv-lr", "Living Room");
+    state.watch.remember_source(SourceRecord::new("p-tv".into(), print.clone(), Vec::new(), Some("print.mkv".into()), None, None, None, (Some(MOVIE.into()), None, None)));
+    report(&state, &lr, "tv-lr", Some(now_playing(600.0, Some("p-tv"), false)), "player");
+    let (_, plan) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "catch", "from": "tv-lr", "screen": {"mse": true}})).await;
+    assert_eq!(plan["preview"]["lane"], "unavailable", "{plan}");
+    // Even a session already holding such a source never relays it.
+    let session = direct_session(&state, &print);
+    let reply = client.get(format!("{base}/api/v1/watch/{}/file?c={}", session.sid, session.capability())).send().await.unwrap();
+    assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "the private address was never fetched");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An open `/file` relay (a paused phone, a stalled CDN) never holds the brain open:
+/// shutdown cancels it and the server returns well inside the drain grace.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_cancels_open_relays_and_returns_promptly() {
+    let dir = std::env::temp_dir().join(format!("velvet-handoff-shutdown-{}-{}", std::process::id(), Uuid::new_v4().simple()));
+    let config = BrainConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: dir.clone(),
+        plugins_dir: dir.join("plugins"),
+        secrets_path: dir.join("secrets.toml"),
+        ..Default::default()
+    };
+    let state = Arc::new(BrainState::new(config, SecretConfig::default()).await.unwrap().with_local_preflight());
+    state.initialize().await.unwrap();
+    // A CDN that sends one chunk, then nothing, forever.
+    let app = Router::new().route(
+        "/slow.mkv",
+        get(|| async {
+            let first = futures::stream::once(async { Ok::<_, std::io::Error>(axum::body::Bytes::from(vec![7u8; 4096])) });
+            axum::body::Body::from_stream(futures::StreamExt::chain(first, futures::stream::pending()))
+        }),
+    );
+    let cdn_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow = format!("http://{}/slow.mkv", cdn_listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(cdn_listener, app).await.unwrap() });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(super::serve_until(listener, state.clone(), async move {
+        let _ = stopped.await;
+    }));
+    let session = direct_session(&state, &slow);
+    let mut reply = reqwest::Client::new()
+        .get(format!("{base}/api/v1/watch/{}/file?c={}", session.sid, session.capability()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    assert!(reply.chunk().await.unwrap().is_some(), "the relay is streaming");
+    let started = std::time::Instant::now();
+    stop.send(()).unwrap();
+    let result = tokio::time::timeout(super::SHUTDOWN_GRACE + Duration::from_secs(3), served).await.expect("shutdown never stalls");
+    assert!(result.unwrap().is_ok());
+    assert!(started.elapsed() < super::SHUTDOWN_GRACE, "the relay was cancelled, not waited out: {:?}", started.elapsed());
+    assert!(!dir.join("watch").exists(), "scratch swept");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A stalled client (a request body that never finishes) holds the drain for at most the
+/// grace, then its connection is severed; an upgraded WebSocket the drain never waits for
+/// is severed too. The server returns within grace + severing, and both clients see their
+/// connections close: no connection task outlives the brain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shutdown_severs_stalled_clients_and_websockets_within_its_grace() {
+    use futures::StreamExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = std::env::temp_dir().join(format!("velvet-handoff-sever-{}-{}", std::process::id(), Uuid::new_v4().simple()));
+    let config = BrainConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: dir.clone(),
+        plugins_dir: dir.join("plugins"),
+        secrets_path: dir.join("secrets.toml"),
+        ..Default::default()
+    };
+    let state = Arc::new(BrainState::new(config, SecretConfig::default()).await.unwrap().with_local_preflight());
+    state.initialize().await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let served = tokio::spawn(super::serve_until(listener, state.clone(), async move {
+        let _ = stopped.await;
+    }));
+
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/ws/remote")).await.unwrap();
+    // A body promised and never sent: the handler waits on it.
+    let mut stalled = tokio::net::TcpStream::connect(addr).await.unwrap();
+    stalled
+        .write_all(format!("POST /api/v1/plans HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{{\"kind\":").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let started = std::time::Instant::now();
+    stop.send(()).unwrap();
+    let ws_closed = tokio::spawn(async move {
+        loop {
+            match ws.next().await {
+                None | Some(Err(_)) | Some(Ok(tokio_tungstenite::tungstenite::Message::Close(_))) => return std::time::Instant::now(),
+                Some(Ok(_)) => {}
+            }
+        }
+    });
+    let budget = super::SHUTDOWN_GRACE + super::SEVER_GRACE + Duration::from_secs(1);
+    let result = tokio::time::timeout(budget, served).await.expect("the server returns within grace + severing");
+    assert!(result.unwrap().is_ok());
+    let returned = started.elapsed();
+    assert!(returned >= super::SHUTDOWN_GRACE - Duration::from_millis(100), "the stalled request kept its grace: {returned:?}");
+
+    let mut rest = Vec::new();
+    let read = tokio::time::timeout(Duration::from_secs(1), stalled.read_to_end(&mut rest)).await;
+    assert!(read.is_ok(), "the stalled client's connection was closed, not left open");
+    let ws_closed_at = tokio::time::timeout(Duration::from_secs(1), ws_closed).await.expect("the WebSocket was severed").unwrap();
+    assert!(ws_closed_at.duration_since(started) <= budget, "the WebSocket closed with the server");
+    assert!(!dir.join("watch").exists(), "scratch swept");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A device id in the body is only taken at its word from an open-LAN peer: an enrolled
+/// remote's credential speaks for no TV, so it can neither write under the TV's lease nor
+/// take a lease as the TV, whatever `device_id` it claims.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_enrolled_remote_cannot_speak_for_a_tv_by_claiming_its_device_id() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let (_, play) = post(&client, format!("{base}/api/v1/streams/play"), json!({"media_id": MOVIE, "direct_url": "https://cdn.example/m.mkv", "device_id": "tv-lr"})).await;
+    let tv_id = play["playback_id"].as_str().unwrap().to_string();
+    let (_, applied) = post(&client, format!("{base}/api/v1/progress"), progress(600.0, json!({"playback_id": tv_id, "event_seq": 1, "device_id": "tv-lr"}))).await;
+    assert_eq!(applied["applied"], true, "{applied}");
+
+    let code = state.pairing_info().pair_code;
+    let remote = state.exchange_pairing("127.0.0.1".parse().unwrap(), &code, "Phone", velvet_db::EnrolledRole::Remote).await.unwrap();
+    let spoof = progress(60.0, json!({"playback_id": tv_id, "event_seq": 2, "device_id": "tv-lr"}));
+    let (status, _, reply) = post_raw(&client, format!("{base}/api/v1/progress"), spoof, Some(&remote)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["applied"], false, "{reply}");
+    assert_eq!(reply["reason"], "superseded", "the remote is not the TV that holds the lease");
+    assert_eq!(stored_position(&state).await, 600.0);
+
+    let (status, _, played) = post_raw(&client, format!("{base}/api/v1/streams/play"), json!({"media_id": MOVIE, "direct_url": "https://cdn.example/m.mkv", "device_id": "tv-lr"}), Some(&remote)).await;
+    assert_eq!(status, StatusCode::OK, "{played}");
+    let key = velvet_db::PlayheadKey::for_media(velvet_db::HOUSEHOLD_VIEWER, MOVIE, None, None);
+    let lease = state.db.playhead(&key).await.unwrap().unwrap();
+    assert_eq!(lease.playback_id, played["playback_id"].as_str().unwrap());
+    assert!(lease.owner_device.as_deref().is_some_and(|d| d.starts_with("screen:remote:")), "{:?}", lease.owner_device);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The TV restarts the title between the catch's commit and the phone's first frame: the
+/// delayed claim finds a lease that is no longer the one the catch was planned against and
+/// is refused (`409 superseded`) without taking it, broadcasting or pausing the TV.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delayed_first_claim_never_takes_a_lease_the_tv_restarted() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let (print, _) = cdn().await;
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+    let (_, play) = post(&client, format!("{base}/api/v1/streams/play"), json!({"media_id": MOVIE, "direct_url": "https://cdn.example/m.mkv", "device_id": "tv-lr"})).await;
+    let tv_id = play["playback_id"].as_str().unwrap().to_string();
+    state.watch.remember_source(SourceRecord::new(tv_id.clone(), print, Vec::new(), Some("print.mkv".into()), Some(256 * 1024), None, None, (Some(MOVIE.into()), None, None)));
+    report(&state, &lr, "tv-lr", Some(now_playing(4330.0, Some(&tv_id), false)), "player");
+    let (status, plan) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "catch", "from": "tv-lr", "screen": {"mse": true, "audio_decode": ["aac"]}})).await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    let plan_id = plan["plan_id"].as_str().unwrap();
+    let (status, commit) = post(&client, format!("{base}/api/v1/plans/{plan_id}/commit"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{commit}");
+    let sid = commit["watch"]["sid"].as_str().unwrap().to_string();
+
+    // The TV starts it again before the phone's first frame: same owner, a new lease id.
+    let (_, again) = post(&client, format!("{base}/api/v1/streams/play"), json!({"media_id": MOVIE, "direct_url": "https://cdn.example/m.mkv", "device_id": "tv-lr"})).await;
+    let restarted = again["playback_id"].as_str().unwrap().to_string();
+    report(&state, &lr, "tv-lr", Some(now_playing(10.0, Some(&restarted), false)), "player");
+    while lr.rx.try_recv().is_ok() {}
+
+    let (status, refused) = post(&client, format!("{base}/api/v1/watch/{sid}/claim"), json!({"position_secs": 4325.0})).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["code"], "SUPERSEDED");
+    assert_eq!(refused["owner_name"], "Living Room");
+    none_of(&mut lr.rx, "playhead_moved", 300).await;
+    none_of(&mut lr.rx, "playback_control", 100).await;
+    let key = velvet_db::PlayheadKey::for_media(velvet_db::HOUSEHOLD_VIEWER, MOVIE, None, None);
+    assert_eq!(state.db.playhead(&key).await.unwrap().unwrap().playback_id, restarted, "the restarted TV keeps its lease");
+    state.watch.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A named viewer's playhead is theirs: when the phone catches Sam's movie from the Living
+/// Room, only the Living Room (whose lease it was, playing for Sam) hears `playhead_moved`,
+/// carrying the replaced id and the viewer. The Den, playing the same movie for the
+/// household, and every other screen hear nothing; a household catch still reaches all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_viewers_playhead_moved_never_reaches_the_households_tvs() {
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let (print, _) = cdn().await;
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+    let mut den = tv(&state, "tv-den", "Den");
+    let (_, mut phone_rx) = state.hub.connect().unwrap();
+    assert!(state.hub.set_audience("tv-lr", velvet_proto::Audience { kind: velvet_proto::AudienceKind::Viewer, name: Some("Sam".into()) }));
+    let play = |device: &'static str| {
+        let client = client.clone();
+        let base = base.clone();
+        async move {
+            let (_, played) = post(&client, format!("{base}/api/v1/streams/play"), json!({"media_id": MOVIE, "direct_url": "https://cdn.example/m.mkv", "device_id": device})).await;
+            played["playback_id"].as_str().unwrap().to_string()
+        }
+    };
+    let lr_id = play("tv-lr").await;
+    let den_id = play("tv-den").await;
+    state.watch.remember_source(SourceRecord::new(lr_id.clone(), print, Vec::new(), Some("print.mkv".into()), Some(256 * 1024), None, None, (Some(MOVIE.into()), None, None)));
+    report(&state, &lr, "tv-lr", Some(now_playing(4330.0, Some(&lr_id), false)), "player");
+    report(&state, &den, "tv-den", Some(now_playing(900.0, Some(&den_id), false)), "player");
+    while lr.rx.try_recv().is_ok() {}
+    while den.rx.try_recv().is_ok() {}
+    while phone_rx.try_recv().is_ok() {}
+
+    let (_, plan) = post(&client, format!("{base}/api/v1/plans"), json!({"intent": "catch", "from": "tv-lr", "screen": {"mse": true, "audio_decode": ["aac"]}})).await;
+    let plan_id = plan["plan_id"].as_str().unwrap();
+    let (status, commit) = post(&client, format!("{base}/api/v1/plans/{plan_id}/commit"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{commit}");
+    let sid = commit["watch"]["sid"].as_str().unwrap().to_string();
+    let phone_id = commit["watch"]["playback_id"].as_str().unwrap().to_string();
+    let (status, lease) = post(&client, format!("{base}/api/v1/watch/{sid}/claim"), json!({"position_secs": 4325.0})).await;
+    assert_eq!(status, StatusCode::OK, "{lease}");
+
+    let moved = moved_to(&mut lr.rx, &phone_id).await;
+    assert_eq!(moved["viewer_id"], "viewer:sam");
+    assert_eq!(moved["prev_playback_id"], lr_id.as_str());
+    none_of(&mut den.rx, "playhead_moved", 300).await;
+    none_of(&mut phone_rx, "playhead_moved", 50).await;
+
+    // The household's own playhead still goes to every screen.
+    state.hub.set_audience("tv-lr", velvet_proto::Audience::default());
+    let lr_household = play("tv-lr").await;
+    let moved = moved_to(&mut den.rx, &lr_household).await;
+    assert_eq!(moved["viewer_id"], "household");
+    assert_eq!(moved["prev_playback_id"], den_id.as_str(), "the Den's lease is the one replaced");
+    state.watch.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}

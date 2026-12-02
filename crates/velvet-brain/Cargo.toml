@@ -13,6 +13,7 @@ futures.workspace = true
 getrandom = "0.4"
 hex = "0.4"
 if-addrs = "0.15"
+libc = "0.2"
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 reqwest.workspace = true
 ring = "0.17"

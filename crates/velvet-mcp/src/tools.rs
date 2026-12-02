@@ -1,12 +1,7 @@
 use crate::McpServer;
-use futures::{SinkExt, StreamExt};
 use reqwest::{Method, RequestBuilder};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
-};
 use velvet_proto::*;
 
 pub(crate) type ToolResult<T = Value> = Result<T, Value>;
@@ -35,7 +30,17 @@ fn encode<T: Serialize>(v: T) -> ToolResult {
 }
 fn api_error(body: &[u8], status: u16) -> Value {
     match serde_json::from_slice::<ApiErrorBody>(body) {
-        Ok(e) => json!({"code":e.code,"error":e.error,"hint":e.hint}),
+        Ok(e) => {
+            let mut err = json!({"code":e.code,"error":e.error,"hint":e.hint});
+            // A stale plan says what moved.
+            if let Some(diff) = serde_json::from_slice::<Value>(body)
+                .ok()
+                .and_then(|v| v.get("diff").filter(|d| d.is_array()).cloned())
+            {
+                err["diff"] = diff;
+            }
+            err
+        }
         Err(_) => error(
             "brain_http_error",
             &format!("Brain returned HTTP {status}"),
@@ -144,75 +149,104 @@ impl McpServer {
             "velvet_play_on_tv" => tokio::time::timeout(self.timeout, self.play(args))
                 .await
                 .map_err(|_| transport())?,
+            "velvet_plan" => self.plan(args).await,
+            "velvet_commit" => {
+                self.commit(string("plan_id"), args["idempotency_key"].as_str())
+                    .await
+            }
+            "velvet_plan_status" => {
+                let path = format!("api/v1/plans/{}", plan_segment(string("plan_id"))?);
+                let status: PlanStatus = decode(self.send(self.request(Method::GET, &path)).await?)?;
+                encode(status)
+            }
             "velvet_import_history" => self.import_history(args).await,
             _ => unreachable!("validated against catalog"),
         }
     }
 
-    async fn play(&self, args: &Value) -> ToolResult {
-        let mut url = self.base.join("/ws/remote").unwrap();
-        url.set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
-            .unwrap();
-        let mut headers = self.headers.clone();
-        // Phone-remote bearers never ride on the upgrade: exchange one for a
-        // single-use WebSocket ticket (the Brain rejects bearer-header upgrades
-        // from anything but an enrolled TV).
-        if headers.remove(reqwest::header::AUTHORIZATION).is_some() {
-            let ticket = self
-                .send(self.request(Method::POST, "api/v1/ws/ticket"))
-                .await?;
-            let ticket = ticket["ticket"].as_str().ok_or_else(invalid_response)?;
-            url.query_pairs_mut().append_pair("ticket", ticket);
+    /// Preview a TV action (`POST /api/v1/plans`): read-only, nothing on a screen changes.
+    async fn plan(&self, args: &Value) -> ToolResult {
+        let mut body = json!({"intent": args["intent"], "to": args["device_id"]});
+        if let Some(media_id) = args["media_id"].as_str() {
+            body["media"] = json!({
+                "media_id": media_id,
+                "season": args["season"],
+                "episode": args["episode"],
+                "stream_id": args["stream_id"],
+            });
         }
-        let mut req = url
-            .as_str()
-            .into_client_request()
-            .map_err(|_| transport())?;
-        req.headers_mut().extend(headers);
-        let (mut socket, _) = connect_async(req).await.map_err(|e| match e {
-            tokio_tungstenite::tungstenite::Error::Http(res) => api_error(
-                res.body().as_deref().unwrap_or_default(),
-                res.status().as_u16(),
-            ),
-            _ => transport(),
-        })?;
-        let target = args["device_id"].as_str().unwrap();
-        let mut frames = 0usize;
-        loop {
-            match socket.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    frames += 1;
-                    if let Ok(RemoteEvent::DeviceList { devices }) =
-                        serde_json::from_str::<RemoteEvent>(&text)
-                    {
-                        if !devices.iter().any(|d| d.device_id == target && d.online) {
-                            return Err(error(
-                                "device_offline",
-                                "TV is not connected",
-                                "Reconnect the TV and list devices.",
-                            ));
-                        }
-                        break;
-                    }
-                    if frames >= 32 {
-                        return Err(invalid_response());
-                    }
-                }
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                _ => return Err(transport()),
+        for key in ["start_secs", "idempotency_key"] {
+            if !args[key].is_null() {
+                body[key] = args[key].clone();
             }
         }
-        let mut command = args.clone();
-        command["type"] = json!("play_media");
-        command["target_device_id"] = json!(target);
-        let event: RemoteEvent = decode(command)?;
-        socket
-            .send(Message::Text(serde_json::to_string(&event).unwrap().into()))
-            .await
-            .map_err(|_| transport())?;
-        // Sending succeeded. A failed close cannot retract the command.
-        let _ = socket.close(None).await;
-        Ok(json!({"status":"sent","device_id":target,"media_id":args["media_id"]}))
+        let request: PlanRequest = decode(body)?;
+        let plan: PlanResponse = decode(
+            self.send(self.request(Method::POST, "api/v1/plans").json(&request))
+                .await?,
+        )?;
+        encode(plan)
+    }
+
+    /// Commit a plan exactly once. Retries replay the stored result; a moved
+    /// precondition comes back as `STALE` with what changed.
+    async fn commit(&self, plan_id: &str, idempotency_key: Option<&str>) -> ToolResult {
+        let path = format!("api/v1/plans/{}/commit", plan_segment(plan_id)?);
+        let response: CommitResponse = decode(
+            self.send(
+                self.request(Method::POST, &path)
+                    .json(&json!({"idempotency_key": idempotency_key})),
+            )
+            .await?,
+        )?;
+        encode(response)
+    }
+
+    /// Plan → commit over Brain HTTP: the TV's own confirmation decides the receipt.
+    async fn play(&self, args: &Value) -> ToolResult {
+        let target = args["device_id"].as_str().unwrap_or_default();
+        let mut plan_args = args.clone();
+        plan_args["intent"] = json!("play");
+        let plan = self.plan(&plan_args).await?;
+        if plan["preconditions"]["online"] != true {
+            return Err(offline());
+        }
+        let plan_id = plan["plan_id"].as_str().ok_or_else(invalid_response)?;
+        let commit = self.commit(plan_id, None).await?;
+        let status = match commit["state"].as_str() {
+            Some("confirmed") => "confirmed",
+            Some("sent_unconfirmed") => "sent",
+            Some("stale") => return Err(offline()),
+            _ => return Err(invalid_response()),
+        };
+        Ok(json!({
+            "status": status,
+            "device_id": target,
+            "media_id": args["media_id"],
+            "plan_id": plan_id,
+            "command_id": commit["command_id"],
+        }))
+    }
+}
+
+fn offline() -> Value {
+    error(
+        "device_offline",
+        "TV is not connected",
+        "Reconnect the TV and list devices.",
+    )
+}
+
+/// Plan ids are brain-minted hex: anything else never reaches a URL path.
+fn plan_segment(id: &str) -> ToolResult<&str> {
+    if !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(id)
+    } else {
+        Err(error(
+            "invalid_plan_id",
+            "Invalid plan ID",
+            "Use the plan_id returned by velvet_plan.",
+        ))
     }
 }
 

@@ -16,6 +16,7 @@ Everything deeper than the top-level [README](../README.md) lives here, organize
 - **[Android TV / Fire TV Shell & JNI Contract](../client-tv/android/README.md)** — Zero-GMS Kotlin + Media3 host, exact JNI symbol/command contract, texture prefetch budgets, remote keys, network guards, and hardware verification checklist.
 - **[Projection Glass Subtitles](SUBTITLES.md)** — Native Canvas subtitle renderer, Settings appearance controls (`Minimal`, `Glass`, `Cinema`, `High Contrast`, plus Text color), `CaptionNormalizer`, and playback OSD safe-rect coordination.
 - **[Phone Pairing & Web Remote](REMOTE-AND-PAIRING.md)** — Pure-Zig QR modal and 6-digit pair code in TV Settings, the self-hosted `/remote` PWA, haptics, and optional `require_auth` Bearer token exchange.
+- **[The Catch: TV ↔ Phone Handoff](HANDOFF.md)** — The fenced playhead lease, Tonight’s audience and Guest night, `Plan → Commit` (HTTP and MCP), and watch sessions (direct, fMP4 remux, Infuse/VLC/IINA handoff) behind Watch here and Send to the TV.
 
 ## Operations & brand
 

@@ -1,0 +1,1301 @@
+//! **Watch Here** (Wave 3B, `docs/HANDOFF.md`): the brain's side of The Catch.
+//!
+//! A catching phone or computer gets a *session*: one server-owned source (a URL the brain
+//! resolved itself for a TV play, never one a client sent), one planned lane
+//! ([`lanes`]), and a private scratch directory `<data_dir>/watch/<sid>/gen-<g>/` for remux
+//! generations. Media routes under `/api/v1/watch/{sid}/` are reachable without the bearer
+//! (a native `<video>` cannot send one) but only with the session capability — an
+//! `HttpOnly; SameSite=Strict` cookie scoped to the session path, or the opaque `c=` query
+//! the brain writes into its own playlists. External players get a separate, revocable
+//! ticket that opens `/file` and nothing else.
+//!
+//! Supervision: at most [`supervisor::MAX_FFMPEG`] children brain-wide and one per session;
+//! a request waits at most [`STARTUP_DEADLINE`] overall and starts at most one fresh child
+//! (a child that dies without writing what was asked fails the request at once). A
+//! generation lives on the clock of the request that started it — a late spawn never gets a
+//! fresh one — and a generation that has written no media by then (nothing, or an init
+//! segment alone) is killed, reaped and its scratch removed. A generation directory that
+//! never made it into the session's slot (the request was cancelled mid-spawn) is removed
+//! when its guard drops. A session whose media nobody fetched for [`IDLE_TEARDOWN`]
+//! (playlist polling does not count) loses its child and scratch and is *parked*, all under
+//! the session's slot lock: a bare event-playlist poll then answers the last snapshot and
+//! never respawns `ffmpeg` — it checks the park under that same lock — and only a resume (or
+//! the night mix) at the viewer's position unparks it. Brain shutdown reaps every child,
+//! cancels every relay and sweeps the scratch root.
+//!
+//! Scratch reads are anchored: the scratch root, the session and generation directories
+//! and the file are each opened `O_NOFOLLOW` relative to the one before (`openat`), so a
+//! planted symlink anywhere below the root is refused.
+
+pub mod hls;
+pub mod lanes;
+pub mod proxy;
+pub(crate) mod routes;
+pub mod supervisor;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use tokio::sync::Semaphore;
+use velvet_proto::{Audience, WatchSession, WatchSubtitle};
+
+use lanes::{AudioPlan, Lane, LanePlan, PlaylistKind};
+use supervisor::{FfmpegInfo, RemuxArgs, Supervised};
+
+/// A generation must write its init segment within this.
+pub const STARTUP_DEADLINE: Duration = Duration::from_secs(15);
+/// No media bytes fetched for this long: the child and scratch go.
+pub const IDLE_TEARDOWN: Duration = Duration::from_secs(60);
+/// A session record (metadata, capability) outlives its child this long, so a paused
+/// bedside player resumes by simply fetching again.
+pub const SESSION_TTL: Duration = Duration::from_secs(6 * 3600);
+/// External-player tickets live this long (renewed by a new hand-off).
+pub const TICKET_TTL: Duration = Duration::from_secs(4 * 3600);
+/// Server-owned sources remembered for a later catch.
+const SOURCE_TTL: Duration = Duration::from_secs(12 * 3600);
+const MAX_SOURCES: usize = 64;
+const MAX_SESSIONS: usize = 16;
+/// Segments a running generation may lag behind a request before it is replaced.
+const AHEAD_SEGMENTS: usize = 12;
+const REAP_EVERY: Duration = Duration::from_secs(5);
+
+/// A source the brain resolved itself (debrid or a ticketed addon) for a TV play.
+#[derive(Clone)]
+pub struct SourceRecord {
+    /// The `playback_id` of the play that resolved it.
+    pub source_id: String,
+    url: String,
+    headers: Vec<(String, String)>,
+    pub filename: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub info_hash: Option<String>,
+    pub file_key: Option<i64>,
+    pub media_id: Option<String>,
+    pub season: Option<u16>,
+    pub episode: Option<u16>,
+    pub registered: Instant,
+}
+
+impl std::fmt::Debug for SourceRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceRecord")
+            .field("source_id", &self.source_id)
+            .field("url", &"<redacted>")
+            .field("headers", &self.headers.len())
+            .field("filename", &self.filename)
+            .finish()
+    }
+}
+
+impl SourceRecord {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        source_id: String,
+        url: String,
+        headers: Vec<(String, String)>,
+        filename: Option<String>,
+        size_bytes: Option<u64>,
+        info_hash: Option<String>,
+        file_key: Option<i64>,
+        media: (Option<String>, Option<u16>, Option<u16>),
+    ) -> Self {
+        Self {
+            source_id,
+            url,
+            headers,
+            filename,
+            size_bytes,
+            info_hash,
+            file_key,
+            media_id: media.0,
+            season: media.1,
+            episode: media.2,
+            registered: Instant::now(),
+        }
+    }
+
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub(crate) fn headers(&self) -> &[(String, String)] {
+        &self.headers
+    }
+
+    /// Container guess from the served file name (facts decide when present).
+    pub fn demuxer(&self) -> &'static str {
+        let name = self.filename.as_deref().unwrap_or(&self.url).to_ascii_lowercase();
+        let name = name.split('?').next().unwrap_or_default();
+        if name.ends_with(".mp4") || name.ends_with(".m4v") || name.ends_with(".mov") {
+            "mov"
+        } else {
+            "matroska"
+        }
+    }
+}
+
+/// Everything about a session the viewer sees.
+#[derive(Debug, Clone, Default)]
+pub struct SessionMeta {
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub artwork: Option<String>,
+    pub media_id: String,
+    pub season: Option<u16>,
+    pub episode: Option<u16>,
+    pub audience: Audience,
+    pub from_device: Option<String>,
+    pub from_name: Option<String>,
+    /// The `playback_id` the TV was playing when it was caught: the first claim pauses
+    /// the TV only while it is still playing exactly that.
+    pub from_playback_id: Option<String>,
+    pub duration_secs: Option<f64>,
+    /// The lease the catch was planned (and committed) against: the first claim takes the
+    /// playhead only while it is still that one.
+    pub expected_lease: Option<velvet_db::LeaseExpectation>,
+}
+
+/// One remux generation's slot.
+#[derive(Default)]
+struct GenSlot {
+    generation: u32,
+    child: Option<Supervised>,
+    dir: Option<PathBuf>,
+    start_segment: usize,
+    /// When this generation must have written media by: the deadline of the request that
+    /// started it. A late spawn inherits what is left of that request's clock, never a
+    /// fresh one of its own.
+    due: Option<Instant>,
+}
+
+/// A freshly made generation directory, removed on drop unless it was handed to the
+/// session's slot: a request cancelled mid-spawn never leaks its scratch.
+struct ScratchGuard(Option<PathBuf>);
+
+impl ScratchGuard {
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("an armed scratch guard holds its path")
+    }
+
+    /// The slot owns the directory from here on.
+    fn disarm(mut self) -> PathBuf {
+        self.0.take().expect("an armed scratch guard holds its path")
+    }
+}
+
+impl Drop for ScratchGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// What counts as a generation's first real output.
+#[derive(Debug, Clone, Copy)]
+enum Output {
+    /// A VOD generation: a finished media segment (an init segment alone is nothing yet).
+    Media,
+    /// An event generation: its playlist.
+    Playlist,
+}
+
+impl Output {
+    fn written(self, dir: &Path) -> bool {
+        match self {
+            Self::Media => highest_segment(dir).is_some(),
+            Self::Playlist => regular_file(&dir.join("index.m3u8")),
+        }
+    }
+}
+
+pub struct Session {
+    pub sid: String,
+    cap: String,
+    loop_token: String,
+    tickets: Mutex<HashMap<String, Instant>>,
+    pub source: SourceRecord,
+    plan: Mutex<LanePlan>,
+    pub playback_id: String,
+    pub meta: SessionMeta,
+    pub owner_principal: String,
+    /// Where the session starts (a resume or the night mix moves it for event playlists).
+    start_secs: Mutex<f64>,
+    pub audio_channels: Option<u8>,
+    /// VOD grid (MKV with `Cues`).
+    segments: Option<Vec<hls::Segment>>,
+    dir: PathBuf,
+    slot: tokio::sync::Mutex<GenSlot>,
+    last_media: Mutex<Instant>,
+    last_seen: Mutex<Instant>,
+    /// The event playlist's media time zero (seconds into the title).
+    offset_secs: Mutex<f64>,
+    pub(crate) subtitles: tokio::sync::Mutex<Option<Vec<velvet_proto::ExternalSubtitle>>>,
+    /// Set only once the first claim took the lease.
+    pub claimed: AtomicBool,
+    /// Serializes claims, so two racing first frames take the lease once.
+    pub(crate) claim_gate: tokio::sync::Mutex<()>,
+    bytes_served: AtomicU64,
+    /// Bumped when the media changes under the same URLs (the night mix): every URI
+    /// carries it, so no player mixes segments of two audio plans.
+    rev: AtomicU32,
+    /// The catching screen's address, for Cue-Clock leases against this session's source.
+    sync_peer: Mutex<Option<IpAddr>>,
+    /// Idle teardown took the generation away: playlist polls answer the snapshot below and
+    /// never respawn until the viewer resumes.
+    parked: AtomicBool,
+    /// The last event playlist served (generation, raw text).
+    last_playlist: Mutex<Option<(u32, String)>>,
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session").field("sid", &self.sid).field("cap", &"<redacted>").finish()
+    }
+}
+
+/// What a media request presented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaAccess {
+    /// The session capability (cookie or `c=`): every media route.
+    Session,
+    /// An external-player ticket: `/file` only.
+    Ticket,
+    Denied,
+}
+
+fn constant_eq(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
+}
+
+fn random_token() -> String {
+    let mut bytes = [0u8; 24];
+    getrandom::fill(&mut bytes).expect("OS randomness");
+    hex::encode(bytes)
+}
+
+impl Session {
+    pub fn plan(&self) -> LanePlan {
+        self.plan.lock().unwrap().clone()
+    }
+
+    pub fn lane(&self) -> Lane {
+        self.plan.lock().unwrap().lane
+    }
+
+    pub fn capability(&self) -> &str {
+        &self.cap
+    }
+
+    pub fn segments(&self) -> Option<&[hls::Segment]> {
+        self.segments.as_deref()
+    }
+
+    pub fn offset_secs(&self) -> f64 {
+        *self.offset_secs.lock().unwrap()
+    }
+
+    pub fn start_secs(&self) -> f64 {
+        *self.start_secs.lock().unwrap()
+    }
+
+    /// Parked by idle teardown (no generation; polls answer the snapshot).
+    pub fn parked(&self) -> bool {
+        self.parked.load(Ordering::SeqCst)
+    }
+
+    fn is_event(&self) -> bool {
+        matches!(self.lane(), Lane::Remux { playlist: PlaylistKind::Event, .. })
+    }
+
+    pub fn revision(&self) -> u32 {
+        self.rev.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn source_url(&self) -> &str {
+        self.source.url()
+    }
+
+    pub(crate) fn source_headers(&self) -> &[(String, String)] {
+        self.source.headers()
+    }
+
+    pub(crate) fn sync_peer(&self) -> Option<IpAddr> {
+        *self.sync_peer.lock().unwrap()
+    }
+
+    pub(crate) fn set_sync_peer(&self, peer: Option<IpAddr>) {
+        *self.sync_peer.lock().unwrap() = peer;
+    }
+
+    /// Check a presented capability (constant time). Tickets past their TTL are dropped.
+    pub fn access(&self, presented: Option<&str>) -> MediaAccess {
+        let Some(presented) = presented.filter(|p| !p.is_empty()) else {
+            return MediaAccess::Denied;
+        };
+        if constant_eq(presented, &self.cap) {
+            return MediaAccess::Session;
+        }
+        let mut tickets = self.tickets.lock().unwrap();
+        tickets.retain(|_, expiry| *expiry > Instant::now());
+        if tickets.keys().any(|t| constant_eq(presented, t)) {
+            MediaAccess::Ticket
+        } else {
+            MediaAccess::Denied
+        }
+    }
+
+    pub fn mint_ticket(&self) -> String {
+        let ticket = random_token();
+        let mut tickets = self.tickets.lock().unwrap();
+        tickets.retain(|_, expiry| *expiry > Instant::now());
+        tickets.insert(ticket.clone(), Instant::now() + TICKET_TTL);
+        ticket
+    }
+
+    pub fn revoke_tickets(&self) {
+        self.tickets.lock().unwrap().clear();
+    }
+
+    /// Media bytes went out: renews the idle clock (playlists never call this).
+    pub fn touch_media(&self, bytes: u64) {
+        *self.last_media.lock().unwrap() = Instant::now();
+        *self.last_seen.lock().unwrap() = Instant::now();
+        self.bytes_served.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub fn touch_seen(&self) {
+        *self.last_seen.lock().unwrap() = Instant::now();
+    }
+
+    pub fn media_idle(&self) -> Duration {
+        self.last_media.lock().unwrap().elapsed()
+    }
+
+    pub fn bytes_served(&self) -> u64 {
+        self.bytes_served.load(Ordering::Relaxed)
+    }
+
+    /// The wire description for the phone.
+    pub fn wire(&self) -> WatchSession {
+        let plan = self.plan();
+        let q = self.media_query();
+        let base = format!("/api/v1/watch/{}", self.sid);
+        let (url, playlist) = match plan.lane {
+            Lane::Direct { via: lanes::DirectVia::Cdn } => (Some(self.source.url.clone()), None),
+            Lane::Direct { .. } => (Some(format!("{base}/file{q}")), None),
+            Lane::Remux { playlist, .. } => (
+                Some(format!("{base}/index.m3u8{q}")),
+                Some(match playlist {
+                    PlaylistKind::Vod => "vod".to_string(),
+                    PlaylistKind::Event => "event".to_string(),
+                }),
+            ),
+            _ => (None, None),
+        };
+        let night = matches!(plan.lane, Lane::Remux { audio: AudioPlan::Aac { night: true }, .. });
+        WatchSession {
+            sid: self.sid.clone(),
+            playback_id: self.playback_id.clone(),
+            lane: plan.lane.wire(),
+            url,
+            playlist,
+            mime: plan.mime.clone(),
+            start_secs: self.start_secs(),
+            duration_secs: self.meta.duration_secs,
+            title: self.meta.title.clone(),
+            subtitle: self.meta.subtitle.clone(),
+            artwork: self.meta.artwork.clone(),
+            truth: plan.truth.clone(),
+            subtitles: Vec::<WatchSubtitle>::new(),
+            night_mix_available: matches!(plan.lane, Lane::Remux { .. }),
+            night_mix: night,
+            from_device: self.meta.from_device.clone(),
+            from_name: self.meta.from_name.clone(),
+            audience: self.meta.audience.clone(),
+            media_id: self.meta.media_id.clone(),
+            season: self.meta.season,
+            episode: self.meta.episode,
+            idle_secs: IDLE_TEARDOWN.as_secs(),
+            offset_secs: match plan.lane {
+                Lane::Remux { playlist: PlaylistKind::Event, .. } => self.offset_secs(),
+                _ => 0.0,
+            },
+        }
+    }
+}
+
+/// Inputs for a new session.
+pub struct NewSession {
+    pub source: SourceRecord,
+    pub plan: LanePlan,
+    pub keyframes_ms: Option<Vec<i64>>,
+    pub start_secs: f64,
+    pub meta: SessionMeta,
+    pub owner_principal: String,
+    pub playback_id: String,
+    pub audio_channels: Option<u8>,
+}
+
+/// Why a media file could not be produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WatchError {
+    NotFound,
+    /// Every remux slot is in use.
+    Busy,
+    /// `ffmpeg` produced nothing within [`STARTUP_DEADLINE`].
+    Timeout,
+    Failed,
+}
+
+/// What one byte probe of a server-owned source found (cached per source).
+#[derive(Debug, Clone)]
+pub struct ProbedSource {
+    pub facts: lanes::SourceFacts,
+    pub audio_channels: Option<u8>,
+    /// Video keyframe starts from Matroska `Cues` (the VOD grid).
+    pub keyframes_ms: Option<Vec<i64>>,
+}
+
+pub struct WatchService {
+    root: PathBuf,
+    /// [`STARTUP_DEADLINE`] (tests shorten it).
+    startup_deadline: Mutex<Duration>,
+    /// Flipped once at shutdown: relays end, idle reaping stops.
+    stopping: tokio::sync::watch::Sender<bool>,
+    sources: Mutex<HashMap<String, SourceRecord>>,
+    probed: Mutex<HashMap<String, Arc<ProbedSource>>>,
+    sessions: Mutex<HashMap<String, Arc<Session>>>,
+    ffmpeg: tokio::sync::OnceCell<Option<FfmpegInfo>>,
+    permits: Arc<Semaphore>,
+    upstream: proxy::Upstream,
+    allow_private: AtomicBool,
+    loopback: tokio::sync::OnceCell<SocketAddr>,
+    reaper: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl WatchService {
+    /// The scratch root is service-owned: anything left by a crashed brain is swept.
+    pub fn new(data_dir: &Path) -> Result<Self> {
+        let root = data_dir.join("watch");
+        if root.exists() {
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        Ok(Self {
+            root,
+            startup_deadline: Mutex::new(STARTUP_DEADLINE),
+            stopping: tokio::sync::watch::channel(false).0,
+            sources: Mutex::new(HashMap::new()),
+            probed: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            ffmpeg: tokio::sync::OnceCell::new(),
+            permits: Arc::new(Semaphore::new(supervisor::MAX_FFMPEG)),
+            upstream: proxy::Upstream::new().context("failed to build the watch relay client")?,
+            allow_private: AtomicBool::new(false),
+            loopback: tokio::sync::OnceCell::new(),
+            reaper: Mutex::new(None),
+        })
+    }
+
+    pub fn set_allow_private(&self, allow: bool) {
+        self.allow_private.store(allow, Ordering::Relaxed);
+    }
+
+    pub(crate) fn allows_private(&self) -> bool {
+        self.allow_private.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn client(&self) -> &reqwest::Client {
+        self.upstream.client(self.allows_private())
+    }
+
+    /// What a relay of one of this service's sources runs with.
+    pub(crate) fn relay_ctx(&self) -> proxy::RelayCtx<'_> {
+        proxy::RelayCtx { client: self.client(), allow_private: self.allows_private(), shutdown: self.stopping.subscribe() }
+    }
+
+    /// Does `source`'s upstream pass the host checks (scheme, no userinfo, no loopback or
+    /// private address, literal or resolved)? A source that fails is never offered.
+    pub async fn upstream_allowed(&self, source: &SourceRecord) -> bool {
+        proxy::validate_upstream(source.url(), self.allows_private()).await.is_ok()
+    }
+
+    fn startup_deadline(&self) -> Duration {
+        *self.startup_deadline.lock().unwrap()
+    }
+
+    #[doc(hidden)]
+    pub fn set_startup_deadline_for_tests(&self, deadline: Duration) {
+        *self.startup_deadline.lock().unwrap() = deadline;
+    }
+
+    /// `ffmpeg`, probed once (at boot via [`Self::probe`]).
+    pub async fn ffmpeg(&self) -> Option<&FfmpegInfo> {
+        self.ffmpeg.get_or_init(supervisor::probe_ffmpeg).await.as_ref()
+    }
+
+    pub async fn probe(&self) -> Option<String> {
+        self.ffmpeg().await.map(|info| info.version.clone())
+    }
+
+    /// Already-probed state without waiting (diagnostics).
+    pub fn ffmpeg_version(&self) -> Option<String> {
+        self.ffmpeg.get().and_then(|f| f.as_ref()).map(|f| f.version.clone())
+    }
+
+    #[doc(hidden)]
+    pub fn set_ffmpeg_for_tests(&self, info: Option<FfmpegInfo>) {
+        let _ = self.ffmpeg.set(info);
+    }
+
+    pub fn remember_source(&self, record: SourceRecord) {
+        let mut sources = self.sources.lock().unwrap();
+        sources.retain(|_, s| s.registered.elapsed() < SOURCE_TTL);
+        if sources.len() >= MAX_SOURCES
+            && let Some(oldest) = sources.iter().min_by_key(|(_, s)| s.registered).map(|(k, _)| k.clone())
+        {
+            sources.remove(&oldest);
+        }
+        sources.insert(record.source_id.clone(), record);
+    }
+
+    pub fn probed(&self, source_id: &str) -> Option<Arc<ProbedSource>> {
+        self.probed.lock().unwrap().get(source_id).cloned()
+    }
+
+    pub fn remember_probe(&self, source_id: &str, probe: ProbedSource) -> Arc<ProbedSource> {
+        let probe = Arc::new(probe);
+        let mut probed = self.probed.lock().unwrap();
+        if probed.len() >= MAX_SOURCES {
+            let live: std::collections::HashSet<String> = self.sources.lock().unwrap().keys().cloned().collect();
+            probed.retain(|k, _| live.contains(k));
+        }
+        probed.insert(source_id.to_string(), probe.clone());
+        probe
+    }
+
+    pub fn source(&self, source_id: &str) -> Option<SourceRecord> {
+        self.sources
+            .lock()
+            .unwrap()
+            .get(source_id)
+            .filter(|s| s.registered.elapsed() < SOURCE_TTL)
+            .cloned()
+    }
+
+    /// The newest remembered source for a title unit (an older TV that reports no
+    /// `playback_id` in its state).
+    pub fn source_for_media(&self, title_key: &str, season: Option<u16>, episode: Option<u16>) -> Option<SourceRecord> {
+        self.sources
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| s.registered.elapsed() < SOURCE_TTL)
+            .filter(|s| {
+                s.media_id.as_deref().map(velvet_db::canonical_history_key).as_deref() == Some(title_key)
+                    && s.season == season
+                    && s.episode == episode
+            })
+            .max_by_key(|s| s.registered)
+            .cloned()
+    }
+
+    /// Other remembered prints of the same title unit (sibling candidates).
+    pub fn sources_for_unit(&self, title_key: &str, season: Option<u16>, episode: Option<u16>) -> Vec<SourceRecord> {
+        self.sources
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|s| {
+                s.media_id.as_deref().map(velvet_db::canonical_history_key).as_deref() == Some(title_key)
+                    && s.season == season
+                    && s.episode == episode
+            })
+            .cloned()
+            .collect()
+    }
+
+    pub fn session(&self, sid: &str) -> Option<Arc<Session>> {
+        self.sessions.lock().unwrap().get(sid).cloned()
+    }
+
+    pub fn session_count(&self) -> usize {
+        self.sessions.lock().unwrap().len()
+    }
+
+    pub fn create_session(&self, new: NewSession) -> Result<Arc<Session>> {
+        let sid = uuid::Uuid::new_v4().simple().to_string();
+        let segments = match (&new.keyframes_ms, &new.plan.lane) {
+            (Some(kf), Lane::Remux { playlist: PlaylistKind::Vod, .. }) => new
+                .meta
+                .duration_secs
+                .and_then(|d| hls::segments_from_keyframes(kf, (d * 1000.0) as u64)),
+            _ => None,
+        };
+        let mut plan = new.plan;
+        // No usable keyframe grid: an honest growing playlist instead.
+        if let Lane::Remux { playlist: playlist @ PlaylistKind::Vod, .. } = &mut plan.lane
+            && segments.is_none()
+        {
+            *playlist = PlaylistKind::Event;
+        }
+        let start_secs = new.start_secs.max(0.0);
+        // An event playlist's zero is the start point from the outset, so subtitles fetched
+        // before the first generation are already on its timeline.
+        let offset = if matches!(plan.lane, Lane::Remux { playlist: PlaylistKind::Event, .. }) { start_secs } else { 0.0 };
+        let session = Arc::new(Session {
+            sid: sid.clone(),
+            cap: random_token(),
+            loop_token: random_token(),
+            tickets: Mutex::new(HashMap::new()),
+            source: new.source,
+            plan: Mutex::new(plan),
+            playback_id: new.playback_id,
+            meta: new.meta,
+            owner_principal: new.owner_principal,
+            start_secs: Mutex::new(start_secs),
+            audio_channels: new.audio_channels,
+            segments,
+            dir: self.root.join(&sid),
+            slot: tokio::sync::Mutex::new(GenSlot::default()),
+            last_media: Mutex::new(Instant::now()),
+            last_seen: Mutex::new(Instant::now()),
+            offset_secs: Mutex::new(offset),
+            subtitles: tokio::sync::Mutex::new(None),
+            claimed: AtomicBool::new(false),
+            claim_gate: tokio::sync::Mutex::new(()),
+            bytes_served: AtomicU64::new(0),
+            rev: AtomicU32::new(1),
+            sync_peer: Mutex::new(None),
+            parked: AtomicBool::new(false),
+            last_playlist: Mutex::new(None),
+        });
+        let evicted = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let evict = if sessions.len() >= MAX_SESSIONS {
+                sessions
+                    .iter()
+                    .min_by_key(|(_, s)| *s.last_seen.lock().unwrap())
+                    .map(|(k, _)| k.clone())
+                    .and_then(|k| sessions.remove(&k))
+            } else {
+                None
+            };
+            sessions.insert(sid, session.clone());
+            evict
+        };
+        if let Some(old) = evicted {
+            // An evicted session takes its child and every byte of its scratch with it.
+            old.revoke_tickets();
+            tokio::spawn(async move {
+                stop_generation(&old).await;
+                let _ = tokio::fs::remove_dir_all(&old.dir).await;
+            });
+        }
+        Ok(session)
+    }
+
+    /// Move an event session to `position_secs` (seconds into the title): its playlist zero
+    /// becomes that point, the URIs change revision, and the next poll starts a fresh
+    /// generation there. A parked session is unparked. VOD sessions only unpark (their
+    /// segments are absolute). Returns whether a generation was stopped.
+    pub async fn reposition(&self, session: &Arc<Session>, position_secs: Option<f64>) -> bool {
+        let position = valid_position(position_secs);
+        // Under the slot lock, like the park itself: a poll never sees half a move.
+        let mut slot = session.slot.lock().await;
+        if let (true, Some(at)) = (session.is_event(), position) {
+            let at = session.meta.duration_secs.map_or(at, |d| at.min((d - 1.0).max(0.0)));
+            *session.start_secs.lock().unwrap() = at;
+            *session.offset_secs.lock().unwrap() = at;
+            *session.last_playlist.lock().unwrap() = None;
+            session.rev.fetch_add(1, Ordering::Relaxed);
+            let stopped = discard_generation(&mut slot).await;
+            session.parked.store(false, Ordering::SeqCst);
+            return stopped;
+        }
+        session.parked.store(false, Ordering::SeqCst);
+        false
+    }
+
+    /// Switch a remux session's audio (the night mix) in place: the next fetch starts a
+    /// fresh generation (an event session restarts at `position_secs`, the viewer's place).
+    pub async fn set_night_mix(&self, session: &Arc<Session>, night: bool, position_secs: Option<f64>) -> bool {
+        let changed = {
+            let mut plan = session.plan.lock().unwrap();
+            match plan.lane {
+                Lane::Remux { video, audio, playlist } if audio != AudioPlan::None => {
+                    let next = AudioPlan::Aac { night };
+                    plan.lane = Lane::Remux { video, audio: next, playlist };
+                    plan.truth = if night { "Same print · Night mix".into() } else { "Same print · Stereo for headphones".into() };
+                    if let Some(mime) = plan.mime.as_mut()
+                        && let Some((video, _)) = mime.split_once(',')
+                    {
+                        *mime = format!("{video},mp4a.40.2\"");
+                    }
+                    audio != next
+                }
+                _ => false,
+            }
+        };
+        if changed {
+            // A position that is not a real place in the title (negative, NaN) is no
+            // position: the mix still changes, at the session's own start.
+            let position = valid_position(position_secs);
+            if session.is_event() && position.is_some() {
+                self.reposition(session, position).await;
+            } else {
+                session.rev.fetch_add(1, Ordering::Relaxed);
+                stop_generation(session).await;
+            }
+        }
+        changed
+    }
+
+    /// End a session now: child reaped, scratch removed, capability dead.
+    pub async fn end_session(&self, sid: &str) -> bool {
+        let session = self.sessions.lock().unwrap().remove(sid);
+        match session {
+            Some(session) => {
+                session.revoke_tickets();
+                stop_generation(&session).await;
+                let _ = tokio::fs::remove_dir_all(&session.dir).await;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// End every relay now — bodies and upstream header waits both watch this — and refuse
+    /// new remux children (the first step of a graceful brain shutdown).
+    pub fn cancel_relays(&self) {
+        self.stopping.send_replace(true);
+    }
+
+    /// Reap every child, end every relay and sweep the scratch root (graceful brain
+    /// shutdown). Safe to call more than once.
+    pub async fn shutdown(&self) {
+        self.stopping.send_replace(true);
+        if let Some(reaper) = self.reaper.lock().unwrap().take() {
+            reaper.abort();
+        }
+        let sessions: Vec<_> = self.sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
+        for session in sessions {
+            stop_generation(&session).await;
+        }
+        let _ = tokio::fs::remove_dir_all(&self.root).await;
+    }
+
+    /// Idle teardown and record expiry, every few seconds.
+    pub fn spawn_reaper(self: &Arc<Self>) {
+        let mut slot = self.reaper.lock().unwrap();
+        if slot.is_some() {
+            return;
+        }
+        let service = Arc::downgrade(self);
+        *slot = Some(tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(REAP_EVERY).await;
+                let Some(service) = service.upgrade() else { return };
+                service.reap_once().await;
+            }
+        }));
+    }
+
+    /// One reaper pass (tests drive it directly).
+    pub async fn reap_once(&self) {
+        let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        for session in sessions {
+            if session.last_seen.lock().unwrap().elapsed() > SESSION_TTL {
+                self.end_session(&session.sid).await;
+            } else if session.media_idle() > IDLE_TEARDOWN {
+                // Teardown and park happen under the slot lock, and a poll checks the park
+                // under the same lock: no poll can slip between them and respawn ffmpeg.
+                let mut slot = session.slot.lock().await;
+                // A media fetch that renewed the clock while we waited keeps its generation.
+                if session.media_idle() <= IDLE_TEARDOWN {
+                    continue;
+                }
+                // Park only what had a generation: a session nobody started yet still
+                // starts on its first poll.
+                if discard_generation(&mut slot).await {
+                    session.parked.store(true, Ordering::SeqCst);
+                }
+                let _ = tokio::fs::remove_dir_all(&session.dir).await;
+            }
+        }
+    }
+
+    /// Running children (diagnostics and tests).
+    pub async fn running_children(&self) -> usize {
+        let sessions: Vec<_> = self.sessions.lock().unwrap().values().cloned().collect();
+        let mut n = 0;
+        for session in sessions {
+            let mut slot = session.slot.lock().await;
+            if let Some(child) = slot.child.as_mut()
+                && !child.exited()
+            {
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// The loopback relay `ffmpeg` reads from (bound once, `127.0.0.1` only).
+    async fn loopback(self: &Arc<Self>) -> Result<SocketAddr> {
+        let service = Arc::downgrade(self);
+        self.loopback
+            .get_or_try_init(|| async move {
+                let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+                let addr = listener.local_addr()?;
+                let app = routes::loopback_router(service);
+                tokio::spawn(async move {
+                    let _ = axum::serve(listener, app).await;
+                });
+                Ok::<_, anyhow::Error>(addr)
+            })
+            .await
+            .copied()
+    }
+
+    /// The loopback token check (constant time) for the internal relay.
+    pub(crate) fn loopback_session(&self, sid: &str, token: &str) -> Option<Arc<Session>> {
+        self.session(sid).filter(|s| constant_eq(token, &s.loop_token))
+    }
+
+    /// Path of VOD segment `n` (or the init segment, `None`), starting or replacing a
+    /// generation as needed and waiting for `ffmpeg` to finish writing it. One overall
+    /// deadline per request, and at most one fresh child, which runs on that same deadline:
+    /// a child this request started that exits without writing the file fails it at once,
+    /// and one still without it when the deadline passes (an init segment alone included)
+    /// is killed, reaped and discarded with the request.
+    pub async fn vod_file(self: &Arc<Self>, session: &Arc<Session>, segment: Option<usize>) -> Result<PathBuf, WatchError> {
+        let segments = session.segments().ok_or(WatchError::NotFound)?;
+        let wanted = match segment {
+            Some(n) if n >= segments.len() => return Err(WatchError::NotFound),
+            Some(n) => n,
+            None => hls::segment_at(segments, session.start_secs()),
+        };
+        let deadline = Instant::now() + self.startup_deadline();
+        let mut spawned_gen: Option<u32> = None;
+        loop {
+            {
+                let mut slot = lock_slot_until(&session.slot, deadline).await?;
+                if let Some(dir) = slot.dir.clone() {
+                    let file = match segment {
+                        Some(n) => dir.join(format!("{n}.m4s")),
+                        None => dir.join("init.mp4"),
+                    };
+                    // Segments appear only once renamed into place; the init segment is
+                    // complete once the first media segment is.
+                    let ready = regular_file(&file) && (segment.is_some() || highest_segment(&dir).is_some());
+                    if ready {
+                        return Ok(file);
+                    }
+                }
+                // If the request's clock is already spent, discard our own timed-out
+                // generation (or a stalled one) without starting a fresh respawn.
+                if Instant::now() >= deadline {
+                    if spawned_gen == Some(slot.generation) || self.stalled(&slot, Output::Media) {
+                        discard_generation(&mut slot).await;
+                    }
+                    return Err(WatchError::Timeout);
+                }
+                // A generation another request left behind (it gave up or was cancelled)
+                // that is past its own deadline without media is dead: it goes, and this
+                // request starts clean on its own clock.
+                if spawned_gen.is_none() && self.stalled(&slot, Output::Media) {
+                    discard_generation(&mut slot).await;
+                }
+                let highest = slot.dir.as_deref().map(highest_segment).unwrap_or(None);
+                let alive = slot.child.as_mut().is_some_and(|c| !c.exited());
+                let covers = match segment {
+                    None => slot.dir.is_some() && alive,
+                    Some(n) => {
+                        alive
+                            && n >= slot.start_segment
+                            && n <= highest.unwrap_or(slot.start_segment) + AHEAD_SEGMENTS
+                    }
+                };
+                if !covers {
+                    if let Some(mine) = spawned_gen {
+                        // Only discard the generation this request started; a concurrent
+                        // seek may have already replaced it with a newer generation.
+                        if slot.generation == mine {
+                            discard_generation(&mut slot).await;
+                        }
+                        return Err(WatchError::Failed);
+                    }
+                    self.respawn(session, &mut slot, wanted, deadline).await?;
+                    spawned_gen = Some(slot.generation);
+                }
+                if Instant::now() >= deadline {
+                    // The request's time is spent. Discard our own generation if it is
+                    // still the current one, or any generation past its own deadline with
+                    // no media at all, without touching a newer replacement generation.
+                    if spawned_gen == Some(slot.generation) || self.stalled(&slot, Output::Media) {
+                        discard_generation(&mut slot).await;
+                    }
+                    return Err(WatchError::Timeout);
+                }
+            }
+            let nap = Duration::from_millis(80).min(deadline.saturating_duration_since(Instant::now()));
+            if !nap.is_zero() {
+                tokio::time::sleep(nap).await;
+            }
+        }
+    }
+
+    /// The current event playlist (generation, raw text). A parked session answers its last
+    /// snapshot (or an empty event playlist) and never starts `ffmpeg`: polling a paused
+    /// player must not wake the remux. Only [`Self::reposition`] unparks it. The park is
+    /// checked under the slot lock, the same lock the reaper parks under.
+    pub async fn event_playlist(self: &Arc<Self>, session: &Arc<Session>) -> Result<(u32, String), WatchError> {
+        let Some((generation, dir)) = self.event_generation(session).await? else {
+            return Ok(session
+                .last_playlist
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| (0, hls::EMPTY_EVENT_PLAYLIST.to_string())));
+        };
+        let raw = read_scratch(dir.join("index.m3u8")).await.map_err(|_| WatchError::Timeout)?;
+        let raw = String::from_utf8(raw).map_err(|_| WatchError::Failed)?;
+        *session.last_playlist.lock().unwrap() = Some((generation, raw.clone()));
+        Ok((generation, raw))
+    }
+
+    /// The current event generation's directory, started on first use (same deadline and
+    /// one-fresh-child rule as [`Self::vod_file`]). A parked session has none.
+    pub async fn event_dir(self: &Arc<Self>, session: &Arc<Session>) -> Result<(u32, PathBuf), WatchError> {
+        self.event_generation(session).await?.ok_or(WatchError::NotFound)
+    }
+
+    /// [`Self::event_dir`], or `None` for a parked session (never a respawn).
+    async fn event_generation(self: &Arc<Self>, session: &Arc<Session>) -> Result<Option<(u32, PathBuf)>, WatchError> {
+        let deadline = Instant::now() + self.startup_deadline();
+        let mut spawned_gen: Option<u32> = None;
+        loop {
+            {
+                let mut slot = lock_slot_until(&session.slot, deadline).await?;
+                // Under the slot lock: idle teardown parks under it too, so a poll that
+                // raced the teardown sees the park here and never respawns.
+                if session.parked() {
+                    return Ok(None);
+                }
+                let alive = slot.child.as_mut().is_some_and(|c| !c.exited());
+                if let Some(dir) = slot.dir.clone()
+                    && regular_file(&dir.join("index.m3u8"))
+                {
+                    return Ok(Some((slot.generation, dir)));
+                }
+                if Instant::now() >= deadline {
+                    if spawned_gen == Some(slot.generation) || self.stalled(&slot, Output::Playlist) {
+                        discard_generation(&mut slot).await;
+                    }
+                    return Err(WatchError::Timeout);
+                }
+                match slot.dir.clone() {
+                    Some(_) if alive => {}
+                    _ if spawned_gen.is_some() => {
+                        if spawned_gen == Some(slot.generation) {
+                            discard_generation(&mut slot).await;
+                        }
+                        return Err(WatchError::Failed);
+                    }
+                    _ => {
+                        self.respawn(session, &mut slot, 0, deadline).await?;
+                        spawned_gen = Some(slot.generation);
+                    }
+                }
+                if Instant::now() >= deadline {
+                    if spawned_gen == Some(slot.generation) || self.stalled(&slot, Output::Playlist) {
+                        discard_generation(&mut slot).await;
+                    }
+                    return Err(WatchError::Timeout);
+                }
+                if self.stalled(&slot, Output::Playlist) {
+                    discard_generation(&mut slot).await;
+                    return Err(WatchError::Timeout);
+                }
+            }
+            let nap = Duration::from_millis(80).min(deadline.saturating_duration_since(Instant::now()));
+            if !nap.is_zero() {
+                tokio::time::sleep(nap).await;
+            }
+        }
+    }
+
+    /// A finished segment of event generation `generation`, if it is still the current one.
+    pub async fn event_file(&self, session: &Arc<Session>, generation: u32, segment: Option<u32>) -> Result<PathBuf, WatchError> {
+        let deadline = Instant::now() + self.startup_deadline();
+        loop {
+            {
+                let slot = lock_slot_until(&session.slot, deadline).await?;
+                let Some(dir) = slot.dir.clone().filter(|_| slot.generation == generation) else {
+                    return Err(WatchError::NotFound);
+                };
+                let file = match segment {
+                    Some(n) => dir.join(format!("{n}.m4s")),
+                    None => dir.join("init.mp4"),
+                };
+                if regular_file(&file) {
+                    return Ok(file);
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(WatchError::Timeout);
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+    }
+
+    /// The generation's deadline passed and it still has not written its first output.
+    fn stalled(&self, slot: &GenSlot, output: Output) -> bool {
+        slot.due.is_some_and(|due| Instant::now() >= due) && slot.dir.as_deref().is_some_and(|d| !output.written(d))
+    }
+
+    /// Replace the session's generation with one starting at segment `start`, due by the
+    /// requesting call's `due`. The old loader is discarded: its child reaped and its
+    /// directory removed. A request with no time left starts nothing.
+    async fn respawn(
+        self: &Arc<Self>,
+        session: &Arc<Session>,
+        slot: &mut GenSlot,
+        start: usize,
+        due: Instant,
+    ) -> Result<(), WatchError> {
+        let info = self.ffmpeg().await.cloned().ok_or(WatchError::Failed)?;
+        let plan = session.plan();
+        let Lane::Remux { video, audio, playlist } = plan.lane else {
+            return Err(WatchError::NotFound);
+        };
+        if *self.stopping.borrow() {
+            return Err(WatchError::Failed);
+        }
+        if due.checked_duration_since(Instant::now()).is_none_or(|left| left.is_zero()) {
+            return Err(WatchError::Timeout);
+        }
+        discard_generation(slot).await;
+        slot.generation += 1;
+        let dir = session.dir.join(format!("gen-{}", slot.generation));
+        create_private_dir(&dir).map_err(|_| WatchError::Failed)?;
+        // From here on the directory is removed on any failure, and on cancellation too:
+        // only a generation that reaches the slot keeps it.
+        let scratch = ScratchGuard(Some(dir));
+        let addr = self.loopback().await.map_err(|_| WatchError::Failed)?;
+        let (seek_secs, start_number) = match (playlist, session.segments()) {
+            (PlaylistKind::Vod, Some(segments)) => (hls::seek_for(segments, start), start as u32),
+            _ => {
+                let offset = session.start_secs();
+                *session.offset_secs.lock().unwrap() = offset;
+                (Some(offset).filter(|o| *o > 0.0), 0)
+            }
+        };
+        let args = RemuxArgs {
+            input_url: format!("http://{addr}/src/{}?k={}", session.sid, session.loop_token),
+            demuxer: session.source.demuxer(),
+            seek_secs,
+            start_number,
+            video,
+            audio,
+            audio_channels: session.audio_channels,
+            playlist,
+            out_dir: scratch.path().to_path_buf(),
+        };
+        let argv = supervisor::remux_argv(&args);
+        // Recompute remaining budget after tearing down the old generation and binding
+        // loopback so waiting for a permit can never run past `due` or start FFmpeg late.
+        let Some(left) = due.checked_duration_since(Instant::now()).filter(|left| !left.is_zero()) else {
+            return Err(WatchError::Timeout);
+        };
+        let wait = left.min(Duration::from_secs(2));
+        let child = supervisor::spawn(&info, &argv, &self.permits, wait, scratch.path())
+            .await
+            .map_err(|err| if err.busy { WatchError::Busy } else { WatchError::Failed })?;
+        slot.child = Some(child);
+        slot.dir = Some(scratch.disarm());
+        slot.start_segment = start;
+        slot.due = Some(due);
+        Ok(())
+    }
+}
+
+/// Acquire a session's generation lock without waiting past the request's deadline.
+/// An uncontended lock is taken immediately so a request waking right at its deadline
+/// can still clean up its own timed-out generation before returning `Timeout`.
+async fn lock_slot_until<'a>(
+    slot: &'a tokio::sync::Mutex<GenSlot>,
+    deadline: Instant,
+) -> Result<tokio::sync::MutexGuard<'a, GenSlot>, WatchError> {
+    if let Ok(guard) = slot.try_lock() {
+        return Ok(guard);
+    }
+    let Some(left) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+        return Err(WatchError::Timeout);
+    };
+    tokio::time::timeout(left, slot.lock()).await.map_err(|_| WatchError::Timeout)
+}
+
+/// A real place in a title (seconds): finite and not negative.
+fn valid_position(position_secs: Option<f64>) -> Option<f64> {
+    position_secs.filter(|p| p.is_finite() && *p >= 0.0)
+}
+
+#[cfg(test)]
+impl Session {
+    /// Pretend nobody fetched media for `by`.
+    pub(crate) fn age_media_for_tests(&self, by: Duration) {
+        let past = Instant::now().checked_sub(by).unwrap_or_else(Instant::now);
+        *self.last_media.lock().unwrap() = past;
+    }
+
+    pub(crate) async fn generation_for_tests(&self) -> (u32, Option<PathBuf>, Option<u32>) {
+        let slot = self.slot.lock().await;
+        (slot.generation, slot.dir.clone(), slot.child.as_ref().and_then(Supervised::pid))
+    }
+
+    pub(crate) fn dir_for_tests(&self) -> &Path {
+        &self.dir
+    }
+}
+
+/// Reap a session's child (if any) and remove its generation's scratch. Returns whether
+/// there was a generation to stop.
+async fn stop_generation(session: &Arc<Session>) -> bool {
+    let mut slot = session.slot.lock().await;
+    discard_generation(&mut slot).await
+}
+
+/// Terminate and reap the slot's child, remove its directory and clear the slot.
+async fn discard_generation(slot: &mut GenSlot) -> bool {
+    let had = slot.child.is_some() || slot.dir.is_some();
+    if let Some(child) = slot.child.take() {
+        child.terminate().await;
+    }
+    if let Some(dir) = slot.dir.take() {
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
+    slot.due = None;
+    had
+}
+
+/// A regular file that is not a symlink (scratch is never followed through links).
+pub(crate) fn regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
+}
+
+fn highest_segment(dir: &Path) -> Option<usize> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".m4s")?.parse::<usize>().ok())
+        .max()
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut node = Some(dir);
+        // The session dir and its generation dir are owner-only.
+        for _ in 0..2 {
+            if let Some(path) = node {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+                node = path.parent();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read one finished scratch file, anchored: `<root>/<sid>/gen-<g>/<name>` is walked from
+/// the scratch root with `openat`, every component `O_NOFOLLOW` (directories also
+/// `O_DIRECTORY`), so a symlinked session or generation directory, or a symlinked file or
+/// playlist, is refused rather than followed. Never a path-based read.
+pub(crate) async fn read_scratch(path: PathBuf) -> std::io::Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || read_anchored(&path))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+fn scratch_components(path: &Path) -> std::io::Result<(&Path, [&std::ffi::OsStr; 3])> {
+    let bad = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a scratch file");
+    let name = path.file_name().ok_or_else(bad)?;
+    let generation_dir = path.parent().ok_or_else(bad)?;
+    let generation = generation_dir.file_name().ok_or_else(bad)?;
+    let session_dir = generation_dir.parent().ok_or_else(bad)?;
+    let session = session_dir.file_name().ok_or_else(bad)?;
+    let root = session_dir.parent().ok_or_else(bad)?;
+    for part in [session, generation, name] {
+        let raw = part.to_str().ok_or_else(bad)?;
+        if raw.is_empty() || raw == "." || raw == ".." || raw.contains('/') {
+            return Err(bad());
+        }
+    }
+    Ok((root, [session, generation, name]))
+}
+
+#[cfg(unix)]
+fn read_anchored(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::ffi::CString;
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let (root, [session, generation, name]) = scratch_components(path)?;
+    let c = |raw: &[u8]| CString::new(raw).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"));
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let root_path = c(root.as_os_str().as_bytes())?;
+    // SAFETY: a plain `open(2)` of a NUL-terminated path; the fd is owned right after.
+    let fd = unsafe { libc::open(root_path.as_ptr(), dir_flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `fd` is a fresh descriptor this function owns.
+    let mut dir = unsafe { OwnedFd::from_raw_fd(fd) };
+    for component in [session, generation] {
+        let name = c(component.as_bytes())?;
+        // SAFETY: `openat(2)` relative to a descriptor we own, single-component name.
+        let next = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), dir_flags) };
+        if next < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: fresh descriptor, owned from here on.
+        dir = unsafe { OwnedFd::from_raw_fd(next) };
+    }
+    let file_name = c(name.as_bytes())?;
+    // SAFETY: as above; the file itself is never followed through a link either.
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), file_name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fresh descriptor, owned by the `File`.
+    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut body = Vec::new();
+    file.read_to_end(&mut body)?;
+    Ok(body)
+}
+
+#[cfg(not(unix))]
+fn read_anchored(path: &Path) -> std::io::Result<Vec<u8>> {
+    let (root, [session, generation, _]) = scratch_components(path)?;
+    let linked = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(true);
+    let session_dir = root.join(session);
+    let generation_dir = session_dir.join(generation);
+    if linked(&session_dir) || linked(&generation_dir) || !regular_file(path) {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a scratch file"));
+    }
+    std::fs::read(path)
+}

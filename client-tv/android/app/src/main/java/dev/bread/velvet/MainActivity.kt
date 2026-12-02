@@ -170,6 +170,9 @@ class MainActivity :
     private val episodeProgress = EpisodeProgress()
     private val responses = ResponseCache(SystemClock::elapsedRealtime)
     private val progressGate = ProgressRemovalGate()
+
+    /** Set once another screen takes the lease on what this TV is showing (`docs/HANDOFF.md`). */
+    private val yielded = YieldedPlayhead()
     /** Canonical title keys currently removing or removed on this TV (suppresses self-echo WS broadcasts). */
     private val inFlightHistoryRemovals = LinkedHashMap<String, String>()
     private val recentSelfRemovals = HashMap<String, Long>()
@@ -1390,7 +1393,7 @@ class MainActivity :
                 if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
                     touchOsd()
                     fallbackSeek.commit()
-                    playback.toggle()
+                    toggleOrReclaim()
                 } else {
                     onInput(DpadAction.PLAY_PAUSE)
                 }
@@ -1399,7 +1402,7 @@ class MainActivity :
                 if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
                     touchOsd()
                     fallbackSeek.commit()
-                    playback.play()
+                    playOrReclaim()
                 } else {
                     onInput(DpadAction.PLAY_PAUSE)
                 }
@@ -1488,7 +1491,7 @@ class MainActivity :
                 }
                 action == DpadAction.PLAY_PAUSE -> {
                     fallbackSeek.commit()
-                    playback.toggle()
+                    toggleOrReclaim()
                 }
                 action == DpadAction.BACK && sourcePickerOpen -> {
                     sourcePickerOpen = false
@@ -1506,7 +1509,7 @@ class MainActivity :
                         fallbackSeek.commit()
                         lastInputAt = Long.MIN_VALUE / 2
                         clearTrackNote()
-                        if (playback.snapshot().paused) playback.play()
+                        if (playback.snapshot().paused) playOrReclaim()
                         syncPlayback()
                     } else {
                         stopEverything()
@@ -1541,7 +1544,7 @@ class MainActivity :
         when (action) {
             DpadAction.SELECT -> {
                 fallbackSeek.commit()
-                playback.toggle()
+                toggleOrReclaim()
             }
             DpadAction.LEFT -> if (repeat) fallbackSeek.holdRepeat(-1) else fallbackSeek.tap(-1)
             DpadAction.RIGHT -> if (repeat) fallbackSeek.holdRepeat(1) else fallbackSeek.tap(1)
@@ -1712,8 +1715,8 @@ class MainActivity :
             is EngineCommand.LoadSeason -> loadSeason(command)
             is EngineCommand.LoadWork -> loadWork(command)
             is EngineCommand.LoadWorkSeason -> loadWorkSeason(command)
-            EngineCommand.PlaybackToggle -> playback.toggle()
-            EngineCommand.PlaybackPlay -> playback.play()
+            EngineCommand.PlaybackToggle -> toggleOrReclaim()
+            EngineCommand.PlaybackPlay -> playOrReclaim()
             is EngineCommand.Seek -> {
                 if (command.playbackId == null || command.playbackId == playbackSessionId) {
                     val snapBefore = if (!command.relative && (command.source == "skip_segment" || command.source == "skip_undo")) {
@@ -2054,17 +2057,25 @@ class MainActivity :
     override fun onRemoteCommand(command: RemoteCommand) {
         when (command) {
             is RemoteCommand.Dpad -> onInput(command.action, command.repeat)
+            // A native franchise id with a season past the first names a spine part (a plan's
+            // "season 2" of the work); a part's own wire id always comes with season 1.
             is RemoteCommand.PlayMedia ->
-                playMedia(command.mediaId, command.season, command.episode, command.streamId)
+                playMedia(
+                    command.mediaId, command.season, command.episode, command.streamId,
+                    seasonIsSpine = MediaIds.namesSpinePart(command.mediaId, command.season),
+                    startAtOverride = command.startSecs,
+                )
             is RemoteCommand.SearchText -> search(command.query)
             is RemoteCommand.SkipSegment -> remoteSkipSegment(command)
             is RemoteCommand.HistoryRemoved -> handleExternalHistoryRemoved(command.mediaId)
+            is RemoteCommand.PlayheadMoved -> onPlayheadMoved(command)
+            is RemoteCommand.ProgressUpdated -> onProgressBroadcast(command.progress)
             is RemoteCommand.Control -> {
                 touchOsd()
                 when (command.action) {
-                    PlaybackAction.PLAY -> playback.play()
+                    PlaybackAction.PLAY -> playOrReclaim()
                     PlaybackAction.PAUSE -> playback.pause()
-                    PlaybackAction.TOGGLE -> playback.toggle()
+                    PlaybackAction.TOGGLE -> toggleOrReclaim()
                     PlaybackAction.SEEK -> command.seekSecs?.let {
                         fallbackSeek.reset()
                         playback.seekTo(it)
@@ -2084,6 +2095,113 @@ class MainActivity :
                 }
             }
         }
+    }
+
+    /**
+     * The playhead moved to another screen (a phone caught it, or another TV took it): pause
+     * here. Left paused and quiet, the engine dims into House Lights on its own clock.
+     */
+    private fun onPlayheadMoved(moved: RemoteCommand.PlayheadMoved) {
+        val snapshot = playback.snapshot()
+        if (snapshot.mode != VelvetPlaybackController.Mode.MEDIA) return
+        val session = snapshot.session ?: return
+        val context = session.context ?: return
+        // The lease came back to this very playback (Undo): it is ours again under the same
+        // id, so it stops being yielded and plays on, with no new resolve or lease.
+        if (Playheads.returnsHere(moved, session.brainPlaybackId)) {
+            if (yielded.isYielded(yieldKey(session))) yielded.clear()
+            return
+        }
+        val (season, episode) = ProgressReports.wireUnit(context)
+        val ids = listOf(context.mediaId, context.effectiveWireMediaId)
+        if (!Playheads.shouldYield(moved, profile.deviceId, ids, season, episode, session.brainPlaybackId)) return
+        yieldPlayback(session, context, moved.positionSecs, moved.ownerName, snapshot.durationSecs)
+        if (!snapshot.paused) playback.pause()
+        showNotice("Playing on ${moved.ownerName} now")
+        syncPlayback()
+    }
+
+    /** The key [yielded] tracks for [session]: its brain lease id, else the local session id. */
+    private fun yieldKey(session: VelvetPlaybackController.Session): String? =
+        session.brainPlaybackId?.takeIf { it.isNotBlank() }
+            ?: playbackSessionId.takeIf { it.isNotEmpty() && playback.session === session }
+
+    /**
+     * This TV lost [session]'s unit to another screen. Marks it yielded first, so the pause that
+     * follows writes no stale copy, then takes the other screen's position into the shelf.
+     */
+    private fun yieldPlayback(
+        session: VelvetPlaybackController.Session,
+        context: PlayContext,
+        positionSecs: Double?,
+        ownerName: String?,
+        durationSecs: Double,
+    ) {
+        val key = yieldKey(session) ?: return
+        val (season, episode) = ProgressReports.wireUnit(context)
+        yielded.yieldTo(key, listOf(context.mediaId, context.effectiveWireMediaId), season, episode, positionSecs, ownerName)
+        if (positionSecs != null) {
+            ProgressReports.build(context, positionSecs, durationSecs)?.let { echoProgressLocally(context, it) }
+        }
+    }
+
+    /**
+     * Another screen saved progress: refresh the shelf's copy. While this TV plays that title it
+     * keeps its own, unless it yielded the title to that screen or sits paused on it.
+     */
+    private fun onProgressBroadcast(progress: JSONObject) {
+        val mediaId = progress.str("media_id") ?: return
+        val snapshot = playback.snapshot()
+        val session = snapshot.session.takeIf { snapshot.mode == VelvetPlaybackController.Mode.MEDIA }
+        val playing = session?.context
+        if (session != null && playing != null) {
+            val id = MediaIds.normalize(mediaId)
+            if (id == MediaIds.normalize(playing.mediaId) || id == MediaIds.normalize(playing.effectiveWireMediaId)) {
+                val (season, episode) = ProgressReports.wireUnit(playing)
+                val sameUnit = progress.intOrNull("season") == season && progress.intOrNull("episode") == episode
+                when {
+                    yielded.isYielded(yieldKey(session)) -> if (yielded.accept(progress)) echoProgressLocally(playing, progress)
+                    snapshot.paused && sameUnit -> echoProgressLocally(playing, progress)
+                }
+                return
+            }
+        }
+        MediaIds.lookup(mediaIndex, mediaId)?.put("progress", progress)
+    }
+
+    /** Play, unless this TV yielded what it shows: then start it again where the other screen is. */
+    private fun playOrReclaim() {
+        if (!reclaimYielded()) playback.play()
+    }
+
+    private fun toggleOrReclaim() {
+        if (!(playback.snapshot().paused && reclaimYielded())) playback.toggle()
+    }
+
+    /**
+     * A resume of a yielded playback never continues from the TV's stale place (and its old
+     * lease id would be refused anyway). It plays the title again from the other screen's
+     * position, which mints a fresh lease. The old playback stays yielded until the new one
+     * starts, so a Back while it resolves still writes nothing stale.
+     */
+    private fun reclaimYielded(): Boolean {
+        val snapshot = playback.snapshot()
+        if (snapshot.mode != VelvetPlaybackController.Mode.MEDIA) return false
+        val session = snapshot.session ?: return false
+        if (!yielded.isYielded(yieldKey(session))) return false
+        val context = session.context ?: return false
+        val start = yielded.resumeAt()
+        fallbackSeek.reset()
+        playMedia(
+            context.mediaId,
+            context.season,
+            context.episode,
+            null,
+            resumeConfirmed = true,
+            seasonIsSpine = context.isNativeWork,
+            startAtOverride = start,
+        )
+        return true
     }
 
     private fun search(query: String) {
@@ -2827,13 +2945,15 @@ class MainActivity :
         markPreviousEpisodeWatched: Boolean? = null,
         seasonIsSpine: Boolean = false,
         bingeOrigin: Boolean = false,
+        /** An exact start (a phone sending its playhead back): no resume prompt, no bookmark. */
+        startAtOverride: Double? = null,
     ) {
         if (!resumed) {
             cancelPending()
             return
         }
         val key = prepareKey(mediaId, season, episode)
-        val canPrompt = !startFromBeginning && !resumeConfirmed && engine != null
+        val canPrompt = !startFromBeginning && !resumeConfirmed && engine != null && startAtOverride == null
         val now = SystemClock.elapsedRealtime()
         fun matchesEpisode(context: PlayContext): Boolean {
             val item = MediaIds.lookup(mediaIndex, mediaId) ?: context.item
@@ -2875,7 +2995,7 @@ class MainActivity :
                 return
             }
             val freshCtx = episodeProgress.apply(ctx)
-            val startSecs = if (startFromBeginning) 0.0 else freshCtx.resumeSecs()
+            val startSecs = startAtOverride ?: if (startFromBeginning) 0.0 else freshCtx.resumeSecs()
             launchFromResolved(resolveId, freshCtx, resolved, generation, startSecs, streamId, startFromBeginning)
         }
 
@@ -3273,7 +3393,9 @@ class MainActivity :
         playbackOverlayPostEpisode = false
         lastCreditsWindowEntered = false
         lastPushedQueueDurationSecs = 0.0
-        playbackSessionId = UUID.randomUUID().toString()
+        // The brain's lease id when it minted one, so now_playing names the exact source a phone can catch.
+        playbackSessionId = session.brainPlaybackId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
+        if (!yielded.isYielded(playbackSessionId)) yielded.clear()
         playbackStartElapsedMs = SystemClock.elapsedRealtime()
         playbackOutcomeReported = false
         lastSegmentPhase = -1
@@ -4536,6 +4658,8 @@ class MainActivity :
         playbackStopped: Boolean = false,
     ) {
         val context = session.context ?: return
+        // Another screen owns this title now: the TV's position is stale, so nothing is written.
+        if (yielded.isYielded(yieldKey(session))) return
         val protectUntil = minOf(
             session.protectedBookmarkSecs,
             BOOKMARK_PROTECT_SECS + session.protectedSkipOffsetSecs,
@@ -4548,7 +4672,51 @@ class MainActivity :
             return
         }
         val report = ProgressReports.build(context, positionSecs, durationSecs, ended, forceWatched = forceWatched) ?: return
-        // Replaying right away must resume from here, even before the home refresh lands.
+        echoProgressLocally(context, report)
+        val tmdbId = EpisodeProgress.tmdbIdOf(context)
+        // Now, and again once the brain has it: an answer fetched in between may predate it.
+        val title = ResponseCache.titleTag(context.effectiveWireKind, tmdbId, context.effectiveWireMediaId)
+        val canonicalKey = MediaIds.canonicalTitleKey(context.effectiveWireMediaId, tmdbId)
+        progressGate.onProgressStarted(canonicalKey)
+        if (playbackStopped) report.put("playback_stopped", true)
+        session.lease?.let { report.put("lease_id", it.id) }
+        brain.postProgress(
+            ProgressReports.fence(report, session.brainPlaybackId, ProgressReports.nextEventSeq(), profile.deviceId),
+            onFinally = { progressGate.onProgressFinished(canonicalKey) },
+        ) { ack ->
+            responses.invalidate(title)
+            if (ack.superseded) {
+                onProgressSuperseded(session, context, ack)
+                return@postProgress
+            }
+            // A stale report (late or replayed) changed nothing; the lease is still ours.
+            if (ack.stale) return@postProgress
+            if (refreshAfter && !progressGate.hasPendingRemoval(canonicalKey)) {
+                brain.refreshHome()
+                refreshShownSeries(context)
+            }
+        }
+    }
+
+    /**
+     * The brain refused a report: another screen holds this title's lease (the TV missed its
+     * `playhead_moved`, say). If the TV is still on that playback it yields and pauses.
+     */
+    private fun onProgressSuperseded(session: VelvetPlaybackController.Session, context: PlayContext, ack: ProgressAck) {
+        val snapshot = playback.snapshot()
+        if (snapshot.mode != VelvetPlaybackController.Mode.MEDIA || snapshot.session != session) return
+        if (yielded.isYielded(yieldKey(session))) return
+        yieldPlayback(session, context, null, ack.ownerName, snapshot.durationSecs)
+        if (!snapshot.paused) playback.pause()
+        showNotice("Playing on ${ack.ownerName ?: "another screen"} now")
+        syncPlayback()
+    }
+
+    /**
+     * Keeps this TV's own copies of [report] (the shelf, the work's episode list, per-episode
+     * progress), so replaying right away resumes from it even before the home refresh lands.
+     */
+    private fun echoProgressLocally(context: PlayContext, report: JSONObject) {
         // Keep the on-screen spine season on local UI echoes while sending wire season = 1 to Brain.
         val spineSeason = if (context.isNativeWork) {
             if (context.wireWorkId != null || context.wireMediaId != null) {
@@ -4578,23 +4746,7 @@ class MainActivity :
         }
         val tmdbId = EpisodeProgress.tmdbIdOf(context)
         episodeProgress.remember(tmdbId, context.season, context.episode, report)
-        // Now, and again once the brain has it: an answer fetched in between may predate it.
-        val title = ResponseCache.titleTag(context.effectiveWireKind, tmdbId, context.effectiveWireMediaId)
-        val canonicalKey = MediaIds.canonicalTitleKey(context.effectiveWireMediaId, tmdbId)
-        responses.invalidate(title)
-        progressGate.onProgressStarted(canonicalKey)
-        if (playbackStopped) report.put("playback_stopped", true)
-        session.lease?.let { report.put("lease_id", it.id) }
-        brain.postProgress(
-            report,
-            onFinally = { progressGate.onProgressFinished(canonicalKey) },
-        ) {
-            responses.invalidate(title)
-            if (refreshAfter && !progressGate.hasPendingRemoval(canonicalKey)) {
-                brain.refreshHome()
-                refreshShownSeries(context)
-            }
-        }
+        responses.invalidate(ResponseCache.titleTag(context.effectiveWireKind, tmdbId, context.effectiveWireMediaId))
     }
 
     private fun syncPlayback(forcePosition: Boolean = false) {
@@ -4783,12 +4935,14 @@ class MainActivity :
         lastDeviceStateAt = now
 
         val context = snapshot.session?.context
+        val unit = context?.let { ProgressReports.wireUnit(it) }
         val nowPlaying = if (media) {
             DeviceStates.nowPlaying(
-                context?.mediaId.orEmpty(), snapshot.title, context?.subtitle,
+                DeviceStates.nowPlayingMediaId(context), snapshot.title, context?.subtitle,
                 snapshot.positionSecs, snapshot.durationSecs, snapshot.paused, badge,
                 nextEpisode = nextEpLabel, audioTrack = audioTrack, subtitleTrack = subtitleTrack,
                 skipOffer = skipOffer, playbackId = activePlaybackId,
+                season = unit?.first, episode = unit?.second,
             )
         } else {
             null

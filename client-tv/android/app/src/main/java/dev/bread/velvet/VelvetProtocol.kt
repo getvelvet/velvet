@@ -477,9 +477,34 @@ sealed interface RemoteCommand {
         val season: Int?,
         val episode: Int?,
         val streamId: String?,
+        /** Start here instead of the bookmark (a phone sending its playhead back). */
+        val startSecs: Double? = null,
     ) : RemoteCommand
 
     data class Control(val action: PlaybackAction, val seekSecs: Double?) : RemoteCommand
+
+    /**
+     * `velvet_proto::RemoteEvent::PlayheadMoved`: the playhead for one unit changed hands (the
+     * household's reaches every screen, a named viewer's only the TVs whose lease it was). A
+     * TV still playing that unit under [prevPlaybackId] (another screen's id) pauses.
+     */
+    data class PlayheadMoved(
+        val mediaId: String,
+        val season: Int?,
+        val episode: Int?,
+        val positionSecs: Double,
+        val ownerName: String,
+        val playbackId: String,
+        val epoch: Long,
+        val ownerDevice: String?,
+        /** The lease this one replaced (older brains: null). */
+        val prevPlaybackId: String? = null,
+        /** `household` or `viewer:<name>` (older brains: null). */
+        val viewerId: String? = null,
+    ) : RemoteCommand
+
+    /** `watch_progress` (broadcast): another screen saved progress; refresh the shelf's copy. */
+    data class ProgressUpdated(val progress: JSONObject) : RemoteCommand
     data class SearchText(val query: String) : RemoteCommand
     data class HistoryRemoved(val mediaId: String) : RemoteCommand
 
@@ -495,11 +520,36 @@ sealed interface RemoteCommand {
             if (type == "history_removed") {
                 return o.str("media_id")?.let { HistoryRemoved(it) }
             }
+            if (type == "playhead_moved") {
+                val mediaId = o.str("media_id") ?: return null
+                val playbackId = o.str("playback_id") ?: return null
+                return PlayheadMoved(
+                    mediaId = mediaId,
+                    season = o.intOrNull("season"),
+                    episode = o.intOrNull("episode"),
+                    positionSecs = o.doubleOrNull("position_secs")?.takeIf { it.isFinite() && it >= 0 } ?: 0.0,
+                    ownerName = o.str("owner_name") ?: "another screen",
+                    playbackId = playbackId,
+                    epoch = o.optLong("epoch", 0L),
+                    ownerDevice = o.str("owner_device"),
+                    prevPlaybackId = o.str("prev_playback_id"),
+                    viewerId = o.str("viewer_id"),
+                )
+            }
+            if (type == "watch_progress") {
+                return o.optJSONObject("progress")?.takeIf { it.str("media_id") != null }?.let { ProgressUpdated(it) }
+            }
             if (o.str("target_device_id") != deviceId) return null
             return when (type) {
                 "dpad" -> DpadAction.fromWire(o.str("action"))?.let { Dpad(it, o.optBoolean("repeat", false)) }
                 "play_media" -> o.str("media_id")?.let {
-                    PlayMedia(it, o.intOrNull("season"), o.intOrNull("episode"), o.str("stream_id"))
+                    PlayMedia(
+                        it,
+                        o.intOrNull("season"),
+                        o.intOrNull("episode"),
+                        o.str("stream_id"),
+                        o.doubleOrNull("start_secs")?.takeIf { s -> s.isFinite() && s >= 0 },
+                    )
                 }
                 "playback_control" -> PlaybackAction.fromWire(o.str("action"))?.let {
                     Control(it, o.doubleOrNull("seek_secs"))
@@ -564,6 +614,14 @@ object MediaIds {
             ?: return false
         return raw.isNotEmpty() && raw.all { it in '0'..'9' }
     }
+
+    /**
+     * A remote `play_media` for a native work with a season past the first names a Franchise
+     * Spine part (the plan's "season 2" of the work), so the season is a spine index. A part's
+     * own wire id always travels with wire season 1, which stays bound by identity.
+     */
+    fun namesSpinePart(mediaId: String, season: Int?): Boolean =
+        isNativeWork(mediaId) && season != null && season > 1
 
     /** `tv:<id>` is what the catalog calls `series:<id>`. Anything else is unchanged. */
     fun normalize(mediaId: String): String =
@@ -1408,6 +1466,34 @@ object ProgressReports {
     private const val WATCHED_PERCENT_TV = 90.0
     private const val WATCHED_PERCENT_ANIME = 88.0
 
+    /** Monotonic within a process and above any earlier process's values (wall-clock seeded). */
+    private val eventSeq = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+
+    fun nextEventSeq(): Long = eventSeq.incrementAndGet()
+
+    /** The (season, episode) a report names on the wire; native works use their spine season 1. */
+    fun wireUnit(context: PlayContext): Pair<Int?, Int?> {
+        val kind = context.effectiveWireKind
+        val season = if (context.isNativeWork) (if (kind == "movie") null else 1) else context.season
+        val episode = if (context.isNativeWork && kind == "movie") null else context.episode
+        return season to episode
+    }
+
+    /**
+     * Fences a report under the brain's playhead lease (`docs/HANDOFF.md`): a superseded
+     * writer is answered `applied: false` and changes nothing. Without a `playback_id`
+     * (a direct stream that never went through `/streams/play`) it stays a legacy report.
+     */
+    fun fence(report: JSONObject, playbackId: String?, eventSeq: Long, deviceId: String?): JSONObject {
+        val out = JSONObject(report.toString())
+        if (!playbackId.isNullOrBlank()) {
+            out.put("playback_id", playbackId)
+            out.put("event_seq", eventSeq)
+        }
+        if (!deviceId.isNullOrBlank()) out.put("device_id", deviceId)
+        return out
+    }
+
     /** `velvet_proto::WatchProgress`, or null when there is nothing worth saving. */
     fun build(
         context: PlayContext,
@@ -1423,16 +1509,9 @@ object ProgressReports {
         val wireMediaId = context.effectiveWireMediaId
         val wireKind = context.effectiveWireKind
         val wireTitle = context.effectiveWireTitle
-        val wireSeason: Any = if (context.isNativeWork) {
-            if (wireKind == "movie") JSONObject.NULL else 1
-        } else {
-            context.season ?: JSONObject.NULL
-        }
-        val wireEpisode: Any = if (context.isNativeWork && wireKind == "movie") {
-            JSONObject.NULL
-        } else {
-            context.episode ?: JSONObject.NULL
-        }
+        val (unitSeason, unitEpisode) = wireUnit(context)
+        val wireSeason: Any = unitSeason ?: JSONObject.NULL
+        val wireEpisode: Any = unitEpisode ?: JSONObject.NULL
         val threshold = if (wireKind == "anime" || context.isNativeWork) WATCHED_PERCENT_ANIME else WATCHED_PERCENT_TV
         return JSONObject()
             .put("media_id", wireMediaId)
@@ -1659,6 +1738,12 @@ object DeviceStates {
         .apply { if (telemetry != null) put("telemetry", telemetry.toJson()) }
 
     /** `velvet_proto::NowPlayingState`. */
+    /**
+     * The id `now_playing` names: the wire id the brain leased the play under (an anime part's
+     * own `al:` id rather than its franchise), so a catch finds that lease.
+     */
+    fun nowPlayingMediaId(context: PlayContext?): String = context?.effectiveWireMediaId.orEmpty()
+
     fun nowPlaying(
         mediaId: String,
         title: String,
@@ -1672,6 +1757,8 @@ object DeviceStates {
         subtitleTrack: String? = null,
         skipOffer: SkipOffer? = null,
         playbackId: String? = null,
+        season: Int? = null,
+        episode: Int? = null,
     ): JSONObject = JSONObject()
         .put("media_id", mediaId)
         .put("title", title)
@@ -1682,6 +1769,8 @@ object DeviceStates {
         .put("stream_badge", badge)
         .apply {
             if (!playbackId.isNullOrBlank()) put("playback_id", playbackId)
+            if (season != null) put("season", season)
+            if (episode != null) put("episode", episode)
             if (!nextEpisode.isNullOrBlank()) put("next_episode", nextEpisode)
             if (!audioTrack.isNullOrBlank()) put("audio_track", audioTrack)
             if (!subtitleTrack.isNullOrBlank()) put("subtitle_track", subtitleTrack)
@@ -2113,5 +2202,153 @@ object TimelinePayloads {
             utf8Bytes += cpBytes
         }
         return sb.toString().trim()
+    }
+}
+
+/** The fenced playhead lease, TV side (`docs/HANDOFF.md`). */
+object Playheads {
+    /**
+     * True when [moved] hands the unit this TV is playing to some other screen: same title and
+     * episode, another `playback_id`, and not this TV. [mediaIds] lists every id the playing
+     * title goes by (catalog id and wire id).
+     */
+    fun shouldYield(
+        moved: RemoteCommand.PlayheadMoved,
+        deviceId: String,
+        mediaIds: Collection<String>,
+        season: Int?,
+        episode: Int?,
+        ourPlaybackId: String?,
+    ): Boolean {
+        if (moved.ownerDevice != null && moved.ownerDevice == deviceId) return false
+        if (!ourPlaybackId.isNullOrBlank() && moved.playbackId == ourPlaybackId) return false
+        // When the brain names the lease that was replaced, only the playback under it lost
+        // anything. On a Wave 3B brain (`viewerId != null`), `prevPlaybackId == null` means a
+        // fresh first acquisition replaced no existing lease (e.g. a separate viewer's play on
+        // the same unit), so a TV that already holds its own lease must not yield.
+        if (!ourPlaybackId.isNullOrBlank()) {
+            if (moved.prevPlaybackId != null) {
+                if (moved.prevPlaybackId != ourPlaybackId) return false
+            } else if (moved.viewerId != null) {
+                return false
+            }
+        }
+        val movedId = MediaIds.normalize(moved.mediaId)
+        if (mediaIds.none { MediaIds.normalize(it) == movedId }) return false
+        return moved.season == season && moved.episode == episode
+    }
+
+    /**
+     * True when [moved] hands the unit back to this TV's own playback (an Undo restored its
+     * lease): it holds the playhead again under the same id, so it stops being yielded and
+     * plays on — no new resolve, no new lease.
+     */
+    fun returnsHere(moved: RemoteCommand.PlayheadMoved, ourPlaybackId: String?): Boolean =
+        !ourPlaybackId.isNullOrBlank() && moved.playbackId == ourPlaybackId
+}
+
+/** `POST /api/v1/progress` replies `{ok, applied, reason, owner_name}`. Older brains send only `ok`. */
+data class ProgressAck(val applied: Boolean, val reason: String?, val ownerName: String?) {
+    /** Another screen holds this title's lease: nothing was written, and this TV should yield. */
+    val superseded: Boolean get() = !applied && reason == "superseded"
+
+    /**
+     * The lease is still this TV's; only this one report was late, replayed or unsequenced
+     * and changed nothing. Never a reason to yield.
+     */
+    val stale: Boolean get() = !applied && reason == "stale"
+
+    companion object {
+        fun parse(body: String?): ProgressAck {
+            val o = body?.let { parseObject(it) } ?: return ProgressAck(true, null, null)
+            return ProgressAck(o.optBoolean("applied", true), o.str("reason"), o.str("owner_name"))
+        }
+    }
+}
+
+/**
+ * The TV after it lost the lease on what it is still showing (`docs/HANDOFF.md`). Its own
+ * position is stale from then on. It writes no copy of it on pause, Back or stop, it takes the
+ * other screen's newer progress, and a resume starts where that screen got to, not where the
+ * TV paused. Main thread only.
+ */
+class YieldedPlayhead {
+    /** The TV playback that yielded: its brain `playback_id`, or its local session id. */
+    var playbackId: String? = null
+        private set
+
+    /** Who has it now, when the brain said. */
+    var ownerName: String? = null
+        private set
+
+    private var positionSecs: Double? = null
+    private var watched = false
+    private var mediaIds: Set<String> = emptySet()
+    private var unit: Pair<Int?, Int?> = null to null
+    private var lastPlayed: Instant = Instant.EPOCH
+
+    /**
+     * [playbackId] yielded its unit to another screen, last seen at [positionSecs] (null when
+     * only a `superseded` reply said so). A repeat for the same playback keeps what it knew.
+     */
+    fun yieldTo(
+        playbackId: String,
+        mediaIds: Collection<String>,
+        season: Int?,
+        episode: Int?,
+        positionSecs: Double?,
+        ownerName: String?,
+    ) {
+        if (this.playbackId != playbackId) {
+            clear()
+            this.playbackId = playbackId
+            this.mediaIds = mediaIds.map(MediaIds::normalize).toSet()
+            unit = season to episode
+        }
+        if (positionSecs != null && positionSecs.isFinite() && positionSecs >= 0) {
+            this.positionSecs = positionSecs
+            watched = false
+        }
+        if (ownerName != null) this.ownerName = ownerName
+    }
+
+    fun isYielded(playbackId: String?): Boolean = !playbackId.isNullOrBlank() && playbackId == this.playbackId
+
+    /**
+     * Takes a `watch_progress` broadcast when it is the yielded unit's and no older than the
+     * last one taken. Returns true when it moved where a resume starts.
+     */
+    fun accept(progress: JSONObject): Boolean {
+        if (playbackId == null) return false
+        val id = progress.str("media_id") ?: return false
+        if (MediaIds.normalize(id) !in mediaIds) return false
+        if (progress.intOrNull("season") != unit.first || progress.intOrNull("episode") != unit.second) return false
+        val position = progress.doubleOrNull("position_secs")?.takeIf { it.isFinite() && it >= 0 } ?: return false
+        val at = try {
+            progress.str("last_played")?.let { Instant.parse(it) } ?: Instant.EPOCH
+        } catch (_: DateTimeParseException) {
+            Instant.EPOCH
+        }
+        if (at.isBefore(lastPlayed)) return false
+        lastPlayed = at
+        positionSecs = position
+        watched = progress.optBoolean("watched")
+        return true
+    }
+
+    /**
+     * Where resuming the yielded playback starts: the other screen's place (from the top once
+     * it finished), or null when unknown and the shelf's saved progress should decide.
+     */
+    fun resumeAt(): Double? = if (watched) 0.0 else positionSecs
+
+    fun clear() {
+        playbackId = null
+        ownerName = null
+        positionSecs = null
+        watched = false
+        mediaIds = emptySet()
+        unit = null to null
+        lastPlayed = Instant.EPOCH
     }
 }

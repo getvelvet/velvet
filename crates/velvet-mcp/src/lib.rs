@@ -53,7 +53,6 @@ fn credential_env(name: &str) -> Option<String> {
 pub struct McpServer {
     base: Url,
     client: reqwest::Client,
-    headers: HeaderMap,
     timeout: Duration,
 }
 
@@ -91,7 +90,7 @@ impl McpServer {
             }
         }
         let client = reqwest::Client::builder()
-            .default_headers(headers.clone())
+            .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .timeout(config.timeout)
@@ -99,7 +98,6 @@ impl McpServer {
         Ok(Self {
             base,
             client,
-            headers,
             timeout: config.timeout,
         })
     }

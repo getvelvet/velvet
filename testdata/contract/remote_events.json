@@ -98,5 +98,53 @@
   {
     "type": "history_removed",
     "media_id": "movie:693134"
+  },
+  {
+    "type": "play_media",
+    "target_device_id": "tv-1",
+    "media_id": "series:1399",
+    "season": 1,
+    "episode": 1,
+    "stream_id": null,
+    "start_secs": 4313.5
+  },
+  {
+    "type": "playhead_moved",
+    "media_id": "series:1399",
+    "season": 1,
+    "episode": 1,
+    "position_secs": 4318.5,
+    "owner_name": "iPhone",
+    "playback_id": "phone-1",
+    "epoch": 2,
+    "prev_playback_id": "tv-play-1",
+    "viewer_id": "household"
+  },
+  {
+    "type": "device_list",
+    "devices": [
+      {
+        "device_id": "tv-1",
+        "name": "Living Room",
+        "model": "Shield",
+        "online": true,
+        "now_playing": {
+          "media_id": "series:1399",
+          "title": "Winter Is Coming",
+          "subtitle": "S1 · E1",
+          "position_secs": 4318.5,
+          "duration_secs": 5480.5,
+          "paused": false,
+          "stream_badge": "1080p",
+          "playback_id": "tv-play-1",
+          "season": 1,
+          "episode": 1
+        },
+        "room_rev": 4,
+        "audience": {
+          "kind": "guest"
+        }
+      }
+    ]
   }
 ]

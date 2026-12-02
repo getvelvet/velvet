@@ -1,0 +1,433 @@
+//! Wire types for **The Catch** (TV ↔ phone/computer handoff), the household playhead
+//! lease, Tonight's audience and the durable `Plan → Commit` API (`docs/HANDOFF.md`).
+//!
+//! Viewer-facing strings (`truth`, `effects`) are written for people; lane and codec
+//! vocabulary stays in the typed fields and in Brain details.
+
+use serde::{Deserialize, Serialize};
+
+/// Longest accepted idempotency key, in bytes.
+pub const IDEMPOTENCY_KEY_MAX: usize = 128;
+
+/// What a plan would do.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanIntent {
+    /// Continue what a TV is playing on this phone or computer.
+    Catch,
+    /// Send what this phone is playing to a TV, at its playhead.
+    Throw,
+    /// Start a title on a TV.
+    #[default]
+    Play,
+    /// Stop playback on a TV.
+    Stop,
+}
+
+impl PlanIntent {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Catch => "catch",
+            Self::Throw => "throw",
+            Self::Play => "play",
+            Self::Stop => "stop",
+        }
+    }
+}
+
+/// Who is watching tonight.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudienceKind {
+    #[default]
+    Everyone,
+    /// One named household viewer.
+    Viewer,
+    /// Guest night: nothing is saved to history; ends when the TV sleeps.
+    Guest,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Audience {
+    #[serde(default)]
+    pub kind: AudienceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl Audience {
+    /// The playhead/receipt viewer id this audience writes under (`None`: nothing is saved).
+    pub fn viewer_id(&self) -> Option<String> {
+        match self.kind {
+            AudienceKind::Everyone => Some("household".into()),
+            AudienceKind::Viewer => {
+                let name = self.name.as_deref().map(str::trim).filter(|n| !n.is_empty())?;
+                Some(format!("viewer:{}", name.to_lowercase()))
+            }
+            AudienceKind::Guest => None,
+        }
+    }
+}
+
+/// A title reference inside a plan.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanMedia {
+    pub media_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_id: Option<String>,
+}
+
+/// The catching screen, as its browser measured it (`POST /api/v1/plans`, `catch`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenCaps {
+    /// `browser` for a phone or computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_class: Option<crate::DeviceClass>,
+    /// Native HLS (`<video>` plays `.m3u8`): iOS / macOS Safari.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_hls: bool,
+    /// Media Source Extensions with fMP4 (Chromium, Firefox, Android).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mse: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hevc: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub av1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hdr_display: bool,
+    /// `aac`, `ac3`, `eac3`, `opus`, `flac`, `mp3`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub audio_decode: Vec<String>,
+    /// `mp4`, `webm`, `hls_fmp4`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub containers: Vec<String>,
+    /// Longest edge the screen shows, in pixels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_height: Option<u16>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanRequest {
+    pub intent: PlanIntent,
+    /// Device the action starts from (`catch`: the TV now playing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Device the action lands on (`throw` / `play` / `stop`: a TV id).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<PlanMedia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<Audience>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    /// The catching screen's capabilities (`catch` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<ScreenCaps>,
+    /// Dialogue-forward night mix for headphones / a sleeping house.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub night_mix: bool,
+    /// The phone session being thrown (`throw`): its playhead and lease move to the TV.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanRisk {
+    /// Nothing anyone is watching changes.
+    Low,
+    /// Someone's screen changes (a TV starts, pauses or stops).
+    Medium,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanPreconditions {
+    /// The target room's revision when planned (`ConnectedDeviceSummary::room_rev`).
+    pub room_rev: u64,
+    /// The playhead lease epoch when planned (`None`: no lease yet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playhead_epoch: Option<i64>,
+    /// The device the plan acts on was online.
+    pub online: bool,
+}
+
+/// How a catching screen would play the print.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WatchLane {
+    /// Original bytes, ranged through the brain.
+    Direct,
+    /// Video copied into fragmented MP4 HLS by the brain; audio copied or made stereo.
+    Remux,
+    /// A lighter timing-identical print plays instead.
+    Sibling,
+    /// An external player (Infuse, VLC, IINA, an Android chooser) plays a ranged ticket.
+    Handoff,
+    /// Nothing on this screen can play it.
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PlanPreview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<WatchLane>,
+    /// A short print label ("4K HDR10 · Atmos", "1080p").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_secs: Option<f64>,
+    #[serde(default)]
+    pub audience: Audience,
+    /// One viewer-facing truth line ("Same print · Stereo for headphones").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub truth: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanResponse {
+    pub plan_id: String,
+    /// RFC 3339.
+    pub expires_at: String,
+    pub intent: PlanIntent,
+    pub risk: PlanRisk,
+    /// What committing does, in plain words.
+    pub effects: Vec<String>,
+    pub preconditions: PlanPreconditions,
+    pub preview: PlanPreview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommitState {
+    /// The device (or the brain, for a catch) confirmed it acted.
+    Confirmed,
+    /// Sent; no confirmation within 8 s. Reconcile with `GET /api/v1/plans/{id}`.
+    SentUnconfirmed,
+    /// A precondition moved; nothing was sent.
+    Stale,
+}
+
+impl CommitState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Confirmed => "confirmed",
+            Self::SentUnconfirmed => "sent_unconfirmed",
+            Self::Stale => "stale",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Some(match raw {
+            "confirmed" => Self::Confirmed,
+            "sent_unconfirmed" => Self::SentUnconfirmed,
+            "stale" => Self::Stale,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CommitResponse {
+    pub plan_id: String,
+    pub command_id: String,
+    pub state: CommitState,
+    /// A catch's session on this screen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watch: Option<WatchSession>,
+    /// True when this reply replays an earlier commit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PlanStatus {
+    pub plan_id: String,
+    pub intent: PlanIntent,
+    /// `planned`, `committed` or `expired`.
+    pub state: String,
+    pub expires_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_state: Option<CommitState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+}
+
+/// One subtitle the catching screen can show.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchSubtitle {
+    /// Track index inside the session (`/subs/{id}.vtt`).
+    pub id: u32,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    /// Brain-relative WebVTT URL (capability included).
+    pub vtt_url: String,
+    /// Single-segment WebVTT rendition playlist for native HLS.
+    pub playlist_url: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forced: bool,
+}
+
+/// A catching screen's media session (`/api/v1/watch/{sid}/...`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WatchSession {
+    pub sid: String,
+    /// The playhead lease id this screen reports progress under once it claims.
+    pub playback_id: String,
+    pub lane: WatchLane,
+    /// Brain-relative media URL: an HLS playlist (`remux`) or ranged file (`direct`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// `vod` (full timeline) or `event` (grows as it is made) for HLS lanes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist: Option<String>,
+    /// MIME codecs string for an MSE feeder (`video/mp4; codecs="avc1.640028,mp4a.40.2"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    pub start_secs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<f64>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artwork: Option<String>,
+    /// Viewer truth line.
+    pub truth: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtitles: Vec<WatchSubtitle>,
+    /// The night mix can be switched on for this session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub night_mix_available: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub night_mix: bool,
+    /// The TV this catch came from (`Send to …` returns there).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_device: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_name: Option<String>,
+    #[serde(default)]
+    pub audience: Audience,
+    pub media_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub season: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode: Option<u16>,
+    /// Seconds of idleness before the brain tears the session down.
+    pub idle_secs: u64,
+    /// Title time at the playlist's zero (a growing `event` playlist starts at the
+    /// catch point; a `vod` playlist carries the real timeline, so this is 0).
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub offset_secs: f64,
+}
+
+fn is_zero_f64(value: &f64) -> bool {
+    *value == 0.0
+}
+
+/// `POST /api/v1/watch/{sid}/handoff`: a revocable ranged ticket for an external player.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffTicket {
+    /// Brain-relative ranged URL; the capability rides in the query, never the path.
+    pub url: String,
+    pub expires_in: u64,
+    /// `infuse://x-callback-url/play?url=…`, `vlc://…`, `iina://weblink?url=…` templates
+    /// filled with the absolute URL by the client (it knows its own origin).
+    pub players: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WatchClaimRequest {
+    /// The phone's first frame is up: take the playhead now, here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_secs: Option<f64>,
+}
+
+/// `POST /api/v1/watch/{sid}/release`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WatchReleaseRequest {
+    /// Undo a catch: the playhead goes back to the screen it came from, which resumes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undo: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_secs: Option<f64>,
+}
+
+/// Reply to a claim or release: who holds the playhead now.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WatchLeaseState {
+    pub playback_id: String,
+    pub epoch: i64,
+    pub owner_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_device: Option<String>,
+    pub position_secs: f64,
+}
+
+/// `POST /api/v1/devices/{id}/audience`: Tonight's audience for a TV.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudienceRequest {
+    #[serde(default)]
+    pub audience: Audience,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_request_round_trips_minimal_and_full() {
+        let minimal: PlanRequest = serde_json::from_str(r#"{"intent":"catch","from":"tv-1"}"#).unwrap();
+        assert_eq!(minimal.intent, PlanIntent::Catch);
+        assert_eq!(minimal.from.as_deref(), Some("tv-1"));
+        assert!(minimal.media.is_none());
+        let json = serde_json::to_value(&minimal).unwrap();
+        assert_eq!(json, serde_json::json!({"intent":"catch","from":"tv-1"}));
+
+        let full = PlanRequest {
+            intent: PlanIntent::Throw,
+            to: Some("tv-1".into()),
+            media: Some(PlanMedia { media_id: "series:1".into(), season: Some(1), episode: Some(2), stream_id: None }),
+            start_secs: Some(4313.0),
+            audience: Some(Audience { kind: AudienceKind::Guest, name: None }),
+            idempotency_key: Some("k-1".into()),
+            ..Default::default()
+        };
+        let back: PlanRequest = serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
+        assert_eq!(back, full);
+    }
+
+    #[test]
+    fn audience_maps_to_viewer_ids_and_guest_saves_nothing() {
+        assert_eq!(Audience::default().viewer_id().as_deref(), Some("household"));
+        let sam = Audience { kind: AudienceKind::Viewer, name: Some(" Sam ".into()) };
+        assert_eq!(sam.viewer_id().as_deref(), Some("viewer:sam"));
+        assert_eq!(Audience { kind: AudienceKind::Guest, name: None }.viewer_id(), None);
+        assert_eq!(Audience { kind: AudienceKind::Viewer, name: None }.viewer_id(), None);
+    }
+
+    #[test]
+    fn commit_state_wire_names() {
+        for state in [CommitState::Confirmed, CommitState::SentUnconfirmed, CommitState::Stale] {
+            assert_eq!(CommitState::parse(state.as_str()), Some(state));
+            assert_eq!(serde_json::to_value(state).unwrap(), state.as_str());
+        }
+    }
+}

@@ -1,0 +1,630 @@
+//! The household playhead lease on the brain side (`docs/HANDOFF.md`):
+//!
+//! * every `/streams/play` mints a `playback_id` and takes the lease for its unit
+//!   (even for a TV model the brain has never seen);
+//! * `POST /api/v1/progress` is fenced: a report under a retired id (another screen holds
+//!   the unit) is answered `200 {"applied": false, "reason": "superseded"}`, and one from
+//!   the owner that is out of sequence or unsequenced after a sequenced one with
+//!   `"reason": "stale"`; neither changes anything;
+//! * a catching phone takes the lease only once its first frame is up, and Undo gives it
+//!   straight back;
+//! * every change of hands is broadcast as `playhead_moved`.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use axum::extract::{ConnectInfo, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Extension, Json};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use velvet_db::{EnrolledRole, FenceOutcome, FencedProgress, HOUSEHOLD_VIEWER, LeaseOwner, Playhead, PlayheadKey, ProgressFence};
+use velvet_proto::{Audience, AudienceKind, PlaybackAction, RemoteEvent, WatchLeaseState, WatchProgress};
+
+use crate::watch::{Session, SourceRecord};
+use crate::{BrainState, ClientAccess};
+
+/// Lease owners that are not TVs carry this prefix on `owner_device`.
+const SCREEN_PREFIX: &str = "screen:";
+
+/// Who is calling: a TV, an enrolled remote, or an open-LAN peer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Principal {
+    /// `tv:<device>`, `remote:<token digest>` or `lan:<ip>`: plan and session ownership.
+    pub id: String,
+    /// The TV this caller is, when it is one.
+    pub tv: Option<String>,
+    pub peer: Option<IpAddr>,
+    /// A plain name for other screens ("Living Room", "iPhone").
+    pub name: String,
+}
+
+impl Principal {
+    /// Did this caller present a credential (a TV's or an enrolled remote's)? Only an
+    /// open-LAN peer, which has nothing else, may name the device it speaks for.
+    pub fn enrolled(&self) -> bool {
+        self.tv.is_some() || self.id.starts_with("remote:")
+    }
+
+    /// The lease owner this caller writes as.
+    pub fn owner(&self) -> LeaseOwner {
+        LeaseOwner {
+            device: Some(match &self.tv {
+                Some(tv) => tv.clone(),
+                None => format!("{SCREEN_PREFIX}{}", self.id),
+            }),
+            peer: self.peer.map(|p| p.to_string()),
+            name: self.name.clone(),
+        }
+    }
+}
+
+/// A plain screen name from the browser's user agent (never shown to anyone but the
+/// household's own screens).
+fn screen_name(headers: &HeaderMap) -> String {
+    let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok()).unwrap_or_default();
+    let name = if ua.contains("iPhone") {
+        "iPhone"
+    } else if ua.contains("iPad") {
+        "iPad"
+    } else if ua.contains("Android") {
+        "Android phone"
+    } else if ua.contains("Macintosh") {
+        "Mac"
+    } else if ua.contains("Windows") {
+        "PC"
+    } else {
+        "Phone"
+    };
+    name.to_string()
+}
+
+pub(crate) fn principal(state: &BrainState, access: Option<&ClientAccess>, headers: &HeaderMap, peer: Option<IpAddr>) -> Principal {
+    match access {
+        Some(ClientAccess::Enrolled(EnrolledRole::Tv(device))) => Principal {
+            id: format!("tv:{device}"),
+            tv: Some(device.clone()),
+            peer,
+            name: state.hub.device(device).map(|d| d.name).filter(|n| !n.is_empty()).unwrap_or_else(|| "TV".into()),
+        },
+        Some(ClientAccess::Enrolled(EnrolledRole::Remote)) => {
+            let token = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.split_once(' '))
+                .map(|(_, t)| t.trim())
+                .unwrap_or_default();
+            let digest = velvet_artwork::sha256_hex(token.as_bytes());
+            Principal { id: format!("remote:{}", &digest[..16]), tv: None, peer, name: screen_name(headers) }
+        }
+        _ => Principal {
+            id: format!("lan:{}", peer.map(|p| p.to_string()).unwrap_or_else(|| "unknown".into())),
+            tv: None,
+            peer,
+            name: screen_name(headers),
+        },
+    }
+}
+
+/// The TV a request speaks for, strictly from its credential: a device-bound TV bearer is
+/// that TV, and any other credential (an enrolled remote) speaks for no TV, whatever
+/// `device_id` it claims — so a phone can never write as, or take a lease as, a TV. Only an
+/// open-LAN peer (no credential at all) is taken at its word.
+fn speaking_tv(principal: &Principal, claimed: Option<&str>) -> Option<String> {
+    if principal.enrolled() {
+        return principal.tv.clone();
+    }
+    claimed.map(str::trim).filter(|id| !id.is_empty() && id.len() <= 128).map(str::to_owned)
+}
+
+/// The viewer a TV writes under tonight (`None`: Guest night, nothing is saved).
+pub(crate) fn tv_viewer(state: &BrainState, tv: Option<&str>) -> Option<String> {
+    match tv {
+        Some(tv) => state.hub.audience(tv).viewer_id(),
+        None => Some(HOUSEHOLD_VIEWER.into()),
+    }
+}
+
+fn owner_device(playhead: &Playhead) -> Option<String> {
+    playhead.owner_device.clone().filter(|d| !d.starts_with(SCREEN_PREFIX))
+}
+
+/// Tell the screens that care that the playhead for `media_id` changed hands. The
+/// household's playhead goes to every screen. A named viewer's is theirs alone: it never
+/// reaches the household's TVs, only the TVs whose lease it was (`previous`) or is now,
+/// and those only while they are playing for that viewer or under one of the two ids.
+pub(crate) fn broadcast_moved(state: &BrainState, media_id: &str, playhead: &Playhead, previous: Option<&Playhead>) {
+    let season = u16::try_from(playhead.key.season_num).ok();
+    let episode = u16::try_from(playhead.key.unit_num).ok();
+    let viewer = playhead.key.viewer_id.clone();
+    let prev_playback_id = previous.map(|p| p.playback_id.clone()).or_else(|| playhead.prev_playback_id.clone());
+    let event = RemoteEvent::PlayheadMoved {
+        media_id: media_id.to_string(),
+        season,
+        episode,
+        position_secs: playhead.position_secs.unwrap_or(0.0),
+        owner_name: playhead.owner_name.clone(),
+        playback_id: playhead.playback_id.clone(),
+        epoch: playhead.epoch,
+        owner_device: owner_device(playhead),
+        prev_playback_id: prev_playback_id.clone(),
+        viewer_id: Some(viewer.clone()),
+    };
+    if viewer == HOUSEHOLD_VIEWER {
+        state.hub.broadcast_playhead_moved(&event);
+        return;
+    }
+    let ids: Vec<&str> = [Some(playhead.playback_id.as_str()), prev_playback_id.as_deref()].into_iter().flatten().collect();
+    let mut targets: Vec<String> = [previous.and_then(owner_device), owner_device(playhead)].into_iter().flatten().collect();
+    targets.dedup();
+    for tv in targets {
+        let Some(np) = state.hub.device(&tv).and_then(|d| d.now_playing) else { continue };
+        let for_viewer = state.hub.audience(&tv).viewer_id().as_deref() == Some(viewer.as_str());
+        let under_lease = np.playback_id.as_deref().is_some_and(|id| ids.contains(&id));
+        if for_viewer || under_lease {
+            state.hub.send_to_device(&tv, &event);
+        }
+    }
+}
+
+fn lease_state(playhead: &Playhead) -> WatchLeaseState {
+    WatchLeaseState {
+        playback_id: playhead.playback_id.clone(),
+        epoch: playhead.epoch,
+        owner_name: playhead.owner_name.clone(),
+        owner_device: owner_device(playhead),
+        position_secs: playhead.position_secs.unwrap_or(0.0),
+    }
+}
+
+/// A source the brain resolved itself (never a client-supplied URL).
+pub(crate) struct ResolvedSource {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub filename: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub info_hash: Option<String>,
+    pub file_key: Option<i64>,
+}
+
+/// What a play resolved, for the lease and (when the brain resolved it itself) the
+/// source registry a later catch reads from.
+pub(crate) struct PlayStarted<'a> {
+    pub media_id: Option<&'a str>,
+    pub season: Option<u16>,
+    pub episode: Option<u16>,
+    pub claimed_device: Option<&'a str>,
+    /// The preflight attempt id, when one was registered (it doubles as the lease id).
+    pub attempt_id: Option<String>,
+    pub source: Option<ResolvedSource>,
+}
+
+/// Mint the play's `playback_id` and take the lease for its unit. Always returns an id.
+pub(crate) async fn after_play(state: &Arc<BrainState>, principal: &Principal, play: PlayStarted<'_>) -> String {
+    let playback_id = play.attempt_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
+    let tv = speaking_tv(principal, play.claimed_device);
+    if let Some(source) = play.source {
+        state.watch.remember_source(SourceRecord::new(
+            playback_id.clone(),
+            source.url,
+            source.headers,
+            source.filename,
+            source.size_bytes,
+            source.info_hash,
+            source.file_key,
+            (play.media_id.map(str::to_owned), play.season, play.episode),
+        ));
+    }
+    let Some(media_id) = play.media_id.map(str::trim).filter(|m| !m.is_empty()) else {
+        return playback_id;
+    };
+    let Some(viewer) = tv_viewer(state, tv.as_deref()) else {
+        return playback_id;
+    };
+    let key = PlayheadKey::for_media(&viewer, media_id, play.season, play.episode);
+    let mut owner = principal.owner();
+    if let Some(tv) = &tv {
+        owner.device = Some(tv.clone());
+        if let Some(name) = state.hub.device(tv).map(|d| d.name).filter(|n| !n.is_empty()) {
+            owner.name = name;
+        }
+    }
+    match state.db.acquire_playhead(&key, &owner, &playback_id, None).await {
+        Ok(acquired) if acquired.moved => broadcast_moved(state, media_id, &acquired.playhead, acquired.previous.as_ref()),
+        Ok(_) => {}
+        Err(err) => tracing::warn!(error = %err, "failed to take the playhead lease"),
+    }
+    playback_id
+}
+
+/// `POST /api/v1/progress` body: the legacy report plus optional fence fields.
+#[derive(Debug, Deserialize)]
+pub(crate) struct ProgressReport {
+    #[serde(flatten)]
+    pub progress: WatchProgress,
+    #[serde(default)]
+    pub playback_id: Option<String>,
+    #[serde(default)]
+    pub event_seq: Option<i64>,
+    /// `household`, `viewer:<name>` or `guest`. Absent: the TV's audience tonight.
+    #[serde(default)]
+    pub viewer_id: Option<String>,
+    /// Position when a sleep timer stopped playback ("From when you set the timer").
+    #[serde(default)]
+    pub timer_bookmark_secs: Option<f64>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub playback_stopped: bool,
+    #[serde(default)]
+    pub lease_id: Option<uuid::Uuid>,
+}
+
+/// `None` = guest (nothing saved); `Err` = malformed.
+fn parse_viewer(raw: &str) -> Result<Option<String>, ()> {
+    let raw = raw.trim();
+    if raw == "guest" {
+        return Ok(None);
+    }
+    if raw == HOUSEHOLD_VIEWER {
+        return Ok(Some(raw.into()));
+    }
+    let name = raw.strip_prefix("viewer:").ok_or(())?;
+    if name.is_empty() || name.len() > 48 || name.chars().any(|c| c.is_control()) {
+        return Err(());
+    }
+    Ok(Some(format!("viewer:{}", name.to_lowercase())))
+}
+
+fn ok_reply(applied: bool, reason: Option<&str>, extra: Option<(&str, Value)>) -> Json<Value> {
+    let mut body = json!({"ok": true, "applied": applied});
+    if let Some(reason) = reason {
+        body["reason"] = json!(reason);
+    }
+    if let Some((k, v)) = extra {
+        body[k] = v;
+    }
+    Json(body)
+}
+
+/// Fenced progress: never a 4xx for a superseded writer.
+pub(crate) async fn progress(
+    State(state): State<Arc<BrainState>>,
+    access: Option<Extension<ClientAccess>>,
+    connect: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
+    headers: HeaderMap,
+    Json(report): Json<ProgressReport>,
+) -> Response {
+    let peer = connect.map(|Extension(ConnectInfo(addr))| addr.ip());
+    let principal = principal(&state, access.as_ref().map(|Extension(a)| a), &headers, peer);
+    let mut progress = report.progress;
+    progress.media_id = progress.media_id.trim().to_string();
+    if progress.media_id.is_empty() || !progress.position_secs.is_finite() || progress.position_secs < 0.0 {
+        return crate::http::api_error(StatusCode::BAD_REQUEST, "progress needs a media_id and a position").into_response();
+    }
+    progress.percent = progress.percent.clamp(0.0, 100.0);
+    if let Some(id) = report.lease_id {
+        if report.playback_stopped {
+            state.preflight.debrid_routes.release(id);
+        } else {
+            state.preflight.debrid_routes.renew(id);
+        }
+    } else {
+        let stopped = report.playback_stopped || progress.percent >= 100.0;
+        let lan = crate::http::direct_lan_peer(&state, connect.as_ref(), &headers);
+        let direct_peer = crate::http::peer_ip(connect.as_ref()).filter(|_| !crate::http::forwarded(&headers));
+        let origin = crate::debrid_play::RouteOrigin::from_peer(lan, direct_peer);
+        let viewer = crate::debrid_play::Viewer {
+            peer: direct_peer,
+            media_id: Some(&progress.media_id),
+            season: progress.season,
+            episode: progress.episode,
+        };
+        let cleared = state.preflight.debrid_routes.progress(origin, &viewer, stopped);
+        if stopped && !cleared && crate::parse_anilist_id(&progress.media_id).is_some()
+            && let Ok(ids) = state.db.native_work_ids_for_media(&[&progress.media_id]).await
+            && let Some(work) = ids.get(&progress.media_id)
+        {
+            // Print Pins can be registered under their internal work id.
+            let _ = state.preflight.debrid_routes.progress(
+                origin,
+                &crate::debrid_play::Viewer { media_id: Some(&format!("work:{work}")), ..viewer },
+                true,
+            );
+        }
+    }
+    // A sleep timer stopped this: it never marks anything watched.
+    if report.timer_bookmark_secs.is_some() {
+        progress.watched = false;
+    }
+    let tv = speaking_tv(&principal, report.device_id.as_deref());
+    let viewer = match report.viewer_id.as_deref() {
+        Some(raw) => match parse_viewer(raw) {
+            Ok(viewer) => viewer,
+            Err(()) => return crate::http::api_error(StatusCode::BAD_REQUEST, "unknown viewer").into_response(),
+        },
+        None => tv_viewer(&state, tv.as_deref()),
+    };
+    let Some(viewer_id) = viewer else {
+        // Guest night: nothing tonight is saved to history.
+        return ok_reply(false, Some("guest"), None).into_response();
+    };
+    let fence = match report.playback_id.map(|p| p.trim().to_string()).filter(|p| !p.is_empty() && p.len() <= 64) {
+        Some(playback_id) => ProgressFence::Lease { playback_id, event_seq: report.event_seq },
+        None => ProgressFence::Legacy,
+    };
+    let mut writer = principal.owner();
+    match &tv {
+        Some(tv) => writer.device = Some(tv.clone()),
+        // An unauthenticated older TV build on open LAN plays with its device_id but reports
+        // progress without one (or a playback_id): only when there is no credential at all do
+        // we clear `device` and match by peer; an enrolled remote keeps its `screen:` id so it
+        // can never match a TV lease by shared transport peer.
+        None if matches!(fence, ProgressFence::Legacy) && !principal.enrolled() => writer.device = None,
+        None => {}
+    }
+    let target = crate::series::progress_series_season(&progress);
+    if let Some((tmdb_id, season)) = target
+        && !state.air_ledger_covers(tmdb_id, season)
+    {
+        crate::series::ensure_air_ledger_from_cache(&state, tmdb_id, season).await;
+    }
+    let household = viewer_id == HOUSEHOLD_VIEWER;
+    let write = FencedProgress {
+        viewer_id,
+        progress,
+        fence,
+        writer,
+        timer_bookmark_secs: report.timer_bookmark_secs.filter(|t| t.is_finite() && *t >= 0.0),
+        received_at: chrono::Utc::now(),
+    };
+    let outcome = match state.db.apply_fenced_progress(write).await {
+        Ok(outcome) => outcome,
+        Err(err) => return crate::http::api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    };
+    match outcome {
+        FenceOutcome::Applied { changed, progress, .. } => {
+            // Only household history is broadcast (a named viewer's lives on their lease).
+            if changed > 0 && household {
+                state.hub.broadcast_progress(&progress);
+            }
+            if let Some((tmdb_id, season)) = target
+                && !state.air_ledger_covers(tmdb_id, season)
+                && state.has_secret("tmdb")
+            {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    crate::series::rebuild_air_ledger(&state, tmdb_id, season).await;
+                });
+            }
+            ok_reply(true, None, None).into_response()
+        }
+        FenceOutcome::Superseded { current } => ok_reply(
+            false,
+            Some("superseded"),
+            current.map(|c| ("owner_name", json!(c.owner_name))),
+        )
+        .into_response(),
+        // The lease is still this writer's; this one report is late or replayed. Never
+        // "superseded": that tells a TV it lost the playhead and makes it yield.
+        FenceOutcome::OutOfOrder => ok_reply(false, Some("stale"), None).into_response(),
+    }
+}
+
+/// Is `tv` still playing what the session caught (its exact `playback_id`, or the same
+/// unit when the TV reports none)? A TV that moved on to another title is left alone.
+fn tv_still_on(state: &BrainState, tv: &str, meta: &crate::watch::SessionMeta) -> bool {
+    let Some(np) = state.hub.device(tv).and_then(|d| d.now_playing) else {
+        return false;
+    };
+    match (np.playback_id.as_deref(), meta.from_playback_id.as_deref()) {
+        (Some(now), Some(caught)) => now == caught,
+        _ => {
+            velvet_db::canonical_history_key(&np.media_id) == velvet_db::canonical_history_key(&meta.media_id)
+                && (np.season.is_none() || np.season == meta.season)
+                && (np.episode.is_none() || np.episode == meta.episode)
+        }
+    }
+}
+
+/// A repeated claim never takes the playhead again; it reports where the lease stands.
+fn superseded_claim(owner: Option<&str>) -> Response {
+    let mut body = json!({"error": "the playhead moved to another screen", "code": "SUPERSEDED", "reason": "superseded"});
+    if let Some(owner) = owner {
+        body["owner_name"] = json!(owner);
+    }
+    (StatusCode::CONFLICT, Json(body)).into_response()
+}
+
+fn internal(err: impl std::fmt::Display) -> Response {
+    crate::http::api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response()
+}
+
+/// The catching screen's first frame is up: take the lease and pause the TV it came from.
+/// Only the first claim of a session acts; `claimed` flips only once the lease is taken,
+/// and a later claim never takes back a lease another screen has since acquired.
+pub(crate) async fn claim_for_session(
+    state: &Arc<BrainState>,
+    session: &Arc<Session>,
+    principal: &Principal,
+    position: f64,
+) -> Result<WatchLeaseState, Box<Response>> {
+    let meta = &session.meta;
+    let _gate = session.claim_gate.lock().await;
+    let viewer = meta.audience.viewer_id();
+    if session.claimed.load(Ordering::SeqCst) {
+        return match viewer {
+            Some(_) => match state.db.playhead_by_playback(&session.playback_id).await {
+                Ok(Some(current)) => Ok(lease_state(&current)),
+                Ok(None) => {
+                    let key = PlayheadKey::for_media(viewer.as_deref().unwrap_or(HOUSEHOLD_VIEWER), &meta.media_id, meta.season, meta.episode);
+                    let owner = state.db.playhead(&key).await.ok().flatten().map(|p| p.owner_name);
+                    Err(Box::new(superseded_claim(owner.as_deref())))
+                }
+                Err(err) => Err(Box::new(internal(err))),
+            },
+            None => Ok(guest_lease(session, principal, position)),
+        };
+    }
+    let lease = match viewer {
+        Some(viewer) => {
+            let key = PlayheadKey::for_media(&viewer, &meta.media_id, meta.season, meta.episode);
+            // Conditional on the lease the catch was planned against: a TV that restarted
+            // (or another screen that took the unit) since keeps it — `409 superseded`, no
+            // write, no broadcast, no pause.
+            let acquired = state
+                .db
+                .acquire_playhead_expecting(&key, &principal.owner(), &session.playback_id, Some(position), meta.expected_lease.as_ref())
+                .await
+                .map_err(|err| Box::new(internal(err)))?;
+            let Some(acquired) = acquired else {
+                let owner = state.db.playhead(&key).await.ok().flatten().map(|p| p.owner_name);
+                return Err(Box::new(superseded_claim(owner.as_deref())));
+            };
+            if acquired.moved {
+                broadcast_moved(state, &meta.media_id, &acquired.playhead, acquired.previous.as_ref());
+            }
+            lease_state(&acquired.playhead)
+        }
+        // Guest night: the TV still pauses, nothing is leased or saved.
+        None => guest_lease(session, principal, position),
+    };
+    session.claimed.store(true, Ordering::SeqCst);
+    if let Some(tv) = meta.from_device.as_deref()
+        && tv_still_on(state, tv, meta)
+    {
+        state.hub.send_to_device(
+            tv,
+            &RemoteEvent::PlaybackControl { target_device_id: tv.to_string(), action: PlaybackAction::Pause, seek_secs: None },
+        );
+    }
+    Ok(lease)
+}
+
+fn guest_lease(session: &Session, principal: &Principal, position: f64) -> WatchLeaseState {
+    WatchLeaseState {
+        playback_id: session.playback_id.clone(),
+        epoch: 0,
+        owner_name: principal.name.clone(),
+        owner_device: None,
+        position_secs: position,
+    }
+}
+
+/// Undo a catch: the lease goes back to the screen it came from, which resumes (only if
+/// it is still on the title it was caught from).
+pub(crate) async fn undo_catch(state: &Arc<BrainState>, session: &Arc<Session>) -> Result<Option<WatchLeaseState>, crate::http::ApiError> {
+    let _gate = session.claim_gate.lock().await;
+    let restored = if session.meta.audience.viewer_id().is_some() {
+        state
+            .db
+            .restore_previous_playhead(&session.playback_id)
+            .await
+            .map_err(|err| crate::http::api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
+    } else {
+        None
+    };
+    if let Some(playhead) = &restored {
+        // The lease it replaced was this session's: the TV it returns to hears that its own
+        // id holds the unit again.
+        let phone = Playhead {
+            playback_id: session.playback_id.clone(),
+            owner_device: None,
+            ..playhead.clone()
+        };
+        broadcast_moved(state, &session.meta.media_id, playhead, Some(&phone));
+    }
+    if session.claimed.load(Ordering::SeqCst)
+        && let Some(tv) = session.meta.from_device.as_deref()
+        && tv_still_on(state, tv, &session.meta)
+    {
+        state.hub.send_to_device(
+            tv,
+            &RemoteEvent::PlaybackControl { target_device_id: tv.to_string(), action: PlaybackAction::Play, seek_secs: None },
+        );
+    }
+    Ok(restored.as_ref().map(lease_state))
+}
+
+/// Subtitles for a session's title: one search, with Cue-Clock leases against the
+/// session's own server-owned source when it is Matroska.
+pub(crate) async fn session_subtitles(state: &Arc<BrainState>, session: &Session) -> Vec<velvet_proto::ExternalSubtitle> {
+    let meta = &session.meta;
+    let (imdb, tmdb) = state.imdb_and_tmdb_for_media(&meta.media_id).await;
+    if imdb.is_none() && tmdb.is_none() {
+        return Vec::new();
+    }
+    let kind = if meta.media_id.starts_with("movie:") {
+        velvet_proto::MediaKind::Movie
+    } else if meta.media_id.starts_with("anime:") || meta.media_id.starts_with("al:") || meta.media_id.starts_with("work:") {
+        velvet_proto::MediaKind::Anime
+    } else {
+        velvet_proto::MediaKind::Series
+    };
+    let lang = "en".to_string();
+    let request = velvet_proto::SubtitleSearchRequest {
+        kind,
+        imdb_id: imdb,
+        tmdb_id: tmdb,
+        season: meta.season,
+        episode: meta.episode,
+        languages: vec![lang],
+        filename: session.source.filename.clone(),
+        info_hash: session.source.info_hash.clone(),
+        file_idx: None,
+    };
+    let peer = session.sync_peer();
+    let Ok(mut response) = state.search_subtitles_for_peer(request.clone(), peer).await else {
+        return Vec::new();
+    };
+    if let (Some(hash), Some(key)) = (session.source.info_hash.as_deref(), session.source.file_key)
+        && session.source.demuxer() == "matroska"
+    {
+        state.subsync.remember_stream(
+            &crate::preflight::normalize_hash(hash),
+            key,
+            peer,
+            session.source_url(),
+            session.source_headers(),
+        );
+        state.lease_subtitle_sync(&request, &mut response.subtitles, peer).await;
+    }
+    response.subtitles
+}
+
+/// A remembered audience never outlives its kind's rules: a phone's audience is sticky
+/// (it travels with plans); Guest night is never written.
+pub(crate) fn audience_or_everyone(audience: Option<Audience>) -> Audience {
+    match audience {
+        Some(a) if a.kind == AudienceKind::Viewer && a.viewer_id().is_none() => Audience::default(),
+        Some(a) => a,
+        None => Audience::default(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewers_parse_strictly() {
+        assert_eq!(parse_viewer("guest"), Ok(None));
+        assert_eq!(parse_viewer("household"), Ok(Some("household".into())));
+        assert_eq!(parse_viewer("viewer:Sam"), Ok(Some("viewer:sam".into())));
+        assert_eq!(parse_viewer("viewer:"), Err(()));
+        assert_eq!(parse_viewer("admin"), Err(()));
+    }
+
+    #[test]
+    fn screen_owners_never_look_like_tvs() {
+        let phone = Principal { id: "remote:abcd".into(), tv: None, peer: None, name: "iPhone".into() };
+        assert_eq!(phone.owner().device.as_deref(), Some("screen:remote:abcd"));
+        let tv = Principal { id: "tv:lr".into(), tv: Some("lr".into()), peer: None, name: "Living Room".into() };
+        assert_eq!(tv.owner().device.as_deref(), Some("lr"));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::USER_AGENT, "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)".parse().unwrap());
+        assert_eq!(screen_name(&headers), "iPhone");
+    }
+}

@@ -669,6 +669,7 @@ fn references_prefer_full_dialogue_text_in_the_subtitles_language() {
                 cues: cues(10),
             },
         ],
+        keyframes_ms: Vec::new(),
         cues_bytes: 0,
     };
     let order: Vec<u32> = references(&index, &english())
@@ -697,6 +698,7 @@ fn two_track_index(first: &[i64], second: &[i64]) -> CueIndex {
     };
     CueIndex {
         tracks: vec![track(3, first), track(4, &second[..second.len() - 1])],
+        keyframes_ms: Vec::new(),
         cues_bytes: 0,
     }
 }

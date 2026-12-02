@@ -126,6 +126,24 @@ async fn http(
             json!({"candidates":candidates,"auto_play":candidates[0],"elapsed_ms":20})
         }
         ("GET", "/api/v1/search") => json!([]),
+        ("POST", "/api/v1/plans") => {
+            let online = payload["to"] == "tv";
+            let id = if payload["idempotency_key"] == "stale-key" { "5ca1e" } else { "ab12" };
+            json!({"plan_id":id,"expires_at":"2026-12-01T00:02:00Z","intent":payload["intent"],"risk":"medium","effects":["Plays One on Den"],"preconditions":{"room_rev":3,"online":online},"preview":{"audience":{"kind":"everyone"}}})
+        }
+        ("POST", "/api/v1/plans/ab12/commit") => {
+            json!({"plan_id":"ab12","command_id":"c1","state":"sent_unconfirmed"})
+        }
+        ("POST", "/api/v1/plans/5ca1e/commit") => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({"code":"STALE","error":"plan is stale","hint":"Plan again","state":"stale","diff":["Den changed what it is showing"]})),
+            )
+                .into_response();
+        }
+        ("GET", "/api/v1/plans/ab12") => {
+            json!({"plan_id":"ab12","intent":"play","state":"committed","expires_at":"2026-12-01T00:02:00Z","command_id":"c1","commit_state":"confirmed"})
+        }
         ("POST", "/api/v1/progress/batch") if payload[0]["media_id"] == "fail-batch" => {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -204,6 +222,12 @@ fn cases() -> Vec<(&'static str, Value)> {
             json!({"device_id":"tv","media_id":"movie:1","episode":2}),
         ),
         ("import_history", json!({"entries":vec![progress();501]})),
+        (
+            "plan",
+            json!({"intent":"play","device_id":"tv","media_id":"movie:1","start_secs":4325.0,"idempotency_key":"k1"}),
+        ),
+        ("commit", json!({"plan_id":"ab12","idempotency_key":"k1"})),
+        ("plan_status", json!({"plan_id":"ab12"})),
     ]
 }
 #[tokio::test]
@@ -216,7 +240,7 @@ async fn all_tools_use_the_brain_wire_contract() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 13);
     assert_eq!(
         names,
         cases().iter().map(|(n, _)| format!("velvet_{n}")).collect()
@@ -260,7 +284,16 @@ async fn all_tools_use_the_brain_wire_contract() {
                 assert!(value["candidates"][1].get("parsed").is_none());
             }
             "search" => assert_eq!(value["items"], json!([])),
-            "play_on_tv" => assert_eq!(value["status"], "sent"),
+            "play_on_tv" => {
+                assert_eq!(value["status"], "sent");
+                assert_eq!(value["command_id"], "c1");
+            }
+            "plan" => {
+                assert_eq!(value["plan_id"], "ab12");
+                assert_eq!(value["preconditions"]["online"], true);
+            }
+            "commit" => assert_eq!(value["state"], "sent_unconfirmed"),
+            "plan_status" => assert_eq!(value["commit_state"], "confirmed"),
             "import_history" => assert_eq!(
                 value,
                 &json!({"parsed":501,"imported":501,"skipped":0,"dry_run":false})
@@ -294,7 +327,15 @@ async fn all_tools_use_the_brain_wire_contract() {
             |e| e["body"]["audio_output"] == "hdmi_earc" && e["body"]["max_bitrate_mbps"] == 60
         )
     );
-    assert!(events.iter().any(|e|e==&json!({"type":"play_media","target_device_id":"tv","media_id":"movie:1","episode":2,"season":null,"stream_id":null})));
+    // Play goes through Plan → Commit over HTTP (never a raw WebSocket command).
+    assert!(events.iter().any(|e| e["uri"] == "/api/v1/plans"
+        && e["body"]["intent"] == "play"
+        && e["body"]["to"] == "tv"
+        && e["body"]["media"] == json!({"media_id":"movie:1","episode":2})));
+    assert!(events.iter().any(|e| e["uri"] == "/api/v1/plans"
+        && e["body"]["start_secs"] == 4325.0
+        && e["body"]["idempotency_key"] == "k1"));
+    assert!(events.iter().any(|e| e["uri"] == "/api/v1/plans/ab12/commit" && e["body"]["idempotency_key"] == "k1"));
     let batches: Vec<_> = events
         .iter()
         .filter(|e| e["uri"] == "/api/v1/progress/batch")
@@ -510,6 +551,16 @@ async fn offline_tv_and_partial_import_report_confirmed_state() {
     )
     .await;
     assert_eq!(r["result"]["structuredContent"]["code"], "device_offline");
+    // A stale commit says what moved; a malformed plan id never reaches a URL.
+    let r = call(&s, "plan", json!({"intent":"stop","device_id":"tv","idempotency_key":"stale-key"})).await;
+    assert_eq!(r["result"]["structuredContent"]["plan_id"], "5ca1e");
+    let r = call(&s, "commit", json!({"plan_id":"5ca1e"})).await;
+    let stale = &r["result"]["structuredContent"];
+    assert_eq!(r["result"]["isError"], true);
+    assert_eq!(stale["code"], "STALE");
+    assert_eq!(stale["diff"][0], "Den changed what it is showing");
+    let r = call(&s, "plan_status", json!({"plan_id":"../../setup/token"})).await;
+    assert_eq!(r["result"]["structuredContent"]["code"], "invalid_plan_id");
     let mut entries = vec![progress(); 501];
     entries[500]["media_id"] = json!("fail-batch");
     let r = call(&s, "import_history", json!({"entries":entries})).await;
@@ -517,5 +568,6 @@ async fn offline_tv_and_partial_import_report_confirmed_state() {
     assert_eq!(error["code"], "unavailable");
     assert_eq!(error["confirmed_imported"], 500);
     assert_eq!(error["batch_start"], 500);
-    assert_eq!(log.lock().unwrap().len(), 2);
+    // The offline plan, the stale plan and commit, and the two import batches.
+    assert_eq!(log.lock().unwrap().len(), 5);
 }

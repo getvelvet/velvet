@@ -1030,10 +1030,11 @@ class VelvetBrainClient(
         execute(api, Request.Builder().url(url).build(), parse = ::JSONObject, done = done)
     }
 
-    fun postProgress(progress: JSONObject, onFinally: () -> Unit = {}, done: () -> Unit = {}) {
-        post(api, "/api/v1/progress", progress, parse = { it }) { result ->
+    /** [done] gets the brain's verdict: a fenced report may be answered `applied: false`. */
+    fun postProgress(progress: JSONObject, onFinally: () -> Unit = {}, done: (ProgressAck) -> Unit = {}) {
+        post(api, "/api/v1/progress", progress, parse = ProgressAck::parse) { result ->
             try {
-                result.onSuccess { done() }
+                result.onSuccess { done(it) }
                     .onFailure { Log.w(TAG, "Progress upsert failed: ${it.message}") }
             } finally {
                 onFinally()

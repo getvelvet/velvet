@@ -62,6 +62,16 @@ pub fn catalog() -> &'static [Value] {
             idempotent: false,
             ..update
         };
+        // A plan writes only its own record; no screen changes.
+        let planning = Hints {
+            read_only: true,
+            ..create
+        };
+        let commit = Hints {
+            idempotent: true,
+            ..update
+        };
+        let idempotency = json!({"type":"string","minLength":1,"maxLength":128,"description":"Optional key: the same request under the same key is the same plan"});
         let progress = object(
             json!({"media_id":media,"title":title,"kind":kind,"season":{"anyOf":[season,{"type":"null"}]},"episode":{"anyOf":[episode,{"type":"null"}]},"position_secs":{"type":"number","minimum":0,"description":"Resume position in seconds"},"duration_secs":{"anyOf":[{"type":"number","minimum":0},{"type":"null"}],"description":"Duration in seconds, if known"},"percent":{"type":"number","minimum":0,"maximum":100,"description":"Percentage watched"},"watched":{"type":"boolean","description":"Whether playback finished"},"last_played":{"type":"string","format":"date-time","description":"RFC 3339 playback timestamp"}}),
             &[
@@ -148,12 +158,36 @@ pub fn catalog() -> &'static [Value] {
             ),
             tool(
                 "velvet_play_on_tv",
-                "Send a playback command to a TV only when the user asks. Delivery has no TV acknowledgement.",
+                "Start a title on a TV only when the user asks (plans, then commits once). Reports whether the TV confirmed.",
                 object(
                     json!({"device_id":device,"media_id":media,"season":season,"episode":episode,"stream_id":string("Optional selected stream ID")}),
                     &["device_id", "media_id"],
                 ),
                 &playback,
+            ),
+            tool(
+                "velvet_plan",
+                "Preview a TV action without changing any screen: effects, risk and preconditions. Commit it with velvet_commit.",
+                object(
+                    json!({"intent":choice("What the plan does",&["play","stop"]),"device_id":device,"media_id":media,"season":season,"episode":episode,"stream_id":string("Optional selected stream ID"),"start_secs":{"type":"number","minimum":0,"description":"Start here instead of the saved bookmark"},"idempotency_key":idempotency.clone()}),
+                    &["intent", "device_id"],
+                ),
+                &planning,
+            ),
+            tool(
+                "velvet_commit",
+                "Commit a plan only when the user asks. Runs once; retries replay the result. A stale plan is refused with what changed.",
+                object(
+                    json!({"plan_id":string("plan_id from velvet_plan"),"idempotency_key":idempotency}),
+                    &["plan_id"],
+                ),
+                &commit,
+            ),
+            tool(
+                "velvet_plan_status",
+                "Check a plan: planned, committed or expired, and whether its TV confirmed.",
+                object(json!({"plan_id":string("plan_id from velvet_plan")}), &["plan_id"]),
+                &read,
             ),
             tool(
                 "velvet_import_history",

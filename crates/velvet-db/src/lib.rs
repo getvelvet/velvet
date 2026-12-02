@@ -18,10 +18,15 @@ use velvet_proto::{
 mod releases;
 mod works;
 pub mod pins;
+pub mod plans;
 
 pub use releases::{
     CacheState, CacheStateRow, OutcomeReport, PlaybackOutcomeKind, ReleaseFactsRow,
     ReleaseOutcomeRow,
+};
+pub use works::playheads::{
+    Acquired, FenceOutcome, FencedProgress, HOUSEHOLD_VIEWER, LeaseExpectation, LeaseOwner, Playhead,
+    PlayheadKey, ProgressFence,
 };
 pub use works::{
     ConnectionMembers, EpisodeHint, FranchiseSpine, LEGACY_NAMESPACE, MAX_RECALL_HOPS,
@@ -538,6 +543,9 @@ impl VelvetDb {
         }
         works::migrate(&conn).await?;
         pins::migrate(&conn).await?;
+        conn.execute_batch(plans::SCHEMA)
+            .await
+            .context("failed to migrate the plan schema")?;
         lenses::init_schema(&conn).await?;
         releases::init_schema(&conn).await?;
         Ok(())
@@ -605,6 +613,9 @@ impl VelvetDb {
 
     /// Atomically upsert a batch of watch progress entries inside a single
     /// write transaction, returning how many rows were inserted or updated.
+    /// A unit whose household playhead holds a newer fenced receipt is skipped;
+    /// that check runs inside the same `BEGIN IMMEDIATE` transaction as the
+    /// upserts, so no live write can slip between them.
     pub async fn upsert_watch_progress_batch(&self, items: &[WatchProgress]) -> Result<u64> {
         if items.is_empty() {
             return Ok(0);
@@ -633,9 +644,10 @@ impl VelvetDb {
             .context("failed to begin watch progress batch transaction")?;
         let mut bridge = works::LegacyBridge::new();
         let result: Result<(u64, Vec<&WatchProgress>)> = async {
+            let fence = works::playheads::ReceiptFence::scan(&conn).await?;
             let mut changed = 0u64;
             let mut written = Vec::new();
-            for progress in eligible {
+            for progress in eligible.into_iter().filter(|p| fence.admits(p)) {
                 let n = upsert_watch_progress_conn(&conn, progress).await?;
                 if n > 0 {
                     written.push(progress);

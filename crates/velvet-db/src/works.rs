@@ -31,6 +31,7 @@
 
 mod api;
 mod graph;
+pub mod playheads;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -299,6 +300,7 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(SCHEMA)
         .await
         .context("failed to migrate Foundation 1 work schema")?;
+    playheads::migrate(conn).await?;
     let mut rows = conn.query("PRAGMA foreign_keys", ()).await?;
     let enabled = match rows.next().await? {
         Some(row) => row.get::<i64>(0)? == 1,

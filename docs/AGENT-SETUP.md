@@ -362,10 +362,15 @@ is for and which HTTP contract its result mirrors.
 | `velvet_set_device_audio_profile` | Tune ranking for the audio path | `device_id`, `audio_output` (`optical_spdif`/`hdmi_earc`/`stereo_pcm`) | Updated `DeviceProfile` |
 | `velvet_test_resolve` | End-to-end scrape + debrid cache check + rank, no playback | `media_id`, `title`, `kind`, optional `tmdb_id`/`imdb_id`/`year`/`season`/`episode`/`device_id` | `StreamResolveResponse` summary: `elapsed_ms`, candidate counts, `auto_play`, top 10 ranked candidates |
 | `velvet_search` | Find a title | `query`, optional `kind` | `MediaItem[]` |
-| `velvet_play_on_tv` | Send `play_media` to a TV over `/ws/remote` | `device_id`, `media_id`, optional `season`/`episode`/`stream_id` | Dispatch receipt (`sent`; delivery has no TV acknowledgement) |
+| `velvet_play_on_tv` | Start a title on a TV: plans, then commits once | `device_id`, `media_id`, optional `season`/`episode`/`stream_id` | `status` (`confirmed` once the TV is playing it, `sent` when it didn't confirm within 8 s), `plan_id`, `command_id`; `device_offline` when the TV isn't connected |
+| `velvet_plan` | Preview a TV action without changing any screen | `intent` (`play`/`stop`), `device_id`, optional `media_id`/`season`/`episode`/`stream_id`/`start_secs`/`idempotency_key` | `PlanResponse`: `plan_id`, `expires_at` (120 s), `effects`, `risk`, `preconditions` |
+| `velvet_commit` | Run a plan once; retries replay the stored result | `plan_id`, optional `idempotency_key` (the plan's own) | `CommitResponse`: `state` (`confirmed`/`sent_unconfirmed`/`stale`), `replayed`; a stale plan is refused with a plain-sentence `diff` |
+| `velvet_plan_status` | Where a plan stands | `plan_id` | `planned`/`committed`/`expired`, plus the commit result |
 | `velvet_import_history` | Canonical JSON history migration (for Kodi Red Light SQLite, use `velvet-brain import redlight`) | `entries` or `path` (canonical JSON, ≤ 50 MiB), optional `dry_run` | Parsed / imported / skipped counts |
 
-`velvet_play_on_tv` starts playback on someone's TV. Call it only when the user asked for that.
+`velvet_play_on_tv` and `velvet_commit` change what's on someone's TV. Call them only when the user asked
+for that. `velvet_plan` is safe to call first: it previews the effects and touches nothing. Plans,
+commits and the phone handoff are described in [HANDOFF.md](HANDOFF.md).
 
 Custom Stremio addons have no MCP tool, on purpose. Their URLs carry the user's debrid key, so agents
 never handle them. Call `velvet_get_setup_url` and let the user paste the URL into the brain's page in
@@ -632,6 +637,6 @@ How to handle each status class:
 - The brain is meant for your LAN or tailnet. Don't port-forward `7420` to the internet. Use Tailscale
   for remote access. Note: `brain.require_auth = true` requires a paired Bearer token (`VELVET_TOKEN` /
   `VELVET_BEARER_TOKEN`) for non-setup MCP tools (`velvet_search`, `velvet_test_resolve`,
-  `velvet_play_on_tv`, `velvet_import_history`). On TV clients, each TV enrolls once with the
+  `velvet_play_on_tv`, `velvet_plan`, `velvet_commit`, `velvet_plan_status`, `velvet_import_history`). On TV clients, each TV enrolls once with the
   eight-digit code in `<data_dir>/tv-pairing-code` on the Brain host and pins the Brain's P-256
   identity fingerprint.
