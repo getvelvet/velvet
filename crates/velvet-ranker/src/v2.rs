@@ -197,7 +197,7 @@ pub enum TruthCues {
 pub struct ContainerTruth {
     pub container: TruthContainer,
     pub vcodec: Option<TruthCodec>,
-    /// Resolution tier (2160/1080/720/576/480) from both pixel dimensions, or 0.
+    /// Resolution tier supplied by container preflight, or 0 when unknown.
     pub height: u16,
     pub bit_depth: u8,
     /// `None` when the container held no colour evidence at all.
@@ -367,7 +367,6 @@ impl ScoreResult {
 // FFI
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
 #[repr(C)]
 struct KernelTruth {
     size_bytes: u64,
@@ -451,24 +450,26 @@ unsafe extern "C" {
         seeders: u32,
         out: *mut KernelScore,
     );
+
+    fn velvet_kernel_score_v2_name(
+        parsed: *const KernelRelease,
+        caps: *const KernelCaps,
+        room: *const KernelRoom,
+        signals: *const KernelSignals,
+        size_bytes: u64,
+        seeders: u32,
+    ) -> KernelScore;
 }
 
 impl From<&DeviceCaps> for KernelCaps {
     fn from(caps: &DeviceCaps) -> Self {
-        let mut flags = 0;
-        for (on, bit) in [
-            (caps.supports_hevc, C_HEVC),
-            (caps.supports_av1, C_AV1),
-            (caps.supports_dolby_vision, C_DV),
-            (caps.supports_hdr10, C_HDR10),
-            (caps.supports_dv_fel, C_DV_FEL),
-            (caps.has_hi10p_hw, C_HI10P),
-            (caps.supports_ordered_chapters, C_ORDERED_CHAPTERS),
-        ] {
-            if on {
-                flags |= bit;
-            }
-        }
+        let flags = (u32::from(caps.supports_hevc) * C_HEVC)
+            | (u32::from(caps.supports_av1) * C_AV1)
+            | (u32::from(caps.supports_dolby_vision) * C_DV)
+            | (u32::from(caps.supports_hdr10) * C_HDR10)
+            | (u32::from(caps.supports_dv_fel) * C_DV_FEL)
+            | (u32::from(caps.has_hi10p_hw) * C_HI10P)
+            | (u32::from(caps.supports_ordered_chapters) * C_ORDERED_CHAPTERS);
         Self {
             flags,
             max_height: caps.max_height,
@@ -484,6 +485,7 @@ impl From<&DeviceCaps> for KernelCaps {
 }
 
 impl From<&RoomPrefs> for KernelRoom {
+    #[inline]
     fn from(room: &RoomPrefs) -> Self {
         Self {
             duration_secs: room.duration_secs,
@@ -578,20 +580,18 @@ impl From<&ContainerTruth> for KernelTruth {
     }
 }
 
-fn kernel_signals(signals: &CandidateSignals, cached: bool, room: &RoomPrefs) -> KernelSignals {
-    let mut flags = 0;
-    for (on, bit) in [
-        (cached, S_CACHED),
-        (signals.pin_lineage_match, S_PIN),
-        (signals.legacy_container, S_LEGACY),
-        (signals.outcome.heavy_drops, S_HEAVY_DROPS),
-        (signals.size_trusted, S_SIZE_TRUSTED),
-        (room.duration_trusted, S_DURATION_TRUSTED),
-    ] {
-        if on {
-            flags |= bit;
-        }
-    }
+#[inline]
+fn kernel_signals(
+    signals: &CandidateSignals,
+    cached: bool,
+    duration_trusted: bool,
+) -> KernelSignals {
+    let flags = (u8::from(cached) * S_CACHED)
+        | (u8::from(signals.pin_lineage_match) * S_PIN)
+        | (u8::from(signals.legacy_container) * S_LEGACY)
+        | (u8::from(signals.outcome.heavy_drops) * S_HEAVY_DROPS)
+        | (u8::from(signals.size_trusted) * S_SIZE_TRUSTED)
+        | (u8::from(duration_trusted) * S_DURATION_TRUSTED);
     KernelSignals {
         flags,
         identity: match signals.identity {
@@ -611,35 +611,134 @@ fn kernel_signals(signals: &CandidateSignals, cached: bool, room: &RoomPrefs) ->
     }
 }
 
-fn score_kernel_v2(
+#[cold]
+#[inline(never)]
+fn score_with_truth(
     parsed: &KernelRelease,
-    signals: &CandidateSignals,
+    truth: &ContainerTruth,
     caps: &KernelCaps,
-    room: &RoomPrefs,
+    room: &KernelRoom,
+    signals: &KernelSignals,
     size_bytes: u64,
     seeders: u32,
-    cached: bool,
-) -> ScoreResult {
-    let truth = signals
-        .truth
-        .as_ref()
-        .map(KernelTruth::from)
-        .unwrap_or_default();
-    let kroom = KernelRoom::from(room);
-    let ksignals = kernel_signals(signals, cached, room);
+) -> KernelScore {
+    let truth_buf = KernelTruth::from(truth);
     let mut out = KernelScore::default();
     // SAFETY: every pointer refers to a live, initialized #[repr(C)] value whose
     // layout is asserted on both sides of the boundary. The kernel reads the
     // inputs, writes `out` once, and retains no pointer.
     unsafe {
         velvet_kernel_score_v2(
-            parsed, &truth, caps, &kroom, &ksignals, size_bytes, seeders, &mut out,
+            parsed, &truth_buf, caps, room, signals, size_bytes, seeders, &mut out,
         );
     }
+    out
+}
+
+#[inline]
+fn score_kernel_v2(
+    parsed: &KernelRelease,
+    truth: Option<&ContainerTruth>,
+    caps: &KernelCaps,
+    room: &KernelRoom,
+    signals: KernelSignals,
+    size_bytes: u64,
+    seeders: u32,
+) -> ScoreResult {
+    let out = if let Some(truth) = truth {
+        score_with_truth(parsed, truth, caps, room, &signals, size_bytes, seeders)
+    } else {
+        // SAFETY: every pointer refers to a live, initialized #[repr(C)] value whose
+        // layout is asserted on both sides of the boundary. The kernel reads the
+        // inputs, returns KernelScore by value, and retains no pointer.
+        unsafe { velvet_kernel_score_v2_name(parsed, caps, room, &signals, size_bytes, seeders) }
+    };
     ScoreResult {
         veto: out.veto,
         key: out.key,
         why: out.why,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn tier_1440p_orders_and_vetoes_by_height() {
+    let caps = DeviceCaps::from(&DeviceProfile::fire_tv_aftdct31("test"));
+    let limited = DeviceCaps {
+        max_height: 1080,
+        ..caps
+    };
+    let signals = CandidateSignals::default();
+    let score = |title, caps, signals| {
+        score_release_v2(
+            title,
+            None,
+            0,
+            0,
+            true,
+            caps,
+            &RoomPrefs::default(),
+            signals,
+        )
+    };
+    let low = "Feature.1080p.WEB-DL.AVC";
+    let mid = "Feature.2560x1080.WEB-DL.AVC";
+    let high = "Feature.2160p.WEB-DL.AVC";
+    let result = score(mid, &caps, &signals);
+    assert_eq!(result.veto, 0);
+    assert_eq!(Why(result.why).height(), 1440);
+    assert!(score(low, &caps, &signals).key < result.key);
+    assert!(result.key < score(high, &caps, &signals).key);
+    assert_eq!(score(mid, &limited, &signals).veto, VETO_OVER_RESOLUTION);
+
+    let verified = CandidateSignals {
+        truth: Some(ContainerTruth {
+            height: 1080,
+            ..ContainerTruth::default()
+        }),
+        ..signals.clone()
+    };
+    let result = score(mid, &limited, &verified);
+    assert_eq!(result.veto, 0);
+    assert_eq!(Why(result.why).height(), 1080);
+}
+
+#[cfg(test)]
+#[test]
+fn link_buckets_match_integer_percentage_at_extreme_limits() {
+    let mut caps = DeviceCaps::from(&DeviceProfile::fire_tv_aftdct31("test"));
+    let signals = CandidateSignals {
+        size_trusted: true,
+        ..CandidateSignals::default()
+    };
+    let release = crate::prepare_release("Feature", None);
+    for (seconds, bitrate) in [(1, 1), (7200, 80), (u32::MAX, u16::MAX)] {
+        caps.max_bitrate_mbps = bitrate;
+        let caps = prepare_caps(&caps);
+        let room = RoomPrefs {
+            duration_secs: seconds,
+            duration_trusted: true,
+            ..RoomPrefs::default()
+        };
+        let unit = u64::from(seconds) * u64::from(bitrate) * 1250;
+        for pct in 1..=117 {
+            let Some(edge) = unit.checked_mul(pct) else {
+                break;
+            };
+            for size in [edge - 1, edge, edge + 1, u64::MAX] {
+                let pct = size / unit;
+                let fit = match pct {
+                    0..=60 => 7 + pct * 8 / 60,
+                    61..=85 => 15,
+                    86..=100 => 15 - (pct - 85) * 5 / 15,
+                    101..=115 => 2,
+                    _ => 1,
+                };
+                let result = score_prepared_v2(&release, size, 0, false, &caps, &room, &signals);
+                assert_eq!((result.key >> 12) & 15, fit);
+                assert_eq!(result.veto & VETO_OVER_LINK != 0, pct > 115);
+            }
+        }
     }
 }
 
@@ -658,12 +757,46 @@ pub fn score_release_v2(
     let parsed = KernelRelease::parse(title, filename);
     score_kernel_v2(
         &parsed,
-        signals,
+        signals.truth.as_ref(),
         &KernelCaps::from(caps),
-        room,
+        &KernelRoom::from(room),
+        kernel_signals(signals, cached, room.duration_trusted),
         size_bytes,
         seeders,
-        cached,
+    )
+}
+
+/// Device capabilities converted once to the kernel layout. Not a stable API.
+#[doc(hidden)]
+pub struct PreparedCaps(KernelCaps);
+
+#[doc(hidden)]
+pub fn prepare_caps(caps: &DeviceCaps) -> PreparedCaps {
+    PreparedCaps(KernelCaps::from(caps))
+}
+
+/// Score an already-parsed release with Goose v2 (no parsing). Equal to
+/// [`score_release_v2`] on the same title. Not a stable API.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn score_prepared_v2(
+    release: &crate::PreparedRelease,
+    size_bytes: u64,
+    seeders: u32,
+    cached: bool,
+    caps: &PreparedCaps,
+    room: &RoomPrefs,
+    signals: &CandidateSignals,
+) -> ScoreResult {
+    score_kernel_v2(
+        &release.0,
+        signals.truth.as_ref(),
+        &caps.0,
+        &KernelRoom::from(room),
+        kernel_signals(signals, cached, room.duration_trusted),
+        size_bytes,
+        seeders,
     )
 }
 
@@ -671,8 +804,8 @@ pub fn score_release_v2(
 /// the lexicographic key, with ties keeping their input order. `signals[i]`
 /// describes `candidates[i]`; missing entries use [`CandidateSignals::default`].
 ///
-/// Each candidate gets its compatible `score`, `optical_badge`, `veto`, `why`
-/// and `provenance`, and its `parsed` fields reflect container truth.
+/// Each candidate gets its compatible `score`, `optical_badge`, `veto`, `why`,
+/// `provenance` and `print`, and its `parsed` fields reflect container truth.
 pub fn rank_candidates_v2(
     candidates: &mut [StreamCandidate],
     caps: &DeviceCaps,
@@ -680,33 +813,30 @@ pub fn rank_candidates_v2(
     signals: &[CandidateSignals],
 ) {
     let kcaps = KernelCaps::from(caps);
-    let room = RoomPrefs {
-        duration_secs: if room.duration_secs == 0 {
-            MOVIE_DEFAULT_DURATION_SECS
-        } else {
-            room.duration_secs
-        },
-        ..*room
-    };
+    let mut kroom = KernelRoom::from(room);
+    let duration_trusted = room.duration_trusted && room.duration_secs != 0;
+    if kroom.duration_secs == 0 {
+        kroom.duration_secs = MOVIE_DEFAULT_DURATION_SECS;
+    }
     let fallback = CandidateSignals::default();
     let mut order: Vec<(u64, usize)> = Vec::with_capacity(candidates.len());
     for (idx, candidate) in candidates.iter_mut().enumerate() {
         let signal = signals.get(idx).unwrap_or(&fallback);
-        let parsed = KernelRelease::parse(&candidate.raw_title, candidate.filename.as_deref());
+        let mut parsed = KernelRelease::parse(&candidate.raw_title, candidate.filename.as_deref());
         let result = score_kernel_v2(
             &parsed,
-            signal,
+            signal.truth.as_ref(),
             &kcaps,
-            &room,
+            &kroom,
+            kernel_signals(signal, candidate.cached, duration_trusted),
             candidate.size_bytes,
             candidate.seeders,
-            candidate.cached,
         );
         let why = Why(result.why);
-        candidate.parsed = parsed.into();
         if why.verified() {
-            why.overlay(&mut candidate.parsed);
+            why.overlay(&mut parsed);
         }
+        candidate.parsed = parsed.into();
         candidate.score = result.compat_score();
         candidate.optical_badge = why.optical_badge();
         candidate.veto = result.veto;
@@ -719,25 +849,23 @@ pub fn rank_candidates_v2(
         candidate.veto_line = veto_line(result.veto).map(str::to_string);
         order.push((result.sort_key(), idx));
     }
-    order.sort_by_key(|&(key, _)| Reverse(key));
-    apply_order(candidates, order.into_iter().map(|(_, idx)| idx));
+    // Include the original index so ties preserve input order without sort scratch space.
+    order.sort_unstable_by_key(|&(key, idx)| (Reverse(key), idx));
+    apply_order(candidates, &mut order);
 }
 
-/// Move `candidates` so position `i` holds the element that was at `order[i]`.
-fn apply_order<T>(items: &mut [T], order: impl Iterator<Item = usize>) {
-    let n = items.len();
-    // pos[original] = current position; at[position] = original index there.
-    let mut pos: Vec<usize> = (0..n).collect();
-    let mut at: Vec<usize> = (0..n).collect();
-    for (target, want) in order.enumerate() {
-        let current = pos[want];
-        if current != target {
-            items.swap(target, current);
-            let displaced = at[target];
-            at[current] = displaced;
-            pos[displaced] = current;
-            at[target] = want;
-            pos[want] = target;
+/// Move `items` so position `i` holds the element that was at `order[i].1`.
+/// Consume each cycle in place, marking visited slots with their own index.
+fn apply_order<T>(items: &mut [T], order: &mut [(u64, usize)]) {
+    for first in 0..order.len() {
+        let mut current = first;
+        loop {
+            let next = std::mem::replace(&mut order[current].1, current);
+            if next == first {
+                break;
+            }
+            items.swap(current, next);
+            current = next;
         }
     }
 }
@@ -826,6 +954,7 @@ impl Why {
     /// Resolution tier height, or 0 when unknown.
     pub const fn height(self) -> u16 {
         match self.bits(1, 3) {
+            6 => 1440,
             5 => 2160,
             4 => 1080,
             3 => 720,
@@ -935,35 +1064,41 @@ impl Why {
         }
     }
 
-    /// Write verified container facts over the release-name parse, keeping the
-    /// protocol's existing vocabulary.
-    fn overlay(self, parsed: &mut velvet_proto::ParsedRelease) {
-        if self.height() != 0 {
-            parsed.resolution = self.height();
+    /// Write the verified codes before allocating the protocol strings.
+    fn overlay(self, parsed: &mut KernelRelease) {
+        let height = self.height();
+        if height != 0 {
+            parsed.height = height;
         }
         parsed.hdr = match self.hdr_class() {
-            1 => "HLG",
-            2 => "HDR10",
-            3 => "HDR10+",
-            4 => "DV",
-            5 => "DV+HDR10",
-            _ => "SDR",
-        }
-        .into();
-        parsed.dv_profile = self.dv_profile();
+            1 => 2,  // HLG
+            2 => 4,  // HDR10
+            3 => 8,  // HDR10+
+            4 => 16, // DV
+            5 => 20, // DV+HDR10
+            _ => 1,  // SDR
+        };
+        parsed.dv_profile = crate::DV_PROFILES
+            .iter()
+            .find(|&&(_, profile)| Some(profile) == self.dv_profile())
+            .map_or(0, |&(code, _)| code);
         if let Some(audio) = self.audio() {
             parsed.audio = match audio {
-                WhyAudio::Aac => "AAC",
-                WhyAudio::Pcm | WhyAudio::Flac => "PCM",
-                WhyAudio::Ac3 => "AC3",
-                WhyAudio::Eac3 => "EAC3",
-                WhyAudio::Dts => "DTS",
-                WhyAudio::DtsHd => "DTS-HD",
-                WhyAudio::TrueHd => "TRUEHD",
-                WhyAudio::Opus | WhyAudio::Other => "UNKNOWN",
-            }
-            .into();
-            parsed.channels = self.channels().unwrap_or_default().into();
+                WhyAudio::Aac => 1,
+                WhyAudio::Pcm | WhyAudio::Flac => 2,
+                WhyAudio::Ac3 => 3,
+                WhyAudio::Dts => 4,
+                WhyAudio::Eac3 => 5,
+                WhyAudio::DtsHd => 6,
+                WhyAudio::TrueHd => 7,
+                WhyAudio::Opus | WhyAudio::Other => 0,
+            };
+            parsed.channels = match self.bits(16, 2) {
+                1 => 2,
+                2 => 5,
+                3 => 7,
+                _ => 0,
+            };
         }
     }
 
@@ -997,17 +1132,34 @@ impl Why {
     /// read. The origin (source, community pick) describes the release, never a
     /// measurement. Plain Latin text and the middle dot only.
     pub fn print(self, measured_kbps: Option<u32>, read: PrintEvidence) -> Option<String> {
+        use std::fmt::Write as _;
+
         let verified = self.verified();
-        let mut tokens: Vec<String> = Vec::with_capacity(5);
+        let mut line = String::new();
+        let push = |line: &mut String, token: &str, channels: Option<&str>| {
+            if line.is_empty() {
+                line.reserve(64);
+            } else {
+                line.push_str(" · ");
+            }
+            line.push_str(token);
+            if let Some(channels) = channels {
+                line.push(' ');
+                line.push_str(channels);
+            }
+        };
         let resolution = match if verified { read.height } else { self.height() } {
             2160 => Some("4K"),
+            1440 => Some("1440p"),
             1080 => Some("1080p"),
             720 => Some("720p"),
             576 => Some("576p"),
             480 => Some("480p"),
             _ => None,
         };
-        tokens.extend(resolution.map(str::to_string));
+        if let Some(resolution) = resolution {
+            push(&mut line, resolution, None);
+        }
         let range = if verified {
             read.dynamic_range()
         } else {
@@ -1021,55 +1173,27 @@ impl Why {
             }
         };
         if !range.is_empty() {
-            tokens.push(range.to_string());
+            push(&mut line, range, None);
         }
-        if let Some(label) = self.audio().and_then(WhyAudio::label).filter(|_| !verified || read.audio) {
-            tokens.push(match self.channels() {
-                Some(channels) => format!("{label} {channels}"),
-                None => label.to_string(),
-            });
+        if let Some(label) = self
+            .audio()
+            .and_then(WhyAudio::label)
+            .filter(|_| !verified || read.audio)
+        {
+            push(&mut line, label, self.channels());
         }
         if let Some(kbps) = measured_kbps.filter(|k| verified && *k >= 100) {
-            let mbps = f64::from(kbps) / 1000.0;
-            tokens.push(if mbps >= 10.0 {
-                format!("{} Mbps", mbps.round() as u32)
+            if line.is_empty() {
+                line.reserve(64);
             } else {
-                format!("{:.1} Mbps", (mbps * 10.0).round() / 10.0)
-            });
-        }
-        let origin = match (self.curation(), self.source_class()) {
-            (CurationTier::Best, _) => Some("Community pick"),
-            (_, 1) => Some("Blu-ray"),
-            (_, 2) => Some("WEBRip"),
-            (_, 3) => Some("WEB-DL"),
-            (_, 4) => Some("Remux"),
-            (_, 5) => Some("HDTV"),
-            _ => None,
-        };
-        tokens.extend(origin.map(str::to_string));
-        tokens.truncate(5);
-        (!tokens.is_empty()).then(|| tokens.join(" · "))
-    }
-
-    fn render(self, dynamic_range: Option<&'static str>) -> Option<String> {
-        let mut line = String::with_capacity(48);
-        let mut push = |token: &str| {
-            if !line.is_empty() {
                 line.push_str(" · ");
             }
-            line.push_str(token);
-        };
-        if let Some(range) = dynamic_range {
-            push(range);
-        }
-        if let Some(label) = self.audio().and_then(WhyAudio::label) {
-            match self.channels() {
-                Some(channels) => push(&format!("{label} {channels}")),
-                None => push(label),
+            let mbps = f64::from(kbps) / 1000.0;
+            if mbps >= 10.0 {
+                let _ = write!(&mut line, "{} Mbps", mbps.round() as u32);
+            } else {
+                let _ = write!(&mut line, "{:.1} Mbps", (mbps * 10.0).round() / 10.0);
             }
-        }
-        if self.domain() == Domain::Anime && self.dual_audio() {
-            push("Dual audio");
         }
         let origin = match (self.curation(), self.source_class()) {
             (CurationTier::Best, _) => Some("Community pick"),
@@ -1081,7 +1205,45 @@ impl Why {
             _ => None,
         };
         if let Some(origin) = origin {
-            push(origin);
+            push(&mut line, origin, None);
+        }
+        (!line.is_empty()).then_some(line)
+    }
+
+    fn render(self, dynamic_range: Option<&'static str>) -> Option<String> {
+        let mut line = String::new();
+        let mut push = |token: &str, channels: Option<&str>| {
+            if line.is_empty() {
+                line.reserve(48);
+            } else {
+                line.push_str(" · ");
+            }
+            line.push_str(token);
+            if let Some(channels) = channels {
+                line.push(' ');
+                line.push_str(channels);
+            }
+        };
+        if let Some(range) = dynamic_range {
+            push(range, None);
+        }
+        if let Some(label) = self.audio().and_then(WhyAudio::label) {
+            push(label, self.channels());
+        }
+        if self.domain() == Domain::Anime && self.dual_audio() {
+            push("Dual audio", None);
+        }
+        let origin = match (self.curation(), self.source_class()) {
+            (CurationTier::Best, _) => Some("Community pick"),
+            (_, 1) => Some("Blu-ray"),
+            (_, 2) => Some("WEBRip"),
+            (_, 3) => Some("WEB-DL"),
+            (_, 4) => Some("Remux"),
+            (_, 5) => Some("HDTV"),
+            _ => None,
+        };
+        if let Some(origin) = origin {
+            push(origin, None);
         }
         (!line.is_empty()).then_some(line)
     }

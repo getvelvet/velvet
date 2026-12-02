@@ -1129,6 +1129,66 @@ fn a_verified_print_never_carries_release_name_range_or_bit_depth() {
 }
 
 #[test]
+fn print_displays_1440p_for_unverified_and_verified_releases() {
+    let fire = fire_tv();
+    let room = movie();
+    // Unverified: 1440p from the release name (explicit raster or 2560-wide dimensions).
+    let named = score(
+        "Feature.2024.1440p.WEB-DL.HEVC.DDP5.1",
+        &fire,
+        &room,
+        &plain(),
+    );
+    assert_eq!(
+        Why(named.why).print(None, PrintEvidence::default()).as_deref(),
+        Some("1440p · DD+ 5.1 · WEB-DL")
+    );
+    let scoped = score(
+        "Feature.2024.2560x1072.WEB-DL.HEVC.DDP5.1",
+        &fire,
+        &room,
+        &plain(),
+    );
+    assert_eq!(
+        Why(scoped.why).print(None, PrintEvidence::default()).as_deref(),
+        Some("1440p · DD+ 5.1 · WEB-DL")
+    );
+
+    // Verified: container height 1440 overrides a 1080p name and reports bitrate.
+    let truth = ContainerTruth {
+        height: 1440,
+        bit_depth: 10,
+        hdr: Some(TruthHdr::Hdr10),
+        audio_codec_mask: AUDIO_EAC3,
+        channels_by_codec: [0, 0, 6, 0, 0, 0, 0, 0, 0, 0],
+        ..ContainerTruth::default()
+    };
+    let mut signals = plain();
+    signals.truth = Some(truth);
+    signals.measured_kbps = Some(14_600);
+    let mut candidates = vec![candidate(0, "Feature.2024.1080p.WEB-DL.HEVC.DDP5.1", 10 * GB)];
+    rank_candidates_v2(&mut candidates, &fire, &room, &[signals]);
+    assert_eq!(
+        candidates[0].print.as_deref(),
+        Some("1440p · HDR10 · DD+ 5.1 · 15 Mbps · WEB-DL")
+    );
+}
+
+#[test]
+fn batch_ranking_does_not_trust_fallback_duration_for_link_veto() {
+    let fire = fire_tv();
+    let room = RoomPrefs {
+        domain: Domain::Movie,
+        audio_mode: AudioMode::Original,
+        duration_secs: 0,
+        duration_trusted: true,
+    };
+    let mut candidates = vec![candidate(0, "Feature.2024.2160p.BluRay.REMUX.HEVC", 200 * GB)];
+    rank_candidates_v2(&mut candidates, &fire, &room, &[plain()]);
+    assert_eq!(candidates[0].veto & VETO_OVER_LINK, 0);
+}
+
+#[test]
 fn provenance_line_shows_what_this_display_and_output_will_play() {
     let fire = fire_tv();
     let room = movie();

@@ -101,10 +101,11 @@ int32_t velvet_kernel_score(const struct velvet_release *parsed, uint64_t size_b
     return scored.score_g;
 }
 
-void velvet_kernel_score_v2(const struct velvet_release *parsed, const struct velvet_truth *t,
-                            const struct velvet_caps *c, const struct velvet_room *r,
-                            const struct velvet_signals *s, uint64_t size_bytes, uint32_t seeders,
-                            struct velvet_score_v2 *out) {
+static GS_NOINLINE void velvet_kernel_score_v2_verified(
+    const struct velvet_release *parsed, const struct velvet_truth *t,
+    const struct velvet_caps *c, const struct velvet_room *r,
+    const struct velvet_signals *s, uint64_t size_bytes, uint32_t seeders,
+    struct velvet_score_v2 *out) {
     Release_g release = velvet_release_in(parsed);
     Truth_g truth = {
         t->size_bytes, t->duration_secs, t->flags, t->height, t->audio_mask, t->codec,
@@ -119,4 +120,29 @@ void velvet_kernel_score_v2(const struct velvet_release *parsed, const struct ve
     };
     ScoreV2_g scored = velvet_score_v2_g(&release, &truth, &caps, &room, &signals, size_bytes, seeders);
     *out = (struct velvet_score_v2){ scored.key_g, scored.veto_g, scored.why_g };
+}
+
+struct velvet_score_v2 velvet_kernel_score_v2_name(
+    const struct velvet_release *parsed, const struct velvet_caps *c,
+    const struct velvet_room *r, const struct velvet_signals *s,
+    uint64_t size_bytes, uint32_t seeders) {
+    Release_g release = velvet_release_in(parsed);
+    Caps_g caps = { c->flags, c->max_height, c->max_bitrate, c->output };
+    Room_g room = { r->duration_secs, r->domain, r->audio_mode };
+    Signals_g signals = {
+        s->flags, s->identity, s->lang_fit, s->curation, s->plays_ok, s->decoder_fails,
+    };
+    ScoreV2_g scored = velvet_score_v2_name_g(&release, &caps, &room, &signals, size_bytes, seeders);
+    return (struct velvet_score_v2){ scored.key_g, scored.veto_g, scored.why_g };
+}
+
+void velvet_kernel_score_v2(const struct velvet_release *parsed, const struct velvet_truth *t,
+                            const struct velvet_caps *c, const struct velvet_room *r,
+                            const struct velvet_signals *s, uint64_t size_bytes, uint32_t seeders,
+                            struct velvet_score_v2 *out) {
+    if (__builtin_expect((t->flags & 1u) != 0, 0)) {
+        velvet_kernel_score_v2_verified(parsed, t, c, r, s, size_bytes, seeders, out);
+        return;
+    }
+    *out = velvet_kernel_score_v2_name(parsed, c, r, s, size_bytes, seeders);
 }
