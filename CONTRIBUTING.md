@@ -1,21 +1,70 @@
 # Contributing to Velvet
 
-Thanks for wanting to work on Velvet. The codebase spans a few languages, **but you only need the toolchain for the layer you're editing** — you don't need Android NDK to fix a brain endpoint, and you don't need MoonBit or Goose to tweak the TV UI.
+Thanks for wanting to work on Velvet. A candid note before you start: Velvet is built by one maintainer with an agent stack. Writing code is cheap here. Reviewing it isn't. Review time is the bottleneck, so these rules exist to spend it on changes that make Velvet better for the people watching TV with it.
+
+> **Before your first PR:** sign the one-time [Contributor License Agreement](CLA.md). Your first external PR gets a check that links to a 1-click GitHub sign-in and a short human check. You keep your copyright. If you plan to fork or redistribute Velvet, read the [Trademark and Brand Policy](TRADEMARK.md) too.
+
+---
+
+## What to Send
+
+### Welcome as a Pull Request
+
+Open a PR directly for:
+
+- **Focused bug fixes.**
+- **Crash and regression fixes.**
+- **Hardware, codec, and audio compatibility fixes:** a specific TV or box, decoder, HDR mode, subtitle format, or optical/eARC path.
+- **Measurable performance wins,** with before and after numbers.
+- **Documentation corrections.**
+
+A small fix for an obvious bug doesn't need an issue first. For anything bigger, link the issue that shows the bug.
+
+### Discussion First, Then Code
+
+Start a [GitHub Discussion](https://github.com/0xBreadguy/velvet/discussions) and wait for a maintainer to approve it before you write code for:
+
+- **New features.**
+- **UI/UX overhauls,** restyles, or new surfaces.
+- **New providers or plugins** (catalogs, scrapers, debrid services) to bundle in this repo. You don't need permission to build one in your own repo: the [`wit/`](wit/) plugin ABI is MIT-licensed.
+- **Protocol changes:** [`crates/velvet-proto`](crates/velvet-proto/), [`wit/`](wit/), the `:7420` HTTP/WS contract, or the JNI contract.
+- **Architectural refactors.**
+
+An unsolicited large PR in one of these categories may be closed without review. That's about review capacity, not the quality of your work.
+
+### PR Hygiene
+
+- **One problem per PR.** Include everything the fix needs (code, tests, docs) and nothing else. Cleanups, refactors, and a second fix go in their own PRs.
+- **Small, readable diffs.** No drive-by reformatting, mass renames, or generated churn. If a fix really needs a big diff, explain why in the description.
+- **Concrete evidence, not "tests pass."** Say how you found the problem, how you checked the fix, and what you saw:
+  - **Bug fixes:** add a test that fails before your change and passes after it, and name it in the PR.
+  - **UI or motion changes:** attach [`velvet-sim`](#using-velvet-sim-without-tv-hardware) captures or real screenshots, before and after. For motion or timing, add a short screen recording. Attach media to the PR instead of committing it.
+  - **Hardware, codec, or audio fixes:** name the device, OS version, and stream (codec, HDR format, audio format), and include logs or a capture from the real device.
+  - **Performance:** include before and after numbers and how you measured them.
+- **Run the checks for the layers you touched** (see [Running Tests Locally](#running-tests-locally)) and keep `./scripts/check-hygiene.sh` passing.
+- **AI-assisted code is welcome** if you've personally reviewed and verified all of it. You're responsible for everything you submit, and the [CLA](CLA.md) asks you to confirm that.
+
+### Licensing and Brand
+
+Your contribution ships under the license of the code it touches: [`AGPL-3.0-only`](LICENSE) for most of the repo, and [MIT](LICENSE-MIT) for `crates/velvet-proto` and `wit/`. The [CLA](CLA.md) also lets the maintainer ship it in official store and packaged builds. The Velvet name and the Parted Curtain marks aren't covered by either license. Public forks have to rebrand and say they're unofficial; see [TRADEMARK.md](TRADEMARK.md).
 
 ---
 
 ## Repository Map
 
+The codebase spans a few languages, **but you only need the toolchain for the layer you're editing.** You don't need the Android NDK to fix a brain endpoint, and you don't need MoonBit or Goose to tweak the TV UI.
+
 | Path | Stack | What it owns |
 | :--- | :--- | :--- |
-| `crates/velvet-proto` | Rust | Canonical HTTP/WS wire structs, device profiles, and network helpers |
+| `crates/velvet-proto` | Rust (MIT) | Canonical HTTP/WS wire structs, device profiles, and network helpers |
 | `crates/velvet-ranker` | Rust + C (Goose) | Zero-allocation release title parser and optical/HDR/codec stream scorer |
 | `crates/velvet-db` | Rust (Turso 0.8) | Embedded async database for watch progress, warm rails, palettes, devices, and tokens |
 | `crates/velvet-artwork` | Rust | Pre-sized artwork cache (JPEG q84 opaque + WebP clearlogo) and adaptive focus RGB extraction |
 | `crates/velvet-plugins` | Rust (Wasmtime 51) | Component Model plugin host, capability-gated HTTP, `auth-slot` injection, SSRF guards |
 | `crates/velvet-mcp` | Rust | Stdio MCP server exposing safe setup, diagnostics, and playback tools |
 | `crates/velvet-brain` | Rust (Axum) | Control plane on `:7420`, background warming, trailers, CLI, mDNS, `/ws/remote`, `/remote` |
-| `plugins/` | MoonBit → WIT | 7 provider plugins (`tmdb`, `trakt`, `torrentio`, `comet`, `torz`, `premiumize`, `realdebrid`) + 2 test fixtures (`fixtures/sandbox-probe`, `fixtures/spin`) |
+| `wit/` | WIT (MIT) | Provider plugin ABI (`velvet-provider.wit`, `velvet-provider-v2.wit`) |
+| `plugins/` | MoonBit → WIT | 11 provider plugins (`tmdb`, `trakt`, `anilist`, `torrentio`, `comet`, `torz`, `seadex`, `nyaa`, `premiumize`, `realdebrid`, `torbox`) + test fixtures under `fixtures/` |
 | `client-tv/engine` | Zig + Clay + GLES 3.2 | TV cinema UI engine, build-time pre-baked LZ4 font atlas, shader binary cache, headless EGL simulator |
 | `client-tv/android` | Kotlin + Media3 | Zero-GMS Android TV / Fire TV shell, JNI bridge, zero-copy `SurfaceView`, Projection Glass subtitles |
 | `web-remote/` | Vanilla HTML/CSS/JS | Self-hosted zero-install companion PWA and `/remote#setup` wizard |
@@ -91,6 +140,7 @@ If you're changing TV UI, subtitles, launcher assets, or Web Remote styling, rea
 
 - [`docs/BRAND-LANGUAGE.md`](docs/BRAND-LANGUAGE.md) — palette tokens, typography, materials, motion, and surface playbooks.
 - [`assets/brand/BRAND.md`](assets/brand/BRAND.md) — Parted Curtain identity rules.
+- [`TRADEMARK.md`](TRADEMARK.md) — who may use the Velvet name and marks, and what forks must change.
 
 Two hard rules:
 1. **Either/Or mark rule:** Use either the lowercase `velvet` wordmark OR the standalone Parted Curtain `V` mark on a given surface — never both together.

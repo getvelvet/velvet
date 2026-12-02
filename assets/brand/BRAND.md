@@ -4,6 +4,8 @@ Approved brand system for **Velvet**, extending the v2 **"Projection Room x Mono
 
 > This file is the approved identity record and asset inventory. The full cross-surface rules (palette scoping, type scale, materials, motion, surface playbooks and voice) live in [**docs/BRAND-LANGUAGE.md**](../../docs/BRAND-LANGUAGE.md).
 
+> **These assets aren't open source.** Velvet's code licenses (`AGPL-3.0-only` and `MIT`) don't cover the Velvet name, the Parted Curtain marks, or anything in this directory. Public forks and redistributions must replace them and say they're unofficial. See the [**Trademark and Brand Policy**](../../TRADEMARK.md).
+
 ## 1. Core Rule: Strict Either / Or (Netflix / Criterion Standard)
 
 **Never** combine the Parted Curtain `V` symbol and the `velvet` wordmark in the same lockup, and **never** substitute the Parted Curtain `V` for the initial `v` in `velvet`.

@@ -8,7 +8,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
-/** Verifies the repository-root license and third-party notices are staged into APK assets. */
+/**
+ * Verifies the repository-root licenses (AGPL-3.0-only app + MIT protocol/plugin ABI) and
+ * third-party notices are staged into APK assets.
+ */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], qualifiers = "w960dp-h540dp-land-xhdpi")
 class LicenseNoticesAssetTest {
@@ -16,9 +19,10 @@ class LicenseNoticesAssetTest {
         get() = RuntimeEnvironment.getApplication()
 
     @Test
-    fun licenseAndThirdPartyNoticesArePackagedInAssets() {
+    fun licensesAndThirdPartyNoticesArePackagedInAssets() {
         val listed = context.assets.list("licenses")?.toSet().orEmpty()
         assertTrue("Expected assets/licenses/LICENSE, found $listed", "LICENSE" in listed)
+        assertTrue("Expected assets/licenses/LICENSE-MIT, found $listed", "LICENSE-MIT" in listed)
         assertTrue(
             "Expected assets/licenses/THIRD_PARTY_NOTICES.md, found $listed",
             "THIRD_PARTY_NOTICES.md" in listed,
@@ -26,12 +30,19 @@ class LicenseNoticesAssetTest {
 
         val licenseText = context.assets.open("licenses/LICENSE").bufferedReader().use { it.readText() }
         assertTrue("Expected non-empty LICENSE asset", licenseText.isNotBlank())
-        assertTrue("Expected MIT License heading in LICENSE asset", licenseText.contains("MIT License"))
+        assertTrue(
+            "Expected GNU AGPL v3 heading in LICENSE asset",
+            licenseText.contains("GNU AFFERO GENERAL PUBLIC LICENSE") && licenseText.contains("Version 3"),
+        )
+
+        val mitText = context.assets.open("licenses/LICENSE-MIT").bufferedReader().use { it.readText() }
+        assertTrue("Expected MIT License heading in LICENSE-MIT asset", mitText.contains("MIT License"))
 
         val noticesText =
             context.assets.open("licenses/THIRD_PARTY_NOTICES.md").bufferedReader().use { it.readText() }
         assertTrue("Expected non-empty THIRD_PARTY_NOTICES.md asset", noticesText.isNotBlank())
         assertTrue("Expected Third-Party Notices heading", noticesText.contains("# Third-Party Notices"))
+        assertTrue("Expected AGPL-3.0-only reference", noticesText.contains("AGPL-3.0-only"))
         assertTrue("Expected MIT reference", noticesText.contains("MIT License"))
         assertTrue("Expected Clay attribution", noticesText.contains("Clay") && noticesText.contains("zlib/libpng"))
         assertTrue(

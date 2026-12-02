@@ -42,7 +42,8 @@ Release assets (stable names, so `releases/latest/download/<asset>` always works
 | `SHA256SUMS.txt` | Checksums for every asset above |
 
 Each tarball contains `velvet-brain`, a `velvet` symlink, `plugins/*.component.wasm`,
-`velvet.example.toml`, `README.md`, `LICENSE`, `VERSION`, and its own `SHA256SUMS.txt`.
+`velvet.example.toml`, `README.md`, `LICENSE` (AGPL-3.0-only), `LICENSE-MIT` (`velvet-proto` + `wit/`),
+`THIRD_PARTY_NOTICES.md`, `GOOSE-LICENSE`, `VERSION`, and its own `SHA256SUMS.txt`.
 
 Container image: `ghcr.io/0xbreadguy/velvet-brain:<version>` / `:latest`, `linux/amd64` + `linux/arm64`.
 Build arguments, volumes, and environment are documented at the top of the [`Dockerfile`](../Dockerfile).

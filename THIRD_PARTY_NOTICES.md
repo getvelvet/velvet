@@ -1,8 +1,17 @@
 # Third-Party Notices
 
-Velvet itself is licensed under the [MIT License](LICENSE).
+Velvet's own code ships under two licenses:
 
-This repository vendors or bundles the following third-party source libraries, generated runtime code, and font assets, each governed by its respective license.
+- **Applications and core engine:** the [GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`). That covers everything not listed in the next bullet, including `velvet-brain` and the other workspace crates, the provider plugins in `plugins/`, the TV engine, the Android shell, and the Web Remote.
+- **Wire protocol and plugin ABI:** the [MIT License](LICENSE-MIT) for [`crates/velvet-proto/`](crates/velvet-proto/LICENSE) and [`wit/`](wit/LICENSE), so independent clients and plugins can build on them under a license of their choice.
+
+Neither license grants rights to the Velvet name, the Parted Curtain marks, or other brand assets; see [TRADEMARK.md](TRADEMARK.md).
+
+This repository vendors or bundles the following third-party source libraries, generated runtime code, and font assets, each governed by its respective license. All of them are compatible with distributing Velvet under `AGPL-3.0-only` (and with the MIT-licensed protocol crate, which uses none of them):
+
+- **Clay** (zlib/libpng) and **`stb_truetype` / `stb_image_write`** (MIT or Unlicense) are permissive and GPL-compatible.
+- **Goose runtime** (Apache-2.0) can be combined into GPLv3-family works, including AGPLv3; its full license text stays with the generated code in [`GOOSE-LICENSE`](crates/velvet-ranker/generated/GOOSE-LICENSE).
+- **Inter, Newsreader, and Noto Sans** (SIL OFL 1.1) may be bundled with software under any license, as long as the fonts aren't sold on their own.
 
 ## Summary
 
@@ -88,7 +97,7 @@ All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**.
 
 ## Additional Notes
 
-- **Android APK packaging:** `velvet-tv.apk` bundles `LICENSE` and `THIRD_PARTY_NOTICES.md` under `assets/licenses/`.
+- **Android APK packaging:** `velvet-tv.apk` bundles `LICENSE` (AGPL-3.0-only), `LICENSE-MIT`, and `THIRD_PARTY_NOTICES.md` under `assets/licenses/`. Release tarballs and the container image (`/usr/share/velvet/`) carry the same files plus `GOOSE-LICENSE`.
 - **Navigation sound effects:** The bundled WAV files in `client-tv/android/app/src/main/res/raw/nav_*.wav` are procedurally synthesized in-repo by [`scripts/generate-nav-sounds.py`](scripts/generate-nav-sounds.py) and contain no third-party audio samples.
 - **Package-managed dependencies:** External Rust, Android/Kotlin, and MoonBit dependencies resolved at build time carry their own licenses as declared in [`Cargo.lock`](Cargo.lock), [`client-tv/android/app/build.gradle.kts`](client-tv/android/app/build.gradle.kts), and plugin package manifests.
 

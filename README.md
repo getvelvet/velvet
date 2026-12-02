@@ -6,7 +6,8 @@
   </picture>
 </h1>
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-5C1420.svg)](LICENSE)
+[![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-5C1420.svg)](LICENSE)
+[![Protocol & WIT: MIT](https://img.shields.io/badge/protocol%20%26%20WIT-MIT-5C1420.svg)](LICENSE-MIT)
 [![Brain: Rust · Turso · Wasmtime 51](https://img.shields.io/badge/brain-Rust%20%C2%B7%20Turso%20%C2%B7%20Wasmtime%2051-12100E.svg)](docs/ARCHITECTURE.md)
 [![Ranker: Goose C kernel](https://img.shields.io/badge/ranker-Goose%20C%20kernel-1C1815.svg)](crates/velvet-ranker/goose/BUILD.md)
 [![Plugins: 7 MoonBit WIT](https://img.shields.io/badge/plugins-7%20MoonBit%20WIT-1C1815.svg)](docs/PLUGINS.md)
@@ -207,10 +208,17 @@ BRAIN_URL="http://<brain-lan-ip>:7420" ./scripts/sideload-tv.sh
 | [Deploying on Linux](docs/DEPLOY-LINUX.md) | Always-on `velvet-brain` host setup, secrets, systemd user service, TV sideloading |
 | [Brand Language](docs/BRAND-LANGUAGE.md) | Unified palette, typography, materials, motion, surface playbooks, and voice |
 | [Brand Identity](assets/brand/BRAND.md) | Approved Parted Curtain rules, palette split, typography, and SVG asset inventory |
-| [Contributing](CONTRIBUTING.md) | Repository map, per-stack prerequisites, local tests, `velvet-sim`, and WIT plugin authoring |
+| [Contributing](CONTRIBUTING.md) | What to send (and what needs a Discussion first), PR evidence rules, repository map, per-stack prerequisites, local tests, `velvet-sim`, and WIT plugin authoring |
+| [Contributor License Agreement](CLA.md) | One-time plain-English CLA for external PRs, including the AI/agent-assisted code clause |
+| [Trademark and Brand Policy](TRADEMARK.md) | What the code licenses don't cover, what's reserved, and what public forks must change |
 | [Security Policy](SECURITY.md) | Private vulnerability reporting, trust boundaries, and deployment caveats |
 | [Third-Party Notices](THIRD_PARTY_NOTICES.md) | Vendored library, Goose runtime, and bundled font attributions |
 
-## License
+## License & brand
 
-MIT — see [LICENSE](LICENSE).
+- **Apps and core engine: [`AGPL-3.0-only`](LICENSE).** That covers the brain and the other workspace crates, the provider plugins, the TV engine, the Android shell, and the Web Remote. If you modify Velvet and let other people use it over a network, the AGPL requires you to offer them your source.
+- **Protocol and plugin ABI: [MIT](LICENSE-MIT).** [`crates/velvet-proto`](crates/velvet-proto/LICENSE) and [`wit/`](wit/LICENSE) are MIT-licensed, so independent clients and plugins can implement them under any license.
+- **Brand: not open source.** The Velvet name, the Parted Curtain marks, and everything in [`assets/brand/`](assets/brand/BRAND.md) are excluded from both licenses. Forks are welcome; public ones need their own name and icons and must say they're unofficial. See [TRADEMARK.md](TRADEMARK.md).
+- **Contributing:** read [CONTRIBUTING.md](CONTRIBUTING.md) first. External PRs need a one-time 1-click sign of the [CLA](CLA.md). You keep your copyright.
+
+Third-party components and their licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

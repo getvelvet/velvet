@@ -10,10 +10,15 @@ val defaultBrainUrl: String =
     (project.findProperty("velvetBrainUrl") as String?) ?: "http://127.0.0.1:7420"
 
 // Stage the repository-root license notices into APK assets without duplicating them under client-tv/android/.
+// LICENSE is AGPL-3.0-only (the app); LICENSE-MIT covers the velvet-proto wire protocol and wit/ plugin ABI.
 abstract class StageLicenseAssetsTask : DefaultTask() {
     @get:InputFile
     @get:PathSensitive(PathSensitivity.NONE)
     abstract val licenseFile: RegularFileProperty
+
+    @get:InputFile
+    @get:PathSensitive(PathSensitivity.NONE)
+    abstract val mitLicenseFile: RegularFileProperty
 
     @get:InputFile
     @get:PathSensitive(PathSensitivity.NONE)
@@ -29,6 +34,7 @@ abstract class StageLicenseAssetsTask : DefaultTask() {
         val licensesDir = out.resolve("licenses")
         licensesDir.mkdirs()
         licenseFile.get().asFile.copyTo(licensesDir.resolve("LICENSE"), overwrite = true)
+        mitLicenseFile.get().asFile.copyTo(licensesDir.resolve("LICENSE-MIT"), overwrite = true)
         noticesFile.get().asFile.copyTo(licensesDir.resolve("THIRD_PARTY_NOTICES.md"), overwrite = true)
     }
 }
@@ -96,6 +102,7 @@ androidComponents {
         val taskName = "stage${variant.name.replaceFirstChar { it.uppercase() }}LicenseAssets"
         val stageTask = tasks.register<StageLicenseAssetsTask>(taskName) {
             licenseFile.set(repoRoot.file("LICENSE"))
+            mitLicenseFile.set(repoRoot.file("LICENSE-MIT"))
             noticesFile.set(repoRoot.file("THIRD_PARTY_NOTICES.md"))
         }
         variant.sources.assets?.addGeneratedSourceDirectory(

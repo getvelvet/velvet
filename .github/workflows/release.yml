@@ -330,7 +330,7 @@ jobs:
           chmod 0755 "$stage/velvet-brain"
           ln -s velvet-brain "$stage/velvet"
           cp dist/plugins/*.component.wasm "$stage/plugins/"
-          cp velvet.example.toml README.md LICENSE THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE "$stage/"
+          cp velvet.example.toml README.md LICENSE LICENSE-MIT THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE "$stage/"
           echo "$VERSION" > "$stage/VERSION"
           (cd "$stage" && find . -type f | LC_ALL=C sort | sed 's|^\./||' \
             | while read -r f; do sha256 "$f"; done > ../SHA256SUMS.tmp)
@@ -475,8 +475,9 @@ jobs:
           # Both ABIs must be present: Fire TV AFTDCT31 is 32-bit only.
           abis="$(unzip -l dist/release/velvet-tv.apk | grep -cE 'lib/(armeabi-v7a|arm64-v8a)/libvelvet_engine\.so$' || true)"
           [[ "$abis" == 2 ]] || { echo "::error::expected 2 libvelvet_engine.so ABIs in the APK, found $abis"; exit 1; }
-          # License notices must be bundled inside the APK (OFL fonts + Clay zlib).
-          for notice in assets/licenses/THIRD_PARTY_NOTICES.md assets/licenses/LICENSE; do
+          # License notices must be bundled inside the APK: Velvet's AGPL-3.0-only LICENSE, the
+          # MIT LICENSE-MIT (velvet-proto + wit/), and third-party notices (OFL fonts + Clay zlib).
+          for notice in assets/licenses/THIRD_PARTY_NOTICES.md assets/licenses/LICENSE assets/licenses/LICENSE-MIT; do
             unzip -l dist/release/velvet-tv.apk | grep -qE "[[:space:]]${notice//./\\.}$" \
               || { echo "::error::missing $notice in dist/release/velvet-tv.apk"; exit 1; }
             [[ "$(unzip -p dist/release/velvet-tv.apk "$notice" | wc -c)" -gt 0 ]] \
@@ -581,7 +582,7 @@ jobs:
             docker exec "$SMOKE_NAME" test -s "/usr/share/velvet/plugins/$p.component.wasm" \
               || { echo "::error::$SMOKE_IMAGE is missing plugin $p.component.wasm"; exit 1; }
           done
-          for f in LICENSE THIRD_PARTY_NOTICES.md GOOSE-LICENSE; do
+          for f in LICENSE LICENSE-MIT THIRD_PARTY_NOTICES.md GOOSE-LICENSE; do
             docker exec "$SMOKE_NAME" test -s "/usr/share/velvet/$f" \
               || { echo "::error::$SMOKE_IMAGE is missing /usr/share/velvet/$f"; exit 1; }
           done
@@ -666,7 +667,7 @@ jobs:
             docker exec "$SMOKE_NAME" test -s "/usr/share/velvet/plugins/$p.component.wasm" \
               || { echo "::error::$SMOKE_IMAGE is missing plugin $p.component.wasm"; exit 1; }
           done
-          for f in LICENSE THIRD_PARTY_NOTICES.md GOOSE-LICENSE; do
+          for f in LICENSE LICENSE-MIT THIRD_PARTY_NOTICES.md GOOSE-LICENSE; do
             docker exec "$SMOKE_NAME" test -s "/usr/share/velvet/$f" \
               || { echo "::error::$SMOKE_IMAGE is missing /usr/share/velvet/$f"; exit 1; }
           done
@@ -775,6 +776,7 @@ jobs:
       SIGNING: ${{ needs.apk.outputs.signing }}
       PUBLISH_IMAGE: ${{ needs.meta.outputs.publish_image }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-*
@@ -783,14 +785,19 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: plugins
-          path: plugins
+          path: plugins-stage
 
       - name: Assemble assets + checksums
         shell: bash
         run: |
           set -euo pipefail
           test -s dist/THIRD_PARTY_NOTICES.md || { echo "::error::missing dist/THIRD_PARTY_NOTICES.md"; exit 1; }
-          tar -C plugins -czf dist/velvet-plugins.tar.gz .
+          cp LICENSE LICENSE-MIT THIRD_PARTY_NOTICES.md plugins-stage/
+          tar -C plugins-stage -czf dist/velvet-plugins.tar.gz .
+          for f in LICENSE LICENSE-MIT THIRD_PARTY_NOTICES.md; do
+            tar -tzf dist/velvet-plugins.tar.gz | grep -qE "^(\./)?${f//./\\.}$" \
+              || { echo "::error::missing $f in dist/velvet-plugins.tar.gz"; exit 1; }
+          done
           (cd dist && sha256sum -- * | LC_ALL=C sort -k2 > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
@@ -823,7 +830,7 @@ jobs:
           - **Android TV / Fire TV:** [velvet-tv.apk]($dl/velvet-tv.apk) (armeabi-v7a + arm64-v8a). $apk_note
             On Fire TV, the Downloader app can fetch \`$repo/releases/latest/download/velvet-tv.apk\` directly.
 
-          Each tarball holds \`velvet-brain\` (+ \`velvet\` symlink), \`plugins/*.component.wasm\`, \`velvet.example.toml\`, and its own \`SHA256SUMS.txt\`. Verify downloads with \`sha256sum -c --ignore-missing SHA256SUMS.txt\`. Third-party attributions and licenses are in [THIRD_PARTY_NOTICES.md]($dl/THIRD_PARTY_NOTICES.md) (also bundled inside \`velvet-tv.apk\` under \`assets/licenses/\`).
+          Each tarball holds \`velvet-brain\` (+ \`velvet\` symlink), \`plugins/*.component.wasm\`, \`velvet.example.toml\`, and its own \`SHA256SUMS.txt\`. Verify downloads with \`sha256sum -c --ignore-missing SHA256SUMS.txt\`. Velvet is licensed under AGPL-3.0-only, with the \`velvet-proto\` wire protocol and \`wit/\` plugin ABI under MIT ([License & brand]($repo/blob/$TAG/README.md#license--brand)). Third-party attributions and licenses are in [THIRD_PARTY_NOTICES.md]($dl/THIRD_PARTY_NOTICES.md) (also bundled inside \`velvet-tv.apk\` under \`assets/licenses/\`).
 
           Then: \`velvet-brain init --json\` → \`velvet-brain doctor --json --probe\` → open the link from \`velvet-brain setup-url\` to add provider keys in your browser. Full guide: [docs/AGENT-SETUP.md]($repo/blob/$TAG/docs/AGENT-SETUP.md).
           EOF

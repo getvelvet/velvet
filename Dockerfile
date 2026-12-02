@@ -217,7 +217,7 @@ LABEL org.opencontainers.image.title="velvet-brain" \
       org.opencontainers.image.description="Velvet headless streaming brain: catalogs, sandboxed Wasm providers, optical-aware stream ranking, TV + phone remote control plane." \
       org.opencontainers.image.source="https://github.com/0xBreadguy/velvet" \
       org.opencontainers.image.documentation="https://github.com/0xBreadguy/velvet/blob/master/docs/AGENT-SETUP.md" \
-      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.licenses="AGPL-3.0-only AND MIT" \
       org.opencontainers.image.version="${VERSION}"
 
 # ca-certificates: HTTPS to catalogs/debrid CDNs. curl: HEALTHCHECK + debugging.
@@ -235,7 +235,7 @@ COPY --from=brain /out/velvet-brain /usr/local/bin/velvet-brain
 COPY --from=plugins /out/ /usr/share/velvet/plugins/
 COPY web-remote/ /usr/share/velvet/web-remote/
 COPY velvet.example.toml /usr/share/velvet/velvet.example.toml
-COPY LICENSE THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE /usr/share/velvet/
+COPY LICENSE LICENSE-MIT THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE /usr/share/velvet/
 RUN ln -s velvet-brain /usr/local/bin/velvet
 
 COPY --chmod=0755 <<'EOF' /usr/local/bin/velvet-entrypoint

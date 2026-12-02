@@ -28,6 +28,8 @@ Everything deeper than the top-level [README](../README.md) lives here, organize
 
 ## Contributing & policies
 
-- **[Contributing Guide](../CONTRIBUTING.md)** — Repository map, per-stack prerequisites, local test commands, `velvet-sim`, and plugin authoring.
+- **[Contributing Guide](../CONTRIBUTING.md)** — What to send as a PR vs. a Discussion first, PR evidence rules, repository map, per-stack prerequisites, local test commands, `velvet-sim`, and plugin authoring.
+- **[Contributor License Agreement](../CLA.md)** — One-time plain-English CLA for external PRs, including the AI/agent-assisted code clause.
+- **[Trademark and Brand Policy](../TRADEMARK.md)** — The Velvet name and Parted Curtain marks are outside the `AGPL-3.0-only` / `MIT` code licenses; what public forks must change.
 - **[Security Policy](../SECURITY.md)** — Private vulnerability disclosure, Brain/Wasmtime/Android trust boundaries, and deployment caveats.
 - **[Third-Party Notices](../THIRD_PARTY_NOTICES.md)** — Attributions and licenses for vendored libraries, Goose generated runtime, and bundled fonts.
