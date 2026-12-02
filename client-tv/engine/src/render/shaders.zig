@@ -664,6 +664,13 @@ pub const ICON_FRAG_SRC =
     \\        vec2 q = p - vec2(0.18, 0.17);
     \\        float arc = (q.x >= 0.0) ? abs(length(q) - 0.40) : length(vec2(q.x, abs(q.y) - 0.40));
     \\        d = min(min(shaft, min(h1, h2)), min(tail, arc)) - 0.08;
+    \\    } else if (uIcon == 24) {
+    \\        // Chapters: a timeline with three chapter marks (echoes the scrub-bar ticks)
+    \\        float rail = sdSeg(p, vec2(-0.74, 0.30), vec2(0.74, 0.30)) - 0.07;
+    \\        float t1 = sdSeg(p, vec2(-0.56, 0.30), vec2(-0.56, -0.50)) - 0.075;
+    \\        float t2 = sdSeg(p, vec2(-0.02, 0.30), vec2(-0.02, -0.26)) - 0.075;
+    \\        float t3 = sdSeg(p, vec2(0.46, 0.30), vec2(0.46, -0.50)) - 0.075;
+    \\        d = min(rail, min(t1, min(t2, t3)));
     \\    } else {
     \\        // Sources: 3 stacked horizontal layers
     \\        float l1 = sdBox(p - vec2(0.0, -0.46), vec2(0.68, 0.12), 0.06);

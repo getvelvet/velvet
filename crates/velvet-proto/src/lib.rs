@@ -457,6 +457,11 @@ pub struct StreamCandidate {
     /// Release / fansub group when known from v2 scraper metadata or release naming.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_group: Option<String>,
+    /// The Print: `[resolution] · [dynamic range] · [audio] · [bitrate] · [source]`, at most
+    /// five tokens (`velvet_ranker::Why::print`). Read from the file when `why & 1`, else from
+    /// the release name; the client says which.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub print: Option<String>,
 }
 
 fn is_zero_u32(value: &u32) -> bool {
@@ -564,7 +569,7 @@ pub struct SubtitleSearchRequest {
     pub file_idx: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExternalSubtitle {
     pub id: String,
     pub provider: String,
@@ -576,6 +581,34 @@ pub struct ExternalSubtitle {
     pub url: String,
     pub hearing_impaired: bool,
     pub forced: bool,
+    /// OpenSubtitles matched the playing file's hash: timed to this exact file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hash_match: bool,
+    /// Cue-Clock auto-sync lease: fetch `url?sync=<id>` for the subtitle retimed to the playing
+    /// file, and `GET /api/v1/subtitles/sync?id=<id>` for what was applied. Absent when the
+    /// brain cannot time this subtitle (hash match, no LAN play, not Matroska).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_id: Option<String>,
+}
+
+/// `sync_id` is a capability: `Debug` says whether one is present, never its value.
+impl std::fmt::Debug for ExternalSubtitle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalSubtitle")
+            .field("id", &self.id)
+            .field("provider", &self.provider)
+            .field("language", &self.language)
+            .field("language_name", &self.language_name)
+            .field("label", &self.label)
+            .field("format", &self.format)
+            .field("mime_type", &self.mime_type)
+            .field("url", &self.url)
+            .field("hearing_impaired", &self.hearing_impaired)
+            .field("forced", &self.forced)
+            .field("hash_match", &self.hash_match)
+            .field("sync_id", &self.sync_id.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -681,6 +714,10 @@ pub enum DpadAction {
     Home,
     PlayPause,
     Trailer,
+    /// Remote Next / Skip Forward key (`media_next`, JNI code 10): next chapter hop during playback.
+    MediaNext,
+    /// Remote Previous / Skip Backward key (`media_prev`, JNI code 11): chapter restart / previous hop.
+    MediaPrev,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -329,8 +329,15 @@ pub const StreamCandidate = struct {
     veto: u32 = 0,
     why: u64 = 0,
     provenance: ?[]u8 = null,
+    /// The Print: "4K · Dolby Vision P8 · TrueHD 7.1 · 62 Mbps · Remux" (tokens only).
+    print: ?[]u8 = null,
     veto_line: ?[]u8 = null,
     release_group: ?[]u8 = null,
+
+    /// `why & 1`: the Print was read from the file itself rather than the release name.
+    pub fn printVerified(self: *const StreamCandidate) bool {
+        return (self.why & 1) != 0;
+    }
 
     pub fn deinit(self: *StreamCandidate, allocator: std.mem.Allocator) void {
         allocator.free(self.id);
@@ -340,6 +347,7 @@ pub const StreamCandidate = struct {
         if (self.filename) |s| allocator.free(s);
         if (self.direct_url) |s| allocator.free(s);
         if (self.provenance) |s| allocator.free(s);
+        if (self.print) |s| allocator.free(s);
         if (self.veto_line) |s| allocator.free(s);
         if (self.release_group) |s| allocator.free(s);
         self.parsed.deinit(allocator);
@@ -401,6 +409,8 @@ pub const DpadAction = enum(i32) {
     home = 7,
     play_pause = 8,
     trailer = 9,
+    media_next = 10,
+    media_prev = 11,
 
     pub fn fromCode(code: i32) ?DpadAction {
         return switch (code) {
@@ -414,6 +424,8 @@ pub const DpadAction = enum(i32) {
             7 => .home,
             8 => .play_pause,
             9 => .trailer,
+            10 => .media_next,
+            11 => .media_prev,
             else => null,
         };
     }
@@ -895,8 +907,11 @@ pub const OsdControl = enum(usize) {
     audio = 3,
     sources = 4,
     stop = 5,
+    /// "Chapters 7 of 24": shown between Audio and Sources only on chaptered files
+    /// (visual order comes from `AppState.osdControlOrder`, not from these values).
+    chapters = 6,
 
-    pub const count: usize = 6;
+    pub const count: usize = 7;
 };
 
 pub const PlaybackRailTab = enum(usize) {
@@ -986,6 +1001,10 @@ pub const PlaybackTracksPayload = struct {
     external_message: []u8,
     subtitle_tracks: []SubtitleTrackInfo = &.{},
     audio_tracks: []AudioTrackInfo = &.{},
+    /// `"sync_timing": {"available", "original"}`: the active external subtitle is brain-timed
+    /// (or the viewer switched it back to its published timing).
+    sync_available: bool = false,
+    sync_original: bool = false,
 
     pub fn deinit(self: *PlaybackTracksPayload, allocator: std.mem.Allocator) void {
         allocator.free(self.audio_label);
@@ -1776,6 +1795,103 @@ pub const NextEpisodeInfo = struct {
 
 pub const MAX_SKIP_SEGMENTS: usize = 4;
 pub const MAX_CHAPTER_TICKS: usize = 16;
+/// Playback-info chapters kept per file (`nativeSetPlaybackInfoJson`).
+pub const MAX_PLAYBACK_CHAPTERS: usize = 128;
+/// Named chapter titles clamp at 48 characters (codepoints) including the trailing `…`.
+pub const CHAPTER_TITLE_MAX_CHARS: usize = 48;
+
+pub const PlaybackChapter = struct {
+    start_secs: f32 = 0.0,
+    /// Display-ready named title (trimmed, clamped to 48 chars), or empty when the source title
+    /// is generic ("Chapter 01", a timecode, empty, or outside the Latin atlas) so the UI names
+    /// it "Chapter 7 of 24" / "Chapter 7" instead.
+    title: []u8 = &.{},
+};
+
+/// `nativeSetPlaybackInfoJson`: chapters for movies and episodes plus the playing candidate's Print.
+pub const PlaybackInfoPayload = struct {
+    chapters: []PlaybackChapter = &.{},
+    print: ?[]u8 = null,
+    print_verified: bool = false,
+
+    pub fn deinit(self: *PlaybackInfoPayload, allocator: std.mem.Allocator) void {
+        for (self.chapters) |c| {
+            if (c.title.len > 0) allocator.free(c.title);
+        }
+        if (self.chapters.len > 0) allocator.free(self.chapters);
+        self.chapters = &.{};
+        if (self.print) |p| allocator.free(p);
+        self.print = null;
+        self.print_verified = false;
+    }
+};
+
+/// Mirrors the baked glyph coverage in `render/text.zig` (ASCII, Latin-1 Supplement, Latin
+/// Extended-A and a few punctuation extras) so core logic can decide what the atlas can draw.
+/// Parity with the renderer is asserted in `text_tests.zig`.
+pub fn atlasHasCodepoint(cp: u21) bool {
+    if (cp >= 32 and cp <= 126) return true;
+    if (cp >= 0xA0 and cp <= 0x17F) return true;
+    return switch (cp) {
+        0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2026, 0x20AC, 0x2122 => true,
+        else => false,
+    };
+}
+
+/// True when `s` is valid UTF-8 whose every codepoint is in the baked atlas.
+pub fn isAtlasSafe(s: []const u8) bool {
+    const view = std.unicode.Utf8View.init(s) catch return false;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (!atlasHasCodepoint(cp)) return false;
+    }
+    return true;
+}
+
+/// Chapter titles that carry no information: empty, "Chapter 01" / "Chapter 1" / "Chapter",
+/// pure timecodes or numbers ("00:12:30.000", "7"), or any glyph the Latin atlas cannot draw.
+pub fn isGenericChapterTitle(raw: []const u8) bool {
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len == 0) return true;
+    if (!isAtlasSafe(s)) return true;
+    var numeric_only = true;
+    for (s) |c| {
+        if (!(std.ascii.isDigit(c) or c == ':' or c == '.' or c == ',' or c == ';' or c == ' ' or c == '-' or c == '_')) {
+            numeric_only = false;
+            break;
+        }
+    }
+    if (numeric_only) return true;
+    const prefix = "chapter";
+    if (s.len >= prefix.len and std.ascii.eqlIgnoreCase(s[0..prefix.len], prefix)) {
+        const rest = std.mem.trim(u8, s[prefix.len..], " .#:-_");
+        for (rest) |c| {
+            if (!std.ascii.isDigit(c)) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+/// Display title for a chapter: empty for generic titles, else trimmed and clamped to
+/// `CHAPTER_TITLE_MAX_CHARS` codepoints (47 + `…`). Caller owns the returned slice (may be empty).
+pub fn chapterDisplayTitle(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    if (isGenericChapterTitle(raw)) return &.{};
+    const s = std.mem.trim(u8, raw, " \t\r\n");
+    const count = std.unicode.utf8CountCodepoints(s) catch return &.{};
+    if (count <= CHAPTER_TITLE_MAX_CHARS) return allocator.dupe(u8, s);
+    var end: usize = 0;
+    var n: usize = 0;
+    while (end < s.len and n < CHAPTER_TITLE_MAX_CHARS - 1) : (n += 1) {
+        end += std.unicode.utf8ByteSequenceLength(s[end]) catch 1;
+    }
+    // ASCII-only trim set so a multi-byte codepoint can never be split.
+    const head = std.mem.trimRight(u8, s[0..@min(end, s.len)], " ,:;-");
+    const out = try allocator.alloc(u8, head.len + "…".len);
+    @memcpy(out[0..head.len], head);
+    @memcpy(out[head.len..], "…");
+    return out;
+}
 
 pub const SegmentKind = enum(u8) {
     recap = 0,
@@ -1982,6 +2098,8 @@ pub const PlaybackState = struct {
     external_msg_len: usize = 0,
     subtitle_tracks: []SubtitleTrackInfo = &.{},
     audio_tracks: []AudioTrackInfo = &.{},
+    sync_timing_available: bool = false,
+    sync_timing_original: bool = false,
     // Progressive tap-to-skip (Kodi-style additive skip steps)
     skip_active: bool = false,
     skip_anchor_secs: f32 = 0.0,
@@ -2060,6 +2178,8 @@ pub const PlaybackState = struct {
         self.preferred_lang_len = 0;
         self.external_status = .idle;
         self.external_msg_len = 0;
+        self.sync_timing_available = false;
+        self.sync_timing_original = false;
     }
 
     pub fn setTitle(self: *PlaybackState, s: []const u8) void {

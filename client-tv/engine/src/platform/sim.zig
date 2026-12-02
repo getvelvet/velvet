@@ -575,6 +575,19 @@ pub fn capturePng(
     mode: Composite,
     probe: ?[2]usize,
 ) !void {
+    return capturePngEx(allocator, fbo, out_path, mode, probe, .{ 0, 0 });
+}
+
+/// `capturePng` whose probe expects alpha within `expect_alpha` (inclusive). Deliberate veils over
+/// live video (Credit Dark 0.30, House Lights 0.82) must dim the SurfaceView, never cover it.
+pub fn capturePngEx(
+    allocator: std.mem.Allocator,
+    fbo: gl.GLuint,
+    out_path: []const u8,
+    mode: Composite,
+    probe: ?[2]usize,
+    expect_alpha: [2]u8,
+) !void {
     gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
     const total = @as(usize, @intCast(SIM_W)) * @as(usize, @intCast(SIM_H)) * 4;
     const raw = try allocator.alloc(u8, total);
@@ -593,8 +606,13 @@ pub fn capturePng(
 
     if (probe) |pt| {
         const off = (pt[1] * @as(usize, @intCast(SIM_W)) + pt[0]) * 4;
-        std.debug.print("  [velvet-sim] alpha at ({d},{d}) = {d} (expected 0 for SurfaceView punch-through)\n", .{ pt[0], pt[1], flipped[off + 3] });
-        if (flipped[off + 3] != 0) return error.VideoHoleNotTransparent;
+        const got = flipped[off + 3];
+        if (expect_alpha[1] == 0) {
+            std.debug.print("  [velvet-sim] alpha at ({d},{d}) = {d} (expected 0 for SurfaceView punch-through)\n", .{ pt[0], pt[1], got });
+        } else {
+            std.debug.print("  [velvet-sim] alpha at ({d},{d}) = {d} (expected {d}..{d}: veil over live video)\n", .{ pt[0], pt[1], got, expect_alpha[0], expect_alpha[1] });
+        }
+        if (got < expect_alpha[0] or got > expect_alpha[1]) return error.VideoHoleNotTransparent;
     }
 
     if (mode == .image) {
@@ -806,9 +824,13 @@ const Sim = struct {
     }
 
     fn shot(self: *Sim, name: []const u8, mode: Composite, probe: ?[2]usize) !void {
+        return self.shotVeiled(name, mode, probe, .{ 0, 0 });
+    }
+
+    fn shotVeiled(self: *Sim, name: []const u8, mode: Composite, probe: ?[2]usize, expect_alpha: [2]u8) !void {
         const p = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.media_dir, name });
         defer self.allocator.free(p);
-        try capturePng(self.allocator, self.fbo, p, mode, probe);
+        try capturePngEx(self.allocator, self.fbo, p, mode, probe, expect_alpha);
         self.count += 1;
         std.debug.print("[velvet-sim] Wrote {s} ({d} Clay elements, {d} draws, {d} text batches)\n", .{ p, self.eng.ui.elementCount(), self.eng.renderer.draws, self.eng.renderer.text_draws });
     }
@@ -1340,7 +1362,8 @@ pub fn main() !void {
     while (up_tick < 168) : (up_tick += 1) {
         sim.eng.frame(1.0 / 60.0);
     }
-    try sim.shot("v2-playback-up-next.png", .cinema_still, .{ 960, 540 });
+    // Exact credits: Credit Dark's flat 0.30 veil dims (never covers) the video under the card.
+    try sim.shotVeiled("v2-playback-up-next.png", .cinema_still, .{ 960, 540 }, .{ 74, 78 });
 
     // 14. Minimal Bottom Episode Tray (3-step Down: Scrub Bar -> Control Pills -> Episode Tray)
     sim.dpad(.down); // wakes Tier 1 OSD on scrub bar (cancels credits countdown)
@@ -1372,6 +1395,158 @@ pub fn main() !void {
     eng.setPlaybackQueueJson("{\"active\":false}");
     sim.dpad(.back);
     sim.settle(5);
+
+    // 15b. Wave 2A: Living-Room Cinema Craft (House Lights, Credit Dark, Chapter Snap, The Print, sub-sync)
+    const W2A_MOVIE_INFO_JSON =
+        \\{"chapters":[{"start":0.0,"title":"Prologue"},{"start":402.0,"title":"Chapter 02"},{"start":918.5,"title":"The Half-Breed"},
+        \\{"start":1530.0,"title":""},{"start":2244.0,"title":"Hennessy"},{"start":2880.0,"title":"00:48:00.000"},
+        \\{"start":3305.0,"title":"Midnite’s Chair"},{"start":3960.0,"title":"Holy Water, Unholy Ground"},{"start":4620.0,"title":"Ravenscar"},
+        \\{"start":5310.0,"title":"Mammon"},{"start":6105.0,"title":"Chapter 11"},{"start":6780.0,"title":"Ash"}],
+        \\"print":"4K · Dolby Vision P8 · TrueHD 7.1 · 62 Mbps · Remux","print_verified":true}
+    ;
+    const W2A_EPISODE_INFO_JSON =
+        \\{"chapters":[],"print":"4K · Dolby Vision · DD+ 5.1 · WEB-DL","print_verified":false}
+    ;
+    // The shell sends the Print as the badge only while paused; playing keeps the route truth.
+    const w2a_movie_badge = "4K  ·  Dolby Vision P8  ·  TrueHD 7.1  ·  62 Mbps  ·  Remux";
+    const w2a_route_badge = "4K  ·  Dolby Vision  ·  HEVC  ·  AC-3 5.1  ·  Optical native";
+
+    // House Lights over a paused movie: veil, PAUSED eyebrow, title, time line, the Print tokens.
+    eng.setPlaybackState(true, true, 3420.0, 7260.0, "Constantine", w2a_movie_badge);
+    eng.setPlaybackInfoJson(W2A_MOVIE_INFO_JSON);
+    sim.settle(20);
+    eng.state.house_idle_secs = core.state.HOUSE_LIGHTS_ARM_SECS - 0.1;
+    sim.settle(150);
+    if (!eng.state.houseLightsLit()) return error.HouseLightsDidNotArm;
+    try sim.shotVeiled("wave2a-house-lights.png", .cinema_still, .{ 1500, 540 }, .{ 207, 211 });
+
+    // Chapter Snap pill during a pending two-tap skip (Ivory text, champagne border, ticks <= 16).
+    sim.dpad(.right); // lifts House Lights only; the press is swallowed
+    eng.setPlaybackState(true, false, 3420.0, 7260.0, "Constantine", w2a_route_badge);
+    sim.settle(30);
+    sim.dpad(.right);
+    sim.dpad(.right);
+    sim.settle(8);
+    try sim.shot("wave2a-chapter-pill.png", .cinema_still, .{ 960, 540 });
+
+    // Chapters control (resting pill names the chapter under the thumb).
+    sim.settle(120); // tap commits, linger and settle clear
+    sim.dpad(.down); // play_pause
+    while (eng.state.playback.osd_control != .chapters) sim.dpad(.right);
+    sim.settle(20);
+    try sim.shot("wave2a-chapter-control.png", .cinema_still, .{ 960, 540 });
+
+    // Chapters list: Projectionist Rail variant opened on the current chapter.
+    sim.dpad(.select);
+    sim.settle(25);
+    if (!eng.state.playback_rail.chapters) return error.ChapterRailDidNotOpen;
+    try sim.shot("wave2a-chapter-list.png", .cinema_still, .{ 960, 540 });
+    sim.dpad(.back);
+    sim.settle(20);
+
+    // The same OSD on a file without chapters: no pill, no Chapters control, no ticks.
+    eng.setPlaybackInfoJson("{\"chapters\":[],\"print\":null,\"print_verified\":false}");
+    eng.state.playback.osd_control = .scrub;
+    eng.state.wakeOsd();
+    sim.settle(20);
+    try sim.shot("wave2a-osd-no-chapters.png", .cinema_still, .{ 960, 540 });
+
+    // Sub-sync escape row beneath the active timed online track.
+    const W2A_SYNC_TRACKS_JSON =
+        \\{"audio_label":"English · TrueHD 7.1","subtitle_label":"English · Online","text_disabled":false,"active_is_bitmap":false,"unsupported_sub_count":0,"has_preferred_sub":true,"preferred_lang_label":"English","external_status":"loaded","external_message":"","sync_timing":{"available":true,"original":false},"subtitle_tracks":[
+        \\  {"id":"0:0","label":"English","detail":"Full dialogue · Track 1","format":"PGS","lang":"en","lang_name":"English","preferred":true,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":true},
+        \\  {"id":"0:1","label":"English · Forced","detail":"Signs & Songs · Track 2","format":"PGS","lang":"en","lang_name":"English","preferred":true,"selected":false,"forced":true,"sdh":false,"external":false,"is_bitmap":true},
+        \\  {"id":"ext:os1","label":"English · Online","detail":"Timed to this file · +1.4s","format":"SRT","lang":"en","lang_name":"English","preferred":true,"selected":true,"forced":false,"sdh":false,"external":true,"is_bitmap":false}
+        \\],"audio_tracks":[
+        \\  {"id":"1:0","label":"English","codec":"TrueHD 7.1","detail":"Track 1","lang":"en","selected":true}
+        \\]}
+    ;
+    eng.setPlaybackTracksJson(W2A_SYNC_TRACKS_JSON);
+    eng.state.openPlaybackRail(.subtitles);
+    sim.dpad(.down); // active track -> escape row
+    sim.settle(25);
+    try sim.shot("wave2a-subsync-rail.png", .cinema_still, .{ 960, 540 });
+    sim.dpad(.back);
+    sim.settle(15);
+
+    // Worst-case control row: a paused, chaptered episode with long track values and
+    // "Chapters 107 of 128" must still end clear of the "Down Episodes · Back Hide" hint.
+    {
+        var info_buf: [8192]u8 = undefined;
+        var info_fbs = std.io.fixedBufferStream(&info_buf);
+        const iw = info_fbs.writer();
+        try iw.writeAll("{\"chapters\":[");
+        for (0..128) |i| {
+            if (i > 0) try iw.writeAll(",");
+            try iw.print("{{\"start\":{d}.0,\"title\":\"\"}}", .{i * 23});
+        }
+        try iw.writeAll("],\"print\":\"4K · Dolby Vision · DD+ 5.1 · WEB-DL\",\"print_verified\":false}");
+        const W2A_WORST_TRACKS_JSON =
+            \\{"audio_label":"English · TrueHD 7.1 Atmos","subtitle_label":"English SDH · Online","text_disabled":false,"active_is_bitmap":false,"unsupported_sub_count":0,"has_preferred_sub":true,"preferred_lang_label":"English","external_status":"loaded","external_message":"","subtitle_tracks":[
+            \\  {"id":"ext:os1","label":"English SDH · Online","detail":"Timed to this file · –0.8s","format":"SRT","lang":"en","lang_name":"English","preferred":true,"selected":true,"forced":false,"sdh":true,"external":true,"is_bitmap":false}
+            \\],"audio_tracks":[
+            \\  {"id":"1:0","label":"English","codec":"TrueHD 7.1 Atmos","detail":"Track 1","lang":"en","selected":true}
+            \\]}
+        ;
+        eng.setPlaybackState(true, true, 2440.0, 3060.0, "The Glass Coast", "4K  ·  Dolby Vision  ·  DD+ 5.1  ·  WEB-DL");
+        eng.setPlaybackQueueJson(SIM_PLAYBACK_QUEUE_JSON);
+        eng.setPlaybackInfoJson(info_fbs.getWritten());
+        eng.setPlaybackTracksJson(W2A_WORST_TRACKS_JSON);
+        eng.state.playback.osd_control = .chapters;
+        eng.state.wakeOsd();
+        sim.settle(20);
+        if (!eng.state.chaptersUsable() or eng.state.currentChapterIndex() != 106) return error.WorstCaseChaptersNotLoaded;
+        try sim.shot("wave2a-chapter-control-worst.png", .cinema_still, .{ 960, 540 });
+        eng.setPlaybackInfoJson("{\"chapters\":[],\"print\":null,\"print_verified\":false}");
+        eng.setPlaybackQueueJson("{\"active\":false}");
+    }
+
+    // House Lights over a paused episode (show title, S · E · title line, release-name Print).
+    eng.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    sim.settle(15);
+    eng.setPlaybackState(true, true, 1250.0, 3060.0, "The Glass Coast", "4K  ·  Dolby Vision  ·  HEVC  ·  EAC-3 5.1");
+    eng.setPlaybackQueueJson(SIM_PLAYBACK_QUEUE_JSON);
+    eng.setPlaybackInfoJson(W2A_EPISODE_INFO_JSON);
+    sim.settle(20);
+    eng.state.house_idle_secs = core.state.HOUSE_LIGHTS_ARM_SECS - 0.1;
+    sim.settle(150);
+    if (!eng.state.houseLightsLit()) return error.HouseLightsDidNotArm;
+    try sim.shotVeiled("wave2a-house-lights-episode.png", .cinema_still, .{ 1500, 540 }, .{ 207, 211 });
+
+    // Credit Dark beneath the exact-credits Up Next card.
+    eng.setPlaybackState(true, false, 1250.0, 3060.0, "The Glass Coast", "4K  ·  Dolby Vision  ·  HEVC  ·  EAC-3 5.1");
+    sim.settle(20);
+    eng.state.playback.osd_timer = 0.0;
+    eng.state.osd_alpha.snap(0.0);
+    eng.setPlaybackState(true, false, 2860.0, 3060.0, "The Glass Coast", "4K  ·  Dolby Vision  ·  HEVC  ·  EAC-3 5.1");
+    var cd_tick: usize = 0;
+    while (cd_tick < 90) : (cd_tick += 1) sim.eng.frame(1.0 / 60.0);
+    if (eng.state.credit_dark.level < 0.99) return error.CreditDarkDidNotSettle;
+    try sim.shotVeiled("wave2a-credit-dark.png", .cinema_still, .{ 960, 540 }, .{ 74, 78 });
+    eng.setPlaybackQueueJson("{\"active\":false}");
+    eng.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    sim.settle(20);
+
+    // The Print in the Source Picker after the 700 ms dwell (read from the file).
+    const W2A_PRINT_STREAMS_JSON =
+        \\{"media_id":"movie:9001","title":"Constantine","resolve_id":21,"unsolicited":true,"elapsed_ms":412,"candidates":[
+        \\ {"id":"c1","provider":"torrentio","debrid_provider":"realdebrid","raw_title":"Constantine.2005.2160p.UHD.BluRay.REMUX.DV.HDR.HEVC.TrueHD.7.1.Atmos.mkv","direct_url":"velvet-stream:c1","size_bytes":61200000000,"cached":true,"why":1,"optical_badge":"optical_heavy",
+        \\  "print":"4K · Dolby Vision P8 · TrueHD 7.1 · 62 Mbps · Remux",
+        \\  "parsed":{"resolution":2160,"codec":"HEVC","hdr":"DV","audio":"TrueHD","channels":"7.1","is_remux":true,"is_webdl":false,"is_cam":false},"score":990},
+        \\ {"id":"c2","provider":"comet","debrid_provider":"realdebrid","raw_title":"Constantine.2005.2160p.WEB-DL.DDP5.1.HDR10.HEVC.mkv","direct_url":"velvet-stream:c2","size_bytes":18400000000,"cached":true,"why":2,"optical_badge":"optical_downmix",
+        \\  "print":"4K · HDR10 · DD+ 5.1 · WEB-DL",
+        \\  "parsed":{"resolution":2160,"codec":"HEVC","hdr":"HDR10","audio":"EAC3","channels":"5.1","is_remux":false,"is_webdl":true,"is_cam":false},"score":930},
+        \\ {"id":"c3","provider":"torrentio","debrid_provider":"realdebrid","raw_title":"Constantine.2005.1080p.BluRay.x264.DTS.mkv","direct_url":"velvet-stream:c3","size_bytes":12900000000,"cached":true,"why":0,"optical_badge":"optical_native",
+        \\  "print":"1080p · DTS 5.1 · Blu-ray",
+        \\  "parsed":{"resolution":1080,"codec":"AVC","hdr":"SDR","audio":"DTS","channels":"5.1","is_remux":false,"is_webdl":false,"is_cam":false},"score":870}
+        \\]}
+    ;
+    eng.setStreamsJson(W2A_PRINT_STREAMS_JSON);
+    sim.settle(75);
+    if (eng.state.source_picker.printCandidate() == null) return error.PrintSlotDidNotFill;
+    try sim.shot("wave2a-picker-print.png", .none, null);
+    sim.dpad(.back);
+    sim.settle(15);
 
     // 16. Watch History + Remove / Undo captures
     eng.state.clock.setFixedDate(20, 42, 2026, 11, 29, 0);

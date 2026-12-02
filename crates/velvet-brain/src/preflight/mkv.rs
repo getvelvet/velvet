@@ -12,6 +12,8 @@
 //! `MasteringMetadata`), never by data-driven recursion; child counts, tracks, text and
 //! `Need` sizes are capped; arithmetic is checked.
 
+pub(crate) mod cues;
+
 use super::codec::{self, Colour, DoviConfig, HdrEvidence, VideoConfig};
 use super::model::{
     AudioCodec, AudioTrack, Container, ContainerFacts, CuesState, SparseBytes, Step, SubCodec,
@@ -140,47 +142,11 @@ enum Analysis {
 }
 
 fn analyze(bytes: &SparseBytes) -> Analysis {
-    let head = bytes.available_from(0);
-    let ebml = match read_header(head) {
-        Hdr::Ok(h) if h.id == ID_EBML => h,
-        Hdr::Ok(_) | Hdr::Bad => return Analysis::Fail("not matroska"),
-        Hdr::Short => return early(bytes, 0, FIRST_WINDOW, "truncated matroska header"),
+    let (seg_data, seg_end) = match open_segment(bytes) {
+        Ok(bounds) => bounds,
+        Err(Unopened::Early(offset, len)) => return Analysis::Early(offset, len),
+        Err(Unopened::Fail(why)) => return Analysis::Fail(why),
     };
-    let Some(ebml_size) = ebml.size.filter(|s| *s <= MAX_EBML_HEADER) else {
-        return Analysis::Fail("malformed EBML header");
-    };
-    let ebml_end = ebml.len as u64 + ebml_size;
-    let Some(ebml_body) = head.get(ebml.len..ebml_end as usize) else {
-        return early(bytes, 0, FIRST_WINDOW, "truncated EBML header");
-    };
-    if !doctype_is_matroska(ebml_body) {
-        return Analysis::Fail("EBML DocType is not matroska/webm");
-    }
-
-    // The Segment follows the EBML header (Void/CRC-32 may sit in between).
-    let mut pos = ebml_end;
-    let mut segment = None;
-    for _ in 0..16 {
-        match read_header(bytes.available_from(pos)) {
-            Hdr::Ok(h) if h.id == ID_SEGMENT => {
-                segment = Some((pos, h));
-                break;
-            }
-            Hdr::Ok(h) if h.id == ID_VOID || h.id == ID_CRC32 => {
-                let Some(next) = h.size.and_then(|s| pos.checked_add(h.len as u64 + s)) else {
-                    return Analysis::Fail("malformed matroska top level");
-                };
-                pos = next;
-            }
-            Hdr::Ok(_) | Hdr::Bad => return Analysis::Fail("no matroska segment"),
-            Hdr::Short => return early(bytes, pos, PROBE_WINDOW, "truncated matroska segment"),
-        }
-    }
-    let Some((segment_pos, segment_hdr)) = segment else {
-        return Analysis::Fail("no matroska segment");
-    };
-    let seg_data = segment_pos + segment_hdr.len as u64;
-    let seg_end = segment_hdr.size.and_then(|s| seg_data.checked_add(s));
 
     let scan = walk_segment(bytes, seg_data, seg_end);
     let seek = read_seek_index(bytes, &scan, seg_data);
@@ -271,10 +237,65 @@ fn analyze(bytes: &SparseBytes) -> Analysis {
     Analysis::Facts { facts, need }
 }
 
-fn early(bytes: &SparseBytes, at: u64, len: u64, why: &'static str) -> Analysis {
-    match need_window(bytes, at, len) {
-        Some((offset, len)) => Analysis::Early(offset, len),
-        None => Analysis::Fail(why),
+/// The EBML header (DocType checked) and the `Segment` header: the segment's data start and,
+/// when its size is known, its end. `Err` carries the early window or the failure.
+fn open_segment(bytes: &SparseBytes) -> Result<(u64, Option<u64>), Unopened> {
+    let head = bytes.available_from(0);
+    let ebml = match read_header(head) {
+        Hdr::Ok(h) if h.id == ID_EBML => h,
+        Hdr::Ok(_) | Hdr::Bad => return Err(Unopened::Fail("not matroska")),
+        Hdr::Short => return Err(Unopened::early(bytes, 0, FIRST_WINDOW, "truncated matroska header")),
+    };
+    let Some(ebml_size) = ebml.size.filter(|s| *s <= MAX_EBML_HEADER) else {
+        return Err(Unopened::Fail("malformed EBML header"));
+    };
+    let ebml_end = ebml.len as u64 + ebml_size;
+    let Some(ebml_body) = head.get(ebml.len..ebml_end as usize) else {
+        return Err(Unopened::early(bytes, 0, FIRST_WINDOW, "truncated EBML header"));
+    };
+    if !doctype_is_matroska(ebml_body) {
+        return Err(Unopened::Fail("EBML DocType is not matroska/webm"));
+    }
+
+    // The Segment follows the EBML header (Void/CRC-32 may sit in between).
+    let mut pos = ebml_end;
+    let mut segment = None;
+    for _ in 0..16 {
+        match read_header(bytes.available_from(pos)) {
+            Hdr::Ok(h) if h.id == ID_SEGMENT => {
+                segment = Some((pos, h));
+                break;
+            }
+            Hdr::Ok(h) if h.id == ID_VOID || h.id == ID_CRC32 => {
+                let Some(next) = h.size.and_then(|s| pos.checked_add(h.len as u64 + s)) else {
+                    return Err(Unopened::Fail("malformed matroska top level"));
+                };
+                pos = next;
+            }
+            Hdr::Ok(_) | Hdr::Bad => return Err(Unopened::Fail("no matroska segment")),
+            Hdr::Short => return Err(Unopened::early(bytes, pos, PROBE_WINDOW, "truncated matroska segment")),
+        }
+    }
+    let Some((segment_pos, segment_hdr)) = segment else {
+        return Err(Unopened::Fail("no matroska segment"));
+    };
+    let seg_data = segment_pos + segment_hdr.len as u64;
+    let seg_end = segment_hdr.size.and_then(|s| seg_data.checked_add(s));
+    Ok((seg_data, seg_end))
+}
+
+/// Why [`open_segment`] could not yet name the segment.
+enum Unopened {
+    Early(u64, u64),
+    Fail(&'static str),
+}
+
+impl Unopened {
+    fn early(bytes: &SparseBytes, at: u64, len: u64, why: &'static str) -> Self {
+        match need_window(bytes, at, len) {
+            Some((offset, len)) => Self::Early(offset, len),
+            None => Self::Fail(why),
+        }
     }
 }
 
@@ -313,6 +334,8 @@ struct Scan {
     tracks: Option<u64>,
     chapters: Option<u64>,
     attachments: Option<u64>,
+    /// Where a top-level `Cues` element starts (its payload is never read by facts probes).
+    cues: Option<u64>,
     cues_seen: bool,
     cluster_seen: bool,
     /// Where the walk ran out of fetched bytes before reaching a `Cluster`.
@@ -351,7 +374,7 @@ fn walk_segment(bytes: &SparseBytes, seg_data: u64, seg_end: Option<u64>) -> Sca
             }
             ID_CUES => {
                 scan.cues_seen = true;
-                None
+                Some(&mut scan.cues)
             }
             ID_SEEKHEAD => Some(&mut scan.seekhead),
             ID_INFO => Some(&mut scan.info),
@@ -382,6 +405,8 @@ struct SeekIndex {
     chapters: Option<u64>,
     attachments: Option<u64>,
     cues: bool,
+    /// The `Cues` position the SeekHead lists (for subtitle auto-sync).
+    cues_at: Option<u64>,
     /// Every SeekHead (including one nested SeekHead) was read in full.
     complete: bool,
     /// The window that would complete the first unread SeekHead.
@@ -472,7 +497,10 @@ fn parse_seekhead(
             ID_TRACKS => _ = index.tracks.get_or_insert(at),
             ID_CHAPTERS => _ = index.chapters.get_or_insert(at),
             ID_ATTACHMENTS => _ = index.attachments.get_or_insert(at),
-            ID_CUES => index.cues = true,
+            ID_CUES => {
+                index.cues = true;
+                _ = index.cues_at.get_or_insert(at);
+            }
             ID_SEEKHEAD if at != self_pos => {
                 // Only one nested SeekHead is followed; a second target is skipped.
                 if nested.is_some_and(|first| first != at) {
@@ -999,7 +1027,7 @@ fn track_lang(t: &TrackRec<'_>) -> Option<String> {
 // ---------------------------------------------------------------------------------------
 
 /// A title naming a commentary track (English plus common European/Japanese forms).
-pub(super) fn names_commentary(title: &str) -> bool {
+pub(crate) fn names_commentary(title: &str) -> bool {
     [
         "commentary",
         "commentaire",
@@ -1127,10 +1155,16 @@ struct Children<'a> {
 
 impl<'a> Children<'a> {
     fn new(data: &'a [u8]) -> Self {
+        Self::with_budget(data, MAX_CHILDREN)
+    }
+
+    /// Children with a custom element budget (a `Cues` index can hold many thousands of
+    /// `CuePoint`s; every other master stays under [`MAX_CHILDREN`]).
+    fn with_budget(data: &'a [u8], budget: u32) -> Self {
         Self {
             data,
             pos: 0,
-            budget: MAX_CHILDREN,
+            budget,
             clean: true,
         }
     }

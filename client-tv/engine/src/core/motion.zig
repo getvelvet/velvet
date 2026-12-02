@@ -182,6 +182,68 @@ pub const AnimatedPalette = struct {
     }
 };
 
+pub fn easeInOutCubic(t_in: f32) f32 {
+    const t = std.math.clamp(t_in, 0.0, 1.0);
+    if (t < 0.5) return 4.0 * t * t * t;
+    const f = -2.0 * t + 2.0;
+    return 1.0 - f * f * f * 0.5;
+}
+
+pub fn easeOutCubic(t_in: f32) f32 {
+    const inv = 1.0 - std.math.clamp(t_in, 0.0, 1.0);
+    return 1.0 - inv * inv * inv;
+}
+
+/// Delayed cubic in-out fade in / cubic ease-out fade out, continuous when reversed mid-flight
+/// (House Lights veil, Credit Dark, the Print dwell slot). `level` is the eased 0..1 value.
+pub const Fade = struct {
+    on: bool = false,
+    /// Level at the last transition; each phase eases from here.
+    from: f32 = 0.0,
+    /// Seconds since the last transition (capped so it never grows without bound).
+    elapsed: f32 = 0.0,
+    level: f32 = 0.0,
+
+    pub fn set(self: *Fade, on: bool) void {
+        if (self.on == on) return;
+        self.on = on;
+        self.from = self.level;
+        self.elapsed = 0.0;
+    }
+
+    pub fn snap(self: *Fade, on: bool) void {
+        self.on = on;
+        self.level = if (on) 1.0 else 0.0;
+        self.from = self.level;
+        self.elapsed = 0.0;
+    }
+
+    pub fn step(self: *Fade, dt: f32, in_delay: f32, in_secs: f32, out_secs: f32) void {
+        if (self.isSettled()) return;
+        self.elapsed = @min(self.elapsed + std.math.clamp(dt, 0.0, 0.1), 60.0);
+        if (self.on) {
+            const t = if (in_secs <= 0.001)
+                (if (self.elapsed >= in_delay) @as(f32, 1.0) else 0.0)
+            else
+                std.math.clamp((self.elapsed - in_delay) / in_secs, 0.0, 1.0);
+            self.level = self.from + (1.0 - self.from) * easeInOutCubic(t);
+            if (t >= 1.0) self.level = 1.0;
+        } else {
+            const t = if (out_secs <= 0.001) 1.0 else std.math.clamp(self.elapsed / out_secs, 0.0, 1.0);
+            self.level = self.from * (1.0 - easeOutCubic(t));
+            if (t >= 1.0) self.level = 0.0;
+        }
+    }
+
+    pub fn isSettled(self: *const Fade) bool {
+        return (self.on and self.level >= 1.0) or (!self.on and self.level <= 0.0);
+    }
+
+    pub fn visible(self: *const Fade) bool {
+        return self.on or self.level > 0.0;
+    }
+};
+
 /// Fixed-duration open/close tween (e.g. drawer: 240ms in, 180ms out) with cubic ease-out.
 /// `progress` is linear in time; `eased()` maps it so reversing mid-flight stays continuous.
 pub const Tween = struct {

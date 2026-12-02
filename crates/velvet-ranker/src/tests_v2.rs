@@ -97,6 +97,7 @@ fn candidate(id: usize, title: &str, size_bytes: u64) -> StreamCandidate {
         provenance: None,
         veto_line: None,
         release_group: None,
+        print: None,
     }
 }
 
@@ -1023,6 +1024,108 @@ fn ranks_500_candidates_v2_under_one_millisecond() {
             );
         }
     }
+}
+
+#[test]
+fn the_print_names_the_release_and_only_claims_what_was_read() {
+    let fire = fire_tv();
+    let room = movie();
+    // From the release name: generic Dolby Vision, no bitrate even when one is offered.
+    let named = score(
+        "Film.2160p.BluRay.REMUX.DV.P7.FEL.HDR10.HEVC.TrueHD.7.1",
+        &fire,
+        &room,
+        &plain(),
+    );
+    let why = Why(named.why);
+    assert!(!why.verified());
+    assert_eq!(
+        why.print(Some(62_000), PrintEvidence::default()).as_deref(),
+        Some("4K · Dolby Vision · TrueHD 7.1 · Remux")
+    );
+    // An SDR 10-bit encode names its bit depth in the dynamic-range slot.
+    let anime = score("[Grp] Show - 01 [1080p HEVC 10bit AAC 2.0].mkv", &fire, &room, &plain());
+    assert_eq!(
+        Why(anime.why).print(None, PrintEvidence::default()).as_deref(),
+        Some("1080p · 10-bit · AAC 2.0")
+    );
+    // Read from the file: the measured profile and bitrate.
+    let verified = Why(named.why | 1);
+    let p8 = PrintEvidence::from_truth(Some(&ContainerTruth {
+        height: 2160,
+        bit_depth: 10,
+        hdr: Some(TruthHdr::DvHdr10),
+        dv_profile: Some(8),
+        audio_codec_mask: 1,
+        ..ContainerTruth::default()
+    }));
+    assert_eq!(
+        verified.print(Some(62_400), p8).as_deref(),
+        Some("4K · Dolby Vision P8 · TrueHD 7.1 · 62 Mbps · Remux")
+    );
+    assert_eq!(
+        verified.print(Some(8_250), p8).as_deref(),
+        Some("4K · Dolby Vision P8 · TrueHD 7.1 · 8.3 Mbps · Remux")
+    );
+    // A partial probe (colour and audio read, no dimensions or DV configuration): the
+    // verified Print never passes the release name's 4K or P7 FEL off as read.
+    let partial = PrintEvidence {
+        height: 0,
+        dv_profile: None,
+        ..p8
+    };
+    assert_eq!(
+        verified.print(Some(62_400), partial).as_deref(),
+        Some("Dolby Vision · TrueHD 7.1 · 62 Mbps · Remux")
+    );
+    assert_eq!(Why(0).print(None, PrintEvidence::default()), None);
+}
+
+#[test]
+fn a_verified_print_never_carries_release_name_range_or_bit_depth() {
+    let fire = fire_tv();
+    let room = movie();
+    let tokens = |print: Option<String>| -> Vec<String> {
+        print.unwrap_or_default().split(" · ").map(str::to_string).collect()
+    };
+    let read = |hdr: Option<TruthHdr>, dv_profile: Option<u8>, bit_depth: u8| {
+        PrintEvidence::from_truth(Some(&ContainerTruth {
+            height: 2160,
+            bit_depth,
+            hdr,
+            dv_profile,
+            audio_codec_mask: 1,
+            ..ContainerTruth::default()
+        }))
+    };
+
+    // (a) The container recorded HDR10; the release name says HDR10+.
+    let plus = Why(score("Film.2160p.WEB-DL.HDR10+.HEVC.DDP5.1", &fire, &room, &plain()).why | 1);
+    let print = tokens(plus.print(None, read(Some(TruthHdr::Hdr10), None, 10)));
+    assert!(print.contains(&"HDR10".to_string()), "{print:?}");
+    assert!(!print.contains(&"HDR10+".to_string()), "{print:?}");
+
+    // (b) A measured P7; the release name says FEL.
+    let fel = Why(score("Film.2160p.BluRay.REMUX.DV.P7.FEL.HEVC.TrueHD.7.1", &fire, &room, &plain()).why | 1);
+    let print = tokens(fel.print(None, read(Some(TruthHdr::DvHdr10), Some(7), 10)));
+    assert!(print.contains(&"Dolby Vision P7".to_string()), "{print:?}");
+    assert!(print.iter().all(|t| !t.contains("FEL") && !t.contains("MEL")), "{print:?}");
+
+    // (c) A partial SDR probe that never read the bit depth; the release name says 10bit.
+    let tagged = Why(score("[Grp] Show - 01 [1080p HEVC 10bit AAC 2.0].mkv", &fire, &room, &plain()).why | 1);
+    let print = tokens(tagged.print(None, read(Some(TruthHdr::Sdr), None, 0)));
+    assert!(!print.contains(&"10-bit".to_string()), "{print:?}");
+    // ...and only a bit depth the container reported earns it (10-bit vs 12-bit exact).
+    let print = tokens(tagged.print(None, read(Some(TruthHdr::Sdr), None, 10)));
+    assert!(print.contains(&"10-bit".to_string()), "{print:?}");
+    let print12 = tokens(tagged.print(None, read(Some(TruthHdr::Sdr), None, 12)));
+    assert!(print12.contains(&"12-bit".to_string()), "{print12:?}");
+    assert!(!print12.contains(&"10-bit".to_string()), "{print12:?}");
+    let print12_unknown = tokens(tagged.print(None, read(None, None, 12)));
+    assert!(print12_unknown.contains(&"12-bit".to_string()), "{print12_unknown:?}");
+    assert!(!print12_unknown.contains(&"10-bit".to_string()), "{print12_unknown:?}");
+    // The resolution is the container's too: its 2160 tier, not the name's 1080p.
+    assert_eq!(print.first().map(String::as_str), Some("4K"));
 }
 
 #[test]

@@ -471,8 +471,12 @@ Every scrim is Mineral Obsidian at varying alpha. There are no black or tinted s
 | Caption scrim, Glass | from `y=700` | peaks at `0x47` (≈28%) |
 | Caption scrim, Cinema | from `y=660` | peaks at `0x6B` (≈42%) |
 | TV fallback OSD | `640–1080px` | `0 → 0.92` |
+| House Lights veil (paused, 25 s idle) | full screen, plus `0–1100px` horizontal | flat `0.82`, plus `0.55 → 0` left |
+| Credit Dark (behind exact-credits Up Next) | full screen, plus `600–1080px` | flat `0.30`, plus `0 → 0.40` bottom |
 
-The playback OSD center stays at **alpha 0**: nothing touches the picture.
+The playback OSD center stays at **alpha 0**: nothing touches the picture. The two exceptions
+are House Lights and Credit Dark. Each dims the picture only when nobody is watching it move:
+the film has been paused for 25 s, or the credits are rolling behind Up Next.
 
 ### 5.4 Focus framing
 
@@ -517,18 +521,26 @@ attention.
 | Caption settle | 180ms, accelerate | 〃 |
 | Caption scrim | 220ms in, holds 1.5s, 400ms out. Hidden fade 140ms | 〃 |
 | Web press / glide | `120ms` / `280ms`, `cubic-bezier(0.22, 1, 0.36, 1)` | `styles.css` |
+| House Lights | Veil **1.2s** in, **180ms** out. Text waits 400ms, then 800ms in. Chrome 200ms. Any press lifts it; Left / Right / FF / RW also seek on that same press | `house_veil`, `house_text`, `house_chrome` (`motion.Fade`) |
+| House Lights drift | Text block wanders ±12px × ±8px over 180s × 127s (≤0.4px/s), whole pixels | `house_drift_secs` |
+| Credit Dark | Waits 240ms behind Up Next, then 700ms in. **160ms** out on dismiss, suppression, seek-out or OSD wake. Snaps off on item change | `credit_dark` |
+| The Print (Source Picker) | 700ms dwell, then 220ms in, 100ms out. Slot reserved, so nothing jumps | `print_fade` |
 
 **Reduced motion is a first-class mode, not a degraded one.** It's a TV Settings row ("Reduced
 motion") and a phone OS preference:
 
 - **TV engine:** springs and tweens snap instantly, and any value fade is capped at an **80ms**
   crossfade. The layout is identical, so nothing is lost.
+- **House Lights drift is exempt.** Its fades drop to 80ms, but the drift keeps running. It is
+  OLED burn-in protection, not animation: at most 0.4px a second in whole-pixel steps, too slow
+  to read as motion. The Print's 80ms fade-in has no fade-out under reduced motion.
 - **Captions:** lift, settle and scrim changes apply instantly (`settings.reducedMotion`).
 - **Web Remote:** `prefers-reduced-motion` drops all animation, sets transitions to `1ms`, opens
   sheets with an 80ms fade, and removes press-scale transforms.
 
 **Never:** bounce or overshoot on focus, parallax drift, auto-playing decorative loops, or motion
-that delays the user's next D-pad press.
+that delays the user's next D-pad press. (House Lights' sub-perceptual burn-in drift is not
+parallax: it moves one text block on a paused screen, never layers against each other.)
 
 ---
 

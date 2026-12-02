@@ -42,6 +42,7 @@ pub const IconKind = enum(u8) {
     chevron_right = 21,
     remove = 22,
     undo = 23,
+    chapters = 24,
 };
 
 pub const CustomElement = struct {

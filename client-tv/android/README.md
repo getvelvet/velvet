@@ -149,15 +149,17 @@ Keep `brain-identity.pk8` with the Brain data during a move or restore. To delib
 | Back | Sent to the engine (cancels a pending play first) | Forwarded to the engine (cancels a pending `fetch_streams` first) so it closes the source picker, Projectionist Rail or Episode Tray, dismisses the OSD / resumes playback, or emits `stop` when nothing is on screen |
 | Play/Pause | Sent to the engine as `8` | Handled by the shell (forwarded to the engine on the post-episode slate) |
 | Fast forward / Rewind | Ignored | Tap: progressive skip ladder starting at the Seek Step setting; hold: steady scrub by Seek Step |
+| Next / Previous (`MEDIA_NEXT`/`MEDIA_PREVIOUS`, `MEDIA_SKIP_FORWARD`/`MEDIA_SKIP_BACKWARD`) | Unchanged | First press goes to the engine as `10` / `11` (chapter hop; nothing on a file without chapters); repeats are swallowed |
 | `INFO`, `Y`, `T` | Trailer (`9`) | Sent to the engine |
 
 Playback overlays share one exclusive D-pad focus machine:
 
 | Playback state | Key behavior |
 | --- | --- |
+| House Lights (paused 25 s with no input) | OK or Play/Pause resumes on the scrub bar; Back lifts to the paused OSD; Left/Right and FF/RW lift and seek on the same press, so a hold scans as always; Up/Down and media keys only lift, and their repeats are swallowed until release |
 | Bare video | Left/Right tap-skip (or hold-scrub); OK pauses/wakes OSD; Down wakes Tier 1 OSD on the scrub bar; Up opens the Projectionist Rail (`Subtitles`); Back stops playback |
 | Tier 1 OSD (scrub bar) | Left/Right tap-skip or hold-scrub; OK toggles pause; Down moves to the pill row; Up or Back dismisses OSD |
-| Tier 1 OSD (pills: `Pause/Resume · Subtitles · Audio · Sources · Stop`) | Left/Right move across pills; OK activates the focused pill; Up returns to scrub bar; Down opens the Episode Tray on series/anime |
+| Tier 1 OSD (pills: `Pause/Resume · Subtitles · Audio · [Chapters] · Sources · Stop`; `Chapters` only on chaptered files, opening the rail's chapter list) | Left/Right move across pills; OK activates the focused pill; Up returns to scrub bar; Down opens the Episode Tray on series/anime |
 | Projectionist Rail (Subtitles / Audio / Style) | Up/Down move rows; Left/Right switch between Subtitles, Audio and Style (Left on Subtitles closes the rail); OK selects track, cycles style values, or searches OpenSubtitles; FF/REW or Back closes the rail |
 | Episode Tray (series/anime) | Up/Down switch between season chips and episode cards; Left/Right browse; OK plays an episode; Menu/hold-OK opens its Source Picker; FF/REW or Back closes the tray |
 | Up Next card (end credits) | OK plays the next episode immediately; Down wakes Tier 1 OSD on the scrub bar (cancels countdown); Up opens the Projectionist Rail (cancels countdown); Back cancels and dismisses for the rest of this episode |
@@ -176,7 +178,7 @@ This is what the shell does at the JNI boundary. The C signatures alone don't pi
 
 `VelvetNativeBridge` is a Kotlin `object` without `@JvmStatic`, so each export is `Java_dev_bread_velvet_VelvetNativeBridge_<name>(JNIEnv*, jobject, ...)`.
 
-There are 26, and `scripts/check-contracts.py` checks `VelvetNativeBridge.kt`, `jni.zig`, and the compiled Android `.so` libraries against one another.
+There are 30, and `scripts/check-contracts.py` checks `VelvetNativeBridge.kt`, `jni.zig`, and the compiled Android `.so` libraries against one another.
 
 | Method | JNI signature |
 | --- | --- |
@@ -190,7 +192,8 @@ There are 26, and `scripts/check-contracts.py` checks `VelvetNativeBridge.kt`, `
 | `nativeRemoteSkipSegment` (optional; phone-remote Skip Intro/Recap or undo by `playbackId`/`offerId`, `1` handled / `0` rejected) | `(Ljava/lang/String;Ljava/lang/String;)I` |
 | `nativeSetHomeJson`, `nativeSetStreamsJson` | `(Ljava/lang/String;)V` |
 | `nativeSetDiscoveryJson`, `nativeSetSeriesJson`, `nativeSetPairingJson` | `(Ljava/lang/String;)V` |
-| `nativeSetPlaybackQueueJson`, `nativeSetPlaybackTracksJson` | `(Ljava/lang/String;)V` |
+| `nativeSetPlaybackQueueJson`, `nativeSetPlaybackTracksJson`, `nativeSetPlaybackInfoJson` | `(Ljava/lang/String;)V` |
+| `nativeSetResumePromptJson`, `nativeSetHistoryActionJson` | `(Ljava/lang/String;)V` |
 | `nativeSetFeedJson` | `(Ljava/lang/String;Z)V` |
 | `nativeSetPlaybackState` | `(ZZFFLjava/lang/String;Ljava/lang/String;)V` |
 | `nativeSetSubtitleSettings` | `(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V` |
@@ -256,7 +259,7 @@ All three calls get the brain's response unchanged.
 
 | Situation | `playing` | `badge` |
 | --- | --- | --- |
-| Feature playing or paused | `true` (`paused` says which) | Stream badge, or a track name for 3 s after cycling |
+| Feature playing or paused | `true` (`paused` says which) | Stream badge while playing. Paused, the candidate's print (`4K · Dolby Vision P8 · …`) when known. A track name for 3 s after cycling |
 | Trailer loading | `false` | `""` |
 | Trailer's first frame is on screen | `false` | `"TRAILER"` |
 | Idle | `false` | `""` |
@@ -281,7 +284,7 @@ The required set works as specified, with these details:
 - `set_trailer_muted` takes a required `muted` boolean. It also applies to a trailer that's still loading, if it arrives after that `play_trailer`.
 - Trailers are ignored while a feature is playing. While one is starting, or the activity is paused, they're refused with `"TRAILER_STOPPED"`.
 - For `play_stream`, the shell shows its own badge when it knows the candidate (it adds optical compatibility) and uses your `badge` otherwise.
-- Optional extras: `fetch_pairing`, `load_art` (`key`), `playback_play`, `select_subtitle` (`id`), `select_audio` (`id`), `fetch_external_subtitles`, `play_next_episode` (`media_id`, `season`, `episode`, `mark_current_watched`), `load_playback_season` (`media_id`, `season`), `playback_overlay_state` (`tray_open`, `up_next_visible`, `post_episode_active`), `set_playback_settings` (`auto_play_next`, `volume_leveling`), `set_subtitle_settings`, `set_nav_sound` (`sound`), `caption_safe_rect`, `stop` and `exit`. Back is always forwarded while browsing, so send `exit` from the root screen if Back should leave the app.
+- Optional extras: `fetch_pairing`, `load_art` (`key`), `playback_play`, `select_subtitle` (`id`), `select_audio` (`id`), `fetch_external_subtitles`, `play_next_episode` (`media_id`, `season`, `episode`, `mark_current_watched`), `load_playback_season` (`media_id`, `season`), `playback_overlay_state` (`tray_open`, `up_next_visible`, `post_episode_active`), `set_playback_settings` (`auto_play_next`, `volume_leveling`), `set_subtitle_settings`, `set_nav_sound` (`sound`), `caption_safe_rect`, `subtitle_timing` (`original`: re-attach the active online subtitle with or without its Cue-Clock `?sync=` lease), `stop` and `exit`. Back is always forwarded while browsing, so send `exit` from the root screen if Back should leave the app.
 
 During playback the shell forwards Back to the engine (cancelling a loading `fetch_streams` first) so the engine can close the source picker, dismiss the OSD and resume if paused (`playback_play`), or emit `stop` when nothing is on screen. The picker stays yours after a failed lookup, so Back closes it without dismissing the OSD underneath or stopping playback.
 
@@ -305,7 +308,9 @@ The tests cover the wire format, input handling and the standalone boot path. Th
 - layering of the video and engine surfaces, and subtitles above them
 - audio and subtitle track cycling on real multi-track files, plus online subtitle sidecars attached mid-playback without losing position or audio track
 - VobSub bitmap subtitle positioning and 5-second cue timing on real DVD/MKV rips
-- MKV-chapter credits detection that drives Up Next
+- MKV-chapter credits detection that drives Up Next and Credit Dark
+- media Next/Previous keys on each remote (and over CEC), and the seamless binge handoff into the same ExoPlayer on 4K HDR episodes
+- House Lights on an OLED panel; a discrete `MEDIA_PAUSE` on an already paused film never reaches the engine, so the plate stays lit until another key (Play/Pause works)
 - remote key codes and long-press feel, cold boot time and memory use
 
 Playback → Match frame rate is off by default. During full playback, Velvet requests a same-resolution mode using the decoded video format’s frame rate and restores the previous preference on exit. It uses Android’s window display-mode API on Fire OS 7 and newer Android TV releases. Available modes depend on the display and HDMI chain. The picture may briefly go dark during HDMI resync. Velvet disables Media3’s automatic surface refresh-rate votes so previews and opt-out playback keep the normal display mode.

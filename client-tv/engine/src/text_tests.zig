@@ -1,5 +1,6 @@
 const std = @import("std");
 const text = @import("render/text.zig");
+const core_types = @import("core/types.zig");
 
 fn atlas() !*text.TextAtlas {
     return text.TextAtlas.initEx(std.testing.allocator, false);
@@ -608,4 +609,19 @@ test "browse footer names where Back steps out to at every tier" {
     try std.testing.expectEqual(core.types.FocusZone.content_grid, app.focus_zone);
     try std.testing.expect(hasPair(hintTexts(ui.layout(&app), &buf), "Back", "Tabs"));
     while (app.popCommand()) |c| alloc.free(c);
+}
+
+test "chapter-title atlas check matches the baked glyph set exactly" {
+    // types.atlasHasCodepoint decides generic chapter titles in core (which cannot import the
+    // renderer); it must agree with the real atlas or a named title could render as '?'.
+    var cp: u21 = 0;
+    while (cp < 0x2200) : (cp += 1) {
+        const baked = text.glyphIndexForCodepoint(cp) != null;
+        if (core_types.atlasHasCodepoint(cp) != baked) {
+            std.debug.print("atlas parity mismatch at U+{X:0>4}\n", .{cp});
+            return error.AtlasParityMismatch;
+        }
+    }
+    // The sub-sync escape row relies on U+2019 being baked.
+    try std.testing.expect(text.glyphIndexForCodepoint(0x2019) != null);
 }

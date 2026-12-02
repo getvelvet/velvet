@@ -2,6 +2,7 @@ package dev.bread.velvet
 
 import android.content.Intent
 import android.os.Looper
+import android.view.KeyEvent
 import android.view.ViewGroup
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -17,6 +18,7 @@ import org.json.JSONObject
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -124,6 +126,12 @@ class ShellSeamTest {
             trailerStops++
         }
 
+        val playbackInfos = CopyOnWriteArrayList<JSONObject>()
+
+        override fun setPlaybackInfoJson(json: String) {
+            playbackInfos += JSONObject(json)
+        }
+
         override fun uploadTexture(key: String, art: DecodedArt, priority: Boolean) = emptyList<String>()
     }
 
@@ -145,6 +153,9 @@ class ShellSeamTest {
     @Volatile private var homeReply: () -> MockResponse = { json(HOME) }
     @Volatile private var series7Reply: () -> MockResponse = { json(SERIES) }
     @Volatile private var seasonTwoReply: () -> MockResponse = { json(SEASON_TWO) }
+    /** The playing show's queue data: empty (no known next episode) unless a test opts in. */
+    @Volatile private var series1Reply: () -> MockResponse = { json("{}") }
+    @Volatile private var series1SeasonThreeReply: () -> MockResponse = { json("{}") }
     @Volatile private var progressReply: () -> MockResponse = { json("{}") }
     @Volatile private var historyRemoveReply: (String) -> MockResponse = { body ->
         val mediaId = JSONObject(body).optString("media_id", "")
@@ -196,6 +207,8 @@ class ShellSeamTest {
                     path == "/api/v1/media/series:7" -> json(
                         """{"id":"series:7","kind":"series","title":"The Show","ids":{"tmdb":7}}""",
                     )
+                    path == "/api/v1/series/1" -> series1Reply()
+                    path == "/api/v1/series/1/season/3" -> series1SeasonThreeReply()
                     path == "/api/v1/series/7" -> series7Reply()
                     path == "/api/v1/series/7/season/2" -> seasonTwoReply()
                     path.startsWith("/api/v1/series/") && path.endsWith("/segments") -> segmentsReply()
@@ -1278,6 +1291,214 @@ class ShellSeamTest {
         assertEquals(8, playback.session?.context?.episode)
     }
 
+    private val playerListener: Player.Listener
+        get() = VelvetPlaybackController::class.java.getDeclaredField("playerListener").run {
+            isAccessible = true
+            get(playback) as Player.Listener
+        }
+
+    private val exoPlayer: androidx.media3.exoplayer.ExoPlayer
+        get() = VelvetPlaybackController::class.java.getDeclaredField("player").run {
+            isAccessible = true
+            get(playback) as androidx.media3.exoplayer.ExoPlayer
+        }
+
+    /** The playback id the engine stamps on a Play Next / countdown binge (Android's own). */
+    private val playingId: String
+        get() = MainActivity::class.java.getDeclaredField("playbackSessionId").run {
+            isAccessible = true
+            get(activity) as String
+        }
+
+    private fun bingeNext(episode: Int, playbackId: String = playingId) =
+        """{"cmd":"play_next_episode","media_id":"series:1","season":3,"episode":$episode,"mark_current_watched":true,""" +
+            """"binge":true,"playback_id":"$playbackId"}"""
+
+    /** Gives series:1 a queue that knows S3E6 follows the playing S3E5. */
+    private fun knownSuccessor() {
+        series1Reply = { json(SERIES_ONE) }
+        series1SeasonThreeReply = { json(SERIES_ONE_SEASON_THREE) }
+    }
+
+    private fun awaitKnownSuccessor() = await("queue knows episode six is next") {
+        engine.playbackQueues.lastOrNull()?.optJSONObject("next_episode")?.optInt("episode") == 6
+    }
+
+    private fun watchedReports() = requests.count {
+        it.first == "POST /api/v1/progress" && JSONObject(it.second).optBoolean("watched")
+    }
+
+    @Test
+    fun playNextWhileTheEpisodePlaysAdoptsTheSuccessorIntoTheSamePlayer() {
+        knownSuccessor()
+        playEpisode()
+        awaitKnownSuccessor()
+        val player = exoPlayer
+        val outgoingItem = player.currentMediaItem!!.mediaId
+        engine.playbackStates.clear()
+        engine.playbackInfos.clear()
+        resolveReply = ::playableResolve
+
+        assertTrue(playingId.isNotEmpty())
+        command(bingeNext(6))
+        await("episode six adopted") { playback.session?.context?.episode == 6 }
+
+        assertEquals(1, playback.adoptedItems)
+        assertTrue("same ExoPlayer instance", player === exoPlayer)
+        assertEquals("predecessor pruned by id", 1, player.mediaItemCount)
+        assertTrue(player.currentMediaItem!!.mediaId != outgoingItem)
+        assertEquals(VelvetPlaybackController.Mode.MEDIA, playback.mode)
+        assertTrue("the engine never left playback", engine.playbackStates.none { !it.playing })
+        // Item boundary: the engine forgot the previous episode's chapters and Print.
+        assertTrue(engine.playbackInfos.first().getJSONArray("chapters").length() == 0)
+    }
+
+    @Test
+    fun anEpisodeTrayPickWhileTheEpisodePlaysStartsFresh() {
+        playEpisode()
+        resolveReply = ::playableResolve
+        // No binge origin: a tray pick (even of the very next episode) is never adopted.
+        command("""{"cmd":"play_next_episode","media_id":"series:1","season":3,"episode":6,"mark_current_watched":false}""")
+        await("picked episode starts") { playback.session?.context?.episode == 6 }
+        assertEquals(0, playback.adoptedItems)
+        assertEquals(1, exoPlayer.mediaItemCount)
+    }
+
+    @Test
+    fun aStaleBingeIsDroppedWithoutMarkingOrRestartingWhatPlays() {
+        knownSuccessor()
+        playEpisode()
+        awaitKnownSuccessor()
+        val playing = playback.session
+        resolveReply = ::playableResolve
+        // A queued duplicate Play Next from an item that is no longer the live one (or one with
+        // no playback id at all) is dropped: no resolve, no watch mark, no restart.
+        command(bingeNext(6, playbackId = "stale-playback"))
+        command("""{"cmd":"play_next_episode","media_id":"series:1","season":3,"episode":6,"mark_current_watched":true,"binge":true}""")
+        settle()
+        assertTrue("same session", playback.session === playing)
+        assertEquals(5, playback.session?.context?.episode)
+        assertEquals(0, resolveBodies().size)
+        assertEquals(0, watchedReports())
+        assertEquals(0, playback.adoptedItems)
+    }
+
+    @Test
+    fun aQueuedBingeAfterStopDoesNotRestartFromIdle() {
+        knownSuccessor()
+        playEpisode()
+        awaitKnownSuccessor()
+        val stoppedId = playingId
+        resolveReply = ::playableResolve
+        command("""{"cmd":"stop"}""")
+        settle()
+        assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+
+        // A binge queued before Stop arrives after Stop: playbackSessionId was cleared, so drop it.
+        command(bingeNext(6, playbackId = stoppedId))
+        settle()
+        assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+        assertEquals(0, resolveBodies().size)
+        assertEquals(0, watchedReports())
+    }
+
+    @Test
+    fun aBingeWithNoKnownSuccessorStartsFresh() {
+        // series:1 here has no queue data: the next episode is unknown, so never "a match".
+        playEpisode()
+        resolveReply = ::playableResolve
+        command(bingeNext(6))
+        await("episode six starts") { playback.session?.context?.episode == 6 }
+        assertEquals(0, playback.adoptedItems)
+        assertEquals(1, exoPlayer.mediaItemCount)
+    }
+
+    @Test
+    fun playNextAfterEofStartsAFreshItem() {
+        playEpisode()
+        val pressedOn = playingId
+        playerListener.onPlaybackStateChanged(Player.STATE_ENDED)
+        settle()
+        assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+        resolveReply = ::playableResolve
+
+        command(bingeNext(6, playbackId = pressedOn))
+        await("episode six starts") { playback.session?.context?.episode == 6 }
+        assertEquals(0, playback.adoptedItems)
+        assertEquals(1, exoPlayer.mediaItemCount)
+    }
+
+    @Test
+    fun eofWhileTheNextEpisodeResolvesFallsBackToAFreshStart() {
+        playEpisode()
+        val release = CountDownLatch(1)
+        resolveReply = {
+            release.await(5, TimeUnit.SECONDS)
+            playableResolve()
+        }
+        try {
+            command(bingeNext(6))
+            await("advance resolve") { resolveBodies().size == 1 }
+            playerListener.onPlaybackStateChanged(Player.STATE_ENDED)
+            settle()
+            assertEquals(VelvetPlaybackController.Mode.IDLE, playback.mode)
+        } finally {
+            release.countDown()
+        }
+        await("episode six starts") { playback.session?.context?.episode == 6 }
+        assertEquals(0, playback.adoptedItems)
+        assertEquals(VelvetPlaybackController.Mode.MEDIA, playback.mode)
+        assertEquals(1, exoPlayer.mediaItemCount)
+    }
+
+    @Test
+    fun thePrintReachesPlaybackInfoAndTheOsdBadge() {
+        val print = "4K · Dolby Vision P8 · TrueHD 7.1 · 62 Mbps · Remux"
+        resolveReply = {
+            json(
+                """{"auto_play":{"id":"p1","direct_url":"${server.url("/movie.mp4")}","print":"$print","why":3},
+                    "candidates":[]}""",
+            )
+        }
+        command("""{"cmd":"play_media","media_id":"movie:9001","resume_confirmed":true}""")
+        await("movie playing") { engine.playback?.playing == true }
+        assertTrue(engine.playbackInfos.first().isNull("print"))
+        val info = engine.playbackInfos.last()
+        assertEquals(print, info.getString("print"))
+        assertTrue(info.getBoolean("print_verified"))
+        assertEquals(0, info.getJSONArray("chapters").length())
+        // Playing keeps the route badge (what reaches the room); only the paused OSD carries the Print.
+        assertNotEquals(print, engine.playback?.badge)
+
+        activity.onRemoteCommand(RemoteCommand.Control(PlaybackAction.PAUSE, null))
+        await("paused with the Print") { engine.playback?.paused == true && engine.playback?.badge == print }
+
+        command("""{"cmd":"stop"}""")
+        settle()
+        assertTrue(engine.playbackInfos.last().isNull("print"))
+    }
+
+    @Test
+    fun mediaNextAndPreviousAreOneEngineHopPerPressDuringPlayback() {
+        fun key(action: Int, code: Int, repeat: Int = 0) =
+            activity.dispatchKeyEvent(KeyEvent(0L, 0L, action, code, repeat))
+        playEpisode()
+        engine.dpads.clear()
+        assertTrue(key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_NEXT))
+        assertTrue(key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_NEXT, repeat = 1))
+        assertTrue(key(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_NEXT))
+        assertTrue(key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD))
+        assertTrue(key(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD))
+        assertEquals(listOf(DpadAction.MEDIA_NEXT, DpadAction.MEDIA_PREV), engine.dpads.toList())
+
+        command("""{"cmd":"stop"}""")
+        settle()
+        engine.dpads.clear()
+        key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_NEXT)
+        key(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_NEXT)
+        assertTrue("outside playback the key is not routed to the engine", engine.dpads.isEmpty())
+    }
+
     @Test
     fun cueTimingOutWhileItsPlayResolvesBringsTheNoticeBack() {
         val release = CountDownLatch(1)
@@ -1978,5 +2199,10 @@ class ShellSeamTest {
           "seasons":[],"active_season":1,"episodes":[{"season":1,"episode":1,"title":"Pilot"}],"next_up":null}"""
         const val SEASON_TWO = """{"media_id":"series:7","tmdb_id":7,"season":2,"name":"Season 2",
           "episodes":[{"season":2,"episode":1,"title":"Second Season Opener"}]}"""
+        const val SERIES_ONE = """{"item":{"id":"series:1","ids":{"tmdb":1},"kind":"series","title":"Playing Show"},
+          "seasons":[{"season_number":3,"name":"Season 3","episode_count":8}],"active_season":3,"episodes":[],"next_up":null}"""
+        const val SERIES_ONE_SEASON_THREE = """{"media_id":"series:1","tmdb_id":1,"season":3,"name":"Season 3",
+          "episodes":[{"season":3,"episode":5,"title":"Five","air_date":"2020-01-01"},
+            {"season":3,"episode":6,"title":"Six","air_date":"2020-01-08"}]}"""
     }
 }

@@ -43,6 +43,7 @@ fn candidate(
         provenance: None,
         veto_line: None,
         release_group: None,
+        print: None,
     }
 }
 

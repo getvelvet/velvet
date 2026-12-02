@@ -248,6 +248,19 @@ class PerformanceOptimizationTest {
 /** Pure-JVM render-policy, playback buffer, and payload non-mutation tests (no Robolectric). */
 class EngineRenderPolicyTest {
     @Test
+    fun slowTickStatusKeepsWallTimeWithoutFullRateFrames() {
+        val lowRate = EngineRenderPolicy.STATUS_LOW_RATE
+        assertTrue(EngineRenderPolicy.wantsLowRateFrames(lowRate))
+        assertFalse(EngineRenderPolicy.wantsLowRateFrames(EngineRenderPolicy.LEGACY_STATUS))
+        // A slow-tick status alone never asks for the next full-rate frame.
+        assertFalse(EngineRenderPolicy.shouldRequestNextFrame(lowRate, false, false))
+        // The real elapsed time (up to 1 s) reaches the engine at any rate: it clamps its own
+        // animation steps, and its countdowns keep wall time through a hitch.
+        assertEquals(1.0f, EngineRenderPolicy.MAX_FRAME_DELTA_SECS)
+        assertTrue(EngineRenderPolicy.LOW_RATE_FRAME_MS in 200L..500L)
+    }
+
+    @Test
     fun engineRenderPolicyStopsRendersWhenIdleOrTransparentIdle() {
         assertTrue(EngineRenderPolicy.shouldPollCommands(EngineRenderPolicy.LEGACY_STATUS))
         assertFalse(EngineRenderPolicy.isTransparentIdle(EngineRenderPolicy.LEGACY_STATUS))

@@ -22,8 +22,10 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
+import androidx.media3.exoplayer.source.SinglePeriodTimeline
 import androidx.media3.ui.AspectRatioFrameLayout
 import android.net.Uri
+import android.os.SystemClock
 import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -443,6 +445,36 @@ class VolumeLevelingControllerTest {
         assertEquals("loaded", playback.controller.currentTrackCatalog().externalStatus)
     }
 
+    @Test
+    fun aFirstFrameCountsOnlyForItsOwnItemAndOnlyAfterItBegan() {
+        val playback = PlaybackFixture()
+        playback.load("outgoing")
+        val outgoingId = playback.item!!.mediaId
+        playback.load("successor")
+        val successorId = playback.item!!.mediaId
+        assertTrue(outgoingId != successorId)
+        val startedAt = SystemClock.elapsedRealtime()
+        fun frameOf(mediaId: String?): AnalyticsListener.EventTime {
+            val timeline = mediaId?.let {
+                SinglePeriodTimeline(C.TIME_UNSET, false, false, false, null, MediaItem.Builder().setMediaId(it).build())
+            } ?: Timeline.EMPTY
+            return AnalyticsListener.EventTime(0L, timeline, 0, null, 0L, timeline, 0, null, 0L, 0L)
+        }
+
+        // The outgoing episode's frame, delivered after the player already reports the successor.
+        playback.analytics.onRenderedFirstFrame(frameOf(outgoingId), Any(), startedAt + 5)
+        assertFalse(playback.videoVisible)
+        // A period no longer in the timeline (pruned predecessor).
+        playback.analytics.onRenderedFirstFrame(frameOf(null), Any(), startedAt + 5)
+        assertFalse(playback.videoVisible)
+        // The successor's own item, but stamped before it began (queued across the switch).
+        playback.analytics.onRenderedFirstFrame(frameOf(successorId), Any(), startedAt - 1)
+        assertFalse(playback.videoVisible)
+        // Its own frame, after it began.
+        playback.analytics.onRenderedFirstFrame(frameOf(successorId), Any(), startedAt)
+        assertTrue(playback.videoVisible)
+    }
+
     private fun externalTrack(id: String, lang: String, name: String) = TrackCatalog.ExternalTrack(
         id = id,
         provider = "OpenSubtitles",
@@ -486,6 +518,7 @@ class VolumeLevelingControllerTest {
                 "getCurrentPosition" -> positionMs
                 "getCurrentTracks" -> tracks
                 "getDuration" -> C.TIME_UNSET
+                "getPlaybackState" -> Player.STATE_BUFFERING
                 "getPlayWhenReady" -> playWhenReady
                 "getTrackSelectionParameters" -> parameters
                 "getRendererCount" -> 2
@@ -564,6 +597,8 @@ class VolumeLevelingControllerTest {
             )
             callbacks.onTracksChanged(tracks)
         }
+
+        val videoVisible: Boolean get() = field("videoVisible").getBoolean(controller)
 
         private fun field(name: String) =
             VelvetPlaybackController::class.java.getDeclaredField(name).apply { isAccessible = true }

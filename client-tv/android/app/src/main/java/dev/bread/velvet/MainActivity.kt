@@ -259,6 +259,53 @@ class MainActivity :
     private var playbackStartElapsedMs = 0L
     private var playbackOutcomeReported = false
 
+    /**
+     * A Play Next press or countdown expiry captured at commit time (Sol B1/B4), scoped to the
+     * outgoing session, its playback id and the play generation. Consumed by [startPlayback] to
+     * adopt the successor into the same player; anything stale falls back to a fresh start.
+     */
+    private class BingeCommit(
+        val generation: Int,
+        val outgoing: VelvetPlaybackController.Session,
+        val playbackId: String,
+        /** True for the context of the successor this commit was pressed for, and nothing else. */
+        val targets: (PlayContext) -> Boolean,
+    )
+    private var bingeCommit: BingeCommit? = null
+
+    /** Playback info (contract §1): chapters of the playing item, for movies and episodes. */
+    private var playbackInfoChapters: List<PlaybackInfoPayloads.Chapter> = emptyList()
+
+    /** Bumped at every start, stop and item change; orphans an in-flight movie chapter probe. */
+    @Volatile private var playbackInfoGeneration = 0
+    private var playbackInfoActive = false
+
+    /** Files (see [SubtitleSync.fileKey]) whose viewer chose original subtitle timing, this app session. */
+    private val originalTimingFiles = HashSet<String>()
+
+    /** Cue-Clock statuses by sync id for the current item. Ids are capabilities: never logged. */
+    private val subtitleSyncStatus = HashMap<String, SubtitleSync.Status>()
+
+    /** Sync ids whose poll cycle finished (decided, unknown, or out of tries) for this item. */
+    private val subtitleSyncPolled = HashSet<String>()
+    private var syncPollId: String? = null
+    private var syncPollTries = 0
+    private var syncPollGeneration = 0
+    private var syncPollInFlight = false
+    private var syncPollExpedite = false
+    private val syncPollTask = Runnable { runSubtitleSyncPoll() }
+
+    /** Catalog id whose re-attach (timing switch) is still landing; see [pushPlaybackTracks]. */
+    private var timingSwitchHoldId: String? = null
+    private var timingSwitchHoldUntil = 0L
+    private val timingSwitchHoldTimeout = Runnable {
+        if (timingSwitchHoldId == null) return@Runnable
+        releaseTimingSwitchHold()
+        if (playback.mode == VelvetPlaybackController.Mode.MEDIA && !playback.isHoldingMediaForFallback) {
+            pushPlaybackTracks(playback.currentTrackCatalog())
+        }
+    }
+
     /** Last [PlaybackSeriesQueue.segmentPhase] and [PlaybackSeriesQueue.segVersion] pushed to the engine. */
     private var lastSegmentPhase = -1
     private var lastSegmentVersion = -1
@@ -1294,6 +1341,22 @@ class MainActivity :
         val key = RemoteKey.fromKeyCode(event.keyCode) ?: return super.dispatchKeyEvent(event)
         val down = event.action == KeyEvent.ACTION_DOWN
         val firstDown = down && event.repeatCount == 0
+        if (key == RemoteKey.NEXT || key == RemoteKey.PREVIOUS) {
+            val route = MediaKeyRouting.route(
+                inMediaPlayback = playback.mode == VelvetPlaybackController.Mode.MEDIA,
+                enginePresent = engine != null,
+                down = down,
+                repeatCount = event.repeatCount,
+            )
+            return when (route) {
+                MediaKeyRouting.Route.FORWARD -> {
+                    onInput(if (key == RemoteKey.NEXT) DpadAction.MEDIA_NEXT else DpadAction.MEDIA_PREV)
+                    true
+                }
+                MediaKeyRouting.Route.SWALLOW -> true
+                MediaKeyRouting.Route.PASS_THROUGH -> super.dispatchKeyEvent(event)
+            }
+        }
         when (key) {
             RemoteKey.SELECT -> if (down) select.down(event.repeatCount) else select.up(event.isCanceled)
             // Arrows auto-repeat for fast scrolling; during playback, taps climb progressive skip steps while holds scrub steadily.
@@ -1349,6 +1412,7 @@ class MainActivity :
             } else {
                 fallbackSeek.clearHoldAnchor()
             }
+            RemoteKey.NEXT, RemoteKey.PREVIOUS -> Unit // routed above
         }
         return true
     }
@@ -1490,6 +1554,7 @@ class MainActivity :
     }
 
     private fun stopEverything() {
+        playbackSessionId = ""
         fallbackSeek.reset()
         cancelForStop()
         playback.stop()
@@ -1522,6 +1587,7 @@ class MainActivity :
 
     private fun cancelPendingPlay() {
         playGeneration++
+        bingeCommit = null
         autoPlayFallbacks.clear()
         autoPlayContext = null
         autoFallbackSession = null
@@ -1658,8 +1724,12 @@ class MainActivity :
                 }
             }
             EngineCommand.CycleAudio -> cycleAudio()
-            EngineCommand.CycleSubtitle -> cycleSubtitle()
+            EngineCommand.CycleSubtitle -> {
+                releaseTimingSwitchHold()
+                cycleSubtitle()
+            }
             is EngineCommand.SelectSubtitle -> {
+                releaseTimingSwitchHold()
                 if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
                     playback.selectSubtitle(command.id)
                 }
@@ -1674,6 +1744,7 @@ class MainActivity :
                     fetchExternalSubtitles(autoActivate = false)
                 }
             }
+            is EngineCommand.SubtitleTiming -> setSubtitleTiming(command.original)
             is EngineCommand.Search -> search(command.query)
             EngineCommand.FetchPairing -> brain.fetchPairing {
                 engine?.setPairingJson(EnginePayloads.REQUEST_FAILED)
@@ -1714,13 +1785,21 @@ class MainActivity :
                 ),
             )
             is EngineCommand.LoadPlaybackSeason -> loadPlaybackSeason(command)
-            is EngineCommand.PlayNextEpisode -> advanceToEpisode(
-                command.mediaId,
-                command.season,
-                command.episode,
-                command.markCurrentWatched,
-                startFromBeginning = command.startFromBeginning,
-            )
+            is EngineCommand.PlayNextEpisode -> if (command.binge && (playbackSessionId.isEmpty() || command.playbackId != playbackSessionId)) {
+                // A binge pressed on an item that is no longer the live one (a queued duplicate
+                // after the successor started): acting on it would mark the successor watched
+                // and restart it, so it is dropped outright. Ids are never logged.
+                Log.d(TAG, "Ignoring a stale Play Next for a previous playback")
+            } else {
+                advanceToEpisode(
+                    command.mediaId,
+                    command.season,
+                    command.episode,
+                    command.markCurrentWatched,
+                    startFromBeginning = command.startFromBeginning,
+                    binge = command.binge,
+                )
+            }
             is EngineCommand.PlaybackOverlayState -> handlePlaybackOverlayState(command)
             is EngineCommand.SetNavSound -> {
                 saveNavSound(command.sound)
@@ -1978,7 +2057,7 @@ class MainActivity :
                         val next = queue?.nextEpisode(todayProvider())
                         if (queue != null && next != null) {
                             closeEnginePicker()
-                            advanceToEpisode(queue.seriesId, next.season, next.episode, markCurrentWatched = true)
+                            advanceToEpisode(queue.seriesId, next.season, next.episode, markCurrentWatched = true, binge = true)
                         }
                     }
                 }
@@ -2671,6 +2750,7 @@ class MainActivity :
         fromEngine: Boolean = false,
         markPreviousEpisodeWatched: Boolean? = null,
         seasonIsSpine: Boolean = false,
+        bingeOrigin: Boolean = false,
     ) {
         if (!resumed) {
             cancelPending()
@@ -2700,6 +2780,15 @@ class MainActivity :
         if (markPreviousEpisodeWatched != null) {
             episodeAdvanceTarget = key
             replacingEpisodePlayback = playback.mode == VelvetPlaybackController.Mode.MEDIA
+            // The commit (Play Next / countdown expiry) is the only moment a successor may be
+            // resolved and adopted into the live player; capture what it was scoped to. A tray or
+            // resume pick, or a binge for anything but the queue's own next episode, starts fresh.
+            val outgoing = playback.session
+            if (bingeOrigin && replacingEpisodePlayback && outgoing != null &&
+                !playback.isHoldingMediaForFallback && isQueueSuccessor(mediaId, season, episode)
+            ) {
+                bingeCommit = BingeCommit(generation, outgoing, playbackSessionId) { matchesEpisode(it) }
+            }
             if (markPreviousEpisodeWatched) markPlayingEpisodeWatched(mediaId)
         }
 
@@ -3015,6 +3104,8 @@ class MainActivity :
                 brainPlaybackId = playResponse?.str("playback_id"),
                 infoHash = candidate.str("info_hash"),
                 fileIdx = candidate.intOrNull("file_idx"),
+                print = PlaybackInfoPayloads.cleanPrint(candidate.str("print")),
+                printVerified = PlaybackInfoPayloads.printVerified(candidate.longOrNull("why")),
             ).apply { this.protectedSkipOffsetSecs = protectedSkipOffsetSecs }
             if (!startPlayback(session, startAtSecs, suppressAutoSkip = suppressAutoSkip) && !tryNextAutoFallback(generation)) {
                 finishPendingPlay()
@@ -3075,7 +3166,7 @@ class MainActivity :
         suppressAutoSkip: Boolean = startAtSecs > 0.0,
     ): Boolean {
         val wasPlaying = playback.mode == VelvetPlaybackController.Mode.MEDIA
-        if (!resumed || !playback.playMedia(session, startAtSecs)) return false
+        if (!resumed || !startOrAdopt(session, startAtSecs)) return false
         autoFallbackSession = session.takeIf { playGeneration == autoPlayFallbackGen }
         finishPendingPlay()
         detailNavGeneration++
@@ -3108,6 +3199,11 @@ class MainActivity :
         autoExternalSubsTried = false
         lastPushedTracksJson = ""
         lastTrackCatalog = null
+        resetSubtitleSync()
+        playback.setOriginalSubtitleTiming(subtitleFileKey(session) in originalTimingFiles, reattach = false)
+        // Item boundary: the engine forgets the previous item's chapters and Print first.
+        resetPlaybackInfo()
+        pushPlaybackInfo()
         // The engine ends its own trailer state when it sees a feature playing.
         trailerGeneration++
         trailerRequested = false
@@ -3119,16 +3215,107 @@ class MainActivity :
         if (ctx != null && ctx.season != null && ctx.episode != null) {
             // A resume or mid-stream retry suppresses auto-skip for the resumed segment.
             setupEpisodicPlaybackQueue(ctx, session.url, suppressAutoSkip = suppressAutoSkip)
+            // Chapters promoted from a prefetch skip the probe, so they reach the engine here.
+            playbackQueue?.takeIf { it.chaptersSettled }?.let { setPlaybackInfoChapters(it.streamChaptersSnapshot()) }
             loadEpisodeSegments(session.url, playbackQueue, playbackQueueGeneration)
         } else {
             playbackQueue = null
             playbackQueueGeneration++
             engine?.setPlaybackQueueJson(PlaybackSeriesQueue.INACTIVE_JSON)
+            probeMovieChapters(session.url)
         }
         lastPushedMediaKey = ""
         pushPlaybackTracks(playback.currentTrackCatalog())
         syncPlayback()
         return true
+    }
+
+    /**
+     * Starts [session] in the player: adopted into the live ExoPlayer when a Play Next /
+     * countdown commit is still valid for it (seamless binge), else a fresh start. Either way
+     * [startPlayback] then runs the same item-boundary bookkeeping.
+     */
+    private fun startOrAdopt(session: VelvetPlaybackController.Session, startAtSecs: Double): Boolean {
+        val commit = bingeCommit
+        val blocker = SeamlessBinge.commitBlocker(
+            commitPresent = commit != null,
+            generationMatches = commit?.generation == playGeneration,
+            outgoingStillCurrent = commit != null && playback.session === commit.outgoing,
+            playbackIdMatches = commit != null && commit.playbackId == playbackSessionId,
+            targetMatches = commit != null && session.context?.let(commit.targets) == true,
+        ) ?: playback.adoptionBlocker()
+        val adopted = blocker == null && playback.adoptNext(session, startAtSecs)
+        if (commit != null && !adopted) {
+            Log.i(TAG, "Next episode starts fresh (${blocker?.name ?: "ADOPTION_REFUSED"})")
+        }
+        val started = adopted || playback.playMedia(session, startAtSecs)
+        // A refused URL keeps the commit for the next ranked candidate of the same play.
+        if (started) bingeCommit = null
+        return started
+    }
+
+    /**
+     * Shared MKV chapter probe on the single chapter thread. [stillWanted] is re-checked off the
+     * main thread before and during the requests; [done] runs on the main thread.
+     */
+    private fun runChapterProbe(
+        url: String,
+        stillWanted: () -> Boolean,
+        done: (List<MkvChapterReader.Chapter>) -> Unit,
+    ) {
+        cancelActiveChapterProbe()
+        chapterExecutor.execute {
+            if (isDestroyed || !stillWanted()) return@execute
+            var myCall: okhttp3.Call? = null
+            val chapters = try {
+                runCatching {
+                    MkvChapterReader.fetchChapters(url, chapterHttp) { call ->
+                        myCall = call
+                        if (isDestroyed || !stillWanted()) {
+                            call.cancel()
+                        } else {
+                            activeChapterCall = call
+                        }
+                    }
+                }.getOrDefault(emptyList())
+            } finally {
+                if (myCall != null && activeChapterCall === myCall) activeChapterCall = null
+            }
+            main.post { done(chapters) }
+        }
+    }
+
+    /** Movies (and any non-episodic feature) probe their chapters for playback info only. */
+    private fun probeMovieChapters(url: String) {
+        if (PlaybackUrlGuard.sanitize(url, brainUrl) == null) return
+        val generation = playbackInfoGeneration
+        runChapterProbe(url, stillWanted = { generation == playbackInfoGeneration }) { chapters ->
+            if (isDestroyed || generation != playbackInfoGeneration) return@runChapterProbe
+            setPlaybackInfoChapters(chapters)
+        }
+    }
+
+    private fun setPlaybackInfoChapters(raw: List<MkvChapterReader.Chapter>) {
+        playbackInfoChapters = PlaybackInfoPayloads.chapters(raw)
+        pushPlaybackInfo()
+    }
+
+    /** `{"chapters":[],"print":null,...}` at every start, stop and item change. */
+    private fun resetPlaybackInfo() {
+        playbackInfoGeneration++
+        playbackInfoChapters = emptyList()
+        playbackInfoActive = false
+        engine?.setPlaybackInfoJson(PlaybackInfoPayloads.RESET_JSON)
+    }
+
+    /** The playing item's chapters and Print, once either is known. */
+    private fun pushPlaybackInfo() {
+        val session = playback.session?.takeIf { playback.mode == VelvetPlaybackController.Mode.MEDIA } ?: return
+        if (playbackInfoChapters.isEmpty() && session.print == null) return
+        playbackInfoActive = true
+        engine?.setPlaybackInfoJson(
+            PlaybackInfoPayloads.build(playbackInfoChapters, session.print, session.printVerified),
+        )
     }
 
     /**
@@ -3158,42 +3345,26 @@ class MainActivity :
             pushPlaybackQueueJson(queue)
             return
         }
-        chapterExecutor.execute {
-            if (isDestroyed || generation != playbackQueueGeneration) return@execute
-            var myCall: okhttp3.Call? = null
-            val chapters = try {
-                runCatching {
-                    MkvChapterReader.fetchChapters(url, chapterHttp) { call ->
-                        myCall = call
-                        if (isDestroyed || generation != playbackQueueGeneration) {
-                            call.cancel()
-                        } else {
-                            activeChapterCall = call
-                        }
-                    }
-                }.getOrDefault(emptyList())
-            } finally {
-                if (myCall != null && activeChapterCall === myCall) activeChapterCall = null
-            }
-            main.post {
-                if (isDestroyed || generation != playbackQueueGeneration || playbackQueue !== queue) return@post
-                if (chapters.isEmpty()) queue.markChaptersSettled() else queue.setStreamChapters(chapters)
-                val dur = playback.snapshot().durationSecs
-                if (chapters.isNotEmpty() && dur >= 120.0) {
-                    val start = MkvChapterReader.findCreditsStartSecs(chapters, dur)
-                    if (start != null) {
-                        Log.i(TAG, "MKV credits chapter at ${start.toInt()}s / ${dur.toInt()}s (window=${(dur - start).toInt()}s)")
-                    }
-                    queue.resolvedSegments(dur).forEach {
-                        Log.i(TAG, "Skip segment ${it.kind.wire} ${it.startSecs.toInt()}-${it.endSecs.toInt()}s exact=${it.exact}")
-                    }
+        val infoGeneration = playbackInfoGeneration
+        runChapterProbe(url, stillWanted = { generation == playbackQueueGeneration }) { chapters ->
+            if (isDestroyed || generation != playbackQueueGeneration || playbackQueue !== queue) return@runChapterProbe
+            if (infoGeneration == playbackInfoGeneration) setPlaybackInfoChapters(chapters)
+            if (chapters.isEmpty()) queue.markChaptersSettled() else queue.setStreamChapters(chapters)
+            val dur = playback.snapshot().durationSecs
+            if (chapters.isNotEmpty() && dur >= 120.0) {
+                val start = MkvChapterReader.findCreditsStartSecs(chapters, dur)
+                if (start != null) {
+                    Log.i(TAG, "MKV credits chapter at ${start.toInt()}s / ${dur.toInt()}s (window=${(dur - start).toInt()}s)")
                 }
-                // Submit MKV chapters (even when empty) + actual duration to Brain as soon as
-                // duration is known so AniSkip, the ±15s duration guard, and stinger guard run.
-                maybeSubmitEpisodeTimeline(queue, dur, generation)
-                pushPlaybackQueueJson(queue, dur)
-                sendDeviceStateIfActive()
+                queue.resolvedSegments(dur).forEach {
+                    Log.i(TAG, "Skip segment ${it.kind.wire} ${it.startSecs.toInt()}-${it.endSecs.toInt()}s exact=${it.exact}")
+                }
             }
+            // Submit MKV chapters (even when empty) + actual duration to Brain as soon as
+            // duration is known so AniSkip, the ±15s duration guard, and stinger guard run.
+            maybeSubmitEpisodeTimeline(queue, dur, generation)
+            pushPlaybackQueueJson(queue, dur)
+            sendDeviceStateIfActive()
         }
     }
 
@@ -3625,12 +3796,26 @@ class MainActivity :
         if (skipChanged) sendDeviceStateIfActive()
     }
 
+    /**
+     * Whether [mediaId] S[season]E[episode] is the playing queue's own known next episode.
+     * Seamless adoption is only for that successor (Sol P1): a missing queue or an unknown
+     * next episode never counts as a match, so those start fresh.
+     */
+    private fun isQueueSuccessor(mediaId: String, season: Int?, episode: Int?): Boolean {
+        if (season == null || episode == null) return false
+        val queue = playbackQueue ?: return false
+        val next = queue.nextEpisode(todayProvider()) ?: return false
+        return MediaIds.normalize(queue.seriesId) == MediaIds.normalize(mediaId) &&
+            next.season == season && next.episode == episode
+    }
+
     private fun advanceToEpisode(
         mediaId: String,
         season: Int,
         episode: Int,
         markCurrentWatched: Boolean,
         startFromBeginning: Boolean = true,
+        binge: Boolean = false,
     ) {
         // The slate can re-emit the countdown's advance; a pick of another episode supersedes it.
         if (episodeAdvanceTarget == prepareKey(mediaId, season, episode)) return
@@ -3645,6 +3830,7 @@ class MainActivity :
             fromEngine = true,
             markPreviousEpisodeWatched = markCurrentWatched,
             seasonIsSpine = true,
+            bingeOrigin = binge,
         )
     }
 
@@ -3688,7 +3874,7 @@ class MainActivity :
                 engine?.setPlaybackState(
                     VelvetEngineView.PlaybackState(
                         true, snap.paused, snap.positionSecs.toFloat(),
-                        snap.durationSecs.toFloat(), snap.title, badge,
+                        snap.durationSecs.toFloat(), snap.title, engineBadge(snap, badge),
                     ),
                 )
             }
@@ -3809,12 +3995,168 @@ class MainActivity :
     }
 
     private fun pushPlaybackTracks(catalog: TrackCatalog.BuiltCatalog) {
+        // While a timing switch re-prepares the item, keep the last good tracks on the rail so
+        // the timing row under the focused track does not blink out and back.
+        val heldId = timingSwitchHoldId
+        if (heldId != null) {
+            val landed = catalog.subtitleTracks.any { it.id == heldId && it.selected }
+            if (!landed && SystemClock.elapsedRealtime() < timingSwitchHoldUntil) return
+            releaseTimingSwitchHold()
+        }
         lastTrackCatalog = catalog
-        val json = catalog.toJson()
+        val json = decorateSubtitleTiming(catalog).toJson()
         if (json == lastPushedTracksJson) return
         lastPushedTracksJson = json
         engine?.setPlaybackTracksJson(json)
     }
+
+    /**
+     * Cue-Clock copy and the rail's timing escape for the ACTIVE external subtitle, and the
+     * status poll that feeds them: started when a synced copy becomes active, cancelled when
+     * the active track changes.
+     */
+    private fun decorateSubtitleTiming(catalog: TrackCatalog.BuiltCatalog): TrackCatalog.BuiltCatalog {
+        val active = catalog.subtitleTracks.firstOrNull { it.selected && it.external && !catalog.textDisabled }
+        val syncId = active?.let { playback.externalTrack(it.id) }?.syncId
+        val original = playback.originalSubtitleTiming
+        val status = syncId?.let { subtitleSyncStatus[it] }
+        val wantPoll = syncId != null && !original &&
+            (status == null || status.state == SubtitleSync.State.PENDING) &&
+            syncId !in subtitleSyncPolled
+        if (wantPoll) {
+            if (syncPollId != syncId) startSubtitleSyncPoll(syncId!!)
+        } else if (syncPollId != null) {
+            cancelSubtitleSyncPoll()
+        }
+        return SubtitleSync.decorate(catalog, active?.id, hasLease = syncId != null, status, original)
+    }
+
+    private fun startSubtitleSyncPoll(syncId: String) {
+        cancelSubtitleSyncPoll()
+        syncPollId = syncId
+        syncPollTries = 0
+        main.postDelayed(syncPollTask, SubtitleSync.POLL_INTERVAL_MS)
+    }
+
+    private fun cancelSubtitleSyncPoll() {
+        main.removeCallbacks(syncPollTask)
+        syncPollId = null
+        syncPollTries = 0
+        syncPollInFlight = false
+        syncPollExpedite = false
+        syncPollGeneration++
+    }
+
+    /** Item boundary: statuses and leases belong to the outgoing play. */
+    private fun resetSubtitleSync() {
+        cancelSubtitleSyncPoll()
+        releaseTimingSwitchHold()
+        subtitleSyncStatus.clear()
+        subtitleSyncPolled.clear()
+    }
+
+    private fun releaseTimingSwitchHold() {
+        timingSwitchHoldId = null
+        main.removeCallbacks(timingSwitchHoldTimeout)
+    }
+
+    private fun finishSubtitleSyncPoll(syncId: String) {
+        subtitleSyncPolled += syncId
+        main.removeCallbacks(syncPollTask)
+        syncPollId = null
+        syncPollInFlight = false
+        syncPollExpedite = false
+    }
+
+    /** One `GET /api/v1/subtitles/sync` try: at most [SubtitleSync.MAX_POLLS], stopping on any non-pending answer. */
+    private fun runSubtitleSyncPoll() {
+        val syncId = syncPollId ?: return
+        if (syncPollInFlight || playback.mode != VelvetPlaybackController.Mode.MEDIA) return
+        if (syncPollTries >= SubtitleSync.MAX_POLLS) {
+            finishSubtitleSyncPoll(syncId)
+            return
+        }
+        syncPollTries++
+        syncPollInFlight = true
+        val generation = syncPollGeneration
+        brain.fetchSubtitleSync(syncId) { result ->
+            if (isDestroyed || generation != syncPollGeneration || syncPollId != syncId) return@fetchSubtitleSync
+            syncPollInFlight = false
+            val status = result.getOrNull()?.let(SubtitleSync::parseStatus)
+            val unknownLease = result.exceptionOrNull()?.let(brain::isNotFound) == true
+            if (status != null) subtitleSyncStatus[syncId] = status
+            val decided = status != null && status.state != SubtitleSync.State.PENDING
+            if (decided || unknownLease || syncPollTries >= SubtitleSync.MAX_POLLS) {
+                finishSubtitleSyncPoll(syncId)
+            } else {
+                val delay = if (syncPollExpedite) 0L else SubtitleSync.POLL_INTERVAL_MS
+                syncPollExpedite = false
+                main.postDelayed(syncPollTask, delay)
+            }
+            if (decided) lastTrackCatalog?.let(::pushPlaybackTracks)
+        }
+    }
+
+    /** The synced sidecar just loaded, so its timing decision is frozen: ask now rather than wait out the interval. */
+    override fun onExternalSubtitleLoaded(catalogId: String) {
+        main.post {
+            val loadedSyncId = playback.externalTrack(catalogId)?.syncId
+            val activeSyncId = lastTrackCatalog?.subtitleTracks
+                ?.firstOrNull { it.selected && it.external }
+                ?.let { playback.externalTrack(it.id)?.syncId }
+            if (SubtitleSync.reasksAfterLoad(
+                    loadedSyncId = loadedSyncId,
+                    activeSyncId = activeSyncId,
+                    pollingSyncId = syncPollId,
+                    pollFinished = loadedSyncId != null && loadedSyncId in subtitleSyncPolled,
+                    status = loadedSyncId?.let { subtitleSyncStatus[it] },
+                    original = playback.originalSubtitleTiming,
+                )
+            ) {
+                // The poll ran out before this slow sidecar arrived: one fresh cycle, asked now.
+                val syncId = loadedSyncId!!
+                subtitleSyncPolled -= syncId
+                startSubtitleSyncPoll(syncId)
+                main.removeCallbacks(syncPollTask)
+                main.post(syncPollTask)
+                return@post
+            }
+            val syncId = syncPollId ?: return@post
+            if (loadedSyncId != syncId) return@post
+            if (syncPollInFlight) {
+                syncPollExpedite = true
+            } else {
+                main.removeCallbacks(syncPollTask)
+                main.post(syncPollTask)
+            }
+        }
+    }
+
+    /** `subtitle_timing` from the rail: re-attach the active online subtitle with or without its lease. */
+    private fun setSubtitleTiming(original: Boolean) {
+        val session = playback.session ?: return
+        if (playback.mode != VelvetPlaybackController.Mode.MEDIA || playback.isHoldingMediaForFallback) return
+        val key = subtitleFileKey(session)
+        if (original) originalTimingFiles += key else originalTimingFiles -= key
+        if (original) {
+            cancelSubtitleSyncPoll()
+        } else {
+            // An explicit return to the synced copy may poll its lease again.
+            subtitleSyncPolled.clear()
+        }
+        val activeId = lastTrackCatalog?.subtitleTracks?.firstOrNull { it.selected && it.external }?.id
+        val reattached = playback.setOriginalSubtitleTiming(original)
+        lastTrackCatalog?.let(::pushPlaybackTracks)
+        if (reattached && activeId != null) {
+            timingSwitchHoldId = activeId
+            timingSwitchHoldUntil = SystemClock.elapsedRealtime() + TIMING_SWITCH_HOLD_MS
+            main.removeCallbacks(timingSwitchHoldTimeout)
+            main.postDelayed(timingSwitchHoldTimeout, TIMING_SWITCH_HOLD_MS)
+        }
+    }
+
+    private fun subtitleFileKey(session: VelvetPlaybackController.Session): String =
+        SubtitleSync.fileKey(session.infoHash, session.fileIdx, session.releaseFilename, session.url)
 
     private fun fetchExternalSubtitles(autoActivate: Boolean) {
         val sess = playback.session ?: return
@@ -3830,7 +4172,7 @@ class MainActivity :
             .mapNotNull { TrackCatalog.baseLanguage(it) }
             .ifEmpty { listOf("en") }
             .distinct()
-        val req = context.subtitleSearchRequest(langs, sess.releaseFilename)
+        val req = context.subtitleSearchRequest(langs, sess.releaseFilename, sess.infoHash, sess.fileIdx)
 
         brain.searchSubtitles(req) { result ->
             if (gen != externalSubGeneration || playback.mode != VelvetPlaybackController.Mode.MEDIA) return@searchSubtitles
@@ -3849,6 +4191,8 @@ class MainActivity :
                         url = fullUrl,
                         hearingImpaired = o.optBoolean("hearing_impaired", false),
                         forced = o.optBoolean("forced", false),
+                        syncId = o.str("sync_id")?.takeIf(SubtitleSync::isValidSyncId),
+                        hashMatch = o.optBoolean("hash_match", false),
                     )
                 }
                 if (list.isEmpty()) {
@@ -3934,6 +4278,8 @@ class MainActivity :
         autoExternalSubsTried = false
         lastPushedTracksJson = ""
         lastTrackCatalog = null
+        resetSubtitleSync()
+        resetPlaybackInfo()
         val wasForcedWatched = session === forcedWatchedSession
         forcedWatchedSession = null
         if (ended || (firstFrameRendered && !wasForcedWatched)) {
@@ -4159,6 +4505,9 @@ class MainActivity :
         val overlayNeedsArt = playbackOverlayTrayOpen || playbackOverlayUpNext || playbackOverlayPostEpisode
         artwork.setPaused(media && !overlayNeedsArt)
         val badge = if (media && engine == null && now < trackNoteUntil) trackNote ?: snapshot.badge else snapshot.badge
+        val osdBadge = engineBadge(snapshot, badge)
+        // Stop paths that close no session (a held fallback, an error) still clear the engine's info.
+        if (playbackInfoActive && (!media || snapshot.session == null)) resetPlaybackInfo()
         val osdVisible = media && (
             engineOsdVisible ||
                 snapshot.paused ||
@@ -4167,7 +4516,7 @@ class MainActivity :
                 now - lastInputAt < OSD_MS ||
                 now < trackNoteUntil
             )
-        val mediaMetaKey = "${snapshot.mode}|${snapshot.paused}|${snapshot.title}|$badge|${snapshot.durationSecs.toInt()}|${snapshot.videoVisible}"
+        val mediaMetaKey = "${snapshot.mode}|${snapshot.paused}|${snapshot.title}|$osdBadge|${snapshot.durationSecs.toInt()}|${snapshot.videoVisible}"
 
         var creditsJustEntered = false
         var segmentPhaseChanged = false
@@ -4216,7 +4565,7 @@ class MainActivity :
                 when (snapshot.mode) {
                     VelvetPlaybackController.Mode.MEDIA -> VelvetEngineView.PlaybackState(
                         true, snapshot.paused, snapshot.positionSecs.toFloat(),
-                        snapshot.durationSecs.toFloat(), snapshot.title, badge,
+                        snapshot.durationSecs.toFloat(), snapshot.title, osdBadge,
                     )
                     // Not "playing": the UI stays in browse. The badge appears with the first
                     // frame, which is when the engine can safely turn its hero transparent.
@@ -4276,6 +4625,16 @@ class MainActivity :
         sendDeviceState(snapshot, badge, now)
         scheduleTicker(snapshot.mode, osdVisible)
     }
+
+    /** The engine's playback-state badge: the Print while paused (contract §5), else [badge]. */
+    private fun engineBadge(snapshot: VelvetPlaybackController.Snapshot, badge: String): String =
+        PlaybackInfoPayloads.osdBadge(
+            print = snapshot.session?.print,
+            media = snapshot.mode == VelvetPlaybackController.Mode.MEDIA,
+            paused = snapshot.paused,
+            routeBadge = snapshot.badge,
+            shown = badge,
+        )
 
     private fun scheduleTicker(mode: VelvetPlaybackController.Mode, osdVisible: Boolean) {
         main.removeCallbacks(ticker)
@@ -4393,6 +4752,9 @@ class MainActivity :
         private const val TICK_MS = 250L
         private const val MEDIA_HIDDEN_OSD_TICK_MS = 1_000L
         private const val SEGMENTS_SETTLE_TIMEOUT_MS = 2_500L
+
+        /** Longest the rail keeps its last tracks while a subtitle timing switch re-prepares. */
+        private const val TIMING_SWITCH_HOLD_MS = 3_000L
         private const val TRAILER_TICK_MS = 1_000L
         private const val IDLE_TICK_MS = 10_000L
         private const val OSD_MS = 4_000L

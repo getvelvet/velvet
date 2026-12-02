@@ -28,6 +28,7 @@ object VelvetNativeBridge {
     @Volatile private var seekInputSupported = true
     @Volatile private var resumePromptSupported = true
     @Volatile private var remoteSkipSegmentSupported = true
+    @Volatile private var playbackInfoSupported = true
 
     /** Null when the library loaded; otherwise why the shell is running its fallback canvas. */
     val loadError: String? = try {
@@ -174,6 +175,20 @@ object VelvetNativeBridge {
         }
     }
 
+    /**
+     * Sends playback info (chapters + Print) on the GL thread. A `.so` that predates the export
+     * makes this a no-op instead of failing the whole engine over an optional channel.
+     */
+    fun setPlaybackInfoJson(json: String) {
+        if (!playbackInfoSupported) return
+        try {
+            nativeSetPlaybackInfoJson(json)
+        } catch (_: UnsatisfiedLinkError) {
+            playbackInfoSupported = false
+            Log.d(TAG, "nativeSetPlaybackInfoJson not exported by this lib$LIBRARY.so")
+        }
+    }
+
     /** See [DpadAction.code]. */
     external fun nativeOnDpad(actionCode: Int)
 
@@ -227,6 +242,9 @@ object VelvetNativeBridge {
 
     /** Live playback audio & subtitle tracks + OSD pill labels for the Projectionist Rail. */
     external fun nativeSetPlaybackTracksJson(json: String)
+
+    /** Playing item's chapters + Print (`{"chapters":[...],"print":...,"print_verified":...}`), movies and episodes. */
+    external fun nativeSetPlaybackInfoJson(json: String)
 
     /** Watch history mutation result (remove/restore/external_remove) JSON for the engine. */
     external fun nativeSetHistoryActionJson(json: String)

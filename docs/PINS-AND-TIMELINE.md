@@ -66,6 +66,45 @@ The exact resolver acquires a permit from the Foundation 2 shared debrid budget.
 
 Up Next suppression is a client signal to hide the prompt and disable automatic advance and Credit Dark. Existing Android builds fall back to their current heuristic when the legacy outro hint is absent. TV work can adopt the pin playback ID and source-aware resume, use the verified credits-window handoff, submit actual duration and chapters, render Fore-Edge ticks and honor `suppress_up_next` and non-skip structural markers.
 
+## TV: chapters, hops and seamless binge (Wave 2A)
+
+**Playback info.** Android sends `nativeSetPlaybackInfoJson` with `{"chapters":[{"start":312.5,"title":"…"}],"print":…,"print_verified":…}`. It resets the payload at every start, stop and item change, then resends it when the MKV chapter reader finishes or the playing candidate's print is known. Chapters now come from the file for movies as well as episodes. They are ascending, deduped within 0.5 s, at most 128, and exclude hidden or disabled entries. The engine drops the payload when it leaves playback. An empty list means no chapters, and the engine then draws no chapter chrome anywhere.
+
+**Chapter Snap only adds; seeking is unchanged.** BREAD's two guardrails are absolute:
+
+- **Smooth scanning:** "Holding Left / Right MUST still allow smooth continuous scanning!" The hold-scrub path is untouched.
+- **Fixed increments:** "When there are no chapters, everything MUST preserve the exact existing fixed time increments!" The tap ladder (`SeekStep.tapRungs`) and all seek math are untouched, with or without chapters.
+
+Engine tests drive the same tap and hold sequences on a chaptered and a chapterless file and assert identical seek targets. What chapters add:
+
+- **Chapter pill:** names the chapter under the scrub thumb, or under the pending target during a tap ladder.
+- **Ticks:** drawn on the scrub bar when there are 16 or fewer chapters. Playback-info chapters win over the episodic queue's ticks.
+- **Chapters control:** an OSD control, `Chapters 7 of 24`, that opens a chapter list in the Projectionist Rail.
+- **Media-key hops:** Next jumps to the next chapter start after the pending target, or after the position when nothing is pending. Previous returns to the current chapter's start when more than 3 s into it, and otherwise to the previous chapter's start (0 from the first chapter). A pending tap commits first and the hop stacks from its target; Next in the last chapter only lands the pending tap. Repeats are swallowed. A hop wakes the OSD on the scrub bar and sends an ordinary absolute `seek`.
+- **Titles:** generic titles (empty, `Chapter 01`, pure timecodes, or glyphs outside the Latin atlas) read `Chapter 7 of 24` in the pill and control and `Chapter 7` in lists. Named titles clamp at 48 characters with `…`.
+
+**Credit Dark** follows the verified credits handoff above. It dims the picture behind Up Next only for `credits_exact` credits, never when `suppress_up_next` is set. It lifts within 160 ms on dismissal, suppression, a seek out of the window or an OSD wake, and snaps off at once on an item change or a new playback id for the same episode (a source switch or restart).
+
+**Countdowns keep wall time.** Android hands the engine each frame's real elapsed time (up to 1 s) at any frame rate. The engine clamps its animation steps to 0.1 s, but the Up Next and post-episode countdowns count the real time, so a hitched frame cannot stretch the 8 s countdown. When the engine goes idle, no pending slow tick wakes it again.
+
+**House Lights never costs a scan.** Left / Right and FF / RW lift the veil onto the scrub bar *and* seek on the same press: the first press is the ordinary tap rung and a hold scans at the fixed hold step, exactly as without House Lights. Only Up / Down and the media keys merely lift (their repeats are swallowed until release); OK and Play / Pause resume, and Back lifts to the paused OSD.
+
+**Seamless binge** (Android, `SeamlessBinge.kt`, `VelvetPlaybackController.adoptNext`):
+
+- **Commit, never speculate:** `/streams/play` runs only behind a Play Next press or a valid countdown expiry. The engine marks exactly those `play_next_episode` commands `"binge":true` with the `playback_id` they were pressed on; Episode Tray and resume picks never carry it. Android drops a binge stamped with any other id (or none) outright, with no watch mark and no restart, so a queued duplicate can never mark the already-playing successor watched. A binge may only adopt when the target is the queue's own known next episode; a missing queue or an unknown next episode never counts as a match. The commit is scoped to the outgoing playback id, the play generation and that successor, which is checked again before adoption.
+- **Adopt into the same player:** after the resolve, the next episode joins the same ExoPlayer instead of a stop / clear / `setMediaItem`. On the main looper, the shell registers the expected media id, appends the item, seeks to its looked-up index and prunes the predecessor by id. Session, queue, progress, track policy, segments, OSD and playback info are shared with the ordinary start.
+- **Fall back to the fresh start:** a tray or resume pick, a binge with no known queue successor, EOF during the resolve, a cleared or idle player, a stale commit, a changed playback id, a resolved item other than the committed successor (`TARGET_CHANGED`) or any Media3 exception falls back to the existing `playNextEpisode` / fresh-start path.
+- **First frame belongs to its item:** the shell reads which item a rendered frame belongs to from the analytics event's own timeline and window (never the player's current item, which moves on the app thread first) and requires it to be the registered item, rendered after the item began. A frame from the outgoing episode cannot reveal the successor, report its outcome or mark it ready.
+- **Deferred:** pin staging (Sol B2: a credits-window `pins/resolve` confirmed at start when under 30 s old). Adoption always resolves at commit today.
+
+**Known gaps.**
+
+- A file with a single chapter is treated as having none.
+- A hop taken while a tap ladder is pending sends two seeks (the committed tap, then the hop).
+- Media-key hops and adoption have only been checked in unit tests and the simulator, not on the two target TVs.
+- The engine has no buffering signal, so House Lights' "never while buffering" rule rests on the post-seek settle (and on arming only while paused).
+- A discrete `MEDIA_PAUSE` on an already paused film never reaches the engine, so House Lights stays lit until another key (Play/Pause works).
+
 ## Upstream evidence
 
 - AniSkip v2 accepts array query parameters and answers positive and negative lookups with independent episode-length filtering. Its upstream matching window is ±20 seconds, so Velvet still applies the stricter 15-second guard to each candidate. [Controller](https://github.com/aniskip/aniskip-api/blob/40a13f37f30bd594d0fb80b71ecb5d9596a6fa89/src/skip-times/v2/skip-times.controller.ts) · [Query parser](https://github.com/aniskip/aniskip-api/blob/40a13f37f30bd594d0fb80b71ecb5d9596a6fa89/src/main.ts) · [Repository](https://github.com/aniskip/aniskip-api/blob/40a13f37f30bd594d0fb80b71ecb5d9596a6fa89/src/skip-times/skip-times.repository.ts)

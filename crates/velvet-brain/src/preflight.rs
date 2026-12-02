@@ -6,6 +6,10 @@
 //!   parsers in [`mkv`]/[`mp4`] over the fetched windows. It never reads
 //!   `Attachments` or `Cues` payloads, never blocks playback, and gives up
 //!   quietly at its 2.5 s deadline.
+//! * [`Prober::read_cue_index`] is the one exception, driven lazily by subtitle
+//!   auto-sync for a single file: it reads that file's `Cues` element (at most
+//!   [`cues::MAX_CUES_BYTES`]) as a reference clock, under the same window,
+//!   buffer and deadline rules.
 //! * [`truth_from_facts`] reduces stored facts to the kernel's
 //!   [`ContainerTruth`], counting only tracks the viewer would actually hear
 //!   or read.
@@ -42,6 +46,7 @@ use velvet_ranker::{
 
 pub use model::{AudioCodec, ContainerFacts, CuesState, HdrFormat, SubCodec, VideoCodec};
 use model::{AudioTrack, Container, SparseBytes, Step, SubTrack};
+pub(crate) use mkv::{cues, names_commentary};
 
 /// First window of every probe (live probes: 5 of 6 real files fit in one RTT).
 pub const HEAD_WINDOW: u64 = 64 * 1024;
@@ -55,6 +60,8 @@ pub const MAX_NEED: u64 = 4 * 1024 * 1024;
 const MIN_NEED: u64 = 16 * 1024;
 /// Total bytes a probe may buffer.
 const MAX_BUFFERED: u64 = 8 * 1024 * 1024;
+/// Deadline for one lazy `Cues` read (subtitle auto-sync), queueing included.
+pub const CUES_BUDGET: Duration = Duration::from_millis(2_500);
 /// Probes in flight across the brain.
 const MAX_CONCURRENT_PROBES: usize = 4;
 /// OpenSubtitles hashes need distinct head and tail windows.
@@ -69,6 +76,17 @@ pub struct ProbeReport {
     pub os_file_hash: Option<String>,
     pub windows: usize,
     pub elapsed: Duration,
+}
+
+/// What one lazy `Cues` read returned.
+#[derive(Debug, Clone)]
+pub struct CueRead {
+    pub index: cues::CueIndex,
+    /// The file's `ETag`/`Last-Modified`, when the server sent one.
+    pub validator: Option<String>,
+    pub total: Option<u64>,
+    pub windows: usize,
+    pub buffered: u64,
 }
 
 /// Bounded HTTP Range prober.
@@ -94,6 +112,11 @@ impl Prober {
     pub fn new() -> Result<Self> {
         let http = velvet_artwork::public_client_builder()
             .user_agent(concat!("velvet-preflight/", env!("CARGO_PKG_VERSION")))
+            // Stream URLs carry debrid tokens: never hand one to a redirect target as a
+            // Referer, and never route through an environment proxy that would bypass the
+            // public-IP resolver.
+            .referer(false)
+            .no_proxy()
             .connect_timeout(Duration::from_secs(2))
             .timeout(PROBE_BUDGET)
             .no_gzip()
@@ -260,6 +283,77 @@ impl Prober {
         })
     }
 
+    /// Read one MKV's `Cues` index (and the `Info`/`Tracks` it needs) for subtitle
+    /// auto-sync: [`MAX_WINDOWS`] windows, [`MAX_BUFFERED`] bytes and `budget` at most,
+    /// every reply checked against the first one's size and validator.
+    pub async fn read_cue_index(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        budget: Duration,
+    ) -> Result<CueRead> {
+        let started = Instant::now();
+        let deadline = started + budget;
+        if !self.allow_private {
+            velvet_artwork::validate_artwork_url(url).context("stream url is not probeable")?;
+        }
+        let _permit = tokio::time::timeout_at(deadline, self.permits.acquire())
+            .await
+            .map_err(|_| anyhow!("preflight queue timed out"))?
+            .map_err(|_| anyhow!("preflight closed"))?;
+
+        let head = self.fetch(url, headers, 0, HEAD_WINDOW, deadline).await?;
+        if !head.partial {
+            bail!("server ignores Range");
+        }
+        let total = head.total;
+        let validator = head.validator.clone();
+        let mut sparse = SparseBytes::new(total);
+        sparse.insert(0, head.bytes);
+        if sniff(sparse.available_from(0)) != Container::Mkv {
+            bail!("not matroska");
+        }
+        let mut windows = 1;
+        loop {
+            match cues::read_cues(&sparse) {
+                cues::CueStep::Done(index) => {
+                    return Ok(CueRead {
+                        index,
+                        validator,
+                        total,
+                        windows,
+                        buffered: sparse.buffered_bytes(),
+                    });
+                }
+                cues::CueStep::Fail(reason) => bail!("cues read failed: {reason}"),
+                cues::CueStep::Need { offset, len, exact } => {
+                    if windows >= MAX_WINDOWS {
+                        bail!("cues window budget exhausted");
+                    }
+                    // The Cues element is read exactly; only header windows are widened.
+                    let len = if exact { len.clamp(1, MAX_NEED) } else { len.clamp(MIN_NEED, MAX_NEED) };
+                    let len = match total {
+                        Some(size) if offset >= size => bail!("cues read past the end of the file"),
+                        Some(size) => len.min(size - offset),
+                        None => len,
+                    };
+                    if sparse.buffered_bytes().saturating_add(len) > MAX_BUFFERED {
+                        bail!("cues buffer budget exhausted");
+                    }
+                    let reply = self.fetch(url, headers, offset, len, deadline).await?;
+                    if !reply.partial
+                        || reply.total != total
+                        || (validator.is_some() && reply.validator != validator)
+                    {
+                        bail!("stream changed between range requests");
+                    }
+                    sparse.insert(reply.offset, reply.bytes);
+                    windows += 1;
+                }
+            }
+        }
+    }
+
     async fn fetch(
         &self,
         url: &str,
@@ -406,8 +500,14 @@ pub fn file_key(
     }
 }
 
-/// Synthetic per-episode keys start below this value.
+/// Synthetic per-episode keys start at or below `-EPISODE_KEY_BASE`.
 pub const EPISODE_KEY_BASE: i64 = 1_000_000_000;
+
+/// True when `file_key` is a synthetic per-episode key (shared across unconfirmed
+/// files for the same `(info_hash, season, episode)` rather than bound to one `file_idx`).
+pub fn is_episode_key(file_key: i64) -> bool {
+    file_key <= -EPISODE_KEY_BASE
+}
 
 pub fn normalize_hash(hash: &str) -> String {
     // The caller's spelling, lowercased: persisted release facts, outcomes

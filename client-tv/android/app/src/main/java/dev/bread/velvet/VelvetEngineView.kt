@@ -19,7 +19,22 @@ internal object EngineRenderPolicy {
     const val STATUS_NEEDS_NEXT_FRAME = 1
     const val STATUS_HAS_COMMANDS = 2
     const val STATUS_TRANSPARENT_IDLE = 4
+    /** No full-rate work, but the engine wants a slow wall-clock tick (House Lights arming / drift). */
+    const val STATUS_LOW_RATE = 8
     const val LEGACY_STATUS = STATUS_NEEDS_NEXT_FRAME or STATUS_HAS_COMMANDS
+    /** The slow tick: ~4 Hz keeps a paused film's overlay nearly free. */
+    const val LOW_RATE_FRAME_MS = 250L
+
+    fun wantsLowRateFrames(status: Int): Boolean =
+        (status and STATUS_LOW_RATE) != 0
+
+    /**
+     * Longest frame step handed to the engine: the real elapsed time, up to 1 s, at any rate.
+     * The engine clamps its own animation steps to 100 ms (a stall never jumps an animation)
+     * and counts wall-clock deadlines (Up Next / post-episode countdowns, House Lights) on the
+     * real time, so a hitched frame never stretches a countdown.
+     */
+    const val MAX_FRAME_DELTA_SECS = 1.0f
 
     fun shouldPollCommands(status: Int): Boolean =
         (status and STATUS_HAS_COMMANDS) != 0
@@ -90,6 +105,9 @@ interface EngineLink {
     fun setSettingsJson(json: String) = Unit
 
     fun setPlaybackTracksJson(json: String) = Unit
+
+    /** Playing item's chapters + Print; `PlaybackInfoPayloads.RESET_JSON` at every start/stop/item change. */
+    fun setPlaybackInfoJson(json: String) = Unit
 
     fun setHistoryActionJson(json: String) = Unit
 
@@ -166,12 +184,16 @@ class VelvetEngineView(
     @Volatile private var playbackOverlayNeedsArt = false
     @Volatile private var playbackTracksJson: String? = null
     @Volatile private var playbackTracksDirty = false
+    @Volatile private var playbackInfoJson: String? = null
+    @Volatile private var playbackInfoDirty = false
 
     // GL thread only.
     private var initialised = false
     private var freshContext = false
     private var failed = false
     private var lastFrameNanos = 0L
+    private var lastFrameStatus = 0
+    private val lowRateTick = Runnable { scheduleRender() }
 
     init {
         setEGLContextClientVersion(3)
@@ -326,6 +348,13 @@ class VelvetEngineView(
         scheduleRender()
     }
 
+    override fun setPlaybackInfoJson(json: String) {
+        if (json == playbackInfoJson) return
+        playbackInfoJson = json
+        playbackInfoDirty = true
+        scheduleRender()
+    }
+
     /** Queued, not sticky: one-shot history action results must not replay on surface recreate. */
     override fun setHistoryActionJson(json: String) {
         ops.add { VelvetNativeBridge.nativeSetHistoryActionJson(json) }
@@ -374,6 +403,7 @@ class VelvetEngineView(
     fun destroyEngine() {
         if (destroyed) return
         destroyed = true
+        main.removeCallbacks(lowRateTick)
         val done = CountDownLatch(1)
         queueEvent {
             if (initialised) {
@@ -423,6 +453,7 @@ class VelvetEngineView(
             freshContext = false
             transparentIdle = false
             lastFrameNanos = 0L
+            lastFrameStatus = 0
             // Home is not replayed here: a home that leads with search results would pull the
             // viewer back to Search. onEngineRecreated republishes it without that.
             discoveryDirty = discoveryJson != null
@@ -433,6 +464,7 @@ class VelvetEngineView(
             navSoundDirty = navSound != null
             settingsDirty = settingsJson != null
             playbackTracksDirty = playbackTracksJson != null
+            playbackInfoDirty = playbackInfoJson != null
             if (recreated) main.post { listener.onEngineRecreated() }
             scheduleRender()
         }
@@ -486,6 +518,10 @@ class VelvetEngineView(
                 playbackTracksDirty = false
                 playbackTracksJson?.let { VelvetNativeBridge.nativeSetPlaybackTracksJson(it) }
             }
+            if (playbackInfoDirty) {
+                playbackInfoDirty = false
+                playbackInfoJson?.let { VelvetNativeBridge.setPlaybackInfoJson(it) }
+            }
             while (true) (ops.poll() ?: break).invoke()
 
             val inMediaPlayback = playback?.playing == true
@@ -497,7 +533,7 @@ class VelvetEngineView(
             val now = System.nanoTime()
             val dt = if (lastFrameNanos == 0L) 1f / 60f else (now - lastFrameNanos) / 1_000_000_000f
             lastFrameNanos = now
-            VelvetNativeBridge.nativeFrame(dt.coerceIn(0f, 0.1f))
+            VelvetNativeBridge.nativeFrame(dt.coerceIn(0f, EngineRenderPolicy.MAX_FRAME_DELTA_SECS))
 
             // Every frame, not gated on frameStatus(): a D-pad move wakes exactly one dirty-mode
             // frame, and its tick must reach NavSoundPlayer from that same frame.
@@ -509,6 +545,7 @@ class VelvetEngineView(
             }
 
             val status = VelvetNativeBridge.frameStatus()
+            lastFrameStatus = status
             transparentIdle = EngineRenderPolicy.isTransparentIdle(status)
 
             if (EngineRenderPolicy.shouldPollCommands(status)) {
@@ -520,12 +557,19 @@ class VelvetEngineView(
 
             val hasPendingOpsOrState = !ops.isEmpty() || homeDirty || discoveryDirty ||
                 pairingDirty || playbackQueueDirty || playbackDirty || subtitleSettingsDirty ||
-                navSoundDirty || settingsDirty || playbackTracksDirty
+                navSoundDirty || settingsDirty || playbackTracksDirty || playbackInfoDirty
             val hasPendingTextures = allowTextureUploads && textures.isNotEmpty()
             if (EngineRenderPolicy.shouldRequestNextFrame(status, hasPendingOpsOrState, hasPendingTextures)) {
+                main.removeCallbacks(lowRateTick)
                 scheduleRender()
+            } else if (EngineRenderPolicy.wantsLowRateFrames(status)) {
+                // Keep lastFrameNanos: the next frame carries the real elapsed time.
+                main.removeCallbacks(lowRateTick)
+                main.postDelayed(lowRateTick, EngineRenderPolicy.LOW_RATE_FRAME_MS)
             } else {
-                // Reset frame delta clock when going idle so the next wakeup gets a clean 16.7ms step.
+                // Idle: no slow tick may wake a frame later, and the next wakeup gets a clean
+                // 16.7 ms step.
+                main.removeCallbacks(lowRateTick)
                 lastFrameNanos = 0L
             }
         }

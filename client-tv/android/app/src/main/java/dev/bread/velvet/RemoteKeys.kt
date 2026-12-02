@@ -5,7 +5,7 @@ import android.view.KeyEvent
 /** Physical Fire TV / Chromecast remote keys, before playback context is applied. */
 enum class RemoteKey {
     UP, DOWN, LEFT, RIGHT, SELECT, MENU, BACK, TRAILER,
-    PLAY_PAUSE, PLAY, PAUSE, STOP, FAST_FORWARD, REWIND;
+    PLAY_PAUSE, PLAY, PAUSE, STOP, FAST_FORWARD, REWIND, NEXT, PREVIOUS;
 
     companion object {
         fun fromKeyCode(keyCode: Int): RemoteKey? = when (keyCode) {
@@ -35,8 +35,30 @@ enum class RemoteKey {
             KeyEvent.KEYCODE_MEDIA_STOP -> STOP
             KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> FAST_FORWARD
             KeyEvent.KEYCODE_MEDIA_REWIND -> REWIND
+            KeyEvent.KEYCODE_MEDIA_NEXT,
+            KeyEvent.KEYCODE_MEDIA_SKIP_FORWARD,
+            -> NEXT
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+            KeyEvent.KEYCODE_MEDIA_SKIP_BACKWARD,
+            -> PREVIOUS
             else -> null
         }
+    }
+}
+
+/**
+ * Next / Previous (and Skip Forward / Skip Backward) media keys. During MEDIA playback with the
+ * engine present, the first key-down becomes one chapter hop (`media_next` / `media_prev`) and
+ * auto-repeats plus the matching key-up are consumed so a held key never machine-guns chapters.
+ * Anywhere else the key is left to the platform exactly as before these keys were mapped.
+ */
+object MediaKeyRouting {
+    enum class Route { FORWARD, SWALLOW, PASS_THROUGH }
+
+    fun route(inMediaPlayback: Boolean, enginePresent: Boolean, down: Boolean, repeatCount: Int): Route = when {
+        !inMediaPlayback || !enginePresent -> Route.PASS_THROUGH
+        down && repeatCount == 0 -> Route.FORWARD
+        else -> Route.SWALLOW
     }
 }
 

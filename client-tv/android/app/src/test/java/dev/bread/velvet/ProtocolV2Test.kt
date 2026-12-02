@@ -195,6 +195,10 @@ class ProtocolV2Test {
         )
         assertNull(parse("""{"cmd":"play_next_episode","media_id":"series:77001","season":1,"episode":0}"""))
         assertEquals(
+            EngineCommand.PlayNextEpisode("series:77001", 1, 7, markCurrentWatched = true, binge = true, playbackId = "pb-1"),
+            parse("""{"cmd":"play_next_episode","media_id":"series:77001","season":1,"episode":7,"mark_current_watched":true,"binge":true,"playback_id":"pb-1"}"""),
+        )
+        assertEquals(
             EngineCommand.PlaybackOverlayState(trayOpen = true, upNextVisible = false, postEpisodeActive = true),
             parse("""{"cmd":"playback_overlay_state","tray_open":true,"up_next_visible":false,"post_episode_active":true}"""),
         )

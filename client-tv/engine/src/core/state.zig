@@ -20,6 +20,14 @@ pub const SKIP_LINGER_SECS: f32 = 0.65;
 pub const SEEK_SETTLE_SECS: f32 = 1.0;
 pub const RESUME_PENDING_TIMEOUT_SECS: f32 = 1.0;
 pub const STOP_PENDING_TIMEOUT_SECS: f32 = 1.5;
+/// House Lights (Fable §1): paused with no input for this long dims the room.
+pub const HOUSE_LIGHTS_ARM_SECS: f32 = 25.0;
+/// MediaPrev restarts the current chapter when more than this far into it, else steps back one.
+pub const CHAPTER_PREV_RESTART_SECS: f32 = 3.0;
+/// A position this close before a chapter start already counts as inside it (seek landing slop).
+pub const CHAPTER_POS_TOLERANCE_SECS: f32 = 0.5;
+/// The Print appears in the Source Picker after this long on one row.
+pub const PRINT_DWELL_SECS: f32 = 0.7;
 
 // ---------------------------------------------------------------------------------
 // Layout constants shared by core (scroll targets) and ui (geometry) — 1920x1080 space.
@@ -64,6 +72,11 @@ pub const RAIL_ROW_H: f32 = 74.0;
 pub const RAIL_ROW_GAP: f32 = 8.0;
 pub const RAIL_ROW_PITCH: f32 = RAIL_ROW_H + RAIL_ROW_GAP;
 pub const RAIL_MAX_ROWS: usize = 128;
+/// Chapters rail variant has no tab bar, so its list viewport runs taller than the track rail's.
+/// The scroll window keeps a focused row's bottom 36 px inside it, so the drawn clip
+/// (`HEIGHT - 36` = 812 px) is exactly ten 82 px rows and never leaves a sliver above the footer.
+pub const CHAPTER_RAIL_LIST_TOP: f32 = 136.0;
+pub const CHAPTER_RAIL_LIST_HEIGHT: f32 = 848.0;
 
 pub const RailSubRow = union(enum) {
     off,
@@ -71,6 +84,8 @@ pub const RailSubRow = union(enum) {
     toggle_other,
     fetch_external,
     switch_source,
+    /// Escape row beneath the active brain-timed external track ("Original timing" / "Time to this file").
+    sync_timing,
 };
 
 pub const SubtitleStyleStatus = enum {
@@ -119,6 +134,9 @@ pub const PlaybackRailState = struct {
     selected_idx: usize = 0,
     scroll_y: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.20),
     other_langs_expanded: bool = false,
+    /// Chapters list variant (header "Chapters", no tabs). Stays set through the slide-out so the
+    /// closing panel keeps drawing chapters; the track rail clears it on open.
+    chapters: bool = false,
 };
 
 pub const PairingAction = enum(usize) {
@@ -255,6 +273,25 @@ pub const SourcePickerState = struct {
     cue_lamp: motion.Spring = motion.Spring.init(0.0),
     subtitle_buf: [256]u8 = undefined,
     subtitle_len: usize = 0,
+    /// The Print dwell slot: seconds on the focused row, the fade, and which row it is showing.
+    print_dwell_secs: f32 = 0.0,
+    print_fade: motion.Fade = .{},
+    print_idx: usize = 0,
+
+    /// Focus moved (or the list changed): the slot empties now and waits for a fresh dwell.
+    pub fn resetPrintDwell(self: *SourcePickerState, reduced_motion: bool) void {
+        self.print_dwell_secs = 0.0;
+        if (reduced_motion) self.print_fade.snap(false) else self.print_fade.set(false);
+    }
+
+    /// Candidate whose Print the slot shows (null while the slot is empty).
+    pub fn printCandidate(self: *const SourcePickerState) ?*const types.StreamCandidate {
+        if (!self.print_fade.visible()) return null;
+        const resp = if (self.response) |*r| r else return null;
+        if (self.print_idx >= resp.candidates.len) return null;
+        const cand = &resp.candidates[self.print_idx];
+        return if (cand.print != null) cand else null;
+    }
 
     pub fn hasInlineCue(self: *const SourcePickerState) bool {
         if (self.is_playback_switch or self.skip_resume_prompt) return false;
@@ -850,6 +887,17 @@ pub const AppState = struct {
     last_play_media_len: usize = 0,
     last_play_season: ?u16 = null,
     last_play_episode: ?u16 = null,
+    /// Chapters + the playing candidate's Print (`nativeSetPlaybackInfoJson`); cleared when playback stops.
+    playback_info: types.PlaybackInfoPayload = .{},
+
+    // House Lights (Fable §1): veil, text block and OSD-chrome fades plus the idle arm timer.
+    house_veil: motion.Fade = .{},
+    house_text: motion.Fade = .{},
+    house_chrome: motion.Fade = .{},
+    house_idle_secs: f32 = 0.0,
+    house_drift_secs: f32 = 0.0,
+    // Credit Dark (Fable §2): flat dim under the exact-credits Up Next card.
+    credit_dark: motion.Fade = .{},
 
     // Settings values (hydrated from Android SharedPreferences via `nativeSetSettingsJson`)
     audio_output: types.AudioOutputSetting = .auto,
@@ -953,6 +1001,7 @@ pub const AppState = struct {
         self.source_picker.deinit(self.allocator);
         self.pairing.deinit(self.allocator);
         self.playback.clearTracks(self.allocator);
+        self.playback_info.deinit(self.allocator);
         for (self.commands.items) |cmd| self.allocator.free(cmd);
         self.commands.deinit();
     }
@@ -1082,6 +1131,8 @@ pub const AppState = struct {
         const up_next = self.isUpNextVisible();
         const code: u8 = if (!self.playback.active)
             0
+        else if (self.house_veil.on)
+            6
         else if (modal)
             2
         else if (rail)
@@ -1096,19 +1147,22 @@ pub const AppState = struct {
             0;
         const left: i32 = if (code == 3) 48 else 0;
         const right: i32 = if (code == 3) 1280 else 1920;
-        const top: i32 = if (code == 0 or code == 3 or code == 4) 96 else 196;
+        const top: i32 = if (code == 0 or code == 3 or code == 4 or code == 6) 96 else 196;
         const bottom: i32 = switch (code) {
-            0, 3 => self.subtitle_position.restingBottomPx(),
+            0, 3, 6 => self.subtitle_position.restingBottomPx(),
             4 => 672,
             5 => 786,
+            // Chaptered files lift OSD-open captions clear of the chapter pill (y 842..886).
+            1 => if (self.chaptersUsable()) 830 else 868,
             else => 868,
         };
         if (code == self.last_caption_safe_state and bottom == self.last_caption_safe_bottom) return;
         self.last_caption_safe_state = code;
         self.last_caption_safe_bottom = bottom;
 
-        const osd_visible = code != 0;
-        const hidden = code == 2;
+        const osd_visible = code != 0 and code != 6;
+        // Modals and House Lights hide captions entirely.
+        const hidden = code == 2 or code == 6;
         var buf: [192]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
@@ -1140,6 +1194,8 @@ pub const AppState = struct {
         self.playback.unsupported_sub_count = payload.unsupported_sub_count;
         self.playback.has_preferred_sub = payload.has_preferred_sub;
         self.playback.external_status = payload.external_status;
+        self.playback.sync_timing_available = payload.sync_available;
+        self.playback.sync_timing_original = payload.sync_original;
 
         // Transfer ownership of slices directly into PlaybackState, freeing only top-level scratch strings.
         self.playback.subtitle_tracks = payload.subtitle_tracks;
@@ -1153,6 +1209,218 @@ pub const AppState = struct {
             self.playback_rail.other_langs_expanded = true;
         }
         self.clampPlaybackRailSelection();
+    }
+
+    // =============================================================================
+    // Playback info: chapters (Chapter Snap) + the Print (Wave 2A)
+    // =============================================================================
+
+    /// Replaces chapters + Print. An empty chapter list means the file has no chapters, so no
+    /// chapter chrome (pill, control, ticks, list) appears anywhere and hops do nothing.
+    pub fn setPlaybackInfoJson(self: *AppState, json_bytes: []const u8) !void {
+        const next = try json_parse.parsePlaybackInfo(self.allocator, json_bytes);
+        self.playback_info.deinit(self.allocator);
+        self.playback_info = next;
+        self.onChaptersChanged();
+        self.syncCaptionSafeRect();
+    }
+
+    /// Playback stopped: chapters and Print go with it (the caller re-syncs the caption rect).
+    fn clearPlaybackInfo(self: *AppState) void {
+        self.playback_info.deinit(self.allocator);
+        self.playback_info = .{};
+        self.onChaptersChanged();
+    }
+
+    fn onChaptersChanged(self: *AppState) void {
+        if (!self.chaptersUsable()) {
+            if (self.playback.osd_control == .chapters) self.playback.osd_control = .audio;
+            if (self.playback_rail.open and self.playback_rail.chapters) self.closePlaybackRail();
+        } else if (self.playback_rail.open and self.playback_rail.chapters) {
+            self.clampPlaybackRailSelection();
+        }
+    }
+
+    pub fn chapters(self: *const AppState) []const types.PlaybackChapter {
+        return self.playback_info.chapters;
+    }
+
+    /// Chapter chrome and hops need at least two chapters on a real (>= 2 min) title.
+    pub fn chaptersUsable(self: *const AppState) bool {
+        return self.playback_info.chapters.len >= 2 and self.playback.dur_secs >= 120.0;
+    }
+
+    /// Index of the chapter containing `secs`, or null when `secs` is before the first chapter.
+    pub fn chapterIndexAt(self: *const AppState, secs: f32) ?usize {
+        const list = self.playback_info.chapters;
+        if (list.len == 0) return null;
+        if (secs + CHAPTER_POS_TOLERANCE_SECS < list[0].start_secs) return null;
+        var idx: usize = 0;
+        for (list, 0..) |c, i| {
+            if (c.start_secs <= secs + CHAPTER_POS_TOLERANCE_SECS) idx = i else break;
+        }
+        return idx;
+    }
+
+    /// Chapter under the (pending) scrub thumb: tap preview target, seek settle target, or position.
+    pub fn currentChapterIndex(self: *const AppState) usize {
+        return self.chapterIndexAt(self.playback.displayPosSecs(self.seek_step)) orelse 0;
+    }
+
+    /// Pill / control name: the clamped named title, else "Chapter 7 of 24".
+    pub fn chapterPillLabel(self: *const AppState, idx: usize, buf: []u8) []const u8 {
+        const list = self.playback_info.chapters;
+        if (idx < list.len and list[idx].title.len > 0) return list[idx].title;
+        return std.fmt.bufPrint(buf, "Chapter {d} of {d}", .{ idx + 1, list.len }) catch "";
+    }
+
+    /// List row name: the clamped named title, else "Chapter 7".
+    pub fn chapterListLabel(self: *const AppState, idx: usize, buf: []u8) []const u8 {
+        const list = self.playback_info.chapters;
+        if (idx < list.len and list[idx].title.len > 0) return list[idx].title;
+        return std.fmt.bufPrint(buf, "Chapter {d}", .{idx + 1}) catch "";
+    }
+
+    /// Scrub-bar ticks as normalized fractions: playback-info chapters when the file has 2..16,
+    /// otherwise the episodic queue's ticks exactly as before. None for > 16 chapters.
+    pub fn scrubTicks(self: *const AppState, out: *[types.MAX_CHAPTER_TICKS]f32) usize {
+        @memset(out, 0.0);
+        if (self.playback.dur_secs < 120.0) return 0;
+        const list = self.playback_info.chapters;
+        if (list.len >= 2) {
+            if (list.len > types.MAX_CHAPTER_TICKS) return 0;
+            var n: usize = 0;
+            for (list) |c| {
+                const u = c.start_secs / self.playback.dur_secs;
+                if (u < 0.02 or u > 0.98) continue;
+                out[n] = u;
+                n += 1;
+            }
+            return n;
+        }
+        const q = if (self.playback_queue.payload) |*p| p else return 0;
+        if (!q.active) return 0;
+        const ticks = q.activeTicks();
+        for (ticks, 0..) |u, i| out[i] = u;
+        return ticks.len;
+    }
+
+    fn nextChapterTarget(self: *const AppState, base: f32) ?f32 {
+        const list = self.playback_info.chapters;
+        const next_idx: usize = if (self.chapterIndexAt(base)) |c| c + 1 else 0;
+        if (next_idx >= list.len) return null;
+        const target = list[next_idx].start_secs;
+        if (self.playback.dur_secs > 0.0 and target >= self.playback.dur_secs) return null;
+        return target;
+    }
+
+    fn prevChapterTarget(self: *const AppState, base: f32) f32 {
+        const list = self.playback_info.chapters;
+        const cur = self.chapterIndexAt(base) orelse return 0.0;
+        if (base - list[cur].start_secs > CHAPTER_PREV_RESTART_SECS) return list[cur].start_secs;
+        return if (cur > 0) list[cur - 1].start_secs else 0.0;
+    }
+
+    /// MediaNext / MediaPrev (contract §3): commits any pending tap-skip, then seeks to the
+    /// neighbouring chapter start computed from the pending target, waking the OSD on scrub.
+    /// Next in the last chapter only lands the pending tap. Tap/hold seek math is untouched;
+    /// with no chapters this is a no-op.
+    fn chapterHop(self: *AppState, dir: i8) void {
+        if (!self.playback.active or !self.chaptersUsable()) return;
+        const base = self.playback.displayPosSecs(self.seek_step);
+        const target_or_end: ?f32 = if (dir > 0) self.nextChapterTarget(base) else self.prevChapterTarget(base);
+        self.commitPendingSkip(false);
+        const target_raw = target_or_end orelse {
+            self.syncPlaybackOverlayState();
+            return;
+        };
+        self.playback.skip_linger_secs = 0.0;
+        if (self.playback_rail.open) self.closePlaybackRail();
+        if (self.episode_tray.open) self.closeEpisodeTrayEx(false);
+        self.focus_zone = .playback_osd;
+        self.playback.osd_control = .scrub;
+        self.wakeOsd();
+        const target = self.playback.clampPos(target_raw);
+        self.emitAbsoluteSeek3(target, null);
+        self.rearmSegmentsOnUserSeek(target);
+        self.syncUpNextVisibility(false);
+        self.syncCaptionSafeRect();
+        self.syncPlaybackOverlayState();
+    }
+
+    // =============================================================================
+    // House Lights (Fable §1) + Credit Dark (Fable §2)
+    // =============================================================================
+
+    pub fn houseLightsLit(self: *const AppState) bool {
+        return self.house_veil.on;
+    }
+
+    /// Paused, quiet, and nothing else on screen that House Lights must never cover.
+    fn houseLightsEligible(self: *const AppState) bool {
+        return self.playback.active and self.playback.paused and
+            !self.playback.skip_active and self.playback.skip_linger_secs <= 0.0 and
+            self.playback.seek_settle_secs <= 0.0 and
+            !self.playback_rail.open and !self.episode_tray.open and
+            !self.source_picker.open and !self.resume_prompt.open and !self.pairing.open and
+            !self.post_episode.active and !self.osd_resume_pending and !self.playback_stop_pending;
+    }
+
+    fn lightHouseLights(self: *AppState) void {
+        self.house_veil.set(true);
+        self.house_text.set(true);
+        self.house_chrome.set(true);
+        self.house_drift_secs = 0.0;
+        self.syncCaptionSafeRect();
+    }
+
+    /// Lifts the veil (180 ms ease-out; 80 ms reduced motion) and restarts the idle timer.
+    fn liftHouseLights(self: *AppState) void {
+        self.house_idle_secs = 0.0;
+        if (!self.house_veil.on) return;
+        self.house_veil.set(false);
+        self.house_text.set(false);
+        self.house_chrome.set(false);
+        self.syncCaptionSafeRect();
+    }
+
+    fn resetHouseLights(self: *AppState) void {
+        self.house_idle_secs = 0.0;
+        self.house_drift_secs = 0.0;
+        self.house_veil.snap(false);
+        self.house_text.snap(false);
+        self.house_chrome.snap(false);
+    }
+
+    /// Keys while House Lights is lit. Play/Pause and OK resume on the scrub bar; Back lifts to
+    /// the paused OSD; Up/Down and media keys only lift, and their repeats are swallowed until
+    /// release. Left/Right and FF/RW never come here: they lift and seek on the same press
+    /// (see [dispatchDpad] and [onSeekInput]), so scanning is never lost behind the veil.
+    fn handleHouseLightsKey(self: *AppState, action: types.DpadAction) void {
+        switch (action) {
+            .select, .play_pause => {
+                self.wakeOsd();
+                self.focus_zone = .playback_osd;
+                self.playback.osd_control = .scrub;
+                self.playback.paused = false;
+                self.pushCommand("{\"cmd\":\"playback_play\"}");
+                self.repeat_latch = action;
+            },
+            .back => self.wakeOsd(),
+            else => {
+                self.wakeOsd();
+                self.repeat_latch = action;
+            },
+        }
+        self.syncUpNextVisibility(false);
+        self.syncCaptionSafeRect();
+        self.syncPlaybackOverlayState();
+    }
+
+    fn creditDarkWanted(self: *const AppState) bool {
+        if (!self.up_next_tween.open or !self.isUpNextVisible()) return false;
+        const q = if (self.playback_queue.payload) |*p| p else return false;
+        return q.credits_exact and !q.suppress_up_next;
     }
 
     // =============================================================================
@@ -1550,6 +1818,7 @@ pub const AppState = struct {
         }
         self.source_picker.open = true;
         self.source_picker.selected_idx = 0;
+        self.source_picker.resetPrintDwell(true);
         self.source_picker.scroll_y.snap(0.0);
         self.source_picker.overlay_alpha.setTarget(1.0, self.reduced_motion);
         self.focus_zone = .source_picker;
@@ -2617,6 +2886,11 @@ pub const AppState = struct {
         const switched_season = self.episode_tray.loading_season != null and
             self.episode_tray.loading_season.? == next.loaded_season;
 
+        if (!next.active or !prev_active or !same_ep or !same_pid) {
+            // Item change / queue end / a new playback of the same episode (source switch,
+            // restart): Credit Dark never carries over (hard invariant).
+            self.credit_dark.snap(false);
+        }
         if (!next.active) {
             self.up_next_dismissed = false;
             self.up_next_visible_secs = 0.0;
@@ -2644,6 +2918,7 @@ pub const AppState = struct {
                 self.playback.pos_secs = 0.0;
                 self.playback.dur_secs = 0.0;
                 self.playback.clearSkip();
+                self.resetHouseLights();
                 if (self.playback_rail.open) self.closePlaybackRail();
                 if (self.resume_prompt.open and self.resume_prompt.resolving) {
                     self.closeResumePromptInternal(false, false);
@@ -2754,6 +3029,12 @@ pub const AppState = struct {
         } else {
             self.playback.paused = paused;
         }
+        if (!self.playback.paused or !playing or self.playback.paused != was_paused) {
+            // Resumed (remote Play/Pause handled natively by the shell), stopped, or toggled:
+            // House Lights lifts on the same frame and the idle timer restarts.
+            if (self.house_veil.on and !self.playback.paused) self.playback.osd_control = .scrub;
+            self.liftHouseLights();
+        }
         const prev_pos = self.playback.pos_secs;
         const was_settling = self.playback.seek_settle_secs > 0.0;
         self.playback.pos_secs = types.sanitizeSecs(pos_secs);
@@ -2847,6 +3128,9 @@ pub const AppState = struct {
                 self.playback.osd_timer = 0.0;
                 self.playback.osd_control = .scrub;
                 self.playback.clearTracks(self.allocator);
+                self.clearPlaybackInfo();
+                self.resetHouseLights();
+                self.credit_dark.snap(false);
                 self.playback_rail.open = false;
                 self.playback_rail.slide.set(false, true);
                 self.playback_rail.other_langs_expanded = false;
@@ -2891,6 +3175,7 @@ pub const AppState = struct {
     }
 
     pub fn wakeOsd(self: *AppState) void {
+        self.liftHouseLights();
         self.playback.osd_timer = OSD_AUTO_HIDE_SECS;
         self.osd_dismissed_by_back = false;
         self.osd_resume_pending = false;
@@ -2934,6 +3219,9 @@ pub const AppState = struct {
         self.playback.osd_timer = 0.0;
         self.playback.osd_control = .scrub;
         self.playback.clearTracks(self.allocator);
+        self.clearPlaybackInfo();
+        self.resetHouseLights();
+        self.credit_dark.snap(false);
         self.playback_rail.open = false;
         self.playback_rail.slide.set(false, true);
         self.playback_rail.other_langs_expanded = false;
@@ -3439,6 +3727,8 @@ pub const AppState = struct {
         } else {
             self.repeat_latch = null;
         }
+        // Any key press is input: the House Lights idle timer starts over.
+        self.house_idle_secs = 0.0;
         const directional = action == .up or action == .down or action == .left or action == .right;
         const was_playing = self.playback.active;
         const before: ?FocusSnapshot = if (directional and !was_playing and self.nav_sound != .off)
@@ -3456,7 +3746,11 @@ pub const AppState = struct {
     /// Dedicated Fast Forward / Rewind remote key input: wakes the OSD onto the scrub bar and
     /// applies progressive tap-to-skip (on taps) or continuous hold-to-scrub (on repeats).
     pub fn onSeekInput(self: *AppState, dir: i8, is_repeat: bool) void {
-        if (dir == 0 or self.source_picker.open or self.pairing.open) return;
+        if (dir == 0) return;
+        self.house_idle_secs = 0.0;
+        // House Lights never swallows FF / RW (BREAD's scanning guardrail): the wakeOsd() below
+        // lifts it and this same press or hold seeks.
+        if (self.source_picker.open or self.pairing.open) return;
         if (self.resume_prompt.open) {
             if (!self.resume_prompt.resolving) {
                 if (dir < 0) {
@@ -3488,6 +3782,24 @@ pub const AppState = struct {
     fn dispatchDpad(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
         if (action == .home) {
             self.goHome();
+            return;
+        }
+        if (self.house_veil.on and self.playback.active) {
+            if (action == .left or action == .right) {
+                // "Holding Left / Right MUST still allow smooth continuous scanning!" Lift onto
+                // the scrub bar and fall through to the ordinary tap / hold seek, no latch.
+                self.wakeOsd();
+                self.focus_zone = .playback_osd;
+                self.playback.osd_control = .scrub;
+            } else {
+                self.handleHouseLightsKey(action);
+                return;
+            }
+        }
+        if (action == .media_next or action == .media_prev) {
+            // One hop per press: the shell swallows repeats, and so does the engine.
+            if (is_repeat or self.source_picker.open or self.pairing.open or self.resume_prompt.open) return;
+            self.chapterHop(if (action == .media_next) 1 else -1);
             return;
         }
         if (self.resume_prompt.open) {
@@ -5264,6 +5576,31 @@ pub const AppState = struct {
         self.pushCommand(cmd);
     }
 
+    /// Control-row pills in visual order: Pause | Subtitles | Audio | [Chapters 7 of 24] | Sources | Stop.
+    pub fn osdControlOrder(self: *const AppState, buf: *[types.OsdControl.count - 1]types.OsdControl) []const types.OsdControl {
+        var n: usize = 0;
+        for ([_]types.OsdControl{ .play_pause, .subtitles, .audio, .chapters, .sources, .stop }) |c| {
+            if (c == .chapters and !self.chaptersUsable()) continue;
+            buf[n] = c;
+            n += 1;
+        }
+        return buf[0..n];
+    }
+
+    fn stepOsdControl(self: *AppState, dir: i8) void {
+        var buf: [types.OsdControl.count - 1]types.OsdControl = undefined;
+        const order = self.osdControlOrder(&buf);
+        // A Chapters pill that vanished (chapters cleared) steps from where Audio sits.
+        const cur: types.OsdControl = if (self.playback.osd_control == .chapters and !self.chaptersUsable()) .audio else self.playback.osd_control;
+        var idx: usize = 0;
+        for (order, 0..) |c, i| {
+            if (c == cur) idx = i;
+        }
+        if (dir < 0 and idx > 0) idx -= 1;
+        if (dir > 0 and idx + 1 < order.len) idx += 1;
+        self.playback.osd_control = order[idx];
+    }
+
     fn handlePlaybackOsdDpad(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
         if (action == .back) {
             if (self.isOsdVisible()) {
@@ -5313,16 +5650,14 @@ pub const AppState = struct {
                 if (self.playback.osd_control == .scrub) {
                     if (is_repeat) self.applyHoldScrub(-1) else self.applyTapSkip(-1);
                 } else {
-                    const idx = @intFromEnum(self.playback.osd_control);
-                    if (idx > 1) self.playback.osd_control = @enumFromInt(idx - 1);
+                    self.stepOsdControl(-1);
                 }
             },
             .right => {
                 if (self.playback.osd_control == .scrub) {
                     if (is_repeat) self.applyHoldScrub(1) else self.applyTapSkip(1);
                 } else {
-                    const idx = @intFromEnum(self.playback.osd_control);
-                    if (idx + 1 < types.OsdControl.count) self.playback.osd_control = @enumFromInt(idx + 1);
+                    self.stepOsdControl(1);
                 }
             },
             .down => {
@@ -5346,6 +5681,7 @@ pub const AppState = struct {
                     },
                     .subtitles => self.openPlaybackRail(.subtitles),
                     .audio => self.openPlaybackRail(.audio),
+                    .chapters => self.openChapterRail(),
                     .sources => self.openSourcePickerForPlayback(),
                     .stop => self.stopPlayback(),
                 }
@@ -5388,7 +5724,7 @@ pub const AppState = struct {
                     self.up_next_tween.snap(false);
                     self.up_next_visible_secs = 0.0;
                     self.focus_zone = .playback_osd;
-                    self.emitPlayNextEpisode(sid, ns, ne, true, true, false);
+                    self.emitPlayNextEpisode(sid, ns, ne, true, true, false, true);
                     self.syncCaptionSafeRect();
                     self.syncPlaybackOverlayState();
                 } else {
@@ -5591,7 +5927,7 @@ pub const AppState = struct {
                     const sid = sid_buf[0..copyClipped(&sid_buf, q.series_id)];
                     const s_num = q.loaded_season;
                     const e_num = ep.episode;
-                    self.emitPlayNextEpisode(sid, s_num, e_num, false, true, false);
+                    self.emitPlayNextEpisode(sid, s_num, e_num, false, true, false, false);
                     self.closeEpisodeTrayEx(false);
                     self.post_episode.active = false;
                     self.post_episode.countdown_active = false;
@@ -5660,7 +5996,7 @@ pub const AppState = struct {
                         var sid_buf: [64]u8 = undefined;
                         const sid = sid_buf[0..copyClipped(&sid_buf, self.post_episode.seriesId())];
                         self.post_episode.countdown_emitted = true;
-                        self.emitPlayNextEpisode(sid, self.post_episode.next_season, self.post_episode.next_episode, true, true, false);
+                        self.emitPlayNextEpisode(sid, self.post_episode.next_season, self.post_episode.next_episode, true, true, false, true);
                     },
                     .episodes => self.openEpisodeTray(),
                     .back_to_show => self.exitPostEpisode(),
@@ -5694,20 +6030,36 @@ pub const AppState = struct {
         return n;
     }
 
+    /// True when `ti` is the active external subtitle the brain timed (sub-sync escape row target).
+    pub fn railTrackHasSyncRow(self: *const AppState, ti: usize) bool {
+        if (!self.playback.sync_timing_available or self.playback.text_disabled) return false;
+        if (ti >= self.playback.subtitle_tracks.len) return false;
+        const t = self.playback.subtitle_tracks[ti];
+        return t.selected and t.external;
+    }
+
     pub fn railSubtitleRows(self: *const AppState, buf: *[RAIL_MAX_ROWS]RailSubRow) []const RailSubRow {
         var n: usize = 0;
         const tracks = self.playback.subtitle_tracks;
         const pref_count = self.railPreferredSubCount();
         const other_count = self.railOtherSubCount();
+        const Push = struct {
+            fn track(app: *const AppState, out: *[RAIL_MAX_ROWS]RailSubRow, len: *usize, ti: usize) void {
+                if (len.* >= RAIL_MAX_ROWS) return;
+                out[len.*] = .{ .track = ti };
+                len.* += 1;
+                if (app.railTrackHasSyncRow(ti) and len.* < RAIL_MAX_ROWS) {
+                    out[len.*] = .sync_timing;
+                    len.* += 1;
+                }
+            }
+        };
 
         if (tracks.len > 0) {
             buf[n] = .off;
             n += 1;
             for (tracks, 0..) |t, i| {
-                if (t.preferred and n < RAIL_MAX_ROWS) {
-                    buf[n] = .{ .track = i };
-                    n += 1;
-                }
+                if (t.preferred) Push.track(self, buf, &n, i);
             }
             if (pref_count > 0) {
                 if (other_count > 0 and n < RAIL_MAX_ROWS) {
@@ -5715,21 +6067,13 @@ pub const AppState = struct {
                     n += 1;
                     if (self.playback_rail.other_langs_expanded) {
                         for (tracks, 0..) |t, i| {
-                            if (!t.preferred and n < RAIL_MAX_ROWS) {
-                                buf[n] = .{ .track = i };
-                                n += 1;
-                            }
+                            if (!t.preferred) Push.track(self, buf, &n, i);
                         }
                     }
                 }
             } else {
                 // Zero preferred-language tracks (e.g. Chinese-only release): show all languages immediately.
-                for (tracks, 0..) |_, i| {
-                    if (n < RAIL_MAX_ROWS) {
-                        buf[n] = .{ .track = i };
-                        n += 1;
-                    }
-                }
+                for (tracks, 0..) |_, i| Push.track(self, buf, &n, i);
             }
             if (self.playback.external_status != .unavailable and n < RAIL_MAX_ROWS) {
                 buf[n] = .fetch_external;
@@ -5827,7 +6171,18 @@ pub const AppState = struct {
     }
 
     pub fn openPlaybackRail(self: *AppState, tab: types.PlaybackRailTab) void {
+        self.openPlaybackRailEx(tab, false);
+    }
+
+    /// Chapters list: the Projectionist Rail variant, opened focused on the current chapter.
+    pub fn openChapterRail(self: *AppState) void {
+        if (!self.playback.active or !self.chaptersUsable()) return;
+        self.openPlaybackRailEx(.subtitles, true);
+    }
+
+    fn openPlaybackRailEx(self: *AppState, tab: types.PlaybackRailTab, chapter_list: bool) void {
         self.commitPendingSkip(false);
+        self.playback_rail.chapters = chapter_list;
         if (self.episode_tray.open) self.closeEpisodeTrayEx(false);
         self.up_next_tween.open = false;
         self.up_next_visible_secs = 0.0;
@@ -5883,6 +6238,11 @@ pub const AppState = struct {
     }
 
     fn focusActiveRailRow(self: *AppState) void {
+        if (self.playback_rail.chapters) {
+            self.playback_rail.selected_idx = self.currentChapterIndex();
+            self.updatePlaybackRailScroll();
+            return;
+        }
         switch (self.playback_rail.tab) {
             .subtitles => {
                 var rows_buf: [RAIL_MAX_ROWS]RailSubRow = undefined;
@@ -5919,6 +6279,7 @@ pub const AppState = struct {
     }
 
     fn railCurrentRowCount(self: *const AppState) usize {
+        if (self.playback_rail.chapters) return self.playback_info.chapters.len;
         return switch (self.playback_rail.tab) {
             .subtitles => blk: {
                 var buf: [RAIL_MAX_ROWS]RailSubRow = undefined;
@@ -5949,17 +6310,70 @@ pub const AppState = struct {
             return;
         }
         const idx = @min(self.playback_rail.selected_idx, count - 1);
+        const window: f32 = if (self.playback_rail.chapters) CHAPTER_RAIL_LIST_HEIGHT else RAIL_LIST_HEIGHT;
         const total_h = @as(f32, @floatFromInt(count)) * RAIL_ROW_PITCH + 88.0;
-        const max_scroll = @max(0.0, total_h - RAIL_LIST_HEIGHT);
+        const max_scroll = @max(0.0, total_h - window);
         const row_top = @as(f32, @floatFromInt(idx)) * RAIL_ROW_PITCH;
         const row_bot = row_top + RAIL_ROW_H + 36.0;
         var target = self.playback_rail.scroll_y.target;
         if (row_top < target) target = row_top;
-        if (row_bot > target + RAIL_LIST_HEIGHT) target = row_bot - RAIL_LIST_HEIGHT;
+        if (row_bot > target + window) target = row_bot - window;
         self.playback_rail.scroll_y.setTarget(std.math.clamp(target, 0.0, max_scroll), self.reduced_motion);
     }
 
+    /// Leaves the chapters list for the awake OSD: back on the Chapters pill (no seek) or, after a
+    /// jump, on the scrub bar.
+    fn closeChapterRail(self: *AppState, control: types.OsdControl) void {
+        self.playback_rail.open = false;
+        self.playback_rail.slide.set(false, self.reduced_motion);
+        self.focus_zone = .playback_osd;
+        self.playback.osd_control = control;
+        self.wakeOsd();
+        self.syncUpNextVisibility(false);
+        self.syncCaptionSafeRect();
+        self.syncPlaybackOverlayState();
+    }
+
+    fn handleChapterRailDpad(self: *AppState, action: types.DpadAction) void {
+        const count = self.playback_info.chapters.len;
+        switch (action) {
+            .back, .left => {
+                self.closeChapterRail(if (self.chaptersUsable()) .chapters else .scrub);
+                if (action == .left) self.repeat_latch = .left;
+            },
+            .up => {
+                if (self.playback_rail.selected_idx > 0) {
+                    self.playback_rail.selected_idx -= 1;
+                    self.updatePlaybackRailScroll();
+                }
+            },
+            .down => {
+                if (count > 0 and self.playback_rail.selected_idx + 1 < count) {
+                    self.playback_rail.selected_idx += 1;
+                    self.updatePlaybackRailScroll();
+                }
+            },
+            .select => {
+                if (self.playback_rail.selected_idx >= count) return;
+                const target = self.playback.clampPos(self.playback_info.chapters[self.playback_rail.selected_idx].start_secs);
+                self.closeChapterRail(.scrub);
+                self.emitAbsoluteSeek3(target, null);
+                self.rearmSegmentsOnUserSeek(target);
+                self.syncPlaybackOverlayState();
+            },
+            .play_pause => {
+                self.playback.paused = !self.playback.paused;
+                self.pushCommand("{\"cmd\":\"playback_toggle\"}");
+            },
+            else => {},
+        }
+    }
+
     fn handlePlaybackRailDpad(self: *AppState, action: types.DpadAction) void {
+        if (self.playback_rail.chapters) {
+            self.handleChapterRailDpad(action);
+            return;
+        }
         if (action == .back) {
             self.closePlaybackRail();
             return;
@@ -6070,6 +6484,15 @@ pub const AppState = struct {
                     .switch_source => {
                         self.closePlaybackRail();
                         self.openSourcePickerForPlayback();
+                    },
+                    .sync_timing => {
+                        // Live toggle; the rail stays open and the shell re-pushes tracks JSON.
+                        const want_original = !self.playback.sync_timing_original;
+                        self.playback.sync_timing_original = want_original;
+                        self.pushCommand(if (want_original)
+                            "{\"cmd\":\"subtitle_timing\",\"original\":true}"
+                        else
+                            "{\"cmd\":\"subtitle_timing\",\"original\":false}");
                     },
                 }
             },
@@ -6252,6 +6675,7 @@ pub const AppState = struct {
         self.source_picker.start_fresh = false;
         self.source_picker.cue_lamp.snap(if (self.source_picker.hasInlineCue()) self.source_picker.progressFraction() else 0.0);
         self.source_picker.selected_idx = 0;
+        self.source_picker.resetPrintDwell(true);
         self.source_picker.scroll_y.snap(0.0);
         if (self.source_picker.response) |*old| old.deinit(self.allocator);
         self.source_picker.response = null;
@@ -6296,6 +6720,8 @@ pub const AppState = struct {
     }
 
     fn updateSourcePickerScroll(self: *AppState) void {
+        // Focus moved to another row: the Print slot empties (100 ms out) and waits for a new dwell.
+        self.source_picker.resetPrintDwell(self.reduced_motion);
         const visible_rows: usize = 5;
         if (self.source_picker.selected_idx >= visible_rows) {
             const scroll = @as(f32, @floatFromInt(self.source_picker.selected_idx - visible_rows + 1)) * SOURCE_ROW_PITCH;
@@ -6416,6 +6842,9 @@ pub const AppState = struct {
 
     pub fn update(self: *AppState, dt_raw: f32) void {
         const dt = std.math.clamp(dt_raw, 0.0, 0.1);
+        // Wall-clock deadlines (countdowns, House Lights) count a hitched or low-rate frame's
+        // real elapsed time; animation steps keep the 0.1 s clamp.
+        const dt_wall = std.math.clamp(dt_raw, 0.0, 1.0);
         self.elapsed_secs += dt;
         self.clock.advance(dt);
 
@@ -6525,6 +6954,9 @@ pub const AppState = struct {
         self.post_episode.tween.stepFade(dt, self.reduced_motion);
         self.playback_rail.slide.step(dt, self.reduced_motion);
         self.playback_rail.scroll_y.step(dt, self.reduced_motion);
+        // House Lights' arm timer and drift read wall time: in its steady states the shell
+        // renders at ~4 Hz (frame status bit 8) and passes the real elapsed time.
+        self.updateWave2aOverlays(dt, dt_wall);
 
         // Request deadlines: dropped network replies never deadlock paging, seasons, pairing or the trailer stage.
         if (self.episode_tray.loading_season != null) {
@@ -6647,7 +7079,7 @@ pub const AppState = struct {
                 !self.up_next_countdown_emitted)
             {
                 if (self.up_next_countdown_secs > 0.0) {
-                    self.up_next_countdown_secs = @max(0.0, self.up_next_countdown_secs - dt);
+                    self.up_next_countdown_secs = @max(0.0, self.up_next_countdown_secs - dt_wall);
                 }
                 if (self.up_next_countdown_secs <= 0.0) {
                     self.up_next_countdown_active = false;
@@ -6660,7 +7092,7 @@ pub const AppState = struct {
                         if (q.next_episode) |*nxt| {
                             var sid_buf: [64]u8 = undefined;
                             const sid = sid_buf[0..copyClipped(&sid_buf, q.series_id)];
-                            self.emitPlayNextEpisode(sid, nxt.season, nxt.episode, true, true, false);
+                            self.emitPlayNextEpisode(sid, nxt.season, nxt.episode, true, true, false, true);
                         }
                     }
                 }
@@ -6669,7 +7101,7 @@ pub const AppState = struct {
             !self.episode_tray.open and !self.source_picker.open and !self.pairing.open and !self.resume_prompt.open)
         {
             if (self.post_episode.countdown_secs > 0.0) {
-                self.post_episode.countdown_secs = @max(0.0, self.post_episode.countdown_secs - dt);
+                self.post_episode.countdown_secs = @max(0.0, self.post_episode.countdown_secs - dt_wall);
             }
             if (self.post_episode.countdown_secs <= 0.0 and !self.post_episode.countdown_emitted) {
                 self.post_episode.countdown_emitted = true;
@@ -6677,7 +7109,7 @@ pub const AppState = struct {
                 if (self.post_episode.has_next and self.post_episode.series_id_len > 0) {
                     var sid_buf: [64]u8 = undefined;
                     const sid = sid_buf[0..copyClipped(&sid_buf, self.post_episode.seriesId())];
-                    self.emitPlayNextEpisode(sid, self.post_episode.next_season, self.post_episode.next_episode, true, true, false);
+                    self.emitPlayNextEpisode(sid, self.post_episode.next_season, self.post_episode.next_episode, true, true, false, true);
                 }
             }
         }
@@ -6685,8 +7117,54 @@ pub const AppState = struct {
         self.syncPlaybackOverlayState();
     }
 
+    /// House Lights, Credit Dark and the Print dwell slot (Wave 2A).
+    fn updateWave2aOverlays(self: *AppState, dt: f32, dt_wall: f32) void {
+        const rm = self.reduced_motion;
+        // House Lights: arm after 25 s paused with no input; lift the moment it stops being eligible.
+        const eligible = self.houseLightsEligible();
+        if (self.house_veil.on) {
+            if (!eligible) {
+                self.liftHouseLights();
+            } else {
+                self.house_drift_secs = @mod(self.house_drift_secs + dt_wall, 180.0 * 127.0);
+            }
+        } else if (eligible) {
+            self.house_idle_secs += dt_wall;
+            if (self.house_idle_secs >= HOUSE_LIGHTS_ARM_SECS) self.lightHouseLights();
+        } else {
+            self.house_idle_secs = 0.0;
+        }
+        self.house_veil.step(dt, 0.0, if (rm) 0.08 else 1.2, if (rm) 0.08 else 0.18);
+        self.house_text.step(dt, if (rm) 0.0 else 0.4, if (rm) 0.08 else 0.8, if (rm) 0.08 else 0.18);
+        self.house_chrome.step(dt, 0.0, if (rm) 0.08 else 0.2, if (rm) 0.08 else 0.18);
+
+        // Credit Dark: follows the exact-credits Up Next card in (240 ms late, 700 ms) and lifts
+        // within 160 ms the moment the card is dismissed, suppressed, seeked out of, or the OSD wakes.
+        self.credit_dark.set(self.creditDarkWanted());
+        self.credit_dark.step(dt, if (rm) 0.0 else 0.24, if (rm) 0.08 else 0.7, if (rm) 0.08 else 0.16);
+
+        // The Print: 700 ms dwell on one Source Picker row, then 220 ms in (100 ms out; RM 80/0).
+        const sp = &self.source_picker;
+        if (sp.open and !sp.loading) {
+            const resp_len = if (sp.response) |r| r.candidates.len else 0;
+            const has_print = sp.selected_idx < resp_len and sp.response.?.candidates[sp.selected_idx].print != null;
+            if (sp.print_fade.on and sp.print_idx != sp.selected_idx) sp.resetPrintDwell(rm);
+            if (has_print and !sp.print_fade.on) {
+                sp.print_dwell_secs += dt;
+                if (sp.print_dwell_secs >= PRINT_DWELL_SECS) {
+                    sp.print_idx = sp.selected_idx;
+                    sp.print_fade.set(true);
+                }
+            }
+        } else if (sp.print_fade.visible()) {
+            sp.resetPrintDwell(rm);
+        }
+        sp.print_fade.step(dt, 0.0, if (rm) 0.08 else 0.22, if (rm) 0.0 else 0.10);
+    }
+
     pub fn transparentPlayback(self: *const AppState) bool {
         return self.playback.active and self.osd_alpha.value <= OVERLAY_VISIBLE_EPS and
+            !self.house_veil.visible() and !self.credit_dark.visible() and
             !self.playback.skip_active and self.playback.skip_linger_secs <= 0.0 and
             !self.playback_rail.open and self.playback_rail.slide.progress <= OVERLAY_VISIBLE_EPS and
             !self.episode_tray.open and self.episode_tray.tween.progress <= OVERLAY_VISIBLE_EPS and
@@ -6700,6 +7178,28 @@ pub const AppState = struct {
             self.resume_prompt.overlay_alpha.value <= OVERLAY_VISIBLE_EPS;
     }
 
+    /// Wave 2A transitions that need full-rate frames: the veils fading and the Print's 700 ms
+    /// dwell. House Lights' steady states (arming, lit) only need [`wantsLowRateFrames`].
+    fn wave2aNeedsFrame(self: *const AppState) bool {
+        if (!self.house_veil.isSettled() or !self.house_text.isSettled() or !self.house_chrome.isSettled()) return true;
+        if (!self.credit_dark.isSettled()) return true;
+        const sp = &self.source_picker;
+        if (!sp.print_fade.isSettled()) return true;
+        if (sp.open and !sp.loading and !sp.print_fade.on) {
+            if (sp.response) |r| {
+                if (sp.selected_idx < r.candidates.len and r.candidates[sp.selected_idx].print != null) return true;
+            }
+        }
+        return false;
+    }
+
+    /// Steady states that only need a slow cadence: the paused 25 s House Lights arm timer and
+    /// the lit plate's pixel drift (at most ~0.4 px/s). The shell renders these at ~4 Hz instead
+    /// of 60, so a paused film costs almost nothing.
+    pub fn wantsLowRateFrames(self: *const AppState) bool {
+        return self.house_veil.on or self.houseLightsEligible();
+    }
+
     pub fn needsNextFrame(self: *const AppState) bool {
         if (self.feed_loading or self.series.loading or self.pairing.loading or
             self.episode_tray.loading_season != null or
@@ -6707,6 +7207,8 @@ pub const AppState = struct {
             (self.trailer_active and !self.trailer_surface_ready) or self.trailer_dwelling or
             self.osd_resume_pending or self.playback_stop_pending or
             (self.resume_prompt.open and self.resume_prompt.resolving)) return true;
+
+        if (self.wave2aNeedsFrame()) return true;
 
         if (!self.source_picker.scroll_y.isSettled() or !self.source_picker.overlay_alpha.isSettled() or
             !self.source_picker.cue_lamp.isSettled() or
@@ -6977,7 +7479,7 @@ pub const AppState = struct {
             },
             .play_next_episode => {
                 if (season != null and episode != null) {
-                    self.emitPlayNextEpisode(media_id, season.?, episode.?, false, start_fresh, resume_confirmed);
+                    self.emitPlayNextEpisode(media_id, season.?, episode.?, false, start_fresh, resume_confirmed, false);
                 }
                 if (close_tray and self.episode_tray.open) self.closeEpisodeTrayEx(false);
                 self.post_episode.active = false;
@@ -7090,6 +7592,10 @@ pub const AppState = struct {
         self.pushCommand(fbs.getWritten());
     }
 
+    /// `binge` marks a Play Next press or countdown expiry on the queue's own next episode: only
+    /// those may be adopted into the live player (seamless binge), and they carry the outgoing
+    /// `playback_id` so a late command can never bind to a newer item. Tray and resume picks
+    /// always start fresh.
     fn emitPlayNextEpisode(
         self: *AppState,
         media_id: []const u8,
@@ -7098,6 +7604,7 @@ pub const AppState = struct {
         mark_current_watched: bool,
         start_from_beginning: bool,
         resume_confirmed: bool,
+        binge: bool,
     ) void {
         self.source_picker.dismissed_pending = false;
         self.playback_stop_pending = false;
@@ -7115,6 +7622,15 @@ pub const AppState = struct {
         }) catch return;
         if (!start_from_beginning) w.writeAll(",\"start_from_beginning\":false") catch return;
         if (resume_confirmed) w.writeAll(",\"resume_confirmed\":true") catch return;
+        if (binge) {
+            w.writeAll(",\"binge\":true") catch return;
+            if (self.playback_queue.payload) |*q| {
+                if (q.playbackId().len > 0) {
+                    w.writeAll(",\"playback_id\":") catch return;
+                    std.json.encodeJsonString(q.playbackId(), .{}, w) catch return;
+                }
+            }
+        }
         w.writeAll("}") catch return;
         self.pushCommand(fbs.getWritten());
     }

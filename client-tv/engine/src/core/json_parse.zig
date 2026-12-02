@@ -362,6 +362,7 @@ fn parseStreamCandidate(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !
     cand.filename = try types.dupeOpt(allocator, getStr(obj, "filename"));
     cand.direct_url = try types.dupeOpt(allocator, getStr(obj, "direct_url"));
     cand.provenance = try types.dupeOpt(allocator, getStr(obj, "provenance"));
+    cand.print = try types.dupeOpt(allocator, getStr(obj, "print"));
     cand.veto_line = try types.dupeOpt(allocator, getStr(obj, "veto_line"));
     cand.release_group = try types.dupeOpt(allocator, getStr(obj, "release_group"));
     return cand;
@@ -979,6 +980,14 @@ pub fn parsePlaybackTracks(allocator: std.mem.Allocator, json_bytes: []const u8)
     }
 
     const unsup = getU64(o, "unsupported_sub_count") orelse 0;
+    var sync_available = false;
+    var sync_original = false;
+    if (o.get("sync_timing")) |sv| {
+        if (sv == .object) {
+            sync_available = getBoolOpt(sv.object, "available") orelse false;
+            sync_original = getBoolOpt(sv.object, "original") orelse false;
+        }
+    }
     return .{
         .audio_label = audio_label,
         .subtitle_label = subtitle_label,
@@ -991,5 +1000,54 @@ pub fn parsePlaybackTracks(allocator: std.mem.Allocator, json_bytes: []const u8)
         .external_message = external_message,
         .subtitle_tracks = try sub_list.toOwnedSlice(),
         .audio_tracks = try aud_list.toOwnedSlice(),
+        .sync_available = sync_available,
+        .sync_original = sync_original,
     };
+}
+
+/// Parses `nativeSetPlaybackInfoJson` (Wave 2A contract §1):
+/// `{"chapters":[{"start":0.0,"title":"Prologue"},...],"print":"4K · …"|null,"print_verified":bool}`.
+/// Chapters are kept ascending, deduped within 0.5 s, capped at 128, with display-ready titles.
+pub fn parsePlaybackInfo(allocator: std.mem.Allocator, json_bytes: []const u8) !types.PlaybackInfoPayload {
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidPlaybackInfoPayload;
+    const root = parsed.value.object;
+
+    var out = types.PlaybackInfoPayload{ .print_verified = getBool(root, "print_verified") };
+    errdefer out.deinit(allocator);
+
+    var list = std.ArrayList(types.PlaybackChapter).init(allocator);
+    errdefer {
+        for (list.items) |c| {
+            if (c.title.len > 0) allocator.free(c.title);
+        }
+        list.deinit();
+    }
+    if (root.get("chapters")) |cv| {
+        if (cv == .array) {
+            var last_start: f32 = -1.0;
+            for (cv.array.items) |entry| {
+                if (list.items.len >= types.MAX_PLAYBACK_CHAPTERS) break;
+                if (entry != .object) continue;
+                const eo = entry.object;
+                const start_raw = getF64(eo, "start") orelse continue;
+                if (start_raw < 0.0) continue;
+                const start: f32 = types.sanitizeSecs(@floatCast(start_raw));
+                if (list.items.len > 0 and start < last_start + 0.5) continue;
+                const title = try types.chapterDisplayTitle(allocator, getStrRaw(eo, "title"));
+                list.append(.{ .start_secs = start, .title = title }) catch |err| {
+                    if (title.len > 0) allocator.free(title);
+                    return err;
+                };
+                last_start = start;
+            }
+        }
+    }
+    out.chapters = try list.toOwnedSlice();
+    if (getStr(root, "print")) |p| {
+        const trimmed = std.mem.trim(u8, p, " \t\r\n");
+        if (trimmed.len > 0) out.print = try allocator.dupe(u8, trimmed);
+    }
+    return out;
 }

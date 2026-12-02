@@ -50,7 +50,13 @@ enum class DpadAction(val code: Int, val wire: String) {
     BACK(6, "back"),
     HOME(7, "home"),
     PLAY_PAUSE(8, "play_pause"),
-    TRAILER(9, "trailer");
+    TRAILER(9, "trailer"),
+
+    /** Remote Next / Skip Forward during playback: the engine hops to the next chapter start. */
+    MEDIA_NEXT(10, "media_next"),
+
+    /** Remote Previous / Skip Backward during playback: chapter restart or previous chapter. */
+    MEDIA_PREV(11, "media_prev");
 
     companion object {
         fun fromWire(value: String?): DpadAction? = entries.firstOrNull { it.wire == value }
@@ -163,6 +169,9 @@ sealed interface EngineCommand {
     data class SelectSubtitle(val id: String) : EngineCommand
     data class SelectAudio(val id: String) : EngineCommand
     data object FetchExternalSubtitles : EngineCommand
+
+    /** Rail escape for an auto-synced online subtitle: [original] is the NEW desired state. */
+    data class SubtitleTiming(val original: Boolean) : EngineCommand
     data class Search(val query: String) : EngineCommand
 
     // Optional extensions beyond the required set.
@@ -199,6 +208,10 @@ sealed interface EngineCommand {
         val markCurrentWatched: Boolean = false,
         val startFromBeginning: Boolean = true,
         val resumeConfirmed: Boolean = false,
+        /** A Play Next press / countdown expiry on the queue's own next episode (may adopt). */
+        val binge: Boolean = false,
+        /** The playback id the binge was pressed on; a stale one never adopts. */
+        val playbackId: String? = null,
     ) : EngineCommand
     data class PlaybackOverlayState(
         val trayOpen: Boolean,
@@ -323,6 +336,8 @@ sealed interface EngineCommand {
                 "select_subtitle" -> o.str("id")?.let { SelectSubtitle(it) }
                 "select_audio" -> o.str("id")?.let { SelectAudio(it) }
                 "fetch_external_subtitles" -> FetchExternalSubtitles
+                // No default: guessing would silently flip the viewer's timing choice.
+                "subtitle_timing" -> (o.opt("original") as? Boolean)?.let { SubtitleTiming(it) }
                 // An empty query is meaningful: it clears the results.
                 "search" -> if (o.isNull("query")) null else Search(o.optString("query"))
                 "fetch_pairing" -> FetchPairing
@@ -366,6 +381,8 @@ sealed interface EngineCommand {
                             o.optBoolean("mark_current_watched", false),
                             o.optBoolean("start_from_beginning", true),
                             o.optBoolean("resume_confirmed", false),
+                            binge = o.optBoolean("binge", false),
+                            playbackId = o.str("playback_id")?.takeIf { it.isNotEmpty() },
                         )
                     }
                 }
@@ -1049,8 +1066,17 @@ data class PlayContext(
             }
     }
 
-    /** Body for `POST /api/v1/subtitles/search` (`velvet_proto::SubtitleSearchRequest`). */
-    fun subtitleSearchRequest(languages: List<String>, filename: String? = null): JSONObject {
+    /**
+     * Body for `POST /api/v1/subtitles/search` (`velvet_proto::SubtitleSearchRequest`). The
+     * playing release's [infoHash] / [fileIdx] let the brain find its byte truth (OpenSubtitles
+     * hash match) and lease Cue-Clock auto-sync for exactly that file.
+     */
+    fun subtitleSearchRequest(
+        languages: List<String>,
+        filename: String? = null,
+        infoHash: String? = null,
+        fileIdx: Int? = null,
+    ): JSONObject {
         val ids = item?.optJSONObject("ids")
         val imdb = ids?.str("imdb")
         val tmdb = ids?.longOrNull("tmdb") ?: MediaRef.parse(mediaId).tmdbId
@@ -1064,6 +1090,11 @@ data class PlayContext(
             .apply {
                 val cleaned = filename?.trim()?.takeIf { it.isNotEmpty() }
                 if (cleaned != null) put("filename", cleaned)
+                val hash = infoHash?.trim()?.takeIf { it.isNotEmpty() }
+                if (hash != null) {
+                    put("info_hash", hash)
+                    if (fileIdx != null && fileIdx >= 0) put("file_idx", fileIdx)
+                }
             }
     }
 

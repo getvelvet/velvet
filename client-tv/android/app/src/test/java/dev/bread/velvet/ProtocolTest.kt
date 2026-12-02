@@ -68,9 +68,12 @@ class ProtocolTest {
 
     @Test
     fun dpadCodesMatchTheJniContract() {
-        assertEquals((0..9).toList(), DpadAction.entries.map { it.code })
+        assertEquals((0..11).toList(), DpadAction.entries.map { it.code })
         assertEquals(
-            listOf("up", "down", "left", "right", "select", "long_select", "back", "home", "play_pause", "trailer"),
+            listOf(
+                "up", "down", "left", "right", "select", "long_select", "back", "home", "play_pause", "trailer",
+                "media_next", "media_prev",
+            ),
             DpadAction.entries.map { it.wire },
         )
     }

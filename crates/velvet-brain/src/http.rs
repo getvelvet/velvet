@@ -156,6 +156,11 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/streams/play", post(play_stream))
         .route("/api/v1/playback/outcome", post(playback_outcome))
         .route("/api/v1/subtitles/search", post(search_subtitles))
+        // Every reply on the capability route, extractor rejections included, is no-store.
+        .route(
+            "/api/v1/subtitles/sync",
+            get(subtitle_sync_status).layer(axum::middleware::map_response(no_store_async)),
+        )
         .route("/api/v1/trailer/{kind}/{tmdb_id}", get(trailer))
         .route("/api/v1/progress", post(progress))
         .route("/api/v1/progress/batch", post(progress_batch))
@@ -868,19 +873,133 @@ async fn resolve_stream(
 
 async fn search_subtitles(
     State(state): State<Arc<BrainState>>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     Json(request): Json<SubtitleSearchRequest>,
 ) -> Result<Json<SubtitleSearchResponse>, ApiError> {
-    state
-        .search_subtitles(request)
+    let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
+    let peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
+    let mut response = state
+        .search_subtitles_for_peer(request.clone(), peer)
         .await
+        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
+    if lan {
+        // Leases only against a stream this same peer played.
+        state.lease_subtitle_sync(&request, &mut response.subtitles, peer).await;
+    }
+    Ok(Json(response))
+}
+
+/// A request straight from the viewer's own network (never through a proxy),
+/// or any peer when preflight may reach private hosts (local fixtures).
+fn direct_lan_peer(
+    state: &BrainState,
+    connect: Option<&Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> bool {
+    let peer = peer_ip(connect).filter(|_| !forwarded(headers));
+    peer.is_some_and(crate::preflight::peer_on_lan) || state.preflight.prober().allows_private()
+}
+
+#[derive(Deserialize)]
+struct SubtitleFileQuery {
+    /// A Cue-Clock auto-sync lease (`ExternalSubtitle::sync_id`). Query only:
+    /// request spans record the path, never the query.
+    sync: Option<String>,
+}
+
+/// The lease id is a capability: never printed.
+impl std::fmt::Debug for SubtitleFileQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubtitleFileQuery")
+            .field("sync", &self.sync.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+struct SubtitleSyncQuery {
+    id: String,
+}
+
+impl std::fmt::Debug for SubtitleSyncQuery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubtitleSyncQuery").field("id", &"<redacted>").finish()
+    }
+}
+
+/// What a Cue-Clock lease applied (authenticated, unlike the file route), for the TV it was
+/// issued to only: any other peer, or a forwarded request, gets the same 404 as an unknown
+/// id. The id is a capability, so no reply (found or not) is ever cached (see the route's
+/// no-store layer).
+async fn subtitle_sync_status(
+    State(state): State<Arc<BrainState>>,
+    query: Result<Query<SubtitleSyncQuery>, axum::extract::rejection::QueryRejection>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> Response {
+    let Ok(Query(query)) = query else {
+        return api_error(StatusCode::BAD_REQUEST, "missing subtitle sync id").into_response();
+    };
+    let peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
+    state
+        .subsync
+        .status(&query.id, peer)
         .map(Json)
-        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "unknown subtitle sync"))
+        .into_response()
+}
+
+async fn no_store_async(response: Response) -> Response {
+    no_store(response)
+}
+
+fn no_store(mut response: Response) -> Response {
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    response
 }
 
 async fn subtitle_file(
     State(state): State<Arc<BrainState>>,
     AxumPath(filename): AxumPath<String>,
+    Query(query): Query<SubtitleFileQuery>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+) -> Response {
+    // A leased (or attempted-lease) URL is per viewer and per play: no reply to it, an error
+    // included, is ever cached.
+    let attempted = query.sync.is_some();
+    let reply = subtitle_file_reply(state, filename, query, connect, headers).await.into_response();
+    if attempted { no_store(reply) } else { reply }
+}
+
+async fn subtitle_file_reply(
+    state: Arc<BrainState>,
+    filename: String,
+    query: SubtitleFileQuery,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    // Decide what the lease may do before any upstream byte moves: it must cover exactly
+    // this file, for the same direct LAN peer whose play it was issued against. Another TV
+    // (or a forwarded request) presenting a live lease for this file gets a 404; an unknown
+    // or expired id still gets the published timing, so a sidecar never fails to load.
+    let attempted = query.sync.is_some();
+    let peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
+    let mut lease = None;
+    if let Some(id) = query.sync {
+        match state.subsync.redemption(&id, &filename, peer) {
+            crate::subsync::Redemption::WrongPeer => {
+                return Err(api_error(StatusCode::NOT_FOUND, "subtitle not found"));
+            }
+            crate::subsync::Redemption::Covered if direct_lan_peer(&state, connect.as_ref(), &headers) => {
+                lease = Some(id);
+            }
+            _ => {}
+        }
+    }
     let Some((mime, bytes)) = state
         .subtitles
         .fetch_file(&filename)
@@ -889,6 +1008,16 @@ async fn subtitle_file(
     else {
         return Err(api_error(StatusCode::NOT_FOUND, "subtitle not found"));
     };
+    let bytes = match lease {
+        Some(id) => {
+            state
+                .subsync
+                .serve(state.preflight.prober(), &id, &filename, peer, &mime, bytes)
+                .await
+                .body
+        }
+        None => bytes,
+    };
     let content_type = format!("{mime}; charset=utf-8");
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -896,9 +1025,10 @@ async fn subtitle_file(
         HeaderValue::from_str(&content_type)
             .unwrap_or_else(|_| HeaderValue::from_static("text/plain; charset=utf-8")),
     );
+    // A leased (or attempted-lease) URL is per viewer and per play: never shared.
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static("public, max-age=3600"),
+        HeaderValue::from_static(if attempted { "private, no-store" } else { "public, max-age=3600" }),
     );
     Ok((StatusCode::OK, headers, Body::from(bytes)).into_response())
 }
@@ -1434,6 +1564,10 @@ async fn after_debrid_play(
     // never the brain at home and a remote TV at once.
     let local_peer = peer.is_some_and(crate::preflight::peer_on_lan) || state.preflight.prober().allows_private();
     if local_peer {
+        // In memory only, for Cue-Clock subtitle auto-sync on this same play.
+        state
+            .subsync
+            .remember_stream(&crate::preflight::normalize_hash(info_hash), key, peer, &playback.direct_url, &playback.headers);
         state.preflight.spawn_probe(
             state.db.clone(),
             playback.direct_url.clone(),
@@ -2170,6 +2304,134 @@ mod tests {
             let _ = serve(listener, server_state).await;
         });
         (format!("http://{addr}"), state, dir)
+    }
+
+    #[tokio::test]
+    async fn subtitle_sync_leases_never_reach_upstream_from_a_non_lan_peer() {
+        let (base, state, dir) = test_server().await;
+        let file = format!("{}.srt", "c".repeat(64));
+        let body = "1\n00:00:01,000 --> 00:00:02,000\nHi\n\n";
+        state.subtitles.seed_file_for_test(&file, "application/x-subrip", body.as_bytes().to_vec());
+        let hash = "b".repeat(40);
+        // A stream nothing listens on: an upstream attempt would settle the lease as unreadable.
+        // Played by this same (loopback) client, so only the LAN rule can refuse it.
+        let me = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        state.subsync.remember_stream(&hash, 0, me, "https://203.0.113.9/never.mkv", &[]);
+        let id = state
+            .subsync
+            .issue(
+                &hash,
+                0,
+                me,
+                crate::subsync::LeasedSubtitle {
+                    file: file.clone(),
+                    language: "en".into(),
+                    hearing_impaired: false,
+                },
+            )
+            .unwrap();
+        let client = reqwest::Client::new();
+
+        // Plain URLs keep the shared cache policy.
+        let plain = client.get(format!("{base}/api/v1/subtitles/file/{file}")).send().await.unwrap();
+        assert_eq!(plain.status(), StatusCode::OK);
+        assert_eq!(plain.headers()[header::CACHE_CONTROL], "public, max-age=3600");
+
+        // Loopback is not the viewer's LAN: the lease is ignored before any stream byte moves,
+        // and the reply is never cached.
+        let leased = client
+            .get(format!("{base}/api/v1/subtitles/file/{file}?sync={id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(leased.status(), StatusCode::OK);
+        assert_eq!(leased.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(leased.text().await.unwrap(), body);
+        // A forwarded request is never the TV the lease was issued to: 404 on both routes.
+        for url in [
+            format!("{base}/api/v1/subtitles/file/{file}?sync={id}"),
+            format!("{base}/api/v1/subtitles/sync?id={id}"),
+        ] {
+            let forwarded = client
+                .get(url)
+                .header("x-forwarded-for", "192.168.1.20")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(forwarded.status(), StatusCode::NOT_FOUND);
+            assert_eq!(forwarded.headers()[header::CACHE_CONTROL], "private, no-store");
+        }
+        let status: serde_json::Value = client
+            .get(format!("{base}/api/v1/subtitles/sync?id={id}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "pending", "{status}");
+        assert_eq!(status["source"], "mkv_cues");
+
+        // A lease for another file, or no lease at all: original bytes, still uncached.
+        let other = client
+            .get(format!("{base}/api/v1/subtitles/file/{file}?sync={}", "0".repeat(32)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(other.headers()[header::CACHE_CONTROL], "private, no-store");
+        assert_eq!(other.text().await.unwrap(), body);
+        let unknown = client
+            .get(format!("{base}/api/v1/subtitles/sync?id={}", "0".repeat(32)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+        assert_eq!(unknown.headers()[header::CACHE_CONTROL], "private, no-store");
+        let known = client
+            .get(format!("{base}/api/v1/subtitles/sync?id={id}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(known.headers()[header::CACHE_CONTROL], "private, no-store");
+
+        // Another TV's live lease for this very file: 404 on the file and on its status.
+        let other_tv = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 31)));
+        state.subsync.remember_stream(&hash, 0, other_tv, "https://203.0.113.9/never.mkv", &[]);
+        let theirs = state
+            .subsync
+            .issue(
+                &hash,
+                0,
+                other_tv,
+                crate::subsync::LeasedSubtitle {
+                    file: file.clone(),
+                    language: "en".into(),
+                    hearing_impaired: false,
+                },
+            )
+            .unwrap();
+        for url in [
+            format!("{base}/api/v1/subtitles/file/{file}?sync={theirs}"),
+            format!("{base}/api/v1/subtitles/sync?id={theirs}"),
+        ] {
+            let cross = client.get(url).send().await.unwrap();
+            assert_eq!(cross.status(), StatusCode::NOT_FOUND);
+            assert_eq!(cross.headers()[header::CACHE_CONTROL], "private, no-store");
+        }
+        // A malformed status request is never cached either.
+        let missing = client.get(format!("{base}/api/v1/subtitles/sync")).send().await.unwrap();
+        assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(missing.headers()[header::CACHE_CONTROL], "private, no-store");
+
+        // A capability URL whose file is gone: the error is never cached either.
+        let gone = client
+            .get(format!("{base}/api/v1/subtitles/file/{}.srt?sync={id}", "d".repeat(64)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+        assert_eq!(gone.headers()[header::CACHE_CONTROL], "private, no-store");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

@@ -2856,6 +2856,7 @@ fn ticket_candidate(addon_id: &str, raw: wit_types::RawStream, ticket: &str) -> 
         provenance: None,
         veto_line: None,
         release_group: None,
+        print: None,
     }
 }
 
@@ -2890,6 +2891,7 @@ fn stream_candidate_from_wit(plugin_id: &str, raw: wit_types::RawStream) -> Opti
         provenance: None,
         veto_line: None,
         release_group: None,
+        print: None,
     })
 }
 

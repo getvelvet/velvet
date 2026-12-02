@@ -923,6 +923,22 @@ class VelvetBrainClient(
         post(api, "/api/v1/subtitles/search", request, parse = ::JSONObject, done = done)
     }
 
+    /**
+     * `GET /api/v1/subtitles/sync?id=` (authenticated): what a Cue-Clock lease applied. The id
+     * is a capability, so it only travels in the query (failures report the path alone) and the
+     * outcome never touches this client's reachability status. [done] runs on the main thread.
+     */
+    fun fetchSubtitleSync(syncId: String, done: (Result<JSONObject>) -> Unit) {
+        if (!verified) return done(Result.failure(IOException("Waiting for Brain verification")))
+        val url = apiUrl("subtitles", "sync")?.newBuilder()?.addQueryParameter("id", syncId)?.build()
+            ?: return done(Result.failure(IOException("Bad brain URL")))
+        val token = bearer
+        val request = Request.Builder().url(url).apply {
+            if (token != null) header("Authorization", "Bearer $token")
+        }.build()
+        executeRequest(api, request, toBrain = false, parse = ::JSONObject, done = done)
+    }
+
     fun fetchTrailer(ref: MediaRef, done: (Result<JSONObject>) -> Unit) {
         val tmdb = ref.tmdbId ?: return done(Result.failure(IOException("No TMDb id")))
         val url = BrainUrls.resolve(baseUrl, "/api/v1/trailer/${ref.kind}/$tmdb")

@@ -304,6 +304,8 @@ pub struct CandidateSignals {
     pub size_trusted: bool,
     pub outcome: OutcomeSignal,
     pub truth: Option<ContainerTruth>,
+    /// Average bitrate measured from the file (container size over duration), kbit/s.
+    pub measured_kbps: Option<u32>,
 }
 
 impl Default for CandidateSignals {
@@ -317,6 +319,7 @@ impl Default for CandidateSignals {
             size_trusted: true,
             outcome: OutcomeSignal::default(),
             truth: None,
+            measured_kbps: None,
         }
     }
 }
@@ -709,6 +712,10 @@ pub fn rank_candidates_v2(
         candidate.veto = result.veto;
         candidate.why = result.why;
         candidate.provenance = why.line_for(caps, result.veto);
+        candidate.print = why.print(
+            signal.measured_kbps,
+            PrintEvidence::from_truth(signal.truth.as_ref()),
+        );
         candidate.veto_line = veto_line(result.veto).map(str::to_string);
         order.push((result.sort_key(), idx));
     }
@@ -742,6 +749,56 @@ fn apply_order<T>(items: &mut [T], order: impl Iterator<Item = usize>) {
 /// Decoder for the `why: u32` provenance word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Why(pub u32);
+
+/// What the container itself read, for the Print. `why & 1` only says that facts exist, and
+/// the `Why` word merges them with release-name hints (an HDR10 file named `HDR10+`, a P7
+/// named `FEL`, a `10bit` tag over an unread bit depth). A Print shown as "Read from the
+/// file" takes its resolution, dynamic range and bit depth from here alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PrintEvidence {
+    /// The container's resolution tier (0 = not read).
+    pub height: u16,
+    /// The container's colour reading (`None` = no colour evidence).
+    pub hdr: Option<TruthHdr>,
+    /// The Dolby Vision profile from the container's configuration record.
+    pub dv_profile: Option<u8>,
+    /// The container's bit depth (0 = not read).
+    pub bit_depth: u8,
+    /// The container listed eligible audio tracks.
+    pub audio: bool,
+}
+
+impl PrintEvidence {
+    pub fn from_truth(truth: Option<&ContainerTruth>) -> Self {
+        truth.map_or_else(Self::default, |t| Self {
+            height: t.height,
+            hdr: t.hdr,
+            dv_profile: t.dv_profile,
+            bit_depth: t.bit_depth,
+            audio: t.audio_codec_mask != 0,
+        })
+    }
+
+    /// The dynamic-range slot as read: the measured Dolby Vision profile (FEL / MEL are not
+    /// in the container, so never claimed), the colour class as recorded (never promoted),
+    /// and `10-bit` only for a bit depth the container actually reported.
+    fn dynamic_range(self) -> &'static str {
+        match self.hdr {
+            Some(TruthHdr::Dv | TruthHdr::DvHdr10) => match self.dv_profile {
+                Some(5) => "Dolby Vision P5",
+                Some(7) => "Dolby Vision P7",
+                Some(8) => "Dolby Vision P8",
+                _ => "Dolby Vision",
+            },
+            Some(TruthHdr::Hdr10Plus) => "HDR10+",
+            Some(TruthHdr::Hdr10) => "HDR10",
+            Some(TruthHdr::Hlg) => "HLG",
+            Some(TruthHdr::Sdr) | None if self.bit_depth == 12 => "12-bit",
+            Some(TruthHdr::Sdr) | None if self.bit_depth == 10 => "10-bit",
+            Some(TruthHdr::Sdr) | None => "",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WhyAudio {
@@ -926,6 +983,72 @@ impl Why {
     /// client styles them from `why & 1`).
     pub fn line_for(self, caps: &DeviceCaps, veto: u32) -> Option<String> {
         self.render(self.shown_dynamic_range(caps, veto))
+    }
+
+    /// The Print, shown after a dwell in the source picker and in the paused OSD:
+    /// `[resolution] · [dynamic range] · [audio] · [bitrate] · [source | Community pick]`.
+    ///
+    /// It describes the release itself, not this display. Facts read from the
+    /// container carry their full names (the Dolby Vision profile, the measured
+    /// bitrate); release-name facts stay generic and never claim a bitrate. The
+    /// client prefixes "Read from the file" or "From the release name" from
+    /// `why & 1`, so a verified Print takes resolution, dynamic range and bit
+    /// depth from the container alone (`read`) and omits whatever it did not
+    /// read. The origin (source, community pick) describes the release, never a
+    /// measurement. Plain Latin text and the middle dot only.
+    pub fn print(self, measured_kbps: Option<u32>, read: PrintEvidence) -> Option<String> {
+        let verified = self.verified();
+        let mut tokens: Vec<String> = Vec::with_capacity(5);
+        let resolution = match if verified { read.height } else { self.height() } {
+            2160 => Some("4K"),
+            1080 => Some("1080p"),
+            720 => Some("720p"),
+            576 => Some("576p"),
+            480 => Some("480p"),
+            _ => None,
+        };
+        tokens.extend(resolution.map(str::to_string));
+        let range = if verified {
+            read.dynamic_range()
+        } else {
+            match self.hdr_class() {
+                4 | 5 => "Dolby Vision",
+                3 => "HDR10+",
+                2 => "HDR10",
+                1 => "HLG",
+                _ if self.ten_bit() => "10-bit",
+                _ => "",
+            }
+        };
+        if !range.is_empty() {
+            tokens.push(range.to_string());
+        }
+        if let Some(label) = self.audio().and_then(WhyAudio::label).filter(|_| !verified || read.audio) {
+            tokens.push(match self.channels() {
+                Some(channels) => format!("{label} {channels}"),
+                None => label.to_string(),
+            });
+        }
+        if let Some(kbps) = measured_kbps.filter(|k| verified && *k >= 100) {
+            let mbps = f64::from(kbps) / 1000.0;
+            tokens.push(if mbps >= 10.0 {
+                format!("{} Mbps", mbps.round() as u32)
+            } else {
+                format!("{:.1} Mbps", (mbps * 10.0).round() / 10.0)
+            });
+        }
+        let origin = match (self.curation(), self.source_class()) {
+            (CurationTier::Best, _) => Some("Community pick"),
+            (_, 1) => Some("Blu-ray"),
+            (_, 2) => Some("WEBRip"),
+            (_, 3) => Some("WEB-DL"),
+            (_, 4) => Some("Remux"),
+            (_, 5) => Some("HDTV"),
+            _ => None,
+        };
+        tokens.extend(origin.map(str::to_string));
+        tokens.truncate(5);
+        (!tokens.is_empty()).then(|| tokens.join(" · "))
     }
 
     fn render(self, dynamic_range: Option<&'static str>) -> Option<String> {

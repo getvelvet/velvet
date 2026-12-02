@@ -451,6 +451,7 @@ pub const VelvetUi = struct {
             if (app.playback_rail.open or app.playbackRailT() > 0.01) {
                 self.buildPlaybackRail(app);
             }
+            if (app.credit_dark.level > core.state.OVERLAY_VISIBLE_EPS) self.buildCreditDark(app);
             if (app.up_next_tween.progress > core.state.OVERLAY_VISIBLE_EPS) self.buildPlaybackUpNext(app);
             if (app.seg_pill_tween.progress > core.state.OVERLAY_VISIBLE_EPS or app.seg_press_flash_secs > 0.0) {
                 self.buildPlaybackSkipChip(app);
@@ -461,6 +462,7 @@ pub const VelvetUi = struct {
             if (app.episode_tray.open or app.episode_tray.tween.progress > core.state.OVERLAY_VISIBLE_EPS) {
                 self.buildPlaybackEpisodeTray(app);
             }
+            if (app.house_veil.level > core.state.OVERLAY_VISIBLE_EPS) self.buildHouseLights(app);
         } else if (app.post_episode.active or app.post_episode.tween.progress > core.state.OVERLAY_VISIBLE_EPS) {
             self.buildPostEpisodeSlate(app);
             if (app.episode_tray.open or app.episode_tray.tween.progress > core.state.OVERLAY_VISIBLE_EPS) {
@@ -3364,7 +3366,7 @@ pub const VelvetUi = struct {
         });
         open(.{
             .layout = .{
-                .sizing = fixed(1340, if (has_cue) 776 else 710),
+                .sizing = fixed(1340, if (has_cue) 814 else 748),
                 .padding = .{ .left = 36, .right = 36, .top = 30, .bottom = 26 },
                 .childGap = if (has_cue) 14 else 18,
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
@@ -3393,7 +3395,8 @@ pub const VelvetUi = struct {
             self.buildSourcePickerCueRow(app, a);
         }
 
-        // Ranked rows — strictly bounded & clipped
+        // Ranked rows — strictly bounded & clipped — then the reserved 30px Print slot (no layout jump).
+        open(.{ .layout = .{ .sizing = fixed(1268, list_h + 8.0 + 30.0), .childGap = 8, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
         open(.{
             .layout = .{
                 .sizing = fixed(1268, list_h),
@@ -3421,6 +3424,8 @@ pub const VelvetUi = struct {
             text("Finding the best sources for your setup…", theme.FONT_REGULAR, theme.SIZE_BUTTON, theme.fade(theme.COLOR_STONE, a), 34);
         }
         close();
+        self.buildSourcePickerPrintSlot(app, a);
+        close();
 
         const selected_vetoed = blk: {
             const resp = app.source_picker.response orelse break :blk false;
@@ -3443,6 +3448,36 @@ pub const VelvetUi = struct {
         text("Close", theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
         close();
         close();
+        close();
+    }
+
+    /// The Print (Fable §4): after a 700 ms dwell the focused source's provenance tokens appear in a
+    /// reserved slot aligned to the row text column, led by where they were read from.
+    fn buildSourcePickerPrintSlot(self: *VelvetUi, app: *const core.AppState, a: f32) void {
+        const slot_w: f32 = 1268.0;
+        const text_x: f32 = 154.0; // list pad 4 + row pad 24 + resolution 104 + gap 22
+        open(.{ .layout = .{
+            .sizing = fixed(slot_w, 30),
+            .padding = .{ .left = @intFromFloat(text_x) },
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        if (app.source_picker.printCandidate()) |cand| {
+            const pa = app.source_picker.print_fade.level * a;
+            const tokens = cand.print orelse "";
+            if (pa > core.state.OVERLAY_VISIBLE_EPS and tokens.len > 0) {
+                const verified = cand.printVerified();
+                const lead: []const u8 = if (verified) "Read from the file" else "From the release name";
+                const lead_col = if (verified) theme.COLOR_STONE else theme.COLOR_PEWTER;
+                const tok_col = if (verified) theme.COLOR_BODY else theme.COLOR_STONE;
+                const sep = "  ·  ";
+                const used = self.measure(lead, theme.FONT_REGULAR, 20) + self.measure(sep, theme.FONT_REGULAR, 20);
+                const tok_fit = self.fitText(tokens, theme.FONT_REGULAR, 20, 20, @max(80.0, slot_w - text_x - used - 24.0));
+                text(lead, theme.FONT_REGULAR, 20, theme.fade(lead_col, pa), 26);
+                text(sep, theme.FONT_REGULAR, 20, theme.fade(lead_col, pa), 26);
+                text(tok_fit.s, theme.FONT_REGULAR, 20, theme.fade(tok_col, pa), 26);
+            }
+        }
         close();
     }
 
@@ -3887,7 +3922,8 @@ pub const VelvetUi = struct {
                 .optical_native => "Optical native",
                 .optical_downmix => "Optical downmix",
                 .optical_heavy => "Heavy for optical",
-                .unknown => "Audio unverified",
+                // The Print already says the audio was read from the file; "unverified" would contradict it.
+                .unknown => if (cand.printVerified()) "" else "Audio unverified",
             }
         else
             "";
@@ -3905,9 +3941,11 @@ pub const VelvetUi = struct {
     // =========================================================================
     fn buildPlaybackOsd(self: *VelvetUi, app: *const core.AppState) void {
         const tray_t = app.episode_tray.tween.eased();
-        const raw_a = app.osd_alpha.value;
+        // House Lights takes the OSD chrome out (200 ms) while the paused OSD stays logically awake.
+        const house_k = 1.0 - app.house_chrome.level;
+        const raw_a = app.osd_alpha.value * house_k;
         const a = raw_a * (1.0 - tray_t);
-        const floor_a = @max(raw_a, tray_t);
+        const floor_a = @max(raw_a, tray_t * house_k);
         if (floor_a <= core.state.OVERLAY_VISIBLE_EPS) return;
 
         // Airy Projection Room scrims: keep live video breathing while holding a continuous
@@ -3964,8 +4002,14 @@ pub const VelvetUi = struct {
         close();
         close();
 
+        var pos_buf: [24]u8 = undefined;
+        const pos_str = self.dupeStr(core.clock.formatDurationSecs(app.playback.displayPosSecs(app.seek_step), &pos_buf));
+        var dur_buf: [24]u8 = undefined;
+        const dur_str = self.dupeStr(core.clock.formatDurationSecs(app.playback.dur_secs, &dur_buf));
+
         // Progressive tap-skip badge above the left edge of the scrub row (never collides with centered captions)
         const show_skip = app.playback.skip_active or app.playback.skip_linger_secs > 0.0;
+        var skip_badge_right: f32 = 0.0;
         if (show_skip) {
             const skip_delta: i32 = if (app.playback.skip_active)
                 app.playback.pendingDeltaSecs(app.seek_step)
@@ -3979,6 +4023,7 @@ pub const VelvetUi = struct {
             if (pa > 0.02) {
                 var delta_buf: [24]u8 = undefined;
                 const delta_str = self.dupeStr(core.types.SeekStep.formatDelta(skip_delta, &delta_buf));
+                skip_badge_right = PAD_X + self.measure(delta_str, theme.FONT_BOLD, theme.SIZE_BODY) + 36.0;
                 openAbs(PAD_X, 842, CONTENT_W, 46, 12, clay.CLAY_LEFT_TO_RIGHT, 22);
                 open(.{
                     .layout = .{
@@ -4010,6 +4055,11 @@ pub const VelvetUi = struct {
             }
         }
 
+        // Chapter Snap pill: names the chapter under the (pending) thumb. Chaptered files only.
+        if (app.chaptersUsable()) {
+            self.buildChapterPill(app, pos_str, dur_str, skip_badge_right, a);
+        }
+
         // Bottom: scrub row + clean 5-pill controls
         open(.{
             .layout = .{
@@ -4020,26 +4070,22 @@ pub const VelvetUi = struct {
             },
             .floating = rootFloat(PAD_X, 898, 22),
         });
-        var pos_buf: [24]u8 = undefined;
-        text(self.dupeStr(core.clock.formatDurationSecs(app.playback.displayPosSecs(app.seek_step), &pos_buf)), theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_INK, a), 28);
+        text(pos_str, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_INK, a), 28);
         var skip_spans = [_][2]f32{.{ 0.0, 0.0 }} ** core.types.MAX_SKIP_SEGMENTS;
         var chapter_ticks = [_]f32{0.0} ** core.types.MAX_CHAPTER_TICKS;
         if (app.playback.dur_secs >= 120.0) {
             if (app.playback_queue.payload) |*q| {
-                if (q.active) {
-                    if (app.skip_segments_mode != .off) {
-                        for (q.activeSegments(), 0..) |seg, si| {
-                            const s = std.math.clamp(seg.start_secs / app.playback.dur_secs, 0.0, 1.0);
-                            const e = std.math.clamp(seg.end_secs / app.playback.dur_secs, 0.0, 1.0);
-                            if (e > s) skip_spans[si] = .{ s, e };
-                        }
-                    }
-                    for (q.activeTicks(), 0..) |u, ti| {
-                        chapter_ticks[ti] = u;
+                if (q.active and app.skip_segments_mode != .off) {
+                    for (q.activeSegments(), 0..) |seg, si| {
+                        const s = std.math.clamp(seg.start_secs / app.playback.dur_secs, 0.0, 1.0);
+                        const e = std.math.clamp(seg.end_secs / app.playback.dur_secs, 0.0, 1.0);
+                        if (e > s) skip_spans[si] = .{ s, e };
                     }
                 }
             }
         }
+        // Playback-info chapters (<= 16) when the file has them, else the episodic queue's ticks.
+        _ = app.scrubTicks(&chapter_ticks);
         open(.{
             .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(40) } },
             .custom = .{ .customData = self.allocCustom(.{ .kind = .scrub_bar, .payload = .{ .scrub_bar = .{
@@ -4053,14 +4099,19 @@ pub const VelvetUi = struct {
             } } }) },
         });
         close();
-        var dur_buf: [24]u8 = undefined;
-        text(self.dupeStr(core.clock.formatDurationSecs(app.playback.dur_secs, &dur_buf)), theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, a), 28);
+        text(dur_str, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, a), 28);
         close();
 
         openAbs(PAD_X, 956, CONTENT_W, 56, 22, clay.CLAY_LEFT_TO_RIGHT, 12);
         self.osdButton(if (app.playback.paused) "Resume" else "Pause", "", if (app.playback.paused) .play else .pause, app.playback.osd_control == .play_pause, a);
-        self.osdButton("Subtitles", app.playback.subtitleLabel(), .subtitles, app.playback.osd_control == .subtitles, a);
-        self.osdButton("Audio", app.playback.audioLabel(), .audio, app.playback.osd_control == .audio, a);
+        // A sixth pill (Chapters) narrows the track values so the row never overruns its hints.
+        const value_w: f32 = if (app.chaptersUsable()) 170.0 else 220.0;
+        self.osdButtonW("Subtitles", app.playback.subtitleLabel(), .subtitles, app.playback.osd_control == .subtitles, a, value_w);
+        self.osdButtonW("Audio", app.playback.audioLabel(), .audio, app.playback.osd_control == .audio, a, value_w);
+        if (app.chaptersUsable()) {
+            const value = self.fmt("{d} of {d}", .{ app.currentChapterIndex() + 1, app.chapters().len });
+            self.osdButton("Chapters", value, .chapters, app.playback.osd_control == .chapters, a);
+        }
         self.osdButton("Sources", "", .sources, app.playback.osd_control == .sources, a);
         self.osdButton("Stop", "", .stop, app.playback.osd_control == .stop, a);
         growX();
@@ -4088,6 +4139,137 @@ pub const VelvetUi = struct {
             });
             close();
         }
+    }
+
+    /// Chapter Snap pill (Fable §3): names the chapter under the (pending) scrub thumb, centered on
+    /// the thumb, clamped to the bar, yielding 12px to the tap-skip badge. Never shown without chapters.
+    fn buildChapterPill(self: *VelvetUi, app: *const core.AppState, pos_str: []const u8, dur_str: []const u8, skip_badge_right: f32, a: f32) void {
+        if (a <= 0.02) return;
+        var label_buf: [64]u8 = undefined;
+        const label = self.dupeStr(app.chapterPillLabel(app.currentChapterIndex(), &label_buf));
+        if (label.len == 0) return;
+        const pending = app.playback.skip_active or app.playback.seek_settle_secs > 0.0;
+        const pad: f32 = 18.0;
+        const max_w: f32 = 520.0;
+        const fit = self.fitText(label, theme.FONT_REGULAR, theme.SIZE_BODY, theme.SIZE_BODY, max_w - pad * 2.0);
+        const pill_w = @min(max_w, @ceil(self.measure(fit.s, theme.FONT_REGULAR, fit.size)) + pad * 2.0);
+
+        // Mirror the scrub row geometry: pos text, 20 gap, bar (shader pads the thumb 10px), 20 gap, dur.
+        const pos_w = self.measure(pos_str, theme.FONT_REGULAR, theme.SIZE_BODY);
+        const dur_w = self.measure(dur_str, theme.FONT_REGULAR, theme.SIZE_BODY);
+        const bar_x = PAD_X + pos_w + 20.0;
+        const bar_w = @max(pill_w, CONTENT_W - pos_w - dur_w - 40.0);
+        const thumb_x = bar_x + 10.0 + (bar_w - 20.0) * app.playback.displayProgressFraction(app.seek_step);
+        var x = @max(bar_x, @min(thumb_x - pill_w * 0.5, bar_x + bar_w - pill_w));
+        if (skip_badge_right > 0.0) x = @max(x, skip_badge_right + 12.0);
+        x = @min(x, PAD_X + CONTENT_W - pill_w);
+
+        open(.{
+            .layout = .{
+                .sizing = fixed(pill_w, 44),
+                .padding = .{ .left = @intFromFloat(pad), .right = @intFromFloat(pad) },
+                .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .backgroundColor = theme.rgba(18, 16, 14, 219.0 * a),
+            .cornerRadius = clay_wrap.cornerRadius(12),
+            .border = .{
+                .color = if (pending) theme.withAlpha(theme.COLOR_ACCENT, 120.0 * a) else theme.withAlpha(theme.COLOR_INK, 43.0 * a),
+                .width = clay_wrap.borderAll(1),
+            },
+            .floating = rootFloat(@round(x), 842, 22),
+        });
+        text(fit.s, theme.FONT_REGULAR, fit.size, theme.fade(if (pending) theme.COLOR_INK else theme.COLOR_STONE, a), 30);
+        close();
+    }
+
+    /// Credit Dark (Fable §2): a flat N_CANVAS 0.30 dim plus a bottom scrim beneath the Up Next card.
+    fn buildCreditDark(self: *VelvetUi, app: *const core.AppState) void {
+        const lv = app.credit_dark.level;
+        if (lv <= core.state.OVERLAY_VISIBLE_EPS) return;
+        const c = theme.N_CANVAS;
+        open(.{
+            .layout = .{ .sizing = fixed(theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT) },
+            .backgroundColor = theme.rgba(10, 9, 8, 255.0 * 0.30 * lv),
+            .floating = rootFloat(0, 0, 24),
+        });
+        close();
+        self.scrim(0, 600, theme.VIRTUAL_WIDTH, 480, .{ c[0], c[1], c[2], 0.0 }, .{ c[0], c[1], c[2], 0.40 * lv }, false, 24);
+    }
+
+    /// House Lights (Fable §1): after a long pause the room dims, the OSD steps aside and a quiet
+    /// editorial plate names what is paused. The text block drifts a few px so it never burns in.
+    fn buildHouseLights(self: *VelvetUi, app: *const core.AppState) void {
+        const veil = app.house_veil.level;
+        if (veil <= core.state.OVERLAY_VISIBLE_EPS) return;
+        const c = theme.N_CANVAS;
+        open(.{
+            .layout = .{ .sizing = fixed(theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT) },
+            .backgroundColor = theme.rgba(10, 9, 8, 255.0 * 0.82 * veil),
+            .floating = rootFloat(0, 0, 30),
+        });
+        close();
+        self.scrim(0, 0, 1100, theme.VIRTUAL_HEIGHT, .{ c[0], c[1], c[2], 0.55 * veil }, .{ c[0], c[1], c[2], 0.0 }, true, 30);
+
+        const ta = app.house_text.level;
+        if (ta <= core.state.OVERLAY_VISIBLE_EPS) return;
+        const tau = std.math.tau;
+        const drift = app.house_drift_secs;
+        const dx = @round(12.0 * @sin(tau * drift / 180.0));
+        const dy = @round(8.0 * @sin(tau * drift / 127.0));
+        const block_w: f32 = 1100.0;
+        const block_h: f32 = 400.0;
+        open(.{
+            .layout = .{
+                .sizing = fixed(block_w, block_h),
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_BOTTOM },
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            },
+            .floating = rootFloat(PAD_X + dx, 956.0 - block_h + dy, 31),
+        });
+        microCaps("PAUSED", theme.fade(theme.COLOR_ACCENT, ta));
+        space(1, 14);
+
+        const queue_opt: ?*const core.types.PlaybackQueuePayload = if (app.playback_queue.payload) |*q| (if (q.active) q else null) else null;
+        const raw_title = blk: {
+            if (queue_opt) |q| {
+                if (q.show_title.len > 0) break :blk q.show_title;
+            }
+            break :blk if (app.playback.title().len > 0) app.playback.title() else "Now Playing";
+        };
+        const fit = self.fitText(raw_title, theme.FONT_SERIF, 72, 44, block_w);
+        text(fit.s, theme.FONT_SERIF, fit.size, theme.fade(theme.COLOR_INK, ta), fit.size + 8);
+        if (queue_opt) |q| {
+            space(1, 6); // keeps title descenders clear of the episode line's caps
+            const ep_line = if (q.episode_title.len > 0)
+                self.fmt("S{d} · E{d} · {s}", .{ q.current_season, q.current_episode, q.episode_title })
+            else
+                self.fmt("S{d} · E{d}", .{ q.current_season, q.current_episode });
+            const ep_fit = self.fitText(ep_line, theme.FONT_REGULAR, 25, 25, block_w);
+            text(ep_fit.s, theme.FONT_REGULAR, 25, theme.fade(theme.COLOR_BODY, ta), 34);
+        }
+        space(1, 18);
+        var pos_buf: [24]u8 = undefined;
+        const pos_str = self.dupeStr(core.clock.formatDurationSecs(app.playback.displayPosSecs(app.seek_step), &pos_buf));
+        const time_line = if (app.playback.dur_secs > 0.0) blk: {
+            var dur_buf: [24]u8 = undefined;
+            var end_buf: [24]u8 = undefined;
+            const dur_str = self.dupeStr(core.clock.formatDurationSecs(app.playback.dur_secs, &dur_buf));
+            const ends = self.dupeStr(app.clock.formatEndsAt12(app.playback.displayRemainingMins(app.seek_step), &end_buf));
+            // One single-spaced middle dot, like the episode line above it.
+            break :blk self.fmt("{s} / {s} · Ends at {s}", .{ pos_str, dur_str, ends });
+        } else pos_str;
+        text(time_line, theme.FONT_REGULAR, 25, theme.fade(theme.COLOR_STONE, ta), 34);
+        if (app.playback_info.print) |print| {
+            if (print.len > 0) {
+                space(1, 10);
+                const pr_fit = self.fitText(print, theme.FONT_REGULAR, 20, 20, block_w);
+                // Read from the file: Stone. From the release name: one step quieter, Pewter.
+                const pr_col = if (app.playback_info.print_verified) theme.COLOR_STONE else theme.COLOR_PEWTER;
+                text(pr_fit.s, theme.FONT_REGULAR, 20, theme.fade(pr_col, ta), 26);
+            }
+        }
+        close();
     }
 
     fn buildPlaybackUpNext(self: *VelvetUi, app: *const core.AppState) void {
@@ -4871,6 +5053,10 @@ pub const VelvetUi = struct {
 
     /// OSD pill: solid warm-ivory + obsidian ink when focused (unmistakable at 10ft), quiet translucent plate when resting.
     fn osdButton(self: *VelvetUi, label: []const u8, value: []const u8, ic: custom.IconKind, focused: bool, a: f32) void {
+        self.osdButtonW(label, value, ic, focused, a, 220.0);
+    }
+
+    fn osdButtonW(self: *VelvetUi, label: []const u8, value: []const u8, ic: custom.IconKind, focused: bool, a: f32, value_max_w: f32) void {
         const glow: ?*anyopaque = if (focused) self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
             .fill_top = .{ 0.965, 0.953, 0.937, a },
             .fill_bottom = .{ 0.925, 0.910, 0.886, a },
@@ -4901,7 +5087,7 @@ pub const VelvetUi = struct {
         self.icon(ic, 18, theme.norm(fg_primary));
         if (value.len > 0) {
             const val_font = if (focused) theme.FONT_BOLD else theme.FONT_REGULAR;
-            const fitted = self.fitText(value, val_font, theme.SIZE_BODY, theme.SIZE_OPTICAL, 220.0);
+            const fitted = self.fitText(value, val_font, theme.SIZE_BODY, theme.SIZE_OPTICAL, value_max_w);
             text(label, theme.FONT_REGULAR, theme.SIZE_BODY, fg_secondary, 30);
             text(fitted.s, val_font, fitted.size, fg_primary, 30);
         } else {
@@ -4951,6 +5137,11 @@ pub const VelvetUi = struct {
             .floating = rootFloat(rail_x, 0.0, 46),
         });
         close();
+
+        if (app.playback_rail.chapters) {
+            self.buildChapterRailBody(app, rail_x, inner_w, t);
+            return;
+        }
 
         // Header: serif title + quiet right count/status micro-caps
         openAbs(rail_x + 36.0, 44.0, inner_w, 54.0, 47, clay.CLAY_LEFT_TO_RIGHT, 12);
@@ -5140,8 +5331,70 @@ pub const VelvetUi = struct {
         close();
     }
 
+    /// Chapters list: a Projectionist Rail variant (no tabs). Rows name the chapter with its start
+    /// time; the champagne dot marks the chapter under the thumb; opens focused on it.
+    fn buildChapterRailBody(self: *VelvetUi, app: *const core.AppState, rail_x: f32, inner_w: f32, t: f32) void {
+        const list = app.chapters();
+        openAbs(rail_x + 36.0, 44.0, inner_w, 54.0, 47, clay.CLAY_LEFT_TO_RIGHT, 12);
+        text("Chapters", theme.FONT_SERIF, 40, theme.fade(theme.COLOR_INK, t), 50);
+        growX();
+        open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(50) }, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER } } });
+        microCaps(self.fmt("{d} CHAPTERS", .{list.len}), theme.fade(theme.COLOR_PEWTER, t));
+        close();
+        close();
+
+        open(.{
+            .layout = .{ .sizing = fixed(inner_w, 1.0) },
+            .backgroundColor = theme.fade(theme.COLOR_DIVIDER, t),
+            .floating = rootFloat(rail_x + 36.0, 112.0, 47),
+        });
+        close();
+
+        const list_top: f32 = core.state.CHAPTER_RAIL_LIST_TOP;
+        const list_h: f32 = core.state.CHAPTER_RAIL_LIST_HEIGHT - 36.0; // 812px: ten whole rows, no sliver
+        const pad_x: f32 = 20.0;
+        const pad_top: f32 = 14.0;
+        const scroll_y = app.playback_rail.scroll_y.value;
+        const list_focused = app.focus_zone == .playback_rail_list;
+        open(.{
+            .id = clay_wrap.id("ChapterRailClip"),
+            .layout = .{
+                .sizing = fixed(inner_w + pad_x * 2.0, list_h + pad_top),
+                .padding = .{ .left = @intFromFloat(pad_x), .right = @intFromFloat(pad_x), .top = @intFromFloat(pad_top) },
+                .childGap = @intFromFloat(S.RAIL_ROW_GAP),
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            },
+            .clip = .{ .horizontal = false, .vertical = true, .childOffset = .{ .x = 0, .y = -scroll_y } },
+            .floating = rootFloat(rail_x + 36.0 - pad_x, list_top - pad_top, 47),
+        });
+        const pitch = S.RAIL_ROW_PITCH;
+        const first: usize = @min(list.len, if (scroll_y > pitch) @as(usize, @intFromFloat(@floor(scroll_y / pitch) - 1.0)) else 0);
+        const visible_count: usize = @as(usize, @intFromFloat(@ceil(list_h / pitch))) + 3;
+        const last: usize = @min(list.len, first + visible_count);
+        if (first > 0) space(1.0, @as(f32, @floatFromInt(first)) * pitch - S.RAIL_ROW_GAP);
+        const current = app.currentChapterIndex();
+        for (first..last) |idx| {
+            var name_buf: [32]u8 = undefined;
+            const name = self.dupeStr(app.chapterListLabel(idx, &name_buf));
+            var start_buf: [24]u8 = undefined;
+            const start = self.dupeStr(core.clock.formatDurationSecs(list[idx].start_secs, &start_buf));
+            const focused = list_focused and app.playback_rail.selected_idx == idx;
+            self.railTrackRow(inner_w, name, "", start, idx == current, focused, false, t);
+        }
+        close(); // ChapterRailClip
+
+        openAbs(rail_x + 36.0, 996.0, inner_w, 36.0, 48, clay.CLAY_LEFT_TO_RIGHT, 8);
+        text("OK", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, t), 28);
+        text("Jump", theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, t), 28);
+        growX();
+        text("Back", theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, t), 28);
+        text("Close", theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, t), 28);
+        close();
+    }
+
     fn railOkHint(self: *VelvetUi, app: *const core.AppState) []const u8 {
         _ = self;
+        if (app.playback_rail.chapters) return "Jump";
         if (app.focus_zone == .playback_rail_tabs) return "Open";
         return switch (app.playback_rail.tab) {
             .subtitles => blk: {
@@ -5154,6 +5407,7 @@ pub const VelvetUi = struct {
                     .toggle_other => if (app.playback_rail.other_langs_expanded) "Collapse" else "Expand",
                     .fetch_external => if (app.playback.external_status == .loading) "Searching…" else "Search",
                     .switch_source => "Sources",
+                    .sync_timing => "Switch",
                 };
             },
             .audio => blk: {
@@ -5291,6 +5545,19 @@ pub const VelvetUi = struct {
                     false,
                     t,
                 ),
+                // Sub-sync escape hatch directly beneath the active timed track (live toggle).
+                .sync_timing => {
+                    const original = app.playback.sync_timing_original;
+                    self.railActionRow(
+                        w,
+                        if (original) "Time to this file" else "Original timing",
+                        if (original) "Match this file’s own subtitles" else "As the subtitle was published",
+                        "Switch",
+                        focused,
+                        false,
+                        t,
+                    );
+                },
             }
         }
     }

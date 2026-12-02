@@ -7,6 +7,8 @@ import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.Looper
+import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
 import android.view.SurfaceView
@@ -19,6 +21,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
@@ -80,6 +83,10 @@ class VelvetPlaybackController(
         val infoHash: String? = null,
         /** Candidate file index inside a multi-file pack, when known. */
         val fileIdx: Int? = null,
+        /** The Print tokens for this candidate (`StreamCandidate.print`), already engine-safe; null when unknown. */
+        val print: String? = null,
+        /** `why & 1`: the Print was read from the file, not inferred from the release name. */
+        val printVerified: Boolean = false,
     ) {
         /**
          * Cumulative seconds jumped forward via Skip Intro / Skip Recap in this session.
@@ -138,6 +145,9 @@ class VelvetPlaybackController(
 
         /** A trailer played to its end. Errors arrive through [onPlaybackError]. */
         fun onTrailerFinished()
+
+        /** An online sidecar (catalog id `ext:<id>`) finished loading for the current feature. */
+        fun onExternalSubtitleLoaded(catalogId: String) = Unit
     }
 
     var mode = Mode.IDLE
@@ -154,6 +164,9 @@ class VelvetPlaybackController(
     private var fallbackTitle = ""
     private var fallbackBadge = ""
     private var videoVisible = false
+
+    /** [SystemClock.elapsedRealtime] when the current item began (see [onFirstFrame]). */
+    private var itemStartedAtMs = 0L
     var mediaFrameRate = 0f
         private set
     private var volumeLeveling: Boolean = false
@@ -189,6 +202,26 @@ class VelvetPlaybackController(
     private val failedExternalSubtitleIds = HashSet<String>()
     private var suppressStaleCuesUntilMs: Long = 0L
 
+    /**
+     * True when the viewer chose the subtitle's published timing over the Cue-Clock copy for
+     * this item: sidecars attach without `?sync=`. Reset per item; the host restores its
+     * per-file memory right after a start.
+     */
+    var originalSubtitleTiming: Boolean = false
+        private set
+
+    /**
+     * Media3 `mediaId` of the item the current session owns. Registered BEFORE every Media3 call
+     * that changes the item (Sol B4), so callbacks Media3 delivers during those calls are only
+     * attributed to the session when they concern its own item. Null when nothing is loaded.
+     */
+    private var expectedMediaId: String? = null
+    private var itemSerial = 0L
+
+    /** Successors moved into the live player by [adoptNext] (diagnostics and tests). */
+    var adoptedItems = 0
+        private set
+
     /** Codecs, size, drops and the last failure of the feature, for `device_state`. */
     private val telemetry = PlaybackTelemetryTracker(audioOutput.wire)
 
@@ -207,11 +240,7 @@ class VelvetPlaybackController(
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (isHoldingMediaForFallback) return
-            if (playbackState == Player.STATE_READY && mode == Mode.MEDIA && !mediaReady) {
-                mediaReady = true
-                telemetry.onPlayingCleanly()
-                logMediaState("playback_started")
-            }
+            if (playbackState == Player.STATE_READY) markMediaReadyIfCurrent()
             if (playbackState == Player.STATE_ENDED) {
                 when (mode) {
                     Mode.MEDIA -> close(ended = true)
@@ -237,14 +266,14 @@ class VelvetPlaybackController(
             if (mode == Mode.MEDIA) telemetry.onVideoSize(videoSize.width, videoSize.height)
         }
 
-        override fun onRenderedFirstFrame() {
-            if (isHoldingMediaForFallback) return
-            videoVisible = true
-            listener.onPlaybackChanged()
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            val id = mediaItem?.mediaId ?: return
+            if (isHoldingMediaForFallback || id != expectedMediaId) return
+            if (player?.playbackState == Player.STATE_READY) markMediaReadyIfCurrent()
         }
 
         override fun onTracksChanged(tracks: Tracks) {
-            if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
+            if (mode != Mode.MEDIA || isHoldingMediaForFallback || !isExpectedItem()) return
             tracksLoaded = tracks.groups.isNotEmpty()
             if (tracksLoaded) {
                 if (!manualAudioOverride) {
@@ -304,6 +333,10 @@ class VelvetPlaybackController(
 
     /** Decoder-side facts the player listener does not carry. Features only. */
     private val analyticsListener = object : AnalyticsListener {
+        override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
+            onFirstFrame(frameMediaId(eventTime), renderTimeMs)
+        }
+
         override fun onVideoInputFormatChanged(
             eventTime: AnalyticsListener.EventTime,
             format: Format,
@@ -351,7 +384,8 @@ class VelvetPlaybackController(
             // Ignore stale load failures after the viewer turned subtitles off or picked another track.
             val currentTargetId = pendingSelectSubtitleId ?: activeExternalSubtitleId
             if (failedExtId != currentTargetId) return
-            Log.w(TAG, "External subtitle $failedExtId failed to load: ${error.message}")
+            // Never the message: a leased sidecar URL (`?sync=`) is a capability.
+            Log.w(TAG, "External subtitle $failedExtId failed to load (${error.javaClass.simpleName})")
             failedExternalSubtitleIds += failedExtId
             externalLoadErrorMessage = "Online subtitle failed to load"
             listener.onTracksUpdated(currentTrackCatalog())
@@ -378,6 +412,7 @@ class VelvetPlaybackController(
                 listener.onTracksUpdated(currentTrackCatalog())
                 listener.onPlaybackChanged()
             }
+            listener.onExternalSubtitleLoaded(loadedExtId)
         }
     }
 
@@ -406,6 +441,95 @@ class VelvetPlaybackController(
         listener.onPlaybackChanged()
         return true
     }
+
+    /** Why [adoptNext] cannot take a successor into the live player right now, or null when it can. */
+    internal fun adoptionBlocker(): SeamlessBinge.Blocker? {
+        val p = player
+        return SeamlessBinge.playerBlocker(
+            modeIsMedia = mode == Mode.MEDIA,
+            holdingForFallback = isHoldingMediaForFallback,
+            hasSession = session != null,
+            playerState = p?.playbackState,
+            hasPlayerError = p?.playerError != null,
+            mediaItemCount = p?.mediaItemCount ?: 0,
+            currentIsExpected = p != null && expectedMediaId != null && isExpectedItem(),
+        )
+    }
+
+    /**
+     * Seamless binge (Sol B4/B5): moves the SAME ExoPlayer onto [next] instead of
+     * stop/clear/setMediaItem. One item-boundary transaction on the main looper: close the
+     * outgoing session (its last position and [Listener.onMediaClosing], as [playMedia] does),
+     * reset per-item state, register the successor's id, then append it, seek to its looked-up
+     * index and prune the predecessor by id, leaving a one-item playlist.
+     *
+     * False, with nothing changed, when adoption is impossible ([adoptionBlocker], the URL guard,
+     * or off the main looper); the caller then uses [playMedia]. If Media3 throws mid-way, the
+     * captured target is retried once as a full prepare, and true is returned.
+     */
+    fun adoptNext(next: Session, startPositionSecs: Double): Boolean {
+        if (Looper.myLooper() != Looper.getMainLooper()) return false
+        if (adoptionBlocker() != null) return false
+        val p = player ?: return false
+        val url = allowedUrl(next.url) ?: return false
+        val startMs = (startPositionSecs * 1000).toLong().coerceAtLeast(0L)
+        stage(null)
+        closeCurrentMedia()
+        session = next
+        isHoldingMediaForFallback = false
+        fallbackTitle = ""
+        fallbackBadge = ""
+        mediaReady = false
+        telemetry.startItem()
+        bypassVolumeLevelingForCurrentItem = false
+        syncAudioPipelineState()
+        if (videoSurface.visibility != View.VISIBLE) videoSurface.visibility = View.VISIBLE
+        resetItemTracking(url, mimeType = null, isTrailer = false)
+        val nextId = nextMediaId()
+        expectedMediaId = nextId
+        try {
+            // Track picks belong to the outgoing item; the successor starts from current defaults.
+            p.trackSelectionParameters = applyPreferenceParams(
+                p.trackSelectionParameters.buildUpon().clearOverrides(),
+            ).build()
+            p.volume = 1f
+            p.addMediaItem(MediaItem.Builder().setMediaId(nextId).setUri(url).build())
+            val index = SeamlessBinge.indexOfMediaId(mediaIds(p), nextId)
+            check(index >= 0) { "adopted item missing from the playlist" }
+            p.seekTo(index, startMs)
+            for (i in SeamlessBinge.pruneIndices(mediaIds(p), nextId)) p.removeMediaItem(i)
+            p.playWhenReady = true
+            adoptedItems++
+            logMediaState("playback_adopted")
+        } catch (e: RuntimeException) {
+            // Never the exception text: Media3 messages can echo the URI.
+            Log.w(TAG, "Seamless adoption failed (${e.javaClass.simpleName}); restarting the player")
+            prepare(url, mimeType = null, startMs, muted = false)
+        }
+        listener.onPlaybackChanged()
+        return true
+    }
+
+    /**
+     * Switches the active online subtitle between its Cue-Clock copy (`original = false`) and
+     * its published timing (`original = true`), re-attaching it in place (position,
+     * `playWhenReady` and audio choice kept) when it has a sync lease. True when re-attached.
+     */
+    fun setOriginalSubtitleTiming(original: Boolean, reattach: Boolean = true): Boolean {
+        if (originalSubtitleTiming == original) return false
+        originalSubtitleTiming = original
+        if (!reattach || mode != Mode.MEDIA || isHoldingMediaForFallback || player == null) return false
+        val activeId = activeExternalSubtitleId ?: return false
+        val ext = externalSubtitles.firstOrNull { "ext:${it.id}" == activeId } ?: return false
+        if (ext.syncId == null) return false
+        // Tracks arrive again through onTracksChanged once the re-prepared item loads.
+        attachExternalSubtitles(activateId = activeId)
+        return true
+    }
+
+    /** The fetched online subtitle behind catalog id `ext:<id>`, if any. */
+    fun externalTrack(catalogId: String): TrackCatalog.ExternalTrack? =
+        externalSubtitles.firstOrNull { "ext:${it.id}" == catalogId }
 
     /**
      * Ignored while a feature is playing: a preview must never replace what is being watched.
@@ -763,6 +887,62 @@ class VelvetPlaybackController(
         }
         val p = player ?: buildPlayer().also { player = it }
         val isTrailer = mode == Mode.TRAILER
+        resetItemTracking(url, mimeType, isTrailer)
+        val itemId = nextMediaId()
+        expectedMediaId = itemId
+        p.stop()
+        p.clearMediaItems()
+        // Track picks belong to the previous item; apply current audio & subtitle defaults.
+        p.trackSelectionParameters = applyPreferenceParams(
+            p.trackSelectionParameters.buildUpon().clearOverrides(),
+            isTrailer = isTrailer,
+        ).build()
+        // A silent preview must not take audio focus from whatever else is playing.
+        p.setAudioAttributes(movieAudio, /* handleAudioFocus = */ !muted)
+        p.volume = if (muted) 0f else 1f
+        val item = MediaItem.Builder()
+            .setMediaId(itemId)
+            .setUri(url)
+            .apply { if (mimeType != null) setMimeType(mimeType) }
+            .build()
+        p.setMediaItem(item, startPositionMs)
+        p.prepare()
+        p.playWhenReady = true
+    }
+
+    /**
+     * The item a rendered frame belongs to, from the event's own timeline and window (null when
+     * the window is not in it, as for a period already pruned from the playlist). Never
+     * [Player.getCurrentMediaItem], which moves on the app thread before the playback thread
+     * has finished switching.
+     */
+    private fun frameMediaId(eventTime: AnalyticsListener.EventTime): String? {
+        val timeline = eventTime.timeline
+        val index = eventTime.windowIndex
+        if (index !in 0 until timeline.windowCount) return null
+        return timeline.getWindow(index, Timeline.Window()).mediaItem.mediaId
+    }
+
+    /**
+     * The item's first rendered frame. It counts only when Media3 attributes it to this item
+     * ([frameMediaId] equals the registered id) and stamped it ([renderTimeMs], taken on the
+     * playback thread when the frame is released) after the item began. A frame from the
+     * outgoing episode, even one delivered after the player switched, must not reveal the
+     * successor, report its outcome or mark it ready (Sol P1).
+     */
+    private fun onFirstFrame(frameMediaId: String?, renderTimeMs: Long) {
+        if (isHoldingMediaForFallback || !isExpectedItem() || renderTimeMs < itemStartedAtMs) return
+        val wanted = expectedMediaId
+        if (wanted != null && frameMediaId != wanted) return
+        videoVisible = true
+        // An adopted successor can go READY -> READY with no state callback (Sol B5).
+        if (player?.playbackState == Player.STATE_READY) markMediaReadyIfCurrent()
+        listener.onPlaybackChanged()
+    }
+
+    /** Per-item track, subtitle and frame state, shared by [prepare] and [adoptNext]. */
+    private fun resetItemTracking(url: String, mimeType: String?, isTrailer: Boolean) {
+        itemStartedAtMs = SystemClock.elapsedRealtime()
         videoVisible = false
         mediaFrameRate = 0f
         tracksLoaded = false
@@ -778,23 +958,28 @@ class VelvetPlaybackController(
         externalStatus = if (!isTrailer && session?.context != null) "idle" else "unavailable"
         externalMessage = ""
         externalLoadErrorMessage = ""
+        originalSubtitleTiming = false
         currentMediaUrl = if (isTrailer) null else url
         currentMediaMimeType = if (isTrailer) null else mimeType
         subtitles.resetTrack()
-        p.stop()
-        p.clearMediaItems()
-        // Track picks belong to the previous item; apply current audio & subtitle defaults.
-        p.trackSelectionParameters = applyPreferenceParams(
-            p.trackSelectionParameters.buildUpon().clearOverrides(),
-            isTrailer = isTrailer,
-        ).build()
-        // A silent preview must not take audio focus from whatever else is playing.
-        p.setAudioAttributes(movieAudio, /* handleAudioFocus = */ !muted)
-        p.volume = if (muted) 0f else 1f
-        val item = MediaItem.Builder().setUri(url).apply { if (mimeType != null) setMimeType(mimeType) }.build()
-        p.setMediaItem(item, startPositionMs)
-        p.prepare()
-        p.playWhenReady = true
+    }
+
+    private fun nextMediaId(): String = "velvet-item-${++itemSerial}"
+
+    private fun mediaIds(p: ExoPlayer): List<String?> = (0 until p.mediaItemCount).map { p.getMediaItemAt(it).mediaId }
+
+    /** True when the player's current item is the one the session registered (or nothing is registered). */
+    private fun isExpectedItem(): Boolean {
+        val wanted = expectedMediaId ?: return true
+        return player?.currentMediaItem?.mediaId == wanted
+    }
+
+    /** The feature's first READY, attributed to its own item exactly once. */
+    private fun markMediaReadyIfCurrent() {
+        if (mode != Mode.MEDIA || mediaReady || !isExpectedItem()) return
+        mediaReady = true
+        telemetry.onPlayingCleanly()
+        logMediaState("playback_started")
     }
 
     /**
@@ -807,7 +992,9 @@ class VelvetPlaybackController(
         val p = player?.takeIf { mode == Mode.MEDIA } ?: return
         val url = currentMediaUrl ?: return
         val configs = externalSubtitles.mapNotNull { ext ->
-            val allowed = allowedUrl(ext.url) ?: return@mapNotNull null
+            // Cue-Clock copy unless the viewer chose original timing; the URL is never logged.
+            val sidecar = SubtitleSync.sidecarUrl(ext.url, ext.syncId, originalSubtitleTiming)
+            val allowed = allowedUrl(sidecar) ?: return@mapNotNull null
             MediaItem.SubtitleConfiguration.Builder(Uri.parse(allowed))
                 .setId("ext:${ext.id}")
                 .setMimeType(ext.mimeType)
@@ -835,7 +1022,11 @@ class VelvetPlaybackController(
         externalLoadErrorMessage = ""
         resetSubtitlesForTrackSwitch()
 
+        // Same registered id: after a seamless adoption this replaces the one-item playlist with
+        // the CURRENT item (never a pruned predecessor), and the listener keeps attributing it.
+        val itemId = expectedMediaId ?: nextMediaId().also { expectedMediaId = it }
         val item = MediaItem.Builder()
+            .setMediaId(itemId)
             .setUri(url)
             .apply { currentMediaMimeType?.let { setMimeType(it) } }
             .setSubtitleConfigurations(configs)
@@ -1370,6 +1561,8 @@ class VelvetPlaybackController(
     }
 
     private fun resetStreamState() {
+        expectedMediaId = null
+        originalSubtitleTiming = false
         videoVisible = false
         mediaFrameRate = 0f
         tracksLoaded = false

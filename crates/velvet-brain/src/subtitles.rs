@@ -177,6 +177,21 @@ impl SubtitleService {
         }
     }
 
+    /// Put a served file straight into the cache (route tests).
+    #[cfg(test)]
+    pub(crate) fn seed_file_for_test(&self, key: &str, mime: &str, bytes: Vec<u8>) {
+        self.file_cache.lock().unwrap().insert(
+            key.to_string(),
+            CachedFile {
+                mime_type: mime.to_string(),
+                bytes,
+                addon_ticket: None,
+                checked_generation: 0,
+                serial: 0,
+            },
+        );
+    }
+
     /// Search external subtitles for an IMDb title (and optional episode).
     pub async fn search(
         &self,
@@ -612,6 +627,8 @@ impl SubtitleService {
                 url: format!("/api/v1/subtitles/file/{file_key}"),
                 hearing_impaired: sub.hearing_impaired,
                 forced: sub.forced,
+                hash_match: false,
+                sync_id: None,
             });
         }
         out
@@ -673,6 +690,7 @@ impl SubtitleService {
             mime_type: &'static str,
             hearing_impaired: bool,
             forced: bool,
+            hash_match: bool,
             score: i32,
         }
 
@@ -718,7 +736,8 @@ impl SubtitleService {
                 score -= 20;
             }
             // OpenSubtitles marks hash matches `m: "h"`: timed to this exact file.
-            if entry.m.as_deref() == Some("h") && hint.hash_and_size().is_some() {
+            let hash_match = entry.m.as_deref() == Some("h") && hint.hash_and_size().is_some();
+            if hash_match {
                 score += HASH_MATCH_BONUS;
             }
             if let (Some(video), Some(sub)) = (hint.fps_milli, entry.fps_milli()) {
@@ -741,6 +760,7 @@ impl SubtitleService {
                 mime_type,
                 hearing_impaired,
                 forced,
+                hash_match,
                 score,
             });
         }
@@ -785,6 +805,8 @@ impl SubtitleService {
                 url: format!("/api/v1/subtitles/file/{file_key}"),
                 hearing_impaired: item.hearing_impaired,
                 forced: item.forced,
+                hash_match: item.hash_match,
+                sync_id: None,
             });
         }
         (out, registrations)
@@ -1747,6 +1769,8 @@ mod tests {
                     url: format!("/api/v1/subtitles/file/{file_key}"),
                     hearing_impaired: false,
                     forced: false,
+                    hash_match: false,
+                    sync_id: None,
                 }],
                 registrations: vec![(
                     file_key.clone(),
@@ -1775,6 +1799,8 @@ mod tests {
             url: format!("/api/v1/subtitles/file/{}.srt", "a".repeat(64)),
             hearing_impaired: false,
             forced: false,
+            hash_match: false,
+            sync_id: None,
         }
     }
 

@@ -18,6 +18,7 @@ pub mod remote;
 mod scrape_target;
 pub mod series;
 pub mod setup;
+pub mod subsync;
 pub mod subtitles;
 mod throw;
 mod tickets;
@@ -118,6 +119,8 @@ pub struct BrainState {
     /// Byte-truth preflight, the debrid budget, shared play resolves and
     /// playback attempts (Foundation 2, `docs/BYTE-TRUTH.md`).
     pub preflight: Arc<preflight::PreflightService>,
+    /// Cue-Clock subtitle auto-sync leases, LAN stream memory and cue indexes.
+    pub subsync: Arc<subsync::SubSyncService>,
 }
 
 /// Custom-addon manifest probes allowed per minute across all callers
@@ -361,6 +364,7 @@ impl BrainState {
             remote_assets: Mutex::new(HashMap::new()),
             addon_probes: Mutex::new(VecDeque::new()),
             preflight: Arc::new(preflight::PreflightService::new()?),
+            subsync: Arc::new(subsync::SubSyncService::new()),
         })
     }
 
@@ -1953,6 +1957,12 @@ impl BrainState {
                     let specific = k != -1 || kind == MediaKind::Movie;
                     preflight::truth_from_facts(row, &langs, kind, specific)
                 });
+                // The Print's bitrate: the container's own size over its own duration.
+                let measured_kbps = fact.and_then(|(_, row)| {
+                    let bytes = u64::try_from(row.size_bytes?).ok()?;
+                    let ms = u64::try_from(row.duration_ms?).ok().filter(|ms| *ms >= 60_000)?;
+                    u32::try_from(bytes.saturating_mul(8) / ms).ok()
+                });
                 let outcome = key.iter().find_map(|k| outcomes.get(k)).map_or_else(OutcomeSignal::default, |row| {
                     OutcomeSignal {
                         plays_ok: u32::try_from(row.plays_ok).unwrap_or(0),
@@ -1998,6 +2008,7 @@ impl BrainState {
                     size_trusted,
                     outcome,
                     truth,
+                    measured_kbps,
                 }
             })
             .collect();
@@ -2014,6 +2025,14 @@ impl BrainState {
     pub async fn search_subtitles(
         self: &Arc<Self>,
         request: SubtitleSearchRequest,
+    ) -> Result<SubtitleSearchResponse> {
+        self.search_subtitles_for_peer(request, None).await
+    }
+
+    pub async fn search_subtitles_for_peer(
+        self: &Arc<Self>,
+        request: SubtitleSearchRequest,
+        peer: subsync::Peer,
     ) -> Result<SubtitleSearchResponse> {
         let started = Instant::now();
         let mut imdb = request
@@ -2054,7 +2073,7 @@ impl BrainState {
             let Some(imdb_id) = imdb.as_deref() else {
                 return Ok(Vec::new());
             };
-            let hint = self.subtitle_hint(&request).await;
+            let hint = self.subtitle_hint(&request, peer).await;
             if let Some((season, episode)) = remapped {
                 let mut mapped_req = request.clone();
                 mapped_req.season = Some(season);
@@ -2097,11 +2116,55 @@ impl BrainState {
         })
     }
 
-    /// Byte truth for the playing file (by its release key, or by the filename
-    /// `/streams/play` served), for hash-matched subtitles.
-    async fn subtitle_hint(&self, request: &SubtitleSearchRequest) -> subtitles::VideoHint {
-        // The keys a play may have stored facts under: the explicit index, the
-        // episode key (an unconfirmed pack index), then the served filename.
+    /// Lease Cue-Clock auto-sync (`docs/SUBTITLES.md`) for the online subtitles
+    /// that were not timed to this exact file, when the viewer's own LAN play
+    /// left a stream to read the file's `Cues` from. Stored facts can rule the
+    /// file out first (not Matroska, or verified to carry no `Cues`). The
+    /// caller has checked that the request comes from a direct LAN peer.
+    pub async fn lease_subtitle_sync(
+        &self,
+        request: &SubtitleSearchRequest,
+        subtitles: &mut [velvet_proto::ExternalSubtitle],
+        peer: subsync::Peer,
+    ) {
+        if subtitles.iter().all(|s| s.hash_match || s.forced) {
+            return;
+        }
+        // The play on screen is the freshest one this TV made under any of the request's keys:
+        // an older play filed under the episode key never lends its stream (or its clock) to a
+        // source switch on the same episode.
+        let Some(key) = self.subsync.freshest_stream_key(self.subtitle_keys(request), peer) else {
+            return;
+        };
+        if !preflight::is_episode_key(key.1)
+            && let Ok(rows) = self.db.release_facts(std::slice::from_ref(&key)).await
+            && let Some(row) = rows.get(&key)
+            && (row.container != preflight::model::Container::Mkv.as_str()
+                || row.has_cues == preflight::CuesState::Absent.as_db())
+        {
+            return;
+        }
+        for sub in subtitles.iter_mut().filter(|s| !s.hash_match && !s.forced) {
+            let Some(file) = sub.url.strip_prefix("/api/v1/subtitles/file/") else {
+                continue;
+            };
+            let language = subtitles::normalize_lang_code(&sub.language).unwrap_or_else(|| sub.language.clone());
+            sub.sync_id = self.subsync.issue(
+                &key.0,
+                key.1,
+                peer,
+                subsync::LeasedSubtitle {
+                    file: file.to_string(),
+                    language,
+                    hearing_impaired: sub.hearing_impaired,
+                },
+            );
+        }
+    }
+
+    /// The keys a play may have stored facts under: the explicit index, the
+    /// episode key (an unconfirmed pack index), then the served filename.
+    fn subtitle_keys(&self, request: &SubtitleSearchRequest) -> Vec<(String, i64)> {
         let mut keys: Vec<(String, i64)> = Vec::new();
         if let Some(hash) = request
             .info_hash
@@ -2109,11 +2172,12 @@ impl BrainState {
             .map(preflight::normalize_hash)
             .filter(|h| velvet_plugins::is_valid_info_hash(h))
         {
+            let explicit = preflight::file_key(request.kind, request.file_idx, request.season, request.episode);
+            keys.push((hash.clone(), explicit));
             let episode = preflight::file_key(request.kind, None, request.season, request.episode);
-            if request.kind != MediaKind::Movie && request.file_idx.is_some() && episode != -1 {
-                keys.push((hash.clone(), episode));
+            if request.kind != MediaKind::Movie && request.file_idx.is_some() && episode != -1 && episode != explicit {
+                keys.push((hash, episode));
             }
-            keys.push((hash, preflight::file_key(request.kind, request.file_idx, request.season, request.episode)));
         }
         // The served filename may only stand in for the same torrent.
         let explicit_hash = keys.first().map(|(hash, _)| hash.clone());
@@ -2123,13 +2187,36 @@ impl BrainState {
         {
             keys.push(known);
         }
+        keys
+    }
+
+    /// Byte truth for the playing file (by its confirmed file index or single-file movie
+    /// release key), for hash-matched subtitles. Synthetic per-episode keys are excluded
+    /// because multiple unconfirmed files in a series/anime torrent can share one key.
+    async fn subtitle_hint(&self, request: &SubtitleSearchRequest, peer: subsync::Peer) -> subtitles::VideoHint {
+        let keys = self.subtitle_keys(request);
         if keys.is_empty() {
             return subtitles::VideoHint::default();
         }
-        let Ok(rows) = self.db.release_facts(&keys).await else {
+        // When this TV has a fresh remembered play among the candidate keys, use ONLY
+        // that active play's stored facts (and never a synthetic per-episode key, which
+        // can collide across files in the same series/anime torrent even across restarts).
+        let active = peer.and_then(|_| self.subsync.freshest_stream_key(keys.clone(), peer));
+        let fact_keys: Vec<(String, i64)> = match active {
+            Some(ref key) if !preflight::is_episode_key(key.1) => vec![key.clone()],
+            Some(_) => return subtitles::VideoHint::default(),
+            None => keys
+                .into_iter()
+                .filter(|key| !preflight::is_episode_key(key.1))
+                .collect(),
+        };
+        if fact_keys.is_empty() {
+            return subtitles::VideoHint::default();
+        }
+        let Ok(rows) = self.db.release_facts(&fact_keys).await else {
             return subtitles::VideoHint::default();
         };
-        let Some(row) = keys.iter().find_map(|key| rows.get(key)) else {
+        let Some(row) = fact_keys.iter().find_map(|key| rows.get(key)) else {
             return subtitles::VideoHint::default();
         };
         let fps_milli = match (row.fps_num, row.fps_den) {
@@ -3107,6 +3194,7 @@ mod tests {
             provenance: None,
             veto_line: None,
             release_group: None,
+            print: None,
         }
     }
 
@@ -3419,6 +3507,9 @@ mod tests {
         assert_eq!(verified[0].optical_badge, velvet_proto::OpticalAudioBadge::OpticalNative);
         assert_eq!(verified[0].parsed.audio, "AC3");
         assert_eq!(verified[0].provenance.as_deref(), Some("HDR10 · DD 5.1 · Remux"));
+        // The Print adds what only the file can say: its resolution tier and measured bitrate.
+        assert_eq!(verified[0].print.as_deref(), Some("4K · HDR10 · DD 5.1 · 56 Mbps · Remux"));
+        assert_eq!(verified[0].why & 1, 1);
 
         // Two decoder failures on this model veto it again, and a clean play clears the streak.
         let report = |kind| velvet_db::OutcomeReport {
@@ -3779,6 +3870,187 @@ mod tests {
         let restored_msg = tv_rx.try_recv().unwrap();
         assert!(restored_msg.contains("watch_progress"));
         assert!(restored_msg.contains("movie:500"));
+
+        drop(brain);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn subtitle_hint_prefers_explicit_index_and_active_peer_stream() {
+        let dir =
+            std::env::temp_dir().join(format!("velvet-subhint-{}", uuid::Uuid::new_v4()));
+        let brain = Arc::new(
+            BrainState::new(
+                BrainConfig {
+                    data_dir: dir.clone(),
+                    plugins_dir: dir.join("plugins"),
+                    ..Default::default()
+                },
+                SecretConfig::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let hash = "a".repeat(40);
+        let episode_key = preflight::file_key(MediaKind::Series, None, Some(1), Some(2));
+        let explicit_key = preflight::file_key(MediaKind::Series, Some(5), Some(1), Some(2));
+        assert_ne!(episode_key, explicit_key);
+
+        let mut old_episode = remux_facts('a');
+        old_episode.file_idx = episode_key;
+        old_episode.os_file_hash = Some("1111111111111111".into());
+        brain.db.upsert_release_facts(&old_episode).await.unwrap();
+
+        let mut new_explicit = remux_facts('a');
+        new_explicit.file_idx = explicit_key;
+        new_explicit.os_file_hash = Some("2222222222222222".into());
+        brain.db.upsert_release_facts(&new_explicit).await.unwrap();
+
+        let req = SubtitleSearchRequest {
+            kind: MediaKind::Series,
+            tmdb_id: Some(10),
+            imdb_id: Some("tt0000010".into()),
+            season: Some(1),
+            episode: Some(2),
+            languages: vec!["en".into()],
+            filename: None,
+            info_hash: Some(hash.clone()),
+            file_idx: Some(5),
+        };
+
+        // Without peer memory, explicit file_idx wins over an older unconfirmed episode-key row.
+        let hint = brain.subtitle_hint(&req, None).await;
+        assert_eq!(hint.os_hash.as_deref(), Some("2222222222222222"));
+
+        // When a TV switches to a newly remembered unprobed explicit index (file_idx = 9),
+        // an older probed episode-key row must NOT lend its OpenSubtitles hash to the new stream.
+        let peer = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 50)));
+        let unprobed_key = preflight::file_key(MediaKind::Series, Some(9), Some(1), Some(2));
+        brain
+            .subsync
+            .remember_stream(&hash, episode_key, peer, "https://cdn.example/old.mkv", &[]);
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        brain
+            .subsync
+            .remember_stream(&hash, unprobed_key, peer, "https://cdn.example/new.mkv", &[]);
+        let switched = SubtitleSearchRequest {
+            file_idx: Some(9),
+            ..req
+        };
+        let hint_switched = brain.subtitle_hint(&switched, peer).await;
+        assert_eq!(hint_switched.os_hash, None);
+
+        drop(brain);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn subtitle_hint_and_sync_never_trust_synthetic_episode_key_facts() {
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-sub-hint-episode-key-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        let brain = Arc::new(
+            BrainState::new(
+                BrainConfig {
+                    data_dir: dir.clone(),
+                    plugins_dir: dir.join("plugins"),
+                    ..Default::default()
+                },
+                SecretConfig::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let hash = "b".repeat(40);
+        let episode_key = preflight::file_key(MediaKind::Series, None, Some(1), Some(2));
+        let explicit_key = preflight::file_key(MediaKind::Series, Some(5), Some(1), Some(2));
+        assert!(preflight::is_episode_key(episode_key));
+        assert!(!preflight::is_episode_key(explicit_key));
+        assert!(!preflight::is_episode_key(-1));
+
+        // Seed a settled episode-key facts row (simulating an earlier play before restart or
+        // another file in the same series torrent writing the shared episode_key row).
+        let mut ep_facts = remux_facts('b');
+        ep_facts.file_idx = episode_key;
+        ep_facts.os_file_hash = Some("1111111111111111".into());
+        ep_facts.has_cues = preflight::CuesState::Absent.as_db();
+        brain.db.upsert_release_facts(&ep_facts).await.unwrap();
+
+        let peer = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 168, 1, 51)));
+        let req = SubtitleSearchRequest {
+            kind: MediaKind::Series,
+            tmdb_id: Some(10),
+            imdb_id: Some("tt0000010".into()),
+            season: Some(1),
+            episode: Some(2),
+            languages: vec!["en".into()],
+            filename: None,
+            info_hash: Some(hash.clone()),
+            file_idx: Some(2),
+        };
+        let make_sub = || velvet_proto::ExternalSubtitle {
+            id: "sub-1".into(),
+            provider: "opensubtitles".into(),
+            language: "en".into(),
+            language_name: "English".into(),
+            label: "English".into(),
+            format: "srt".into(),
+            mime_type: "application/x-subrip".into(),
+            url: "/api/v1/subtitles/file/token-1".into(),
+            hearing_impaired: false,
+            forced: false,
+            hash_match: false,
+            sync_id: None,
+        };
+
+        // 1. Without peer memory, a synthetic episode_key row must never supply an OpenSubtitles hash.
+        assert_eq!(brain.subtitle_hint(&req, None).await.os_hash, None);
+
+        // 2. With an active play remembered under episode_key (including after restart/switch),
+        //    subtitle_hint returns no hash and lease_subtitle_sync does NOT inherit the episode_key
+        //    has_cues=Absent veto — it still issues a Cue-Clock lease for the live stream.
+        brain
+            .subsync
+            .remember_stream(&hash, episode_key, peer, "https://cdn.example/file2.mkv", &[]);
+        assert_eq!(brain.subtitle_hint(&req, peer).await.os_hash, None);
+        let mut subs_ep = vec![make_sub()];
+        brain.lease_subtitle_sync(&req, &mut subs_ep, peer).await;
+        assert!(
+            subs_ep[0].sync_id.is_some(),
+            "synthetic episode_key must still lease Cue-Clock against the live stream"
+        );
+
+        // 3. Confirmed explicit file_idx (>= 0) still supplies its exact OpenSubtitles hash
+        //    and respects its own has_cues=Absent veto.
+        let mut explicit_facts = remux_facts('b');
+        explicit_facts.file_idx = explicit_key;
+        explicit_facts.os_file_hash = Some("5555555555555555".into());
+        explicit_facts.has_cues = preflight::CuesState::Absent.as_db();
+        brain.db.upsert_release_facts(&explicit_facts).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        brain
+            .subsync
+            .remember_stream(&hash, explicit_key, peer, "https://cdn.example/file5.mkv", &[]);
+        let req_explicit = SubtitleSearchRequest {
+            file_idx: Some(5),
+            ..req
+        };
+        assert_eq!(
+            brain.subtitle_hint(&req_explicit, peer).await.os_hash.as_deref(),
+            Some("5555555555555555")
+        );
+        let mut subs_explicit = vec![make_sub()];
+        brain.lease_subtitle_sync(&req_explicit, &mut subs_explicit, peer).await;
+        assert!(
+            subs_explicit[0].sync_id.is_none(),
+            "confirmed explicit file_idx row with has_cues=Absent vetoes sync"
+        );
 
         drop(brain);
         let _ = std::fs::remove_dir_all(dir);

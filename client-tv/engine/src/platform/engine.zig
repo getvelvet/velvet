@@ -94,6 +94,8 @@ pub const VelvetEngine = struct {
         self.frame_status = if (self.state.needsNextFrame() or (!self.transparent_idle and self.renderer.animated_halo)) 1 else 0;
         if (self.state.commands.items.len != 0) self.frame_status |= 2;
         if (self.transparent_idle) self.frame_status |= 4;
+        // Bit 8: no full-rate work, but a slow (~4 Hz) wall-clock tick is wanted.
+        if (self.frame_status & 1 == 0 and self.state.wantsLowRateFrames()) self.frame_status |= 8;
     }
 
     fn forwardArtRequests(self: *VelvetEngine) void {
@@ -215,6 +217,15 @@ pub const VelvetEngine = struct {
     pub fn setPlaybackTracksJson(self: *VelvetEngine, json: []const u8) void {
         self.state.setPlaybackTracksJson(json) catch |err| {
             std.log.warn("Velvet setPlaybackTracksJson failed: {}", .{err});
+            return;
+        };
+        self.frame_status |= 1;
+    }
+
+    /// Chapters + the playing file's Print (movies and episodes). Replaced wholesale on every call.
+    pub fn setPlaybackInfoJson(self: *VelvetEngine, json: []const u8) void {
+        self.state.setPlaybackInfoJson(json) catch |err| {
+            std.log.warn("Velvet setPlaybackInfoJson failed: {}", .{err});
             return;
         };
         self.frame_status |= 1;

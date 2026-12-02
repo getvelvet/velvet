@@ -2147,7 +2147,13 @@ test "Episode Tray handles season switching, source picker handoff, Up-to-Tier-1
     drainCmds(&app);
     app.onDpad(.select);
     try std.testing.expect(!app.episode_tray.open);
-    try expectCmd(&app, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":2,\"episode\":2,\"mark_current_watched\":false");
+    {
+        // A tray pick is never a binge commit: it always starts fresh on the shell side.
+        const cmd = app.popCommand() orelse return error.ExpectedCommand;
+        defer app.allocator.free(cmd);
+        try std.testing.expect(std.mem.indexOf(u8, cmd, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":2,\"episode\":2,\"mark_current_watched\":false") != null);
+        try std.testing.expect(std.mem.indexOf(u8, cmd, "binge") == null);
+    }
 
     // Multi-season tray: Up from seasons strip returns to Tier 1 OSD on play_pause
     app.playback.osd_timer = 0.0;
@@ -2286,6 +2292,20 @@ test "Up from Tier 1 OSD scrub bar dismisses overlay back to video without strob
     try std.testing.expect(!app.playback.active);
 }
 
+test "Post-episode countdown binge carries the ended episode's playback id (the shell drops any other)" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    app.setPlaybackState(true, false, 2990.0, 3000.0, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson("{\"playback_id\":\"pb-ended\"," ++ SAMPLE_QUEUE_ENDED_JSON[1..]);
+    drainCmds(&app);
+    app.setPlaybackState(false, false, 3000.0, 3000.0, "", "");
+    try std.testing.expect(app.post_episode.countdown_active);
+    for (0..200) |_| app.update(0.05);
+    try std.testing.expect(app.post_episode.countdown_emitted);
+    try std.testing.expect(drainHas(&app, "\"episode\":7,\"mark_current_watched\":true,\"binge\":true,\"playback_id\":\"pb-ended\""));
+}
+
 test "Post-Episode Waiting Slate counts down 8s, cancels on input, handles finale, and skips manual stop" {
     const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);
@@ -2319,7 +2339,7 @@ test "Post-Episode Waiting Slate counts down 8s, cancels on input, handles final
     app.post_episode.countdown_secs = 0.25;
     app.post_episode.countdown_emitted = false;
     drainCmds(&app);
-    for (0..6) |_| app.update(0.05);
+    app.update(0.5); // one hitched frame is real elapsed time, not a 0.1 s animation step
     try std.testing.expect(!app.post_episode.countdown_active);
     try std.testing.expect(app.post_episode.countdown_emitted);
     try expectCmd(&app, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":1,\"episode\":7,\"mark_current_watched\":true");
@@ -2434,9 +2454,12 @@ test "Up Next 8s auto-countdown: confidence-gated for exact MKV chapters vs heur
     app.setPlaybackState(true, false, 2922.0, 3000.0, "The Glass Coast", "4K");
     try std.testing.expect(app.up_next_countdown_active);
     try std.testing.expectApproxEqAbs(@as(f32, 6.0), app.up_next_countdown_secs, 0.05);
+    // A hitched frame still counts its real elapsed time (wall clock, capped at 1 s).
+    app.update(0.5);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.5), app.up_next_countdown_secs, 0.05);
 
     drainCmds(&app);
-    for (0..122) |_| app.update(0.05); // >6.0s remaining -> hits 0 and fires once
+    for (0..122) |_| app.update(0.05); // >5.5s remaining -> hits 0 and fires once
     try std.testing.expect(!app.up_next_countdown_active);
     try std.testing.expect(app.up_next_countdown_emitted);
     try std.testing.expect(!app.isUpNextVisible());
@@ -3813,7 +3836,7 @@ test "integration hardening: EOF after credits countdown dispatch suppresses dup
     app.up_next_countdown_secs = 0.05;
     app.update(0.10);
     try std.testing.expect(app.up_next_countdown_emitted);
-    try expectCmd(&app, "{\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":1,\"episode\":7,\"mark_current_watched\":true}");
+    try expectCmd(&app, "{\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":1,\"episode\":7,\"mark_current_watched\":true,\"binge\":true");
 
     // Old episode hits EOF before the next episode starts playing -> Post-Episode Slate must NOT start a second countdown.
     try app.setPlaybackQueueJson(SAMPLE_QUEUE_ENDED_JSON);
@@ -5604,6 +5627,15 @@ test "Back climbs one tier at a time on Movies Studios (A24) and Series Networks
     try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
 }
 
+fn drainCount(app: *state.AppState, needle: []const u8) usize {
+    var n: usize = 0;
+    while (app.popCommand()) |c| {
+        if (std.mem.indexOf(u8, c, needle) != null) n += 1;
+        app.allocator.free(c);
+    }
+    return n;
+}
+
 fn drainHas(app: *state.AppState, needle: []const u8) bool {
     var found = false;
     while (app.popCommand()) |c| {
@@ -5640,4 +5672,837 @@ test "discovery that promotes Studios while Details is open reloads the shelf on
     try std.testing.expect(drainHas(&app, "\"feed\":\"studio:movie:41077\""));
     // Consumed once: the next Details round-trip doesn't reload again.
     try std.testing.expect(!app.browse_feed_stale);
+}
+
+// =============================================================================
+// Wave 2A: Living-Room Cinema Craft
+// =============================================================================
+
+const WAVE2A_CHAPTERS_JSON =
+    \\{"chapters":[{"start":0.0,"title":"Prologue"},{"start":312.5,"title":""},{"start":620.0,"title":"Chapter 03"},
+    \\{"start":640.0,"title":"The Heist"},{"start":905.0,"title":"00:15:05.000"},{"start":1800.0,"title":"Night Drive"},
+    \\{"start":3600.0,"title":"Dawn"}],
+    \\"print":"4K · Dolby Vision P8 · TrueHD 7.1 · 62 Mbps · Remux","print_verified":true}
+;
+
+const WAVE2A_EMPTY_INFO_JSON = "{\"chapters\":[],\"print\":null,\"print_verified\":false}";
+
+/// Pops queued commands, skipping non-seek ones (caption rects, overlay state), until the next
+/// seek command; it must contain `needle`. Keeps seek ordering strict.
+fn expectNextSeek(app: *state.AppState, needle: []const u8) !void {
+    while (app.popCommand()) |cmd| {
+        defer app.allocator.free(cmd);
+        if (std.mem.indexOf(u8, cmd, "\"cmd\":\"seek\"") == null) continue;
+        if (std.mem.indexOf(u8, cmd, needle) == null) {
+            std.debug.print("expected seek containing {s}, got {s}\n", .{ needle, cmd });
+            return error.UnexpectedCommand;
+        }
+        return;
+    }
+    std.debug.print("expected seek containing {s}, queue empty\n", .{needle});
+    return error.ExpectedCommand;
+}
+
+/// Drives the exact tap-ladder, hold-scrub and FF/RW sequences and records every displayed
+/// position and every seek command, so runs with and without chapters can be compared byte for byte.
+fn wave2aSeekTranscript(alloc: std.mem.Allocator, with_chapters: bool) ![]u8 {
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    app.setPlaybackState(true, false, 600.0, 7200.0, "Heat", "4K");
+    if (with_chapters) {
+        try app.setPlaybackInfoJson(WAVE2A_CHAPTERS_JSON);
+        try std.testing.expect(app.chaptersUsable());
+    } else {
+        try app.setPlaybackInfoJson(WAVE2A_EMPTY_INFO_JSON);
+        try std.testing.expect(!app.chaptersUsable());
+    }
+    drainCmds(&app);
+
+    var out = std.ArrayList(u8).init(alloc);
+    errdefer out.deinit();
+    const Rec = struct {
+        fn step(a: *state.AppState, o: *std.ArrayList(u8)) !void {
+            try o.writer().print("pos={d:.3} pending={d}\n", .{ a.playback.displayPosSecs(a.seek_step), a.playback.pendingDeltaSecs(a.seek_step) });
+            while (a.popCommand()) |c| {
+                defer a.allocator.free(c);
+                if (std.mem.indexOf(u8, c, "\"cmd\":\"seek\"") != null) try o.writer().print("{s}\n", .{c});
+            }
+        }
+    };
+
+    // D-pad tap ladder: five taps forward, one back, then the commit window.
+    for (0..5) |_| {
+        app.onDpad(.right);
+        app.update(0.15);
+        try Rec.step(&app, &out);
+    }
+    app.onDpad(.left);
+    try Rec.step(&app, &out);
+    for (0..16) |_| app.update(0.05);
+    try Rec.step(&app, &out);
+
+    // D-pad hold: continuous fixed seek_step scrubbing in both directions.
+    app.onDpadRepeat(.right, false);
+    try Rec.step(&app, &out);
+    for (0..4) |_| {
+        app.onDpadRepeat(.right, true);
+        try Rec.step(&app, &out);
+    }
+    for (0..30) |_| app.update(0.05);
+    app.onDpadRepeat(.left, false);
+    try Rec.step(&app, &out);
+    for (0..3) |_| {
+        app.onDpadRepeat(.left, true);
+        try Rec.step(&app, &out);
+    }
+    for (0..30) |_| app.update(0.05);
+
+    // Dedicated FF / RW: taps, then a hold, then rewind taps.
+    for (0..2) |_| {
+        app.onSeekInput(1, false);
+        try Rec.step(&app, &out);
+    }
+    for (0..3) |_| {
+        app.onSeekInput(1, true);
+        try Rec.step(&app, &out);
+    }
+    for (0..30) |_| app.update(0.05);
+    for (0..3) |_| {
+        app.onSeekInput(-1, false);
+        try Rec.step(&app, &out);
+    }
+    for (0..20) |_| app.update(0.05);
+    try Rec.step(&app, &out);
+    return out.toOwnedSlice();
+}
+
+test "Chapter Snap guardrail: tap ladder, hold scrub and FF/RW seek targets are byte-identical with and without chapters" {
+    const alloc = std.testing.allocator;
+    const plain = try wave2aSeekTranscript(alloc, false);
+    defer alloc.free(plain);
+    const chaptered = try wave2aSeekTranscript(alloc, true);
+    defer alloc.free(chaptered);
+    try std.testing.expectEqualStrings(plain, chaptered);
+
+    // ...and both are the existing fixed increments (never snapped to the 620 / 640 / 905 chapter starts).
+    try std.testing.expect(std.mem.indexOf(u8, plain, "\"secs\":780.00,\"relative\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "\"secs\":810.00,\"relative\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "\"secs\":855.00,\"relative\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "\"secs\":620.00") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "\"secs\":905.00") == null);
+    try std.testing.expect(std.mem.count(u8, plain, "\"cmd\":\"seek\"") >= 12);
+}
+
+test "Chapter Snap: no chapters (or one, or a short clip) means no chapter chrome anywhere" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    app.setPlaybackState(true, false, 600.0, 7200.0, "Heat", "4K");
+    try app.setPlaybackInfoJson(WAVE2A_EMPTY_INFO_JSON);
+
+    var ticks: [types.MAX_CHAPTER_TICKS]f32 = undefined;
+    var order_buf: [types.OsdControl.count - 1]types.OsdControl = undefined;
+    const Check = struct {
+        fn none(a: *state.AppState, t: *[types.MAX_CHAPTER_TICKS]f32, ob: *[types.OsdControl.count - 1]types.OsdControl) !void {
+            try std.testing.expect(!a.chaptersUsable());
+            try std.testing.expectEqual(@as(usize, 0), a.scrubTicks(t));
+            const order = a.osdControlOrder(ob);
+            try std.testing.expectEqual(@as(usize, 5), order.len);
+            for (order) |c| try std.testing.expect(c != .chapters);
+        }
+    };
+    try Check.none(&app, &ticks, &order_buf);
+
+    // OSD-open caption floor stays at 868 and Audio -> Right lands on Sources, exactly as before.
+    app.onDpad(.down); // play_pause
+    app.onDpad(.right); // subtitles
+    app.onDpad(.right); // audio
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.sources, app.playback.osd_control);
+    try std.testing.expectEqual(@as(u8, 1), app.last_caption_safe_state);
+    try std.testing.expectEqual(@as(i32, 868), app.last_caption_safe_bottom);
+
+    // Media keys do nothing without chapters.
+    drainCmds(&app);
+    app.onDpad(.media_next);
+    app.onDpad(.media_prev);
+    try std.testing.expect(!drainHas(&app, "\"cmd\":\"seek\""));
+
+    // A single chapter is not a chapter list.
+    try app.setPlaybackInfoJson("{\"chapters\":[{\"start\":0.0,\"title\":\"Main\"}],\"print\":null,\"print_verified\":false}");
+    try Check.none(&app, &ticks, &order_buf);
+
+    // Chapters on a clip under two minutes stay hidden too.
+    app.setPlaybackState(true, false, 10.0, 90.0, "Clip", "HD");
+    try app.setPlaybackInfoJson("{\"chapters\":[{\"start\":0.0,\"title\":\"A\"},{\"start\":30.0,\"title\":\"B\"}]}");
+    try Check.none(&app, &ticks, &order_buf);
+}
+
+test "Chapter Snap: ticks prefer playback-info chapters (<= 16), episodic queue ticks keep working without them" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    const queue_json =
+        \\{"active":true,"series_id":"al:154587","show_title":"Frieren","is_anime":true,
+        \\"current_season":1,"current_episode":8,"episode_title":"The Slayer","credits_window_secs":90.0,
+        \\"ticks":[0.066,0.128,0.500,0.903],"segments_settled":true,"seekable":true}
+    ;
+    try app.setPlaybackQueueJson(queue_json);
+    app.setPlaybackState(true, false, 300.0, 1440.0, "Frieren", "1080p");
+
+    var ticks: [types.MAX_CHAPTER_TICKS]f32 = undefined;
+    try std.testing.expectEqual(@as(usize, 4), app.scrubTicks(&ticks));
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), ticks[2], 0.0001);
+
+    try app.setPlaybackInfoJson("{\"chapters\":[{\"start\":0.0,\"title\":\"\"},{\"start\":360.0,\"title\":\"\"},{\"start\":720.0,\"title\":\"\"}]}");
+    try std.testing.expectEqual(@as(usize, 2), app.scrubTicks(&ticks)); // the 0.0 start is filtered at the bar end
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), ticks[0], 0.0001);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), ticks[1], 0.0001);
+
+    // More than 16 chapters: the pill and list still work, but no ticks.
+    var buf = std.ArrayList(u8).init(alloc);
+    defer buf.deinit();
+    try buf.appendSlice("{\"chapters\":[");
+    for (0..20) |i| {
+        if (i > 0) try buf.append(',');
+        try buf.writer().print("{{\"start\":{d}.0,\"title\":\"\"}}", .{i * 60});
+    }
+    try buf.appendSlice("]}");
+    try app.setPlaybackInfoJson(buf.items);
+    try std.testing.expect(app.chaptersUsable());
+    try std.testing.expectEqual(@as(usize, 0), app.scrubTicks(&ticks));
+    var label_buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("Chapter 6 of 20", app.chapterPillLabel(app.currentChapterIndex(), &label_buf));
+}
+
+test "Chapter Snap: Chapters control sits between Audio and Sources and opens a rail list focused on the current chapter" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    app.setPlaybackState(true, false, 700.0, 7200.0, "Heat", "4K");
+    try app.setPlaybackInfoJson(WAVE2A_CHAPTERS_JSON);
+
+    var order_buf: [types.OsdControl.count - 1]types.OsdControl = undefined;
+    const order = app.osdControlOrder(&order_buf);
+    const expected = [_]types.OsdControl{ .play_pause, .subtitles, .audio, .chapters, .sources, .stop };
+    try std.testing.expectEqualSlices(types.OsdControl, &expected, order);
+    try std.testing.expectEqual(@as(usize, 3), app.currentChapterIndex()); // "The Heist" (640 s)
+    var label_buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("The Heist", app.chapterPillLabel(3, &label_buf));
+    try std.testing.expectEqualStrings("Chapter 3 of 7", app.chapterPillLabel(2, &label_buf));
+    try std.testing.expectEqualStrings("Chapter 2", app.chapterListLabel(1, &label_buf));
+
+    // Chaptered files lift OSD-open captions clear of the pill.
+    app.onDpad(.down); // play_pause
+    app.onDpad(.right); // subtitles
+    app.onDpad(.right); // audio
+    app.onDpad(.right); // chapters
+    try std.testing.expectEqual(types.OsdControl.chapters, app.playback.osd_control);
+    try std.testing.expectEqual(@as(i32, 830), app.last_caption_safe_bottom);
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.OsdControl.sources, app.playback.osd_control);
+    app.onDpad(.left);
+    try std.testing.expectEqual(types.OsdControl.chapters, app.playback.osd_control);
+
+    // OK opens the chapters rail on the current chapter; Up/Down stop at the ends.
+    drainCmds(&app);
+    app.onDpad(.select);
+    try std.testing.expect(app.playback_rail.open);
+    try std.testing.expect(app.playback_rail.chapters);
+    try std.testing.expectEqual(types.FocusZone.playback_rail_list, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 3), app.playback_rail.selected_idx);
+    for (0..10) |_| app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 6), app.playback_rail.selected_idx);
+    for (0..10) |_| app.onDpad(.up);
+    try std.testing.expectEqual(@as(usize, 0), app.playback_rail.selected_idx);
+
+    // Back closes without seeking and returns focus to the Chapters pill; so does Left.
+    app.onDpad(.back);
+    try std.testing.expect(!app.playback_rail.open);
+    try std.testing.expectEqual(types.FocusZone.playback_osd, app.focus_zone);
+    try std.testing.expectEqual(types.OsdControl.chapters, app.playback.osd_control);
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expect(!drainHas(&app, "\"cmd\":\"seek\""));
+    app.onDpad(.select);
+    try std.testing.expect(app.playback_rail.open and app.playback_rail.chapters);
+    app.onDpad(.left);
+    try std.testing.expect(!app.playback_rail.open);
+    try std.testing.expectEqual(types.OsdControl.chapters, app.playback.osd_control);
+    try std.testing.expect(!drainHas(&app, "\"cmd\":\"seek\""));
+
+    // OK on a row jumps to its start, closes, and leaves the OSD awake on the scrub bar.
+    app.onDpad(.select);
+    app.onDpad(.down);
+    app.onDpad(.down); // "Night Drive" (1800 s)
+    app.onDpad(.select);
+    try std.testing.expect(!app.playback_rail.open);
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+    try std.testing.expect(app.isOsdVisible());
+    try expectNextSeek(&app, "\"cmd\":\"seek\",\"secs\":1800.000,\"relative\":false");
+    try std.testing.expectEqual(@as(usize, 5), app.currentChapterIndex());
+
+    // Chapters vanishing (item change reset) moves focus off the pill.
+    app.playback.osd_control = .chapters;
+    try app.setPlaybackInfoJson(WAVE2A_EMPTY_INFO_JSON);
+    try std.testing.expectEqual(types.OsdControl.audio, app.playback.osd_control);
+}
+
+test "Chapter Snap: media Next/Prev hop chapters, ignore repeats, commit a pending tap first and stack" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    app.setPlaybackState(true, false, 700.0, 7200.0, "Heat", "4K");
+    try app.setPlaybackInfoJson(WAVE2A_CHAPTERS_JSON);
+    app.onDpad(.back); // OSD hidden: a hop wakes it on the scrub bar
+    try std.testing.expect(!app.isOsdVisible());
+    drainCmds(&app);
+
+    app.onDpad(.media_next);
+    try expectNextSeek(&app, "\"cmd\":\"seek\",\"secs\":905.000,\"relative\":false");
+    try std.testing.expect(app.isOsdVisible());
+    try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+    // Stacks from the settle target, not the stale player position.
+    app.setPlaybackState(true, false, 702.0, 7200.0, "Heat", "4K");
+    app.onDpad(.media_next);
+    try expectNextSeek(&app, "\"cmd\":\"seek\",\"secs\":1800.000,\"relative\":false");
+    // Repeats are ignored.
+    app.onDpadRepeat(.media_next, true);
+    try std.testing.expect(!drainHas(&app, "\"cmd\":\"seek\""));
+    // Prev at 0 s into "Night Drive" goes to the previous chapter start.
+    app.onDpad(.media_prev);
+    try expectNextSeek(&app, "\"cmd\":\"seek\",\"secs\":905.000,\"relative\":false");
+
+    // More than 3 s into a chapter, Prev restarts it.
+    for (0..30) |_| app.update(0.05);
+    app.setPlaybackState(true, false, 1000.0, 7200.0, "Heat", "4K");
+    drainCmds(&app);
+    app.onDpad(.media_prev);
+    try expectNextSeek(&app, "\"cmd\":\"seek\",\"secs\":905.000,\"relative\":false");
+    for (0..30) |_| app.update(0.05);
+    app.setPlaybackState(true, false, 907.0, 7200.0, "Heat", "4K");
+    drainCmds(&app);
+    app.onDpad(.media_prev);
+    try expectNextSeek(&app, "\"cmd\":\"seek\",\"secs\":640.000,\"relative\":false");
+
+    // A pending tap-skip commits first, and the hop stacks from its target.
+    for (0..30) |_| app.update(0.05);
+    app.setPlaybackState(true, false, 880.0, 7200.0, "Heat", "4K");
+    drainCmds(&app);
+    app.onDpad(.right);
+    app.onDpad(.right); // +30 s pending -> 910 (inside the 905 chapter)
+    app.onDpad(.media_next);
+    try expectNextSeek(&app, "\"cmd\":\"seek\",\"secs\":910.00,\"relative\":false");
+    try expectNextSeek(&app, "\"cmd\":\"seek\",\"secs\":1800.000,\"relative\":false");
+    try std.testing.expect(!app.playback.skip_active);
+
+    // Prev in the first chapter goes to 0; Next in the last chapter does nothing.
+    for (0..30) |_| app.update(0.05);
+    app.setPlaybackState(true, false, 1.0, 7200.0, "Heat", "4K");
+    drainCmds(&app);
+    app.onDpad(.media_prev);
+    try expectNextSeek(&app, "\"cmd\":\"seek\",\"secs\":0.000,\"relative\":false");
+    for (0..30) |_| app.update(0.05);
+    app.setPlaybackState(true, false, 4000.0, 7200.0, "Heat", "4K");
+    drainCmds(&app);
+    app.onDpad(.media_next);
+    try std.testing.expect(!drainHas(&app, "\"cmd\":\"seek\""));
+    // ...but a pending tap there still lands where the viewer pointed, and nothing more.
+    app.onDpad(.right);
+    app.onDpad(.right); // +30 s pending -> 4030
+    app.onDpad(.media_next);
+    try expectNextSeek(&app, "\"cmd\":\"seek\",\"secs\":4030.00,\"relative\":false");
+    try std.testing.expect(!drainHas(&app, "\"cmd\":\"seek\""));
+    try std.testing.expect(!app.playback.skip_active);
+
+    try std.testing.expectEqual(types.DpadAction.media_next, types.DpadAction.fromCode(10).?);
+    try std.testing.expectEqual(types.DpadAction.media_prev, types.DpadAction.fromCode(11).?);
+}
+
+test "playback info parse: dedupe, cap at 128, generic titles, 48-char clamp, print" {
+    const alloc = std.testing.allocator;
+    var info = try json_parse.parsePlaybackInfo(alloc,
+        \\{"chapters":[{"start":0.0,"title":"Prologue"},{"start":0.3,"title":"dup"},{"start":-5,"title":"neg"},
+        \\{"start":312.5,"title":"Chapter 02"},{"start":400.0,"title":"00:06:40.000"},{"start":500.0,"title":"第三章"},
+        \\{"start":600.0,"title":"  An Extraordinarily Long Chapter Title That Keeps Going Past The Limit  "},
+        \\{"start":700.0,"title":"Chapter 7: The Return"}],
+        \\"print":" 4K · HDR10 · DTS-HD MA 5.1 ","print_verified":true}
+    );
+    defer info.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 6), info.chapters.len);
+    try std.testing.expectEqualStrings("Prologue", info.chapters[0].title);
+    try std.testing.expectEqual(@as(usize, 0), info.chapters[1].title.len); // "Chapter 02"
+    try std.testing.expectEqual(@as(usize, 0), info.chapters[2].title.len); // timecode
+    try std.testing.expectEqual(@as(usize, 0), info.chapters[3].title.len); // outside the Latin atlas
+    const long = info.chapters[4].title;
+    try std.testing.expect(std.mem.endsWith(u8, long, "…"));
+    try std.testing.expectEqual(@as(usize, 48), try std.unicode.utf8CountCodepoints(long));
+    try std.testing.expectEqualStrings("Chapter 7: The Return", info.chapters[5].title);
+    try std.testing.expectEqualStrings("4K · HDR10 · DTS-HD MA 5.1", info.print.?);
+    try std.testing.expect(info.print_verified);
+
+    for ([_][]const u8{ "", "   ", "Chapter 1", "chapter 01", "Chapter", "Chapter #12", "00:12:30.000", "7", "1:02:03" }) |g| {
+        try std.testing.expect(types.isGenericChapterTitle(g));
+    }
+    for ([_][]const u8{ "Prologue", "Chapter 7: The Return", "Chapters of Life", "1984", "Amélie’s Café" }) |n| {
+        // "1984" is numeric-only and reads as generic by design; everything else is a name.
+        if (std.mem.eql(u8, n, "1984")) continue;
+        try std.testing.expect(!types.isGenericChapterTitle(n));
+    }
+
+    // Cap at 128 chapters.
+    var buf = std.ArrayList(u8).init(alloc);
+    defer buf.deinit();
+    try buf.appendSlice("{\"chapters\":[");
+    for (0..140) |i| {
+        if (i > 0) try buf.append(',');
+        try buf.writer().print("{{\"start\":{d}.0}}", .{i * 10});
+    }
+    try buf.appendSlice("],\"print\":null}");
+    var capped = try json_parse.parsePlaybackInfo(alloc, buf.items);
+    defer capped.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, types.MAX_PLAYBACK_CHAPTERS), capped.chapters.len);
+    try std.testing.expectEqual(@as(?[]u8, null), capped.print);
+}
+
+test "playback info is cleared when playback stops" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    app.setPlaybackState(true, false, 700.0, 7200.0, "Heat", "4K");
+    try app.setPlaybackInfoJson(WAVE2A_CHAPTERS_JSON);
+    try std.testing.expect(app.chaptersUsable());
+    app.setPlaybackState(false, false, 0.0, 0.0, "", "");
+    try std.testing.expectEqual(@as(usize, 0), app.chapters().len);
+    try std.testing.expectEqual(@as(?[]u8, null), app.playback_info.print);
+}
+
+fn wave2aLightHouse(app: *state.AppState) void {
+    for (0..251) |_| app.update(0.1);
+}
+
+test "House Lights: arms after 25 s paused with no input, hides captions, fades on the spec curve" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    app.setPlaybackState(true, true, 1250.0, 3060.0, "Heat", "4K");
+    drainCmds(&app);
+
+    for (0..240) |_| app.update(0.1); // 24 s
+    try std.testing.expect(!app.houseLightsLit());
+    // The arm countdown needs only the shell's slow wall-clock tick, never 60 fps.
+    try std.testing.expect(!app.needsNextFrame());
+    try std.testing.expect(app.wantsLowRateFrames());
+    app.onDpad(.down); // any input restarts the timer
+    for (0..240) |_| app.update(0.1);
+    try std.testing.expect(!app.houseLightsLit());
+    var frames: usize = 0;
+    while (!app.houseLightsLit() and frames < 20) : (frames += 1) app.update(0.1);
+    try std.testing.expect(app.houseLightsLit());
+    try std.testing.expect(frames >= 9 and frames <= 11); // 25 s after the last input
+    try std.testing.expectEqual(@as(u8, 6), app.last_caption_safe_state);
+    try std.testing.expect(drainHas(&app, "\"osd_visible\":false,\"hidden\":true"));
+
+    // Veil 1200 ms cubic in-out; text over the last 800 ms; OSD chrome out in 200 ms.
+    for (0..5) |_| app.update(0.1); // 0.6 s after lighting (lit frame + 5)
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), app.house_veil.level, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0625), app.house_text.level, 0.01);
+    try std.testing.expectEqual(@as(f32, 1.0), app.house_chrome.level);
+    for (0..10) |_| app.update(0.1);
+    try std.testing.expectEqual(@as(f32, 1.0), app.house_veil.level);
+    try std.testing.expectEqual(@as(f32, 1.0), app.house_text.level);
+    try std.testing.expect(!app.transparentPlayback());
+    // Lit and settled: the drift rides the slow tick.
+    try std.testing.expect(!app.needsNextFrame());
+    try std.testing.expect(app.wantsLowRateFrames());
+    const d0 = app.house_drift_secs;
+    app.update(0.1);
+    try std.testing.expect(app.house_drift_secs > d0);
+}
+
+test "House Lights: the slow tick arms on wall time and costs no full-rate frames" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    app.setPlaybackState(true, true, 1250.0, 3060.0, "Heat", "4K");
+    drainCmds(&app);
+    // The OSD settles, then the shell ticks every 250 ms with the real elapsed time.
+    for (0..10) |_| app.update(0.1);
+    var ticks: usize = 0;
+    while (!app.houseLightsLit() and ticks < 200) : (ticks += 1) {
+        try std.testing.expect(!app.needsNextFrame());
+        try std.testing.expect(app.wantsLowRateFrames());
+        app.update(0.25);
+    }
+    // 25 s of wall time, not 25 s of clamped 100 ms steps (which would take 250 ticks).
+    try std.testing.expect(ticks >= 95 and ticks <= 97);
+    // Lighting fades at full rate, then drops back to the slow tick.
+    try std.testing.expect(app.needsNextFrame());
+    for (0..20) |_| app.update(0.1);
+    try std.testing.expect(!app.needsNextFrame());
+    try std.testing.expect(app.wantsLowRateFrames());
+    // Playing again: no slow tick at all.
+    app.setPlaybackState(true, false, 1250.0, 3060.0, "Heat", "4K");
+    for (0..10) |_| app.update(0.1);
+    try std.testing.expect(!app.houseLightsLit());
+    try std.testing.expect(!app.wantsLowRateFrames());
+}
+
+test "House Lights: never arms during skip, seek settle, rail, picker, or while playing" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 1250.0, 3060.0, "Heat", "4K");
+    wave2aLightHouse(&app);
+    try std.testing.expect(!app.houseLightsLit()); // playing
+
+    app.setPlaybackState(true, true, 1250.0, 3060.0, "Heat", "4K");
+    app.openPlaybackRail(.subtitles);
+    wave2aLightHouse(&app);
+    try std.testing.expect(!app.houseLightsLit());
+    app.onDpad(.back);
+    try std.testing.expect(!app.playback_rail.open);
+
+    // A pending tap, its commit, linger and settle all hold the timer at zero.
+    app.onDpad(.right);
+    for (0..250) |_| app.update(0.1);
+    try std.testing.expect(!app.houseLightsLit());
+    for (0..30) |_| app.update(0.1);
+    try std.testing.expect(app.houseLightsLit());
+}
+
+test "House Lights keys: OK resumes on scrub, Back lifts to paused OSD, Left/Right/FF/RW lift and seek on the first press, Up and media keys only lift" {
+    const alloc = std.testing.allocator;
+    {
+        var app = state.AppState.init(alloc);
+        defer app.deinit();
+        app.setPlaybackState(true, true, 1250.0, 3060.0, "Heat", "4K");
+        app.playback.osd_control = .audio;
+        wave2aLightHouse(&app);
+        try std.testing.expect(app.houseLightsLit());
+        drainCmds(&app);
+        app.onDpad(.select);
+        try std.testing.expect(!app.houseLightsLit());
+        try std.testing.expect(!app.playback.paused);
+        try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+        try std.testing.expectEqual(@as(u8, 1), app.last_caption_safe_state);
+        try std.testing.expect(drainHas(&app, "\"cmd\":\"playback_play\""));
+        app.onDpadRepeat(.select, true); // held OK repeats never toggle
+        try std.testing.expect(!drainHas(&app, "playback_toggle"));
+    }
+    {
+        var app = state.AppState.init(alloc);
+        defer app.deinit();
+        app.setPlaybackState(true, true, 1250.0, 3060.0, "Heat", "4K");
+        wave2aLightHouse(&app);
+        drainCmds(&app);
+        app.onDpad(.back);
+        try std.testing.expect(!app.houseLightsLit());
+        try std.testing.expect(app.playback.paused);
+        try std.testing.expect(app.isOsdVisible());
+        try std.testing.expect(app.playback.active);
+        const cmds_have_play = drainHas(&app, "playback_play");
+        try std.testing.expect(!cmds_have_play);
+        // Lift is 180 ms ease-out.
+        for (0..2) |_| app.update(0.1);
+        try std.testing.expectEqual(@as(f32, 0.0), app.house_veil.level);
+    }
+    {
+        var app = state.AppState.init(alloc);
+        defer app.deinit();
+        app.setPlaybackState(true, true, 1250.0, 3060.0, "Heat", "4K");
+        try app.setPlaybackInfoJson(WAVE2A_CHAPTERS_JSON);
+        wave2aLightHouse(&app);
+        drainCmds(&app);
+        // The very first Right lifts the veil AND starts the ordinary tap ladder (+15 s rung).
+        app.onDpad(.right);
+        try std.testing.expect(!app.houseLightsLit());
+        try std.testing.expectEqual(types.OsdControl.scrub, app.playback.osd_control);
+        try std.testing.expect(app.playback.skip_active);
+        try std.testing.expectEqual(@as(i32, 15), app.playback.pendingDeltaSecs(app.seek_step));
+        // ...and holding it scans continuously at the fixed hold step, never swallowed.
+        for (0..3) |_| app.onDpadRepeat(.right, true);
+        try std.testing.expect(!app.playback.skip_active);
+        try std.testing.expectEqual(@as(usize, 3), drainCount(&app, "\"cmd\":\"seek\""));
+
+        // Left from House Lights: same thing, backwards.
+        for (0..60) |_| app.update(0.1);
+        wave2aLightHouse(&app);
+        try std.testing.expect(app.houseLightsLit());
+        drainCmds(&app);
+        app.onDpad(.left);
+        try std.testing.expect(!app.houseLightsLit());
+        try std.testing.expect(app.playback.skip_active);
+        try std.testing.expect(app.playback.pendingDeltaSecs(app.seek_step) < 0);
+        for (0..2) |_| app.onDpadRepeat(.left, true);
+        try std.testing.expectEqual(@as(usize, 2), drainCount(&app, "\"cmd\":\"seek\""));
+
+        // FF / RW: the first press lifts and taps, the hold scrubs.
+        for (0..60) |_| app.update(0.1);
+        wave2aLightHouse(&app);
+        try std.testing.expect(app.houseLightsLit());
+        drainCmds(&app);
+        app.onSeekInput(1, false);
+        try std.testing.expect(!app.houseLightsLit());
+        try std.testing.expect(app.playback.skip_active);
+        app.onSeekInput(1, true);
+        app.onSeekInput(1, true);
+        try std.testing.expect(!app.playback.skip_active);
+        try std.testing.expectEqual(@as(usize, 2), drainCount(&app, "\"cmd\":\"seek\""));
+        for (0..60) |_| app.update(0.1);
+        wave2aLightHouse(&app);
+        try std.testing.expect(app.houseLightsLit());
+        drainCmds(&app);
+        app.onSeekInput(-1, false);
+        try std.testing.expect(!app.houseLightsLit());
+        try std.testing.expect(app.playback.skip_active);
+
+        // Up only lifts, and its repeats stay swallowed until release.
+        for (0..60) |_| app.update(0.1);
+        wave2aLightHouse(&app);
+        try std.testing.expect(app.houseLightsLit());
+        drainCmds(&app);
+        app.onDpad(.up);
+        try std.testing.expect(!app.houseLightsLit());
+        for (0..3) |_| app.onDpadRepeat(.up, true);
+        try std.testing.expect(app.isOsdVisible());
+        try std.testing.expect(!app.playback_rail.open);
+
+        for (0..60) |_| app.update(0.1);
+        wave2aLightHouse(&app);
+        try std.testing.expect(app.houseLightsLit());
+        drainCmds(&app);
+        app.onDpad(.media_next);
+        try std.testing.expect(!app.houseLightsLit());
+        try std.testing.expect(!drainHas(&app, "\"cmd\":\"seek\""));
+    }
+    {
+        // The shell resuming playback (remote Play) lifts it too.
+        var app = state.AppState.init(alloc);
+        defer app.deinit();
+        app.setPlaybackState(true, true, 1250.0, 3060.0, "Heat", "4K");
+        wave2aLightHouse(&app);
+        app.setPlaybackState(true, false, 1250.0, 3060.0, "Heat", "4K");
+        try std.testing.expect(!app.houseLightsLit());
+    }
+}
+
+test "House Lights: reduced motion uses 80 ms fades but keeps the drift" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    app.reduced_motion = true;
+    app.setPlaybackState(true, true, 1250.0, 3060.0, "Heat", "4K");
+    wave2aLightHouse(&app);
+    try std.testing.expect(app.houseLightsLit());
+    app.update(0.1);
+    try std.testing.expectEqual(@as(f32, 1.0), app.house_veil.level);
+    try std.testing.expectEqual(@as(f32, 1.0), app.house_text.level);
+    const d0 = app.house_drift_secs;
+    for (0..10) |_| app.update(0.1);
+    try std.testing.expect(app.house_drift_secs > d0);
+    app.onDpad(.back);
+    app.update(0.1);
+    try std.testing.expectEqual(@as(f32, 0.0), app.house_veil.level);
+}
+
+test "Credit Dark: only behind exact-credits Up Next, lifts on OSD wake / dismiss, snaps off on item change" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    const exact_queue =
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\"current_season":1,"current_episode":6,"episode_title":"What the Water Keeps",
+        \\"credits_window_secs":90.0,"credits_exact":true,"ended":false,
+        \\"seasons":[{"season_number":1,"name":"Season 1","episode_count":8}],
+        \\"loaded_season":1,"episodes":[{"season":1,"episode":6,"title":"What the Water Keeps"}],
+        \\"next_episode":{"season":1,"episode":7,"title":"Lamp Room","runtime_mins":53}}
+    ;
+    app.auto_play_next_enabled = false; // keep the card up without the countdown firing
+    app.setPlaybackState(true, false, 2920.0, 3000.0, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(exact_queue);
+    app.onDpad(.back);
+    try std.testing.expect(app.isUpNextVisible());
+    app.update(0.1);
+    app.update(0.1);
+    try std.testing.expectEqual(@as(f32, 0.0), app.credit_dark.level); // starts 240 ms after the card
+    for (0..10) |_| app.update(0.1);
+    try std.testing.expectEqual(@as(f32, 1.0), app.credit_dark.level);
+    try std.testing.expect(!app.transparentPlayback());
+
+    // OSD wake lifts it within 160 ms.
+    app.wakeOsd();
+    app.update(0.1);
+    app.update(0.1);
+    try std.testing.expectEqual(@as(f32, 0.0), app.credit_dark.level);
+
+    // Back to the card, then Back dismisses it: lifts within 160 ms.
+    app.onDpad(.back);
+    try std.testing.expect(app.isUpNextVisible());
+    for (0..12) |_| app.update(0.1);
+    try std.testing.expectEqual(@as(f32, 1.0), app.credit_dark.level);
+    app.focus_zone = .playback_up_next;
+    app.onDpad(.back);
+    app.update(0.1);
+    app.update(0.1);
+    try std.testing.expectEqual(@as(f32, 0.0), app.credit_dark.level);
+
+    // Item change snaps it off immediately.
+    app.up_next_dismissed = false;
+    app.syncUpNextVisibility(true);
+    for (0..12) |_| app.update(0.1);
+    try std.testing.expectEqual(@as(f32, 1.0), app.credit_dark.level);
+    const ep7 =
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\"current_season":1,"current_episode":7,"episode_title":"Lamp Room",
+        \\"credits_window_secs":90.0,"credits_exact":true,"ended":false,
+        \\"next_episode":{"season":1,"episode":8,"title":"Undertow","runtime_mins":51}}
+    ;
+    try app.setPlaybackQueueJson(ep7);
+    try std.testing.expectEqual(@as(f32, 0.0), app.credit_dark.level);
+}
+
+test "Credit Dark: a new playback id for the same episode snaps it off" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    const queue_head =
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\"current_season":1,"current_episode":6,"episode_title":"What the Water Keeps",
+        \\"credits_window_secs":90.0,"credits_exact":true,"ended":false,
+        \\"next_episode":{"season":1,"episode":7,"title":"Lamp Room","runtime_mins":53},
+    ;
+    app.auto_play_next_enabled = false;
+    app.setPlaybackState(true, false, 2920.0, 3000.0, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(queue_head ++ "\"playback_id\":\"pb-1\"}");
+    app.onDpad(.back);
+    try std.testing.expect(app.isUpNextVisible());
+    for (0..12) |_| app.update(0.1);
+    try std.testing.expectEqual(@as(f32, 1.0), app.credit_dark.level);
+
+    // The same playback id re-pushed (heartbeat) keeps it.
+    try app.setPlaybackQueueJson(queue_head ++ "\"playback_id\":\"pb-1\"}");
+    try std.testing.expectEqual(@as(f32, 1.0), app.credit_dark.level);
+    // A source switch / restart of the same episode is a new playback: no carry-over.
+    try app.setPlaybackQueueJson(queue_head ++ "\"playback_id\":\"pb-2\"}");
+    try std.testing.expectEqual(@as(f32, 0.0), app.credit_dark.level);
+}
+
+test "Credit Dark: heuristic credits and suppressed Up Next never dim" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    const heuristic =
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\"current_season":1,"current_episode":6,"episode_title":"Tide",
+        \\"credits_window_secs":90.0,"credits_exact":false,"ended":false,
+        \\"next_episode":{"season":1,"episode":7,"title":"Lamp Room","runtime_mins":53}}
+    ;
+    app.auto_play_next_enabled = false;
+    app.setPlaybackState(true, false, 2920.0, 3000.0, "The Glass Coast", "4K");
+    try app.setPlaybackQueueJson(heuristic);
+    app.onDpad(.back);
+    try std.testing.expect(app.isUpNextVisible());
+    for (0..20) |_| app.update(0.1);
+    try std.testing.expectEqual(@as(f32, 0.0), app.credit_dark.level);
+
+    const suppressed =
+        \\{"active":true,"series_id":"series:77001","show_title":"The Glass Coast","is_anime":false,
+        \\"current_season":1,"current_episode":6,"episode_title":"Tide",
+        \\"credits_window_secs":90.0,"credits_exact":true,"suppress_up_next":true,"ended":false,
+        \\"next_episode":{"season":1,"episode":7,"title":"Lamp Room","runtime_mins":53}}
+    ;
+    try app.setPlaybackQueueJson(suppressed);
+    for (0..20) |_| app.update(0.1);
+    try std.testing.expectEqual(@as(f32, 0.0), app.credit_dark.level);
+}
+
+test "The Print: Source Picker slot fills after a 700 ms dwell and empties when focus moves" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setStreamsJson(
+        \\{"media_id":"movie:55","title":"Whale Fall","resolve_id":7,"unsolicited":true,"elapsed_ms":88,"candidates":[
+        \\ {"id":"wf1","provider":"torrentio","raw_title":"Whale.Fall.2026.2160p.REMUX.mkv","direct_url":"velvet-stream:wf1","why":1,
+        \\  "print":"4K · Dolby Vision P8 · TrueHD 7.1 · 62 Mbps · Remux","parsed":{"resolution":2160,"codec":"HEVC","hdr":"DV","audio":"TrueHD","channels":"7.1"}},
+        \\ {"id":"wf2","provider":"torrentio","raw_title":"Whale.Fall.2026.1080p.WEB-DL.mkv","direct_url":"velvet-stream:wf2","why":2,
+        \\  "print":"1080p · HDR10 · DTS 5.1 · WEB-DL","parsed":{"resolution":1080,"codec":"HEVC","hdr":"HDR10","audio":"DTS","channels":"5.1"}},
+        \\ {"id":"wf3","provider":"torrentio","raw_title":"Whale.Fall.2026.720p.mkv","direct_url":"velvet-stream:wf3",
+        \\  "parsed":{"resolution":720,"codec":"AVC","hdr":"SDR","audio":"AAC","channels":"2.0"}}
+        \\]}
+    );
+    try std.testing.expect(app.source_picker.open);
+    const resp = app.source_picker.response.?;
+    try std.testing.expectEqualStrings("4K · Dolby Vision P8 · TrueHD 7.1 · 62 Mbps · Remux", resp.candidates[0].print.?);
+    try std.testing.expect(resp.candidates[0].printVerified());
+    try std.testing.expect(!resp.candidates[1].printVerified());
+    try std.testing.expectEqual(@as(?[]u8, null), resp.candidates[2].print);
+
+    for (0..6) |_| app.update(0.1);
+    try std.testing.expectEqual(@as(?*const types.StreamCandidate, null), app.source_picker.printCandidate());
+    try std.testing.expect(app.needsNextFrame()); // the dwell is counting
+    app.update(0.1);
+    app.update(0.1);
+    const shown = app.source_picker.printCandidate() orelse return error.ExpectedPrint;
+    try std.testing.expect(shown.printVerified());
+    for (0..3) |_| app.update(0.1);
+    try std.testing.expectEqual(@as(f32, 1.0), app.source_picker.print_fade.level);
+
+    // Moving focus empties the slot (100 ms out) and waits for a fresh dwell on the new row.
+    app.onDpad(.down);
+    app.update(0.1);
+    try std.testing.expectEqual(@as(?*const types.StreamCandidate, null), app.source_picker.printCandidate());
+    for (0..8) |_| app.update(0.1);
+    const second = app.source_picker.printCandidate() orelse return error.ExpectedPrint;
+    try std.testing.expect(!second.printVerified());
+    try std.testing.expectEqualStrings("1080p · HDR10 · DTS 5.1 · WEB-DL", second.print.?);
+
+    // A row without a Print never fills the slot.
+    app.onDpad(.down);
+    for (0..12) |_| app.update(0.1);
+    try std.testing.expectEqual(@as(?*const types.StreamCandidate, null), app.source_picker.printCandidate());
+}
+
+test "Sub-sync: escape row sits beneath the active timed track and toggles original timing live" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    app.setPlaybackState(true, false, 600.0, 3000.0, "Heat", "4K");
+    const timed =
+        \\{"audio_label":"English","subtitle_label":"English · Online","text_disabled":false,"active_is_bitmap":false,
+        \\"unsupported_sub_count":0,"has_preferred_sub":true,"preferred_lang_label":"English","external_status":"loaded","external_message":"",
+        \\"sync_timing":{"available":true,"original":false},"subtitle_tracks":[
+        \\ {"id":"0:0","label":"English","detail":"Track 1","format":"SRT","lang":"en","lang_name":"English","preferred":true,"selected":false,"forced":false,"sdh":false,"external":false,"is_bitmap":false},
+        \\ {"id":"ext:1","label":"English · Online","detail":"Timed to this file · +1.4s","format":"SRT","lang":"en","lang_name":"English","preferred":true,"selected":true,"forced":false,"sdh":false,"external":true,"is_bitmap":false}
+        \\],"audio_tracks":[{"id":"1:0","label":"English","codec":"AC-3 5.1","detail":"Track 1","lang":"en","selected":true}]}
+    ;
+    try app.setPlaybackTracksJson(timed);
+    try std.testing.expect(app.playback.sync_timing_available);
+    try std.testing.expect(!app.playback.sync_timing_original);
+
+    var rows_buf: [state.RAIL_MAX_ROWS]state.RailSubRow = undefined;
+    const rows = app.railSubtitleRows(&rows_buf);
+    try std.testing.expectEqual(@as(usize, 5), rows.len);
+    try std.testing.expect(rows[2] == .track and rows[2].track == 1);
+    try std.testing.expect(rows[3] == .sync_timing);
+
+    app.openPlaybackRail(.subtitles);
+    try std.testing.expectEqual(@as(usize, 2), app.playback_rail.selected_idx);
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 3), app.playback_rail.selected_idx);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"subtitle_timing\",\"original\":true}");
+    try std.testing.expect(app.playback_rail.open);
+    try std.testing.expect(app.playback.sync_timing_original);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"subtitle_timing\",\"original\":false}");
+    try std.testing.expect(app.playback_rail.open);
+
+    // Not available (pending / unavailable / embedded track) -> no row.
+    const untimed = try std.mem.replaceOwned(u8, alloc, timed, "\"available\":true", "\"available\":false");
+    defer alloc.free(untimed);
+    try app.setPlaybackTracksJson(untimed);
+    const rows2 = app.railSubtitleRows(&rows_buf);
+    for (rows2) |r| try std.testing.expect(r != .sync_timing);
 }

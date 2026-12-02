@@ -37,6 +37,8 @@ model, which closes the loop.
 | Pre-rank signals | `BrainState::rank_with_goose_v2` in `crates/velvet-brain/src/lib.rs` |
 | Play hooks, outcome endpoint | `crates/velvet-brain/src/http.rs` |
 | Hash-matched subtitles | `crates/velvet-brain/src/subtitles.rs` |
+| Bounded Matroska `Cues` reader (Cue-Clock) | `crates/velvet-brain/src/preflight/mkv/cues.rs`, `Prober::read_cue_index` |
+| Cue-Clock leases, alignment and re-timing | `crates/velvet-brain/src/subsync.rs`, `subsync/align.rs`, `subsync/timing.rs` |
 
 ## 2. Preflight
 
@@ -106,6 +108,23 @@ Top-level boxes are walked by size, and a `moov` after `mdat` costs one hop. A `
 - When the server honours `Range` and the file is at least 128 KiB, the last 64 KiB are fetched
   alongside the parser's hops to compute `os_file_hash`.
 - Facts are immutable per file, so they never expire. A probe error never reaches the viewer.
+- **The one read outside preflight: Cue-Clock.** Preflight only learns *whether* a Matroska
+  file has Cues. Reading them happens later, lazily, the first time Android fetches a leased
+  `?sync=` subtitle (`docs/SUBTITLES.md`), never during a probe. It reuses the prober's client,
+  resolver, `206`/validator checks and the 4-probe semaphore, with its own 2.5 s budget
+  (queueing included) and the same 6-window, 8 MiB limits. It reads a 64 KiB head, then
+  only the `Cues` element: exactly its 12-byte ID-and-size header, then exactly the rest of
+  the element, never a padded window. The element's position must sit inside the segment and
+  the file, its ID and size must be read before its payload is fetched, and it must fit 4 MiB,
+  so an oversized index is refused before a byte of it is downloaded. Its requests send no
+  `Referer` and bypass any system proxy, like probes. The result is cached in memory per
+  `(info_hash, file key, stream)`, the stream being a SHA-256 of the URL the play resolved, so
+  a source switch never reuses another file's index (16 entries, single-flight; failures are
+  retried after 5 minutes, timeouts are not cached; an in-flight read with waiters is never
+  evicted, one every waiter abandoned is removed at once, and a read cut short because its
+  lease's I/O window closed is not cached). The 2.5 s budget is one deadline shared with the alignment that follows. It
+  reaches upstream only for the direct LAN peer whose stream the brain remembers and to whom
+  the lease was issued, under the same rule as probes.
 
 ### 2.5 File keys
 
@@ -330,6 +349,10 @@ gain less than one language step, so they lead within a language. A subtitle who
 differs from the stream's frame rate by more than 0.1% is demoted, because it would drift.
 `fpsMilli` 0 means unknown. The search cache key includes the hash and size.
 
+Search results carry `hash_match: true` when OpenSubtitles matched the hash. Hash-matched and
+forced subtitles are never offered a Cue-Clock `sync_id`; everything else may be, when the
+playing file is a Matroska file with Cues (`docs/SUBTITLES.md`).
+
 ## 7. Provenance line (UI/UX triad)
 
 Reviewed by Claude Fable 5.2, Claude Opus 5.5 and Gemini 4 Neon against `docs/BRAND-LANGUAGE.md`
@@ -364,6 +387,34 @@ Client follow-ups the reviewers raised: render `provenance` in `sourceRow` in pl
 current spec line; stop showing "Audio unverified" on non-optical outputs (the kernel only sets
 an optical badge for optical rooms); stop printing "SD" for an unknown height; and give vetoed
 rows a plain-words reason.
+
+### 7.1 The Print
+
+A second, fuller line that describes the release itself rather than this display. It appears
+in the Source Picker after a 700 ms dwell on a row, in the paused OSD badge and on House
+Lights. Goose computes it as `StreamCandidate.print` (`Why::print` in `velvet-ranker/src/v2.rs`):
+
+```text
+[resolution] · [dynamic range] · [audio + channels] · [bitrate] · [source | Community pick]
+```
+
+- Facts read from the container carry their full names: `Dolby Vision P8`, `P7 FEL`, and the
+  measured bitrate (the container's own size over its own duration, durations of 60 s or more,
+  at least 100 kbps; `62 Mbps`, or one decimal under 10, rounded half-up). Release-name facts
+  stay generic (`Dolby Vision`, `HDR10`, `10-bit`) and never claim a bitrate. The size and
+  duration come from the served file's own release facts, never from a pack's listed size.
+- Verified means read. A verified Print takes its resolution, dynamic range and bit depth from
+  the container's own facts (`PrintEvidence`), never from the ranker's merged word, which
+  carries release-name hints. HDR10 stays HDR10 even when the name says `HDR10+`; a Dolby
+  Vision profile is the measured one, and FEL / MEL (not in the container) are never claimed;
+  `10-bit` appears only for a bit depth the container reported. A field the container did not
+  read is left out, so `4K · Dolby Vision P8` never mixes a measured profile with a guessed
+  resolution. On House Lights a verified Print is set in Stone and a release-name one in
+  Pewter.
+- At most five tokens, plain Latin and the middle dot, so the TV's atlas always has the glyphs.
+- The client prefixes `Read from the file` when `why & 1`, else `From the release name`.
+
+Example: `4K · Dolby Vision P8 · TrueHD 7.1 · 62 Mbps · Remux`.
 
 ## 8. Performance
 
