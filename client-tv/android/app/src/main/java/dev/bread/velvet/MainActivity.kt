@@ -496,6 +496,7 @@ class MainActivity :
         cancelActiveChapterProbe()
         brain.stop()
         resetHistoryInFlight()
+        interruptPendingDiscovery()
         super.onStop()
     }
 
@@ -984,16 +985,20 @@ class MainActivity :
         }
     }
 
-    private fun connect() {
-        // brain.start() bumps the client epoch and drops prior callbacks (including postProgress
-        // onFinally), so clear any gated history actions before reconnecting.
-        resetHistoryInFlight()
+    private fun interruptPendingDiscovery() {
         discoveryCheckGeneration++
         catalogDiscoveryGeneration++
         if (animeDiscoveryPending) {
             animeDiscoveryPending = false
             animeDiscoveryInterrupted = true
         }
+    }
+
+    private fun connect() {
+        // brain.start() bumps the client epoch and drops prior callbacks (including postProgress
+        // onFinally), so clear any gated history actions before reconnecting.
+        resetHistoryInFlight()
+        interruptPendingDiscovery()
         if (artworkBase != brainUrl) {
             artworkBase = brainUrl
             artwork.reset(brainUrl)
