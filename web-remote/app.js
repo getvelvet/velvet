@@ -13,6 +13,9 @@
   const SOCKET_STALE_MS = 30000;
   const SOCKET_PROBE_TIMEOUT_MS = 4000;
   const MEDIA_CACHE_LIMIT = 120;
+  const THROW_MAX_CHARS = 2048; // mirrors velvet_proto::THROW_INPUT_MAX_CHARS
+  const THROW_DEBOUNCE_MS = 120;
+  const SHARE_PARAMS = ["throw", "url", "text", "title"];
 
   const $ = (id) => document.getElementById(id);
   const app = document.querySelector(".app");
@@ -238,6 +241,19 @@
       }
     }
 
+    // PWA share target (`/remote?title=…&text=…&url=…`) and `?throw=` links. The
+    // values are read once, scrubbed from the address bar and history, and only
+    // ever sent as a JSON body to /api/v1/throw/resolve or shown as text.
+    const shareParts = [];
+    for (const key of SHARE_PARAMS) {
+      for (const value of searchParams.getAll(key)) {
+        const clean = value.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+        if (clean && !shareParts.includes(clean)) shareParts.push(clean);
+      }
+      searchParams.delete(key);
+    }
+    const throwInput = shareParts.length ? shareParts.join(" ").slice(0, THROW_MAX_CHARS) : null;
+
     const cleanSearch = searchParams.toString();
     const cleanUrl = `${pathname || ""}${cleanSearch ? `?${cleanSearch}` : ""}${cleanHash}`;
     const currentUrl = `${pathname || ""}${search || ""}${hash || ""}`;
@@ -247,6 +263,7 @@
       setupToken: extractedSetupToken || null,
       rejectedQueryToken,
       pairCode,
+      throwInput,
       cleanUrl,
       shouldReplace: cleanUrl !== currentUrl,
     };
@@ -1105,6 +1122,10 @@
     if (linkNode.dataset.state) setLinkState(linkNode.dataset.state);
     renderDevices();
     renderNowPlaying();
+    refreshTvLabels();
+    // A TV joining or leaving moves step 3 of the setup strip.
+    if (setupStatus) updateSetupCue();
+    if (setupStatus && $("setup-sheet").open) renderSetupProgress();
   }
 
   const holds = new Set(); // cancel functions for in-progress presses
@@ -1290,6 +1311,8 @@
   document.addEventListener("keydown", (event) => {
     if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
     if (document.querySelector("dialog[open]")) return;
+    // Browse is for the phone only: keys scroll the page instead of driving the TV.
+    if (app.dataset.mode === "browse") return;
     const focused = event.target instanceof Element ? event.target : document.body;
     if (focused.closest('input, textarea, select, [role="radiogroup"]')) return;
     if ((event.key === "Enter" || event.key === " ") && focused.closest("button, a")) return;
@@ -1311,6 +1334,7 @@
   /* ---------- Sheets ---------- */
 
   function openSheet(dialog) {
+    cancelReturnToRemote();
     stopAllHolds();
     if (!dialog.open) dialog.showModal();
   }
@@ -1326,7 +1350,255 @@
     });
   }
 
-  /* ---------- Search ---------- */
+  /* ---------- Titles: one shape for search hits, shelves and thrown links ---------- */
+
+  const KIND_LABEL = { movie: "Movie", series: "Series", anime: "Anime" };
+  const SOURCE_LABEL = { imdb: "IMDb", tmdb: "TMDb", anilist: "AniList", mal: "MyAnimeList", letterboxd: "Letterboxd" };
+  const SEARCH_HINT = "Type a title, or paste an IMDb, TMDb, Letterboxd, AniList or MyAnimeList link.";
+
+  const cleanString = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
+  const positiveInt = (value) => (Number.isInteger(value) && value > 0 ? value : null);
+
+  /** Normalizes a MediaItem, FeedPage item or ThrowMediaSummary into the phone's title shape. */
+  function titleFromItem(item) {
+    if (!item || typeof item !== "object") return null;
+    const mediaId = cleanString(item.media_id) || cleanString(item.id);
+    if (!mediaId || mediaId.length > 256) return null;
+    const kind = Object.hasOwn(KIND_LABEL, item.kind) ? item.kind : "movie";
+    const progress = item.progress && typeof item.progress === "object" ? item.progress : null;
+    return {
+      mediaId,
+      kind,
+      title: cleanString(item.title) || "Untitled",
+      year: positiveInt(item.year),
+      poster: cleanString(item.poster_path) || cleanString(item.poster_url),
+      backdrop: cleanString(item.backdrop_path) || cleanString(item.backdrop_url) || cleanString(item.landscape_path),
+      overview: cleanString(item.overview) || "",
+      runtime: positiveInt(item.runtime_mins),
+      rating: Number.isFinite(item.rating) && item.rating > 0 ? item.rating : null,
+      workId: positiveInt(item.work_id),
+      ids: item.ids && typeof item.ids === "object" ? item.ids : null,
+      genres: Array.isArray(item.genres) ? item.genres.filter((g) => typeof g === "string").slice(0, 3) : [],
+      progressPct: progress && Number.isFinite(progress.percent) ? Math.min(100, Math.max(0, progress.percent)) : null,
+      progressSeason: progress ? positiveInt(progress.season) : null,
+      progressEpisode: progress ? positiveInt(progress.episode) : null,
+    };
+  }
+
+  function tmdbIdOf(mediaId) {
+    const match = /^(?:series|anime|tv|movie):(\d{1,10})$/.exec(mediaId || "");
+    return match ? Number(match[1]) : null;
+  }
+
+  function formatEpisodeTag(season, episode) {
+    const pad = (n) => String(n).padStart(2, "0");
+    if (Number.isInteger(season) && Number.isInteger(episode)) return `S${pad(season)} · E${pad(episode)}`;
+    if (Number.isInteger(season)) return season === 0 ? "Specials" : `Season ${season}`;
+    return "";
+  }
+
+  function formatRuntime(mins) {
+    if (!positiveInt(mins)) return null;
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    return h ? (m ? `${h}h ${m}m` : `${h}h`) : `${m}m`;
+  }
+
+  function titleMeta(title) {
+    return [
+      KIND_LABEL[title.kind],
+      title.year,
+      formatRuntime(title.runtime),
+      title.rating ? `★ ${title.rating.toFixed(1)}` : null,
+    ].filter(Boolean).join(" · ");
+  }
+
+  /**
+   * `RemoteEvent::PlayMedia` fields for a title, one episode, or one exact
+   * print. An episode is only sent with its season, and a season only with an
+   * episode: the TV resumes (or starts at the beginning) when both are null.
+   */
+  function playFields(target) {
+    const u16 = (n) => (Number.isInteger(n) && n >= 0 && n <= 65535 ? n : null);
+    const season = u16(target?.season);
+    const episode = u16(target?.episode);
+    const pair = season !== null && episode !== null && episode > 0;
+    return {
+      media_id: typeof target?.mediaId === "string" ? target.mediaId : "",
+      season: pair ? season : null,
+      episode: pair ? episode : null,
+      stream_id: cleanString(target?.streamId),
+    };
+  }
+
+  function tvName() {
+    const device = activeDevice();
+    return device && device.online ? device.name : null;
+  }
+
+  function playLabel(prefix = "Play") {
+    const name = tvName();
+    return name ? `${prefix} on ${name}` : `${prefix} on TV`;
+  }
+
+  /**
+   * A label that names the TV ("Play on Living Room · S02 · E05"). It is
+   * rewritten whenever the active TV changes, so a button never names a TV
+   * other than the one `send` targets. `aria: true` writes aria-label instead.
+   */
+  function tvLabel(node, { prefix = "Play", lead = "", suffix = "", aria = false } = {}) {
+    node.dataset.tvPrefix = prefix;
+    node.dataset.tvLead = lead;
+    node.dataset.tvSuffix = suffix;
+    if (aria) node.dataset.tvAria = "true";
+    else delete node.dataset.tvAria;
+    writeTvLabel(node);
+    return node;
+  }
+
+  function writeTvLabel(node) {
+    const text = `${node.dataset.tvLead || ""}${playLabel(node.dataset.tvPrefix || "Play")}${node.dataset.tvSuffix || ""}`;
+    if (node.dataset.tvAria === "true") node.setAttribute("aria-label", text);
+    else setText(node, text);
+  }
+
+  let labelledTvId = null;
+  let tvLabelChangedAt = -Infinity;
+  const TV_SWITCH_GRACE_MS = 1500;
+
+  function refreshTvLabels() {
+    const device = activeDevice();
+    const id = device && device.online ? device.id : null;
+    if (id === labelledTvId) return;
+    const hadTv = labelledTvId !== null;
+    labelledTvId = id;
+    if (hadTv && id !== null) tvLabelChangedAt = performance.now();
+    for (const node of document.querySelectorAll("[data-tv-prefix]")) {
+      // A "Sent" flash restores its own label when it ends.
+      if (node.closest?.("[data-sent]")) continue;
+      writeTvLabel(node);
+    }
+    syncNoTv();
+    // Prints are ranked for one TV; re-rank for the new one.
+    if ($("title-sheet").open) updatePrintsTarget();
+  }
+
+  const NO_TV_HINT = "No TV connected. Open Velvet on a TV, then play.";
+
+  /** Play buttons look idle and explain themselves while no TV is online. */
+  function syncNoTv() {
+    const online = Boolean(activeDevice()?.online);
+    for (const button of document.querySelectorAll(".btn-play")) {
+      if (online) button.removeAttribute("aria-disabled");
+      else button.setAttribute("aria-disabled", "true");
+    }
+    for (const hint of document.querySelectorAll(".no-tv-hint")) {
+      setText(hint, NO_TV_HINT);
+      hint.hidden = online;
+    }
+  }
+
+  let returnTimer = 0;
+
+  /**
+   * After the main Play, hand the viewer back to the remote: pause, seek,
+   * D-pad. Anything the viewer does first (opens a sheet, switches tabs,
+   * closes the sheet) cancels it, so it never closes something new.
+   */
+  function returnToRemote() {
+    cancelReturnToRemote();
+    returnTimer = setTimeout(() => {
+      returnTimer = 0;
+      for (const id of ["title-sheet", "search-sheet"]) {
+        const dialog = $(id);
+        if (dialog.open) dialog.close();
+      }
+      setMode("remote");
+    }, 700);
+  }
+
+  function cancelReturnToRemote() {
+    clearTimeout(returnTimer);
+    returnTimer = 0;
+  }
+
+  const sentTimers = new WeakMap(); // button -> pending "Sent" reset
+
+  /** Ends a "Sent" flash now: cancels its timer and restores the live label. */
+  function clearSent(button) {
+    clearTimeout(sentTimers.get(button));
+    sentTimers.delete(button);
+    if (!button.dataset.sent) return;
+    delete button.dataset.sent;
+    const node = button.querySelector(".btn-label");
+    if (!node) return;
+    if (node.dataset.tvPrefix !== undefined) writeTvLabel(node);
+    else setText(node, node.dataset.idle || "");
+  }
+
+  function flashSent(button, label) {
+    // Only the label span changes; the icon and the node ids inside stay put.
+    clearSent(button);
+    const node = button.querySelector(".btn-label");
+    button.dataset.sent = "true";
+    if (node) setText(node, label);
+    sentTimers.set(button, setTimeout(() => clearSent(button), 2400));
+  }
+
+  function playOnTv(target, button = null) {
+    haptic(14);
+    const fields = playFields(target);
+    if (!fields.media_id) return false;
+    refreshTvLabels();
+    // The active TV just changed under the viewer's thumb: the label they read
+    // may have named the old one. Ask for a second, informed tap.
+    if (performance.now() - tvLabelChangedAt < TV_SWITCH_GRACE_MS && activeDevice()?.online) {
+      toast(`Now playing to ${activeDevice().name}. Tap again to play.`);
+      tvLabelChangedAt = -Infinity;
+      return false;
+    }
+    if (!send("play_media", fields)) return false;
+    toast(`Playing on ${activeDevice().name}`);
+    if (button) flashSent(button, "Sent");
+    return true;
+  }
+
+  /** Poster with a typographic fallback: an initial on small rows, the title on tiles. */
+  function posterNode(title, className = "poster", { fallback = "initial", width = 56, height = 84 } = {}) {
+    const poster = element("div", className);
+    poster.setAttribute("aria-hidden", "true");
+    poster.append(
+      fallback === "title"
+        ? element("span", "poster-title", title.title)
+        : element("span", "poster-initial", title.title.charAt(0).toUpperCase()),
+    );
+    const url = artworkUrl(title.poster);
+    if (url) {
+      const image = element("img");
+      image.alt = "";
+      image.setAttribute("loading", "lazy");
+      image.setAttribute("decoding", "async");
+      image.setAttribute("width", String(width));
+      image.setAttribute("height", String(height));
+      // The fallback stays underneath until the image loads; a missing poster keeps it.
+      image.addEventListener("load", () => image.classList.add("loaded"), { once: true });
+      image.addEventListener("error", () => image.remove(), { once: true });
+      poster.append(image);
+      image.src = url;
+    }
+    return poster;
+  }
+
+  function progressBar(pct) {
+    const bar = element("span", "tile-progress");
+    bar.setAttribute("aria-hidden", "true");
+    const fill = element("span", "tile-progress-fill");
+    fill.style.setProperty("--pct", `${Math.max(2, Math.min(100, pct))}%`);
+    bar.append(fill);
+    return bar;
+  }
+
+  /* ---------- Search & The Throw ---------- */
 
   const searchInput = $("search-input");
   let searchKind = "";
@@ -1334,19 +1606,58 @@
   let searchAbort = null;
   let shownQuery = "";
 
-  function openSearch() {
+  /**
+   * True when the search box holds something The Throw should read instead of
+   * a title search: any http(s) link, a scheme-less link to a supported site,
+   * or a bare IMDb id. The brain makes the final call; this only routes.
+   */
+  function looksLikeThrowInput(text) {
+    if (typeof text !== "string") return false;
+    const value = text.trim();
+    if (!value || value.length > THROW_MAX_CHARS) return false;
+    if (/(?:^|[^a-z0-9])tt\d{7,10}(?![a-z0-9])/i.test(value)) return true;
+    if (/https?:\/\/\S/i.test(value)) return true;
+    return /(?:^|[\s("'<])(?:www\.|m\.)?(?:imdb\.com|themoviedb\.org|anilist\.co|myanimelist\.net|letterboxd\.com|boxd\.it)\//i.test(value);
+  }
+
+  // Text shared from another app is only read for a link. Plain prose waits
+  // for an explicit Search, so it is never forwarded as `?q=` on its own.
+  let sharedPending = false;
+
+  function openSearch(prefill = null) {
     openSheet($("search-sheet"));
+    if (typeof prefill === "string") {
+      searchInput.value = prefill;
+      sharedPending = true;
+      searchInput.blur();
+      if (looksLikeThrowInput(prefill)) scheduleSearch(0);
+      else {
+        invalidateSearch();
+        clearResults("Tap Search to look this up.");
+      }
+      return;
+    }
+    sharedPending = false;
     searchInput.focus();
     searchInput.select();
   }
-  $("open-search").addEventListener("click", () => {
-    haptic();
-    openSearch();
-  });
+  for (const id of ["open-search", "browse-search"]) {
+    $(id).addEventListener("click", () => {
+      haptic();
+      openSearch();
+    });
+  }
 
   function scheduleSearch(delay = SEARCH_DEBOUNCE_MS) {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(runSearch, delay);
+  }
+
+  /** Synchronously retires any in-flight text search so it can't paint later. */
+  function invalidateSearch() {
+    clearTimeout(searchTimer);
+    searchAbort?.abort();
+    searchAbort = null;
   }
 
   function clearResults(message) {
@@ -1357,13 +1668,30 @@
     setText($("search-status"), message);
   }
 
-  async function runSearch() {
+  function runSearch() {
     const query = searchInput.value.trim();
     searchAbort?.abort();
-    if (query.length < 2) {
-      clearResults("Type at least two letters.");
+    searchAbort = null;
+    if (query.length > THROW_MAX_CHARS) {
+      // Far too long for a title, and never sent along as `?q=`.
+      hideThrow();
+      clearResults("That’s a lot of text. Paste just the link.");
       return;
     }
+    if (looksLikeThrowInput(query)) {
+      clearResults("");
+      runThrow(query);
+      return;
+    }
+    hideThrow();
+    if (query.length < 2) {
+      clearResults(SEARCH_HINT);
+      return;
+    }
+    runTextSearch(query);
+  }
+
+  async function runTextSearch(query) {
     const abort = new AbortController();
     searchAbort = abort;
     $("search-retry").hidden = true;
@@ -1374,14 +1702,15 @@
       const items = await getJson(`/api/v1/search?${params}`, abort.signal);
       if (abort !== searchAbort) return;
       if (!Array.isArray(items)) throw new Error("Unexpected response");
-      if (items.length === 0) {
+      const rows = items.filter((item) => item && item.id).map(resultRow).filter(Boolean);
+      if (rows.length === 0) {
         clearResults(`Nothing found for “${query}”.`);
         return;
       }
       shownQuery = query;
-      $("results").replaceChildren(...items.filter((item) => item && item.id).map(resultRow));
+      $("results").replaceChildren(...rows);
       $("show-on-tv").hidden = false;
-      setText($("search-status"), `${items.length} result${items.length === 1 ? "" : "s"}`);
+      setText($("search-status"), `${rows.length} result${rows.length === 1 ? "" : "s"}`);
     } catch (error) {
       if (abort !== searchAbort) return;
       clearResults(`Search failed (${error.message}).`);
@@ -1389,58 +1718,207 @@
     }
   }
 
-  function resultRow(item) {
-    cacheMedia(item.id, item);
-    const row = element("li");
-
-    const poster = element("div", "poster");
-    poster.setAttribute("aria-hidden", "true");
-    poster.append(element("span", "poster-initial", (item.title || "?").trim().charAt(0).toUpperCase()));
-    const url = artworkUrl(item.poster_path);
-    if (url) {
-      const image = element("img");
-      image.alt = "";
-      image.setAttribute("loading", "lazy");
-      image.setAttribute("decoding", "async");
-      image.setAttribute("width", "56");
-      image.setAttribute("height", "84");
-      // The initial stays underneath until the lazy image loads; a missing poster keeps it.
-      image.addEventListener("load", () => image.classList.add("loaded"), { once: true });
-      image.addEventListener("error", () => image.remove(), { once: true });
-      poster.append(image);
-      image.src = url;
-    }
-
-    const text = element("div", "result-text");
-    const kind = { movie: "Movie", series: "TV", anime: "Anime" }[item.kind];
-    const meta = [kind, item.year, Number.isFinite(item.rating) ? `★ ${item.rating.toFixed(1)}` : null]
-      .filter(Boolean).join(" · ");
-    text.append(element("p", "result-title", item.title || "Untitled"), element("p", "result-meta", meta));
-
-    const play = element("button", "play-on-tv", "Play on TV");
+  function playButton(title, className = "play-on-tv", label = "Play") {
+    const play = element("button", className);
     play.type = "button";
-    play.setAttribute("aria-label", `Play ${item.title || "this title"} on TV`);
-    play.addEventListener("click", () => {
-      haptic(14);
+    const text = element("span", "btn-label", label);
+    text.dataset.idle = label;
+    play.append(text);
+    tvLabel(play, { suffix: `: ${title.title}`, aria: true });
+    play.addEventListener("click", (event) => {
+      event.stopPropagation();
       // Null season/episode: the TV resumes where you were, or starts at S1 E1.
-      const sent = send("play_media", { media_id: item.id, season: null, episode: null, stream_id: null });
-      if (!sent) return;
-      play.dataset.sent = "true";
-      play.textContent = "Sent";
-      toast(`Sent to ${activeDevice().name}`);
-      setTimeout(() => {
-        delete play.dataset.sent;
-        play.textContent = "Play on TV";
-      }, 2500);
+      playOnTv({ mediaId: title.mediaId }, play);
     });
+    return play;
+  }
 
-    row.append(poster, text, play);
+  /** A row whose title opens the detail sheet and whose button plays on the TV. */
+  function titleRow(title, { onOpen = null, play = true } = {}) {
+    const row = element("li");
+    const open = element("button", "result-open");
+    open.type = "button";
+    const text = element("span", "result-text");
+    text.append(element("span", "result-title", title.title), element("span", "result-meta", titleMeta(title)));
+    open.append(posterNode(title), text);
+    open.addEventListener("click", () => {
+      haptic();
+      (onOpen || openTitle)(title);
+    });
+    row.append(open);
+    if (play) row.append(playButton(title));
     return row;
   }
 
-  searchInput.addEventListener("input", () => scheduleSearch());
+  function resultRow(item) {
+    const title = titleFromItem(item);
+    if (!title) return null;
+    cacheMedia(title.mediaId, item);
+    return titleRow(title);
+  }
+
+  let throwAbort = null;
+  let throwGen = 0;
+
+  function hideThrow() {
+    clearSentWithin($("throw-card"));
+    throwAbort?.abort();
+    throwAbort = null;
+    throwGen++;
+    const card = $("throw-card");
+    card.hidden = true;
+    card.replaceChildren();
+  }
+
+  /** Sanitizes a ThrowResolveResponse into what the Throw Card renders. */
+  function throwView(res) {
+    const u16 = (n) => (Number.isInteger(n) && n >= 0 && n <= 65535 ? n : null);
+    const source = typeof res?.source === "string" && Object.hasOwn(SOURCE_LABEL, res.source) ? res.source : null;
+    const primary = titleFromItem(res?.primary);
+    const candidates = (Array.isArray(res?.candidates) ? res.candidates : [])
+      .map(titleFromItem)
+      .filter((t) => t && (!primary || t.mediaId !== primary.mediaId))
+      .slice(0, 8);
+    return {
+      recognized: res?.recognized === true,
+      source,
+      sourceLabel: source ? SOURCE_LABEL[source] : null,
+      primary,
+      season: primary ? u16(res?.season) : null,
+      episode: primary ? u16(res?.episode) : null,
+      candidates,
+      note: cleanString(res?.note)?.slice(0, 280) || null,
+    };
+  }
+
+  async function runThrow(input) {
+    throwAbort?.abort();
+    const abort = new AbortController();
+    throwAbort = abort;
+    const gen = ++throwGen;
+    const card = $("throw-card");
+    card.hidden = false;
+    card.dataset.state = "loading";
+    card.replaceChildren(element("p", "throw-loading", "Reading that link…"));
+    try {
+      const res = await apiJson("/api/v1/throw/resolve", {
+        method: "POST",
+        body: { input: input.slice(0, THROW_MAX_CHARS) },
+        signal: abort.signal,
+        timeoutMs: 20000,
+        includeSetupToken: false,
+      });
+      if (gen !== throwGen) return;
+      const view = throwView(res);
+      if (!view.recognized && !view.note) {
+        // Not a link after all (the brain decides): search the words instead,
+        // unless they were shared in, which waits for an explicit Search.
+        hideThrow();
+        if (sharedPending) clearResults("No link in that. Tap Search to look it up by name.");
+        else runTextSearch(input);
+        return;
+      }
+      renderThrowCard(view);
+    } catch (error) {
+      if (gen !== throwGen) return;
+      card.dataset.state = "error";
+      const retry = element("button", "text-button", "Try again");
+      retry.type = "button";
+      retry.addEventListener("click", () => {
+        haptic();
+        runThrow(input);
+      });
+      const message = error?.status === 413
+        ? "That’s a lot of text. Paste just the link."
+        : error?.status === 429
+          ? "Velvet is reading a few links already. Try again in a moment."
+          : "Couldn’t reach your Velvet Brain to read that link.";
+      card.replaceChildren(element("p", "throw-note", message), retry);
+    }
+  }
+
+  function renderThrowCard(view) {
+    const card = $("throw-card");
+    clearSentWithin(card);
+    card.dataset.state = view.primary ? "found" : "note";
+    const nodes = [];
+    const eyebrow = element("p", "eyebrow throw-source");
+    eyebrow.append(svgIcon("i-link"), element("span", "", view.sourceLabel ? `From ${view.sourceLabel}` : "Link"));
+    nodes.push(eyebrow);
+
+    if (view.primary) {
+      const title = view.primary;
+      const main = element("div", "throw-main");
+      const text = element("div", "throw-text");
+      const heading = element("h3", "throw-title", title.title);
+      text.append(heading, element("p", "result-meta", titleMeta(title)));
+      const tag = formatEpisodeTag(view.season, view.episode);
+      if (tag && title.kind !== "movie") text.append(element("span", "ep-pill", tag));
+      main.append(posterNode(title, "poster throw-poster", { width: 96, height: 144 }), text);
+      nodes.push(main);
+
+      const target = { mediaId: title.mediaId, season: view.season, episode: view.episode };
+      const hasEpisode = playFields(target).episode !== null;
+      const play = element("button", "btn-play");
+      play.type = "button";
+      play.append(svgIcon("i-play"), tvLabel(element("span", "btn-label"), { suffix: hasEpisode ? ` · ${formatEpisodeTag(view.season, view.episode)}` : "" }));
+      play.addEventListener("click", () => {
+        if (playOnTv(target, play)) returnToRemote();
+      });
+      const more = element("button", "btn-secondary throw-more");
+      more.type = "button";
+      more.append(svgIcon("i-layers"), element("span", "", title.kind === "movie" ? "Details and prints" : "Pick episode or print"));
+      more.addEventListener("click", () => {
+        haptic();
+        openTitle(title, { season: view.season, episode: view.episode });
+      });
+      const actions = element("div", "throw-actions");
+      actions.append(play, more);
+      if (view.note) nodes.push(element("p", "throw-note", view.note));
+      nodes.push(actions, element("p", "title-hint no-tv-hint"));
+    } else if (view.note) nodes.push(element("p", "throw-note", view.note));
+    if (view.candidates.length) {
+      nodes.push(element("h4", "rail-heading", view.primary ? "Other matches" : "Did you mean"));
+      const list = element("ul", "results throw-candidates");
+      for (const candidate of view.candidates) {
+        list.append(titleRow(candidate, {
+          // One Play on the card: a candidate is picked first, then played.
+          play: false,
+          onOpen: (picked) => {
+            // Promote the pick to the card: one tap, then Play.
+            const rest = [view.primary, ...view.candidates].filter((t) => t && t.mediaId !== picked.mediaId);
+            renderThrowCard({ ...view, primary: picked, season: null, episode: null, candidates: rest, note: null });
+          },
+        }));
+      }
+      nodes.push(list);
+    }
+    card.replaceChildren(...nodes);
+    syncNoTv();
+  }
+
+  /** Ends any "Sent" flash inside a container (a closed sheet, a replaced card). */
+  function clearSentWithin(container) {
+    for (const button of container.querySelectorAll("[data-sent]")) clearSent(button);
+  }
+
+  $("search-sheet").addEventListener("close", () => {
+    cancelReturnToRemote();
+    clearSentWithin($("search-sheet"));
+  });
+
+  searchInput.addEventListener("input", () => {
+    sharedPending = false;
+    // Older requests are for text that is gone; retire them before the debounce.
+    searchAbort?.abort();
+    searchAbort = null;
+    // The card describes text that just changed; never leave it actionable.
+    hideThrow();
+    scheduleSearch(looksLikeThrowInput(searchInput.value) ? THROW_DEBOUNCE_MS : SEARCH_DEBOUNCE_MS);
+  });
   $("search-form").addEventListener("submit", (event) => {
     event.preventDefault();
+    sharedPending = false;
     scheduleSearch(0);
     searchInput.blur(); // drop the keyboard so the results are visible
   });
@@ -1464,6 +1942,1032 @@
       scheduleSearch(0);
     });
   }
+
+  /* ---------- Title detail: episodes, unified anime seasons, prints ---------- */
+
+  const titleSheet = $("title-sheet");
+  const detail = {
+    gen: 0,
+    abort: null,
+    title: null,
+    item: null,
+    mode: "movie", // "movie" | "series" | "work"
+    seasons: [], // [{ key, label, season?, workId?, mediaId?, kind?, units? }]
+    seasonKey: null,
+    episodes: [],
+    selectedKey: null,
+    hint: { season: null, episode: null },
+    primaryTarget: null,
+    unitsNext: null,
+    printsGen: 0,
+    printsAbort: null,
+    printsKey: null,
+    seasonGen: 0,
+    seasonAbort: null,
+  };
+
+  /** Drops any print list and in-flight print lookup; their rows can no longer play. */
+  function invalidatePrints() {
+    detail.printsAbort?.abort();
+    detail.printsAbort = null;
+    detail.printsGen++;
+    detail.printsKey = null;
+    $("print-list").replaceChildren();
+    setText($("prints-status"), "");
+    $("prints-retry").hidden = true;
+  }
+
+  /** Series seasons as pills, specials last. */
+  function seasonPillsFromSeries(res) {
+    const seasons = (Array.isArray(res?.seasons) ? res.seasons : [])
+      .filter((s) => Number.isInteger(s?.season_number) && s.season_number >= 0 && (s.episode_count ?? 1) > 0)
+      .map((s) => ({
+        key: `s${s.season_number}`,
+        season: s.season_number,
+        label: s.season_number === 0 ? "Specials" : cleanString(s.name) && !/^season \d+$/i.test(s.name.trim()) ? s.name.trim() : `Season ${s.season_number}`,
+      }));
+    return [...seasons.filter((s) => s.season > 0), ...seasons.filter((s) => s.season === 0)];
+  }
+
+  /** Velvet's unified AniList franchise seasons (the spine) as pills. */
+  function seasonPillsFromWork(res) {
+    return (Array.isArray(res?.spine) ? res.spine : [])
+      .filter((entry) => positiveInt(entry?.work_id))
+      .map((entry, index) => ({
+        key: `w${entry.work_id}`,
+        workId: entry.work_id,
+        mediaId: cleanString(entry.media_id) || `work:${entry.work_id}`,
+        kind: entry.entity_kind === "movie" ? "movie" : "anime",
+        label: cleanString(entry.label) || cleanString(entry.title) || `Part ${index + 1}`,
+        // A spine film is its own title: prints must never borrow the parent's.
+        title: cleanString(entry.title) || cleanString(entry.label) || null,
+        year: positiveInt(entry.year),
+        units: Number.isInteger(entry.episode_count) ? entry.episode_count : null,
+        optional: entry.is_optional === true,
+      }));
+  }
+
+  function episodeFromSeries(ep, mediaId) {
+    if (!Number.isInteger(ep?.season) || !Number.isInteger(ep?.episode)) return null;
+    return {
+      key: `s${ep.season}e${ep.episode}`,
+      // The season pill already says which season; the row only needs the number.
+      tag: ep.season === 0 ? `SP${String(ep.episode).padStart(2, "0")}` : `E${String(ep.episode).padStart(2, "0")}`,
+      label: formatEpisodeTag(ep.season, ep.episode),
+      title: cleanString(ep.title) || `Episode ${ep.episode}`,
+      overview: cleanString(ep.overview) || "",
+      still: cleanString(ep.still_path),
+      runtime: positiveInt(ep.runtime_mins),
+      airDate: cleanString(ep.air_date),
+      aired: !ep.air_date || ep.air_date <= new Date().toISOString().slice(0, 10),
+      progressPct: Number.isFinite(ep.progress?.percent) ? ep.progress.percent : null,
+      watched: ep.progress?.watched === true,
+      target: { mediaId, season: ep.season, episode: ep.episode, kind: "series" },
+    };
+  }
+
+  function episodeFromUnit(unit, part) {
+    if (!positiveInt(unit?.unit)) return null;
+    const movie = part.kind === "movie";
+    return {
+      key: `w${part.workId}u${unit.unit}`,
+      tag: movie ? "Film" : `E${String(unit.unit).padStart(2, "0")}`,
+      label: movie ? part.label : `${part.label} · E${String(unit.unit).padStart(2, "0")}`,
+      title: cleanString(unit.title) || (movie ? part.label : `Episode ${unit.unit}`),
+      overview: cleanString(unit.overview) || "",
+      still: cleanString(unit.still_path),
+      runtime: positiveInt(unit.runtime_mins),
+      airDate: cleanString(unit.air_date),
+      aired: unit.is_aired !== false,
+      progressPct: Number.isFinite(unit.progress?.percent) ? unit.progress.percent : null,
+      watched: unit.progress?.watched === true,
+      // Native works play by their own media id with the work-relative unit,
+      // exactly as the TV's own detail does (season 1, or none for a film).
+      target: movie
+        ? { mediaId: part.mediaId, season: null, episode: null, kind: "movie", workId: part.workId, title: part.title, year: part.year }
+        : { mediaId: part.mediaId, season: 1, episode: unit.unit, kind: "anime", workId: part.workId, unit: unit.unit },
+    };
+  }
+
+  /**
+   * Short episode tag for a spine part, so the CTA never ellipsizes the
+   * number: "Season 2" → "S02 · E04", a short name keeps it, a long one
+   * yields to the number (the selected season pill names the part).
+   */
+  function partEpisodeTag(part, unit) {
+    const pad = (n) => String(n).padStart(2, "0");
+    const season = /^season (\d{1,3})$/i.exec(part.label || "");
+    if (season) return `S${pad(Number(season[1]))} · E${pad(unit)}`;
+    return (part.label || "").length <= 12 ? `${part.label} · E${pad(unit)}` : `E${pad(unit)}`;
+  }
+
+  function setPlayCta(target, { prefix = "Play", suffix = "" } = {}) {
+    detail.primaryTarget = target;
+    tvLabel($("title-play-label"), { prefix, suffix });
+    tvLabel($("title-play"), { prefix, suffix: `${suffix}: ${detail.title?.title || ""}`, aria: true });
+    updatePrintsTarget();
+  }
+
+  function renderTitleHeader(title) {
+    setText($("title-heading"), title.title);
+    setText($("title-kicker"), KIND_LABEL[title.kind] || "");
+    setText($("title-meta"), [title.year, formatRuntime(title.runtime), title.genres.join(", ") || null].filter(Boolean).join(" · "));
+    const overview = $("title-overview");
+    setText(overview, title.overview);
+    overview.hidden = !title.overview;
+    const posterSlot = $("title-poster");
+    posterSlot.replaceChildren(...posterNode(title, "poster", { width: 92, height: 138 }).childNodes);
+    const backdrop = $("title-backdrop");
+    const url = artworkUrl(title.backdrop);
+    const hero = $("title-hero");
+    if (url && backdrop.dataset.src !== url) {
+      backdrop.dataset.src = url;
+      backdrop.hidden = true;
+      backdrop.onload = () => {
+        backdrop.hidden = false;
+        hero.dataset.hasArt = "true";
+      };
+      backdrop.onerror = () => {
+        backdrop.hidden = true;
+        hero.dataset.hasArt = "false";
+      };
+      backdrop.src = url;
+    } else if (!url) {
+      backdrop.onload = null;
+      backdrop.onerror = null;
+      delete backdrop.dataset.src;
+      backdrop.removeAttribute("src");
+      backdrop.hidden = true;
+      hero.dataset.hasArt = "false";
+    }
+  }
+
+  function mergeTitle(base, item) {
+    const fresh = titleFromItem(item);
+    if (!fresh) return base;
+    return {
+      ...base,
+      title: fresh.title !== "Untitled" ? fresh.title : base.title,
+      year: fresh.year ?? base.year,
+      poster: fresh.poster || base.poster,
+      backdrop: fresh.backdrop || base.backdrop,
+      overview: fresh.overview || base.overview,
+      runtime: fresh.runtime ?? base.runtime,
+      rating: fresh.rating ?? base.rating,
+      genres: fresh.genres.length ? fresh.genres : base.genres,
+      ids: fresh.ids || base.ids,
+      workId: base.workId || fresh.workId,
+    };
+  }
+
+  function openTitle(title, hint = {}) {
+    if (!title) return;
+    detail.abort?.abort();
+    detail.seasonAbort?.abort();
+    $("title-prints").open = false;
+    invalidatePrints();
+    clearSent($("title-play"));
+    const abort = new AbortController();
+    const gen = ++detail.gen;
+    Object.assign(detail, {
+      abort,
+      title,
+      item: null,
+      mode: title.kind === "movie" ? "movie" : title.kind === "anime" ? "work" : "series",
+      seasons: [],
+      seasonKey: null,
+      episodes: [],
+      selectedKey: null,
+      unitsNext: null,
+      printsKey: null,
+      hint: { season: Number.isInteger(hint.season) ? hint.season : null, episode: Number.isInteger(hint.episode) ? hint.episode : null },
+    });
+    renderTitleHeader(title);
+    const hinted = playFields({ mediaId: title.mediaId, ...detail.hint });
+    setPlayCta(
+      { mediaId: title.mediaId, season: hinted.season, episode: hinted.episode, kind: title.kind },
+      { suffix: hinted.episode !== null ? ` · ${formatEpisodeTag(hinted.season, hinted.episode)}` : "" },
+    );
+    syncNoTv();
+    $("title-episodes").hidden = title.kind === "movie";
+    $("season-pills").replaceChildren();
+    $("episode-list").replaceChildren();
+    $("episodes-more").hidden = true;
+    $("episodes-retry").hidden = true;
+    setText($("episodes-status"), title.kind === "movie" ? "" : "Gathering episodes…");
+    updatePrintsTarget();
+    openSheet(titleSheet);
+    const body = titleSheet.querySelector(".sheet-body");
+    body.scrollTop = 0;
+    delete body.dataset.scrolled;
+    loadTitleDetail(gen, abort.signal);
+  }
+
+  async function loadTitleDetail(gen, signal) {
+    const title = detail.title;
+    if (title.kind === "movie") {
+      try {
+        const item = await getJson(`/api/v1/media/${encodeURIComponent(title.mediaId)}`, signal);
+        if (gen !== detail.gen) return;
+        detail.item = item;
+        detail.title = mergeTitle(title, item);
+        renderTitleHeader(detail.title);
+      } catch { /* the card's own fields are enough to play */ }
+      return;
+    }
+    // A TMDb/IMDb episode link names TMDb coordinates. Velvet's anime spine
+    // numbers by cour, so S02 · E05 would land on the wrong unit there: keep
+    // the TMDb seasons view whenever the link pinned an episode.
+    const pinnedTmdbEpisode = detail.hint.season !== null && detail.hint.episode !== null && tmdbIdOf(title.mediaId) !== null;
+    if ((title.kind === "anime" || title.workId) && !pinnedTmdbEpisode) {
+      try {
+        const work = await getJson(`/api/v1/works/by-media/${encodeURIComponent(title.mediaId)}`, signal);
+        if (gen !== detail.gen) return;
+        applyWorkDetail(work);
+        return;
+      } catch (error) {
+        if (gen !== detail.gen || signal.aborted) return;
+        // No AniList spine for this show: legacy TMDb seasons still work.
+        if (!tmdbIdOf(title.mediaId)) {
+          showEpisodesError("Couldn’t load episodes.", () => loadTitleDetail(gen, signal));
+          return;
+        }
+      }
+    }
+    const tmdbId = tmdbIdOf(title.mediaId);
+    if (!tmdbId) {
+      setText($("episodes-status"), "");
+      $("title-episodes").hidden = true;
+      return;
+    }
+    detail.mode = "series";
+    try {
+      const res = await getJson(`/api/v1/series/${tmdbId}`, signal);
+      if (gen !== detail.gen) return;
+      applySeriesDetail(res, tmdbId);
+    } catch {
+      if (gen !== detail.gen || signal.aborted) return;
+      showEpisodesError("Couldn’t load episodes.", () => loadTitleDetail(gen, signal));
+    }
+  }
+
+  function showEpisodesError(message, retry) {
+    setText($("episodes-status"), message);
+    const button = $("episodes-retry");
+    button.hidden = false;
+    button.onclick = () => {
+      haptic();
+      button.hidden = true;
+      setText($("episodes-status"), "Gathering episodes…");
+      retry();
+    };
+  }
+
+  function applySeriesDetail(res, tmdbId) {
+    detail.item = res?.item || null;
+    detail.title = mergeTitle(detail.title, res?.item);
+    renderTitleHeader(detail.title);
+    detail.seasons = seasonPillsFromSeries(res);
+    const hintSeason = detail.hint.season;
+    const nextUp = res?.next_up;
+    const active = detail.seasons.find((s) => s.season === hintSeason)
+      || detail.seasons.find((s) => s.season === nextUp?.season)
+      || detail.seasons.find((s) => s.season === res?.active_season)
+      || detail.seasons[0];
+    if (detail.hint.episode === null && Number.isInteger(nextUp?.season) && Number.isInteger(nextUp?.episode)) {
+      const tag = formatEpisodeTag(nextUp.season, nextUp.episode);
+      setPlayCta(
+        { mediaId: detail.title.mediaId, season: nextUp.season, episode: nextUp.episode, kind: "series" },
+        { prefix: nextUp.is_resume ? "Resume" : "Play", suffix: ` · ${tag}` },
+      );
+    }
+    renderSeasonPills();
+    if (!active) {
+      setText($("episodes-status"), "No episodes yet.");
+      return;
+    }
+    const preloaded = active.season === res?.active_season && Array.isArray(res?.episodes) ? res.episodes : null;
+    selectSeason(active.key, { preloaded, tmdbId });
+  }
+
+  function applyWorkDetail(work) {
+    detail.mode = "work";
+    detail.item = work?.item || null;
+    detail.title = mergeTitle(detail.title, work?.item);
+    renderTitleHeader(detail.title);
+    detail.seasons = seasonPillsFromWork(work);
+    const active = detail.seasons.find((s) => s.workId === work?.active_work_id) || detail.seasons[0];
+    const next = work?.next_up;
+    const nextPart = detail.seasons.find((s) => s.workId === next?.work_id);
+    if (nextPart && positiveInt(next?.unit)) {
+      const film = nextPart.kind === "movie";
+      setPlayCta(
+        film
+          ? { mediaId: nextPart.mediaId, season: null, episode: null, kind: "movie", workId: nextPart.workId, title: nextPart.title, year: nextPart.year }
+          : { mediaId: nextPart.mediaId, season: 1, episode: next.unit, kind: "anime", workId: nextPart.workId, unit: next.unit },
+        { prefix: next.is_resume ? "Resume" : "Play", suffix: film ? "" : ` · ${partEpisodeTag(nextPart, next.unit)}` },
+      );
+    }
+    renderSeasonPills();
+    if (!active) {
+      setText($("episodes-status"), "No episodes yet.");
+      return;
+    }
+    const preloaded = active.workId === work?.active_work_id && Array.isArray(work?.units)
+      ? { units: work.units, total: Number.isInteger(work.total_units) ? work.total_units : work.units.length }
+      : null;
+    selectSeason(active.key, { preloadedUnits: preloaded });
+  }
+
+  function renderSeasonPills() {
+    const container = $("season-pills");
+    container.hidden = detail.seasons.length < 2;
+    container.replaceChildren(...detail.seasons.map((season) => {
+      const pill = element("button", "chip", season.label);
+      pill.type = "button";
+      pill.setAttribute("role", "radio");
+      pill.dataset.key = season.key;
+      const checked = season.key === detail.seasonKey;
+      pill.setAttribute("aria-checked", String(checked));
+      pill.tabIndex = checked ? 0 : -1;
+      pill.addEventListener("click", () => {
+        if (season.key === detail.seasonKey) return;
+        haptic();
+        selectSeason(season.key);
+      });
+      return pill;
+    }));
+  }
+
+  function markSeasonPills() {
+    for (const pill of $("season-pills").children) {
+      const checked = pill.dataset.key === detail.seasonKey;
+      pill.setAttribute("aria-checked", String(checked));
+      pill.tabIndex = checked ? 0 : -1;
+      if (checked && typeof pill.scrollIntoView === "function") pill.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+  }
+
+  async function selectSeason(key, { preloaded = null, preloadedUnits = null } = {}) {
+    const season = detail.seasons.find((s) => s.key === key);
+    if (!season) return;
+    detail.seasonKey = key;
+    detail.episodes = [];
+    detail.unitsNext = null;
+    markSeasonPills();
+    $("episode-list").replaceChildren();
+    $("episodes-more").hidden = true;
+    $("episodes-retry").hidden = true;
+    // The selected episode and its prints belonged to the old season.
+    if (detail.selectedKey !== null) {
+      detail.selectedKey = null;
+      invalidatePrints();
+      updatePrintsTarget();
+    }
+    detail.seasonAbort?.abort();
+    const seasonAbort = new AbortController();
+    detail.seasonAbort = seasonAbort;
+    const gen = detail.gen;
+    const seasonGen = ++detail.seasonGen;
+    const signal = seasonAbort.signal;
+    const stillCurrent = () => gen === detail.gen && seasonGen === detail.seasonGen && !signal.aborted;
+    setText($("episodes-status"), "Gathering episodes…");
+    try {
+      if (detail.mode === "series") {
+        let episodes = preloaded;
+        if (!episodes) {
+          const tmdbId = tmdbIdOf(detail.title.mediaId);
+          const res = await getJson(`/api/v1/series/${tmdbId}/season/${season.season}`, signal);
+          episodes = Array.isArray(res?.episodes) ? res.episodes : [];
+        }
+        if (!stillCurrent()) return;
+        appendEpisodes(episodes.map((ep) => episodeFromSeries(ep, detail.title.mediaId)).filter(Boolean));
+      } else {
+        if (season.kind === "movie") {
+          if (!stillCurrent()) return;
+          appendEpisodes([episodeFromUnit({ unit: 1, title: season.label, is_aired: true }, season)].filter(Boolean));
+          return;
+        }
+        await loadUnits(season, 1, preloadedUnits, stillCurrent, signal);
+      }
+    } catch {
+      if (!stillCurrent() || signal.aborted) return;
+      showEpisodesError("Couldn’t load episodes.", () => selectSeason(key));
+    }
+  }
+
+  const UNITS_PAGE = 50;
+
+  async function loadUnits(part, from, preloaded, stillCurrent, signal) {
+    const res = preloaded || await getJson(`/api/v1/works/${part.workId}/units?from=${from}&limit=${UNITS_PAGE}`, signal);
+    if (!stillCurrent()) return;
+    const units = Array.isArray(res?.units) ? res.units : [];
+    appendEpisodes(units.map((unit) => episodeFromUnit(unit, part)).filter(Boolean));
+    const last = units.reduce((max, unit) => Math.max(max, positiveInt(unit?.unit) || 0), from - 1);
+    const total = Number.isInteger(res?.total) ? res.total : null;
+    detail.unitsNext = total !== null && last < total && units.length > 0 ? last + 1 : null;
+    const more = $("episodes-more");
+    more.hidden = detail.unitsNext === null;
+    more.onclick = () => {
+      haptic();
+      more.hidden = true;
+      loadUnits(part, detail.unitsNext, null, stillCurrent, signal).catch(() => {
+        if (stillCurrent()) more.hidden = false;
+      });
+    };
+  }
+
+  function appendEpisodes(episodes) {
+    detail.episodes.push(...episodes);
+    const list = $("episode-list");
+    list.append(...episodes.map(episodeRow));
+    setText($("episodes-status"), detail.episodes.length ? "" : "No episodes yet.");
+    // A thrown episode link lands selected, ready for Play or a print.
+    const hinted = detail.hint.episode !== null && detail.episodes.find((ep) =>
+      ep.target.episode === detail.hint.episode && (detail.mode !== "series" || ep.target.season === detail.hint.season));
+    if (hinted && !detail.selectedKey) {
+      selectEpisode(hinted);
+      const row = [...list.children].find((node) => node.dataset.key === hinted.key);
+      row?.scrollIntoView?.({ block: "center", behavior: reducedMotion() ? "auto" : "smooth" });
+    }
+  }
+
+  function episodeRow(ep) {
+    const row = element("li", "episode");
+    row.dataset.key = ep.key;
+    if (ep.watched) row.dataset.watched = "true";
+    if (!ep.aired) row.dataset.upcoming = "true";
+    const play = element("button", "episode-play");
+    play.type = "button";
+    const text = element("span", "episode-text");
+    const head = element("span", "episode-head");
+    head.append(element("span", "episode-tag", ep.tag), element("span", "episode-title", ep.title));
+    const meta = [formatRuntime(ep.runtime), ep.aired ? null : ep.airDate ? `Airs ${ep.airDate}` : "Not aired yet", ep.watched ? "Watched" : null].filter(Boolean).join(" · ");
+    text.append(head);
+    if (meta) text.append(element("span", "episode-meta", meta));
+    if (ep.overview) text.append(element("span", "episode-overview", ep.overview));
+    if (Number.isFinite(ep.progressPct) && ep.progressPct > 1 && !ep.watched) text.append(progressBar(ep.progressPct));
+    play.append(svgIcon("i-play", "episode-play-icon"), text);
+    tvLabel(play, { lead: `${ep.tag} ${ep.title}. `, aria: true });
+    play.disabled = !ep.aired;
+    play.addEventListener("click", () => {
+      selectEpisode(ep);
+      if (playOnTv(ep.target)) row.dataset.sent = "true";
+      setTimeout(() => delete row.dataset.sent, 2400);
+    });
+    const prints = element("button", "icon-button quiet episode-prints");
+    prints.type = "button";
+    prints.setAttribute("aria-label", `Choose print for ${ep.tag}`);
+    prints.append(svgIcon("i-layers"));
+    prints.disabled = !ep.aired;
+    prints.addEventListener("click", () => {
+      haptic();
+      selectEpisode(ep);
+      const drawer = $("title-prints");
+      if (!drawer.open) drawer.open = true;
+      else loadPrints();
+      drawer.scrollIntoView?.({ block: "start", behavior: reducedMotion() ? "auto" : "smooth" });
+    });
+    row.append(play, prints);
+    return row;
+  }
+
+  function selectEpisode(ep) {
+    detail.selectedKey = ep.key;
+    for (const row of $("episode-list").children) {
+      if (row.dataset.key === ep.key) {
+        row.dataset.selected = "true";
+        row.setAttribute("aria-current", "true");
+      } else {
+        delete row.dataset.selected;
+        row.removeAttribute("aria-current");
+      }
+    }
+    updatePrintsTarget();
+  }
+
+  /** What "Choose print" resolves: the selected episode, else the Play button's target. */
+  function printsTarget() {
+    const ep = detail.episodes.find((e) => e.key === detail.selectedKey);
+    if (ep) return { ...ep.target, label: ep.label || ep.tag };
+    const target = detail.primaryTarget;
+    if (!target) return null;
+    const fields = playFields(target);
+    return { ...target, label: fields.episode !== null ? formatEpisodeTag(fields.season, fields.episode) : "" };
+  }
+
+  function updatePrintsTarget() {
+    const target = printsTarget();
+    const name = tvName();
+    setText($("prints-hint"), `Every print your brain found, ranked for ${name || "your TV"}. Pick one to play exactly that.`);
+    setText($("prints-target"), target?.label ? ` · ${target.label}` : "");
+    const drawer = $("title-prints");
+    if (drawer.open && printsKeyFor(target) !== detail.printsKey) loadPrints();
+  }
+
+  /** Prints are specific to one title/episode and ranked for one TV. */
+  function printsKeyFor(target) {
+    return target ? JSON.stringify({ ...playFields(target), tv: activeDevice()?.id || null }) : null;
+  }
+
+  /** StreamResolveRequest for the phone's print picker, ranked for the active TV. */
+  function streamResolveBody(title, target, item, deviceId) {
+    const native = Number.isInteger(target.workId) && target.workId > 0;
+    const kind = target.kind === "movie" ? "movie" : native ? "anime" : title.kind;
+    const ids = item?.ids && typeof item.ids === "object" && !native
+      ? item.ids
+      : { tmdb: native ? null : tmdbIdOf(target.mediaId), imdb: null, trakt: null };
+    const fields = playFields(target);
+    // A native spine film resolves as itself: its own title and year (or none),
+    // never the parent series' name, year or external ids.
+    const nativeFilm = native && kind === "movie";
+    return {
+      media_id: target.mediaId,
+      ids,
+      kind,
+      title: nativeFilm ? cleanString(target.title) || title.title : title.title,
+      year: nativeFilm ? positiveInt(target.year) : title.year,
+      season: native ? (kind === "movie" ? null : 1) : fields.season,
+      episode: native ? (kind === "movie" ? null : positiveInt(target.unit)) : fields.episode,
+      device_id: deviceId || null,
+      ...(native ? { work_id: target.workId } : {}),
+      ...(native && kind !== "movie" && positiveInt(target.unit) ? { unit: target.unit } : {}),
+    };
+  }
+
+  /** "4K · DV · Atmos" style facts for one print, quietest last. */
+  function printBadges(candidate) {
+    const parsed = candidate?.parsed || {};
+    const res = Number(parsed.resolution);
+    const hdr = cleanString(parsed.hdr);
+    const audio = cleanString(parsed.audio);
+    const badges = [
+      res >= 2160 ? "4K" : res >= 1080 ? "1080p" : res >= 720 ? "720p" : res > 0 ? `${res}p` : null,
+      hdr && hdr !== "SDR" ? hdr : null,
+      parsed.is_remux ? "Remux" : parsed.is_webdl ? "WEB-DL" : null,
+      audio && audio !== "UNKNOWN" ? [audio === "TRUEHD" ? "TrueHD" : audio, cleanString(parsed.channels)].filter(Boolean).join(" ") : null,
+      candidate?.optical_badge === "optical_native" ? "Optical native" : null,
+      candidate?.cached ? "Cached" : null,
+    ];
+    return badges.filter(Boolean);
+  }
+
+  function formatSize(bytes) {
+    if (!Number.isFinite(bytes) || bytes <= 0) return null;
+    const gb = bytes / 1e9;
+    return gb >= 1 ? `${gb.toFixed(gb >= 10 ? 0 : 1)} GB` : `${Math.round(bytes / 1e6)} MB`;
+  }
+
+  async function loadPrints() {
+    const target = printsTarget();
+    const status = $("prints-status");
+    const list = $("print-list");
+    $("prints-retry").hidden = true;
+    if (!target) {
+      setText(status, "Pick an episode first.");
+      return;
+    }
+    detail.printsAbort?.abort();
+    const abort = new AbortController();
+    detail.printsAbort = abort;
+    const gen = ++detail.printsGen;
+    const key = printsKeyFor(target);
+    detail.printsKey = key;
+    list.replaceChildren();
+    setText(status, "Finding the best prints for your setup…");
+    try {
+      const res = await apiJson("/api/v1/streams/resolve", {
+        method: "POST",
+        body: streamResolveBody(detail.title, target, detail.item, activeDevice()?.id),
+        signal: abort.signal,
+        timeoutMs: 45000,
+        includeSetupToken: false,
+      });
+      if (gen !== detail.printsGen) return;
+      const candidates = (Array.isArray(res?.candidates) ? res.candidates : [])
+        .filter((c) => c && cleanString(c.id))
+        .slice(0, 40);
+      if (!candidates.length) {
+        setText(status, "No prints found for this one yet.");
+        return;
+      }
+      const autoId = cleanString(res?.auto_play?.id);
+      // The TV's own pick leads, so "best first" is literally true.
+      candidates.sort((a, b) => Number(b.id === autoId) - Number(a.id === autoId));
+      setText(status, `${candidates.length} print${candidates.length === 1 ? "" : "s"}, best first`);
+      list.replaceChildren(...candidates.map((c) => printRow(c, target, c.id === autoId, gen, key)));
+    } catch (error) {
+      if (gen !== detail.printsGen || abort.signal.aborted) return;
+      setText(status, "Couldn’t find prints. Check your Velvet Brain and try again.");
+      $("prints-retry").hidden = false;
+    }
+  }
+
+  function printRow(candidate, target, isBest, gen, key) {
+    const row = element("li", "print");
+    if (candidate.veto) row.dataset.veto = "true";
+    const button = element("button", "print-play");
+    button.type = "button";
+    const top = element("span", "print-top");
+    const badges = element("span", "print-badges");
+    for (const badge of printBadges(candidate)) {
+      badges.append(element("span", /optical|cached/i.test(badge) ? "badge accent" : "badge", badge));
+    }
+    if (isBest) badges.prepend(element("span", "badge best", "Best match"));
+    top.append(badges);
+    const name = element("span", "print-name", cleanString(candidate.raw_title) || cleanString(candidate.filename) || "Unnamed source");
+    const facts = [
+      formatSize(candidate.size_bytes),
+      cleanString(candidate.release_group),
+      cleanString(candidate.debrid_provider) || cleanString(candidate.provider),
+      !candidate.cached && Number.isInteger(candidate.seeders) && candidate.seeders > 0 ? `${candidate.seeders} seeders` : null,
+    ].filter(Boolean).join(" · ");
+    button.append(top, name);
+    if (facts) button.append(element("span", "print-facts", facts));
+    const why = cleanString(candidate.veto_line) || cleanString(candidate.provenance);
+    if (why) button.append(element("span", "print-why", why));
+    tvLabel(button, { prefix: "Play this print", lead: `${printBadges(candidate).join(", ")}. ${name.textContent}. `, aria: true });
+    button.addEventListener("click", () => {
+      // A print is a file for one episode, ranked for one TV: never send it
+      // once the selection or the TV has moved on.
+      if (gen !== detail.printsGen || key !== detail.printsKey || key !== printsKeyFor(printsTarget())) {
+        toast("Those prints were for another pick. Finding fresh ones…");
+        loadPrints();
+        return;
+      }
+      if (playOnTv({ ...target, streamId: candidate.id })) {
+        row.dataset.sent = "true";
+        setTimeout(() => delete row.dataset.sent, 2400);
+      }
+    });
+    row.append(button);
+    return row;
+  }
+
+  $("title-play").addEventListener("click", () => {
+    if (detail.primaryTarget && playOnTv(detail.primaryTarget, $("title-play"))) returnToRemote();
+  });
+  $("title-prints").addEventListener("toggle", () => {
+    if ($("title-prints").open) loadPrints();
+    else invalidatePrints();
+  });
+  $("prints-retry").addEventListener("click", () => {
+    haptic();
+    loadPrints();
+  });
+  titleSheet.addEventListener("close", () => {
+    cancelReturnToRemote();
+    clearSent($("title-play"));
+    detail.abort?.abort();
+    detail.seasonAbort?.abort();
+    invalidatePrints();
+    detail.gen++;
+  });
+  radioKeys($("season-pills"));
+  {
+    const body = titleSheet.querySelector(".title-body");
+    body?.addEventListener("scroll", () => {
+      const scrolled = String(body.scrollTop > 120);
+      if (body.dataset.scrolled !== scrolled) body.dataset.scrolled = scrolled;
+    }, { passive: true });
+  }
+
+  /* ---------- Browse: the couch catalog, silently on the phone ---------- */
+
+  const BROWSE_SECTIONS = {
+    movies: { trending: "trending_movies", trendingLabel: "Trending", groups: [["studio", "Studios"], ["genre", "Genres"], ["list", "Lists"]] },
+    tv: { trending: "trending_tv", trendingLabel: "Trending", groups: [["network", "Networks"], ["genre", "Genres"], ["list", "Lists"]] },
+    anime: { trending: "trending_anime", trendingLabel: "Trending", groups: [["studio", "Studios"], ["genre", "Genres"], ["list", "Lists"]], season: true },
+  };
+
+  /**
+   * Shelf groups for one section from the brain's real discovery catalogs:
+   * `[{ key, label, chips: [{ id, label }], defaultChip }]`. Trending is a
+   * single feed; the rest are chip rows. Empty groups are dropped.
+   */
+  function shelfGroupsFor(section, categories) {
+    const spec = BROWSE_SECTIONS[section];
+    if (!spec) return [];
+    const cats = (Array.isArray(categories) ? categories : [])
+      .filter((c) => c && c.section === section && cleanString(c.id) && cleanString(c.label));
+    const chipsOf = (group) => cats
+      .filter((c) => c.group === group && c.id !== spec.trending)
+      .map((c) => ({ id: c.id, label: c.label.trim() }));
+    const groups = [];
+    if (spec.season) {
+      const chips = chipsOf("season");
+      if (chips.length) {
+        const current = chips.find((c) => c.id.startsWith("lens:season:")) || chips[0];
+        groups.push({ key: "season", label: "This Season", chips, defaultChip: current.id });
+      }
+    }
+    groups.push({ key: "trending", label: spec.trendingLabel, chips: [], feed: spec.trending });
+    for (const [group, label] of spec.groups) {
+      const chips = chipsOf(group);
+      if (chips.length) groups.push({ key: group, label, chips, defaultChip: chips[0].id });
+    }
+    return groups;
+  }
+
+  const browse = {
+    loaded: false,
+    section: "movies",
+    groupKey: null,
+    chipId: null,
+    categories: [],
+    feed: null,
+    page: 0,
+    hasMore: false,
+    gen: 0,
+    abort: null,
+    selection: new Map(), // section -> { groupKey, chipId }
+    scrollY: 0,
+  };
+
+  function setMode(mode) {
+    const next = mode === "browse" ? "browse" : "remote";
+    cancelReturnToRemote();
+    if (app.dataset.mode === next) {
+      // Re-tapping Browse heads back up to the switcher.
+      if (next === "browse") window.scrollTo?.({ top: 0, behavior: reducedMotion() ? "auto" : "smooth" });
+      return;
+    }
+    if (app.dataset.mode === "browse") browse.scrollY = window.scrollY || 0;
+    stopAllHolds();
+    app.dataset.mode = next;
+    for (const tab of $("modebar").children) {
+      const selected = tab.dataset.mode === next;
+      tab.setAttribute("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+    }
+    $("browse").hidden = next !== "browse";
+    $("panel-remote").hidden = next !== "remote";
+    $("now").hidden = next !== "remote";
+    if (next === "browse") {
+      // A hop to the remote to pause shouldn't lose your place in the grid.
+      window.scrollTo?.(0, browse.scrollY || 0);
+      if (!browse.loaded) loadBrowse();
+      else loadContinue();
+    } else window.scrollTo?.(0, 0);
+  }
+
+  for (const tab of $("modebar").children) {
+    tab.addEventListener("click", () => {
+      haptic();
+      setMode(tab.dataset.mode);
+    });
+  }
+  $("modebar").addEventListener("keydown", (event) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
+    if (!step) return;
+    event.preventDefault();
+    const next = app.dataset.mode === "browse" ? "remote" : "browse";
+    setMode(next);
+    $(`mode-${next}`).focus();
+  });
+
+  async function loadBrowse() {
+    // Set now so a tab hop can't start a second load; reset below on failure.
+    browse.loaded = true;
+    loadContinue();
+    setText($("browse-status"), "Gathering titles…");
+    try {
+      const [main, anime] = await Promise.all([
+        getJson("/api/v1/discovery").catch(() => null),
+        getJson("/api/v1/anime/discovery").catch(() => null),
+      ]);
+      const categories = [
+        ...(Array.isArray(main?.categories) ? main.categories.filter((c) => c?.section !== "anime") : []),
+        ...(Array.isArray(anime?.categories) ? anime.categories : []),
+      ];
+      // Anime discovery unavailable: fall back to the legacy catalog's anime shelves.
+      if (!Array.isArray(anime?.categories) && Array.isArray(main?.categories)) {
+        categories.push(...main.categories.filter((c) => c?.section === "anime"));
+      }
+      browse.categories = categories;
+    } catch {
+      browse.categories = [];
+    }
+    if (!browse.categories.length) {
+      browse.loaded = false;
+      setText($("browse-status"), "Couldn’t reach your Velvet Brain for its shelves.");
+      $("browse-retry").hidden = false;
+      $("browse-retry").onclick = () => {
+        haptic();
+        $("browse-retry").hidden = true;
+        loadBrowse();
+      };
+      return;
+    }
+    selectSection(browse.section, { force: true });
+  }
+
+  let continueGen = 0;
+  let continueAbort = null;
+
+  async function loadContinue() {
+    const rail = $("continue-rail");
+    continueAbort?.abort();
+    const abort = new AbortController();
+    continueAbort = abort;
+    const gen = ++continueGen;
+    try {
+      const home = await getJson("/api/v1/home", abort.signal);
+      if (gen !== continueGen) return;
+      const seen = new Set();
+      const items = (Array.isArray(home?.rails) ? home.rails : [])
+        .filter((rail) => typeof rail?.id === "string" && rail.id.startsWith("continue-"))
+        .flatMap((rail) => (Array.isArray(rail.items) ? rail.items : []))
+        .map((item) => ({ item, title: titleFromItem(item) }))
+        .filter(({ title }) => title && !seen.has(title.mediaId) && seen.add(title.mediaId))
+        .sort((a, b) => String(b.item.progress?.last_played || "").localeCompare(String(a.item.progress?.last_played || "")))
+        .slice(0, 20);
+      rail.hidden = items.length === 0;
+      $("continue-track").replaceChildren(...items.map(({ title, item }) => continueTile(title, item)));
+    } catch {
+      if (gen !== continueGen || abort.signal.aborted) return;
+      rail.hidden = true;
+    }
+  }
+
+  function continueTile(title, item) {
+    const li = element("li", "rail-item");
+    const open = element("button", "tile");
+    open.type = "button";
+    const art = posterNode(title, "tile-art", { fallback: "title", width: 112, height: 168 });
+    if (Number.isFinite(title.progressPct)) art.append(progressBar(title.progressPct));
+    const season = title.progressSeason;
+    const episode = title.progressEpisode;
+    const up = item.up_next && Number.isInteger(item.up_next.season) && Number.isInteger(item.up_next.episode) ? item.up_next : null;
+    const tag = title.kind !== "movie"
+      ? (up ? `Up next ${formatEpisodeTag(up.season, up.episode)}` : formatEpisodeTag(season, episode) ? `Resume ${formatEpisodeTag(season, episode)}` : "")
+      : title.progressPct ? `${Math.round(title.progressPct)}% watched` : "";
+    open.append(art, element("span", "tile-title", title.title));
+    if (tag) open.append(element("span", "tile-meta", tag));
+    open.addEventListener("click", () => {
+      haptic();
+      openTitle(title, up ? { season: up.season, episode: up.episode } : {});
+    });
+    li.append(open);
+    return li;
+  }
+
+  function selectSection(section, { force = false } = {}) {
+    if (!BROWSE_SECTIONS[section]) return;
+    if (!force && section === browse.section && browse.groupKey) return;
+    browse.section = section;
+    for (const button of $("browse-sections").children) {
+      const checked = button.dataset.section === section;
+      button.setAttribute("aria-checked", String(checked));
+      button.tabIndex = checked ? 0 : -1;
+    }
+    const groups = shelfGroupsFor(section, browse.categories);
+    const remembered = browse.selection.get(section);
+    const group = groups.find((g) => g.key === remembered?.groupKey) || groups[0];
+    renderShelfGroups(groups);
+    if (group) selectGroup(group, remembered?.groupKey === group.key ? remembered.chipId : null);
+  }
+
+  function renderShelfGroups(groups) {
+    browse.groups = groups;
+    $("shelf-groups").replaceChildren(...groups.map((group) => {
+      const chip = element("button", "chip", group.label);
+      chip.type = "button";
+      chip.setAttribute("role", "radio");
+      chip.dataset.key = group.key;
+      chip.setAttribute("aria-checked", "false");
+      chip.tabIndex = -1;
+      chip.addEventListener("click", () => {
+        haptic();
+        selectGroup(group);
+      });
+      return chip;
+    }));
+  }
+
+  function selectGroup(group, chipId = null) {
+    browse.groupKey = group.key;
+    for (const chip of $("shelf-groups").children) {
+      const checked = chip.dataset.key === group.key;
+      chip.setAttribute("aria-checked", String(checked));
+      chip.tabIndex = checked ? 0 : -1;
+    }
+    const row = $("shelf-chips");
+    row.hidden = group.chips.length === 0;
+    row.setAttribute("aria-label", group.label);
+    const active = group.chips.find((c) => c.id === chipId)?.id || group.defaultChip || null;
+    const SECTION_NOUN = { movies: "movies", tv: "series", anime: "anime" };
+    const labelGrid = (id) => {
+      const chipLabel = group.chips.find((c) => c.id === id)?.label;
+      $("browse-grid").setAttribute("aria-label", `${chipLabel || group.label} ${SECTION_NOUN[browse.section] || ""}`.trim());
+    };
+    labelGrid(active);
+    row.replaceChildren(...group.chips.map((c) => {
+      const chip = element("button", "chip quiet", c.label);
+      chip.type = "button";
+      chip.setAttribute("role", "radio");
+      chip.dataset.id = c.id;
+      const checked = c.id === active;
+      chip.setAttribute("aria-checked", String(checked));
+      chip.tabIndex = checked ? 0 : -1;
+      chip.addEventListener("click", () => {
+        haptic();
+        for (const other of row.children) {
+          const on = other === chip;
+          other.setAttribute("aria-checked", String(on));
+          other.tabIndex = on ? 0 : -1;
+        }
+        browse.selection.set(browse.section, { groupKey: group.key, chipId: c.id });
+        labelGrid(c.id);
+        loadFeed(c.id);
+      });
+      return chip;
+    }));
+    browse.selection.set(browse.section, { groupKey: group.key, chipId: active });
+    const feed = group.feed || active;
+    if (feed) loadFeed(feed);
+    else {
+      $("browse-grid").replaceChildren();
+      setText($("browse-status"), "Nothing on this shelf yet.");
+    }
+  }
+
+  async function loadFeed(feed, { append = false } = {}) {
+    browse.abort?.abort();
+    const abort = new AbortController();
+    browse.abort = abort;
+    const gen = ++browse.gen;
+    const page = append ? browse.page + 1 : 1;
+    browse.feed = feed;
+    const grid = $("browse-grid");
+    const more = $("browse-more");
+    $("browse-retry").hidden = true;
+    more.hidden = true;
+    if (!append) {
+      grid.replaceChildren();
+      grid.setAttribute("aria-busy", "true");
+      setText($("browse-status"), "Gathering titles…");
+    } else {
+      more.disabled = true;
+    }
+    try {
+      const res = await getJson(`/api/v1/feed/${encodeURIComponent(feed)}?page=${page}`, abort.signal);
+      if (gen !== browse.gen) return;
+      const seen = new Set([...grid.children].map((li) => li.dataset.id));
+      const titles = (Array.isArray(res?.items) ? res.items : [])
+        .map(titleFromItem)
+        .filter((t) => t && !seen.has(t.mediaId) && seen.add(t.mediaId));
+      grid.append(...titles.map(gridTile));
+      browse.page = page;
+      browse.hasMore = res?.has_more === true;
+      more.hidden = !browse.hasMore;
+      setText($("browse-status"), grid.children.length ? "" : "Nothing on this shelf yet. Fresh picks arrive from your Velvet Brain in a moment.");
+    } catch (error) {
+      if (gen !== browse.gen || abort.signal.aborted) return;
+      setText($("browse-status"), append ? "Couldn’t load more titles." : "Couldn’t reach your Velvet Brain for this shelf.");
+      $("browse-retry").hidden = false;
+      $("browse-retry").onclick = () => {
+        haptic();
+        loadFeed(feed, { append });
+      };
+    } finally {
+      if (gen === browse.gen) {
+        grid.removeAttribute("aria-busy");
+        more.disabled = false;
+      }
+    }
+  }
+
+  function gridTile(title) {
+    const li = element("li", "grid-item");
+    li.dataset.id = title.mediaId;
+    const open = element("button", "tile");
+    open.type = "button";
+    const art = posterNode(title, "tile-art", { fallback: "title", width: 112, height: 168 });
+    if (Number.isFinite(title.progressPct) && title.progressPct > 1) art.append(progressBar(title.progressPct));
+    open.append(art, element("span", "tile-title", title.title));
+    if (title.year) open.append(element("span", "tile-meta", String(title.year)));
+    open.addEventListener("click", () => {
+      haptic();
+      openTitle(title);
+    });
+    li.append(open);
+    return li;
+  }
+
+  for (const button of $("browse-sections").children) {
+    button.addEventListener("click", () => {
+      haptic();
+      selectSection(button.dataset.section);
+    });
+  }
+  $("browse-more").addEventListener("click", () => {
+    haptic();
+    if (browse.feed && browse.hasMore) loadFeed(browse.feed, { append: true });
+  });
+  radioKeys($("browse-sections"));
+  radioKeys($("shelf-groups"));
+  radioKeys($("shelf-chips"));
 
   /* ---------- Pairing and brain status ---------- */
 
@@ -1851,14 +3355,16 @@
 
     banner.hidden = !needsSetup || setupBannerDismissed;
     if (needsSetup) {
-      const { hasCatalog, hasDebrid, readyCount } = computeEssentials(setupStatus);
+      const { hasCatalog, hasDebrid } = computeEssentials(setupStatus);
+      const usableAddons = (addonsData?.addons || []).filter(addonIsUsable).length;
+      const steps = readinessSteps(setupStatus, [...devices.values()], usableAddons);
       let detail = "Connect a catalog key and a debrid provider to stream.";
       if (hasCatalog && !hasDebrid) detail = "Catalog is ready. Connect Real-Debrid or another debrid provider to stream.";
       else if (!hasCatalog && hasDebrid) detail = "Debrid is ready. Add a TMDb API key to load movies and shows.";
       setText($("setup-banner-detail"), detail);
       tabBadge.hidden = false;
       tabBadge.dataset.tone = "accent";
-      setText(tabBadge, `${readyCount}/2`);
+      setText(tabBadge, `${steps.filter((step) => step.done).length}/${steps.length}`);
     } else if (setupStatus && !setupUnsupported) {
       tabBadge.hidden = false;
       tabBadge.dataset.tone = "ok";
@@ -2715,6 +4221,40 @@
     renderSetupProgress();
   }
 
+  /**
+   * First-run readiness, in the order a new viewer works through it:
+   * 1. Catalog (a TMDb key), 2. Playback (a debrid provider or a working
+   * stream addon), 3. TV (a Velvet TV online on this brain).
+   */
+  function readinessSteps(status, deviceList = [], usableAddons = 0) {
+    const { hasCatalog, hasDebrid } = computeEssentials(status);
+    return [
+      { step: "catalog", label: "Catalog", done: hasCatalog },
+      { step: "playback", label: "Playback", done: hasDebrid || usableAddons > 0 },
+      { step: "tv", label: "TV", done: deviceList.some((d) => d && d.online === true) },
+    ];
+  }
+
+  function renderReadiness() {
+    const strip = $("setup-readiness");
+    if (!strip || !setupStatus) return;
+    const usable = (addonsData?.addons || []).filter(addonIsUsable).length;
+    const steps = readinessSteps(setupStatus, [...devices.values()], usable);
+    const next = steps.find((s) => !s.done);
+    for (const step of steps) {
+      const node = strip.querySelector(`[data-step="${step.step}"]`);
+      if (!node) continue;
+      const done = String(step.done);
+      if (node.dataset.done !== done) node.dataset.done = done;
+      const current = String(next === step);
+      if (node.dataset.current !== current) node.dataset.current = current;
+      const num = node.querySelector(".ready-num");
+      if (num) setText(num, step.done ? "✓" : String(steps.indexOf(step) + 1));
+      const state = node.querySelector(".ready-state");
+      if (state) setText(state, step.done ? ", done" : next === step ? ", next" : ", not done");
+    }
+  }
+
   function renderSetupProgress() {
     const panel = $("setup-progress");
     if (!setupStatus || setupUnsupported) {
@@ -2722,43 +4262,32 @@
       return;
     }
     panel.hidden = false;
-    const { hasCatalog, hasDebrid, readyCount } = computeEssentials(setupStatus);
-    const allReady = readyCount === 2 && setupStatus.needs_setup !== true;
+    const usable = (addonsData?.addons || []).filter(addonIsUsable).length;
+    const steps = readinessSteps(setupStatus, [...devices.values()], usable);
+    const next = steps.find((step) => !step.done);
+    const streamReady = steps[0].done && steps[1].done && setupStatus.needs_setup !== true;
+    const allReady = streamReady && !next;
     panel.dataset.ready = String(allReady);
 
-    const title = allReady
-      ? "2 of 2 essentials ready: Catalog + Debrid"
-      : readyCount === 1
-        ? "1 of 2 essentials ready"
-        : "Add a Catalog key and at least one Debrid provider to stream";
-    const detail = allReady
-      ? `Everything needed to browse and stream is active on ${setupStatus.brain_name || "Velvet Brain"}.`
-      : hasCatalog && !hasDebrid
-        ? "Catalog metadata is connected. Add Real-Debrid or another debrid service below."
-        : !hasCatalog && hasDebrid
-          ? "Debrid streaming is connected. Add a TMDb key below for posters and search."
-          : "Start with TMDb for metadata and Real-Debrid (or another debrid provider) for streams.";
-
+    const copy = {
+      catalog: ["Step 1 · Add a catalog key", "TMDb brings posters, synopses and search. Add a key below."],
+      playback: ["Step 2 · Connect playback", "Add Real-Debrid or another debrid service, or a stream addon, so Velvet can play."],
+      tv: ["Step 3 · Open Velvet on a TV", "Open Velvet on your TV. It finds this brain on its own and appears here."],
+    };
+    const [title, detail] = allReady
+      ? ["All set", `Everything needed to browse and stream is active on ${setupStatus.brain_name || "your Velvet Brain"}.`]
+      : next
+        ? copy[next.step]
+        : ["Finish setup", "Check the providers below."];
     setText($("setup-progress-title"), title);
     setText($("setup-progress-detail"), detail);
 
     const pill = $("setup-progress-pill");
-    const pillInfo = allReady ? formatStatusPill("ready", true) : formatStatusPill("needs_setup", false);
+    const pillInfo = streamReady ? formatStatusPill("ready", true) : formatStatusPill("needs_setup", false);
     pill.dataset.tone = pillInfo.tone;
     setText(pill, pillInfo.label);
 
-    const meter = $("setup-progress-meter");
-    const catSeg = meter.querySelector('[data-seg="catalog"]');
-    const debSeg = meter.querySelector('[data-seg="debrid"]');
-    if (catSeg) catSeg.dataset.done = String(hasCatalog);
-    if (debSeg) debSeg.dataset.done = String(hasDebrid);
-
-    const list = $("setup-essentials");
-    const catChip = element("li", "essential-chip", hasCatalog ? "Catalog ready" : "Catalog needed");
-    catChip.dataset.done = String(hasCatalog);
-    const debChip = element("li", "essential-chip", hasDebrid ? "Debrid ready" : "Debrid needed");
-    debChip.dataset.done = String(hasDebrid);
-    list.replaceChildren(catChip, debChip);
+    renderReadiness();
 
     updateTokenGate();
   }
@@ -2926,6 +4455,19 @@
     return `${count} ${word}${count === 1 ? "" : "s"}`;
   }
 
+  /**
+   * Stremio's "Install" button hands out `stremio://host/path/manifest.json`,
+   * which is the same addon served over HTTPS. Rewrite only the scheme (the
+   * brain accepts both and keeps the link secret either way); anything else is
+   * returned trimmed and untouched for the brain's own validation, which still
+   * refuses private hosts and non-https links.
+   */
+  function normalizeAddonUrl(raw) {
+    const text = typeof raw === "string" ? raw.trim() : "";
+    const match = /^stremio:\/\/(?=[^/\s])/i.exec(text);
+    return match ? `https://${text.slice(match[0].length)}` : text;
+  }
+
   /** `scheme://host[:port]` only. Re-parsing guarantees a path, which can carry keys, never renders. */
   function addonOrigin(raw) {
     const text = cleanText(raw);
@@ -3070,6 +4612,11 @@
       for (const id of [...addonUiState.keys()]) {
         if (!ids.has(id)) addonUiState.delete(id);
       }
+      // A working stream addon completes step 2 (Playback) of the setup strip.
+      if (setupStatus) {
+        renderSetupProgress();
+        updateSetupCue();
+      }
     } catch (err) {
       if (reqId !== addonsReqId) return;
       if (isAddonRouteMissing(err)) {
@@ -3189,7 +4736,8 @@
 
   async function checkAddonUrl() {
     const dom = addonDom;
-    const url = dom.url.value.trim();
+    const url = normalizeAddonUrl(dom.url.value);
+    if (url !== dom.url.value) dom.url.value = url;
     if (!url) {
       addonForm.feedback = { state: "error", message: "Paste the addon link first." };
       updateAddonForm({ invalidUrl: true });
@@ -3249,7 +4797,8 @@
 
   async function saveAddon() {
     const dom = addonDom;
-    const url = dom.url.value.trim();
+    const url = normalizeAddonUrl(dom.url.value);
+    if (url !== dom.url.value) dom.url.value = url;
     const name = dom.name.value.trim().slice(0, ADDON_NAME_MAX);
     if (!url) {
       addonForm.feedback = { state: "error", message: "Paste the addon link first." };
@@ -3402,7 +4951,7 @@
       element(
         "p",
         "slot-desc",
-        "Paste the addon’s install link (https://…/manifest.json or stremio://…). It stays on your brain and is never shown again.",
+        "Paste the addon’s install link (https://…/manifest.json, or a stremio:// link, which Velvet switches to https:// for you). It stays on your brain and is never shown again.",
       ),
       element(
         "p",
@@ -4331,6 +5880,11 @@
     }
     if (intent.openSetup) {
       openSetupSheet(intent.initialTab);
+    } else if (intent.throwInput) {
+      // Shared from another app (PWA share target) or a `?throw=` link: land
+      // straight on the Throw Card. Setup links win; the share is dropped.
+      setMode("remote");
+      openSearch(intent.throwInput);
     }
     return intent;
   }
@@ -4348,6 +5902,24 @@
       clock,
       exchangePairCode,
       connect,
+      looksLikeThrowInput,
+      throwView,
+      titleFromItem,
+      playFields,
+      formatEpisodeTag,
+      shelfGroupsFor,
+      seasonPillsFromSeries,
+      seasonPillsFromWork,
+      episodeFromUnit,
+      streamResolveBody,
+      printBadges,
+      normalizeAddonUrl,
+      readinessSteps,
+      applyLocationIntent,
+      openSearch,
+      setMode,
+      runSearch,
+      get searchValue() { return searchInput.value; },
     });
     return;
   }

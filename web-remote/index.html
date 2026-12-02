@@ -49,9 +49,13 @@
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 12a8 8 0 1 1-2.34-5.66L20 8.5M20 4v4.5h-4.5"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4.5M12 16h.01"/></symbol>
     <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-remote" viewBox="0 0 24 24"><rect x="6.5" y="2.5" width="11" height="19" rx="5.5"/><circle cx="12" cy="9" r="2.6"/><path d="M10 15.5h4M10 18h4"/></symbol>
+    <symbol id="i-browse" viewBox="0 0 24 24"><rect x="3.5" y="4" width="7" height="10" rx="1.6"/><rect x="13.5" y="4" width="7" height="10" rx="1.6"/><path d="M3.5 18h7M13.5 18h7"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.66 0l3-3a4 4 0 0 0-5.66-5.66l-1 1M14 10a4 4 0 0 0-5.66 0l-3 3a4 4 0 0 0 5.66 5.66l1-1"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 4 8.500 4.500L12 13 3.500 8.500zM3.500 12.500 12 17l8.500-4.500M3.500 16.500 12 21l8.500-4.500"/></symbol>
   </svg>
 
-  <main class="app">
+  <main class="app" data-mode="remote">
     <header class="top">
       <h1 class="wordmark" aria-label="Velvet">
         <svg class="wordmark-svg" viewBox="23 22 352 110" aria-hidden="true" focusable="false">
@@ -87,7 +91,7 @@
 
     <div class="devices" id="devices" role="radiogroup" aria-label="Active TV" hidden></div>
 
-    <section class="now" id="now" aria-label="Now playing" data-active="false">
+    <section class="now remote-only" id="now" aria-label="Now playing" data-active="false">
       <div class="now-idle" id="now-idle">
         <p class="now-idle-title" id="idle-title">No TV connected</p>
         <p class="now-idle-detail" id="idle-detail">Open Velvet on a TV and it appears here.</p>
@@ -139,10 +143,10 @@
       </div>
     </section>
 
-    <div class="thumb-zone">
+    <div class="thumb-zone remote-only" id="panel-remote" role="tabpanel" aria-labelledby="mode-remote">
       <button type="button" class="search-open" id="open-search" aria-haspopup="dialog">
         <svg class="icon"><use href="#i-search"/></svg>
-        <span>Search and send to TV</span>
+        <span>Search or paste a link</span>
       </button>
 
       <div class="dpad" role="group" aria-label="Directional pad">
@@ -162,7 +166,38 @@
         <button type="button" class="key" data-dpad="trailer"><svg class="icon"><use href="#i-trailer"/></svg><span>Trailer</span></button>
       </div>
     </div>
+
+    <section class="browse" id="browse" role="tabpanel" aria-labelledby="mode-browse" hidden>
+      <button type="button" class="search-open" id="browse-search" aria-haspopup="dialog">
+        <svg class="icon"><use href="#i-search"/></svg>
+        <span>Search or paste a link</span>
+      </button>
+      <section class="rail" id="continue-rail" aria-labelledby="continue-heading" hidden>
+        <h2 class="rail-heading" id="continue-heading">Continue Watching</h2>
+        <ul class="rail-track" id="continue-track"></ul>
+      </section>
+      <div class="segmented" id="browse-sections" role="radiogroup" aria-label="Section">
+        <button type="button" role="radio" aria-checked="true" tabindex="0" data-section="movies">Movies</button>
+        <button type="button" role="radio" aria-checked="false" tabindex="-1" data-section="tv">Series</button>
+        <button type="button" role="radio" aria-checked="false" tabindex="-1" data-section="anime">Anime</button>
+      </div>
+      <div class="chips shelf-groups" id="shelf-groups" role="radiogroup" aria-label="Shelf"></div>
+      <div class="chips shelf-chips" id="shelf-chips" role="radiogroup" aria-label="Shelf picks" hidden></div>
+      <p class="search-status browse-status" id="browse-status" role="status"></p>
+      <button type="button" class="text-button" id="browse-retry" hidden>Try again</button>
+      <ul class="poster-grid" id="browse-grid" aria-label="Titles"></ul>
+      <button type="button" class="btn-secondary browse-more" id="browse-more" hidden>More titles</button>
+    </section>
   </main>
+
+  <nav class="modebar" id="modebar" role="tablist" aria-label="Remote or browse">
+    <button type="button" role="tab" id="mode-remote" aria-selected="true" aria-controls="panel-remote" tabindex="0" data-mode="remote">
+      <svg class="icon"><use href="#i-remote"/></svg><span>Remote</span>
+    </button>
+    <button type="button" role="tab" id="mode-browse" aria-selected="false" aria-controls="browse" tabindex="-1" data-mode="browse">
+      <svg class="icon"><use href="#i-browse"/></svg><span>Browse</span>
+    </button>
+  </nav>
 
   <p class="toast" id="toast" role="status" aria-live="polite" popover="manual"></p>
 
@@ -172,20 +207,62 @@
       <button type="button" class="icon-button" data-close aria-label="Close search"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
     <form class="search-form" id="search-form" role="search">
-      <input type="search" id="search-input" name="q" placeholder="Movies, shows, anime" aria-label="Search titles"
+      <input type="search" id="search-input" name="q" placeholder="Title, or paste a link" aria-label="Search titles or paste a link"
              enterkeyhint="search" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" autofocus>
     </form>
     <div class="filters" id="filters" role="radiogroup" aria-label="Filter by type">
       <button type="button" role="radio" aria-checked="true" data-kind="">All</button>
       <button type="button" role="radio" aria-checked="false" data-kind="movie">Movies</button>
-      <button type="button" role="radio" aria-checked="false" data-kind="series">TV</button>
+      <button type="button" role="radio" aria-checked="false" data-kind="series">Series</button>
       <button type="button" role="radio" aria-checked="false" data-kind="anime">Anime</button>
     </div>
     <div class="sheet-body">
-      <p class="search-status" id="search-status" role="status">Type at least two letters.</p>
+      <section class="throw-card" id="throw-card" aria-label="Link" aria-live="polite" hidden></section>
+      <p class="search-status" id="search-status" role="status">Type a title, or paste an IMDb, TMDb, Letterboxd, AniList or MyAnimeList link.</p>
       <button type="button" class="text-button" id="search-retry" hidden>Try again</button>
       <button type="button" class="text-button" id="show-on-tv" hidden>Show these results on the TV</button>
       <ul class="results" id="results"></ul>
+    </div>
+  </dialog>
+
+  <dialog class="sheet title-sheet" id="title-sheet" aria-labelledby="title-heading">
+    <button type="button" class="icon-button title-close" data-close aria-label="Close title"><svg class="icon"><use href="#i-close"/></svg></button>
+    <div class="sheet-body title-body">
+      <div class="title-hero" id="title-hero" data-has-art="false">
+        <img class="title-backdrop" id="title-backdrop" alt="" decoding="async" hidden>
+      </div>
+      <div class="title-head">
+        <div class="poster title-poster" id="title-poster" aria-hidden="true"></div>
+        <div class="title-text">
+          <p class="eyebrow" id="title-kicker"></p>
+          <h2 class="title-name" id="title-heading"></h2>
+          <p class="result-meta" id="title-meta"></p>
+        </div>
+      </div>
+      <p class="title-overview" id="title-overview"></p>
+      <button type="button" class="btn-play" id="title-play">
+        <svg class="icon"><use href="#i-play"/></svg><span class="btn-label btn-play-label" id="title-play-label">Play on TV</span>
+      </button>
+      <p class="title-hint no-tv-hint" id="title-play-hint" hidden></p>
+
+      <section class="episodes" id="title-episodes" aria-labelledby="episodes-heading" hidden>
+        <h3 class="rail-heading" id="episodes-heading">Episodes</h3>
+        <div class="chips season-pills" id="season-pills" role="radiogroup" aria-label="Season"></div>
+        <p class="search-status" id="episodes-status" role="status"></p>
+        <button type="button" class="text-button" id="episodes-retry" hidden>Try again</button>
+        <ul class="episode-list" id="episode-list"></ul>
+        <button type="button" class="btn-secondary episodes-more" id="episodes-more" hidden>More episodes</button>
+      </section>
+
+      <details class="panel prints" id="title-prints">
+        <summary class="pair-manual-summary prints-summary">
+          <span class="prints-summary-text"><span>Choose print</span><span class="prints-target" id="prints-target"></span></span>
+        </summary>
+        <p class="pair-hint" id="prints-hint">Every print your brain found, ranked for your TV. Pick one to play exactly that.</p>
+        <p class="search-status" id="prints-status" role="status"></p>
+        <button type="button" class="text-button" id="prints-retry" hidden>Try again</button>
+        <ul class="print-list" id="print-list"></ul>
+      </details>
     </div>
   </dialog>
 
@@ -287,17 +364,17 @@
       <section class="tab-panel" id="panel-setup" role="tabpanel" aria-labelledby="tab-setup">
         <div class="inline-alert" id="setup-error" role="alert" hidden></div>
         <section class="panel setup-progress" id="setup-progress" hidden>
+          <ol class="readiness" id="setup-readiness" aria-label="Setup steps">
+            <li class="ready-step" data-step="catalog" data-done="false"><span class="ready-num" aria-hidden="true">1</span><span class="ready-label">Catalog</span><span class="ready-state sr-only">, not done</span></li>
+            <li class="ready-step" data-step="playback" data-done="false"><span class="ready-num" aria-hidden="true">2</span><span class="ready-label">Playback</span><span class="ready-state sr-only">, not done</span></li>
+            <li class="ready-step" data-step="tv" data-done="false"><span class="ready-num" aria-hidden="true">3</span><span class="ready-label">TV</span><span class="ready-state sr-only">, not done</span></li>
+          </ol>
           <div class="progress-head">
             <p class="progress-title" id="setup-progress-title"></p>
             <span class="status-pill" id="setup-progress-pill"></span>
           </div>
           <p class="progress-detail" id="setup-progress-detail"></p>
-          <div class="progress-meter" id="setup-progress-meter" aria-hidden="true">
-            <span class="progress-seg" data-seg="catalog"></span>
-            <span class="progress-seg" data-seg="debrid"></span>
-          </div>
           <div class="progress-foot">
-            <ul class="essentials-list" id="setup-essentials" aria-label="Essential services"></ul>
             <button type="button" class="text-button compact-link" id="setup-token-clear" hidden>Lock session</button>
           </div>
         </section>

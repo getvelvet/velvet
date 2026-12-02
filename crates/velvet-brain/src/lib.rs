@@ -19,6 +19,7 @@ mod scrape_target;
 pub mod series;
 pub mod setup;
 pub mod subtitles;
+mod throw;
 mod tickets;
 pub mod trailer;
 

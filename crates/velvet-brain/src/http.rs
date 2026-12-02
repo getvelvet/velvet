@@ -147,6 +147,10 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(256 * 1024)),
         )
         .route("/api/v1/search", get(search))
+        .route(
+            "/api/v1/throw/resolve",
+            post(crate::throw::resolve_route).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/v1/media/{id}", get(media_detail))
         .route("/api/v1/streams/resolve", post(resolve_stream))
         .route("/api/v1/streams/play", post(play_stream))
@@ -206,6 +210,9 @@ fn origin_of(raw: &str) -> Option<String> {
 /// loopback, RFC1918 LAN, Tailscale CGNAT (100.64/10), plus the configured
 /// `lan_url` / `tailscale_url` origins. Everything else (e.g. a malicious
 /// public site running in a LAN browser) is refused.
+///
+/// `extra` entries are exact `scheme://host[:port]` origins; this brain's own
+/// mDNS origin arrives that way from [`configured_origins`].
 pub fn is_trusted_origin(origin: &str, extra: &[String]) -> bool {
     let origin = origin.trim();
     if extra.iter().any(|o| o.eq_ignore_ascii_case(origin)) {
@@ -214,7 +221,10 @@ pub fn is_trusted_origin(origin: &str, extra: &[String]) -> bool {
     let Ok(url) = reqwest::Url::parse(origin) else {
         return false;
     };
-    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return false;
     }
     match url.host() {
@@ -264,7 +274,24 @@ fn configured_origins(state: &BrainState) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter_map(origin_of)
+        .chain(mdns_origin(state))
         .collect()
+}
+
+/// The exact browser origin of this brain under its advertised mDNS name
+/// (see `mdns::service`): `http://velvet-<brain_id>.local:<port>`, using the
+/// port the listener actually bound (the one mDNS advertises). Before the
+/// listener is up, the configured port stands in; port 0 is never trusted.
+/// Only that one origin tuple is trusted, not other services on the same name.
+fn mdns_origin(state: &BrainState) -> Option<String> {
+    let port = state
+        .bound_addr
+        .get()
+        .map(SocketAddr::port)
+        .or_else(|| state.config.bind_addr.parse::<SocketAddr>().ok().map(|addr| addr.port()))
+        .filter(|&port| port != 0)?;
+    let host = format!("velvet-{}.local", state.brain_id()).to_ascii_lowercase();
+    Some(if port == 80 { format!("http://{host}") } else { format!("http://{host}:{port}") })
 }
 
 /// Routes reachable without a bearer token when `require_auth` is on. The
@@ -3584,6 +3611,20 @@ mod tests {
         ] {
             assert!(!is_trusted_origin(bad, &extra), "{bad} must be rejected");
         }
+        // Only the brain's own mDNS origin tuple is trusted: not other ports or
+        // schemes on the same name, and no other `.local` name.
+        let mdns = vec!["http://velvet-abc123.local:7420".to_string()];
+        for ok in ["http://velvet-abc123.local:7420", "HTTP://VELVET-ABC123.LOCAL:7420"] {
+            assert!(is_trusted_origin(ok, &mdns), "{ok} should be trusted");
+        }
+        for bad in [
+            "http://attacker.local:7420", "http://velvet-other.local:7420",
+            "http://velvet-abc123.local:8080", "http://velvet-abc123.local", "https://velvet-abc123.local:7420",
+            "http://velvet-abc123.local.evil.com", "http://evil.com/velvet-abc123.local",
+            "http://user@velvet-abc123.local:7420", "velvet-abc123.local", "ftp://velvet-abc123.local",
+        ] {
+            assert!(!is_trusted_origin(bad, &mdns), "{bad} must be rejected");
+        }
         let mut headers = HeaderMap::new();
         assert!(ws_origin_allowed(&headers, &[]), "native clients send no Origin");
         headers.insert(header::ORIGIN, HeaderValue::from_static("https://evil.com"));
@@ -3594,13 +3635,24 @@ mod tests {
 
     #[tokio::test]
     async fn cors_and_websocket_reject_untrusted_origins() {
-        let (base, _state, dir) = test_server().await;
+        // Configured for 7420 but bound to an ephemeral port: the bound port
+        // (the one mDNS advertises) is what counts.
+        let (base, state, dir) = test_server_with(|c| c.bind_addr = "0.0.0.0:7420".into()).await;
+        let bound = reqwest::Url::parse(&base).unwrap().port().unwrap();
         let client = reqwest::Client::new();
         let preflight = |origin: &'static str| {
             client
                 .request(reqwest::Method::OPTIONS, format!("{base}/api/v1/home"))
                 .header("Origin", origin)
                 .header("Access-Control-Request-Method", "GET")
+                .send()
+        };
+        let throw_preflight = |origin: &'static str| {
+            client
+                .request(reqwest::Method::OPTIONS, format!("{base}/api/v1/throw/resolve"))
+                .header("Origin", origin)
+                .header("Access-Control-Request-Method", "POST")
+                .header("Access-Control-Request-Headers", "content-type")
                 .send()
         };
         let evil = preflight("https://evil.com").await.unwrap();
@@ -3628,6 +3680,160 @@ mod tests {
             ws(Some("http://localhost:7420")).await.unwrap().status(),
             StatusCode::SWITCHING_PROTOCOLS
         );
+        // A phone that opened `http://velvet-<id>.local:7420/remote` can open the
+        // socket and call the API; a look-alike `.local` page cannot.
+        let own = Box::leak(format!("http://velvet-{}.local:{bound}", state.brain_id()).into_boxed_str());
+        assert_eq!(ws(Some(own)).await.unwrap().status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            preflight(own).await.unwrap().headers().get("access-control-allow-origin").unwrap(),
+            own
+        );
+        assert_eq!(
+            throw_preflight(own).await.unwrap().headers().get("access-control-allow-origin").unwrap(),
+            own
+        );
+        // Another service on the same mDNS name (a sibling port, or the
+        // configured-but-unbound 7420) is not this brain.
+        for port in [8080, 7420] {
+            assert_ne!(port, bound);
+            let sibling = Box::leak(format!("http://velvet-{}.local:{port}", state.brain_id()).into_boxed_str());
+            assert_eq!(ws(Some(sibling)).await.unwrap().status(), StatusCode::FORBIDDEN, "{sibling}");
+            assert!(
+                throw_preflight(sibling)
+                    .await
+                    .unwrap()
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .is_none(),
+                "{sibling}"
+            );
+        }
+        assert_eq!(ws(Some("http://attacker.local:7420")).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert!(
+            preflight("http://attacker.local:7420")
+                .await
+                .unwrap()
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn thrown_anilist_and_mal_films_stay_films_for_a_cold_tv_lookup() {
+        use velvet_proto::works::{EntityAlias, EntityKind, WorkDomain, WorkRecord};
+        let (base, state, dir) = test_server().await;
+        let mut film = WorkRecord::new(EntityKind::Movie, WorkDomain::Anime, "Throw Film Fixture");
+        film.year = Some(2016);
+        let work_id = state.db.create_work(&film).await.unwrap();
+        state.db.upsert_alias(&EntityAlias::new("anilist", "anime", "424242", work_id)).await.unwrap();
+        state.db.upsert_alias(&EntityAlias::new("mal", "anime", "32281", work_id)).await.unwrap();
+        let client = reqwest::Client::new();
+        for link in ["https://anilist.co/anime/424242/", "https://myanimelist.net/anime/32281"] {
+            let thrown: serde_json::Value = client
+                .post(format!("{base}/api/v1/throw/resolve"))
+                .json(&json!({ "input": link }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(thrown["primary"]["media_id"], "al:424242", "{link}: {thrown}");
+            assert_eq!(thrown["primary"]["kind"], "movie", "{link}");
+            assert!(thrown.get("season").is_none() && thrown.get("episode").is_none());
+            // The TV opens the same id cold: it must come back a movie, not a series.
+            let media = client.get(format!("{base}/api/v1/media/al:424242")).send().await.unwrap();
+            assert_eq!(media.status(), StatusCode::OK, "{link}");
+            let media: serde_json::Value = media.json().await.unwrap();
+            assert_eq!(media["kind"], "movie");
+            assert_eq!(media["title"], "Throw Film Fixture");
+            assert_eq!(media["year"], 2016);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn throw_resolve_parses_locally_bounds_input_and_respects_auth() {
+        let (base, _state, dir) = test_server().await;
+        let client = reqwest::Client::new();
+        let throw = |input: String| {
+            client
+                .post(format!("{base}/api/v1/throw/resolve"))
+                .json(&json!({ "input": input }))
+                .send()
+        };
+        // Plain words: not a link, so the phone falls back to title search.
+        let plain: serde_json::Value = throw("dune part two".into()).await.unwrap().json().await.unwrap();
+        assert_eq!(plain["recognized"], false);
+        assert!(plain.get("note").is_none());
+        // A short link is recognized but never followed.
+        let short = throw("https://boxd.it/abc1".into()).await.unwrap();
+        assert_eq!(short.headers()["cache-control"], "no-store");
+        let short: serde_json::Value = short.json().await.unwrap();
+        assert_eq!(short["recognized"], true);
+        assert_eq!(short["source"], "letterboxd");
+        assert!(short["note"].as_str().unwrap().contains("never follows links"));
+        assert!(short.get("primary").is_none());
+        // A foreign site is refused calmly; its URL is not echoed back.
+        let foreign: serde_json::Value = throw("http://169.254.169.254/latest/meta-data/".into())
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(foreign["recognized"], false);
+        assert!(!foreign.to_string().contains("169.254"));
+        // Without a TMDb key an IMDb id explains what to add instead of failing.
+        let imdb: serde_json::Value = throw("tt15239678".into()).await.unwrap().json().await.unwrap();
+        assert_eq!(imdb["recognized"], true);
+        assert_eq!(imdb["source"], "imdb");
+        assert!(imdb["note"].as_str().unwrap().contains("TMDb key"));
+        // Input is bounded in characters, and the body in bytes.
+        let long = throw("a".repeat(velvet_proto::THROW_INPUT_MAX_CHARS + 1)).await.unwrap();
+        assert_eq!(long.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(long.headers()["cache-control"], "no-store", "errors are not cached either");
+        // A malformed body gets a fixed message, never a quote of what was sent.
+        let odd = client
+            .post(format!("{base}/api/v1/throw/resolve"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(r#""https://private.example/secret-share-token""#)
+            .send()
+            .await
+            .unwrap();
+        assert!(odd.status().is_client_error());
+        assert_eq!(odd.headers()["cache-control"], "no-store");
+        assert!(!odd.text().await.unwrap().contains("secret-share-token"));
+        let at_cap = throw("a".repeat(velvet_proto::THROW_INPUT_MAX_CHARS)).await.unwrap();
+        assert_eq!(at_cap.status(), StatusCode::OK);
+        let huge = client
+            .post(format!("{base}/api/v1/throw/resolve"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(format!("{{\"input\":\"{}\"}}", "a".repeat(64 * 1024)))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(huge.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        // A form/text POST (the cross-site "simple request" shape) is refused.
+        let text = client
+            .post(format!("{base}/api/v1/throw/resolve"))
+            .header(header::CONTENT_TYPE, "text/plain")
+            .body(r#"{"input":"tt15239678"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(text.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let _ = std::fs::remove_dir_all(dir);
+
+        let (base, _state, dir) = test_server_with(|c| c.require_auth = true).await;
+        let denied = reqwest::Client::new()
+            .post(format!("{base}/api/v1/throw/resolve"))
+            .json(&json!({ "input": "tt15239678" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
         let _ = std::fs::remove_dir_all(dir);
     }
 

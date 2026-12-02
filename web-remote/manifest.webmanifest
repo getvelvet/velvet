@@ -1,7 +1,7 @@
 {
   "name": "Velvet Remote",
   "short_name": "Velvet",
-  "description": "Phone remote for Velvet TVs",
+  "description": "Phone remote for Velvet TVs. Share a movie or show link to send it to the couch.",
   "id": "/remote",
   "start_url": "/remote",
   "scope": "/",
@@ -9,6 +9,15 @@
   "orientation": "any",
   "background_color": "#0A0908",
   "theme_color": "#0A0908",
+  "share_target": {
+    "action": "/remote",
+    "method": "GET",
+    "params": {
+      "title": "title",
+      "text": "text",
+      "url": "url"
+    }
+  },
   "icons": [
     {
       "src": "/remote/icons/icon.svg",

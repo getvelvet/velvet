@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 pub mod works;
 pub use works::*;
 
+pub mod throw;
+pub use throw::*;
+
 /// Canonical media type across Velvet brain, plugins, TV client, and web remote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

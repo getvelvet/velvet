@@ -27,9 +27,63 @@ Point your phone browser at `http://<brain-lan-or-tailscale>:7420/remote` (or sc
 - **No bundler, no CDN dependencies:** Plain `index.html`, `styles.css`, and `app.js` with self-hosted `Newsreader`, variable `Inter`, and `Noto Sans` fallback WOFF2 fonts (`web-remote/fonts/`) and **Parted Curtain** SVG/PNG icons (`web-remote/icons/` + `manifest.webmanifest`).
 - **Single-TV & multi-TV ergonomics:** When one TV is connected, its online status sits cleanly in the top-right header pill; when multiple TVs are online, a device switcher lets you pick which TV receives commands.
 - **Live Now Playing + transport:** Shows current artwork, title, stream format badges, remaining time (`Ends at`), interactive scrub slider, `−15s` / `+15s` skips, play/pause/stop, and one-tap **Audio** and **Subs** track cycling.
-- **Full D-pad + phone-keyboard search:** Touch D-pad with key-repeat on hold, 500 ms long-press on **OK** for details/sources, dedicated **Back**, **Home**, and **Trailer** keys, plus an instant **Search and send to TV** sheet that queries `/api/v1/search` and dispatches playback straight to the selected TV over `/ws/remote`.
+- **Remote / Browse mode bar:** A two-tab bar sits at the bottom edge. **Remote** is the default and keeps Now Playing, the D-pad and Back/Home/Trailer above the bar on phones as short as an iPhone SE. **Browse** never replaces the D-pad; it lazy-loads only when first opened.
+- **Full D-pad + phone-keyboard search:** Touch D-pad with key-repeat on hold, a 500 ms long-press on **OK** for details/sources, and dedicated **Back**, **Home** and **Trailer** keys. Searching or pasting a link opens a sheet that queries `/api/v1/search` and sends playback straight to the selected TV over `/ws/remote`.
+- **Setup readiness strip:** The Setup sheet shows `1. Catalog · 2. Playback · 3. TV`. Catalog is a TMDb key. Playback is Real-Debrid/Premiumize or a usable add-on. TV means at least one TV is online. The next unfinished step is highlighted. Add-on links pasted as `stremio://…` are rewritten to `https://…` before they are checked and saved. Every add-on URL still goes through the same http(s)-only checks.
 - **Built-in Setup & Diagnostics sheet (`/remote#setup` / `/remote#diagnostics`):** Opens via a short-lived fragment-only setup link (`#setup?token=…`; query-string `?setup_token=` is rejected and stripped) to configure provider keys without sending secrets through an AI agent, poll Real-Debrid/Trakt OAuth device codes, run live `?probe=1` diagnostics, inspect TV telemetry, and tune 3-way TV audio profiles. See [Agent Setup Reference](AGENT-SETUP.md).
 - **Subtle haptics:** Uses `navigator.vibrate` on Android and falls back to the native iOS `<input type="checkbox" switch>` haptic proxy, automatically disabled when `prefers-reduced-motion: reduce` is active.
+
+## The Throw (links and the share sheet)
+
+Paste a link into **Search or paste a link**, or share one to the installed PWA, and Velvet turns it into a title card with **Play on <TV>**.
+
+- **Supported input:**
+  - IMDb title links and bare `tt…` ids
+  - TMDb movie and TV links, including `/season/N/episode/M`
+  - AniList anime links (played natively as `al:<id>`)
+  - MyAnimeList anime links (mapped through AniList `idMal`)
+  - Letterboxd film links: the slug is read locally and matched against TMDb, with other likely matches listed
+  - `boxd.it` short links can't be expanded without fetching them, so Velvet answers with a calm note instead
+- **Endpoint:** `POST /api/v1/throw/resolve` with `{ "input": "…" }`. It returns `ThrowResolveResponse` (`velvet-proto`): `recognized`, `source`, `primary`, `season`/`episode`, `candidates`, and a one-sentence `note`. Playback reuses the existing `RemoteEvent::PlayMedia`; nothing changes on the wire.
+- **SSRF-safe by design:**
+  - The brain never fetches the pasted URL and never follows redirects.
+  - It parses the host and path locally. Explicit ports, userinfo and IP-literal hosts are refused.
+  - Only a validated numeric id or a slug of `[a-z0-9-]` reaches the existing TMDb/AniList lookups.
+- **Bounds:**
+  - Input is capped at 2048 characters (413 above that); the request body at 16 KiB.
+  - At most 4 resolves run at once (429 beyond that), with a 15 s budget per resolve.
+  - Every response, errors included, is `Cache-Control: no-store`. Responses never echo the raw input, and malformed bodies get fixed messages.
+  - Artwork for Throw results is fetched on demand when the phone shows it, never prewarmed in the background.
+  - The route sits behind `require_auth` and the CORS allowlist like every other API route. It requires `application/json`, so a cross-site `text/plain` form post gets a 415.
+- **Share target:** `manifest.webmanifest` registers `share_target` as `GET /remote?title=&text=&url=`.
+  - `?throw=` works too, so links like `/remote?throw=tt0111161` are shareable.
+  - The phone reads these params once, strips control characters, and removes them from the address bar with `history.replaceState`. Then it opens the Throw sheet.
+  - The `#setup?token=` fragment flow is untouched: setup links take priority, and `?setup_token=` is still rejected.
+  - Shared text with no link is never searched automatically. It waits for an explicit **Search**, so it is not forwarded again as `?q=`.
+  - The share sheet's first request does carry the shared values in its URL (the Web Share Target GET shape), so anything logging requests in front of the brain can see them once.
+  - Android lists the app in the share sheet only once it is installed as a PWA. Chrome's install criteria generally require HTTPS, so a plain-HTTP LAN address may not offer it.
+- **Episodes and prints:** **Pick episode or print** opens Title Detail on the linked season and episode.
+
+## Browse and Title Detail
+
+- **Browse:**
+  - A Continue Watching rail from the home `continue-*` rails.
+  - A Movies / Series / Anime switcher.
+  - Shelf chips taken from `/api/v1/discovery` and `/api/v1/anime/discovery`: Trending, Studios or Networks, Genres, Lists, and **This Season** for anime (defaulting to the current season lens).
+  - Grids page through `/api/v1/feed/{feed}`. Posters load lazily, with a Newsreader title as the fallback when art is missing.
+- **Title Detail sheet:**
+  - Backdrop, poster, meta and overview, with **Play on <TV>** (or **Resume**, from `next_up`).
+  - Series get season pills and episodes from `/api/v1/series/{tmdb}`.
+  - Anime use Velvet's unified franchise spine from `/api/v1/works/by-media/{id}` and `/api/v1/works/{id}/units`. A native unit plays as season 1 with the work-relative episode, exactly like the TV's own detail; a film plays with no season or episode.
+- **Choose print:** The drawer calls `POST /api/v1/streams/resolve` for the selected title or episode, marks the TV's own auto-pick as *Best match*, and sends the chosen `stream_id` in `PlayMedia`.
+
+## Reaching the brain by its `.local` name
+
+The brain advertises `velvet-<brain_id>.local` over mDNS. The remote works at `http://velvet-<brain_id>.local:7420/remote`:
+
+- **Host guard:** the exact `.local` name passes, as before.
+- **CORS and WebSocket `Origin` checks:** only the brain's own origin tuple `http://velvet-<brain_id>.local:<bound port>` is trusted, alongside the configured `lan_url` and `tailscale_url` origins. A different service on the same name (another port or `https`) is not.
+- **Still refused:** any other `.local` host (for example `attacker.local`), so DNS-rebinding and cross-site protection stay intact.
 
 ## Optional Authentication (`require_auth = true`)
 

@@ -618,7 +618,7 @@ scale, not brackets in other colors.
   Parted Curtain PWA icons. Manifest `name` is "Velvet Remote", `short_name` is "Velvet", and
   `theme_color` / `background_color` are `#0A0908`, so splash and status bar match the canvas.
 - **Layout:** single column, `max-width 460px`, 16px gutters plus safe-area insets. The D-pad is
-  `min(70vw, 33dvh, 296px)`. Every touch target is **≥44px**.
+  `min(68vw, 29dvh, 288px)` (smaller on short phones and with the setup banner, so Back/Home/Trailer stay above the mode bar). Every touch target is **≥44px**.
 - **Color:** chrome palette plus the champagne lamp spill (§3.2). No oxblood. The live media accent
   comes from the playing poster (§3.4) and resets to champagne when idle.
 - **Icons:** 24-unit line icons, `22px`, `stroke-width 1.9`, round caps and joins. Only play,
