@@ -174,6 +174,10 @@ class MainActivity :
     private var discoveryLoaded = false
     /** The last base `/api/v1/discovery` body applied to the engine (reconnect revalidation compares it). */
     private var baseDiscoveryRaw: String? = null
+    /** True while a `/api/v1/anime/discovery` fetch or its 4 s cold-DB retry is active. */
+    private var animeDiscoveryPending = false
+    /** True when `connect()` cancelled an in-flight/retrying anime discovery merge for [baseDiscoveryRaw]. */
+    private var animeDiscoveryInterrupted = false
 
     private data class ResolvedSourceSet(
         val resolveId: Long,
@@ -986,6 +990,10 @@ class MainActivity :
         resetHistoryInFlight()
         discoveryCheckGeneration++
         catalogDiscoveryGeneration++
+        if (animeDiscoveryPending) {
+            animeDiscoveryPending = false
+            animeDiscoveryInterrupted = true
+        }
         if (artworkBase != brainUrl) {
             artworkBase = brainUrl
             artwork.reset(brainUrl)
@@ -1011,10 +1019,25 @@ class MainActivity :
                 // decides the Studios / Networks tabs) but leaves an unchanged one alone, so the
                 // promoted tabs never flicker and any in-flight/retrying Anime discovery merge
                 // keeps its generation intact.
-                if (discoveryLoaded && raw == baseDiscoveryRaw) return@onSuccess
+                if (discoveryLoaded && raw == baseDiscoveryRaw) {
+                    // Explicit reconnect (`connect()`) drops in-flight callbacks and scheduled
+                    // retries; restart the anime merge only if `connect()` interrupted it.
+                    if (animeDiscoveryInterrupted) {
+                        animeDiscoveryInterrupted = false
+                        fetchAndMergeAnimeDiscovery(
+                            catalogDiscoveryGeneration,
+                            catalog,
+                            baseCategories,
+                            allowRetry = true,
+                        )
+                    }
+                    return@onSuccess
+                }
                 val gen = ++catalogDiscoveryGeneration
                 discoveryLoaded = true
                 baseDiscoveryRaw = raw
+                animeDiscoveryPending = false
+                animeDiscoveryInterrupted = false
                 engine?.setDiscoveryJson(raw)
                 // Additive anime-native discovery catalog: merges This Season, real Genres,
                 // Studios, and Films when the Brain exposes `/api/v1/anime/discovery`.
@@ -1029,10 +1052,15 @@ class MainActivity :
         baseCategories: JSONArray,
         allowRetry: Boolean,
     ) {
+        animeDiscoveryPending = true
         brain.fetchAnimeDiscovery { animeResult ->
             if (isDestroyed || gen != catalogDiscoveryGeneration) return@fetchAnimeDiscovery
             animeResult.onSuccess { animeCatalog ->
-                val animeCats = animeCatalog.optJSONArray("categories") ?: return@onSuccess
+                val animeCats = animeCatalog.optJSONArray("categories")
+                if (animeCats == null) {
+                    animeDiscoveryPending = false
+                    return@onSuccess
+                }
                 if (animeCats.length() == 0) {
                     // On a cold DB, Brain returns empty while kicking off a background `airing`
                     // warm; schedule one bounded retry so This Season / Studios promote cleanly.
@@ -1045,9 +1073,12 @@ class MainActivity :
                             },
                             4_000L,
                         )
+                    } else {
+                        animeDiscoveryPending = false
                     }
                     return@onSuccess
                 }
+                animeDiscoveryPending = false
                 val merged = JSONArray()
                 for (i in 0 until baseCategories.length()) {
                     val obj = baseCategories.optJSONObject(i) ?: continue
@@ -1058,6 +1089,8 @@ class MainActivity :
                 }
                 val combined = JSONObject(catalog.toString()).put("categories", merged)
                 engine?.setDiscoveryJson(combined.toString())
+            }.onFailure {
+                animeDiscoveryPending = false
             }
         }
     }
@@ -1084,8 +1117,11 @@ class MainActivity :
         detailNavGeneration++
         discoveryCheckGeneration++
         catalogDiscoveryGeneration++
+        animeDiscoveryPending = false
         discoveryLoaded = false
         baseDiscoveryRaw = null
+        animeDiscoveryPending = false
+        animeDiscoveryInterrupted = false
         feedGeneration++
         feedAppendGeneration++
         seriesGeneration++
@@ -1692,7 +1728,9 @@ class MainActivity :
             EngineCommand.RefreshHome -> {
                 responses.clear()
                 discoveryLoaded = false
-        baseDiscoveryRaw = null
+                baseDiscoveryRaw = null
+                animeDiscoveryPending = false
+                animeDiscoveryInterrupted = false
                 brain.refreshHome()
                 loadDiscovery()
                 showNotice("Refreshing library…")
@@ -1748,6 +1786,8 @@ class MainActivity :
         browsedItems.clear()
         discoveryLoaded = false
         baseDiscoveryRaw = null
+        animeDiscoveryPending = false
+        animeDiscoveryInterrupted = false
         brain.clearCaches()
         runCatching { File(cacheDir, "velvet-shaders").deleteRecursively() }
         artwork.reset(brainUrl)
