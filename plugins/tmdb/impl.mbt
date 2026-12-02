@@ -2,7 +2,11 @@
 //
 // Feeds: trending_movies, popular_movies, trending_tv, popular_tv,
 //        trending_anime (currently airing JP animation by popularity),
-//        popular_anime (all-time by vote count), details:<movie|tv>:<tmdb-id>
+//        popular_anime (all-time by vote count), details:<movie|tv>:<tmdb-id>,
+//        genre:<movie|tv|anime>:<genre-id>,
+//        studio:movie:<company-id>[|<company-id>...] (Movies -> Studios) and
+//        network:tv:<network-id>[|<network-id>...] (Series -> Networks), where
+//        `|` is TMDb's OR (sent as %7C) and ids are validated digits (max 4).
 // The first `enrich_top` items of every feed (the hero candidates) are
 // enriched with runtime, certification, IMDb id, clearlogo and trailer key.
 // The API key is never visible here: requests name the "tmdb" auth slot and
@@ -22,7 +26,8 @@ pub fn meta() -> @types.PluginMeta {
   {
     id: "tmdb",
     name: "TMDb",
-    version: "0.1.0",
+    // 0.2.0: studio:/network: shelf feeds (the Brain advertises them only from 0.2.0).
+    version: "0.2.0",
     roles: ["catalog", "metadata"],
     allowed_hosts: ["api.themoviedb.org"],
   }
@@ -294,10 +299,79 @@ fn fetch_details(
 }
 
 ///|
+/// Most ids one studio / network shelf may OR together (BBC One|Two|Three|Four).
+let max_union_ids = 4
+
+///|
+/// True for a non-empty run of ASCII digits with no leading zero (a TMDb id).
+fn is_tmdb_id(s : String) -> Bool {
+  if s.is_empty() || s.length() > 9 {
+    return false
+  }
+  for i = 0; i < s.length(); i = i + 1 {
+    let c = s[i]
+    if c < '0' || c > '9' {
+      return false
+    }
+  }
+  s[0] != '0'
+}
+
+///|
+/// `41077` / `127929|43` -> the TMDb OR-union `41077` / `127929%7C43`. Anything
+/// else (empty ids, a stray `&`, leading zeros, more than `max_union_ids`) is
+/// refused so a feed key can never smuggle extra query parameters to TMDb.
+fn id_union(raw : String) -> String? {
+  let parts : Array[String] = raw.split("|").map(fn(s) { s.to_string() }).collect()
+  if parts.length() == 0 || parts.length() > max_union_ids {
+    return None
+  }
+  for part in parts {
+    if !is_tmdb_id(part) {
+      return None
+    }
+  }
+  Some(parts.join("%7C"))
+}
+
+///|
+/// Studio shelves read like a cinema shelf: features only (>= 60 min, no TV
+/// movies), a vote floor that hides unreleased placeholders, newest-popular first.
+fn studio_path(union : String, p : UInt) -> String {
+  "/discover/movie?with_companies=\{union}&without_genres=10770&with_runtime.gte=60&vote_count.gte=100&sort_by=popularity.desc&include_adult=false&page=\{p}"
+}
+
+///|
+/// Network shelves keep scripted, animated and documentary series: Kids, News,
+/// Reality, Soap and Talk are excluded. The Brain drops Japanese anime from the
+/// final page (so `has_more` still sees TMDb's full page); TMDb's "anime"
+/// keyword is not used because it also tags English-language series Velvet
+/// files under Series (Cyberpunk: Edgerunners, Blood of Zeus, Lazarus).
+fn network_path(union : String, p : UInt) -> String {
+  "/discover/tv?with_networks=\{union}&without_genres=10762%7C10763%7C10764%7C10766%7C10767&vote_count.gte=100&sort_by=popularity.desc&include_adult=false&page=\{p}"
+}
+
+///|
 fn feed_path(feed : String, page : UInt) -> (String, String, Bool)? {
   let p = if page == 0U { 1U } else { page }
+  match feed.strip_prefix("studio:movie:") {
+    Some(ids) =>
+      return match id_union(ids.to_string()) {
+        Some(union) => Some((studio_path(union, p), "movie", false))
+        None => None
+      }
+    None => ()
+  }
+  match feed.strip_prefix("network:tv:") {
+    Some(ids) =>
+      return match id_union(ids.to_string()) {
+        Some(union) => Some((network_path(union, p), "tv", false))
+        None => None
+      }
+    None => ()
+  }
   match feed.strip_prefix("genre:movie:") {
-    Some(gid) if !gid.is_empty() =>
+    Some(gid) if is_tmdb_id(gid.to_string()) =>
       return Some(
         (
           "/discover/movie?with_genres=\{gid}&sort_by=popularity.desc&vote_count.gte=25&page=\{p}",
@@ -307,7 +381,7 @@ fn feed_path(feed : String, page : UInt) -> (String, String, Bool)? {
     _ => ()
   }
   match feed.strip_prefix("genre:tv:") {
-    Some(gid) if !gid.is_empty() =>
+    Some(gid) if is_tmdb_id(gid.to_string()) =>
       return Some(
         (
           "/discover/tv?with_genres=\{gid}&sort_by=popularity.desc&vote_count.gte=25&page=\{p}",
@@ -317,7 +391,7 @@ fn feed_path(feed : String, page : UInt) -> (String, String, Bool)? {
     _ => ()
   }
   match feed.strip_prefix("genre:anime:") {
-    Some(gid) if !gid.is_empty() =>
+    Some(gid) if is_tmdb_id(gid.to_string()) =>
       return Some(
         (
           "/discover/tv?with_genres=16,\{gid}&with_original_language=ja&sort_by=popularity.desc&page=\{p}",
@@ -399,8 +473,12 @@ pub fn fetch_feed(
     Ok(b) => b
     Err(e) => return Err(e)
   }
+  let results = match @common.get(body, "results") {
+    Some(Json::Array(arr)) => arr
+    _ => return Err("tmdb: response missing results array")
+  }
   let items : Array[@types.CatalogItem] = []
-  for r in @common.get_arr(body, "results") {
+  for r in results {
     match parse_item(r, media, anime) {
       Some(it) => items.push(it)
       None => ()

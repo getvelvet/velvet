@@ -553,6 +553,9 @@ async fn feed_page(
     AxumPath(feed): AxumPath<String>,
     Query(params): Query<FeedPageParams>,
 ) -> Result<Json<velvet_proto::FeedPageResponse>, ApiError> {
+    if crate::series::is_unknown_shelf_feed(&feed) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "unknown studio or network shelf"));
+    }
     crate::series::fetch_feed_page(&state, &feed, params.page.unwrap_or(1))
         .await
         .map(Json)
@@ -4457,5 +4460,57 @@ mod tests {
             StatusCode::NOT_FOUND
         );
         let _ = std::fs::remove_dir_all(auth_dir);
+    }
+
+    #[tokio::test]
+    async fn studio_and_network_feeds_decode_percent_encoded_unions_and_refuse_unknown_shelves() {
+        let (base, state, dir) = test_server_with(|c| c.require_auth = false).await;
+        let client = reqwest::Client::new();
+
+        // A warm Searchlight page (TMDb OR-union 127929|43) under its clean catalog key.
+        let page = json!({"has_more": false, "items": [{
+            "id": "movie:120467", "ids": {"tmdb": 120467}, "kind": "movie",
+            "title": "The Grand Budapest Hotel", "overview": "", "genres": [],
+            "palette": {"focus_rgb": [233, 218, 187], "ambient_rgb": [24, 19, 16], "on_focus_rgb": [18, 16, 14]}
+        }]});
+        let key = format!("{}:studio:movie:127929|43:1", crate::series::FEED_PAGE_CACHE_VERSION);
+        state.db.kv_set(&key, &page.to_string()).await.unwrap();
+
+        // The TV's OkHttp path-segment encoding sends `|` as %7C (and may encode `:`).
+        for path in ["studio:movie:127929%7C43", "studio%3Amovie%3A127929%7C43"] {
+            let feed: velvet_proto::FeedPageResponse = client
+                .get(format!("{base}/api/v1/feed/{path}?page=1"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(feed.feed, "studio:movie:127929|43", "{path}");
+            assert_eq!(feed.title, "Searchlight");
+            assert_eq!(feed.section, "movies");
+            assert_eq!(feed.items.len(), 1);
+        }
+
+        // Keys outside the curated catalog never reach TMDb: a fixed 400, input not echoed.
+        for path in [
+            "studio:movie:999999",
+            "studio:movie:41077%26api_key%3Dx",
+            "network:tv:49%7C3186%7C1",
+            "network:tv:49",
+            // An encoded slash stays in the one path parameter; the plugin host
+            // would route `tmdb/<feed>` straight to TMDb.
+            "tmdb%2Fstudio:movie:999999",
+            "tmdb%2Fstudio:movie:41077",
+        ] {
+            let res = client.get(format!("{base}/api/v1/feed/{path}?page=1")).send().await.unwrap();
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST, "{path}");
+            let body = res.text().await.unwrap();
+            assert!(body.contains("unknown studio or network shelf"), "{path}: {body}");
+            assert!(!body.contains("999999") && !body.contains("api_key"), "{path}: {body}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

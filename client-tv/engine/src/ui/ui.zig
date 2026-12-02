@@ -82,6 +82,9 @@ const LOGO_H: f32 = 156.0; // 720x156 box: wide wordmarks fill the width, tall m
 const TABS_Y: f32 = 432.0;
 const DIVIDER_Y: f32 = 479.0;
 const STRIP_Y: f32 = 500.0;
+/// Edge-fade floors for the category strip: whole words stay legible, clipped fragments recede.
+const STRIP_EDGE_MIN_WORD: f32 = 0.75;
+const STRIP_EDGE_MIN_FRAGMENT: f32 = 0.35;
 const GRID_TOP_PLAIN: f32 = 512.0; // first poster row top (no category strip)
 const GRID_TOP_STRIP: f32 = 592.0;
 const GRID_BOTTOM: f32 = 992.0;
@@ -727,7 +730,7 @@ pub const VelvetUi = struct {
                             self.buildHintsEx("Back", "Menu", if (can_enter) "Browse" else "", "Left / Right  Switch tab", 10);
                         },
                         .category_strip => {
-                            self.buildHintsEx("Back", "Tabs", if (focused != null) "Browse" else "", "Left / Right  Switch category", 10);
+                            self.buildHintsEx("Back", "Tabs", if (focused != null) "Browse" else "", app.browseCopy(app.tab).switch_hint, 10);
                         },
                         else => {
                             const ok_label: []const u8 = if (focused) |it|
@@ -788,11 +791,11 @@ pub const VelvetUi = struct {
                 else
                     "Everything you play lands here, newest first.")
             else if (waiting)
-                "Fresh picks arrive from your Velvet Brain in a moment."
+                app.browseCopy(app.tab).waiting_sub
             else if (app.feed_failed)
                 "Press Down to try again."
             else
-                "Try another tab, genre or list.";
+                app.browseCopy(app.tab).empty_sub;
             text(msg, theme.FONT_SERIF, 56, theme.COLOR_INK, 66);
             text(sub, theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, theme.COLOR_STONE, 34);
             close();
@@ -898,6 +901,10 @@ pub const VelvetUi = struct {
             var edge: f32 = 1.0;
             if (vis_r > CONTENT_W - 220.0) edge = @min(edge, std.math.clamp((CONTENT_W - vis_r + 40.0) / 260.0, 0.12, 1.0));
             if (offset > 0.0 and vis_l < 160.0) edge = @min(edge, std.math.clamp((vis_l + 20.0) / 180.0, 0.12, 1.0));
+            // §3.5: a whole word on screen stays >= 4.5:1 (Stone at 0.75 ≈ 4.7:1); only a clipped
+            // fragment recedes, and even it stays visible as the "more shelves this way" cue.
+            const whole_word = vis_l >= 0.0 and vis_r <= CONTENT_W;
+            edge = @max(edge, if (whole_word) STRIP_EDGE_MIN_WORD else STRIP_EDGE_MIN_FRAGMENT);
             open(.{ .layout = .{
                 .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(56) },
                 .childGap = 4,

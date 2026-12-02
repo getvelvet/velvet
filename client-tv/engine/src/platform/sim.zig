@@ -108,7 +108,36 @@ const SIM_DISCOVERY_JSON =
     \\ {"id":"boxoffice_movies","label":"Box Office Top 10","group":"list","section":"movies"},
     \\ {"id":"blockbusters","label":"All-Time Blockbusters","group":"list","section":"movies"},
     \\ {"id":"top_rated_movies","label":"Top Rated Classics","group":"list","section":"movies"},
-    \\ {"id":"now_playing_movies","label":"In Theaters Now","group":"list","section":"movies"}
+    \\ {"id":"now_playing_movies","label":"In Theaters Now","group":"list","section":"movies"},
+    \\ {"id":"studio:movie:41077","label":"A24","group":"studio","section":"movies"},
+    \\ {"id":"studio:movie:127929|43","label":"Searchlight","group":"studio","section":"movies"},
+    \\ {"id":"studio:movie:10146","label":"Focus Features","group":"studio","section":"movies"},
+    \\ {"id":"studio:movie:90733","label":"NEON","group":"studio","section":"movies"},
+    \\ {"id":"studio:movie:3172","label":"Blumhouse","group":"studio","section":"movies"},
+    \\ {"id":"studio:movie:3","label":"Pixar","group":"studio","section":"movies"},
+    \\ {"id":"studio:movie:10342","label":"Studio Ghibli","group":"studio","section":"movies"},
+    \\ {"id":"studio:movie:11537","label":"Laika","group":"studio","section":"movies"},
+    \\ {"id":"studio:movie:521","label":"DreamWorks","group":"studio","section":"movies"},
+    \\ {"id":"studio:movie:2|6125","label":"Disney","group":"studio","section":"movies"},
+    \\ {"id":"studio:movie:174","label":"Warner Bros.","group":"studio","section":"movies"},
+    \\ {"id":"studio:movie:33","label":"Universal","group":"studio","section":"movies"},
+    \\ {"id":"studio:movie:4","label":"Paramount","group":"studio","section":"movies"},
+    \\ {"id":"studio:movie:5|34","label":"Sony Pictures","group":"studio","section":"movies"},
+    \\ {"id":"studio:movie:420","label":"Marvel Studios","group":"studio","section":"movies"},
+    \\ {"id":"studio:movie:1","label":"Lucasfilm","group":"studio","section":"movies"},
+    \\ {"id":"network:tv:49|3186","label":"HBO","group":"network","section":"tv"},
+    \\ {"id":"network:tv:2552","label":"Apple TV","group":"network","section":"tv"},
+    \\ {"id":"network:tv:88|1035","label":"FX","group":"network","section":"tv"},
+    \\ {"id":"network:tv:174|4661","label":"AMC","group":"network","section":"tv"},
+    \\ {"id":"network:tv:4|332|3|100","label":"BBC","group":"network","section":"tv"},
+    \\ {"id":"network:tv:213","label":"Netflix","group":"network","section":"tv"},
+    \\ {"id":"network:tv:453","label":"Hulu","group":"network","section":"tv"},
+    \\ {"id":"network:tv:1024","label":"Prime Video","group":"network","section":"tv"},
+    \\ {"id":"network:tv:2739","label":"Disney+","group":"network","section":"tv"},
+    \\ {"id":"network:tv:67","label":"Showtime","group":"network","section":"tv"},
+    \\ {"id":"network:tv:318","label":"Starz","group":"network","section":"tv"},
+    \\ {"id":"network:tv:4330","label":"Paramount+","group":"network","section":"tv"},
+    \\ {"id":"network:tv:80","label":"Adult Swim","group":"network","section":"tv"}
     \\]}
 ;
 
@@ -330,21 +359,26 @@ fn resolveMediaDir(allocator: std.mem.Allocator) ![]u8 {
 }
 
 fn buildMovieFeedJson(allocator: std.mem.Allocator, feed: []const u8, title: []const u8, first: usize, n: usize) ![]u8 {
+    return buildShelfFeedJson(allocator, feed, title, "movies", "movie", first, n);
+}
+
+/// A poster-wall feed page for any shelf (`kind` "movie" or "series"), painted from `MOVIE_FEED`.
+fn buildShelfFeedJson(allocator: std.mem.Allocator, feed: []const u8, title: []const u8, section: []const u8, kind: []const u8, first: usize, n: usize) ![]u8 {
     var list = std.ArrayList(u8).init(allocator);
     errdefer list.deinit();
     const w = list.writer();
-    try std.fmt.format(w, "{{\"feed\":\"{s}\",\"title\":\"{s}\",\"section\":\"movies\",\"page\":1,\"has_more\":true,\"items\":[", .{ feed, title });
+    try std.fmt.format(w, "{{\"feed\":\"{s}\",\"title\":\"{s}\",\"section\":\"{s}\",\"page\":1,\"has_more\":{s},\"items\":[", .{ feed, title, section, if (n > 0) "true" else "false" });
     for (0..n) |k| {
         const i = (first + k) % MOVIE_FEED.len;
         const sp = MOVIE_FEED[i];
         if (k > 0) try w.writeAll(",");
         try std.fmt.format(w,
-            \\{{"id":"movie:{d}","ids":{{"tmdb":{d}}},"kind":"movie","title":"{s}","year":{d},"certification":"{s}","runtime_mins":{d},
+            \\{{"id":"{s}:{d}","ids":{{"tmdb":{d}}},"kind":"{s}","title":"{s}","year":{d},"certification":"{s}","runtime_mins":{d},
             \\"overview":"After the war, a weary captain fights his way home across seas ruled by gods and monsters.",
             \\"genres":["Adventure","Drama"],"backdrop_path":"/sim/backdrop/feed{d}","trailer_youtube_key":"k{d}",
             \\"clearlogo_path":"/sim/logo/feed{d}",
             \\"palette":{{"focus_rgb":[{d},{d},{d}],"ambient_rgb":[{d},{d},{d}],"on_focus_rgb":[8,8,8]}}}}
-        , .{ 1000 + i, 1000 + i, sp.title, sp.year, sp.cert, sp.mins, i, i, i, sp.rgb[0], sp.rgb[1], sp.rgb[2], sp.amb[0], sp.amb[1], sp.amb[2] });
+        , .{ kind, 1000 + i, 1000 + i, kind, sp.title, sp.year, sp.cert, sp.mins, i, i, i, sp.rgb[0], sp.rgb[1], sp.rgb[2], sp.amb[0], sp.amb[1], sp.amb[2] });
     }
     try w.writeAll("]}");
     return list.toOwnedSlice();
@@ -909,6 +943,34 @@ pub fn main() !void {
     sim.dpad(.back); // grid -> strip (one tier)
     sim.settle(10);
 
+    // 4c. Movies -> Studios (slot 3 promoted from the Brain's TMDb shelves): the A24 strip tier
+    //     (`Back  Tabs` / `Switch studio`), the A24 wall (`Back  A24`), an empty shelf and a pending one.
+    sim.dpad(.up); // strip -> tabs
+    while (eng.state.tab != .popular) sim.dpad(.left);
+    std.debug.assert(std.mem.eql(u8, eng.state.tabLabel(.popular), "Studios"));
+    sim.dpad(.down); // tier 2: studio strip on A24
+    const a24 = try buildMovieFeedJson(allocator, "studio:movie:41077", "A24", 3, 18);
+    defer allocator.free(a24);
+    eng.setFeedJson(a24, false);
+    sim.settle(30);
+    try sim.shot("v2-movies-studios-strip.png", .none, null);
+    sim.dpad(.down); // tier 3: the A24 wall
+    sim.settle(30);
+    try sim.shot("v2-movies-studios.png", .none, null);
+    sim.dpad(.back); // wall -> strip
+    sim.dpad(.right); // Searchlight: still arriving
+    sim.settle(20);
+    try sim.shot("v2-movies-studios-waiting.png", .none, null);
+    sim.dpad(.right); // Focus Features answers with nothing
+    const empty_shelf = try buildMovieFeedJson(allocator, "studio:movie:10146", "Focus Features", 0, 0);
+    defer allocator.free(empty_shelf);
+    eng.setFeedJson(empty_shelf, false);
+    sim.settle(30);
+    try sim.shot("v2-movies-studios-empty.png", .none, null);
+    sim.dpad(.left);
+    sim.dpad(.left); // back on A24 (strip tier) for the drawer hop below
+    sim.settle(10);
+
     // 5. Seasons & Episodes: TV Shows -> Trending -> OK on a series
     sim.dpad(.long_select); // drawer from strip (MENU)
     sim.dpad(.down);
@@ -925,6 +987,25 @@ pub fn main() !void {
     try sim.shot("v2-episodes.png", .none, null);
     sim.dpad(.back);
     sim.settle(10);
+
+    // 5b. TV Shows -> Networks: the HBO wall (`Back  HBO`), then the strip tier (`Switch network`).
+    while (eng.state.focus_zone != .top_tabs) sim.dpad(.up);
+    sim.dpad(.right); // Trending -> Networks
+    std.debug.assert(std.mem.eql(u8, eng.state.tabLabel(.popular), "Networks"));
+    sim.dpad(.down); // tier 2: network strip on HBO
+    const hbo = try buildShelfFeedJson(allocator, "network:tv:49|3186", "HBO", "tv", "series", 6, 18);
+    defer allocator.free(hbo);
+    eng.setFeedJson(hbo, false);
+    sim.dpad(.down); // tier 3: the HBO wall
+    sim.settle(30);
+    try sim.shot("v2-series-networks.png", .none, null);
+    sim.dpad(.back); // wall -> strip
+    sim.settle(20);
+    try sim.shot("v2-series-networks-strip.png", .none, null);
+    // The strip scrolled to its end: left-edge fade, `Paramount+` whole, Adult Swim still arriving.
+    while (eng.state.popular_strip_idx + 1 < eng.state.categoryCount(.popular)) sim.dpad(.right);
+    sim.settle(30);
+    try sim.shot("v2-series-networks-strip-end.png", .none, null);
 
     // 6. Resume Cue (The Cue) over Browse + Detail & Auto-Trailer sheet:
     //    Movies -> Continue Watching -> OK opens The Cue; Back returns to grid; long-press opens Detail.

@@ -544,6 +544,15 @@ that delays the user's next D-pad press.
   The wordmark is pinned to the same coordinates when the drawer opens, so it never jumps.
 - Browse uses a 6-column poster wall (`256×384`, row pitch 424) or a 3-column landscape wall
   for Continue Watching (`552×310`).
+- Every browsable section shares one six-tab cadence, with slot 3 promoted to the section's
+  own shelf of houses: Movies `Continue Watching | Trending | Studios | Genres | Lists | History`,
+  TV Shows `… | Trending | Networks | …`, Anime `… | This Season | Studios | …`. A promoted tab
+  appears only when the brain's catalog serves its group (Studios / Networks need TMDb), and
+  otherwise stays `Trending` / `Popular`. `Popular Movies` and `Popular Shows` live in Lists. The
+  promotion table is `tabPromotionFor` in `core/state.zig`.
+- Studio and network names are set in title case, as the house writes them (`Warner Bros.`,
+  `Apple TV`, `Disney+`, `Laika`, `Starz`). Capitals are kept only for true marks: `A24`, `NEON`,
+  `HBO`, `FX`, `AMC`, `BBC`.
 
 **Do**
 - Keep **one** metadata line (`Year · Cert · Runtime · Ends at`) and **two** synopsis lines on Browse.
@@ -551,9 +560,11 @@ that delays the user's next D-pad press.
 - Show progress as slim champagne bars (4px) or radial rings. Show watched as a quiet check.
 - State hardware truth plainly in source rows: optical badge, cached state, remux, size.
 - Put remote hints at the bottom in 22px Stone, with the key name (`OK`, `Back`) in Bold ivory:
-  on Browse the left hint names where Back steps out to (`Back  Summer 2026` from the grid,
-  `Back  Tabs` from the strip, `Back  Menu` from the tabs; other screens keep `← Menu`),
-  contextual `OK` / `Hold OK` on the right.
+  on Browse the left hint names where Back steps out to (`Back  A24` / `Back  HBO` /
+  `Back  Summer 2026` from the grid, `Back  Tabs` from the strip, `Back  Menu` from the tabs;
+  other screens keep `← Menu`), contextual `OK` / `Hold OK` on the right. The strip hint names
+  its tier (`Left / Right  Switch studio`, `… network`, `… season`, `… genre`, `… list`), and so
+  does an empty shelf (`Nothing here yet` · `Try another studio.`).
 
 **Don't**
 - No oxblood, neon, saturated badges or pill clusters.

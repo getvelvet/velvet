@@ -115,6 +115,47 @@ class HardeningTest {
     }
 
     @Test
+    fun studioAndNetworkShelfKeysStayOnePathSegment() {
+        reply = { path ->
+            when {
+                path.startsWith("/api/v1/feed/") ->
+                    MockResponse().setBody("""{"feed":"x","title":"Shelf","section":"movies","page":1,"has_more":false,"items":[]}""")
+                path == "/api/v1/devices/register" -> MockResponse().setBody("{}")
+                path == "/api/v1/home" -> MockResponse().setBody("{}")
+                path == "/ws/remote" -> websocketResponse()
+                else -> MockResponse().setResponseCode(404)
+            }
+        }
+        val app = RuntimeEnvironment.getApplication()
+        val profile = DeviceProfiles.resolve("m", "d", "tv-1", { CodecSupport(false, false, false, false) }, null)
+        var ready = false
+        val client = VelvetBrainClient(
+            app.cacheDir, app.filesDir, profile,
+            object : VelvetBrainClient.Listener {
+                override fun onHome(json: String, home: JSONObject, cached: Boolean) = Unit
+                override fun onStatus(status: VelvetBrainClient.Status) = Unit
+                override fun onPairing(info: JSONObject) = Unit
+                override fun onRemoteCommand(command: RemoteCommand) = Unit
+                override fun onRemoteConnected() { ready = true }
+            },
+        )
+        client.start(base())
+        await { ready }
+        fun fetch(feed: String, page: Int): String {
+            var done = false
+            client.fetchFeed(feed, page) { done = true }
+            await { done }
+            return paths.last { it.startsWith("/api/v1/feed/") }
+        }
+        // TMDb's OR-union `|` is percent-encoded and the `:` separators stay readable.
+        assertEquals("/api/v1/feed/studio:movie:127929%7C43?page=2", fetch("studio:movie:127929|43", 2))
+        assertEquals("/api/v1/feed/network:tv:4%7C332%7C3%7C100?page=1", fetch("network:tv:4|332|3|100", 1))
+        // A hostile key can never smuggle a query string or a second path segment.
+        assertEquals("/api/v1/feed/studio:movie:1%3Fpage=9&x=%2F..?page=1", fetch("studio:movie:1?page=9&x=/..", 1))
+        client.shutdown()
+    }
+
+    @Test
     fun tvEnrollmentSendsTheBearerOnlyAfterVerifyingThePinnedBrainAtItsNewAddress() {
         val token = "a".repeat(64)
         val app = RuntimeEnvironment.getApplication()

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, NaiveDate, Utc};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -33,7 +33,7 @@ const BACKGROUND_STILL_CONCURRENCY: usize = 4;
 /// Materialized feed pages are served from `brain_kv` for this long; older
 /// copies are still served instantly while a background refresh runs.
 const FEED_PAGE_TTL_SECS: u64 = 30 * 60;
-const FEED_PAGE_CACHE_VERSION: &str = "feedpage:v1";
+pub(crate) const FEED_PAGE_CACHE_VERSION: &str = "feedpage:v1";
 
 #[derive(serde::Serialize, Deserialize)]
 pub(crate) struct CachedFeedPage {
@@ -108,10 +108,96 @@ pub(crate) struct TmdbEpisodeEntry {
     pub(crate) still_path: Option<String>,
 }
 
-/// The static discovery catalog, built once per process.
+/// Studio / Network shelves stay fresh for half a day: a studio's catalog
+/// does not change hourly, and each page costs TMDb a discover + 3 detail calls.
+const SHELF_FEED_TTL_SECS: u64 = 12 * 3600;
+
+/// Discovery groups whose feeds are TMDb `/discover` queries no other catalog
+/// plugin can answer (Movies → Studios, Series → Networks).
+pub const TMDB_ONLY_GROUPS: [&str; 2] = ["studio", "network"];
+
+fn is_tmdb_only_group(group: &str) -> bool {
+    TMDB_ONLY_GROUPS.contains(&group)
+}
+
+/// The full static discovery catalog, built once per process.
 pub fn discovery_catalog() -> &'static DiscoveryCatalog {
     static CATALOG: std::sync::OnceLock<DiscoveryCatalog> = std::sync::OnceLock::new();
     CATALOG.get_or_init(build_discovery_catalog)
+}
+
+/// The catalog `GET /api/v1/discovery` serves. Without a configured TMDb
+/// catalog the Studios / Networks shelves are left out, so the TV keeps its
+/// `Popular` tab instead of promoting shelves that could never load.
+pub fn served_discovery_catalog(tmdb_catalog: bool) -> &'static DiscoveryCatalog {
+    if tmdb_catalog {
+        return discovery_catalog();
+    }
+    static WITHOUT_TMDB: std::sync::OnceLock<DiscoveryCatalog> = std::sync::OnceLock::new();
+    WITHOUT_TMDB.get_or_init(|| DiscoveryCatalog {
+        categories: discovery_catalog()
+            .categories
+            .iter()
+            .filter(|c| !is_tmdb_only_group(&c.group))
+            .cloned()
+            .collect(),
+    })
+}
+
+/// True for a `studio:` / `network:` key that is not one of the catalog's
+/// shelves. Only curated keys are served, so a client can neither mint
+/// arbitrary TMDb discover queries nor grow the feed cache with them. A
+/// plugin-routed key (`tmdb/studio:…`, which the plugin host would hand
+/// straight to TMDb) is never a catalog shelf, so it is refused too.
+pub fn is_unknown_shelf_feed(feed: &str) -> bool {
+    if !feed.split('/').any(is_shelf_feed) {
+        return false;
+    }
+    feed.contains('/')
+        || !discovery_catalog()
+            .categories
+            .iter()
+            .any(|c| c.id == feed && is_tmdb_only_group(&c.group))
+}
+
+fn is_shelf_feed(feed: &str) -> bool {
+    feed.starts_with("studio:") || feed.starts_with("network:")
+}
+
+/// Network shelves never carry anime: a title Velvet opens on the Anime spine
+/// lives in the Anime section. Filtered here, on the final merged rows, rather
+/// than in the plugin: `has_more` is decided from TMDb's unfiltered page, and
+/// detail enrichment or a previously hydrated catalog row can still turn a
+/// discover result into Anime.
+fn keeps_anime_off_shelf(feed: &str) -> bool {
+    feed.starts_with("network:")
+}
+
+/// Oldest TMDb catalog component that answers `studio:` / `network:` feeds.
+const TMDB_SHELVES_MIN_VERSION: (u64, u64, u64) = (0, 2, 0);
+
+/// True when the TMDb catalog can serve Studios / Networks: loaded, keyed and
+/// new enough. An older component would answer every cold shelf with an error.
+pub fn tmdb_serves_shelves(plugins: &velvet_plugins::PluginHost) -> bool {
+    plugins.has_catalog("tmdb")
+        && plugins
+            .loaded_plugins()
+            .iter()
+            .any(|p| p.id == "tmdb" && version_at_least(&p.version, TMDB_SHELVES_MIN_VERSION))
+}
+
+fn version_at_least(version: &str, min: (u64, u64, u64)) -> bool {
+    let nums: Vec<u64> = version.split('.').map_while(|part| part.trim().parse().ok()).collect();
+    let at = |i: usize| nums.get(i).copied().unwrap_or(0);
+    !nums.is_empty() && (at(0), at(1), at(2)) >= min
+}
+
+fn feed_page_ttl_secs(feed: &str) -> u64 {
+    if is_shelf_feed(feed) {
+        SHELF_FEED_TTL_SECS
+    } else {
+        FEED_PAGE_TTL_SECS
+    }
 }
 
 fn build_discovery_catalog() -> DiscoveryCatalog {
@@ -136,6 +222,26 @@ fn build_discovery_catalog() -> DiscoveryCatalog {
         cat("genre:movie:14", "Fantasy", "genre", "movies"),
         cat("genre:movie:16", "Animation", "genre", "movies"),
         cat("genre:movie:99", "Documentary", "genre", "movies"),
+        // Movies — Studios (TMDb company ids, `|` = OR; verified against TMDb's
+        // production_company_ids export and live /discover, 2026-12-01).
+        // Auteur houses lead, then animation, the majors, franchise houses last. NEON sits
+        // fourth: TMDb indexes only its ~9 produced features, not its distribution slate.
+        cat("studio:movie:41077", "A24", "studio", "movies"),
+        cat("studio:movie:127929|43", "Searchlight", "studio", "movies"),
+        cat("studio:movie:10146", "Focus Features", "studio", "movies"),
+        cat("studio:movie:90733", "NEON", "studio", "movies"),
+        cat("studio:movie:3172", "Blumhouse", "studio", "movies"),
+        cat("studio:movie:3", "Pixar", "studio", "movies"),
+        cat("studio:movie:10342", "Studio Ghibli", "studio", "movies"),
+        cat("studio:movie:11537", "Laika", "studio", "movies"),
+        cat("studio:movie:521", "DreamWorks", "studio", "movies"),
+        cat("studio:movie:2|6125", "Disney", "studio", "movies"),
+        cat("studio:movie:174", "Warner Bros.", "studio", "movies"),
+        cat("studio:movie:33", "Universal", "studio", "movies"),
+        cat("studio:movie:4", "Paramount", "studio", "movies"),
+        cat("studio:movie:5|34", "Sony Pictures", "studio", "movies"),
+        cat("studio:movie:420", "Marvel Studios", "studio", "movies"),
+        cat("studio:movie:1", "Lucasfilm", "studio", "movies"),
         // TV Shows — Curated Lists
         cat("trending_tv", "Trending Shows", "list", "tv"),
         cat("popular_tv", "Popular Shows", "list", "tv"),
@@ -150,6 +256,22 @@ fn build_discovery_catalog() -> DiscoveryCatalog {
         cat("genre:tv:18", "Drama", "genre", "tv"),
         cat("genre:tv:35", "Comedy", "genre", "tv"),
         cat("genre:tv:99", "Documentary", "genre", "tv"),
+        // TV Shows — Networks (TMDb network ids, `|` = OR; verified against
+        // TMDb's tv_network_ids export and live /discover, 2026-12-01).
+        // Prestige homes lead, then the streamers; Adult Swim closes.
+        cat("network:tv:49|3186", "HBO", "network", "tv"),
+        cat("network:tv:2552", "Apple TV", "network", "tv"),
+        cat("network:tv:88|1035", "FX", "network", "tv"),
+        cat("network:tv:174|4661", "AMC", "network", "tv"),
+        cat("network:tv:4|332|3|100", "BBC", "network", "tv"),
+        cat("network:tv:213", "Netflix", "network", "tv"),
+        cat("network:tv:453", "Hulu", "network", "tv"),
+        cat("network:tv:1024", "Prime Video", "network", "tv"),
+        cat("network:tv:2739", "Disney+", "network", "tv"),
+        cat("network:tv:67", "Showtime", "network", "tv"),
+        cat("network:tv:318", "Starz", "network", "tv"),
+        cat("network:tv:4330", "Paramount+", "network", "tv"),
+        cat("network:tv:80", "Adult Swim", "network", "tv"),
         // Anime — Curated Lists & Genres
         cat("trending_anime", "Trending Anime", "list", "anime"),
         cat("popular_anime", "All-Time Popular", "list", "anime"),
@@ -200,6 +322,9 @@ pub async fn fetch_feed_page(
     if feed.starts_with("lens:") {
         return crate::anime::fetch_lens_feed(state, feed, page).await;
     }
+    if is_unknown_shelf_feed(feed) {
+        bail!("unknown studio or network shelf");
+    }
     let (title, section) = feed_meta(feed);
     if matches!(feed, "history_movies" | "history_tv" | "history_anime") {
         return fetch_history_feed_page(state, feed, &section, page).await;
@@ -232,7 +357,7 @@ pub async fn fetch_feed_page(
     };
     let (has_more, mut items) = match cached {
         Some((page_data, updated_at)) => {
-            if !velvet_db::is_fresh(updated_at, chrono::Utc::now(), FEED_PAGE_TTL_SECS) {
+            if !velvet_db::is_fresh(updated_at, chrono::Utc::now(), feed_page_ttl_secs(feed)) {
                 spawn_feed_refresh(state, feed.to_string(), page, cache_key);
             }
             (page_data.has_more, page_data.items.clone())
@@ -376,8 +501,13 @@ async fn build_feed_page(
             crate::anime_enrich::clear_uncovered_legacy_work_ids(state, &mut items).await;
         }
     }
+    if keeps_anime_off_shelf(feed) {
+        items.retain(|item| item.kind != MediaKind::Anime);
+    }
     let page_data = Arc::new(CachedFeedPage { has_more, items });
-    if !page_data.items.is_empty()
+    // An empty answer is normally not cached (a flaky upstream must not blank a
+    // warm page), but a shelf page TMDb confirms is gone replaces the stale copy.
+    if (!page_data.items.is_empty() || is_shelf_feed(feed))
         && let Ok(raw) = serde_json::to_string(&*page_data)
         && state.db.kv_set(cache_key, &raw).await.is_ok()
     {
@@ -1786,6 +1916,180 @@ mod tests {
         assert!(cat.categories.iter().any(|c| c.id == "boxoffice_movies" && c.group == "list"));
         assert!(cat.categories.iter().any(|c| c.section == "tv" && c.group == "genre"));
         assert!(cat.categories.iter().any(|c| c.section == "anime"));
+    }
+
+    fn shelf(group: &str) -> Vec<(&'static str, &'static str)> {
+        discovery_catalog()
+            .categories
+            .iter()
+            .filter(|c| c.group == group)
+            .map(|c| (c.label.as_str(), c.id.as_str()))
+            .collect()
+    }
+
+    /// The curated rosters, pinned to the TMDb ids verified against TMDb's
+    /// own daily id exports and live `/discover` on 2026-12-01. A change here
+    /// must be re-verified, never guessed.
+    #[test]
+    fn studio_and_network_shelves_pin_verified_tmdb_ids_in_curated_order() {
+        assert_eq!(
+            shelf("studio"),
+            [
+                ("A24", "studio:movie:41077"),
+                ("Searchlight", "studio:movie:127929|43"),
+                ("Focus Features", "studio:movie:10146"),
+                // NEON's famous releases are distribution credits TMDb's company filter
+                // can't see (~9 produced features), so it sits behind the deeper shelves.
+                ("NEON", "studio:movie:90733"),
+                ("Blumhouse", "studio:movie:3172"),
+                ("Pixar", "studio:movie:3"),
+                ("Studio Ghibli", "studio:movie:10342"),
+                ("Laika", "studio:movie:11537"),
+                ("DreamWorks", "studio:movie:521"),
+                ("Disney", "studio:movie:2|6125"),
+                ("Warner Bros.", "studio:movie:174"),
+                ("Universal", "studio:movie:33"),
+                ("Paramount", "studio:movie:4"),
+                ("Sony Pictures", "studio:movie:5|34"),
+                ("Marvel Studios", "studio:movie:420"),
+                ("Lucasfilm", "studio:movie:1"),
+            ]
+        );
+        assert_eq!(
+            shelf("network"),
+            [
+                ("HBO", "network:tv:49|3186"),
+                ("Apple TV", "network:tv:2552"),
+                ("FX", "network:tv:88|1035"),
+                ("AMC", "network:tv:174|4661"),
+                ("BBC", "network:tv:4|332|3|100"),
+                ("Netflix", "network:tv:213"),
+                ("Hulu", "network:tv:453"),
+                ("Prime Video", "network:tv:1024"),
+                ("Disney+", "network:tv:2739"),
+                ("Showtime", "network:tv:67"),
+                ("Starz", "network:tv:318"),
+                ("Paramount+", "network:tv:4330"),
+                ("Adult Swim", "network:tv:80"),
+            ]
+        );
+    }
+
+    #[test]
+    fn shelf_keys_are_canonical_unions_and_labels_suit_the_tv_atlas() {
+        // Brand marks the TV may set in capitals; everything else is title case.
+        const CAPS_MARKS: [&str; 6] = ["A24", "NEON", "HBO", "FX", "AMC", "BBC"];
+        let mut seen_ids = HashSet::new();
+        for c in discovery_catalog().categories.iter().filter(|c| is_tmdb_only_group(&c.group)) {
+            let (prefix, section) = match c.group.as_str() {
+                "studio" => ("studio:movie:", "movies"),
+                _ => ("network:tv:", "tv"),
+            };
+            assert_eq!(c.section, section, "{}", c.id);
+            let ids: Vec<&str> = c.id.strip_prefix(prefix).expect("shelf prefix").split('|').collect();
+            assert!((1..=4).contains(&ids.len()), "{}: 1..=4 ids", c.id);
+            for id in &ids {
+                assert!(
+                    !id.is_empty() && id.len() <= 9 && id.bytes().all(|b| b.is_ascii_digit()) && !id.starts_with('0'),
+                    "{}: `{id}` is not a canonical TMDb id",
+                    c.id
+                );
+                assert!(seen_ids.insert(format!("{}:{id}", c.group)), "{}: id {id} on two shelves", c.id);
+            }
+            assert!(!is_unknown_shelf_feed(&c.id), "{}", c.id);
+            assert!(c.label.chars().all(|ch| (' '..='\u{17F}').contains(&ch)), "{}: outside the TV atlas", c.label);
+            let shouting = c.label.chars().filter(|ch| ch.is_ascii_alphabetic()).count() > 1
+                && c.label.chars().all(|ch| !ch.is_ascii_lowercase());
+            assert!(!shouting || CAPS_MARKS.contains(&c.label.as_str()), "{}: no ALL-CAPS labels", c.label);
+            assert_eq!(feed_meta(&c.id), (c.label.clone(), c.section.clone()));
+        }
+        assert_eq!(feed_meta("studio:movie:41077"), ("A24".into(), "movies".into()));
+        assert_eq!(feed_meta("network:tv:49|3186"), ("HBO".into(), "tv".into()));
+    }
+
+    #[test]
+    fn served_catalog_hides_shelves_without_tmdb_and_keeps_popular_in_lists() {
+        let full = discovery_catalog();
+        assert!(std::ptr::eq(served_discovery_catalog(true), full));
+        let without = served_discovery_catalog(false);
+        assert!(without.categories.iter().all(|c| !is_tmdb_only_group(&c.group)));
+        let expected: Vec<&str> = full
+            .categories
+            .iter()
+            .filter(|c| !is_tmdb_only_group(&c.group))
+            .map(|c| c.id.as_str())
+            .collect();
+        let got: Vec<&str> = without.categories.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(got, expected, "everything else ships unchanged, in order");
+        // Studios / Networks take the `Popular` tab slot: Popular stays one tap away in Lists.
+        for cat in [full, without] {
+            for (id, section) in [("popular_movies", "movies"), ("popular_tv", "tv")] {
+                assert!(
+                    cat.categories.iter().any(|c| c.id == id && c.group == "list" && c.section == section),
+                    "{id} must stay in {section} Lists"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_or_malformed_shelf_keys_are_refused() {
+        for bad in [
+            "studio:movie:999999",
+            "studio:movie:41077&api_key=x",
+            "studio:movie:41077|",
+            "studio:movie:041077",
+            "studio:movie:43|127929",
+            "studio:tv:41077",
+            "network:tv:49",
+            "network:tv:49|3186|1",
+            "network:movie:49|3186",
+            "network:tv:49%7C3186",
+            "studio:",
+            "network:",
+            // Plugin-routed keys would reach TMDb directly: never a catalog shelf.
+            "tmdb/studio:movie:41077",
+            "tmdb/studio:movie:999999",
+            "trakt/network:tv:213",
+            "x/tmdb/network:tv:49|3186",
+        ] {
+            assert!(is_unknown_shelf_feed(bad), "{bad}");
+        }
+        assert!(!is_unknown_shelf_feed("tmdb/trending_movies"));
+        for ok in ["studio:movie:41077", "network:tv:4|332|3|100", "genre:movie:53", "popular_tv", "lens:studio:569"] {
+            assert!(!is_unknown_shelf_feed(ok), "{ok}");
+        }
+        assert_eq!(feed_page_ttl_secs("studio:movie:41077"), SHELF_FEED_TTL_SECS);
+        assert_eq!(feed_page_ttl_secs("network:tv:213"), SHELF_FEED_TTL_SECS);
+        assert_eq!(feed_page_ttl_secs("trending_movies"), FEED_PAGE_TTL_SECS);
+    }
+
+    #[test]
+    fn shelf_support_needs_a_tmdb_component_at_least_0_2_0() {
+        for (v, ok) in [
+            ("0.2.0", true),
+            ("0.2.1", true),
+            ("0.10.0", true),
+            ("1.0", true),
+            ("0.2.0-beta", true),
+            ("0.1.0", false),
+            ("0.1.9", false),
+            ("", false),
+            ("x", false),
+        ] {
+            assert_eq!(version_at_least(v, TMDB_SHELVES_MIN_VERSION), ok, "{v}");
+        }
+    }
+
+    #[tokio::test]
+    async fn unknown_shelf_feed_never_reaches_plugins_or_the_cache() {
+        let (state, dir) = test_state("unknown-shelf", Some("k")).await;
+        let err = fetch_feed_page(&state, "studio:movie:999999", 1).await.unwrap_err();
+        assert!(err.to_string().contains("unknown studio or network shelf"), "{err}");
+        assert!(
+            state.db.kv_get_with_updated_at(&format!("{FEED_PAGE_CACHE_VERSION}:studio:movie:999999:1")).await.unwrap().is_none()
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
