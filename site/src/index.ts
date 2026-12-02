@@ -1,0 +1,125 @@
+// getvelvet.tv Worker: launch page, permanent APK redirect, install script, demand probe,
+// and the CLA signer. Static files under /assets are served by Workers Assets before this runs.
+
+import { handleClaPage, handleOAuthCallback, handleOAuthStart, handleSign, handleSignOut, handleWebhook } from "./cla/routes.ts";
+import { featureCounts, type FeatureCounts } from "./db.ts";
+import { repoOf, repoUrl, siteOrigin, type Deps, type Env } from "./env.ts";
+import { htmlResponse, jsonResponse, methodNotAllowed } from "./http.ts";
+import { installScript } from "./install-sh.ts";
+import { renderMessagePage } from "./pages/cla.ts";
+import { renderHome } from "./pages/home.ts";
+import { handleProbeCounts, handleProbeVote } from "./probe.ts";
+
+const defaultDeps: Deps = {
+  fetch: (input, init) => fetch(input, init),
+  now: () => Date.now(),
+};
+
+export function downloaderCode(env: Env): string | null {
+  const code = env.DOWNLOADER_CODE?.replace(/\s+/g, "") ?? "";
+  return /^\d{4,8}$/.test(code) ? code : null;
+}
+
+export function apkUrl(env: Env): string {
+  return `${repoUrl(env)}/releases/latest/download/velvet-tv.apk`;
+}
+
+async function home(request: Request, env: Env): Promise<Response> {
+  let counts: FeatureCounts = { tvos: 0, play_store: 0, media_adapters: 0, cloud_relay: 0 };
+  try {
+    counts = await featureCounts(env.DB);
+  } catch {
+    // The page still renders before the database exists; counts simply stay hidden.
+  }
+  const probe = new URL(request.url).searchParams.get("probe");
+  const repo = repoOf(env);
+  const body = renderHome({
+    origin: siteOrigin(env, request),
+    repoUrl: repoUrl(env),
+    repoSlug: `${repo.owner}/${repo.name}`,
+    sponsorsUrl: `https://github.com/sponsors/${repo.owner}`,
+    downloaderCode: downloaderCode(env),
+    counts,
+    turnstileSiteKey: env.TURNSTILE_SECRET_KEY && env.TURNSTILE_SITE_KEY ? env.TURNSTILE_SITE_KEY.trim() : null,
+    notice: probe === "thanks" || probe === "error" ? probe : null,
+  });
+  return htmlResponse(body, { cacheControl: probe ? "no-store" : "public, max-age=60" });
+}
+
+function notFound(request: Request, env: Env): Response {
+  const body = renderMessagePage({
+    origin: siteOrigin(env, request),
+    repoUrl: repoUrl(env),
+    status: "Not found",
+    title: "Nothing is showing here.",
+    body: "That address doesn’t lead anywhere. The front page has the install paths and the gallery.",
+  });
+  return htmlResponse(body, { status: 404 });
+}
+
+type Method = "GET" | "POST";
+
+export async function handleRequest(request: Request, env: Env, deps: Deps = defaultDeps): Promise<Response> {
+  const url = new URL(request.url);
+  const path = url.pathname.length > 1 ? url.pathname.replace(/\/+$/, "") : url.pathname;
+  const method = request.method === "HEAD" ? "GET" : request.method;
+
+  const route = (allowed: Method, handler: () => Promise<Response> | Response): Promise<Response> | Response =>
+    method === allowed ? handler() : methodNotAllowed(allowed === "GET" ? "GET, HEAD" : "POST");
+
+  switch (path) {
+    case "/":
+      return route("GET", () => home(request, env));
+    case "/apk":
+      // A redirect, never a proxy: the TV downloads the signed APK straight from GitHub Releases.
+      return route("GET", () => new Response(null, { status: 302, headers: { Location: apkUrl(env), "Cache-Control": "no-store" } }));
+    case "/install.sh":
+      return route(
+        "GET",
+        () =>
+          new Response(installScript(repoOf(env)), {
+            headers: {
+              "Content-Type": "text/x-shellscript; charset=utf-8",
+              "Cache-Control": "public, max-age=300",
+              "X-Content-Type-Options": "nosniff",
+            },
+          }),
+      );
+    case "/cla":
+      return route("GET", () => handleClaPage(request, env, deps));
+    case "/api/cla/oauth/start":
+      return route("GET", () => handleOAuthStart(request, env, deps));
+    case "/api/cla/oauth/callback":
+      return route("GET", () => handleOAuthCallback(request, env, deps));
+    case "/api/cla/sign":
+      return route("POST", () => handleSign(request, env, deps));
+    case "/api/cla/signout":
+      return route("POST", () => handleSignOut(request, env));
+    case "/api/github/webhook":
+      return route("POST", () => handleWebhook(request, env, deps));
+    case "/api/probe/vote":
+      return route("POST", () => handleProbeVote(request, env, deps));
+    case "/api/probe/counts":
+      return route("GET", () => handleProbeCounts(env));
+    case "/robots.txt":
+      return route("GET", () => new Response("User-agent: *\nDisallow: /api/\n", { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=3600" } }));
+    default:
+      if (path.startsWith("/api/")) return jsonResponse({ ok: false, error: "not_found" }, { status: 404 });
+      return notFound(request, env);
+  }
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    try {
+      const response = await handleRequest(request, env);
+      // HEAD carries the headers of GET and no body.
+      return request.method === "HEAD" ? new Response(null, { status: response.status, headers: response.headers }) : response;
+    } catch {
+      return new Response("Something went wrong on our side.\n", {
+        status: 500,
+        headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" },
+      });
+    }
+  },
+};

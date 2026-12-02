@@ -1,0 +1,49 @@
+# getvelvet.tv: launch site, install endpoints, and CLA signer.
+# Runbook: DEPLOY.md. Nothing in this file is secret.
+name = "velvet-site"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+workers_dev = false
+
+# Uncomment once the getvelvet.tv zone is active in the Cloudflare account (DEPLOY.md step 1).
+# routes = [{ pattern = "getvelvet.tv", custom_domain = true }]
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "velvet-site"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[vars]
+SITE_ORIGIN = "https://getvelvet.tv"
+GITHUB_OWNER = "0xBreadguy"
+GITHUB_REPO = "velvet"
+
+# Leave empty to version signatures by the SHA-256 of the bundled agreement text
+# (src/cla/text.ts), which always matches what the signer read. Set it only to pin a
+# specific identifier, such as the git blob SHA of CLA.md.
+CLA_VERSION_SHA = ""
+
+# Public identifiers:
+#   GITHUB_APP_ID          "Velvet CLA" GitHub App (webhooks, Check Runs, PR comments only)
+#   GITHUB_OAUTH_CLIENT_ID Dedicated "Velvet CLA Sign-In" GitHub OAuth App (read:user only)
+#   TURNSTILE_SITE_KEY     Cloudflare Turnstile widget (DEPLOY.md step 3)
+GITHUB_APP_ID = ""
+GITHUB_OAUTH_CLIENT_ID = ""
+TURNSTILE_SITE_KEY = ""
+
+# Downloader by AFTVnews code that points at https://getvelvet.tv/apk (DEPLOY.md step 6).
+# Digits only. While empty, the site shows "Coming soon".
+DOWNLOADER_CODE = ""
+
+# Secrets are never written here. Set each one with `wrangler secret put <NAME>`:
+#   GITHUB_APP_PRIVATE_KEY      GitHub App private key, PEM (PKCS#8 or the PKCS#1 file GitHub issues)
+#   GITHUB_WEBHOOK_SECRET       GitHub App webhook secret
+#   GITHUB_OAUTH_CLIENT_SECRET  Dedicated GitHub OAuth App client secret (read:user only)
+#   TURNSTILE_SECRET_KEY        Turnstile widget secret
+#   SESSION_SECRET              32+ random bytes; signs the sign-in state and session cookies
+#   IP_HASH_SALT                32+ random bytes; salts the one-way address hashes

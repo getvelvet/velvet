@@ -1,0 +1,23 @@
+{
+  "name": "getvelvet-tv",
+  "version": "0.1.0",
+  "private": true,
+  "description": "getvelvet.tv: Velvet's launch site, install endpoints, and CLA signer on Cloudflare Workers + D1",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
+    "sync-assets": "bash scripts/sync-assets.sh",
+    "check-assets": "bash scripts/sync-assets.sh --check"
+  },
+  "devDependencies": {
+    "@types/node": "^24.10.1",
+    "typescript": "^5.9.3",
+    "wrangler": "^4.50.0"
+  }
+}

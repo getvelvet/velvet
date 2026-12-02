@@ -1,0 +1,259 @@
+// getvelvet.tv progressive enhancement. Every page works without this file: tabs fall back
+// to stacked sections, the roadmap form posts normally, and commands can be selected by hand.
+(function () {
+  "use strict";
+  document.documentElement.classList.add("js");
+
+  function announce(message) {
+    var live = document.getElementById("live");
+    if (live) {
+      live.textContent = "";
+      window.setTimeout(function () {
+        live.textContent = message;
+      }, 30);
+    }
+  }
+
+  // ---- Install tabs (WAI-ARIA tabs pattern, automatic activation) ------------------------
+  function initTabs(root) {
+    var tabs = Array.prototype.slice.call(root.querySelectorAll('[role="tab"]'));
+    if (tabs.length === 0) return;
+    function select(tab, focus) {
+      tabs.forEach(function (other) {
+        var selected = other === tab;
+        other.setAttribute("aria-selected", selected ? "true" : "false");
+        other.tabIndex = selected ? 0 : -1;
+        var panel = document.getElementById(other.getAttribute("aria-controls"));
+        if (panel) panel.hidden = !selected;
+      });
+      if (focus) tab.focus();
+    }
+    tabs.forEach(function (tab, index) {
+      tab.addEventListener("click", function () {
+        select(tab, false);
+      });
+      tab.addEventListener("keydown", function (event) {
+        var next = null;
+        if (event.key === "ArrowRight") next = tabs[(index + 1) % tabs.length];
+        else if (event.key === "ArrowLeft") next = tabs[(index - 1 + tabs.length) % tabs.length];
+        else if (event.key === "Home") next = tabs[0];
+        else if (event.key === "End") next = tabs[tabs.length - 1];
+        if (next) {
+          event.preventDefault();
+          select(next, true);
+        }
+      });
+    });
+    var initial = tabs[0];
+    var hash = window.location.hash.slice(1);
+    tabs.forEach(function (tab) {
+      if (hash && tab.getAttribute("aria-controls") === hash) initial = tab;
+    });
+    select(initial, false);
+  }
+
+  // ---- Copy buttons ---------------------------------------------------------------------
+  function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+    return new Promise(function (resolve, reject) {
+      var area = document.createElement("textarea");
+      area.value = text;
+      area.setAttribute("readonly", "");
+      area.style.position = "fixed";
+      area.style.opacity = "0";
+      document.body.appendChild(area);
+      area.select();
+      var ok = false;
+      try {
+        ok = document.execCommand("copy");
+      } catch (error) {
+        ok = false;
+      }
+      document.body.removeChild(area);
+      if (ok) resolve();
+      else reject(new Error("copy failed"));
+    });
+  }
+  function initCopy(button) {
+    var label = button.textContent;
+    button.addEventListener("click", function () {
+      var source = document.getElementById(button.getAttribute("data-copy"));
+      if (!source) return;
+      copyText((source.getAttribute("data-copy-text") || source.textContent).trim()).then(
+        function () {
+          button.setAttribute("data-copied", "");
+          button.textContent = "Copied";
+          announce("Copied to the clipboard.");
+          window.setTimeout(function () {
+            button.removeAttribute("data-copied");
+            button.textContent = label;
+          }, 1800);
+        },
+        function () {
+          announce("Copy didn’t work. Select the text and copy it by hand.");
+        }
+      );
+    });
+  }
+
+  // ---- Turnstile ------------------------------------------------------------------------
+  function whenTurnstile(callback) {
+    var started = Date.now();
+    (function wait() {
+      if (window.turnstile) callback(window.turnstile);
+      else if (Date.now() - started > 10000) callback(null);
+      else window.setTimeout(wait, 150);
+    })();
+  }
+  // Resolves with a fresh single-use token, or "" when the site has no Turnstile key.
+  function probeToken(form) {
+    var sitekey = form.getAttribute("data-sitekey");
+    var slot = form.querySelector("[data-turnstile-slot]");
+    if (!sitekey || !slot) return Promise.resolve("");
+    return new Promise(function (resolve) {
+      whenTurnstile(function (turnstile) {
+        if (!turnstile) return resolve("");
+        var done = false;
+        function finish(token) {
+          if (!done) {
+            done = true;
+            resolve(token || "");
+          }
+        }
+        slot.__finish = finish;
+        if (slot.__widget === undefined) {
+          slot.__widget = turnstile.render(slot, {
+            sitekey: sitekey,
+            theme: "dark",
+            action: "probe",
+            execution: "execute",
+            appearance: "interaction-only",
+            callback: function (token) {
+              slot.__finish(token);
+            },
+            "error-callback": function () {
+              slot.__finish("");
+            },
+          });
+        } else {
+          turnstile.reset(slot.__widget);
+        }
+        turnstile.execute(slot.__widget);
+      });
+    });
+  }
+
+  // ---- Roadmap probe --------------------------------------------------------------------
+  var STORE = "velvet-roadmap-marks";
+  function readMarks() {
+    try {
+      var parsed = JSON.parse(window.localStorage.getItem(STORE) || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (error) {
+      return [];
+    }
+  }
+  function writeMarks(keys) {
+    try {
+      window.localStorage.setItem(STORE, JSON.stringify(keys));
+    } catch (error) {
+      /* Private mode: the marks still count, they are just not remembered here. */
+    }
+  }
+  function initProbe(form) {
+    var boxes = Array.prototype.slice.call(form.querySelectorAll('input[name="feature_keys"]'));
+    var status = form.querySelector("[data-probe-status]");
+    var email = form.querySelector('input[name="email"]');
+    function say(message, isError) {
+      if (!status) return;
+      status.textContent = message;
+      if (isError) status.setAttribute("data-state", "error");
+      else status.removeAttribute("data-state");
+    }
+    function showCounts(counts) {
+      Object.keys(counts || {}).forEach(function (key) {
+        var node = form.querySelector('[data-count="' + key + '"]');
+        if (!node) return;
+        var n = Number(counts[key]) || 0;
+        node.hidden = n <= 0;
+        node.textContent = n === 1 ? "1 interested" : n + " interested";
+      });
+    }
+    function send(payload) {
+      return probeToken(form).then(function (token) {
+        if (token) payload["cf-turnstile-response"] = token;
+        return fetch(form.action, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify(payload),
+        }).then(function (response) {
+          return response.json().then(function (data) {
+            if (!response.ok || !data.ok) throw new Error(data.error || "failed");
+            return data;
+          });
+        });
+      });
+    }
+    var marks = readMarks();
+    boxes.forEach(function (box) {
+      box.checked = marks.indexOf(box.value) !== -1;
+      box.addEventListener("change", function () {
+        var wanted = box.checked;
+        send({ feature_key: box.value, interested: wanted }).then(
+          function (data) {
+            showCounts(data.counts);
+            writeMarks(data.voted || []);
+            say(wanted ? "Counted. Thank you." : "Removed.", false);
+          },
+          function () {
+            box.checked = !wanted;
+            say("That didn’t go through. Try again in a moment.", true);
+          }
+        );
+      });
+    });
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      var keys = boxes
+        .filter(function (box) {
+          return box.checked;
+        })
+        .map(function (box) {
+          return box.value;
+        });
+      if (keys.length === 0) return say("Mark at least one track first.", true);
+      if (email && email.value && !email.checkValidity()) return say("That email address doesn’t look right.", true);
+      send({ feature_keys: keys, email: email ? email.value.trim() : "" }).then(
+        function (data) {
+          showCounts(data.counts);
+          writeMarks(data.voted || []);
+          say(email && email.value ? "Noted. One email when it ships, nothing else." : "Noted. Thank you.", false);
+        },
+        function (error) {
+          say(error.message === "invalid_email" ? "That email address doesn’t look right." : "That didn’t go through. Try again in a moment.", true);
+        }
+      );
+    });
+  }
+
+  // ---- CLA signing form -----------------------------------------------------------------
+  function initSign(form) {
+    var sitekey = form.getAttribute("data-sitekey");
+    var slot = form.querySelector("[data-turnstile-slot]");
+    if (!sitekey || !slot) return;
+    // Rendered inside the form, the widget adds its own cf-turnstile-response field.
+    whenTurnstile(function (turnstile) {
+      if (!turnstile) return;
+      // "flexible" fills the slot but needs 300px; on the narrowest phones fall back to the compact widget.
+      var size = slot.clientWidth >= 300 ? "flexible" : "compact";
+      turnstile.render(slot, { sitekey: sitekey, theme: "dark", action: "cla-sign", size: size });
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", function () {
+    Array.prototype.forEach.call(document.querySelectorAll("[data-tabs]"), initTabs);
+    Array.prototype.forEach.call(document.querySelectorAll("[data-copy]"), initCopy);
+    Array.prototype.forEach.call(document.querySelectorAll("[data-probe]"), initProbe);
+    Array.prototype.forEach.call(document.querySelectorAll("[data-sign]"), initSign);
+  });
+})();

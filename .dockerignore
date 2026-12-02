@@ -35,6 +35,8 @@ plugins/dist-test/
 
 # --- Not needed by the brain image -------------------------------------------
 client-tv/
+# getvelvet.tv launch site (Cloudflare Worker). Never part of the brain image or tarballs.
+site/
 
 docs/
 scripts/
