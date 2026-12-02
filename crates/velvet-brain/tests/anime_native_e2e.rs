@@ -16,7 +16,7 @@
 //!    `suppress_up_next` guard with zero TMDb coordinates.
 //! 6. Verifies `testdata/anime-track-policy.json` agreement with Goose v2 / preflight.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -33,25 +33,15 @@ use velvet_proto::{
     StreamResolveResponse,
 };
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
+#[path = "../../../testdata/plugin_components.rs"]
+mod plugin_components;
 
 fn copy_component(dest_dir: &Path, name: &str) -> bool {
-    let root = std::env::var_os("VELVET_PLUGIN_FIXTURES")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root().join("plugins"));
-    let src = root.join("dist").join(format!("{name}.component.wasm"));
-    if !src.exists() {
-        let skip = std::env::var("VELVET_SKIP_PLUGINS")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        if skip && std::env::var_os("VELVET_REQUIRE_PLUGINS").is_none() {
-            return false;
-        }
-        panic!("{} missing — run ./plugins/build.sh", src.display());
-    }
-    std::fs::copy(&src, dest_dir.join(format!("{name}.component.wasm"))).unwrap();
+    let group = if name == "anilist" { "dist" } else { "pack" };
+    let Some(src) = plugin_components::component(group, name) else {
+        return false;
+    };
+    std::fs::copy(src, dest_dir.join(format!("{name}.component.wasm"))).unwrap();
     true
 }
 
@@ -594,7 +584,12 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
 fn shared_anime_track_policy_fixture_validates_schema_and_goose_v2_veto_copy() {
     // Validate the shared fixture schema consumed by Kotlin `AnimeTrackPolicyTest` and verify
     // Goose v2's `veto_line` copy matches our typography & localization rules.
-    let raw = std::fs::read_to_string(repo_root().join("testdata/anime-track-policy.json")).unwrap();
+    let raw = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("testdata/anime-track-policy.json"),
+    )
+    .unwrap();
     let doc: Value = serde_json::from_str(&raw).unwrap();
     let cases = doc["cases"].as_array().unwrap();
     assert!(cases.len() >= 6, "fixture must include sub, dub, commentary, full+songs, and jp-only cases");

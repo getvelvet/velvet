@@ -1,7 +1,7 @@
 //! End-to-end Brain HTTP composition test spanning:
 //!   POST /api/v1/streams/resolve
-//!     -> real compiled MoonBit Wasm scraper (`torrentio`) via deterministic MockTransport
-//!     -> real compiled MoonBit Wasm debrid (`premiumize`) cache check
+//!     -> compiled MoonBit Wasm scraper via deterministic mock transport
+//!     -> compiled MoonBit Wasm debrid cache check
 //!     -> Goose C ranker (`velvet-ranker`) optical-SPDIF scoring + `auto_play` selection
 //!   POST /api/v1/streams/play
 //!     -> real compiled MoonBit Wasm debrid resolution -> playable CDN URL
@@ -9,7 +9,7 @@
 //! Fails by default when `plugins/dist/` has not been built; set `VELVET_SKIP_PLUGINS=1`
 //! to explicitly opt out locally.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
@@ -33,7 +33,9 @@ impl HttpTransport for StaticTransport {
         let path = req.url.path().to_owned();
         let query = req.url.query().unwrap_or_default().to_owned();
         Box::pin(async move {
-            let body = if host.contains("torrentio") && path.contains("/stream/movie/tt0133093") {
+            let body = if (host.contains("torrentio") || host == "streams.velvet.test")
+                && path.contains("/stream/movie/tt0133093")
+            {
                 json!({
                     "streams": [
                         {
@@ -87,41 +89,48 @@ impl HttpTransport for StaticTransport {
     }
 }
 
-fn require_plugin(name: &str) -> Option<PathBuf> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../plugins/dist")
-        .join(format!("{name}.component.wasm"));
-    if path.exists() {
-        return Some(path);
+#[path = "../../../testdata/plugin_components.rs"]
+mod plugin_components;
+use plugin_components::component;
+
+fn stage_playback_plugins(dir: &Path, pack: bool) -> bool {
+    let components = if pack {
+        [("pack", "torrentio"), ("pack", "premiumize")]
+    } else {
+        [
+            ("dist-test", "scraper-v1-fixture"),
+            ("dist-test", "debrid-v1-fixture"),
+        ]
+    };
+    for (group, name) in components {
+        let Some(path) = component(group, name) else {
+            return false;
+        };
+        std::fs::copy(path, dir.join(format!("{name}.component.wasm"))).unwrap();
     }
-    let skip = std::env::var("VELVET_SKIP_PLUGINS")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    if skip && std::env::var_os("VELVET_REQUIRE_PLUGINS").is_none() {
-        eprintln!("SKIP (VELVET_SKIP_PLUGINS=1): {} missing", path.display());
-        return None;
-    }
-    panic!(
-        "{} missing — run ./plugins/build.sh (or set VELVET_SKIP_PLUGINS=1)",
-        path.display()
-    );
+    true
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn resolve_ranks_optical_cached_winner_and_play_returns_debrid_url() {
-    let Some(torrentio) = require_plugin("torrentio") else {
-        return;
-    };
-    let Some(premiumize) = require_plugin("premiumize") else {
-        return;
-    };
+    resolve_ranks_optical_cached_winner_and_play_returns_debrid_url_with(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pack_resolve_ranks_optical_cached_winner_and_play_returns_debrid_url() {
+    resolve_ranks_optical_cached_winner_and_play_returns_debrid_url_with(true).await;
+}
+
+async fn resolve_ranks_optical_cached_winner_and_play_returns_debrid_url_with(pack: bool) {
 
     let root = std::env::temp_dir().join(format!("velvet-e2e-{}", uuid::Uuid::new_v4()));
     let plugins_dir = root.join("plugins");
     let data_dir = root.join("data");
     std::fs::create_dir_all(&plugins_dir).unwrap();
-    std::fs::copy(&torrentio, plugins_dir.join("torrentio.component.wasm")).unwrap();
-    std::fs::copy(&premiumize, plugins_dir.join("premiumize.component.wasm")).unwrap();
+    if !stage_playback_plugins(&plugins_dir, pack) {
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
 
     let config = BrainConfig {
         data_dir: data_dir.clone(),
@@ -257,7 +266,9 @@ impl HttpTransport for HydrationE2eTransport {
                     "images": { "logos": [] },
                     "content_ratings": { "results": [] }
                 })
-            } else if host.contains("torrentio") && path.contains("/stream/series/tt32624700:1:5") {
+            } else if (host.contains("torrentio") || host == "streams.velvet.test")
+                && path.contains("/stream/series/tt32624700:1:5")
+            {
                 json!({
                     "streams": [
                         {
@@ -292,13 +303,25 @@ impl HttpTransport for HydrationE2eTransport {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survives_warm_refresh() {
-    let Some(tmdb) = require_plugin("tmdb") else {
-        return;
-    };
-    let Some(torrentio) = require_plugin("torrentio") else {
-        return;
-    };
-    let Some(premiumize) = require_plugin("premiumize") else {
+    resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survives_warm_refresh_with(
+        false,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pack_resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survives_warm_refresh()
+ {
+    resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survives_warm_refresh_with(
+        true,
+    )
+    .await;
+}
+
+async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survives_warm_refresh_with(
+    pack: bool,
+) {
+    let Some(tmdb) = component("dist", "tmdb") else {
         return;
     };
 
@@ -307,8 +330,10 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
     let data_dir = root.join("data");
     std::fs::create_dir_all(&plugins_dir).unwrap();
     std::fs::copy(&tmdb, plugins_dir.join("tmdb.component.wasm")).unwrap();
-    std::fs::copy(&torrentio, plugins_dir.join("torrentio.component.wasm")).unwrap();
-    std::fs::copy(&premiumize, plugins_dir.join("premiumize.component.wasm")).unwrap();
+    if !stage_playback_plugins(&plugins_dir, pack) {
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
 
     let tmdb_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let return_imdb = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -636,17 +661,22 @@ impl HttpTransport for ClosedLoopTransport {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn closed_loop_play_probes_bytes_and_outcomes_feed_the_next_rank() {
-    let Some(torrentio) = require_plugin("torrentio") else {
-        return;
-    };
-    let Some(premiumize) = require_plugin("premiumize") else {
-        return;
-    };
+    closed_loop_play_probes_bytes_and_outcomes_feed_the_next_rank_with(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pack_closed_loop_play_probes_bytes_and_outcomes_feed_the_next_rank() {
+    closed_loop_play_probes_bytes_and_outcomes_feed_the_next_rank_with(true).await;
+}
+
+async fn closed_loop_play_probes_bytes_and_outcomes_feed_the_next_rank_with(pack: bool) {
     let root = std::env::temp_dir().join(format!("velvet-e2e-loop-{}", uuid::Uuid::new_v4()));
     let plugins_dir = root.join("plugins");
     std::fs::create_dir_all(&plugins_dir).unwrap();
-    std::fs::copy(&torrentio, plugins_dir.join("torrentio.component.wasm")).unwrap();
-    std::fs::copy(&premiumize, plugins_dir.join("premiumize.component.wasm")).unwrap();
+    if !stage_playback_plugins(&plugins_dir, pack) {
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
     let config = BrainConfig {
         data_dir: root.join("data"),
         plugins_dir,

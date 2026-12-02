@@ -12,7 +12,7 @@
 #   velvet-brain-x86_64-unknown-linux-gnu.tar.gz
 #   velvet-brain-aarch64-unknown-linux-gnu.tar.gz
 #   velvet-brain-aarch64-apple-darwin.tar.gz
-#   velvet-plugins.tar.gz          provider .component.wasm files on their own
+#   velvet-plugins.tar.gz          core catalog and metadata components
 #   velvet-tv.apk                  multi-ABI (armeabi-v7a + arm64-v8a) Android TV / Fire TV
 #   THIRD_PARTY_NOTICES.md         third-party attributions and licenses (also inside the APK)
 #   SHA256SUMS.txt                 checksums for every asset above
@@ -78,7 +78,7 @@ env:
   ZIG_SHA256: "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
   ANDROID_NDK_VERSION: "27.2.12479018"
   ANDROID_BUILD_TOOLS: "35.0.0"
-  SHIPPED_PLUGINS: "tmdb trakt anilist torrentio comet torz seadex nyaa premiumize realdebrid torbox"
+  SHIPPED_PLUGINS: "tmdb trakt anilist"
 
 jobs:
   meta:
@@ -829,6 +829,8 @@ jobs:
           - **macOS Apple silicon:** [velvet-brain-aarch64-apple-darwin.tar.gz]($dl/velvet-brain-aarch64-apple-darwin.tar.gz)
           - **Android TV / Fire TV:** [velvet-tv.apk]($dl/velvet-tv.apk) (armeabi-v7a + arm64-v8a). $apk_note
             On Fire TV, the Downloader app can fetch \`$repo/releases/latest/download/velvet-tv.apk\` directly.
+
+          Core packages ship TMDb, Trakt, and AniList. For scraper and debrid plugins, see the [companion provider pack]($repo/blob/$TAG/provider-pack/README.md).
 
           Each tarball holds \`velvet-brain\` (+ \`velvet\` symlink), \`plugins/*.component.wasm\`, \`velvet.example.toml\`, and its own \`SHA256SUMS.txt\`. Verify downloads with \`sha256sum -c --ignore-missing SHA256SUMS.txt\`. Velvet is licensed under AGPL-3.0-only, with the \`velvet-proto\` wire protocol and \`wit/\` plugin ABI under MIT ([License & brand]($repo/blob/$TAG/README.md#license--brand)). Third-party attributions and licenses are in [THIRD_PARTY_NOTICES.md]($dl/THIRD_PARTY_NOTICES.md) (also bundled inside \`velvet-tv.apk\` under \`assets/licenses/\`).
 

@@ -1378,6 +1378,10 @@ fn allowed_link(raw: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../../../testdata/plugin_components.rs"]
+mod plugin_components;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{Value, json};
@@ -2103,6 +2107,18 @@ mod tests {
 
     #[tokio::test]
     async fn premiumize_routes_verify_before_returning_urls_and_preserve_resume() {
+        pinned_playback_with("pack", "premiumize").await;
+    }
+
+    #[tokio::test]
+    async fn core_fixture_exact_playback_checks_pins_and_keeps_the_resume_binding() {
+        pinned_playback_with("dist-test", "debrid-v2-pin").await;
+    }
+
+    async fn pinned_playback_with(group: &str, name: &str) {
+        let Some(component) = super::plugin_components::component(group, name) else {
+            return;
+        };
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
         let hold = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -2133,10 +2149,9 @@ mod tests {
             }
         }
         let dir = tempfile::tempdir().unwrap();
-        let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/dist");
-        if !dist.join("premiumize.component.wasm").exists() && std::env::var_os("VELVET_SKIP_PLUGINS").is_some() {
-            return;
-        }
+        let dist = dir.path().join("plugins");
+        std::fs::create_dir(&dist).unwrap();
+        std::fs::copy(component, dist.join(format!("{name}.component.wasm"))).unwrap();
         let state = Arc::new(BrainState::new_with_plugin_transport(
             crate::config::BrainConfig { data_dir: dir.path().to_owned(), plugins_dir: dist, ..Default::default() },
             velvet_plugins::SecretConfig { premiumize_api_key: Some("fixture-premiumize-key".into()), ..Default::default() },

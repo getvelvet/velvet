@@ -46,3 +46,6 @@ docker-compose.yml
 # --- Release CI drops prebuilt binaries here; nothing else under dist/ -------
 dist/*
 !dist/docker/
+
+# Optional provider sources and outputs ship separately.
+provider-pack/

@@ -64,7 +64,8 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 | `crates/velvet-mcp` | Rust | Stdio MCP server exposing safe setup, diagnostics, and playback tools |
 | `crates/velvet-brain` | Rust (Axum) | Control plane on `:7420`, background warming, trailers, CLI, mDNS, `/ws/remote`, `/remote` |
 | `wit/` | WIT (MIT) | Provider plugin ABI (`velvet-provider.wit`, `velvet-provider-v2.wit`) |
-| `plugins/` | MoonBit → WIT | 11 provider plugins (`tmdb`, `trakt`, `anilist`, `torrentio`, `comet`, `torz`, `seadex`, `nyaa`, `premiumize`, `realdebrid`, `torbox`) + test fixtures under `fixtures/` |
+| `plugins/` | MoonBit → WIT | 3 core catalog/metadata plugins (`tmdb`, `trakt`, `anilist`) + test fixtures under `fixtures/` |
+| `provider-pack/` | MoonBit → WIT (MIT) | Staged companion pack of 8 scraper and debrid plugins (`torrentio`, `comet`, `torz`, `seadex`, `nyaa`, `premiumize`, `realdebrid`, `torbox`), excluded from core images/releases |
 | `client-tv/engine` | Zig + Clay + GLES 3.2 | TV cinema UI engine, build-time pre-baked LZ4 font atlas, shader binary cache, headless EGL simulator |
 | `client-tv/android` | Kotlin + Media3 | Zero-GMS Android TV / Fire TV shell, JNI bridge, zero-copy `SurfaceView`, Projection Glass subtitles |
 | `web-remote/` | Vanilla HTML/CSS/JS | Self-hosted zero-install companion PWA and `/remote#setup` wizard |

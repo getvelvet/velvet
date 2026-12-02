@@ -37,7 +37,7 @@ Release assets (stable names, so `releases/latest/download/<asset>` always works
 | `velvet-brain-x86_64-unknown-linux-gnu.tar.gz` | Linux x86_64 (glibc ≥ 2.36) |
 | `velvet-brain-aarch64-unknown-linux-gnu.tar.gz` | Linux arm64: Raspberry Pi 4/5, ARM servers (glibc ≥ 2.36) |
 | `velvet-brain-aarch64-apple-darwin.tar.gz` | macOS on Apple silicon |
-| `velvet-plugins.tar.gz` | The provider `.component.wasm` files on their own |
+| `velvet-plugins.tar.gz` | The three core catalog and metadata components on their own |
 | `velvet-tv.apk` | Android TV / Fire TV client, `armeabi-v7a` + `arm64-v8a` |
 | `SHA256SUMS.txt` | Checksums for every asset above |
 
@@ -130,9 +130,31 @@ custom Stremio addons, and connected devices. `--probe` makes live, rate-limit-f
 configured provider, and fetches each addon's manifest, so `status` becomes `ok`, `invalid`, or
 `unreachable` instead of `unchecked`. It never prints secret values or addon URLs.
 
-JSON is the [diagnostics report](#diagnostics-schema) plus `next_steps`: an ordered list of
-human-readable suggestions such as which slot to configure or which command to run next. Agents should
-surface `next_steps` rather than invent their own.
+JSON includes the [diagnostics report](#diagnostics-schema), `scraper_plugin_installed`,
+`debrid_plugin_installed`, `custom_addon_configured`, and `next_steps`. Surface the suggested
+commands when a provider or stream source is missing.
+
+### `plugin list` / `plugin install` / `plugin remove`
+
+The Brain ships TMDb, Trakt, and AniList. For Wasm stream scrapers or debrid providers, build the
+[companion pack](../provider-pack/README.md) or use a trusted copy of its archive.
+
+```text
+velvet-brain plugin list [--config PATH] [--json]
+velvet-brain plugin install SOURCE [--sha256 HEX] [--config PATH] [--json]
+velvet-brain plugin remove ID [--config PATH] [--json]
+```
+
+Pass `velvet-provider-pack.tar.gz` as `SOURCE` to install the entire pack in one command. Other
+sources include a local component, a local component directory, and a public HTTPS archive or component
+URL. The CLI verifies an optional SHA-256 before reading the archive, then validates every component before
+installing. JSON lists the affected files and reports `reloaded` when the local Brain refreshes its plugins.
+`plugin list --json` includes live metadata under `loaded` when diagnostics are reachable.
+
+Run the command as the Brain user. In Docker, run `docker compose exec velvet velvet plugin install SOURCE`
+with an HTTPS URL or a path inside the container. To keep installs across container replacement, use a
+persistent volume for the plugin directory or install into a persistent path configured via
+`VELVET_PLUGINS_DIR`. For stream discovery you can also [configure a custom Stremio addon](#addon-list--addon-add--addon-remove).
 
 ### `config get` / `config set`
 
@@ -425,7 +447,7 @@ Without a valid credential these return `401`. Every route except `/api/v1/setup
 | `/api/v1/setup/addons` | `GET` | → `SetupAddonsResponse { builtin_scrapers, max_addons, addons: AddonInfo[] }` |
 | `/api/v1/setup/addons` | `POST` | `SetupAddonUpdateRequest { id?, name?, url?, timeout_ms?, clear, validate, persist }` → `SetupAddonUpdateResponse { id, addon, removed, persisted, validated?, warning? }` |
 | `/api/v1/setup/addons/validate` | `POST` | `SetupAddonValidateRequest { id }` or `{ url }` → `SetupAddonValidateResponse { id?, valid, status, problem?, manifest_name?, sample_streams?, sample_torrents?, warning? }` |
-| `/api/v1/admin/reload` | `POST` | Reload `secrets.toml` from disk and hot-swap plugin credentials and custom addons without a restart |
+| `/api/v1/admin/reload` | `POST` | Refresh plugin credentials and custom addons from `secrets.toml`. Use `?plugins=1` to refresh components from the plugin directory. |
 | `/remote` | `GET` | Phone remote (embedded in the binary); `/remote#setup?token=…` is the secret-safe setup wizard |
 
 `/api/v1/setup/secrets` and `/api/v1/setup/validate` accept secret values. They exist for the

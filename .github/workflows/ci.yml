@@ -66,8 +66,11 @@ jobs:
           if [[ -f scripts/check-contracts.py ]]; then
             python3 scripts/check-contracts.py
           fi
-          bash -n plugins/build.sh scripts/build-all.sh scripts/deploy-linux.sh \
-                  scripts/sideload-tv.sh scripts/verify.sh scripts/check-hygiene.sh
+          for script in plugins/{build,build-component}.sh \
+                        scripts/{build-all,deploy-linux,sideload-tv,verify,check-hygiene}.sh \
+                        provider-pack/{build,build-component,package}.sh; do
+            bash -n "$script"
+          done
           node --check web-remote/app.js
           if [[ -f web-remote/app.test.mjs ]]; then
             node --test web-remote/app.test.mjs
@@ -86,17 +89,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ci-rust-${{ inputs.tier || 'tier1' }}
-      - name: Format & clippy
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-      - name: Tier 1 Rust tests (fast, plugin components skipped unless Tier 2)
-        if: (inputs.tier || 'tier1') == 'tier1'
-        env:
-          VELVET_SKIP_PLUGINS: "1"
-        run: cargo test --workspace --locked
-      - name: Build MoonBit plugins + strict Tier 2 Rust tests
-        if: (inputs.tier || 'tier1') == 'tier2'
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Install pinned MoonBit component toolchain
+        if: inputs.tier != 'perf'
         run: |
           set -euo pipefail
           fetch() {
@@ -120,14 +116,32 @@ jobs:
           export PATH="$bin:$moon_home/bin:$PATH"
           moon -C "$moon_home/lib/core" bundle --warn-list -a --all
           moon -C "$moon_home/lib/core" bundle --warn-list -a --target wasm-gc --quiet
+          printf '%s\n' "$bin" "$moon_home/bin" >> "$GITHUB_PATH"
+      - name: Build core components and run strict workspace tests
+        if: inputs.tier != 'perf'
+        env:
+          VELVET_REQUIRE_PLUGINS: "1"
+        run: |
           ./plugins/build.sh
           cargo test --workspace --locked
+      - name: Test the companion provider pack (Tier 2)
+        if: inputs.tier == 'tier2'
+        env:
+          VELVET_REQUIRE_PLUGINS: "1"
+          VELVET_REQUIRE_PROVIDER_PACK: "1"
+        run: |
+          ./provider-pack/build.sh
+          ./provider-pack/package.sh
+          cargo test -p velvet-plugins --locked
+          cargo test -p velvet-brain --tests --locked
       - name: Release performance benchmarks
         if: inputs.tier == 'perf'
         env:
           VELVET_SKIP_PLUGINS: "1"
           VELVET_PERF_GATES: "1"
         run: cargo test --release --workspace --locked -- --nocapture
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
 
   zig:
     name: Zig TV Engine (${{ inputs.tier || 'tier1' }})

@@ -7,6 +7,7 @@
 #   ./scripts/verify.sh --tier2   Full pre-merge verification (includes MoonBit
 #                                 plugin build + strict Wasm host tests, CLI/MCP,
 #                                 full Android Robolectric, Android ABI + nm -D)
+#   ./scripts/verify.sh --provider-pack  Build and test the companion providers
 #   ./scripts/verify.sh --perf    Release-mode performance benchmark assertions
 set -euo pipefail
 
@@ -44,12 +45,15 @@ TIER="${1:---tier1}"
 
 run_contracts_and_web() {
   echo "==> [contracts] Hygiene, shell syntax, web-remote JS, and cross-layer contracts"
-  bash -n "$ROOT/plugins/build.sh" \
-          "$ROOT/scripts/build-all.sh" \
-          "$ROOT/scripts/deploy-linux.sh" \
-          "$ROOT/scripts/sideload-tv.sh" \
-          "$ROOT/scripts/verify.sh" \
-          "$ROOT/scripts/check-hygiene.sh"
+  for script in plugins/{build,build-component}.sh \
+                scripts/{build-all,deploy-linux,sideload-tv,verify,check-hygiene}.sh; do
+    bash -n "$ROOT/$script"
+  done
+  if [[ -d "$ROOT/provider-pack" ]]; then
+    for script in build build-component package; do
+      bash -n "$ROOT/provider-pack/$script.sh"
+    done
+  fi
   bash "$ROOT/scripts/check-hygiene.sh"
   if [[ -f "$ROOT/scripts/check-contracts.py" ]]; then
     python3 "$ROOT/scripts/check-contracts.py" "$@"
@@ -112,11 +116,11 @@ run_tier2() {
   local t0
   t0="$(date +%s)"
 
-  echo "==> [plugins] Building MoonBit components + test fixtures"
+  echo "==> [plugins] Building core MoonBit components + test fixtures"
   (cd "$ROOT" && ./plugins/build.sh)
 
   echo "==> [rust] Full workspace tests (strict Wasm plugins + CLI + MCP)"
-  (cd "$ROOT" && unset VELVET_SKIP_PLUGINS && cargo test --workspace)
+  (cd "$ROOT" && VELVET_REQUIRE_PLUGINS=1 cargo test --workspace)
 
   run_zig_tests
 
@@ -133,6 +137,16 @@ run_tier2() {
   echo "==> Tier 2 passed in $(( $(date +%s) - t0 ))s"
 }
 
+run_provider_pack() (
+  cd "$ROOT"
+  ./plugins/build.sh
+  ./provider-pack/build.sh
+  ./provider-pack/package.sh
+  export VELVET_REQUIRE_PLUGINS=1 VELVET_REQUIRE_PROVIDER_PACK=1
+  cargo test -p velvet-plugins
+  cargo test -p velvet-brain --tests
+)
+
 run_perf() {
   echo "==> [perf] Release-mode latency gates"
   (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 VELVET_PERF_GATES=1 cargo test --release --workspace -- --nocapture)
@@ -141,12 +155,13 @@ run_perf() {
 case "$TIER" in
   --tier1) run_tier1 ;;
   --tier2) run_tier2 ;;
+  --provider-pack) run_provider_pack ;;
   --perf)  run_perf ;;
   -h|--help)
     sed -n '2,12p' "$0"
     ;;
   *)
-    echo "Unknown option: $TIER (expected --tier1, --tier2, or --perf)" >&2
+    echo "Unknown option: $TIER (expected --tier1, --tier2, --provider-pack, or --perf)" >&2
     exit 2
     ;;
 esac

@@ -11,19 +11,27 @@ There are two provider ABIs, and the brain loads both side by side:
 
 [`docs/WIT-V2-AND-LENSES.md`](WIT-V2-AND-LENSES.md) is the full design record.
 
-## Shipped Plugins (`plugins/`)
+## Core and companion plugins
 
-All seven production providers are written in **MoonBit** and share common helpers in [`plugins/common/`](../plugins/common/) (HTTP wrapper, forgiving JSON accessors, Stremio stream parsing, and episode-aware torrent file selection):
+Core Docker images and release tarballs ship three MoonBit components.
 
-| Plugin | WIT World | Responsibility |
-| :--- | :--- | :--- |
-| `tmdb` | `catalog-plugin` | Trending and popular movies, TV, and anime; `genre:` shelves; Movies → Studios (`studio:movie:<ids>`) and Series → Networks (`network:tv:<ids>`) shelves; search; artwork; `details:<movie\|tv>:<id>` enrichment (IMDb ID, runtime, certification, clearlogo, trailer key) |
+| Plugin | WIT world | Responsibility |
+| --- | --- | --- |
+| `tmdb` | `catalog-plugin` | Movies, TV, search, artwork, details, Studios and Networks shelves |
 | `trakt` | `catalog-plugin` | Trending and popular movies, shows, and anime |
-| `torrentio` | `scraper-plugin` | Torrentio Stremio addon (`torrentio.strem.fun`) |
-| `comet` | `scraper-plugin` | Comet Stremio addon in torrent-only mode |
-| `torz` | `scraper-plugin` | StremThru Torz Stremio addon (P2P store; compatible with MediaFusion format) |
-| `premiumize` | `debrid-plugin` @0.2.0 | Typed `/api/cache/check` answers (a definitive `unavailable` only from a well-formed answer), `/api/transfer/directdl` resolves with exact selection by in-torrent path |
-| `realdebrid` | `debrid-plugin` @0.2.0 | Typed cache states (never a durable miss), read-only `inspect` of your own torrents, account hashes, a verified single-link fast path from a torrent already in your account, then `addMagnet` → `selectFiles` → `unrestrict/link` |
+| `anilist` | `evidence-plugin` @0.2.0 | Anime catalog, airing schedules, relationships, and credits |
+
+The [companion provider pack](../provider-pack/README.md) contains Torrentio, Comet, Torz, SeaDex, and Nyaa for stream discovery, plus Real-Debrid, Premiumize, and TorBox for debrid playback.
+
+From a source checkout, build the pack with `./provider-pack/build.sh` and package it with `./provider-pack/package.sh`. Install the resulting archive on the Brain host:
+
+```sh
+velvet-brain plugin install provider-pack/dist/velvet-provider-pack.tar.gz
+```
+
+The CLI also accepts one component, a directory of components, or a public HTTPS component or archive URL. Use `--sha256 HEX` to verify a file or download against a trusted digest and `--config PATH` to match the service's configuration. `velvet-brain plugin list --json` reports installed files and live plugin metadata. `velvet-brain plugin remove <id>` removes one component by its filename stem. Installs and removals refresh a running local Brain through its admin token.
+
+You can use [custom Stremio addons](#custom-stremio-addons) as stream sources alongside any installed scraper plugins. A debrid-mode addon can also play through the account configured with the addon.
 
 ### Studios & Networks shelves
 
@@ -38,8 +46,12 @@ Movies and Series promote their third tab to **Studios** / **Networks** from TMD
 Test-only fixtures live under `plugins/fixtures/` and compile into `dist-test/` (never `dist/`):
 - `sandbox-probe` — exercises hostile URL/host/secret-exfiltration attempts against the policy layer.
 - `spin` — infinite-loop guest verifying epoch-based CPU preemption and timeouts.
-- `realdebrid-v1`, `premiumize-v1` — the frozen `@0.1.0` debrid builds, so the v1 suite keeps proving v1 components work.
+- `scraper-v1-fixture`, `debrid-v1-fixture`, and `debrid-v1-legacy` exercise the frozen ABI against mock responses.
+- `debrid-v2-fixture` covers typed cache, account references, multi-IP routing, and cancel-safe cleanup.
+- `debrid-v2-pin` exercises exact-file selection and pinned resume.
 - `evidence-v2`, `scraper-v2`, `debrid-v2-probe` — deterministic `@0.2.0` guests: cursor walks and `ETag`/`304`, v2 scrape keys and size scopes, and a hostile debrid guest that tries to mutate your account in read-only calls.
+
+Build core and fixtures with `./plugins/build.sh`. The provider-specific suites look under `provider-pack/dist/` or `VELVET_PROVIDER_PACK_DIR`. To require their artifacts, set `VELVET_REQUIRE_PROVIDER_PACK=1`. Frozen Real-Debrid and Premiumize v1 test builds live under the pack's `dist/v1/`.
 
 ## Capability & Secret Security Model
 
@@ -70,7 +82,7 @@ Everything above still holds for v2. On top of it:
 
 ## Custom Stremio addons
 
-Already run AIOStreams, a self-hosted Comet, MediaFusion, or your own Torrentio instance? Point Velvet at it. Velvet scrapes each configured addon next to the bundled scrapers and resolves what it finds through your own debrid account. Addons that serve subtitles show up in the subtitle picker too, and subtitle-only addons are fine.
+Already run AIOStreams, a self-hosted Comet, MediaFusion, or your own Torrentio instance? Point Velvet at it. Velvet scrapes each configured addon next to the installed scraper plugins and resolves what it finds through your own debrid account. Addons that serve subtitles show up in the subtitle picker too, and subtitle-only addons are fine.
 
 ### Why it isn't a Wasm plugin
 
@@ -78,7 +90,7 @@ AIOStreams, Comet, MediaFusion, and Torrentio put your debrid key and config blo
 
 - **The URL never enters plugin memory.** A guest would have to hold the URL to build its requests, breaking the "plugins never see secrets" rule above.
 - **No holes in the plugin URL policy.** LAN addons need plain http, private IPs, and custom ports, which `policy.rs` refuses for every plugin. The sandbox stays exactly as strict as it was.
-- **Same parsing as the bundled scrapers.** Stream parsing is a port of [`plugins/common/stremio.mbt`](../plugins/common/stremio.mbt), pinned by golden-fixture tests: `cargo test -p velvet-plugins --test plugin_host host_parser` checks the host parser against the committed MoonBit output in `tests/fixtures/stremio_golden.json`, and against the live MoonBit components once `./plugins/build.sh` has run.
+- **Same parsing as the installed scraper plugins.** Stream parsing is a port of [`plugins/common/v1/stremio.mbt`](../plugins/common/v1/stremio.mbt), pinned by golden-fixture tests: `cargo test -p velvet-plugins --test plugin_host host_parser` checks the host parser against the committed MoonBit output in `tests/fixtures/stremio_golden.json`, and against the live MoonBit components once `./provider-pack/build.sh` has run.
 
 ### Configure
 
@@ -103,10 +115,10 @@ url = "http://192.168.1.20:8000/<config>/manifest.json"
 allow_private_network = true   # host-only opt-in for LAN addons (see below)
 ```
 
-- **Ids** are 1–32 lowercase letters, digits, or dashes, starting with a letter or digit. They can't reuse a bundled or loaded plugin id (`torrentio`, `comet`, `torz`, …) or a credential slot (`realdebrid`, `tmdb`, …). The id is the provider name on stream candidates.
+- **Ids** are 1–32 lowercase letters, digits, or dashes, starting with a letter or digit. They can't reuse a reserved or loaded plugin id (`torrentio`, `comet`, `torz`, …) or a credential slot (`realdebrid`, `tmdb`, …). The id is the provider name on stream candidates.
 - **Up to 16 addons.** Extras are listed with a `problem` but not scraped.
 - **A broken entry stays contained.** An unknown key, wrong type, or bad URL shows up in `velvet-brain doctor` as that addon's `problem`, and that addon isn't scraped. The rest of `secrets.toml` loads normally, and saving any other credential writes the broken entry back untouched. Define each addon once, as a top-level `[addons.<id>]` table: if the same id also appears under `[secrets]`, Velvet refuses to rewrite `secrets.toml` (credential saves fail) until you fix it, rather than drop a copy.
-- **Only your addons:** set `[scrapers] builtin = false` in `velvet.toml` (or `VELVET_BUILTIN_SCRAPERS=false`, or `velvet-brain config set scrapers.builtin false`) and restart. The bundled Torrentio, Comet, and Torz scrapers stop running.
+- **Only your addons:** set `[scrapers] builtin = false` in `velvet.toml` (or `VELVET_BUILTIN_SCRAPERS=false`, or `velvet-brain config set scrapers.builtin false`) and restart. The installed Wasm scrapers stop running.
 
 Env values are visible in systemd unit files and `docker inspect`, so prefer `secrets.toml` for anything real.
 
@@ -134,7 +146,7 @@ Trailing slashes and `#fragments` are dropped. A `?query` string, a `user:passwo
 
 ### Behaviour
 
-- **P2P/torrent mode: Velvet's debrid resolves.** Streams with an info hash are resolved through Velvet's own debrid plugins, exactly like the bundled scrapers. The addon's own cached markers (`[RD+]`, `⚡`) describe its debrid account, not Velvet's, so for these streams they're ignored and Velvet's cache check decides.
+- **P2P/torrent mode: Velvet's debrid resolves.** Streams with an info hash are resolved through Velvet's own debrid plugins, exactly like the installed scraper plugins. The addon's own cached markers (`[RD+]`, `⚡`) describe its debrid account, not Velvet's, so for these streams they're ignored and Velvet's cache check decides.
 - **Debrid mode: the brain plays the addon's link.** A debrid-mode addon returns playback links instead of hashes, and those links embed its debrid key. Velvet keeps each link in a brain-side ticket store and gives clients a candidate with an opaque id (`<addon>:play:<ticket>`), no hash, and no URL. When you press play, `/api/v1/streams/play` makes the brain request the link under the addon's network rules (same-origin hops only), take the first cross-origin redirect, the debrid file URL, and hand only that to the TV. Nothing at that URL is fetched by the brain. Here the addon's cached markers are meaningful (it's the account that plays them), so they count toward auto-play.
   - Refused rather than leaked: a link that serves the video itself (the addon's own stream proxy — after the first such refusal that addon's debrid links are skipped until its URL changes), a redirect back to the addon's own host, a target that isn't public `https` (the TV only plays public URLs besides the brain), and a target that still carries the addon's config: any key-like token of the addon URL, compared percent-decoded and case-insensitively with the target's path, query and fragment, or a credential-named query parameter (`token`, `apikey`, `api_password`, …). Addons that encrypt their config (AIOStreams, MediaFusion) never show a plaintext key in their own URL, so for them only the parameter rule applies.
   - A LAN addon's private-network opt-in covers only links on its own host and port; any other link it returns (an aggregator passing through an upstream addon's link) is held to the public rules.
@@ -146,7 +158,7 @@ Trailing slashes and `#fragments` are dropped. A `?query` string, a `user:passwo
   3. `tmdb:<id>:season:episode` (`series`) or `tmdb:<id>` (`movie`).
 
   So an anime-only addon that takes `kitsu` ids works for titles that have no IMDb id at all, and an addon whose manifest only offers `subtitles` is never scraped for streams. Titles with no id an addon accepts skip that addon (`no id this addon accepts` in the log). See [Manifests](#manifests-and-ids) for the matching rules.
-- **Parallel, each on its own clock.** Addons run alongside the bundled scrapers. Each addon has its own timeout (`timeout_ms`, default 5000, range 500–15000). A late or failing addon is dropped and logged without touching the rest, but a resolve waits for the slowest source, up to its timeout. Keep `timeout_ms` as low as your addon allows.
+- **Parallel, each on its own clock.** Addons run alongside the installed scraper plugins. Each addon has its own timeout (`timeout_ms`, default 5000, range 500–15000). A late or failing addon is dropped and logged without touching the rest, but a resolve waits for the slowest source, up to its timeout. Keep `timeout_ms` as low as your addon allows.
 - **Duplicates merge.** The same info hash and file from two sources becomes one candidate.
 
 ### Manifests and ids
@@ -173,14 +185,18 @@ Trailing slashes and `#fragments` are dropped. A `?query` string, a `user:passwo
 ## Building & Writing Plugins
 
 ```bash
-# Build all 7 production plugins + test fixtures (outputs plugins/dist/*.component.wasm)
+# Build core components and test fixtures
 ./plugins/build.sh
 
 # Build a single plugin
 ./plugins/build.sh tmdb
 
-# Run host + sandbox security tests
-cargo test -p velvet-plugins
+# Run host and sandbox tests with core components
+VELVET_REQUIRE_PLUGINS=1 cargo test -p velvet-plugins
+
+# Exercise the provider-specific implementations too
+./provider-pack/build.sh
+VELVET_REQUIRE_PROVIDER_PACK=1 cargo test -p velvet-plugins
 ```
 
 For toolchain prerequisites (`moon`, `wit-bindgen`, `wasm-tools`), build pipeline internals, and step-by-step authoring notes, see [`plugins/README.md`](../plugins/README.md). Because the interface is standard WIT ([`wit/velvet-provider.wit`](../wit/velvet-provider.wit)), third-party providers can also be compiled from Rust, Go, or JS without recompiling `velvet-brain`.

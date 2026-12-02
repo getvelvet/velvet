@@ -189,6 +189,19 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
   return { api: exported, storage, elementById, replacedUrls, sandbox, documentDispatch, get socket() { return socket; }, focused: () => documentObj.activeElement };
 }
 
+test("setup offers the provider pack when either plugin role is missing", () => {
+  const { api } = loadRemoteHelpers();
+  assert.equal(api.needsProviderPack(null), false);
+  assert.equal(api.needsProviderPack({ slots: [] }), false);
+  assert.equal(api.needsProviderPack({ scraper_plugin_installed: true, debrid_plugin_installed: true }), false);
+  assert.equal(api.needsProviderPack({ scraper_plugin_installed: true, debrid_plugin_installed: false }), true);
+  assert.equal(api.needsProviderPack({ scraper_plugin_installed: false, debrid_plugin_installed: true }), true);
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  const hint = html.match(/<p[^>]+id="setup-provider-pack"[^>]*hidden[^>]*>([\s\S]*?)<\/p>/)?.[1];
+  assert.match(hint, /velvet-brain plugin install &lt;pack\.tar\.gz&gt;/);
+  assert.match(hint, /custom Stremio addon under Stream Sources/);
+});
+
 test("parseLocationIntent extracts fragment setup tokens and scrubs legacy query tokens", () => {
   const { api } = loadRemoteHelpers();
 

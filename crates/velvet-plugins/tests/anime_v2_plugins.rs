@@ -4,7 +4,7 @@
 //! PocketBase projection, Nyaa RSS parsing + DTD refusal, and canonical-hash
 //! curation fusion with anti-spoofing.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -18,26 +18,9 @@ use velvet_plugins::{
 use velvet_proto::lenses::{CreditRole, EvidenceIds, RelationKind};
 use velvet_proto::{EntityKind, ExternalIds, MediaKind, WorkDomain, WorkStatus};
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-fn component(dir: &str, name: &str) -> Option<PathBuf> {
-    let root = std::env::var_os("VELVET_PLUGIN_FIXTURES")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root().join("plugins"));
-    let path = root.join(dir).join(format!("{name}.component.wasm"));
-    if path.exists() {
-        return Some(path);
-    }
-    let skip = std::env::var("VELVET_SKIP_PLUGINS")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    if skip && std::env::var_os("VELVET_REQUIRE_PLUGINS").is_none() {
-        return None;
-    }
-    panic!("{} missing — run ./plugins/build.sh", path.display());
-}
+#[path = "../../../testdata/plugin_components.rs"]
+mod plugin_components;
+use plugin_components::component;
 
 struct Staged(PathBuf);
 
@@ -364,7 +347,9 @@ async fn anilist_v2_evidence_plugin_parses_lenses_lookup_relations_credits_and_4
 
 #[tokio::test]
 async fn seadex_and_nyaa_v2_scrapers_fuse_curation_and_block_private_hashes() {
-    let Some(staged) = stage(&[("dist", "seadex"), ("dist", "nyaa")]) else { return };
+    let Some(staged) = stage(&[("pack", "seadex"), ("pack", "nyaa")]) else {
+        return;
+    };
     let shared_hash = "0123456789abcdef0123456789abcdef01234567";
     let nyaa_only_hash = "fedcba9876543210fedcba9876543210fedcba98";
 
@@ -477,8 +462,12 @@ async fn seadex_and_nyaa_v2_scrapers_fuse_curation_and_block_private_hashes() {
 
 #[tokio::test]
 async fn seadex_curation_spoof_by_renamed_component_and_nyaa_wrong_episode_are_blocked() {
-    let Some(seadex_wasm) = component("dist", "seadex") else { return };
-    let Some(nyaa_wasm) = component("dist", "nyaa") else { return };
+    let Some(seadex_wasm) = component("pack", "seadex") else {
+        return;
+    };
+    let Some(nyaa_wasm) = component("pack", "nyaa") else {
+        return;
+    };
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

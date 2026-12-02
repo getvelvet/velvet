@@ -14,6 +14,9 @@ use velvet_brain::{BrainState, config::BrainConfig};
 use velvet_plugins::{HttpTransport, OutboundRequest, OutboundResponse, SecretConfig};
 use velvet_proto::{EntityKind, WorkDomain, WorkRecord};
 
+#[path = "../../../testdata/plugin_components.rs"]
+mod plugin_components;
+
 const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const KEY: &str = "torbox-test-api-key";
 const TORBOX_URL: &str = "https://torbox-cdn.example/episode.mkv";
@@ -233,20 +236,11 @@ async fn brain(
     providers: &Arc<Providers>,
     components: &[(&str, &str)],
 ) -> Option<Arc<BrainState>> {
-    let dist = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
     let plugins_dir = dir.join("plugins");
     std::fs::create_dir(&plugins_dir).unwrap();
-    for (subdir, plugin) in components {
-        let name = format!("{plugin}.component.wasm");
-        let file = dist.join(subdir).join(&name);
-        if !file.exists()
-            && std::env::var("VELVET_SKIP_PLUGINS").as_deref() == Ok("1")
-            && std::env::var_os("VELVET_REQUIRE_PLUGINS").is_none()
-        {
-            return None;
-        }
-        std::fs::copy(&file, plugins_dir.join(name))
-            .unwrap_or_else(|e| panic!("build {} first: {e}", file.display()));
+    for (group, plugin) in components {
+        let file = plugin_components::component(group, plugin)?;
+        std::fs::copy(file, plugins_dir.join(format!("{plugin}.component.wasm"))).unwrap();
     }
     let secrets = SecretConfig {
         realdebrid_api_key: components
@@ -259,7 +253,7 @@ async fn brain(
             .then_some("premiumize-test-key".into()),
         extra_slots: components
             .iter()
-            .filter(|(_, plugin)| *plugin == "torbox")
+            .filter(|(_, plugin)| matches!(*plugin, "torbox" | "debrid-v2-fixture"))
             .map(|_| ("torbox".into(), KEY.into()))
             .collect(),
         ..Default::default()
@@ -290,13 +284,31 @@ async fn serve(state: Arc<BrainState>) -> (String, tokio::task::JoinHandle<()>) 
 
 #[tokio::test]
 async fn auto_play_fails_over_from_rd_503_and_remote_play_respects_an_active_lan_stream() {
+    auto_play_fails_over_from_rd_503_and_remote_play_respects_an_active_lan_stream_with((
+        "pack", "torbox",
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn fixture_auto_play_fails_over_and_respects_route_classes() {
+    auto_play_fails_over_from_rd_503_and_remote_play_respects_an_active_lan_stream_with((
+        "dist-test",
+        "debrid-v2-fixture",
+    ))
+    .await;
+}
+
+async fn auto_play_fails_over_from_rd_503_and_remote_play_respects_an_active_lan_stream_with(
+    multi_ip: (&str, &str),
+) {
     let dir = tempfile::tempdir().unwrap();
     let providers = Arc::new(Providers::default());
     providers.rd_down.store(true, Ordering::Relaxed);
     let Some(state) = brain(
         dir.path(),
         &providers,
-        &[("dist-test", "debrid-v2-probe"), ("dist", "torbox")],
+        &[("dist-test", "debrid-v2-probe"), multi_ip],
     )
     .await
     else {
@@ -473,7 +485,7 @@ async fn indexed_two_video_trilogy_fails_over_to_the_provider_that_can_read_the_
     let Some(state) = brain(
         dir.path(),
         &providers,
-        &[("dist", "torbox"), ("dist", "realdebrid")],
+        &[("pack", "torbox"), ("pack", "realdebrid")],
     )
     .await
     else {
@@ -503,13 +515,32 @@ async fn indexed_two_video_trilogy_fails_over_to_the_provider_that_can_read_the_
 
 #[tokio::test]
 async fn a_cancelled_torbox_create_cleans_the_record_returned_after_cancellation() {
+    a_cancelled_torbox_create_cleans_the_record_returned_after_cancellation_with((
+        "pack", "torbox",
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn fixture_cancelled_create_settles_before_the_next_resolve() {
+    a_cancelled_torbox_create_cleans_the_record_returned_after_cancellation_with((
+        "dist-test",
+        "debrid-v2-fixture",
+    ))
+    .await;
+}
+
+async fn a_cancelled_torbox_create_cleans_the_record_returned_after_cancellation_with(
+    multi_ip: (&str, &str),
+) {
     let dir = tempfile::tempdir().unwrap();
     let providers = Arc::new(Providers::default());
     providers.account_empty.store(true, Ordering::Relaxed);
     providers.hold_create.store(true, Ordering::Relaxed);
-    let Some(state) = brain(dir.path(), &providers, &[("dist", "torbox")]).await else {
+    let Some(state) = brain(dir.path(), &providers, &[multi_ip]).await else {
         return;
     };
+    let state_after_cancel = state.clone();
     let resolve = tokio::spawn(async move {
         state
             .plugins
@@ -524,6 +555,28 @@ async fn a_cancelled_torbox_create_cleans_the_record_returned_after_cancellation
     .unwrap();
     resolve.abort();
     assert!(resolve.await.unwrap_err().is_cancelled());
+    state_after_cancel
+        .plugins
+        .reload_components(&dir.path().join("plugins"))
+        .await
+        .unwrap();
+    let mut next = tokio::spawn(async move {
+        state_after_cancel
+            .plugins
+            .resolve_debrid_on("torbox", HASH, &velvet_plugins::FileSelector::Best(None))
+            .await
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut next)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        *providers.requests.lock().unwrap(),
+        ["/v1/api/torrents/mylist", "/v1/api/torrents/createtorrent"]
+    );
+    providers.account_empty.store(false, Ordering::Relaxed);
+    providers.hold_create.store(false, Ordering::Relaxed);
     providers.complete_create.notify_one();
     tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -531,24 +584,46 @@ async fn a_cancelled_torbox_create_cleans_the_record_returned_after_cancellation
     )
     .await
     .unwrap();
+    let next = tokio::time::timeout(std::time::Duration::from_secs(5), next)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.result.unwrap().direct_url, TORBOX_URL);
     assert_eq!(
-        providers.take_requests(),
+        &providers.take_requests()[..4],
         [
             "/v1/api/torrents/mylist",
             "/v1/api/torrents/createtorrent",
             "/v1/api/torrents/controltorrent",
+            "/v1/api/torrents/mylist",
         ]
     );
 }
 
 #[tokio::test]
 async fn torbox_retries_cleanup_then_the_host_cleans_any_record_still_tracked() {
+    torbox_retries_cleanup_then_the_host_cleans_any_record_still_tracked_with(("pack", "torbox"))
+        .await;
+}
+
+#[tokio::test]
+async fn fixture_host_cleans_the_record_after_guest_retries() {
+    torbox_retries_cleanup_then_the_host_cleans_any_record_still_tracked_with((
+        "dist-test",
+        "debrid-v2-fixture",
+    ))
+    .await;
+}
+
+async fn torbox_retries_cleanup_then_the_host_cleans_any_record_still_tracked_with(
+    multi_ip: (&str, &str),
+) {
     let dir = tempfile::tempdir().unwrap();
     let providers = Arc::new(Providers::default());
     providers.account_empty.store(true, Ordering::Relaxed);
     providers.placeholder_link.store(true, Ordering::Relaxed);
     providers.cleanup_failures.store(2, Ordering::Relaxed);
-    let Some(state) = brain(dir.path(), &providers, &[("dist", "torbox")]).await else {
+    let Some(state) = brain(dir.path(), &providers, &[multi_ip]).await else {
         return;
     };
     let failed = state
@@ -584,7 +659,7 @@ async fn torbox_creates_cache_only_and_rejects_hash_drift_and_credential_echoes(
     let dir = tempfile::tempdir().unwrap();
     let providers = Arc::new(Providers::default());
     providers.account_empty.store(true, Ordering::Relaxed);
-    let Some(state) = brain(dir.path(), &providers, &[("dist", "torbox")]).await else {
+    let Some(state) = brain(dir.path(), &providers, &[("pack", "torbox")]).await else {
         return;
     };
     let selector = velvet_plugins::FileSelector::Best(None);
@@ -666,10 +741,70 @@ async fn torbox_creates_cache_only_and_rejects_hash_drift_and_credential_echoes(
 }
 
 #[tokio::test]
+async fn core_v2_fixture_retains_typed_cache_inventory_and_account_references() {
+    use velvet_plugins::{CacheAnswer, FileSelector};
+
+    let dir = tempfile::tempdir().unwrap();
+    let providers = Arc::new(Providers::default());
+    let Some(state) = brain(
+        dir.path(),
+        &providers,
+        &[("dist-test", "debrid-v2-fixture")],
+    )
+    .await
+    else {
+        return;
+    };
+    let (inventory, meter) = state.plugins.inspect_debrid("torbox", HASH).await;
+    let inventory = inventory.unwrap();
+    assert_eq!(inventory.cache, CacheAnswer::Ready);
+    assert!(inventory.complete);
+    assert_eq!(inventory.files[0].file_path, "Pack/E01.mkv");
+    assert_eq!(inventory.files[0].provider_file_id.as_deref(), Some("29"));
+    assert_eq!(meter.requests, 1);
+
+    let check = state
+        .plugins
+        .check_debrid_cache_by_provider(&[HASH.into(), "b".repeat(40)])
+        .await;
+    assert_eq!(
+        check.outcomes[0].1.as_ref().unwrap(),
+        &[CacheAnswer::Ready, CacheAnswer::Unavailable]
+    );
+    let page = state
+        .plugins
+        .debrid_account_hashes("torbox", None, None)
+        .await
+        .result
+        .unwrap();
+    assert_eq!(page.hashes[0].account_ref.as_deref(), Some("42"));
+
+    let selector = FileSelector::Best(None);
+    let resolved = state
+        .plugins
+        .resolve_existing_debrid_on("torbox", HASH, &selector)
+        .await
+        .result
+        .unwrap();
+    assert!(resolved.account_scoped);
+    assert_eq!(resolved.direct_url, TORBOX_URL);
+    assert_eq!(
+        providers.take_requests(),
+        [
+            "/v1/api/torrents/checkcached",
+            "/v1/api/torrents/checkcached",
+            "/v1/api/torrents/mylist",
+            "/v1/api/torrents/mylist",
+            "/v1/api/torrents/requestdl",
+        ]
+    );
+}
+
+#[tokio::test]
 async fn torbox_readds_a_stale_account_ref_but_never_plays_a_pending_row() {
     let dir = tempfile::tempdir().unwrap();
     let providers = Arc::new(Providers::default());
-    let Some(state) = brain(dir.path(), &providers, &[("dist", "torbox")]).await else {
+    let Some(state) = brain(dir.path(), &providers, &[("pack", "torbox")]).await else {
         return;
     };
     assert!(
@@ -717,7 +852,7 @@ async fn stock_providers_resolve_pins_by_full_path_and_size() {
     for provider in ["realdebrid", "premiumize", "torbox"] {
         let dir = tempfile::tempdir().unwrap();
         let providers = Arc::new(Providers::default());
-        let Some(state) = brain(dir.path(), &providers, &[("dist", provider)]).await else {
+        let Some(state) = brain(dir.path(), &providers, &[("pack", provider)]).await else {
             return;
         };
         let work = state

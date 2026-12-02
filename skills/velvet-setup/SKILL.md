@@ -201,6 +201,22 @@ Read these fields (full schema in the reference):
 plugin-backed debrid slot (`realdebrid` or `premiumize`, or another debrid plugin installed in
 `brain.plugins_dir`) with `status: "ok"`. Ask the user which debrid service they pay for; don't assume.
 
+### Install playback plugins or add a stream source
+
+Core release builds include TMDb, Trakt, and AniList. Check `scraper_plugin_installed` and
+`debrid_plugin_installed` in doctor before setting up playback. Use an archive the user already
+trusts, or build and package it with `./provider-pack/build.sh` and `./provider-pack/package.sh`
+from the Velvet source checkout. Run on the Brain host using the service's config:
+
+```sh
+velvet-brain plugin install velvet-provider-pack.tar.gz --json
+```
+
+Use the command prefix and config path for the chosen install. `plugin list --json` shows files and
+loaded roles. If the Brain is stopped, it loads the new components on the next start. For custom
+Stremio streams, open the setup sheet and use **Stream Sources**. Debrid-mode addons can play through
+the account configured in that addon.
+
 ### OAuth device code: Real-Debrid, Trakt
 
 For non-blocking agent shells, start the session with `--no-wait` and poll after the user approves (or use

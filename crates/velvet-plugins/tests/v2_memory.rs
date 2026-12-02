@@ -10,7 +10,7 @@
 //!   stays bounded (guest linear memory is bounded by the store's own limit).
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -51,18 +51,9 @@ const MIB: f64 = 1024.0 * 1024.0;
 const HASH_A: &str = "61065ea115b7cc3e8db9fb5ab1f6f327f08bd1c9";
 const HASH_B: &str = "03dd34fea0ff15a451c1723062a901aa3a0ad458";
 
-fn component(dir: &str, name: &str) -> Option<PathBuf> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins").join(dir).join(format!("{name}.component.wasm"));
-    if path.exists() {
-        return Some(path);
-    }
-    let skip = std::env::var("VELVET_SKIP_PLUGINS").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    if skip && std::env::var_os("VELVET_REQUIRE_PLUGINS").is_none() {
-        eprintln!("SKIP (VELVET_SKIP_PLUGINS=1): {} missing", path.display());
-        return None;
-    }
-    panic!("{} missing — run ./plugins/build.sh", path.display());
-}
+#[path = "../../../testdata/plugin_components.rs"]
+mod plugin_components;
+use plugin_components::component;
 
 fn stage(name: &str, plugins: &[(&str, &str)]) -> Option<PathBuf> {
     let dir = std::env::temp_dir().join(format!("velvet-v2-memory-{name}-{}", std::process::id()));
@@ -143,7 +134,9 @@ async fn round(host: &PluginHost) {
 #[tokio::test(flavor = "multi_thread")]
 async fn repeated_v2_debrid_calls_retain_no_heap() {
     let _serial = SERIAL.lock().await;
-    let Some(dir) = stage("retained", &[("dist", "realdebrid")]) else { return };
+    let Some(dir) = stage("retained", &[("pack", "realdebrid")]) else {
+        return;
+    };
     let mock = Mock(Arc::default());
     let host = PluginHost::load_from_dir_with_transport(&dir, secrets(), Arc::new(mock)).await.unwrap();
     // Warm up: lazily initialized runtime state, pools, caches.

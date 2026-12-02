@@ -301,7 +301,11 @@ fn live_diagnostics() -> Value {
         "version": "test", "brain_name": "Test brain", "uptime_secs": 42,
         "lan_url": "http://example.test:7420", "tailscale_url": null, "require_auth": false,
         "needs_setup": false, "ranker": "goose-c",
-        "plugins": [{"id": "tmdb", "name": "TMDb", "version": "1", "roles": ["catalog"]}],
+        "plugins": [
+            {"id": "tmdb", "name": "TMDb", "version": "1", "roles": ["catalog"]},
+            {"id": "scraper", "name": "Scraper", "version": "1", "roles": ["scraper"]},
+            {"id": "realdebrid", "name": "Real-Debrid", "version": "1", "roles": ["debrid"]},
+        ],
         "slots": [
             {"slot": "tmdb", "label": "TMDb", "role": "catalog", "configured": true, "status": "ok"},
             {"slot": "realdebrid", "label": "Real-Debrid", "role": "debrid", "configured": true, "status": "ok"},
@@ -331,6 +335,8 @@ async fn doctor_merges_live_probe_and_file_permissions() {
     assert_eq!(report["secrets_permissions_ok"], true);
     assert_eq!(report["brain_name"], "Test brain");
     assert_eq!(report["uptime_secs"], 42);
+    assert_eq!(report["scraper_plugin_installed"], true);
+    assert_eq!(report["debrid_plugin_installed"], true);
     assert_eq!(report["next_steps"], json!([]));
     #[cfg(unix)]
     {
@@ -385,6 +391,13 @@ async fn doctor_offline_uses_config_and_never_echoes_credentials() {
             .contains("velvet-brain serve")
     );
     assert!(report["next_steps"].to_string().contains("auth realdebrid"));
+    assert_eq!(report["scraper_plugin_installed"], false);
+    assert_eq!(report["debrid_plugin_installed"], false);
+    assert!(
+        report["next_steps"]
+            .to_string()
+            .contains("velvet-brain plugin install")
+    );
     assert!(!String::from_utf8_lossy(&offline.stdout).contains("test-key-keep"));
     assert!(!String::from_utf8_lossy(&offline.stderr).contains("test-key-keep"));
 }
@@ -914,4 +927,226 @@ async fn mcp_subcommand_roundtrips_against_live_brain() {
         .unwrap();
     assert!(status.success());
     server.abort();
+}
+
+#[path = "../../../testdata/plugin_components.rs"]
+mod plugin_components;
+
+fn plugin_archive(entries: &[(&str, tar::EntryType, &[u8])]) -> Vec<u8> {
+    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut archive = tar::Builder::new(encoder);
+    for (name, kind, bytes) in entries {
+        let mut header = tar::Header::new_ustar();
+        header.set_mode(0o644);
+        header.set_size(bytes.len() as u64);
+        header.set_entry_type(*kind);
+        if kind.is_symlink() || kind.is_hard_link() {
+            header.set_link_name("other.component.wasm").unwrap();
+        }
+        // Write intentionally malformed names verbatim, bypassing the writer's
+        // own path sanitization so the installer's checks are exercised.
+        header.as_mut_bytes()[..name.len()].copy_from_slice(name.as_bytes());
+        header.set_cksum();
+        archive.append(&header, *bytes).unwrap();
+    }
+    archive.into_inner().unwrap().finish().unwrap()
+}
+
+#[tokio::test]
+async fn plugin_install_rejects_unsafe_inputs_before_publishing_components() {
+    let dir = Scratch::new();
+    let path = dir.path("source.tar.gz");
+    let wasm_magic_only = b"\0asm";
+    let cases = [
+        ("../escape.component.wasm", tar::EntryType::Regular),
+        ("/escape.component.wasm", tar::EntryType::Regular),
+        ("drive:\\escape.component.wasm", tar::EntryType::Regular),
+        ("alias.component.wasm", tar::EntryType::Symlink),
+        ("alias.component.wasm", tar::EntryType::Link),
+        ("device.component.wasm", tar::EntryType::Char),
+        ("Upper.component.wasm", tar::EntryType::Regular),
+    ];
+    for (name, kind) in cases {
+        let bytes = plugin_archive(&[(name, kind, &[])]);
+        fs::write(&path, bytes).unwrap();
+        let receipt = parsed(
+            &dir.run(&["plugin", "install", "source.tar.gz", "--json"])
+                .await,
+            1,
+        );
+        assert_eq!(receipt["code"], "command_failed", "{name}");
+        assert!(!dir.path("plugins/dist").exists(), "{name}");
+    }
+
+    fs::write(
+        &path,
+        plugin_archive(&[(
+            "broken.component.wasm",
+            tar::EntryType::Regular,
+            wasm_magic_only,
+        )]),
+    )
+    .unwrap();
+    let checksum = "0".repeat(64);
+    let wrong_hash = dir
+        .run(&[
+            "plugin",
+            "install",
+            "source.tar.gz",
+            "--sha256",
+            &checksum,
+            "--json",
+        ])
+        .await;
+    assert!(
+        parsed(&wrong_hash, 1)
+            .to_string()
+            .contains("SHA-256 mismatch")
+    );
+    assert!(!dir.path("plugins/dist").exists());
+    let invalid_wasm = dir
+        .run(&["plugin", "install", "source.tar.gz", "--json"])
+        .await;
+    assert!(
+        parsed(&invalid_wasm, 1)
+            .to_string()
+            .contains("not a loadable Velvet component")
+    );
+    assert!(!dir.path("plugins/dist/broken.component.wasm").exists());
+
+    for url in [
+        "http://example.org/plugin.component.wasm",
+        "https://127.0.0.1/plugin.component.wasm",
+        "https://[::ffff:192.168.1.1]/plugin.component.wasm",
+        "https://private.local/plugin.component.wasm",
+    ] {
+        let result = dir.run(&["plugin", "install", url, "--json"]).await;
+        assert!(
+            parsed(&result, 1).to_string().contains("public HTTPS URL"),
+            "{url}"
+        );
+    }
+    let output = dir.run(&["plugin", "remove", "../escape", "--json"]).await;
+    assert_eq!(parsed(&output, 2)["code"], "usage_error");
+}
+
+#[tokio::test]
+async fn plugin_commands_reload_the_live_brain_and_keep_unrelated_files() {
+    use sha2::{Digest, Sha256};
+    use velvet_brain::{BrainState, config::BrainConfig};
+    use velvet_plugins::SecretConfig;
+
+    let Some(tmdb) = plugin_components::component("dist", "tmdb") else {
+        return;
+    };
+    let Some(scraper) = plugin_components::component("dist-test", "scraper-v1-fixture") else {
+        return;
+    };
+    let Some(trakt) = plugin_components::component("dist", "trakt") else {
+        return;
+    };
+
+    let dir = Scratch::new();
+    let plugin_dir = dir.path("plugins/dist");
+    fs::create_dir_all(&plugin_dir).unwrap();
+    fs::copy(tmdb, plugin_dir.join("tmdb.component.wasm")).unwrap();
+    let unrelated = plugin_dir.join("notes.txt");
+    fs::write(&unrelated, b"keep this").unwrap();
+    let secret_path = dir.path("secrets.toml");
+    let secrets = b"# keep as written\n";
+    fs::write(&secret_path, secrets).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    fs::write(
+        dir.path("velvet.toml"),
+        format!("[brain]\nbind_addr = \"{addr}\"\n"),
+    )
+    .unwrap();
+    let state = Arc::new(
+        BrainState::new(
+            BrainConfig {
+                data_dir: dir.path("data"),
+                secrets_path: secret_path.clone(),
+                plugins_dir: plugin_dir.clone(),
+                require_auth: true,
+                ..BrainConfig::default()
+            },
+            SecretConfig::default(),
+        )
+        .await
+        .unwrap(),
+    );
+    let generation = state.plugins.credential_generation();
+    let app = velvet_brain::http::create_router(state.clone())
+        .into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let scrape_wasm = fs::read(scraper).unwrap();
+    let pack = plugin_archive(&[
+        (
+            "nested/scraper-v1-fixture.component.wasm",
+            tar::EntryType::Regular,
+            &scrape_wasm,
+        ),
+        (
+            "README.txt",
+            tar::EntryType::Regular,
+            b"safe non-component file",
+        ),
+    ]);
+    fs::write(dir.path("pack.tgz"), &pack).unwrap();
+    let hash = hex::encode(Sha256::digest(&pack));
+    let install = dir
+        .run(&["plugin", "install", "pack.tgz", "--sha256", &hash, "--json"])
+        .await;
+    let install = parsed(&install, 0);
+    assert_eq!(
+        install["installed"],
+        json!(["scraper-v1-fixture.component.wasm"])
+    );
+    assert_eq!(install["reloaded"], true);
+    assert_eq!(state.plugins.credential_generation(), generation);
+    assert_eq!(state.plugins.builtin_scraper_count(), 1);
+    assert!(!plugin_dir.join("README.txt").exists());
+
+    fs::create_dir(dir.path("local")).unwrap();
+    fs::copy(&trakt, dir.path("local/trakt.component.wasm")).unwrap();
+    fs::write(dir.path("local/broken.component.wasm"), b"\0asm").unwrap();
+    let rejected = dir.run(&["plugin", "install", "local", "--json"]).await;
+    assert_eq!(parsed(&rejected, 1)["code"], "command_failed");
+    assert!(!plugin_dir.join("trakt.component.wasm").exists());
+    fs::remove_file(dir.path("local/broken.component.wasm")).unwrap();
+    assert_eq!(
+        parsed(&dir.run(&["plugin", "install", "local", "--json"]).await, 0)["reloaded"],
+        true
+    );
+
+    let listed = parsed(&dir.run(&["plugin", "list", "--json"]).await, 0);
+    assert_eq!(
+        listed["files"],
+        json!([
+            "scraper-v1-fixture.component.wasm",
+            "tmdb.component.wasm",
+            "trakt.component.wasm"
+        ])
+    );
+    assert_eq!(listed["loaded"][0]["roles"], json!(["scraper"]));
+    assert_eq!(
+        parsed(
+            &dir.run(&["plugin", "remove", "scraper-v1-fixture", "--json"])
+                .await,
+            0
+        )["reloaded"],
+        true
+    );
+    assert_eq!(state.plugins.builtin_scraper_count(), 0);
+
+    server.abort();
+    let offline = dir
+        .run(&["plugin", "install", trakt.to_str().unwrap(), "--json"])
+        .await;
+    assert_eq!(parsed(&offline, 0)["reloaded"], false);
+    assert_eq!(fs::read(secret_path).unwrap(), secrets);
+    assert_eq!(fs::read(unrelated).unwrap(), b"keep this");
+    assert!(plugin_dir.join("tmdb.component.wasm").is_file());
 }

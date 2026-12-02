@@ -4990,8 +4990,13 @@
     updateTokenGate();
   }
 
+  function needsProviderPack(status) {
+    return status?.scraper_plugin_installed === false || status?.debrid_plugin_installed === false;
+  }
+
   function renderSetupTab() {
     const groups = $("setup-groups");
+    $("setup-provider-pack").hidden = !needsProviderPack(setupStatus);
     renderSetupProgress();
 
     if (setupUnsupported) {
@@ -5761,17 +5766,21 @@
 
   function populateBuiltinCard(card) {
     const on = addonsData.builtin_scrapers;
-    card.dataset.configured = String(on);
+    const absent = setupStatus?.scraper_plugin_installed === false;
+    card.dataset.configured = String(on && !absent);
 
     const head = element("div", "slot-head");
     const titleCol = element("div", "slot-title-col");
     titleCol.append(
-      element("h4", "slot-name", "Bundled scrapers"),
-      element("p", "slot-desc", "Torrentio, Comet and Torz."),
+      element("h4", "slot-name", "Scraper plugins"),
     );
-    const pill = element("span", "status-pill", on ? "On" : "Off");
-    pill.dataset.tone = on ? "ok" : "muted";
+    const pill = element("span", "status-pill", absent ? "None installed" : on ? "On" : "Off");
+    pill.dataset.tone = on && !absent ? "ok" : "muted";
     head.append(titleCol, pill);
+    if (absent) {
+      card.replaceChildren(head);
+      return;
+    }
 
     card.replaceChildren(
       head,
@@ -8178,6 +8187,7 @@
       streamResolveBody,
       printBadges,
       normalizeAddonUrl,
+      needsProviderPack,
       readinessSteps,
       applyLocationIntent,
       openSearch,

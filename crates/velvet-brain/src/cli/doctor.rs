@@ -27,6 +27,9 @@ struct Doctor {
     config_ok: bool,
     secrets_path: std::path::PathBuf,
     secrets_permissions_ok: bool,
+    scraper_plugin_installed: bool,
+    debrid_plugin_installed: bool,
+    custom_addon_configured: bool,
     next_steps: Vec<String>,
 }
 
@@ -106,6 +109,28 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         None => offline(&config, probe && !brain_reachable, &mut steps).await?,
     };
 
+    let installed = |role: &str| {
+        diagnostics
+            .plugins
+            .iter()
+            .any(|p| p.roles.iter().any(|r| r == role))
+    };
+    let scraper_plugin_installed = installed("scraper");
+    let debrid_plugin_installed = installed("debrid");
+    let custom_addon_configured = diagnostics
+        .addons
+        .iter()
+        .any(|a| !matches!(a.status, ProviderStatus::Invalid | ProviderStatus::Missing));
+    if !scraper_plugin_installed && !custom_addon_configured {
+        steps.push("For stream sources, run velvet-brain plugin install <pack.tar.gz> or add a custom Stremio addon with velvet-brain addon add <id>.".into());
+    } else if scraper_plugin_installed && !diagnostics.builtin_scrapers && !custom_addon_configured
+    {
+        steps.push("Enable installed scrapers with velvet-brain config set scrapers.builtin true, or add a custom Stremio addon.".into());
+    }
+    if !debrid_plugin_installed {
+        steps.push("For torrent playback, run velvet-brain plugin install <pack.tar.gz>, then connect your provider.".into());
+    }
+
     if diagnostics.needs_setup {
         for (slot, role) in [("tmdb", "catalog"), ("realdebrid", "debrid")] {
             if !diagnostics.slots.iter().any(|s| {
@@ -147,6 +172,8 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         });
     }
     let addons_ok = addon_steps(&diagnostics, probe, &mut steps);
+    let streams_available =
+        (scraper_plugin_installed && diagnostics.builtin_scrapers) || custom_addon_configured;
     let plugins_ok = !diagnostics.plugins.is_empty();
     if got_diagnostics && !plugins_ok {
         steps.push(
@@ -158,6 +185,8 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         && files_ok
         && secrets_ok
         && plugins_ok
+        && streams_available
+        && debrid_plugin_installed
         && !diagnostics.needs_setup
         && probe_ok
         && addons_ok;
@@ -168,14 +197,16 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         config_ok,
         secrets_path: config.secrets_path,
         secrets_permissions_ok: permissions_ok,
+        scraper_plugin_installed,
+        debrid_plugin_installed,
+        custom_addon_configured,
         next_steps: steps,
     })
     .map(|output| output.failed(!healthy))
 }
 
-/// Next steps for custom addons and scraper availability; `false` when an
-/// addon is misconfigured (or unreachable under `--probe`), or no scraper
-/// source is enabled at all. Only ids, labels, and origins are printed.
+/// Next steps for misconfigured or unreachable custom addons. Only ids,
+/// labels and origins are printed.
 fn addon_steps(diagnostics: &DiagnosticsReport, probe: bool, steps: &mut Vec<String>) -> bool {
     let mut ok = true;
     for addon in &diagnostics.addons {
@@ -200,17 +231,6 @@ fn addon_steps(diagnostics: &DiagnosticsReport, probe: bool, steps: &mut Vec<Str
             }
             _ => {}
         }
-    }
-    let usable_addons = diagnostics
-        .addons
-        .iter()
-        .any(|a| a.status != ProviderStatus::Invalid);
-    if !diagnostics.builtin_scrapers && !usable_addons {
-        ok = false;
-        steps.push(
-            "No stream scrapers are enabled. Run velvet-brain config set scrapers.builtin true or add one with velvet-brain addon add."
-                .into(),
-        );
     }
     ok
 }

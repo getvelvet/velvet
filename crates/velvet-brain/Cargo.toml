@@ -19,7 +19,9 @@ reqwest.workspace = true
 ring = "0.17"
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 subtle = "2"
+tar = { version = "0.4", default-features = false }
 tempfile = "3"
 tokio.workspace = true
 toml.workspace = true

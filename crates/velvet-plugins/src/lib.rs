@@ -372,6 +372,8 @@ impl LoadedPlugin {
 /// Credential-dependent plugin routing, swapped atomically with secrets.
 #[derive(Default)]
 struct PluginRoutes {
+    plugins: Arc<[Arc<LoadedPlugin>]>,
+    scrapers: Arc<[Arc<LoadedPlugin>]>,
     /// Configured catalog plugins, TMDb first.
     catalogs: Arc<[Arc<LoadedPlugin>]>,
     /// Configured debrid plugins in load order.
@@ -385,12 +387,9 @@ struct PluginRoutes {
 struct Inner {
     engine: Engine,
     ctx: Arc<RwLock<Arc<HostContext>>>,
-    plugins: Vec<Arc<LoadedPlugin>>,
-    /// Role lists are computed once at load and again on each credential
-    /// hot-reload (never filtered + sorted per request). Scrapers need no
-    /// credential; catalogs/debrids depend on the configured slots.
-    scrapers: Vec<Arc<LoadedPlugin>>,
     routes: RwLock<Arc<PluginRoutes>>,
+    reload: tokio::sync::Mutex<()>,
+    cache_dir: Option<PathBuf>,
     ticker: Arc<EpochTicker>,
     call_permits: Arc<Semaphore>,
     addon_transports: AddonTransports,
@@ -622,34 +621,71 @@ impl Inner {
         self.routes.read().unwrap().clone()
     }
 
-    fn compute_routes(&self, secrets: &SecretConfig) -> PluginRoutes {
-        let mut catalogs: Vec<_> = self
-            .plugins
+    fn compute_routes(plugins: Arc<[Arc<LoadedPlugin>]>, secrets: &SecretConfig) -> PluginRoutes {
+        let mut catalogs: Vec<_> = plugins
             .iter()
             .filter(|p| matches!(p.kind, PluginKind::Catalog(_)) && slot_configured(&p.info.id, secrets))
             .cloned()
             .collect();
         // TMDb is the primary catalog (artwork + trailers); others are fallbacks.
         catalogs.sort_by_key(|p| p.info.id != "tmdb");
-        let debrids: Vec<_> = self
-            .plugins
+        let debrids: Vec<_> = plugins
             .iter()
             .filter(|p| p.kind.is_debrid() && slot_configured(&p.info.id, secrets))
             .cloned()
             .collect();
-        let plugin_ids: HashSet<String> = self.plugins.iter().map(|p| p.info.id.clone()).collect();
+        let scrapers: Vec<_> = plugins
+            .iter()
+            .filter(|p| p.kind.is_scraper())
+            .cloned()
+            .collect();
+        let plugin_ids: HashSet<String> = plugins.iter().map(|p| p.info.id.clone()).collect();
         let addons = addons::resolve_addons(&secrets.addons, &plugin_ids);
         PluginRoutes {
+            plugins,
+            scrapers: scrapers.into(),
             catalogs: catalogs.into(),
             debrids: debrids.into(),
             addons: addons.active.into(),
             addon_listing: addons.listing.into(),
         }
     }
+
+    fn publish_routes(&self, routes: PluginRoutes) {
+        // Forget cached addon state when the addon is removed, re-pointed, or
+        // shadowed by a newly installed plugin of the same id.
+        self.proxy_addons
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|base| routes.addons.iter().any(|a| a.url.secret_str() == base));
+        self.caps
+            .retain(routes.addons.iter().map(|a| addon_caps::CapsKey::of(a)));
+        self.subtitle_tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, base| {
+                routes
+                    .addons
+                    .iter()
+                    .any(|a| a.id == id && a.url.secret_str() == base)
+            });
+        *self.routes.write().unwrap() = Arc::new(routes);
+    }
 }
 
 fn slot_configured(plugin_id: &str, secrets: &SecretConfig) -> bool {
     !policy::is_known_slot(plugin_id) || policy::secret_for_slot(plugin_id, secrets).is_some()
+}
+
+fn v2_resolve_allowance(provider: &str) -> u32 {
+    match provider {
+        // directdl, plus one spare.
+        "premiumize" => 2,
+        "torbox" => 6,
+        // account-ref probe + addMagnet, info, selectFiles, info,
+        // unrestrict + cleanup.
+        _ => 7,
+    }
 }
 
 /// One linear memory per store makes `MAX_PLUGIN_MEMORY` a true total cap.
@@ -763,15 +799,8 @@ impl PluginHost {
     /// configured catalog/debrid routes are recomputed under the same lock.
     pub fn update_secrets(&self, secrets: SecretConfig) {
         let redactions = policy::redaction_needles(&secrets);
-        let routes = Arc::new(self.inner.compute_routes(&secrets));
-        // Forget proxy-mode verdicts for addons that are no longer configured
-        // with the same URL (turning the addon's proxy off changes its URL).
-        self.inner
-            .proxy_addons
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|base| routes.addons.iter().any(|a| a.url.secret_str() == base));
         let mut ctx = self.inner.ctx.write().unwrap();
+        let routes = Inner::compute_routes(self.inner.routes().plugins.clone(), &secrets);
         let transport = ctx.transport.clone();
         let generation = self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let secret_values = policy::secret_values(&secrets);
@@ -784,15 +813,7 @@ impl PluginHost {
             secret_matcher,
             generation,
         });
-        // Manifest caps and subtitle tickets of removed or re-pointed addons
-        // go too; a late manifest fetch for them can never publish again.
-        self.inner.caps.retain(routes.addons.iter().map(|a| addon_caps::CapsKey::of(a)));
-        self.inner
-            .subtitle_tickets
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|id, base| routes.addons.iter().any(|a| a.id == id && a.url.secret_str() == base));
-        *self.inner.routes.write().unwrap() = routes;
+        self.inner.publish_routes(routes);
         drop(ctx);
         // Refs of the old credentials go; a ref the new account already
         // published (between the swap above and here) stays.
@@ -872,24 +893,12 @@ impl PluginHost {
             generation: 0,
         })));
 
-        // One linker hosts both ABIs: `velvet:provider/http@0.1.0` and
-        // `@0.2.0` are distinct instance names, each registered once.
-        let mut linker: Linker<PluginState> = Linker::new(&engine);
-        wit_http::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
-            .map_err(|e| anyhow!("link http: {e:#}"))?;
-        wit_types::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
-            .map_err(|e| anyhow!("link types: {e:#}"))?;
-        b2::wit_http::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
-            .map_err(|e| anyhow!("link http@0.2: {e:#}"))?;
-        b2::wit_types::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
-            .map_err(|e| anyhow!("link types@0.2: {e:#}"))?;
-
-        let mut inner = Inner {
-            engine: engine.clone(),
+        let inner = Inner {
+            engine,
             ctx,
-            plugins: Vec::new(),
-            scrapers: Vec::new(),
             routes: RwLock::default(),
+            reload: tokio::sync::Mutex::new(()),
+            cache_dir,
             ticker,
             call_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_GUEST_CALLS)),
             addon_transports,
@@ -910,27 +919,62 @@ impl PluginHost {
             torbox_pending: Mutex::default(),
         };
 
+        let host = Self {
+            inner: Arc::new(inner),
+        };
+        host.load_components(dir, true).await?;
+        Ok(host)
+    }
+
+    /// Publish a new directory snapshot on the same engine and host. Existing
+    /// calls keep their component and credentials, including any outstanding
+    /// debrid cleanup. Reloads serialize so older snapshots cannot win.
+    pub async fn reload_components(&self, dir: &Path) -> Result<()> {
+        self.load_components(dir, false).await
+    }
+
+    async fn load_components(&self, dir: &Path, startup: bool) -> Result<()> {
+        let inner = &self.inner;
+        let _reload = inner.reload.lock().await;
+        let engine = &inner.engine;
+
+        // One linker hosts both ABIs: `velvet:provider/http@0.1.0` and
+        // `@0.2.0` are distinct instance names, each registered once.
+        let mut linker: Linker<PluginState> = Linker::new(engine);
+        wit_http::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
+            .map_err(|e| anyhow!("link http: {e:#}"))?;
+        wit_types::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
+            .map_err(|e| anyhow!("link types: {e:#}"))?;
+        b2::wit_http::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
+            .map_err(|e| anyhow!("link http@0.2: {e:#}"))?;
+        b2::wit_types::add_to_linker::<PluginState, HasSelf<PluginState>>(&mut linker, |s| s)
+            .map_err(|e| anyhow!("link types@0.2: {e:#}"))?;
+
         let mut paths: Vec<PathBuf> = match std::fs::read_dir(dir) {
             Ok(rd) => rd
                 .filter_map(|e| e.ok().map(|e| e.path()))
                 .filter(|p| p.to_string_lossy().ends_with(".component.wasm"))
                 .collect(),
-            Err(e) => {
+            Err(e) if startup => {
                 tracing::warn!(dir = %dir.display(), error = %e, "plugin directory unreadable; no plugins loaded");
                 Vec::new()
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                return Err(e).with_context(|| format!("read plugin directory {}", dir.display()));
             }
         };
         paths.sort();
         let paths = select_plugin_paths(paths);
 
-        let cache_dir = cache_dir.and_then(|dir| match prepare_cache_dir(&dir) {
+        let cache_dir = inner.cache_dir.clone().and_then(|dir| match prepare_cache_dir(&dir) {
             Ok(()) => Some(Arc::new(dir)),
             Err(e) => {
                 tracing::warn!(dir = %dir.display(), error = %e, "plugin compile cache unavailable; compiling in memory");
                 None
             }
         });
-        let compat = Arc::new(engine_compat_tag(&engine));
+        let compat = Arc::new(engine_compat_tag(engine));
 
         // Compile (or load precompiled) on the blocking pool (Cranelift is
         // CPU-bound), bounded so a plugin dir full of components cannot pin
@@ -963,18 +1007,17 @@ impl PluginHost {
         let mut live_artifacts = HashSet::new();
         let mut compiled_fresh = false;
         for (_, path, component) in compiled {
-            let component = match component {
-                Ok((c, artifact, fresh)) => {
-                    live_artifacts.extend(artifact);
-                    compiled_fresh |= fresh;
-                    c
+            let (component, digest) = match component {
+                Ok(compiled) => {
+                    live_artifacts.extend(compiled.artifact);
+                    compiled_fresh |= compiled.fresh;
+                    (compiled.component, compiled.digest)
                 }
                 Err(e) => {
                     tracing::warn!(path = %path.display(), error = %e, "failed to compile plugin; skipping");
                     continue;
                 }
             };
-            let digest = component_digest(&path);
             match inner.instantiate_plugin(&linker, &component, &path, digest).await {
                 Ok(plugin) => loaded.push(plugin),
                 Err(e) => tracing::warn!(path = %path.display(), error = %e, "failed to load plugin; skipping"),
@@ -982,6 +1025,7 @@ impl PluginHost {
         }
         // Only components that finished initialization compete for an id:
         // the highest ABI wins, then the first by sorted path.
+        let mut plugins = Vec::new();
         for plugin in select_unique_ids(loaded) {
             tracing::info!(
                 id = %plugin.info.id,
@@ -990,7 +1034,7 @@ impl PluginHost {
                 hosts = ?plugin.allowed_hosts,
                 "loaded plugin"
             );
-            inner.plugins.push(Arc::new(plugin));
+            plugins.push(Arc::new(plugin));
         }
         if let Some(cache_dir) = &cache_dir {
             prune_cache_dir(cache_dir, &live_artifacts);
@@ -1001,15 +1045,20 @@ impl PluginHost {
             release_freed_heap();
         }
 
-        inner.scrapers = inner.plugins.iter().filter(|p| p.kind.is_scraper()).cloned().collect();
-        let routes = inner.compute_routes(&inner.context().secrets);
-        inner.caps.retain(routes.addons.iter().map(|a| addon_caps::CapsKey::of(a)));
-        inner.routes = RwLock::new(Arc::new(routes));
-        Ok(Self { inner: Arc::new(inner) })
+        // Hold the credential read lock through publication so a concurrent
+        // credential update always computes routes from the current plugin set.
+        let ctx = inner.ctx.read().unwrap();
+        inner.publish_routes(Inner::compute_routes(plugins.into(), &ctx.secrets));
+        Ok(())
     }
 
     pub fn loaded_plugins(&self) -> Vec<LoadedPluginInfo> {
-        self.inner.plugins.iter().map(|p| p.info.clone()).collect()
+        self.inner
+            .routes()
+            .plugins
+            .iter()
+            .map(|p| p.info.clone())
+            .collect()
     }
 
     /// True when catalog plugin `id` is loaded *and* has its credential, i.e.
@@ -1207,6 +1256,7 @@ impl PluginHost {
             || target.anime.anidb.is_some();
         let builtin: Vec<Arc<LoadedPlugin>> = if self.builtin_scrapers_enabled() {
             self.inner
+                .routes()
                 .scrapers
                 .iter()
                 .filter(|p| {
@@ -1376,7 +1426,7 @@ impl PluginHost {
 
     /// Number of bundled Wasm scraper plugins loaded.
     pub fn builtin_scraper_count(&self) -> usize {
-        self.inner.scrapers.len()
+        self.inner.routes().scrapers.len()
     }
 
     /// Number of custom addons that will be scraped.
@@ -1918,15 +1968,15 @@ impl PluginHost {
     /// what the brain prepays from its debrid budget. v1 providers keep
     /// today's charge; v2 providers are capped at exactly this many.
     pub fn resolve_allowance(&self, provider: &str) -> u32 {
-        match self.inner.plugins.iter().find(|p| p.info.id == provider).map(|p| p.kind.abi()) {
-            Some(Abi::V2) => match provider {
-                // directdl, plus one spare.
-                "premiumize" => 2,
-                "torbox" => 6,
-                // account-ref probe + addMagnet, info, selectFiles, info,
-                // unrestrict + cleanup.
-                _ => 7,
-            },
+        match self
+            .inner
+            .routes()
+            .plugins
+            .iter()
+            .find(|p| p.info.id == provider)
+            .map(|p| p.kind.abi())
+        {
+            Some(Abi::V2) => v2_resolve_allowance(provider),
             _ => V1_RESOLVE_ALLOWANCE,
         }
     }
@@ -2078,8 +2128,8 @@ impl PluginHost {
         let debrids = self.debrids();
         let candidates: Vec<Arc<LoadedPlugin>> = match debrid_id {
             Some(id) => {
-                let p = self
-                    .inner
+                let routes = self.inner.routes();
+                let p = routes
                     .plugins
                     .iter()
                     .find(|p| p.info.id == id && p.kind.is_debrid())
@@ -2208,7 +2258,9 @@ impl PluginHost {
         // very call runs with: a rotation between the lookup and the store
         // can never hand one account's ref to another account's key.
         let id = plugin.info.id.as_str();
-        let mut store = self.inner.plugin_store_with(plugin, mode, Some(self.resolve_allowance(id)));
+        let mut store = self
+            .inner
+            .plugin_store_with(plugin, mode, Some(v2_resolve_allowance(id)));
         let generation = store.data().ctx.generation;
         let failed = |failure| DebridResolveOutcome { result: Err(failure), meter: MeterSnapshot::default(), generation, cleanup: None };
         let PluginKind::DebridV2(pre, _) = &plugin.kind else {
@@ -2443,6 +2495,7 @@ impl PluginHost {
     /// Loaded `velvet:provider@0.2.0` evidence providers, in load order.
     pub fn evidence_provider_ids(&self) -> Vec<String> {
         self.inner
+            .routes()
             .plugins
             .iter()
             .filter(|p| matches!(p.kind, PluginKind::EvidenceV2(..)) && self.inner.slot_configured(&p.info.id))
@@ -2465,6 +2518,7 @@ impl PluginHost {
         }
         let Some(plugin) = self
             .inner
+            .routes()
             .plugins
             .iter()
             .find(|p| p.info.id == provider && matches!(p.kind, PluginKind::EvidenceV2(..)))
@@ -2785,16 +2839,6 @@ impl Inner {
             trusted_curation,
         })
     }
-}
-
-/// SHA-256 prefix of a component file (zeros when unreadable: such a file
-/// never compiles anyway).
-fn component_digest(path: &Path) -> [u8; 8] {
-    let mut out = [0u8; 8];
-    if let Ok(bytes) = std::fs::read(path) {
-        out.copy_from_slice(&sha2::Sha256::digest(&bytes)[..8]);
-    }
-    out
 }
 
 /// The `velvet:provider/*-provider@<ver>` interface a component exports,
@@ -3146,24 +3190,38 @@ fn prepare_cache_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+struct CompiledComponent {
+    component: Component,
+    artifact: Option<PathBuf>,
+    fresh: bool,
+    digest: [u8; 8],
+}
+
 /// Load a component, reusing a precompiled `.cwasm` from `cache_dir` keyed by
 /// SHA-256 of the component bytes + [`engine_compat_tag`]. On a miss (or any
 /// deserialize error: truncated file, version skew) the component is compiled
 /// once with Cranelift, written atomically (temp + rename), and memory-mapped
-/// from the cache. Returns the component, the artifact path it used, and
-/// whether Cranelift ran.
+/// from the cache. Returns the component, its artifact path, whether
+/// Cranelift ran, and the digest prefix binding evidence handles to the
+/// bytes that were compiled. The path can be replaced during a reload.
 fn compile_cached(
     engine: &Engine,
     path: &Path,
     cache_dir: Option<&Path>,
     compat: &str,
-) -> Result<(Component, Option<PathBuf>, bool)> {
+) -> Result<CompiledComponent> {
     let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let digest = sha2::Sha256::digest(&bytes);
+    let compiled = |component, artifact, fresh| CompiledComponent {
+        component,
+        artifact,
+        fresh,
+        digest: digest[..8].try_into().expect("eight-byte digest prefix"),
+    };
     let Some(cache_dir) = cache_dir else {
         let component = Component::new(engine, &bytes).map_err(|e| anyhow!("{e:#}"))?;
-        return Ok((component, None, true));
+        return Ok(compiled(component, None, true));
     };
-    let digest = sha2::Sha256::digest(&bytes);
     let artifact = cache_dir.join(format!("{}-{compat}.{CWASM_EXT}", hex(&digest[..16])));
     if artifact.is_file() {
         // SAFETY: the artifact was produced by `precompile_component` on an
@@ -3173,7 +3231,7 @@ fn compile_cached(
         match unsafe { Component::deserialize_file(engine, &artifact) } {
             Ok(component) => {
                 tracing::debug!(path = %path.display(), artifact = %artifact.display(), "loaded precompiled plugin");
-                return Ok((component, Some(artifact), false));
+                return Ok(compiled(component, Some(artifact), false));
             }
             Err(e) => {
                 tracing::warn!(artifact = %artifact.display(), error = %format!("{e:#}"), "stale plugin artifact; recompiling");
@@ -3185,14 +3243,14 @@ fn compile_cached(
     match write_artifact(&artifact, &serialized) {
         // SAFETY: as above; we just wrote this artifact from this engine.
         Ok(()) => match unsafe { Component::deserialize_file(engine, &artifact) } {
-            Ok(component) => return Ok((component, Some(artifact), true)),
+            Ok(component) => return Ok(compiled(component, Some(artifact), true)),
             Err(e) => tracing::warn!(artifact = %artifact.display(), error = %format!("{e:#}"), "fresh plugin artifact unreadable"),
         },
         Err(e) => tracing::warn!(artifact = %artifact.display(), error = %e, "failed to cache plugin artifact"),
     }
     // SAFETY: `serialized` came from `precompile_component` on this engine.
     let component = unsafe { Component::deserialize(engine, &serialized) }.map_err(|e| anyhow!("{e:#}"))?;
-    Ok((component, None, true))
+    Ok(compiled(component, None, true))
 }
 
 /// Return freed heap pages to the OS (glibc only; a no-op elsewhere).

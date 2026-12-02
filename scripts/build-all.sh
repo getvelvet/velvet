@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build shipping Velvet artifacts (prod plugins, release velvet-brain, multi-ABI TV APK).
+# Build shipping Velvet artifacts (core plugins, release velvet-brain, multi-ABI TV APK).
 # Pass --with-sim to also compile the host Linux headless EGL simulator (`velvet-sim`).
 set -euo pipefail
 
@@ -41,7 +41,7 @@ for arg in "$@"; do
   esac
 done
 
-echo "==> [1/4] Building shipping MoonBit WIT provider components..."
+echo "==> [1/4] Building core catalog and metadata components..."
 if [ -x "$ROOT/plugins/build.sh" ]; then
   (cd "$ROOT" && ./plugins/build.sh --prod-only)
 fi

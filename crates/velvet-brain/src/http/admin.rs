@@ -722,9 +722,38 @@ async fn auth_poll(
         .map_err(auth_error)
 }
 
+#[derive(Deserialize)]
+struct ReloadQuery {
+    #[serde(default)]
+    plugins: u8,
+}
+
 async fn reload(
     State(state): State<Arc<BrainState>>,
+    Query(query): Query<ReloadQuery>,
+    headers: HeaderMap,
 ) -> Result<Json<SetupStatusResponse>, ApiError> {
+    if query.plugins > 1 {
+        return Err(api_error(StatusCode::BAD_REQUEST, "plugins must be 0 or 1"));
+    }
+    if query.plugins == 1 {
+        if !admin_token_matches(&state, &headers) {
+            return Err(api_error(
+                StatusCode::UNAUTHORIZED,
+                "an admin token is required to reload plugins",
+            ));
+        }
+        state
+            .plugins
+            .reload_components(&state.config.plugins_dir)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "plugin reload failed");
+                internal("could not reload plugins")
+            })?;
+        return Ok(Json(state.setup_status()));
+    }
+
     let state_for_reload = state.clone();
     let response = tokio::task::spawn_blocking(move || {
         state_for_reload

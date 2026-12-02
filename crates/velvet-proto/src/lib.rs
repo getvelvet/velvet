@@ -1088,6 +1088,10 @@ pub struct SetupSlotInfo {
 pub struct SetupStatusResponse {
     pub needs_setup: bool,
     pub require_auth: bool,
+    #[serde(default)]
+    pub scraper_plugin_installed: bool,
+    #[serde(default)]
+    pub debrid_plugin_installed: bool,
     pub slots: Vec<SetupSlotInfo>,
 }
 

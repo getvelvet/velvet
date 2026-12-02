@@ -11,23 +11,16 @@ one of two ABIs: the frozen [`wit/velvet-provider.wit`](../wit/velvet-provider.w
 | `tmdb` | `catalog-plugin` | Trending and popular movies, TV, and anime; search; artwork; and `details:<movie\|tv>:<id>` enrichment (IMDb id, runtime, certification, clearlogo, trailer key) |
 | `trakt` | `catalog-plugin` | Trending and popular movies, shows, and anime (public API) |
 | `anilist` | `evidence-plugin` @0.2.0 | Zero-key AniList GraphQL anime catalog (`seasonal:<y>:<s>`, `airing`, `trending`, `popular`, `films`, `ova`, `genre:<slug>`, `tag:<slug>`, batch `ids:...`), franchise relations, credits, airing schedules, and spoiler-flagged tags |
-| `seadex` | `scraper-plugin` @0.2.0 | Zero-key SeaDex (`seadex.moe`) PocketBase curated anime release lookup by AniList ID; drops private/redacted hashes and emits `curation-hint` (`seadex:best\|alt[;dual]`) |
-| `nyaa` | `scraper-plugin` @0.2.0 | Zero-key Nyaa (`nyaa.si`) RSS search (`c=1_2`) with zero-DTD XML parsing, bounded 2-query episode + batch lookup, and release-group / `size_scope` extraction |
-| `torrentio` | `scraper-plugin` | Torrentio Stremio addon (`torrentio.strem.fun`) |
-| `comet` | `scraper-plugin` | Comet Stremio addon in torrent-only mode |
-| `torz` | `scraper-plugin` | StremThru Torz Stremio addon (P2P store; MediaFusion uses the same format) |
-| `premiumize` | `debrid-plugin` @0.2.0 | Typed `/api/cache/check`, `/api/transfer/directdl` with exact or episode-aware file pick |
-| `realdebrid` | `debrid-plugin` @0.2.0 | Typed cache check, read-only `inspect`, account hashes, account fast path, then `addMagnet` → `selectFiles` → `unrestrict/link` |
 
-Test-only fixtures build into `dist-test/`, never into `dist/`: `fixtures/sandbox-probe` (a hostile
-plugin), `fixtures/spin` (a guest that spins the CPU forever), the frozen v1 debrid builds
-(`realdebrid-v1`, `premiumize-v1`, from `realdebrid/v1/` and `premiumize/v1/`), and the v2 fixtures
-`fixtures/evidence-v2`, `fixtures/scraper-v2` and `fixtures/debrid-v2-probe`.
+The [provider pack](../provider-pack/README.md) builds the optional scraper and debrid components
+separately. Core's `fixtures/` exercise the v1 and v2 host against deterministic MoonBit guests.
+They build into `dist-test/`. The three catalog and metadata components above build into `dist/`.
 
 ## Build
 
 ```sh
-./plugins/build.sh            # all plugins + test fixtures
+./plugins/build.sh            # core plugins + test fixtures
+./plugins/build.sh --prod-only # just the three shipping components
 ./plugins/build.sh tmdb       # just one
 ```
 

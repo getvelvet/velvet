@@ -5,6 +5,7 @@ mod config_cmd;
 mod doctor;
 mod import;
 mod init;
+mod plugin;
 mod service;
 mod tv;
 
@@ -29,6 +30,7 @@ Commands:
   doctor                    Inspect setup, providers, and devices
   config get|set            Read effective config or edit velvet.toml
   addon list|add|remove     Manage custom Stremio scraper addons (URL via stdin)
+  plugin list|install|remove  Manage Wasm components in brain.plugins_dir
   auth realdebrid|trakt      Authorize a provider using a device code
   setup-url                 Mint a short-lived browser setup link
   service install           Install a per-user background service
@@ -56,6 +58,12 @@ pub enum Command {
     },
     AddonAdd(addon::AddOptions),
     AddonRemove(String),
+    PluginList,
+    PluginInstall {
+        source: String,
+        sha256: Option<[u8; 32]>,
+    },
+    PluginRemove(String),
     Auth {
         brain: Option<Url>,
         provider: String,
@@ -130,6 +138,12 @@ const SPECS: &[Spec] = &[
         usage: "addon list [--probe]\n       velvet-brain addon add ID [--name NAME] [--allow-private-network] [--timeout-ms N] [--no-validate] < url.txt\n       velvet-brain addon remove ID\n       The addon URL is a secret: it is read from stdin (hidden prompt on a terminal), never from arguments.",
         options: &["--name", "--timeout-ms"],
         flags: &["--probe", "--allow-private-network", "--no-validate"],
+    },
+    Spec {
+        name: "plugin",
+        usage: "plugin list\n       velvet-brain plugin install SOURCE [--sha256 HEX]\n       velvet-brain plugin remove ID\n       SOURCE can be a component file, a directory, an archive, or an HTTPS URL.",
+        options: &["--sha256"],
+        flags: &[],
     },
     Spec {
         name: "auth",
@@ -299,6 +313,22 @@ impl Invocation {
                 ("addon", ["remove", id]) if options.is_empty() => {
                     Command::AddonRemove(addon::checked_id(id)?)
                 }
+                ("plugin", ["list"]) if options.is_empty() => Command::PluginList,
+                ("plugin", ["install", source]) => Command::PluginInstall {
+                    source: (*source).into(),
+                    sha256: options
+                        .remove("--sha256")
+                        .map(|raw| {
+                            let mut hash = [0; 32];
+                            hex::decode_to_slice(raw, &mut hash)
+                                .context("--sha256 requires exactly 64 hexadecimal digits")?;
+                            Ok::<_, anyhow::Error>(hash)
+                        })
+                        .transpose()?,
+                },
+                ("plugin", ["remove", id]) if options.is_empty() => {
+                    Command::PluginRemove(plugin::checked_id(id)?.into())
+                }
                 ("auth", [provider @ ("realdebrid" | "trakt")]) => Command::Auth {
                     brain: take_url(&mut options, "--brain")?,
                     provider: (*provider).into(),
@@ -392,6 +422,11 @@ impl Invocation {
             Command::AddonList { probe } => addon::list(&cli, probe).await?,
             Command::AddonAdd(options) => addon::add(&cli, options).await?,
             Command::AddonRemove(id) => addon::remove(&cli, id).await?,
+            Command::PluginList => plugin::list(&cli).await?,
+            Command::PluginInstall { source, sha256 } => {
+                plugin::install(&cli, &source, sha256).await?
+            }
+            Command::PluginRemove(id) => plugin::remove(&cli, &id).await?,
             Command::Auth {
                 brain,
                 provider,

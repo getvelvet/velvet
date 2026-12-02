@@ -4,7 +4,7 @@ Velvet treats anime as a native vertical built directly on Foundations 0–3 (Wo
 
 ## 1. Zero-Key WIT v2 Plugins (`velvet:provider@0.2.0`)
 
-All three plugins are compiled from MoonBit to sandboxed Wasmtime Components in `plugins/dist/`:
+The Brain loads sandboxed MoonBit components for these roles. Core ships AniList. SeaDex and Nyaa ship in the [companion provider pack](../provider-pack/README.md).
 
 - **`plugins/anilist/impl.mbt`** (`evidence-plugin`, `graphql.anilist.co`):
   - Serves `read_lens` (`seasonal:<year>:<season>`, `airing`, `trending`, `popular`, `films`, `ova`, `genre:<slug>`, `tag:<slug>`, `studio:<anilist studio id>`, and Brain-private `ids:<id1>:...` / `episodes:<id>`), `lookup_work`, and `search`.
@@ -12,14 +12,14 @@ All three plugins are compiled from MoonBit to sandboxed Wasmtime Components in 
   - Every work page (lenses, search, lookup) also carries each work's main animation studio as a `studio` credit (`studios(isMain:true)`), so ordinary lens warms create `produced_by` edges. The host keeps credits on lookup/search/read-lens pages (relations still drop). `studio:<id>` always credits the queried studio.
   - `episodes:<id>` returns AniList `streamingEpisodes` as `extra` work assertions numbered by an `anilist_episode` alias span (title + https thumbnail). The Brain reads them for episode stills/titles and never imports them as works.
   - Strips HTML from descriptions and maps HTTP `429` + `Retry-After` to typed `RateLimited` failures.
-- **`plugins/seadex/impl.mbt`** (`scraper-plugin`, `seadex.moe`):
+- **`provider-pack/plugins/seadex/impl.mbt`** (`scraper-plugin`, `seadex.moe`):
   - Queries SeaDex's PocketBase API by AniList ID (`alID`), skips private-tracker and `<redacted>` entries, and emits public info-hashes with `curation-hint` (`seadex:best|alt[;dual]`) and `release_group`.
-- **`plugins/nyaa/impl.mbt`** (`scraper-plugin`, `nyaa.si`):
+- **`provider-pack/plugins/nyaa/impl.mbt`** (`scraper-plugin`, `nyaa.si`):
   - Runs at most 2 bounded RSS queries (`c=1_2`, episode + batch) through a zero-DTD XML reader, extracting `infoHash`, seeders, byte size, `[Group]`, and batch `size_scope`.
 
 ## 2. Anti-Spoofing Curation Fusion & Goose v2 Signals
 
-- **`crates/velvet-plugins/src/v2.rs`**: Parses WIT v2 `ScrapeHints`, preserves `release_group` and `size_scope` (per-`file_idx`), and enforces **host-verified anti-spoofing** — only the built-in `seadex.component.wasm` component (verified by filename, manifest ID, and `allowed_hosts == ["seadex.moe"]`) may assert `curation-hint` tiers; any other plugin's curation hints are dropped before fusion.
+- **`crates/velvet-plugins/src/v2.rs`**: Parses WIT v2 `ScrapeHints`, preserves `release_group` and `size_scope` (per-`file_idx`), and enforces **host-verified anti-spoofing** — only the canonical `seadex.component.wasm` component (verified by filename, manifest ID, and `allowed_hosts == ["seadex.moe"]`) may assert `curation-hint` tiers; any other plugin's curation hints are dropped before fusion.
 - **`crates/velvet-plugins/src/lib.rs`**: Fuses SeaDex curation hints onto matching canonical `info_hash` candidates from other scrapers (e.g. Nyaa) so a cached Nyaa/debrid candidate inherits `Community pick` / `Dual audio` when its hash matches SeaDex, and gates `nyaa` / `seadex` strictly to anime targets.
 - **`crates/velvet-ranker/src/v2.rs`**: Supplies plain-word `veto_line(veto)` copy (e.g. `"This TV can’t play this video format"`, `"This TV can’t show this Dolby Vision"`, `"No subtitles or dub in your language"`) populated on every vetoed `StreamCandidate`.
 - **`crates/velvet-brain/src/lib.rs` & `scrape_target.rs`**:

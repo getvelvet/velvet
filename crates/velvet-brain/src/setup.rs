@@ -82,9 +82,13 @@ impl SetupTokens {
 impl BrainState {
     pub fn setup_status(&self) -> SetupStatusResponse {
         let secrets = self.secrets.read().unwrap();
+        let plugins = self.plugins.loaded_plugins();
+        let installed = |role: &str| plugins.iter().any(|p| p.roles.iter().any(|r| r == role));
         SetupStatusResponse {
             needs_setup: Self::secrets_need_setup_for_plugins(&secrets, &self.plugins),
             require_auth: self.config.require_auth,
+            scraper_plugin_installed: installed("scraper"),
+            debrid_plugin_installed: installed("debrid"),
             slots: KNOWN_SLOTS
                 .iter()
                 .map(|spec| SetupSlotInfo {

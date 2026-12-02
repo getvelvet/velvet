@@ -24,45 +24,31 @@ const PM_KEY: &str = "pm-SECRET-91d0c4";
 const RD_KEY: &str = "rd-SECRET-55aa77ee";
 const ALL_SECRETS: [&str; 4] = [TMDB_KEY, TRAKT_ID, PM_KEY, RD_KEY];
 
-const PROVIDER_PLUGINS: [&str; 7] = ["comet", "premiumize", "realdebrid", "tmdb", "torrentio", "torz", "trakt"];
+const PROVIDER_PLUGINS: [&str; 11] = [
+    "anilist",
+    "comet",
+    "nyaa",
+    "premiumize",
+    "realdebrid",
+    "seadex",
+    "tmdb",
+    "torbox",
+    "torrentio",
+    "torz",
+    "trakt",
+];
 
 // ---------------------------------------------------------------------------
 // Fixtures & helpers
 // ---------------------------------------------------------------------------
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)).unwrap()
 }
 
-/// Locate a built component. Fails by default when missing unless
-/// `VELVET_SKIP_PLUGINS=1` is explicitly set (and `VELVET_REQUIRE_PLUGINS` is unset).
-fn component(dir: &str, name: &str) -> Option<PathBuf> {
-    let root = std::env::var_os("VELVET_PLUGIN_FIXTURES")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root().join("plugins"));
-    let path = root.join(dir).join(format!("{name}.component.wasm"));
-    if path.exists() {
-        return Some(path);
-    }
-    let skip = std::env::var("VELVET_SKIP_PLUGINS")
-        .ok()
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    if skip && std::env::var_os("VELVET_REQUIRE_PLUGINS").is_none() {
-        eprintln!(
-            "SKIP (VELVET_SKIP_PLUGINS=1): {} missing — run ./plugins/build.sh to exercise the real MoonBit components",
-            path.display()
-        );
-        return None;
-    }
-    panic!(
-        "{} missing — run ./plugins/build.sh (or set VELVET_SKIP_PLUGINS=1 to explicitly skip component tests)",
-        path.display()
-    );
-}
+#[path = "../../../testdata/plugin_components.rs"]
+mod plugin_components;
+use plugin_components::component;
 
 /// Copy the named components into a private temp dir so each test only
 /// compiles what it needs.
@@ -222,13 +208,25 @@ macro_rules! staged {
 #[tokio::test(flavor = "multi_thread")]
 async fn loads_every_real_moonbit_component() {
     let staged = staged!(
-        "dist" / "tmdb", "dist" / "trakt", "dist" / "torrentio", "dist" / "comet",
-        "dist" / "torz", "dist" / "premiumize", "dist" / "realdebrid",
+        "dist" / "tmdb",
+        "dist" / "trakt",
+        "pack" / "torrentio",
+        "pack" / "comet",
+        "pack" / "torz",
+        "pack" / "premiumize",
+        "pack" / "realdebrid",
+        "pack" / "torbox",
+        "dist" / "anilist",
+        "pack" / "seadex",
+        "pack" / "nyaa",
     );
     let mock = MockTransport::new(|_| Reply::status(500, "unused"));
     let started = Instant::now();
     let host = load(&staged, secrets(), &mock).await;
-    eprintln!("compiled + instantiated 7 MoonBit components in {:?}", started.elapsed());
+    eprintln!(
+        "compiled + instantiated all shipping MoonBit components in {:?}",
+        started.elapsed()
+    );
 
     let plugins = host.loaded_plugins();
     let mut ids: Vec<_> = plugins.iter().map(|p| p.id.as_str()).collect();
@@ -238,7 +236,8 @@ async fn loads_every_real_moonbit_component() {
         let expected: &[&str] = match p.id.as_str() {
             "tmdb" => &["catalog", "metadata"],
             "trakt" => &["catalog"],
-            "torrentio" | "comet" | "torz" => &["scraper"],
+            "anilist" => &["metadata"],
+            "torrentio" | "comet" | "torz" | "seadex" | "nyaa" => &["scraper"],
             _ => &["debrid"],
         };
         assert_eq!(p.roles, expected, "roles for {}", p.id);
@@ -246,13 +245,25 @@ async fn loads_every_real_moonbit_component() {
         // The shipping debrid plugins implement velvet:provider@0.2.0. TMDb stays on the
         // frozen 0.1 ABI; its 0.2.0 component version marks Studios / Networks shelf support.
         let (version, abi) = match p.id.as_str() {
-            _ if expected == ["debrid"] => ("0.2.0", "0.2"),
+            "realdebrid" | "premiumize" | "torbox" | "seadex" | "nyaa" | "anilist" => {
+                ("0.2.0", "0.2")
+            }
             "tmdb" => ("0.2.0", "0.1"),
             _ => ("0.1.0", "0.1"),
         };
         assert_eq!((p.version.as_str(), p.abi.as_str()), (version, abi), "version for {}", p.id);
     }
     assert!(mock.requests().is_empty(), "loading must not touch the network");
+}
+
+#[tokio::test]
+async fn loads_the_three_core_components_without_the_companion_pack() {
+    let staged = staged!("dist" / "tmdb", "dist" / "trakt", "dist" / "anilist");
+    let mock = MockTransport::new(|_| Reply::status(500, "unused"));
+    let host = load(&staged, secrets(), &mock).await;
+    let ids: Vec<_> = host.loaded_plugins().into_iter().map(|p| p.id).collect();
+    assert_eq!(ids, ["anilist", "tmdb", "trakt"]);
+    assert!(mock.requests().is_empty());
 }
 
 #[tokio::test]
@@ -646,7 +657,7 @@ fn matrix_ids() -> ExternalIds {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn scrapers_fan_out_in_parallel_and_merge() {
-    let staged = staged!("dist" / "torrentio", "dist" / "comet", "dist" / "torz");
+    let staged = staged!("pack" / "torrentio", "pack" / "comet", "pack" / "torz");
     let mock = scraper_mock(400);
     let host = load(&staged, secrets(), &mock).await;
 
@@ -703,7 +714,12 @@ async fn scrapers_fan_out_in_parallel_and_merge() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn stalled_upstream_and_runaway_guest_never_stall_the_fan_out() {
-    let staged = staged!("dist" / "torrentio", "dist" / "comet", "dist" / "torz", "dist-test" / "spin");
+    let staged = staged!(
+        "pack" / "torrentio",
+        "pack" / "comet",
+        "pack" / "torz",
+        "dist-test" / "spin"
+    );
     // comet's upstream hangs for 30s (bounded by the request timeout) and the
     // `spin` plugin burns CPU forever (bounded only by epoch preemption +
     // SCRAPE_TIMEOUT).
@@ -725,10 +741,59 @@ async fn stalled_upstream_and_runaway_guest_never_stall_the_fan_out() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn fixture_spin_is_preempted_and_the_v1_scraper_survives() {
+    let staged = staged!("dist-test" / "spin", "dist-test" / "scraper-v1-fixture");
+    let mock = MockTransport::new(|req| {
+        assert_eq!(req.url.host_str(), Some("streams.velvet.test"));
+        Reply::raw(fixture("torrentio_movie.json"))
+    });
+    let host = load(&staged, secrets(), &mock).await;
+    for _ in 0..2 {
+        let started = Instant::now();
+        let streams = host
+            .scrape_all(
+                &matrix_ids(),
+                MediaKind::Movie,
+                "The Matrix",
+                Some(1999),
+                None,
+                None,
+            )
+            .await;
+        let elapsed = started.elapsed();
+        assert!(
+            (SCRAPE_TIMEOUT - Duration::from_millis(50)
+                ..SCRAPE_TIMEOUT + Duration::from_millis(1500))
+                .contains(&elapsed),
+            "{elapsed:?}"
+        );
+        assert_eq!(streams.len(), 6);
+        assert!(
+            streams
+                .iter()
+                .all(|stream| stream.provider == "scraper-v1-fixture")
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn precompiled_cwasm_cache_survives_restart_and_rebuilds_corrupt_artifacts() {
-    let staged = staged!("dist" / "torrentio", "dist" / "comet", "dist" / "torz");
+    let staged = staged!("pack" / "torrentio", "pack" / "comet", "pack" / "torz");
+    compile_cache_round_trip(staged, scraper_mock(0)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn core_component_cache_reuses_artifacts_and_repairs_corruption() {
+    let staged = staged!(
+        "dist" / "tmdb",
+        "dist-test" / "scraper-v1-fixture",
+        "dist-test" / "scraper-v2",
+    );
+    compile_cache_round_trip(staged, fixture_scraper_mock(0)).await;
+}
+
+async fn compile_cache_round_trip(staged: Staged, mock: MockTransport) {
     let cache = staged.0.join("compile-cache");
-    let mock = scraper_mock(0);
     let cold_started = Instant::now();
     let cold = PluginHost::load_with_options(&staged.0, secrets(), Arc::new(mock.clone()), Some(cache.clone()))
         .await
@@ -788,12 +853,28 @@ async fn precompiled_cwasm_cache_survives_restart_and_rebuilds_corrupt_artifacts
 
 #[tokio::test(flavor = "multi_thread")]
 async fn pooled_instances_handle_concurrent_fan_outs_beyond_the_call_permits() {
-    let staged = staged!("dist" / "torrentio", "dist" / "comet", "dist" / "torz");
-    let mock = scraper_mock(5);
+    let staged = staged!("pack" / "torrentio", "pack" / "comet", "pack" / "torz");
+    concurrent_scrapes(staged, scraper_mock(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn core_v1_and_v2_scrapers_share_the_pool_under_concurrency() {
+    let staged = staged!("dist-test" / "scraper-v1-fixture", "dist-test" / "scraper-v2");
+    concurrent_scrapes(staged, fixture_scraper_mock(5)).await;
+}
+
+fn fixture_scraper_mock(latency_ms: u64) -> MockTransport {
+    MockTransport::new(move |req| {
+        assert_eq!(req.url.host_str(), Some("streams.velvet.test"));
+        Reply::raw(fixture("torrentio_movie.json")).after(latency_ms)
+    })
+}
+
+async fn concurrent_scrapes(staged: Staged, mock: MockTransport) {
     let host = Arc::new(load(&staged, secrets(), &mock).await);
     let expected = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await.len();
     assert!(expected > 0);
-    // 24 concurrent fan-outs x 3 scrapers = 72 guest calls through 16 permits.
+    // 24 concurrent fan-outs through the 16 guest-call permits.
     let mut set = tokio::task::JoinSet::new();
     for _ in 0..24 {
         let host = host.clone();
@@ -808,7 +889,7 @@ async fn pooled_instances_handle_concurrent_fan_outs_beyond_the_call_permits() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn series_scrape_uses_episode_path() {
-    let staged = staged!("dist" / "torrentio");
+    let staged = staged!("pack" / "torrentio");
     let mock = MockTransport::new(|_| Reply::json(json!({"streams": []})));
     let host = load(&staged, secrets(), &mock).await;
     let ids = ExternalIds { imdb: Some("tt0944947".into()), ..Default::default() };
@@ -855,12 +936,12 @@ fn premiumize_reply(req: &OutboundRequest) -> Reply {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn premiumize_cache_check_and_episode_resolve() {
-    premiumize_flow(staged!("dist" / "premiumize")).await;
+    premiumize_flow(staged!("pack" / "premiumize")).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn premiumize_v1_fixture_keeps_the_same_flow() {
-    premiumize_flow(staged!("dist-test" / "premiumize-v1")).await;
+    premiumize_flow(staged!("pack-v1" / "premiumize-v1")).await;
 }
 
 async fn premiumize_flow(staged: Staged) {
@@ -959,7 +1040,7 @@ fn realdebrid_mock() -> MockTransport {
 #[tokio::test(flavor = "multi_thread")]
 async fn realdebrid_cache_check_and_resolve_flow() {
     // The frozen velvet:provider@0.1.0 build keeps its exact behaviour.
-    let staged = staged!("dist-test" / "realdebrid-v1");
+    let staged = staged!("pack-v1" / "realdebrid-v1");
     let mock = realdebrid_mock();
     let host = load(&staged, secrets(), &mock).await;
 
@@ -1015,7 +1096,7 @@ async fn realdebrid_cache_check_and_resolve_flow() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn debrid_priority_fallback_and_unconfigured_skip() {
-    let staged = staged!("dist" / "premiumize", "dist" / "realdebrid");
+    let staged = staged!("pack" / "premiumize", "pack" / "realdebrid");
     let rd = realdebrid_mock();
     let rd2 = rd.clone();
     let mock = MockTransport::new(move |req| match req.url.host_str() {
@@ -1053,7 +1134,7 @@ async fn anime_episode_file_selection_handles_fansub_packs_file_idx_and_single_f
     const HASH_SINGLE: &str = "3333333333333333333333333333333333333333";
     const HASH_WRONG_S01: &str = "4444444444444444444444444444444444444444";
 
-    let staged = staged!("dist" / "premiumize");
+    let staged = staged!("pack" / "premiumize");
     let mock = MockTransport::new(|req| match req.url.path() {
         "/api/transfer/directdl" => {
             let body = body_str(req);
@@ -1112,7 +1193,7 @@ async fn anime_episode_file_selection_handles_fansub_packs_file_idx_and_single_f
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "hits public Stremio addons over the network"]
 async fn live_public_scrapers_via_reqwest_transport() {
-    let staged = staged!("dist" / "torrentio", "dist" / "torz");
+    let staged = staged!("pack" / "torrentio", "pack" / "torz");
     let host = PluginHost::load_from_dir(&staged.0, SecretConfig::default()).await.unwrap();
     let started = Instant::now();
     let streams = host.scrape_all(&matrix_ids(), MediaKind::Movie, "The Matrix", Some(1999), None, None).await;
@@ -1385,7 +1466,7 @@ async fn host_parser_matches_moonbit_stremio_parser_on_every_fixture() {
     let update = std::env::var_os("VELVET_UPDATE_GOLDEN").is_some();
     let mut generated = std::collections::BTreeMap::new();
     for (plugin, upstream, fixture_name) in PARITY_FIXTURES {
-        let staged = staged!("dist" / "torrentio", "dist" / "comet", "dist" / "torz");
+        let staged = staged!("pack" / "torrentio", "pack" / "comet", "pack" / "torz");
         let body = fixture(fixture_name);
         let mock = MockTransport::new(move |req| match req.url.host_str() {
             Some(h) if h == upstream || h == "mirror.example.com" => Reply::raw(body.clone()),
@@ -1421,7 +1502,7 @@ async fn host_parser_matches_moonbit_stremio_parser_on_every_fixture() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn builtin_scrapers_and_custom_addons_resolve_in_parallel() {
-    let staged = staged!("dist" / "torrentio", "dist" / "comet", "dist" / "torz");
+    let staged = staged!("pack" / "torrentio", "pack" / "comet", "pack" / "torz");
     let mock = MockTransport::new(|req| match req.url.host_str() {
         Some("torrentio.strem.fun") => Reply::raw(fixture("torrentio_movie.json")).after(400),
         Some("stremthru.13377001.xyz") => Reply::raw(fixture("torz_movie.json")).after(400),
@@ -1641,7 +1722,7 @@ fn realdebrid_v2_mock() -> MockTransport {
 #[tokio::test(flavor = "multi_thread")]
 async fn realdebrid_v2_typed_cache_inspect_account_and_exact_resolve() {
     use velvet_plugins::{CacheAnswer, DebridFailure, FileSelector};
-    let staged = staged!("dist" / "realdebrid");
+    let staged = staged!("pack" / "realdebrid");
     let mock = realdebrid_v2_mock();
     let host = load(&staged, secrets(), &mock).await;
     let caps = host.debrid_capabilities("realdebrid").unwrap();
@@ -1740,7 +1821,7 @@ async fn realdebrid_v2_typed_cache_inspect_account_and_exact_resolve() {
 #[tokio::test(flavor = "multi_thread")]
 async fn realdebrid_v2_worst_case_resolve_keeps_its_cleanup_inside_the_allowance() {
     use velvet_plugins::{DebridFailure, FileSelector};
-    let staged = staged!("dist" / "realdebrid");
+    let staged = staged!("pack" / "realdebrid");
     let inner = realdebrid_mock().handler.clone();
     let mock = MockTransport::new(move |req| {
         let path = req.url.path().trim_start_matches("/rest/1.0");
@@ -1835,7 +1916,7 @@ async fn realdebrid_v2_worst_case_resolve_keeps_its_cleanup_inside_the_allowance
 #[tokio::test(flavor = "multi_thread")]
 async fn shipped_v2_debrid_plugins_type_rate_limits_and_refuse_unsupported_selectors_up_front() {
     use velvet_plugins::{DebridFailure, FileSelector};
-    let staged = staged!("dist" / "realdebrid", "dist" / "premiumize");
+    let staged = staged!("pack" / "realdebrid", "pack" / "premiumize");
     let mock = MockTransport::new(|_| {
         Reply::status(429, r#"{"status":"error","message":"Too many requests","error":"too_many_requests","error_code":34}"#)
             .header("Retry-After", "90")
@@ -1865,7 +1946,7 @@ async fn shipped_v2_debrid_plugins_type_rate_limits_and_refuse_unsupported_selec
 #[tokio::test(flavor = "multi_thread")]
 async fn a_later_rate_limited_chunk_keeps_earlier_answers_and_flags_the_backoff() {
     use velvet_plugins::CacheAnswer;
-    let staged = staged!("dist" / "realdebrid");
+    let staged = staged!("pack" / "realdebrid");
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
     let mock = MockTransport::new(move |req| {
@@ -1900,7 +1981,7 @@ async fn a_later_rate_limited_chunk_keeps_earlier_answers_and_flags_the_backoff(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_503_with_retry_after_stops_the_remaining_chunks_at_the_host() {
     use velvet_plugins::CacheAnswer;
-    let staged = staged!("dist" / "realdebrid");
+    let staged = staged!("pack" / "realdebrid");
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = calls.clone();
     let mock = MockTransport::new(move |req| {
@@ -1935,7 +2016,7 @@ async fn a_503_with_retry_after_stops_the_remaining_chunks_at_the_host() {
 #[tokio::test(flavor = "multi_thread")]
 async fn hex_and_base32_spellings_of_one_torrent_are_each_answered() {
     use velvet_plugins::CacheAnswer;
-    let staged = staged!("dist" / "realdebrid");
+    let staged = staged!("pack" / "realdebrid");
     let mock = realdebrid_v2_mock();
     let host = load(&staged, secrets(), &mock).await;
     let base32 = hex_to_base32(HASH_A);
@@ -2217,13 +2298,48 @@ async fn scraper_v2_gets_typed_keys_coordinates_and_size_scopes() {
     assert_eq!(host.scrape_all_target(&movie).await.len(), 3);
 }
 
+#[tokio::test]
+async fn core_fixtures_link_both_abis_and_choose_the_higher_abi_on_collision() {
+    let staged = staged!(
+        "dist-test" / "debrid-v1-fixture",
+        "dist-test" / "debrid-v1-legacy",
+        "dist-test" / "debrid-v2-probe",
+        "dist-test" / "scraper-v1-fixture",
+        "dist-test" / "scraper-v2",
+    );
+    let mock = MockTransport::new(|_| Reply::status(500, "unused"));
+    let host = load(&staged, secrets(), &mock).await;
+    let mut loaded: Vec<_> = host
+        .loaded_plugins()
+        .into_iter()
+        .map(|p| (p.id, p.abi))
+        .collect();
+    loaded.sort();
+    assert_eq!(
+        loaded
+            .iter()
+            .map(|(id, abi)| (id.as_str(), abi.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("premiumize", "0.1"),
+            ("realdebrid", "0.2"),
+            ("scraper-v1-fixture", "0.1"),
+            ("scraper-v2", "0.2")
+        ],
+    );
+    assert_eq!(host.resolve_allowance("premiumize"), 5);
+    assert!(!host.debrid_capabilities("premiumize").unwrap().typed);
+    assert!(host.debrid_capabilities("realdebrid").unwrap().typed);
+    assert!(mock.requests().is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn v1_and_v2_load_side_by_side_and_the_higher_abi_wins_an_id() {
     let staged = staged!(
-        "dist-test" / "realdebrid-v1",
-        "dist" / "realdebrid",
-        "dist-test" / "premiumize-v1",
-        "dist" / "torrentio",
+        "pack-v1" / "realdebrid-v1",
+        "pack" / "realdebrid",
+        "pack-v1" / "premiumize-v1",
+        "pack" / "torrentio",
         "dist-test" / "scraper-v2",
     );
     let mock = MockTransport::new(|_| Reply::status(500, "unused"));

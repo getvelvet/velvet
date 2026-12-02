@@ -59,7 +59,7 @@ RUN <<'EOF'
 set -euo pipefail
 mkdir -p /out
 shopt -s nullglob
-SHIPPED_PLUGINS=(tmdb trakt anilist torrentio comet torz seadex nyaa premiumize realdebrid torbox)
+SHIPPED_PLUGINS=(tmdb trakt anilist)
 prebuilt=(plugins/dist/*.component.wasm)
 
 all_shipped_present() {
@@ -229,10 +229,10 @@ RUN apt-get update \
  && useradd --uid "${VELVET_UID}" --gid velvet --home-dir /config --no-create-home \
       --shell /usr/sbin/nologin velvet \
  && mkdir -p /config /data /usr/share/velvet/plugins \
- && chown velvet:velvet /config /data
+ && chown velvet:velvet /config /data /usr/share/velvet/plugins
 
 COPY --from=brain /out/velvet-brain /usr/local/bin/velvet-brain
-COPY --from=plugins /out/ /usr/share/velvet/plugins/
+COPY --chown=${VELVET_UID}:${VELVET_GID} --from=plugins /out/ /usr/share/velvet/plugins/
 COPY web-remote/ /usr/share/velvet/web-remote/
 COPY velvet.example.toml /usr/share/velvet/velvet.example.toml
 COPY LICENSE LICENSE-MIT THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE /usr/share/velvet/

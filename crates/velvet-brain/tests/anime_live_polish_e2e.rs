@@ -24,25 +24,29 @@ use velvet_plugins::{HttpTransport, OutboundRequest, OutboundResponse, SecretCon
 use velvet_proto::anime::{AnimeDiscoveryCatalog, WorkDetailResponse, WorkUnitsResponse};
 use velvet_proto::{ExternalIds, FeedPageResponse, MediaItem, MediaKind, WatchProgress};
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
+#[path = "../../../testdata/plugin_components.rs"]
+mod plugin_components;
 
-fn copy_component(dest_dir: &Path, name: &str) -> bool {
-    let root = std::env::var_os("VELVET_PLUGIN_FIXTURES")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root().join("plugins"));
-    let src = root.join("dist").join(format!("{name}.component.wasm"));
-    if !src.exists() {
-        let skip = std::env::var("VELVET_SKIP_PLUGINS")
-            .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        if skip && std::env::var_os("VELVET_REQUIRE_PLUGINS").is_none() {
-            return false;
+fn copy_component(dest_dir: &Path, group: &str, name: &str) -> bool {
+    let source = match std::env::var_os("VELVET_PLUGIN_FIXTURES") {
+        Some(root) if group != "pack" => {
+            let path = PathBuf::from(root).join(group).join(format!("{name}.component.wasm"));
+            if !path.is_file()
+                && std::env::var("VELVET_SKIP_PLUGINS")
+                    .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                && std::env::var_os("VELVET_REQUIRE_PLUGINS").is_none()
+            {
+                return false;
+            }
+            path
         }
-        panic!("{} missing — run ./plugins/build.sh", src.display());
-    }
-    std::fs::copy(&src, dest_dir.join(format!("{name}.component.wasm"))).unwrap();
+        _ => match plugin_components::component(group, name) {
+            Some(path) => path,
+            None => return false,
+        },
+    };
+    std::fs::copy(&source, dest_dir.join(format!("{name}.component.wasm")))
+        .unwrap_or_else(|error| panic!("copy {}: {error}", source.display()));
     true
 }
 
@@ -173,7 +177,7 @@ async fn live_polish_poison_heal_studios_episode_stills_and_tmdb_spine() {
     let dir = std::env::temp_dir().join(format!("velvet-anime-polish-{}", uuid::Uuid::new_v4()));
     let plugins_dir = dir.join("plugins");
     std::fs::create_dir_all(&plugins_dir).unwrap();
-    if !copy_component(&plugins_dir, "anilist") {
+    if !copy_component(&plugins_dir, "dist", "anilist") {
         let _ = std::fs::remove_dir_all(&dir);
         return;
     }
@@ -358,7 +362,7 @@ async fn anilist_discovered_works_link_to_tmdb_and_partial_cour_resume_wins() {
     let dir = std::env::temp_dir().join(format!("velvet-anime-reverse-{}", uuid::Uuid::new_v4()));
     let plugins_dir = dir.join("plugins");
     std::fs::create_dir_all(&plugins_dir).unwrap();
-    if !copy_component(&plugins_dir, "anilist") {
+    if !copy_component(&plugins_dir, "dist", "anilist") {
         let _ = std::fs::remove_dir_all(&dir);
         return;
     }
@@ -445,7 +449,7 @@ impl HttpTransport for PackTransport {
                 headers: vec![("content-type".into(), "application/json".into())],
                 body: serde_json::to_vec(&body).unwrap(),
             };
-            if host.contains("torrentio") {
+            if host.contains("torrentio") || host == "streams.velvet.test" {
                 let streams = if path.contains("tt22248376:1:30") {
                     json!([{
                         "name": "Torrentio\n1080p",
@@ -480,14 +484,31 @@ impl HttpTransport for PackTransport {
 
 #[tokio::test]
 async fn native_cour_plays_pick_the_show_numbered_file_from_imdb_packs() {
+    native_cour_playback_with(false).await;
+}
+
+#[tokio::test]
+async fn pack_native_cour_plays_pick_the_show_numbered_file_from_imdb_packs() {
+    native_cour_playback_with(true).await;
+}
+
+async fn native_cour_playback_with(pack: bool) {
     use velvet_proto::AliasSpan;
     use velvet_proto::works::{EdgeKind, EntityAlias, EntityEdge, EntityKind, WorkDomain, WorkRecord};
     use velvet_proto::{StreamResolveRequest, StreamResolveResponse};
     let dir = std::env::temp_dir().join(format!("velvet-anime-pack-{}", uuid::Uuid::new_v4()));
     let plugins_dir = dir.join("plugins");
     std::fs::create_dir_all(&plugins_dir).unwrap();
-    for name in ["torrentio", "premiumize"] {
-        if !copy_component(&plugins_dir, name) {
+    let components = if pack {
+        [("pack", "torrentio"), ("pack", "premiumize")]
+    } else {
+        [
+            ("dist-test", "scraper-v1-fixture"),
+            ("dist-test", "debrid-v1-fixture"),
+        ]
+    };
+    for (group, name) in components {
+        if !copy_component(&plugins_dir, group, name) {
             let _ = std::fs::remove_dir_all(&dir);
             return;
         }

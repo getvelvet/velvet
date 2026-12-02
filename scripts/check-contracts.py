@@ -365,6 +365,29 @@ def check_discovery_catalog_parity() -> None:
     print(f"  [ok] Discovery catalog parity: {len(rs_cats)} categories ({studios} studios, {networks} networks) match Rust <-> Zig")
 
 
+def check_plugin_distribution() -> None:
+    core = {"tmdb", "trakt", "anilist"}
+    build = (ROOT / "plugins/build.sh").read_text()
+    docker = (ROOT / "Dockerfile").read_text()
+    release = (ROOT / ".github/workflows/release.yml").read_text()
+    assert set(re.findall(r'^  "([\w-]+):[^"]*:prod:v[12]"$', build, re.M)) == core
+    assert set(extract_one(docker, r"SHIPPED_PLUGINS=\(([^)]+)\)", "Docker plugins").split()) == core
+    assert set(extract_one(release, r'SHIPPED_PLUGINS: "([^"]+)"', "release plugins").split()) == core
+
+    # A core-only checkout still verifies the delivery contract. A checkout
+    # with the staged pack also guards the standalone copies against drift.
+    pack = ROOT / "provider-pack"
+    if pack.is_dir():
+        for source, snapshot in (
+            (ROOT / "plugins/build-component.sh", pack / "build-component.sh"),
+            *((p, pack / "wit" / p.name) for p in (ROOT / "wit").glob("*.wit")),
+            *((p, pack / p.relative_to(ROOT / "plugins"))
+              for p in (ROOT / "plugins/common").rglob("*") if p.is_file()),
+        ):
+            assert source.read_bytes() == snapshot.read_bytes(), f"standalone provider pack snapshot drift: {snapshot}"
+    print("  [ok] Core build, Docker, and release ship the same three plugins")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--so", action="append", default=[], help="Built libvelvet_engine.so to verify with nm -D")
@@ -373,6 +396,7 @@ def main() -> int:
     check_enum_parity()
     check_caption_enum_parity()
     check_toolchain_pins()
+    check_plugin_distribution()
     check_web_font_budgets()
     check_goose_freshness()
     check_discovery_catalog_parity()
