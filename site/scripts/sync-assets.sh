@@ -27,6 +27,8 @@ COPIES=(
   "docs/images/browse.webp:screens/browse.webp"
   "docs/images/detail-trailer.webp:screens/detail-trailer.webp"
   "docs/images/playback-osd.webp:screens/playback-osd.webp"
+  "docs/images/source-picker.webp:screens/source-picker.webp"
+  "docs/images/settings-subtitles.webp:screens/settings-subtitles.webp"
   "docs/images/web-remote-compact.webp:screens/web-remote-compact.webp"
 )
 

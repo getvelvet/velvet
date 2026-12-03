@@ -37,6 +37,16 @@ test("GET / renders the showcase with the headline, install tabs, and real captu
   assert.equal(app.github.calls.length, 0, "the home page makes no outbound request");
 });
 
+test("GET / V1 Preview renders hardware-truth proof, phone Watch Here, LG webOS preview, and shipped ledger", async () => {
+  const html = await (await createApp().request("/")).text();
+  assert.ok(html.includes("/assets/screens/source-picker.webp"));
+  assert.ok(html.includes("/assets/screens/settings-subtitles.webp"));
+  assert.ok(html.includes("Optical native") && html.includes("Heavy for optical") && html.includes("Audio unverified"));
+  assert.ok(html.includes("Night mix") && html.includes("Subtitles from the MKV itself"));
+  assert.ok(html.includes("scripts/sideload-webos.sh --tv &lt;tv-ip&gt;"));
+  assert.ok(html.includes("Shipped in V1 Preview"));
+});
+
 test("brand rule: pages carry the wordmark in navigation and never the Parted Curtain V in content", async () => {
   const app = createApp();
   for (const path of ["/", "/cla", "/missing"]) {

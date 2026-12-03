@@ -18,8 +18,21 @@ export interface HomeModel {
 export const TRACKS: { key: FeatureKey; title: string; line: string }[] = [
   { key: "tvos", title: "Apple TV / tvOS", line: "A native tvOS client on the same brain." },
   { key: "play_store", title: "Google Play auto-updates", line: "A Play Store listing, so Google TV keeps itself current." },
-  { key: "media_adapters", title: "Jellyfin / Plex / WebDAV adapters", line: "Play from a library you already host, beside your debrid sources." },
+  {
+    key: "media_adapters",
+    title: "Jellyfin / Plex / WebDAV adapters",
+    line: "Play from a Jellyfin, Plex, or WebDAV server you already run. Local folders already work.",
+  },
   { key: "cloud_relay", title: "Velvet Cloud Relay", line: "An optional hosted relay for reaching your brain away from home." },
+];
+
+const SHIPPED_V1: { label: string; detail: string }[] = [
+  { label: "Phone Watch Here & Night mix", detail: "Same print in Safari or Chrome at /remote, with a switchable dialogue mix." },
+  { label: "Embedded MKV subtitles", detail: "Read directly from the file’s Cues index — zero ffmpeg demux, Signs & Songs auto-picked." },
+  { label: "LG webOS preview (Path A2)", detail: "Shared Zig core compiled to Wasm32 driving a 60 fps retained DOM shell + Starfish direct play." },
+  { label: "Local library folders", detail: "MKV and MP4 drives on your Linux brain beside debrid sources, with local sidecars." },
+  { label: "Native anime & opt-in wrestling", detail: "AniList franchise spine and SeaDex ranking; spoiler-free wrestling when enabled." },
+  { label: "Projection Glass captions", detail: "Minimal, Glass, Cinema, and High Contrast caption styles rendered at living-room scale." },
 ];
 
 function groupCode(code: string): string {
@@ -65,6 +78,7 @@ export function renderHome(model: HomeModel): string {
 
   const nav = html`<ul class="nav-links">
       <li class="nav-wide"><a href="#architecture">Architecture</a></li>
+      <li class="nav-wide"><a href="#the-print">The print</a></li>
       <li><a href="#install">Install</a></li>
       <li class="nav-wide"><a href="#gallery">Gallery</a></li>
       <li class="nav-wide"><a href="#roadmap">Roadmap</a></li>
@@ -74,13 +88,14 @@ export function renderHome(model: HomeModel): string {
   const main = html`<section class="hero" aria-labelledby="hero-title">
   <div class="hero-drape" aria-hidden="true"></div>
   <div class="wrap hero-inner">
-    <p class="caps hero-eyebrow">Self-hosted <span class="dot">·</span> Android TV &amp; Fire TV<span class="eyebrow-wide"> <span class="dot">·</span> Open source</span></p>
+    <p class="caps hero-eyebrow">Self-hosted <span class="dot">·</span> Open source<span class="eyebrow-wide"> <span class="dot">·</span> V1 Preview</span></p>
     <h1 id="hero-title">Private living-room cinema. <span class="hero-line">Zero transcode, pure signal.</span></h1>
-    <p class="hero-lede">Velvet is a streaming engine you host yourself. An always-on brain finds the stream your TV can play natively, and a thin TV client hands it straight to the hardware decoder.</p>
+    <p class="hero-lede">Velvet is a streaming engine you host yourself. An always-on brain finds the print each screen can play natively and hands it straight to the hardware decoder. The picture is never re-encoded.</p>
     <p class="hero-actions">
       <a class="button button-primary" href="#install">Install</a>
       <a class="button" href="${model.repoUrl}">View on GitHub</a>
     </p>
+    <p class="caps hero-screens"><span class="nowrap">Android TV</span> <span class="dot">·</span> <span class="nowrap">Google TV</span> <span class="dot">·</span> <span class="nowrap">Fire TV</span> <span class="dot">·</span> <span class="nowrap">LG webOS preview</span> <span class="dot">·</span> <span class="nowrap">Phone &amp; laptop</span></p>
     <figure class="screen hero-screen">
       <img src="/assets/screens/browse.webp" width="1920" height="1080" alt="Velvet on a TV: the Movies wall with Trending selected, a six-poster row, and one metadata line reading 2026, PG-13, 2h 45m, ends at 12:27 AM." fetchpriority="high">
       <figcaption class="caps">Browse <span class="dot">·</span> Captured from the TV engine at 1920 × 1080</figcaption>
@@ -92,50 +107,158 @@ export function renderHome(model: HomeModel): string {
   <div class="wrap">
     <p class="caps">Architecture</p>
     <h2 id="architecture-title">One brain in the house. Thin screens around it.</h2>
-    <div class="facts">
-      <div class="fact">
-        <p class="caps fact-label">Brain</p>
-        <h3>Always-on Brain</h3>
-        <p>A headless Rust service on a machine you already leave running. It keeps catalogs warm, ranks every stream for each TV’s real codec and audio path, and syncs watch state across the house.</p>
+    <div class="signal-figure" role="figure" aria-label="Velvet signal paths for TVs and phones">
+      <div class="signal-lane">
+        <p class="caps signal-lane-label">Living-room TV path</p>
+        <div class="signal-nodes">
+          <div class="signal-node">
+            <strong>Debrid or local drive</strong>
+            <span>Original MKV / MP4</span>
+          </div>
+          <span class="signal-arrow" aria-hidden="true">→</span>
+          <div class="signal-node signal-node-accent">
+            <strong>TV hardware decoder</strong>
+            <span>Direct play · 4K HDR untouched</span>
+          </div>
+        </div>
+        <p class="signal-note">The brain probes headers and ranks prints, then steps out of the video path. Android TV, Fire TV, and LG webOS pull video straight into hardware.</p>
       </div>
-      <div class="fact">
-        <p class="caps fact-label">Television</p>
-        <h3>Thin Zig/GLES TV Engine</h3>
-        <p>A native client for Android TV, Google TV, and Fire TV. The interface floats over the hardware decoder, so 4K HDR and Dolby Vision arrive untouched. Nothing is transcoded.</p>
-      </div>
-      <div class="fact">
-        <p class="caps fact-label">Phone</p>
-        <h3>Phone Remote &amp; Bedside Catch</h3>
-        <p>The remote is a page your brain serves on your own network: <span class="nowrap">D-pad</span>, search, send to TV. The Catch hands a film from the TV to your phone at the same second, and back again.</p>
-      </div>
-      <div class="fact">
-        <p class="caps fact-label">License</p>
-        <h3>Open Source</h3>
-        <p>AGPLv3 for the brain and the clients. The plugin interface, the WIT ABI, is MIT, so anyone can write a provider plugin and license it as they choose.</p>
+      <div class="signal-lane">
+        <p class="caps signal-lane-label">Phone &amp; browser path</p>
+        <div class="signal-nodes">
+          <div class="signal-node">
+            <strong>Same print</strong>
+            <span>Video copied (<code>-c:v copy</code>)</span>
+          </div>
+          <span class="signal-arrow" aria-hidden="true">→</span>
+          <div class="signal-node">
+            <strong>Browser at <code>/remote</code></strong>
+            <span>Remuxed container + Night mix + MKV subs</span>
+          </div>
+        </div>
+        <p class="signal-note">When you catch a film on your phone or laptop, the brain remuxes the container without re-encoding a single video frame and streams embedded MKV subtitles on demand.</p>
       </div>
     </div>
+    <div class="facts facts-three">
+      <div class="fact">
+        <p class="caps fact-label">Brain</p>
+        <h3>Always-on Rust Brain</h3>
+        <p>A headless service on a machine you already leave running. It keeps catalogs warm, byte-probes candidate prints for every TV’s real codec and audio path, and syncs watch state across the house.</p>
+      </div>
+      <div class="fact">
+        <p class="caps fact-label">Screens</p>
+        <h3>One Zig Core, Thin Clients</h3>
+        <p>Native Zig/GLES on Android TV, Google TV, and Fire TV; the same Zig state core compiled to Wasm32 driving a 60 fps DOM shell on LG webOS preview; and zero-install Watch Here in any browser.</p>
+      </div>
+      <div class="fact">
+        <p class="caps fact-label">Plugins &amp; License</p>
+        <h3>Open Source, Sandboxed</h3>
+        <p>AGPLv3 for the brain and clients. Every provider plugin runs inside a Wasmtime sandbox on an MIT-licensed WIT ABI, so anyone can write and share adapters without touching the core.</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section class="section" id="the-print" aria-labelledby="print-title">
+  <div class="wrap proof-split">
+    <figure class="screen proof-screen">
+      <img src="/assets/screens/source-picker.webp" width="1920" height="1080" loading="lazy" alt="Choose Source dialog on Velvet TV showing 4K WEB-DL DV HEVC AC3 5.1 highlighted as Optical native, 4K Remux TrueHD 7.1 labeled Heavy for optical, and 1080p AAC labeled Audio unverified.">
+      <figcaption class="caps">Choose Source <span class="dot">·</span> Hardware-truth ranking in 312 ms</figcaption>
+    </figure>
+    <div class="proof-copy">
+      <p class="caps">The print</p>
+      <h2 id="print-title">It ranks for the TV you actually own.</h2>
+      <p class="section-lede">Release names lie and soundbars have real limits. The brain byte-probes each candidate against that TV’s real audio link and decoder before you press play.</p>
+      <dl class="truth-list">
+        <div class="truth-row">
+          <dt>Optical native</dt>
+          <dd>AC-3 or DTS 5.1 that passes cleanly over TOSLINK optical without dropping surround channels.</dd>
+        </div>
+        <div class="truth-row">
+          <dt>Heavy for optical</dt>
+          <dd>Lossless TrueHD 7.1 flagged honestly on optical sets instead of silently breaking audio.</dd>
+        </div>
+        <div class="truth-row">
+          <dt>Audio unverified</dt>
+          <dd>Never guesses when a file header could not be confirmed; you see what the brain verified.</dd>
+        </div>
+      </dl>
+    </div>
+  </div>
+</section>
+
+<section class="section" id="phone" aria-labelledby="phone-title">
+  <div class="wrap phone-split">
+    <div class="phone-copy">
+      <p class="caps">Phone &amp; browser</p>
+      <h2 id="phone-title">No TV required.</h2>
+      <p class="section-lede">Your brain serves a companion remote and full bedside player at <code>/remote</code>. Start a film right in your hand, or catch what is playing in the living room at the exact same second.</p>
+      <dl class="phone-facts">
+        <div>
+          <dt>Same print</dt>
+          <dd>Video frames are copied untouched into a browser-friendly container; no GPU transcode farm needed.</dd>
+        </div>
+        <div>
+          <dt>Night mix</dt>
+          <dd>A dialogue-forward stereo mix you can flip on mid-film when the house is asleep.</dd>
+        </div>
+        <div>
+          <dt>Subtitles from the MKV itself</dt>
+          <dd>Windowed <code>Cues</code> extraction reads embedded ASS and SRT tracks straight out of multi-gigabyte MKVs without demuxing the whole file.</dd>
+        </div>
+        <div>
+          <dt>Sized for the link</dt>
+          <dd>Caps mobile bitrate automatically — around 15 Mbps at home on Wi-Fi and 10 Mbps away over Tailscale.</dd>
+        </div>
+      </dl>
+    </div>
+    <figure class="screen phone-screen">
+      <img src="/assets/screens/web-remote-compact.webp" width="780" height="1688" loading="lazy" alt="Velvet Phone Remote and Watch Here companion served by the brain at /remote.">
+      <figcaption><span class="caps">Served at <code>/remote</code></span> Nothing to install. Works in Safari and Chrome on your own network.</figcaption>
+    </figure>
+  </div>
+</section>
+
+<section class="section" id="programme" aria-labelledby="programme-title">
+  <div class="wrap">
+    <p class="caps">Programme</p>
+    <h2 id="programme-title">Built for how people actually watch.</h2>
+    <ul class="programme-list">
+      <li class="programme-row">
+        <h3>Your own drives</h3>
+        <p>Point your Linux brain at local MKV and MP4 folders and play them right beside debrid sources, complete with local sidecar subtitles and shared watch progress.</p>
+      </li>
+      <li class="programme-row">
+        <h3>Anime, natively</h3>
+        <p>AniList franchise spines and seasons work out of the box with zero API keys, paired with SeaDex release ranking and automatic English / Signs &amp; Songs subtitle selection.</p>
+      </li>
+      <li class="programme-row">
+        <h3>Wrestling, if you ask</h3>
+        <p>Off by default so it never clutters TV Shows. Turn it on once for newest-first event ordering, neutral titles, no spoiler stills, and suppressed Up Next.</p>
+      </li>
+    </ul>
   </div>
 </section>
 
 <section class="section" id="install" aria-labelledby="install-title">
   <div class="wrap">
     <p class="caps">Install</p>
-    <h2 id="install-title">Four ways in.</h2>
-    <p class="section-lede">Start the brain on an always-on machine, then put the app on a TV. The TV finds the brain by itself on the same network.</p>
+    <h2 id="install-title">A brain, then a screen.</h2>
+    <p class="section-lede">Start the brain on an always-on machine, then open Velvet on your TV or phone. Screens find the brain automatically on the same network.</p>
 
     <div class="tabs" data-tabs>
       <div class="tablist" role="tablist" aria-label="Install method">
         <button type="button" role="tab" id="tab-agent" aria-controls="install-agent" aria-selected="true">Agent Skill</button>
         <button type="button" role="tab" id="tab-docker" aria-controls="install-docker" aria-selected="false" tabindex="-1">Docker</button>
         <button type="button" role="tab" id="tab-binary" aria-controls="install-binary" aria-selected="false" tabindex="-1">Binary</button>
-        <button type="button" role="tab" id="tab-tv" aria-controls="install-tv" aria-selected="false" tabindex="-1">TV App</button>
+        <button type="button" role="tab" id="tab-tv" aria-controls="install-tv" aria-selected="false" tabindex="-1">Screens</button>
       </div>
 
       <div class="panel" role="tabpanel" id="install-agent" aria-labelledby="tab-agent" tabindex="0">
         <h3 class="panel-title">Agent Skill</h3>
         <p>Hand the whole setup to your coding agent. The skill installs the brain, connects your providers, and pairs a TV, and it never sees your API keys.</p>
         ${command("cmd-agent", "Add the Velvet setup skill", `npx skills add ${model.repoSlug} --skill velvet-setup`)}
-        <p class="panel-note">Then ask it to set up Velvet on this machine. <a href="${skillUrl}">Read the playbook it follows</a>.</p>
+        <p class="panel-note">Then ask it to set up Velvet on this machine. <a href="${skillUrl}">Read the playbook it follows</a>. <a class="nowrap" href="#install-tv" data-tab-target="install-tv">Next: add a screen →</a></p>
       </div>
 
       <div class="panel" role="tabpanel" id="install-docker" aria-labelledby="tab-docker" tabindex="0">
@@ -148,51 +271,77 @@ export function renderHome(model: HomeModel): string {
         )}
         <p class="panel-note">Then add your provider keys on the page this prints:</p>
         ${command("cmd-docker-setup", "Print the setup link", "docker compose exec velvet velvet setup-url")}
+        <p class="panel-note"><a class="nowrap" href="#install-tv" data-tab-target="install-tv">Next: add a screen →</a></p>
       </div>
 
       <div class="panel" role="tabpanel" id="install-binary" aria-labelledby="tab-binary" tabindex="0">
         <h3 class="panel-title">Binary</h3>
         <p>For Linux on x86_64 or arm64, and macOS on Apple silicon.</p>
         ${command("cmd-binary", "Install the prebuilt brain", `curl -fsSL ${model.origin}/install.sh | bash`)}
-        <p class="panel-note">The script downloads the release and <code>SHA256SUMS.txt</code> from GitHub, and stops before unpacking unless the SHA-256 checksum matches. <a href="/install.sh">Read it first</a>. It ends by printing the three commands that start the service.</p>
+        <p class="panel-note">The script downloads the release and <code>SHA256SUMS.txt</code> from GitHub, and stops before unpacking unless the SHA-256 checksum matches. <a href="/install.sh">Read it first</a>. It ends by printing the three commands that start the service. <a class="nowrap" href="#install-tv" data-tab-target="install-tv">Next: add a screen →</a></p>
       </div>
 
       <div class="panel" role="tabpanel" id="install-tv" aria-labelledby="tab-tv" tabindex="0">
-        <h3 class="panel-title">TV App</h3>
-        <p>For Fire TV and Google TV on Android 9 or newer. The address below always serves the newest signed APK.</p>
-        <div class="tv-grid">
-          <div class="tv-col">
-            <p class="caps tv-label">With Downloader</p>
-            <ol class="steps">
-              <li>Install <strong>Downloader</strong> by AFTVnews from the Appstore or Google Play.</li>
-              <li>Allow it to install unknown apps when the TV asks.</li>
-              <li>Enter the code, or type the address.</li>
-            </ol>
-            <dl class="tv-code">
-              <div>
-                <dt class="caps">Downloader code</dt>
-                ${
-                  model.downloaderCode
-                    ? html`<dd class="code-digits" id="downloader-code">${groupCode(model.downloaderCode)}</dd>`
-                    : html`<dd class="code-pending" id="downloader-code">Coming soon</dd>`
-                }
+        <h3 class="panel-title">Screens</h3>
+
+        <details class="screen-disclosure" name="screen" open>
+          <summary>Fire TV, Google TV &amp; Android TV</summary>
+          <div class="screen-disclosure-body">
+            <p>For Fire TV, Google TV, and Android TV on Android 9 or newer. The address below always serves the newest signed APK.</p>
+            <div class="tv-grid">
+              <div class="tv-col">
+                <p class="caps tv-label">With Downloader</p>
+                <ol class="steps">
+                  <li>Install <strong>Downloader</strong> by AFTVnews from the Appstore or Google Play.</li>
+                  <li>Allow it to install unknown apps when the TV asks.</li>
+                  <li>Enter the code, or type the address.</li>
+                </ol>
+                <dl class="tv-code">
+                  <div>
+                    <dt class="caps">Downloader code</dt>
+                    ${
+                      model.downloaderCode
+                        ? html`<dd class="code-digits" id="downloader-code">${groupCode(model.downloaderCode)}</dd>`
+                        : html`<dd class="code-pending" id="downloader-code">Coming soon</dd>`
+                    }
+                  </div>
+                  <div>
+                    <dt class="caps">Address</dt>
+                    <dd class="tv-url"><span id="apk-url">${host}/apk</span> <button type="button" class="copy copy-inline" data-copy="apk-url" aria-label="Copy the APK address">Copy</button></dd>
+                  </div>
+                </dl>
               </div>
-              <div>
-                <dt class="caps">Address</dt>
-                <dd class="tv-url"><span id="apk-url">${host}/apk</span> <button type="button" class="copy copy-inline" data-copy="apk-url" aria-label="Copy the APK address">Copy</button></dd>
+              <div class="tv-col">
+                <p class="caps tv-label">Over ADB</p>
+                <p>With ADB debugging switched on in the TV’s developer options:</p>
+                ${command(
+                  "cmd-adb",
+                  "Sideload the APK over ADB",
+                  `curl -fsSLo velvet-tv.apk ${model.origin}/apk\nadb connect <tv-ip>:5555\nadb install -r velvet-tv.apk`,
+                )}
               </div>
-            </dl>
+            </div>
           </div>
-          <div class="tv-col">
-            <p class="caps tv-label">Over ADB</p>
-            <p>With ADB debugging switched on in the TV’s developer options:</p>
+        </details>
+
+        <details class="screen-disclosure" name="screen">
+          <summary>LG webOS TVs <span class="caps preview-tag">Preview</span></summary>
+          <div class="screen-disclosure-body">
+            <p>Runs the same Zig TV state core compiled to Wasm32 over a 60 fps retained DOM shell, with Starfish 4K HDR direct play and windowed MKV subtitles. Sideloads over Developer Mode or rooted SSH with zero LG SDK required:</p>
             ${command(
-              "cmd-adb",
-              "Sideload the APK over ADB",
-              `curl -fsSLo velvet-tv.apk ${model.origin}/apk\nadb connect <tv-ip>:5555\nadb install -r velvet-tv.apk`,
+              "cmd-webos",
+              "Sideload Velvet onto an LG webOS TV",
+              `git clone --depth 1 ${cloneUrl} ~/velvet\ncd ~/velvet && bash scripts/sideload-webos.sh --tv <tv-ip>`,
             )}
           </div>
-        </div>
+        </details>
+
+        <details class="screen-disclosure" name="screen">
+          <summary>Phone, tablet, or laptop</summary>
+          <div class="screen-disclosure-body">
+            <p>Nothing to install. Open <code>http://&lt;your-brain&gt;:7420/remote</code> in Safari or Chrome on your home Wi-Fi or Tailscale network for the remote, Browse wall, and Watch Here player.</p>
+          </div>
+        </details>
       </div>
     </div>
   </div>
@@ -203,20 +352,18 @@ export function renderHome(model: HomeModel): string {
     <p class="caps">From the projection room</p>
     <h2 id="gallery-title">The films bring the color.</h2>
     <p class="section-lede">Every picture here is a capture of the software running. Nothing is mocked up.</p>
-    <div class="gallery">
-      <div class="gallery-main">
-        <figure class="screen">
-          <img src="/assets/screens/detail-trailer.webp" width="1920" height="1080" loading="lazy" alt="Detail view for a film: title, year and end time, a synopsis, Resume and Choose Source buttons, and the official trailer playing muted at the right.">
-          <figcaption><span class="caps">Detail <span class="dot">·</span> Inline trailer</span> One title, one line of metadata, and the time it ends. The trailer plays muted beside it until you ask for sound.</figcaption>
-        </figure>
-        <figure class="screen">
-          <img src="/assets/screens/playback-osd.webp" width="1920" height="1080" loading="lazy" alt="Playback controls over a sunset scene: title and episode at the top with the line 4K, Dolby Vision, HEVC, EAC-3 5.1, a slim progress bar and five buttons at the bottom.">
-          <figcaption><span class="caps">Playback <span class="dot">·</span> Transparent OSD</span> Controls keep to the edges and the middle of the picture stays clear. The spec line reports the stream as it is.</figcaption>
-        </figure>
-      </div>
-      <figure class="screen gallery-phone">
-        <img src="/assets/screens/web-remote-compact.webp" width="780" height="1688" loading="lazy" alt="The phone remote: the connected TV’s name, a search field, a round D-pad with OK in the middle, and Back, Home, and Trailer keys.">
-        <figcaption><span class="caps">Phone Remote</span> Served by your own brain at <code>/remote</code>. Nothing to install, <span class="nowrap">D-pad</span> under your thumb.</figcaption>
+    <div class="gallery-plates">
+      <figure class="screen">
+        <img src="/assets/screens/detail-trailer.webp" width="1920" height="1080" loading="lazy" alt="Detail view for a film: title, year and end time, a synopsis, Resume and Choose Source buttons, and the official trailer playing muted at the right.">
+        <figcaption><span class="caps">Detail <span class="dot">·</span> Inline trailer</span> One title, one line of metadata, and the time it ends. The trailer plays muted beside it until you ask for sound.</figcaption>
+      </figure>
+      <figure class="screen">
+        <img src="/assets/screens/playback-osd.webp" width="1920" height="1080" loading="lazy" alt="Playback controls over a sunset scene: title and episode at the top with the line 4K, Dolby Vision, HEVC, EAC-3 5.1, a slim progress bar and five buttons at the bottom.">
+        <figcaption><span class="caps">Playback <span class="dot">·</span> Transparent OSD</span> Controls keep to the edges and the middle of the picture stays clear. The spec line reports the stream as it is.</figcaption>
+      </figure>
+      <figure class="screen">
+        <img src="/assets/screens/settings-subtitles.webp" width="1920" height="1080" loading="lazy" alt="Velvet Subtitles settings inspector showing Minimal, Glass, Cinema, and High Contrast caption styles with a live specimen preview.">
+        <figcaption><span class="caps">Subtitles <span class="dot">·</span> Projection Glass</span> Four living-room caption treatments with live preview and speaker/SFX semantics.</figcaption>
       </figure>
     </div>
   </div>
@@ -228,6 +375,12 @@ export function renderHome(model: HomeModel): string {
       <p class="caps">Roadmap</p>
       <h2 id="roadmap-title">What should come next?</h2>
       <p class="section-lede">Four tracks are being weighed. None is promised. Mark the ones you would use. The counts help set the order.</p>
+      <div class="shipped-ledger">
+        <p class="caps shipped-heading">Shipped in V1 Preview</p>
+        <ul class="shipped-list">
+          ${SHIPPED_V1.map((item) => html`<li><strong>${item.label}</strong> — ${item.detail}</li>`)}
+        </ul>
+      </div>
     </div>
     <div class="split-body">
     ${model.notice === "thanks" ? html`<p class="notice notice-ok" role="status">Noted. Thank you.</p>` : ""}
@@ -270,7 +423,7 @@ export function renderHome(model: HomeModel): string {
       <h2 id="support-title">Built in the open, by one person.</h2>
     </div>
     <div class="split-body">
-    <p class="section-lede">Velvet is free and stays free. If it earns a place in your living room, sponsoring helps keep the work going.</p>
+    <p class="section-lede">Velvet is free and stays free — AGPLv3 for the brain and clients, MIT for the plugin WIT ABI. If it earns a place in your living room, sponsoring helps keep the work going.</p>
     <p class="hero-actions support-actions">
       <a class="button button-primary" href="${model.sponsorsUrl}">Sponsor on GitHub</a>
       <a class="button" href="/cla">Contribute code</a>
@@ -283,7 +436,7 @@ export function renderHome(model: HomeModel): string {
   return layout({
     title: "Velvet · Private living-room cinema",
     description:
-      "Velvet is a self-hosted streaming engine for Android TV and Fire TV. An always-on brain picks the stream your TV plays natively. Zero transcode, pure signal.",
+      "Velvet is a self-hosted streaming engine for Android TV, Fire TV, LG webOS preview, and phone Watch Here. An always-on brain picks the print each screen plays natively.",
     path: "/",
     origin: model.origin,
     repoUrl: model.repoUrl,

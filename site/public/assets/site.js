@@ -44,12 +44,28 @@
         }
       });
     });
+    function selectByHash() {
+      var h = window.location.hash.slice(1);
+      if (!h) return;
+      tabs.forEach(function (tab) {
+        if (tab.getAttribute("aria-controls") === h) select(tab, false);
+      });
+    }
     var initial = tabs[0];
     var hash = window.location.hash.slice(1);
     tabs.forEach(function (tab) {
       if (hash && tab.getAttribute("aria-controls") === hash) initial = tab;
     });
     select(initial, false);
+    window.addEventListener("hashchange", selectByHash);
+    Array.prototype.forEach.call(document.querySelectorAll("[data-tab-target]"), function (link) {
+      link.addEventListener("click", function () {
+        var target = link.getAttribute("data-tab-target");
+        tabs.forEach(function (tab) {
+          if (tab.getAttribute("aria-controls") === target) select(tab, false);
+        });
+      });
+    });
   }
 
   // ---- Copy buttons ---------------------------------------------------------------------

@@ -1,7 +1,7 @@
 import { html, type Markup } from "./html.ts";
 
 /** Bump when site.css or site.js changes so browsers pick up the new file. */
-const ASSET_VERSION = "3";
+const ASSET_VERSION = "4";
 
 export interface LayoutOptions {
   title: string;
@@ -58,7 +58,7 @@ ${options.main}
 </main>
 <footer class="footer">
   <div class="wrap footer-row">
-    <p class="footer-note">Velvet is free, open-source software. It is not affiliated with Amazon, Google, or AFTVnews.</p>
+    <p class="footer-note">Velvet is free, open-source software. It is not affiliated with Amazon, Google, LG, or AFTVnews.</p>
     <ul class="footer-links">
       <li><a href="${options.repoUrl}">GitHub</a></li>
       <li><a href="${options.repoUrl}/blob/master/LICENSE">License</a></li>
