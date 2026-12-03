@@ -96,6 +96,29 @@ pub(crate) struct HttpRangeSource {
     timeout: Duration,
 }
 
+/// Parse an HTTP `Content-Range: bytes <start>-<end>/<total|*>` header.
+/// Returns `(start, end, total)` when well-formed and `start <= end`.
+pub(crate) fn parse_content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> {
+    let rest = raw.trim().strip_prefix("bytes ")?.trim();
+    let (span, total_str) = rest.split_once('/')?;
+    let (start_s, end_s) = span.trim().split_once('-')?;
+    let start: u64 = start_s.trim().parse().ok()?;
+    let end: u64 = end_s.trim().parse().ok()?;
+    if start > end {
+        return None;
+    }
+    let total = match total_str.trim() {
+        "*" => None,
+        s => Some(s.parse::<u64>().ok()?),
+    };
+    if let Some(t) = total
+        && end >= t
+    {
+        return None;
+    }
+    Some((start, end, total))
+}
+
 impl HttpRangeSource {
     pub(crate) fn new(
         client: reqwest::Client,
@@ -104,6 +127,7 @@ impl HttpRangeSource {
         permits: Arc<Semaphore>,
         allow_private: bool,
         total_size: Option<u64>,
+        validator: Arc<Mutex<Option<String>>>,
     ) -> Self {
         Self {
             client,
@@ -112,7 +136,7 @@ impl HttpRangeSource {
             permits,
             allow_private,
             total_size,
-            validator: Arc::new(Mutex::new(None)),
+            validator,
             timeout: Duration::from_secs(12),
         }
     }
@@ -152,7 +176,7 @@ impl HttpRangeSource {
             for (k, v) in &self.headers {
                 req = req.header(k, v);
             }
-            let resp = req
+            let mut resp = req
                 .send()
                 .await
                 .map_err(|_| anyhow!("subtitle range fetch failed"))?;
@@ -166,6 +190,29 @@ impl HttpRangeSource {
             }
             if status != reqwest::StatusCode::PARTIAL_CONTENT {
                 bail!("subtitle upstream rejected range ({status})");
+            }
+            let content_range = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range)
+                .ok_or_else(|| anyhow!("subtitle upstream missing or invalid Content-Range"))?;
+            let (cr_start, cr_end, cr_total) = content_range;
+            if cr_start != offset {
+                bail!("subtitle upstream returned mismatched range start");
+            }
+            let expected_len = cr_end
+                .checked_sub(cr_start)
+                .and_then(|d| d.checked_add(1))
+                .ok_or_else(|| anyhow!("subtitle range span overflow"))?;
+            if expected_len > clamped_len {
+                bail!("subtitle upstream returned oversized Content-Range");
+            }
+            if let Some(known_total) = self.total_size
+                && let Some(got_total) = cr_total
+                && got_total != known_total
+            {
+                bail!("subtitle upstream size changed");
             }
             let tag = resp
                 .headers()
@@ -181,14 +228,28 @@ impl HttpRangeSource {
                     _ => {}
                 }
             }
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|_| anyhow!("subtitle range body read failed"))?;
-            if bytes.len() as u64 > clamped_len + 1024 {
-                bail!("subtitle upstream returned oversized range");
+            let hard_cap = (expected_len as usize).min((MAX_MERGED_RANGE_BYTES as usize).saturating_add(1024));
+            let mut buf = Vec::with_capacity(hard_cap.min(64 * 1024));
+            let read_res = tokio::time::timeout(self.timeout, async {
+                while let Some(chunk) = resp
+                    .chunk()
+                    .await
+                    .map_err(|_| anyhow!("subtitle range body read failed"))?
+                {
+                    if buf.len().saturating_add(chunk.len()) > hard_cap {
+                        bail!("subtitle upstream exceeded range byte cap");
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok::<(), anyhow::Error>(())
+            })
+            .await
+            .map_err(|_| anyhow!("subtitle range body read timed out"))?;
+            read_res?;
+            if buf.len() as u64 != expected_len {
+                bail!("subtitle upstream returned truncated range body");
             }
-            return Ok(bytes.to_vec());
+            return Ok(buf);
         }
         bail!("subtitle upstream throttled")
     }
@@ -804,5 +865,15 @@ mod tests {
         let (capped, exceeded) = merge_byte_windows(vec![(0, 4096), (200_000, 4096)], 6000);
         assert!(exceeded);
         assert_eq!(capped, vec![(0, 4096)]);
+    }
+
+    #[test]
+    fn parse_content_range_validates_strictly() {
+        assert_eq!(parse_content_range("bytes 0-99/1000"), Some((0, 99, Some(1000))));
+        assert_eq!(parse_content_range("bytes 100-199/*"), Some((100, 199, None)));
+        assert_eq!(parse_content_range("bytes 200-100/1000"), None);
+        assert_eq!(parse_content_range("bytes 0-1000/1000"), None);
+        assert_eq!(parse_content_range("items 0-10/20"), None);
+        assert_eq!(parse_content_range("bytes */1000"), None);
     }
 }

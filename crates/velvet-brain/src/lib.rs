@@ -993,16 +993,21 @@ impl BrainState {
         true
     }
 
-    async fn token_role(&self, token: &str) -> Option<EnrolledRole> {
+    pub(crate) fn token_hash(token: &str) -> Option<String> {
         let token = token.trim();
         if token.len() < 32 || token.len() > 256 {
             return None;
         }
-        self.db
-            .enrolled_role(&sha256_hex(token.as_bytes()))
-            .await
-            .ok()
-            .flatten()
+        Some(sha256_hex(token.as_bytes()))
+    }
+
+    pub(crate) async fn enrolled_role_for_hash(&self, hash: &str) -> Option<EnrolledRole> {
+        self.db.enrolled_role(hash).await.ok().flatten()
+    }
+
+    async fn token_role(&self, token: &str) -> Option<EnrolledRole> {
+        let hash = Self::token_hash(token)?;
+        self.enrolled_role_for_hash(&hash).await
     }
 
     fn update_air_ledgers(&self, update: impl FnOnce(&mut HashMap<u64, Arc<series::AirLedger>>)) {

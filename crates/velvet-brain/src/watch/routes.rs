@@ -1015,42 +1015,16 @@ async fn start_watch(
         .and_then(|p| p.facts.duration_ms)
         .map(|ms| ms as f64 / 1000.0);
     let audio_channels = chosen.facts.as_ref().and_then(|f| f.main_audio?.channels);
-    // Auto-prefer English subtitles on direct browser playback when the selected audio
+    // Auto-prefer English subtitles on direct playback when the selected audio
     // track is non-English (e.g., Japanese anime), falling back to the title's original
     // language when the audio track is untagged. Keeps subs off by default for English audio.
-    let audio_lang = chosen
-        .facts
-        .as_ref()
-        .and_then(|facts| {
-            let main = facts.main_audio?;
-            facts
-                .audio_tracks
-                .iter()
-                .enumerate()
-                .find(|(ordinal, t)| t.stream_index.unwrap_or(*ordinal) == main.index)
-                .and_then(|(_, t)| t.lang.as_deref())
-                .and_then(crate::subtitles::normalize_lang_code)
-        });
-    let effective_audio_lang = match audio_lang {
-        Some(lang) => Some(lang),
-        None => match state.original_language_for_media(&wire_media_id).await {
-            Some(lang) => Some(lang),
-            None => match wire_work_id {
-                Some(wid) => state
-                    .db
-                    .get_work(wid)
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|w| w.original_lang)
-                    .and_then(|l| crate::subtitles::normalize_lang_code(&l)),
-                None => None,
-            },
-        },
-    };
-    let preferred_subtitle_lang = effective_audio_lang
-        .filter(|lang| lang != "en")
-        .map(|_| "en".to_string());
+    let preferred_subtitle_lang = resolve_preferred_subtitle_lang(
+        &state,
+        Some(&wire_media_id),
+        wire_work_id,
+        chosen.facts.as_ref(),
+    )
+    .await;
     // Commit the debrid lease BEFORE publishing the session so eviction or shutdown can never miss it.
     let debrid_lease = chosen.reservation.map(|reservation| {
         let lease_id = reservation.commit(
@@ -1466,52 +1440,14 @@ impl Session {
         let super::SessionSubKind::External(subtitle) = entry.kind else {
             return None;
         };
-        let vtt_title_time = if let Some(local) = self.source.local() {
-            let bytes = crate::local::stream::watch_subtitle(state, local, &subtitle).await?;
-            let raw = String::from_utf8(bytes).ok()?;
-            super::subtitle_text::to_webvtt(raw.as_bytes(), "text/vtt").unwrap_or(raw)
-        } else {
-            let filename = subtitle.url.rsplit('/').next()?.split('?').next()?.to_string();
-            let (mut mime, mut bytes) = state.subtitles.fetch_file(&filename).await.ok()??;
-            // For non-forced tracks, automatically merge a verified same-language Forced companion in
-            // the published time base BEFORE Cue-Clock so both tracks share one timing model and Phone
-            // mounts a single WebVTT track with zero double rows.
-            if !subtitle.forced {
-                let extra: Vec<crate::subtitles::CompanionCandidate> = siblings
-                    .iter()
-                    .filter_map(|s| {
-                        let key = s.url.rsplit('/').next()?.split('?').next()?.to_string();
-                        let lbl = s.label.to_ascii_lowercase();
-                        let label_forced = lbl.contains("forced") || lbl.contains("foreign parts");
-                        Some(crate::subtitles::CompanionCandidate {
-                            file_key: key,
-                            provider_forced: s.forced,
-                            label_forced,
-                            hash_match: s.hash_match,
-                        })
-                    })
-                    .collect();
-                if let Some((merged_mime, merged_bytes)) = state
-                    .subtitles
-                    .merge_with_forced_companion(&filename, &mime, &bytes, &extra, subtitle.hash_match)
-                    .await
-                {
-                    mime = merged_mime;
-                    bytes = merged_bytes;
-                }
-            }
-            let bytes = match subtitle.sync_id.as_deref() {
-                Some(lease) => {
-                    state
-                        .subsync
-                        .serve(state.preflight.prober(), lease, &filename, self.sync_peer(), &mime, bytes)
-                        .await
-                        .body
-                }
-                None => bytes,
-            };
-            hls::to_webvtt(&bytes, &mime)?
-        };
+        let vtt_title_time = external_title_vtt(
+            state,
+            &self.source,
+            &subtitle,
+            &siblings,
+            self.sync_peer(),
+        )
+        .await?;
 
         // Windowed client requests (`?from=`) always receive title-time WebVTT with a complete NOTE
         // so the browser's single TextTrack engine can rebase across offset changes without refetching.
@@ -1538,92 +1474,251 @@ impl Session {
         hls_seg: Option<u32>,
     ) -> Option<String> {
         let index = self.cue_index.as_ref()?;
-        let track = index.tracks.get(track_slot)?;
-        let codec = track.sub.codec;
-        let codec_private = track.codec_private.as_deref();
-        let last_cue_secs = track
-            .events
-            .last()
-            .map(|e| (e.start_ms.saturating_add(e.dur_ms.unwrap_or(4_000)) as f64) / 1000.0)
-            .unwrap_or(0.0);
-        let total_secs = self
-            .meta
-            .duration_secs
-            .unwrap_or(last_cue_secs)
-            .max(last_cue_secs)
-            .max(1.0);
-        let max_window = ((total_secs.ceil() as u64) / super::SUB_WINDOW_SECS) as u32;
+        let src = super::SubSource {
+            source: &self.source,
+            cue_index: index,
+        };
+        let offset_ms = (self.offset_secs() * 1000.0).round() as i64;
+        embedded_window_vtt(
+            state,
+            src,
+            track_slot,
+            self.meta.duration_secs,
+            self.start_secs(),
+            from_secs,
+            hls_seg,
+            offset_ms,
+        )
+        .await
+    }
+}
 
-        // 1. Native HLS segmented WebVTT rendition (`&seg=N`, 60 s segment with X-TIMESTAMP-MAP).
-        if let Some(seg) = hls_seg {
-            let events = state
-                .watch
-                .extract_embedded_window(self, track_slot, seg)
-                .await
-                .ok()?;
-            let offset_ms = (self.offset_secs() * 1000.0).round() as i64;
-            return Some(super::subtitle_text::embedded_events_to_vtt(
-                codec,
-                codec_private,
-                &events,
-                offset_ms,
-                Some("X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000"),
-            ));
+/// Shared preferred-subtitle-language decision for both Watch Here and direct-play TVs.
+pub(crate) async fn resolve_preferred_subtitle_lang(
+    state: &Arc<BrainState>,
+    media_id: Option<&str>,
+    work_id: Option<i64>,
+    facts: Option<&super::lanes::SourceFacts>,
+) -> Option<String> {
+    let audio_lang = facts.and_then(|facts| {
+        let main = facts.main_audio?;
+        facts
+            .audio_tracks
+            .iter()
+            .enumerate()
+            .find(|(ordinal, t)| t.stream_index.unwrap_or(*ordinal) == main.index)
+            .and_then(|(_, t)| t.lang.as_deref())
+            .and_then(crate::subtitles::normalize_lang_code)
+    });
+    let effective_audio_lang = match audio_lang {
+        Some(lang) => Some(lang),
+        None => {
+            let from_media = match media_id {
+                Some(mid) if !mid.is_empty() => state.original_language_for_media(mid).await,
+                _ => None,
+            };
+            match from_media {
+                Some(lang) => Some(lang),
+                None => match work_id {
+                    Some(wid) => state
+                        .db
+                        .get_work(wid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .and_then(|w| w.original_lang)
+                        .and_then(|l| crate::subtitles::normalize_lang_code(&l)),
+                    None => None,
+                },
+            }
         }
+    };
+    effective_audio_lang
+        .filter(|lang| lang != "en")
+        .map(|_| "en".to_string())
+}
 
-        // 2. Unified windowed client request (`?from=<title secs>`): title-time cues + NOTE velvet.
-        if let Some(from) = from_secs {
-            let req_from = from.min(total_secs);
-            let req_until = (req_from + 90.0).min(total_secs);
-            let start_win = ((req_from.max(0.0) as u64) / super::SUB_WINDOW_SECS) as u32;
-            let end_win = ((req_until.ceil() as u64).saturating_sub(1) / super::SUB_WINDOW_SECS)
-                .min(u64::from(max_window)) as u32;
-            let mut merged = Vec::new();
-            for win in start_win..=end_win.min(start_win.saturating_add(2)) {
-                if let Ok(part) = state.watch.extract_embedded_window(self, track_slot, win).await {
-                    merged.extend(part.iter().cloned());
+/// Shared external/local subtitle WebVTT renderer (title-time) for Watch Here and direct-play TVs.
+pub(crate) async fn external_title_vtt(
+    state: &Arc<BrainState>,
+    source: &super::SourceRecord,
+    subtitle: &ExternalSubtitle,
+    siblings: &[ExternalSubtitle],
+    sync_peer: Option<IpAddr>,
+) -> Option<String> {
+    if let Some(local) = source.local() {
+        let bytes = crate::local::stream::watch_subtitle(state, local, subtitle).await?;
+        let raw = String::from_utf8(bytes).ok()?;
+        return Some(super::subtitle_text::to_webvtt(raw.as_bytes(), "text/vtt").unwrap_or(raw));
+    }
+    let filename = subtitle.url.rsplit('/').next()?.split('?').next()?.to_string();
+    let (mut mime, mut bytes) = state.subtitles.fetch_file(&filename).await.ok()??;
+    if !subtitle.forced {
+        let extra: Vec<crate::subtitles::CompanionCandidate> = siblings
+            .iter()
+            .filter_map(|s| {
+                let key = s.url.rsplit('/').next()?.split('?').next()?.to_string();
+                let lbl = s.label.to_ascii_lowercase();
+                let label_forced = lbl.contains("forced") || lbl.contains("foreign parts");
+                Some(crate::subtitles::CompanionCandidate {
+                    file_key: key,
+                    provider_forced: s.forced,
+                    label_forced,
+                    hash_match: s.hash_match,
+                })
+            })
+            .collect();
+        if let Some((merged_mime, merged_bytes)) = state
+            .subtitles
+            .merge_with_forced_companion(&filename, &mime, &bytes, &extra, subtitle.hash_match)
+            .await
+        {
+            mime = merged_mime;
+            bytes = merged_bytes;
+        }
+    }
+    let bytes = match subtitle.sync_id.as_deref() {
+        Some(lease) => {
+            state
+                .subsync
+                .serve(state.preflight.prober(), lease, &filename, sync_peer, &mime, bytes)
+                .await
+                .body
+        }
+        None => bytes,
+    };
+    hls::to_webvtt(&bytes, &mime)
+}
+
+/// Shared embedded MKV windowed WebVTT renderer (identical between Watch Here and direct-play TVs).
+/// Coverage (`NOTE velvet from= until= complete=`) advances strictly across contiguous complete
+/// windows; failed or budget-exceeded windows never falsely mark an interval as covered.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn embedded_window_vtt(
+    state: &Arc<BrainState>,
+    src: super::SubSource<'_>,
+    track_slot: usize,
+    duration_secs: Option<f64>,
+    default_start_secs: f64,
+    from_secs: Option<f64>,
+    hls_seg: Option<u32>,
+    offset_ms: i64,
+) -> Option<String> {
+    let track = src.cue_index.tracks.get(track_slot)?;
+    let codec = track.sub.codec;
+    let codec_private = track.codec_private.as_deref();
+    let last_cue_secs = track
+        .events
+        .last()
+        .map(|e| (e.start_ms.saturating_add(e.dur_ms.unwrap_or(4_000)) as f64) / 1000.0)
+        .unwrap_or(0.0);
+    let total_secs = duration_secs
+        .unwrap_or(last_cue_secs)
+        .max(last_cue_secs)
+        .max(1.0);
+    let max_window = ((total_secs.ceil() as u64) / super::SUB_WINDOW_SECS) as u32;
+
+    // 1. Native HLS segmented WebVTT rendition (`&seg=N`, 60 s segment with X-TIMESTAMP-MAP).
+    if let Some(seg) = hls_seg {
+        if seg > max_window.saturating_add(1) {
+            return None;
+        }
+        let window = state
+            .watch
+            .extract_embedded_window(src, track_slot, seg)
+            .await
+            .ok()?;
+        return Some(super::subtitle_text::embedded_events_to_vtt(
+            codec,
+            codec_private,
+            &window.events,
+            offset_ms,
+            Some("X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000"),
+        ));
+    }
+
+    // 2. Unified windowed client request (`?from=<title secs>`): title-time cues + NOTE velvet.
+    if let Some(from) = from_secs {
+        if !from.is_finite() || from < 0.0 || from > total_secs + 300.0 {
+            return None;
+        }
+        let req_from = from.min(total_secs);
+        let req_until = (req_from + 90.0).min(total_secs);
+        let start_win = ((req_from.max(0.0) as u64) / super::SUB_WINDOW_SECS) as u32;
+        let end_win = ((req_until.ceil() as u64).saturating_sub(1) / super::SUB_WINDOW_SECS)
+            .min(u64::from(max_window)) as u32;
+        let clamped_end = end_win.min(start_win.saturating_add(2));
+        let mut merged = Vec::new();
+        let mut succeeded_any = false;
+        let mut contiguous_complete_end: Option<u32> = None;
+        let mut chain_broken = false;
+        for win in start_win..=clamped_end {
+            match state.watch.extract_embedded_window(src, track_slot, win).await {
+                Ok(part) => {
+                    succeeded_any = true;
+                    merged.extend(part.events.iter().cloned());
+                    if !chain_broken && part.complete {
+                        contiguous_complete_end = Some(win);
+                    } else {
+                        chain_broken = true;
+                    }
+                }
+                Err(_) => {
+                    chain_broken = true;
                 }
             }
-            merged.sort_by(|a, b| (a.start_ms, a.end_ms, &a.payload).cmp(&(b.start_ms, b.end_ms, &b.payload)));
-            merged.dedup();
-            let covered_until = ((u64::from(end_win) + 1) * super::SUB_WINDOW_SECS) as f64;
-            let covered_until = covered_until.min(total_secs);
-            let complete = usize::from(covered_until + 0.5 >= total_secs && start_win == 0);
-            let note = format!(
-                "NOTE velvet from={:.3} until={:.3} complete={complete}",
-                (u64::from(start_win) * super::SUB_WINDOW_SECS) as f64,
-                covered_until
-            );
-            return Some(super::subtitle_text::embedded_events_to_vtt(
-                codec,
-                codec_private,
-                &merged,
-                0,
-                Some(&note),
-            ));
         }
-
-        // 3. Legacy single-file fetch (no `from`, no `seg`): serve bounded 3-window span from start_secs
-        // so older clients get immediate captions without walking a multi-GB file.
-        let start_win = ((self.start_secs().max(0.0) as u64) / super::SUB_WINDOW_SECS) as u32;
-        let end_win = start_win.saturating_add(2).min(max_window);
-        let mut merged = Vec::new();
-        for win in start_win..=end_win {
-            if let Ok(part) = state.watch.extract_embedded_window(self, track_slot, win).await {
-                merged.extend(part.iter().cloned());
-            }
+        if !succeeded_any {
+            return None;
         }
         merged.sort_by(|a, b| (a.start_ms, a.end_ms, &a.payload).cmp(&(b.start_ms, b.end_ms, &b.payload)));
         merged.dedup();
-        let offset_ms = (self.offset_secs() * 1000.0).round() as i64;
-        Some(super::subtitle_text::embedded_events_to_vtt(
+        let covered_from = (u64::from(start_win) * super::SUB_WINDOW_SECS) as f64;
+        let covered_until = match contiguous_complete_end {
+            Some(last_complete) => (((u64::from(last_complete) + 1) * super::SUB_WINDOW_SECS) as f64).min(total_secs),
+            None => covered_from,
+        };
+        let complete = usize::from(
+            contiguous_complete_end.is_some()
+                && covered_until + 0.5 >= total_secs
+                && start_win == 0,
+        );
+        let note = format!(
+            "NOTE velvet from={covered_from:.3} until={covered_until:.3} complete={complete}"
+        );
+        return Some(super::subtitle_text::embedded_events_to_vtt(
             codec,
             codec_private,
             &merged,
-            offset_ms,
-            None,
-        ))
+            0,
+            Some(&note),
+        ));
     }
+
+    // 3. Legacy single-file fetch (no `from`, no `seg`): serve bounded 3-window span from start_secs
+    // so older clients get immediate captions without walking a multi-GB file.
+    let start_win = ((default_start_secs.max(0.0) as u64) / super::SUB_WINDOW_SECS) as u32;
+    let end_win = start_win.saturating_add(2).min(max_window);
+    let mut merged = Vec::new();
+    let mut succeeded_any = false;
+    for win in start_win..=end_win {
+        if let Ok(part) = state.watch.extract_embedded_window(src, track_slot, win).await {
+            succeeded_any = true;
+            merged.extend(part.events.iter().cloned());
+        }
+    }
+    if !succeeded_any {
+        return None;
+    }
+    merged.sort_by(|a, b| (a.start_ms, a.end_ms, &a.payload).cmp(&(b.start_ms, b.end_ms, &b.payload)));
+    merged.dedup();
+    Some(super::subtitle_text::embedded_events_to_vtt(
+        codec,
+        codec_private,
+        &merged,
+        offset_ms,
+        None,
+    ))
 }
 
 /// Search the TV's language separately so provider result limits preserve the English fallback.
@@ -1668,7 +1763,7 @@ async fn preferred_session_subtitles(state: &Arc<BrainState>, session: &Session)
     response.subtitles
 }
 
-fn sort_subtitles(subtitles: &mut [ExternalSubtitle], preferred: Option<&str>) {
+pub(crate) fn sort_subtitles(subtitles: &mut [ExternalSubtitle], preferred: Option<&str>) {
     subtitles.sort_by_key(|sub| {
         let lang = crate::subtitles::normalize_lang_code(&sub.language);
         match lang.as_deref() {

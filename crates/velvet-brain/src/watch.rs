@@ -27,6 +27,7 @@
 //! and the file are each opened `O_NOFOLLOW` relative to the one before (`openat`), so a
 //! planted symlink anywhere below the root is refused.
 
+pub(crate) mod direct_subs;
 pub mod hls;
 pub mod lanes;
 pub mod proxy;
@@ -108,6 +109,8 @@ pub struct SourceRecord {
     pub media_id: Option<String>,
     pub season: Option<u16>,
     pub episode: Option<u16>,
+    /// Device ID that started this playback attempt (used to authorize direct-play subtitle routes).
+    pub owner_device: Option<String>,
     pub registered: Instant,
     verified_container: Option<Container>,
     audio_index: Option<usize>,
@@ -159,11 +162,17 @@ impl SourceRecord {
             media_id: media.0,
             season: media.1,
             episode: media.2,
+            owner_device: None,
             registered: Instant::now(),
             verified_container: None,
             audio_index: None,
             audio_tracks: Vec::new(),
         }
+    }
+
+    pub fn with_owner_device(mut self, device_id: Option<String>) -> Self {
+        self.owner_device = device_id;
+        self
     }
 
     pub(crate) fn url(&self) -> &str {
@@ -540,6 +549,20 @@ pub(crate) fn display_ordered_subtitles(
     sid: &str,
     q: &str,
 ) -> Vec<WatchSubtitle> {
+    display_ordered_subtitles_with_url(
+        entries,
+        preferred,
+        |id| format!("/api/v1/watch/{sid}/subs/{id}.vtt{q}"),
+        |id| format!("/api/v1/watch/{sid}/subs/{id}.m3u8{q}"),
+    )
+}
+
+pub(crate) fn display_ordered_subtitles_with_url(
+    entries: &[SessionSubEntry],
+    preferred: Option<&str>,
+    vtt_url: impl Fn(u32) -> String,
+    playlist_url: impl Fn(u32) -> String,
+) -> Vec<WatchSubtitle> {
     let pref = preferred
         .and_then(crate::subtitles::normalize_lang_code)
         .unwrap_or_else(|| "en".to_string());
@@ -593,8 +616,8 @@ pub(crate) fn display_ordered_subtitles(
             id: e.id,
             label: e.label.clone(),
             lang: e.lang.clone(),
-            vtt_url: format!("/api/v1/watch/{sid}/subs/{}.vtt{q}", e.id),
-            playlist_url: format!("/api/v1/watch/{sid}/subs/{}.m3u8{q}", e.id),
+            vtt_url: vtt_url(e.id),
+            playlist_url: playlist_url(e.id),
             forced: e.forced,
             origin: Some(e.origin),
             role: Some(e.role),
@@ -1068,9 +1091,29 @@ pub struct ProbedSource {
     pub cue_index: Option<Arc<CueIndex>>,
 }
 
+/// Maximum decoded subtitle events retained per 60 s window cache entry.
+const MAX_SUB_WINDOW_EVENTS: usize = 4_000;
+/// Maximum decoded payload bytes retained per 60 s window cache entry (2 MiB).
+const MAX_SUB_WINDOW_EVENT_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug)]
+pub(crate) struct CachedSubWindow {
+    pub(crate) events: Vec<ExtractedSubEvent>,
+    /// True only when the entire 60 s window was extracted within the byte/event budget.
+    pub(crate) complete: bool,
+}
+
+/// Session-independent view of a probed MKV source for embedded subtitle extraction.
+#[derive(Clone, Copy)]
+pub(crate) struct SubSource<'a> {
+    pub(crate) source: &'a SourceRecord,
+    pub(crate) cue_index: &'a CueIndex,
+}
+
 type SubWindowKey = (String, u32, u32);
-type SubWindowCell = Arc<tokio::sync::OnceCell<Arc<Vec<ExtractedSubEvent>>>>;
+type SubWindowCell = Arc<tokio::sync::OnceCell<Arc<CachedSubWindow>>>;
 type ClusterHdrMap = Arc<Mutex<HashMap<u64, u64>>>;
+type SourceValidatorCell = Arc<Mutex<Option<String>>>;
 
 #[derive(Default)]
 struct SubWindowCache {
@@ -1195,6 +1238,8 @@ pub struct WatchService {
     sub_range_permits: Arc<Semaphore>,
     sub_window_cache: Mutex<SubWindowCache>,
     cluster_hdr_cache: Mutex<HashMap<String, ClusterHdrMap>>,
+    sub_validators: Mutex<HashMap<String, SourceValidatorCell>>,
+    direct_subs: Mutex<direct_subs::DirectSubCache>,
     upstream: proxy::Upstream,
     allow_private: AtomicBool,
     loopback: tokio::sync::OnceCell<SocketAddr>,
@@ -1223,6 +1268,8 @@ impl WatchService {
             sub_range_permits: Arc::new(Semaphore::new(MAX_SUB_RANGE_PERMITS)),
             sub_window_cache: Mutex::new(SubWindowCache::default()),
             cluster_hdr_cache: Mutex::new(HashMap::new()),
+            sub_validators: Mutex::new(HashMap::new()),
+            direct_subs: Mutex::new(direct_subs::DirectSubCache::default()),
             upstream: proxy::Upstream::new().context("failed to build the watch relay client")?,
             allow_private: AtomicBool::new(false),
             loopback: tokio::sync::OnceCell::new(),
@@ -1240,32 +1287,50 @@ impl WatchService {
             .clone()
     }
 
+    fn sub_validator_for(&self, source_id: &str) -> SourceValidatorCell {
+        let mut map = self.sub_validators.lock().unwrap();
+        if map.len() >= 64 && !map.contains_key(source_id) {
+            map.clear();
+        }
+        map.entry(source_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(None)))
+            .clone()
+    }
+
+    pub(crate) fn direct_subs(&self) -> &Mutex<direct_subs::DirectSubCache> {
+        &self.direct_subs
+    }
+
+    /// Clear cached direct-play subtitle state and source record on stop or supersession.
+    pub fn release_direct_playback(&self, playback_id: &str) {
+        self.direct_subs.lock().unwrap().remove(playback_id);
+        self.sub_validators.lock().unwrap().remove(playback_id);
+        self.cluster_hdr_cache.lock().unwrap().remove(playback_id);
+    }
+
     /// Extract (or return cached) 60 s window `window_idx` of an embedded MKV subtitle track.
     /// Single-flight per `(source_id, track_idx, window_idx)` so concurrent requests share one fetch.
     pub(crate) async fn extract_embedded_window(
         &self,
-        session: &Session,
+        src: SubSource<'_>,
         track_slot: usize,
         window_idx: u32,
-    ) -> Result<Arc<Vec<ExtractedSubEvent>>> {
-        let Some(index) = session.cue_index.as_ref() else {
-            anyhow::bail!("session has no MKV Cues index");
-        };
-        let Some(track) = index.tracks.get(track_slot) else {
+    ) -> Result<Arc<CachedSubWindow>> {
+        let Some(track) = src.cue_index.tracks.get(track_slot) else {
             anyhow::bail!("embedded subtitle track slot out of range");
         };
-        let key = (session.source.source_id.clone(), track.sub.track_idx, window_idx);
+        let key = (src.source.source_id.clone(), track.sub.track_idx, window_idx);
         let cell = self.sub_window_cache.lock().unwrap().get_or_insert(key);
-        let events = cell
+        let window = cell
             .get_or_try_init(|| async {
                 let from_ms = (u64::from(window_idx) * SUB_WINDOW_MS) as i64;
                 let to_ms = ((u64::from(window_idx) + 1) * SUB_WINDOW_MS) as i64;
-                let hdr_cache = self.cluster_hdr_cache_for(&session.source.source_id);
-                let extracted = if let Some(local) = session.source.local() {
-                    let src = LocalRangeSource::new(local.clone());
+                let hdr_cache = self.cluster_hdr_cache_for(&src.source.source_id);
+                let extracted = if let Some(local) = src.source.local() {
+                    let range_src = LocalRangeSource::new(local.clone());
                     extract_window(
-                        &src as &dyn RangeSource,
-                        index,
+                        &range_src as &dyn RangeSource,
+                        src.cue_index,
                         track,
                         from_ms,
                         to_ms,
@@ -1274,17 +1339,19 @@ impl WatchService {
                     )
                     .await?
                 } else {
-                    let src = HttpRangeSource::new(
+                    let validator = self.sub_validator_for(&src.source.source_id);
+                    let range_src = HttpRangeSource::new(
                         self.client().clone(),
-                        session.source.url().to_owned(),
-                        session.source.headers().to_vec(),
+                        src.source.url().to_owned(),
+                        src.source.headers().to_vec(),
                         self.sub_range_permits.clone(),
                         self.allows_private(),
-                        session.source.size_bytes,
+                        src.source.size_bytes,
+                        validator,
                     );
                     extract_window(
-                        &src as &dyn RangeSource,
-                        index,
+                        &range_src as &dyn RangeSource,
+                        src.cue_index,
                         track,
                         from_ms,
                         to_ms,
@@ -1293,10 +1360,26 @@ impl WatchService {
                     )
                     .await?
                 };
-                Ok::<Arc<Vec<ExtractedSubEvent>>, anyhow::Error>(Arc::new(extracted.events))
+                let mut total_bytes = 0usize;
+                let mut capped = Vec::with_capacity(extracted.events.len().min(MAX_SUB_WINDOW_EVENTS));
+                let mut truncated = extracted.budget_exceeded;
+                for ev in extracted.events {
+                    if capped.len() >= MAX_SUB_WINDOW_EVENTS
+                        || total_bytes.saturating_add(ev.payload.len()) > MAX_SUB_WINDOW_EVENT_BYTES
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    total_bytes += ev.payload.len();
+                    capped.push(ev);
+                }
+                Ok::<Arc<CachedSubWindow>, anyhow::Error>(Arc::new(CachedSubWindow {
+                    events: capped,
+                    complete: !truncated,
+                }))
             })
             .await?;
-        Ok(events.clone())
+        Ok(window.clone())
     }
 
     /// Best-effort background pre-warm of the first 60 s window for the auto-selected embedded
@@ -1316,11 +1399,27 @@ impl WatchService {
         let Some(track_slot) = track_slot else {
             return;
         };
+        let Some(cue_index) = session.cue_index.clone() else {
+            return;
+        };
         let start_window = ((session.start_secs().max(0.0) as u64) / SUB_WINDOW_SECS) as u32;
+        self.prewarm_embedded_source_window(session.source.clone(), cue_index, track_slot, start_window);
+    }
+
+    pub(crate) fn prewarm_embedded_source_window(
+        self: &Arc<Self>,
+        source: SourceRecord,
+        cue_index: Arc<CueIndex>,
+        track_slot: usize,
+        window_idx: u32,
+    ) {
         let svc = self.clone();
-        let sess = session.clone();
         tokio::spawn(async move {
-            let _ = svc.extract_embedded_window(&sess, track_slot, start_window).await;
+            let sub_src = SubSource {
+                source: &source,
+                cue_index: &cue_index,
+            };
+            let _ = svc.extract_embedded_window(sub_src, track_slot, window_idx).await;
         });
     }
 

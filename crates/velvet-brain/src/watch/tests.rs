@@ -1512,3 +1512,260 @@ async fn embedded_mkv_subtitles_serve_windowed_vtt_hls_segments_and_keep_idle_cl
     state.watch.shutdown().await;
     let _ = std::fs::remove_dir_all(&data);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_play_embedded_mkv_subtitles_are_device_bound_and_windowed() {
+    use axum::{Router, http::HeaderMap, response::IntoResponse, routing::get};
+    use std::sync::atomic::AtomicUsize;
+
+    fn id_b(id: u32) -> Vec<u8> {
+        let bytes = id.to_be_bytes();
+        let skip = bytes.iter().position(|&b| b != 0).unwrap_or(3);
+        bytes[skip..].to_vec()
+    }
+    fn el(id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = id_b(id);
+        let mut sz = (payload.len() as u64).to_be_bytes();
+        sz[0] = 0x01;
+        out.extend_from_slice(&sz);
+        out.extend_from_slice(payload);
+        out
+    }
+    fn u_el(id: u32, v: u64) -> Vec<u8> {
+        el(id, &v.to_be_bytes())
+    }
+    fn s_el(id: u32, s: &str) -> Vec<u8> {
+        el(id, s.as_bytes())
+    }
+    fn block_group(track_num: u8, payload: &[u8]) -> Vec<u8> {
+        let mut body = vec![0x80 | track_num, 0x00, 0x00, 0x00];
+        body.extend_from_slice(payload);
+        el(0xA0, &el(0xA1, &body))
+    }
+
+    let ass_hdr = "[Script Info]\nWrapStyle: 0\n\n[V4+ Styles]\nFormat: Name, Bold, Italic, Underline, Alignment\nStyle: Default,0,0,0,2\n";
+    let info = el(0x1549_A966, &u_el(0x2A_D7B1, 1_000_000));
+    let audio_jp = el(
+        0xAE,
+        &[u_el(0xD7, 2), u_el(0x83, 2), s_el(0x86, "A_AAC"), s_el(0x22_B59C, "jpn")].concat(),
+    );
+    let sub_en = el(
+        0xAE,
+        &[
+            u_el(0xD7, 3),
+            u_el(0x83, 17),
+            s_el(0x86, "S_TEXT/ASS"),
+            s_el(0x22_B59C, "eng"),
+            s_el(0x536E, "English Full"),
+            el(0x63A2, ass_hdr.as_bytes()),
+        ]
+        .concat(),
+    );
+    let tracks = el(0x1654_AE6B, &[audio_jp, sub_en].concat());
+    let seek = |target: u32, pos: u64| el(0x4DBB, &[el(0x53AB, &id_b(target)), u_el(0x53AC, pos)].concat());
+    let seek_len = el(0x114D_9B74, &[seek(0x1549_A966, 0), seek(0x1654_AE6B, 0), seek(0x1C53_BB6B, 0)].concat()).len() as u64;
+    let info_at = seek_len;
+    let tracks_at = info_at + info.len() as u64;
+    let cluster_at = tracks_at + tracks.len() as u64;
+
+    let mut cluster_payload = u_el(0xE7, 0);
+    let rel1 = cluster_payload.len() as u64;
+    cluster_payload.extend_from_slice(&block_group(3, b"1,0,Default,,0,0,0,,Domain Expansion"));
+    let cluster = el(0x1F43_B675, &cluster_payload);
+
+    let cp = |t: u64, d: u64, rel: u64| {
+        el(
+            0xBB,
+            &[
+                u_el(0xB3, t),
+                el(0xB7, &[u_el(0xF7, 3), u_el(0xF1, cluster_at), u_el(0xF0, rel), u_el(0xB2, d)].concat()),
+            ]
+            .concat(),
+        )
+    };
+    let cues = el(0x1C53_BB6B, &cp(4_000, 2_000, rel1));
+    let cues_at = cluster_at + cluster.len() as u64;
+    let seekhead = el(0x114D_9B74, &[seek(0x1549_A966, info_at), seek(0x1654_AE6B, tracks_at), seek(0x1C53_BB6B, cues_at)].concat());
+    let head = el(0x1A45_DFA3, &s_el(0x4282, "matroska"));
+    let mkv_bytes = Arc::new([head, el(0x1853_8067, &[seekhead, info, tracks, cluster, cues].concat())].concat());
+
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let bytes_clone = mkv_bytes.clone();
+    let hits_clone = upstream_hits.clone();
+    let upstream_app = Router::new().route(
+        "/jjk.mkv",
+        get(move |headers: HeaderMap| {
+            let bytes = bytes_clone.clone();
+            let hits = hits_clone.clone();
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                let total = bytes.len();
+                let range = headers.get("range").and_then(|v| v.to_str().ok()).unwrap_or("");
+                let (s, e) = range
+                    .strip_prefix("bytes=")
+                    .and_then(|r| r.split_once('-'))
+                    .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
+                    .unwrap_or((0, total - 1));
+                let e = e.min(total - 1);
+                (
+                    axum::http::StatusCode::PARTIAL_CONTENT,
+                    [
+                        (axum::http::header::CONTENT_RANGE, format!("bytes {s}-{e}/{total}")),
+                        (axum::http::header::ETAG, "\"jjk-v1\"".to_string()),
+                    ],
+                    bytes[s..=e].to_vec(),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let u_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mkv_url = format!("http://{}/jjk.mkv", u_listener.local_addr().unwrap());
+    let u_srv = tokio::spawn(async move {
+        let _ = axum::serve(u_listener, upstream_app).await;
+    });
+
+    let data = scratch("direct-subs-tv");
+    let cfg = crate::BrainConfig {
+        data_dir: data.clone(),
+        require_auth: true,
+        ..Default::default()
+    };
+    let state = Arc::new(
+        crate::BrainState::new(cfg, velvet_plugins::SecretConfig::default())
+            .await
+            .unwrap(),
+    );
+    state.watch.set_allow_private(true);
+
+    // Enroll two TVs: lg-1 owns the play; lg-2 must be denied with zero upstream reads.
+    let tv1_code = crate::identity::load_tv_pair_code(&data).unwrap();
+    let tv1_token = state
+        .exchange_pairing(
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            &tv1_code,
+            "LG 1",
+            crate::EnrolledRole::Tv("lg-1".into()),
+        )
+        .await
+        .unwrap();
+    let tv2_code = crate::identity::load_tv_pair_code(&data).unwrap();
+    let tv2_token = state
+        .exchange_pairing(
+            std::net::IpAddr::from([127, 0, 0, 1]),
+            &tv2_code,
+            "LG 2",
+            crate::EnrolledRole::Tv("lg-2".into()),
+        )
+        .await
+        .unwrap();
+
+    let prober = crate::preflight::Prober::for_local_testing();
+    let probe_report = prober.probe(&mkv_url, &[]).await.unwrap();
+    let cue_read = prober.read_cue_index(&mkv_url, &[], Duration::from_secs(5)).await.unwrap();
+    let facts = lanes::SourceFacts::from_container(&probe_report.facts, probe_report.facts.video_sample_entry);
+    let cue_index = Arc::new(cue_read.index);
+    let hits_after_probe = upstream_hits.load(Ordering::Relaxed);
+
+    state.watch.remember_source(
+        SourceRecord::new(
+            "pid-jjk".into(),
+            mkv_url.clone(),
+            Vec::new(),
+            Some("Jujutsu.Kaisen.S01E01.mkv".into()),
+            Some(mkv_bytes.len() as u64),
+            None,
+            None,
+            (Some("anilist:113415".into()), Some(1), Some(1)),
+        )
+        .with_owner_device(Some("lg-1".into())),
+    );
+    state.watch.remember_probe(
+        "pid-jjk",
+        ProbedSource {
+            facts,
+            keyframes_ms: None,
+            cue_index: Some(cue_index),
+        },
+    );
+
+    let b_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_base = format!("http://{}", b_listener.local_addr().unwrap());
+    let b_srv = tokio::spawn(axum::serve(b_listener, crate::http::create_router(state.clone())).into_future());
+    let client = reqwest::Client::new();
+
+    // Wrong TV device is refused with 403 and triggers ZERO upstream requests.
+    let wrong_tv = client
+        .get(format!("{b_base}/api/v1/streams/pid-jjk/tracks"))
+        .bearer_auth(&tv2_token)
+        .header("Origin", "file://dev.bread.velvet-webos")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_tv.status(), reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(
+        wrong_tv.headers().get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+        Some("file://dev.bread.velvet-webos")
+    );
+    assert_eq!(
+        upstream_hits.load(Ordering::Relaxed),
+        hits_after_probe,
+        "wrong device must never touch upstream"
+    );
+
+    // Unknown playback_id returns 404.
+    let missing = client
+        .get(format!("{b_base}/api/v1/streams/no-such-pid/tracks"))
+        .bearer_auth(&tv1_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Owning TV gets embedded MKV track + auto_subtitle + windowed VTT with CORS.
+    let tracks_resp = client
+        .get(format!("{b_base}/api/v1/streams/pid-jjk/tracks?start=0"))
+        .bearer_auth(&tv1_token)
+        .header("Origin", "file://dev.bread.velvet-webos")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tracks_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        tracks_resp.headers().get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+        Some("file://dev.bread.velvet-webos")
+    );
+    let body: serde_json::Value = tracks_resp.json().await.unwrap();
+    assert_eq!(body["cues"], "present");
+    assert_eq!(body["auto_subtitle"], 0);
+    assert_eq!(body["subtitles"].as_array().unwrap().len(), 1);
+    assert_eq!(body["subtitles"][0]["vtt_url"], "/api/v1/streams/pid-jjk/subs/0.vtt");
+    // Upstream debrid URL must never leak into the response.
+    assert!(!body.to_string().contains(&mkv_url));
+
+    let vtt_resp = client
+        .get(format!("{b_base}/api/v1/streams/pid-jjk/subs/0.vtt?from=0"))
+        .bearer_auth(&tv1_token)
+        .header("Origin", "file://dev.bread.velvet-webos")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(vtt_resp.status(), reqwest::StatusCode::OK);
+    let vtt = vtt_resp.text().await.unwrap();
+    assert!(vtt.contains("NOTE velvet from=0.000"), "{vtt}");
+    assert!(vtt.contains("Domain Expansion"), "{vtt}");
+
+    // Negative `from` rejected with 400.
+    let bad_from = client
+        .get(format!("{b_base}/api/v1/streams/pid-jjk/subs/0.vtt?from=-5"))
+        .bearer_auth(&tv1_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_from.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    b_srv.abort();
+    u_srv.abort();
+    state.watch.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
+}

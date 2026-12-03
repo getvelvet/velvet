@@ -205,15 +205,18 @@ pub(crate) async fn after_play(state: &Arc<BrainState>, principal: &Principal, p
     let playback_id = play.attempt_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
     let tv = speaking_tv(principal, play.claimed_device);
     if let Some(source) = play.source {
-        state.watch.remember_source(SourceRecord::from_origin(
-            playback_id.clone(),
-            source.origin,
-            source.filename,
-            source.size_bytes,
-            source.info_hash,
-            source.file_key,
-            (play.media_id.map(str::to_owned), play.season, play.episode),
-        ));
+        state.watch.remember_source(
+            SourceRecord::from_origin(
+                playback_id.clone(),
+                source.origin,
+                source.filename,
+                source.size_bytes,
+                source.info_hash,
+                source.file_key,
+                (play.media_id.map(str::to_owned), play.season, play.episode),
+            )
+            .with_owner_device(tv.clone()),
+        );
     }
     let Some(media_id) = play.media_id.map(str::trim).filter(|m| !m.is_empty()) else {
         return playback_id;
@@ -303,6 +306,11 @@ pub(crate) async fn progress(
         return crate::http::api_error(StatusCode::BAD_REQUEST, "progress needs a media_id and a position").into_response();
     }
     progress.percent = progress.percent.clamp(0.0, 100.0);
+    if report.playback_stopped
+        && let Some(pid) = report.playback_id.as_deref().map(str::trim).filter(|p| !p.is_empty())
+    {
+        state.watch.release_direct_playback(pid);
+    }
     if let Some(id) = report.lease_id {
         if report.playback_stopped {
             state.preflight.debrid_routes.release(id);
@@ -561,14 +569,38 @@ pub(crate) async fn undo_catch(state: &Arc<BrainState>, session: &Arc<Session>) 
 /// session's own server-owned source when it is Matroska. Returns `None` on a transient
 /// provider error so the session does not cache an empty list permanently.
 pub(crate) async fn session_subtitles(state: &Arc<BrainState>, session: &Session) -> Option<Vec<velvet_proto::ExternalSubtitle>> {
-    if let Some(source) = session.source.local() {
-        let sidecars = state.db.local_sidecars(&source.file.file_id).await.unwrap_or_default();
-        let langs = [session.meta.preferred_subtitle_lang.clone().unwrap_or_else(|| "en".into()), "en".into()];
-        return Some(crate::local::stream::subtitles_for(&state.local.tickets, source, &sidecars, &langs));
+    source_subtitles(
+        state,
+        &session.source,
+        &session.meta.media_id,
+        session.meta.season,
+        session.meta.episode,
+        session.meta.preferred_subtitle_lang.as_deref(),
+        session.sync_peer(),
+    )
+    .await
+}
+
+/// Shared external/local-sidecar subtitle search + Cue-Clock lease for any server-owned `SourceRecord`.
+pub(crate) async fn source_subtitles(
+    state: &Arc<BrainState>,
+    source: &SourceRecord,
+    media_id: &str,
+    season: Option<u16>,
+    episode: Option<u16>,
+    preferred_subtitle_lang: Option<&str>,
+    peer: Option<std::net::IpAddr>,
+) -> Option<Vec<velvet_proto::ExternalSubtitle>> {
+    if let Some(local) = source.local() {
+        let sidecars = state.db.local_sidecars(&local.file.file_id).await.unwrap_or_default();
+        let langs = [
+            preferred_subtitle_lang.unwrap_or("en").to_string(),
+            "en".into(),
+        ];
+        return Some(crate::local::stream::subtitles_for(&state.local.tickets, local, &sidecars, &langs));
     }
-    let meta = &session.meta;
     let (kind, imdb, tmdb, season, episode) = state
-        .subtitle_coordinates_for_media(&meta.media_id, meta.season, meta.episode)
+        .subtitle_coordinates_for_media(media_id, season, episode)
         .await;
     if imdb.is_none() && tmdb.is_none() {
         return Some(Vec::new());
@@ -581,23 +613,22 @@ pub(crate) async fn session_subtitles(state: &Arc<BrainState>, session: &Session
         season,
         episode,
         languages: vec![lang],
-        filename: session.source.filename.clone(),
-        info_hash: session.source.info_hash.clone(),
+        filename: source.filename.clone(),
+        info_hash: source.info_hash.clone(),
         file_idx: None,
     };
-    let peer = session.sync_peer();
     let Ok(mut response) = state.search_subtitles_for_peer(request.clone(), peer).await else {
         return None;
     };
-    if let (Some(hash), Some(key)) = (session.source.info_hash.as_deref(), session.source.file_key)
-        && session.source.demuxer() == "matroska"
+    if let (Some(hash), Some(key)) = (source.info_hash.as_deref(), source.file_key)
+        && source.demuxer() == "matroska"
     {
         state.subsync.remember_stream(
             &crate::preflight::normalize_hash(hash),
             key,
             peer,
-            session.source_url(),
-            session.source_headers(),
+            source.url(),
+            source.headers(),
         );
         state.lease_subtitle_sync(&request, &mut response.subtitles, peer).await;
     }

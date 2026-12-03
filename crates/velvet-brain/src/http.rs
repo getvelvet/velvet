@@ -112,7 +112,7 @@ fn compression() -> CompressionLayer<impl Predicate> {
 const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(25);
 
 pub fn create_router(state: Arc<BrainState>) -> Router {
-    let extra_origins = Arc::new(configured_origins(&state));
+    let extra_origins = Arc::new(tv_api_origins(&state));
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
             origin
@@ -200,6 +200,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .merge(crate::household::routes())
         .merge(crate::wrestling::routes())
         .merge(crate::watch::routes::control_routes())
+        .merge(crate::watch::direct_subs::routes())
         .merge(crate::local::stream::control_routes())
         .merge(crate::pins::routes())
         .merge(admin::routes())
@@ -314,6 +315,11 @@ fn ws_origin_allowed(headers: &HeaderMap, extra: &[String]) -> bool {
     }
 }
 
+/// Exact packaged TV app origins permitted on TV API CORS and `/ws/remote`.
+/// Never a wildcard `file://` match, and intentionally excluded from
+/// [`configured_origins`] so admin/setup origin checks never trust packaged TV origins.
+pub const PACKAGED_TV_ORIGINS: &[&str] = &["file://dev.bread.velvet-webos"];
+
 fn configured_origins(state: &BrainState) -> Vec<String> {
     [state.config.lan_url.as_deref(), state.config.tailscale_url.as_deref()]
         .into_iter()
@@ -321,6 +327,29 @@ fn configured_origins(state: &BrainState) -> Vec<String> {
         .filter_map(origin_of)
         .chain(mdns_origin(state))
         .collect()
+}
+
+pub(crate) fn tv_api_origins(state: &BrainState) -> Vec<String> {
+    configured_origins(state)
+        .into_iter()
+        .chain(PACKAGED_TV_ORIGINS.iter().map(|s| (*s).to_owned()))
+        .collect()
+}
+
+/// Extract a single valid UTF-8 `Origin` header, rejecting duplicate or malformed values.
+fn single_origin_header(headers: &HeaderMap) -> Result<Option<String>, ()> {
+    let mut iter = headers.get_all(header::ORIGIN).iter();
+    let Some(first) = iter.next() else {
+        return Ok(None);
+    };
+    if iter.next().is_some() {
+        return Err(());
+    }
+    let s = first.to_str().map_err(|_| ())?.trim();
+    if s.is_empty() {
+        return Err(());
+    }
+    Ok(Some(s.to_owned()))
 }
 
 /// The exact browser origin of this brain under its advertised mDNS name
@@ -430,27 +459,38 @@ async fn ws_ticket(
     State(state): State<Arc<BrainState>>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    match bearer_role(&state, &headers).await {
-        Some(EnrolledRole::Remote) => {}
-        Some(EnrolledRole::Tv(_)) => {
-            return Err(api_error(
-                StatusCode::FORBIDDEN,
-                "remote enrollment required",
-            ));
-        }
+    let origin = single_origin_header(&headers)
+        .map_err(|()| api_error(StatusCode::BAD_REQUEST, "invalid Origin header"))?;
+    let Some(token) = bearer_token_from_headers(&headers) else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid bearer token",
+        ));
+    };
+    let Some(token_hash) = BrainState::token_hash(&token) else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid bearer token",
+        ));
+    };
+    let role = match state.enrolled_role_for_hash(&token_hash).await {
+        Some(role @ (EnrolledRole::Remote | EnrolledRole::Tv(_))) => role,
         None => {
             return Err(api_error(
                 StatusCode::UNAUTHORIZED,
                 "missing or invalid bearer token",
             ));
         }
-    }
-    let ticket = state.ws_tickets.mint(Instant::now()).ok_or_else(|| {
-        api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too many pending WebSocket tickets",
-        )
-    })?;
+    };
+    let ticket = state
+        .ws_tickets
+        .mint(role, token_hash, origin, Instant::now())
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many pending WebSocket tickets",
+            )
+        })?;
     Ok((
         [(header::CACHE_CONTROL, "no-store")],
         Json(json!({
@@ -2590,7 +2630,10 @@ async fn remote_ws(
     Query(query): Query<WsQuery>,
     ws: WsUpgrade,
 ) -> Response {
-    if !ws_origin_allowed(&headers, &configured_origins(&state)) {
+    let Ok(request_origin) = single_origin_header(&headers) else {
+        return api_error(StatusCode::FORBIDDEN, "untrusted WebSocket origin").into_response();
+    };
+    if !ws_origin_allowed(&headers, &tv_api_origins(&state)) {
         return api_error(StatusCode::FORBIDDEN, "untrusted WebSocket origin").into_response();
     }
     if state.hub.connection_count() >= crate::remote::MAX_CONNECTIONS {
@@ -2598,10 +2641,19 @@ async fn remote_ws(
             .into_response();
     }
     let access = match (query.ticket, headers.contains_key(header::AUTHORIZATION)) {
-        (Some(ticket), false)
-            if query.token.is_none() && state.ws_tickets.consume(&ticket, Instant::now()) =>
-        {
-            Some(ClientAccess::Enrolled(EnrolledRole::Remote))
+        (Some(ticket), false) if query.token.is_none() => {
+            match state
+                .ws_tickets
+                .consume(&ticket, request_origin.as_deref(), Instant::now())
+            {
+                Some(consumed)
+                    if state.enrolled_role_for_hash(&consumed.token_hash).await
+                        == Some(consumed.role.clone()) =>
+                {
+                    Some(ClientAccess::Enrolled(consumed.role))
+                }
+                _ => None,
+            }
         }
         (None, true) if query.token.is_none() => match bearer_role(&state, &headers).await {
             Some(role @ EnrolledRole::Tv(_)) => Some(ClientAccess::Enrolled(role)),
@@ -6186,5 +6238,121 @@ mod tests {
             .len();
         assert!(newsreader > 0 && newsreader < 48 * 1024, "newsreader size {newsreader} exceeds 48KB");
         assert!(inter > 0 && inter < 64 * 1024, "inter size {inter} exceeds 64KB");
+    }
+
+    #[tokio::test]
+    async fn webos_packaged_origin_tv_ws_tickets_and_admin_isolation() {
+        let (base, state, dir) = test_server_with(|c| c.require_auth = true).await;
+        let client = reqwest::Client::new();
+        let webos_origin = "file://dev.bread.velvet-webos";
+
+        let tv_code = crate::identity::load_tv_pair_code(&dir).unwrap();
+        let tv_token = state
+            .exchange_pairing(
+                IpAddr::from([127, 0, 0, 1]),
+                &tv_code,
+                "LG UR8000",
+                EnrolledRole::Tv("lg-ur8000".into()),
+            )
+            .await
+            .unwrap();
+
+        // 1. Exact packaged TV origin is allowed on TV API CORS, while wildcard/null are denied.
+        let ok_cors = client
+            .get(format!("{base}/health"))
+            .header("Origin", webos_origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            ok_cors.headers().get("access-control-allow-origin").and_then(|v| v.to_str().ok()),
+            Some(webos_origin)
+        );
+        for bad in ["file://other.app", "null", "https://evil.example"] {
+            let denied = client
+                .get(format!("{base}/health"))
+                .header("Origin", bad)
+                .send()
+                .await
+                .unwrap();
+            assert!(
+                denied.headers().get("access-control-allow-origin").is_none(),
+                "origin {bad} must not receive CORS allow header"
+            );
+        }
+
+        // 2. Packaged TV origin is NEVER trusted by admin/setup scoped_origin_allowed,
+        //    so /api/v1/pairing redacts the phone pair_code for packaged TV requests!
+        let pairing_resp: serde_json::Value = client
+            .get(format!("{base}/api/v1/pairing"))
+            .bearer_auth(&tv_token)
+            .header("Origin", webos_origin)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            pairing_resp["pair_code"].as_str(),
+            Some(""),
+            "packaged TV origin must not receive phone Remote pair_code under require_auth"
+        );
+        let diag_resp = client
+            .get(format!("{base}/api/v1/diagnostics"))
+            .bearer_auth(&tv_token)
+            .header("Origin", webos_origin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(diag_resp.status(), StatusCode::FORBIDDEN);
+
+        // 3. Enrolled TV can mint an origin-bound WS ticket that rejects wrong/missing origins
+        //    and succeeds once with the exact packaged origin.
+        let ticket_body: serde_json::Value = client
+            .post(format!("{base}/api/v1/ws/ticket"))
+            .bearer_auth(&tv_token)
+            .header("Origin", webos_origin)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let ticket = ticket_body["ticket"].as_str().unwrap();
+
+        let ws_req = |origin: Option<&str>| {
+            let mut req = client
+                .get(format!("{base}/ws/remote?ticket={ticket}"))
+                .header("Connection", "Upgrade")
+                .header("Upgrade", "websocket")
+                .header("Sec-WebSocket-Version", "13")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==");
+            if let Some(o) = origin {
+                req = req.header("Origin", o);
+            }
+            req
+        };
+        // Missing origin is rejected without consuming the ticket.
+        assert_eq!(ws_req(None).send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
+        // Untrusted origin is rejected with 403 without consuming the ticket.
+        assert_eq!(
+            ws_req(Some("https://evil.example")).send().await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        // Exact packaged origin upgrades (101 Switching Protocols).
+        assert_eq!(
+            ws_req(Some(webos_origin)).send().await.unwrap().status(),
+            StatusCode::SWITCHING_PROTOCOLS
+        );
+        // Replaying the consumed ticket fails.
+        assert_eq!(
+            ws_req(Some(webos_origin)).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
