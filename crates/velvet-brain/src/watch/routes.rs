@@ -656,12 +656,51 @@ impl Session {
 
     /// Subtitle `id` as WebVTT on this session's timeline.
     pub(crate) async fn subtitle_vtt(&self, state: &Arc<BrainState>, id: u32) -> Option<String> {
-        let subtitle = {
+        let (subtitle, siblings) = {
             let slot = self.subtitles.lock().unwrap();
-            slot.as_deref()?.get(id as usize)?.clone()
+            let list = slot.as_deref()?;
+            let picked = list.get(id as usize)?.clone();
+            let sibs: Vec<ExternalSubtitle> = list
+                .iter()
+                .enumerate()
+                .filter(|(i, s)| {
+                    *i != id as usize
+                        && crate::subtitles::normalize_lang_code(&s.language)
+                            == crate::subtitles::normalize_lang_code(&picked.language)
+                })
+                .map(|(_, s)| s.clone())
+                .collect();
+            (picked, sibs)
         };
         let filename = subtitle.url.rsplit('/').next()?.split('?').next()?.to_string();
-        let (mime, bytes) = state.subtitles.fetch_file(&filename).await.ok()??;
+        let (mut mime, mut bytes) = state.subtitles.fetch_file(&filename).await.ok()??;
+        // For non-forced tracks, automatically merge a verified same-language Forced companion in
+        // the published time base BEFORE Cue-Clock so both tracks share one timing model and Phone
+        // mounts a single WebVTT track with zero double rows.
+        if !subtitle.forced {
+            let extra: Vec<crate::subtitles::CompanionCandidate> = siblings
+                .iter()
+                .filter_map(|s| {
+                    let key = s.url.rsplit('/').next()?.split('?').next()?.to_string();
+                    let lbl = s.label.to_ascii_lowercase();
+                    let label_forced = lbl.contains("forced") || lbl.contains("foreign parts");
+                    Some(crate::subtitles::CompanionCandidate {
+                        file_key: key,
+                        provider_forced: s.forced,
+                        label_forced,
+                        hash_match: s.hash_match,
+                    })
+                })
+                .collect();
+            if let Some((merged_mime, merged_bytes)) = state
+                .subtitles
+                .merge_with_forced_companion(&filename, &mime, &bytes, &extra, subtitle.hash_match)
+                .await
+            {
+                mime = merged_mime;
+                bytes = merged_bytes;
+            }
+        }
         let bytes = match subtitle.sync_id.as_deref() {
             Some(lease) => {
                 state
@@ -673,8 +712,13 @@ impl Session {
             None => bytes,
         };
         let vtt = hls::to_webvtt(&bytes, &mime)?;
-        let offset = self.offset_secs();
-        Some(if offset > 0.0 { hls::shift_webvtt(&vtt, offset) } else { vtt })
+        let offset_ms = (self.offset_secs() * 1000.0).round() as i64;
+        if offset_ms > 0 {
+            let cues = crate::subtitle_merge::parse_webvtt(&vtt);
+            Some(crate::subtitle_merge::format_webvtt(&cues, offset_ms))
+        } else {
+            Some(vtt)
+        }
     }
 }
 

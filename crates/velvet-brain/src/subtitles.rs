@@ -101,11 +101,20 @@ impl TokenRegistry {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct CompanionCandidate {
+    pub file_key: String,
+    pub provider_forced: bool,
+    pub label_forced: bool,
+    pub hash_match: bool,
+}
+
 #[derive(Clone)]
 struct CachedSearch {
     fetched_at: Instant,
     subtitles: Vec<ExternalSubtitle>,
     registrations: Vec<(String, RegisteredSubtitle)>,
+    companions: Vec<(String, Vec<CompanionCandidate>)>,
 }
 
 #[derive(Clone)]
@@ -137,6 +146,7 @@ pub struct SubtitleService {
     allow_local_upstream: bool,
     search_cache: Mutex<HashMap<String, CachedSearch>>,
     tokens: Mutex<TokenRegistry>,
+    companion_pool: Mutex<HashMap<String, Vec<CompanionCandidate>>>,
     file_cache: Mutex<HashMap<String, CachedFile>>,
     file_serial: AtomicU64,
     /// Fetches addon subtitles by ticket; set by the first addon search.
@@ -153,6 +163,7 @@ impl SubtitleService {
             allow_local_upstream: false,
             search_cache: Mutex::new(HashMap::new()),
             tokens: Mutex::new(TokenRegistry::default()),
+            companion_pool: Mutex::new(HashMap::new()),
             file_cache: Mutex::new(HashMap::new()),
             file_serial: AtomicU64::new(0),
             addons: OnceLock::new(),
@@ -171,6 +182,7 @@ impl SubtitleService {
             allow_local_upstream: true,
             search_cache: Mutex::new(HashMap::new()),
             tokens: Mutex::new(TokenRegistry::default()),
+            companion_pool: Mutex::new(HashMap::new()),
             file_cache: Mutex::new(HashMap::new()),
             file_serial: AtomicU64::new(0),
             addons: OnceLock::new(),
@@ -277,7 +289,7 @@ impl SubtitleService {
             }
             None => None,
         };
-        let (ranked, registrations) = if let Some(hit) = hashed_hit {
+        let (ranked, registrations, companions) = if let Some(hit) = hashed_hit {
             hit
         } else if let Some(ref fname) = normalized_filename {
             let scoped_url = build_search_url(
@@ -327,6 +339,7 @@ impl SubtitleService {
                     fetched_at: Instant::now(),
                     subtitles: ranked.clone(),
                     registrations,
+                    companions,
                 },
             );
         }
@@ -344,7 +357,11 @@ impl SubtitleService {
         wanted: &[String],
         filename: Option<&str>,
         hint: &VideoHint,
-    ) -> Result<(Vec<ExternalSubtitle>, Vec<(String, RegisteredSubtitle)>)> {
+    ) -> Result<(
+        Vec<ExternalSubtitle>,
+        Vec<(String, RegisteredSubtitle)>,
+        Vec<(String, Vec<CompanionCandidate>)>,
+    )> {
         let mut resp = self
             .http
             .get(url)
@@ -655,13 +672,28 @@ impl SubtitleService {
             if entry.fetched_at.elapsed() >= SEARCH_CACHE_TTL {
                 return None;
             }
-            (entry.subtitles.clone(), entry.registrations.clone())
+            (
+                entry.subtitles.clone(),
+                entry.registrations.clone(),
+                entry.companions.clone(),
+            )
         };
         // Refresh cached token registrations so a cached search never hands back URLs evicted
         // from the bounded FIFO token registry.
-        let mut registry = self.tokens.lock().unwrap();
-        for (file_key, reg) in hit.1 {
-            registry.insert(file_key, reg, TOKEN_REGISTRY_CAPACITY);
+        {
+            let mut registry = self.tokens.lock().unwrap();
+            for (file_key, reg) in hit.1 {
+                registry.insert(file_key, reg, TOKEN_REGISTRY_CAPACITY);
+            }
+        }
+        {
+            let mut pool = self.companion_pool.lock().unwrap();
+            if pool.len() > 256 {
+                pool.clear();
+            }
+            for (file_key, cands) in hit.2 {
+                pool.insert(file_key, cands);
+            }
         }
         Some(hit.0)
     }
@@ -672,7 +704,11 @@ impl SubtitleService {
         wanted: &[String],
         filename: Option<&str>,
         hint: &VideoHint,
-    ) -> (Vec<ExternalSubtitle>, Vec<(String, RegisteredSubtitle)>) {
+    ) -> (
+        Vec<ExternalSubtitle>,
+        Vec<(String, RegisteredSubtitle)>,
+        Vec<(String, Vec<CompanionCandidate>)>,
+    ) {
         let file_tokens: HashSet<String> = filename
             .map(|f| {
                 f.split(|c: char| !c.is_alphanumeric())
@@ -766,13 +802,53 @@ impl SubtitleService {
         }
 
         scored.sort_by_key(|a| std::cmp::Reverse(a.score));
+
+        // Capture a pre-truncation per-language companion pool (up to 6 SRT/VTT candidates per
+        // language, labeled-forced first, then by score) so mis-flagged Forced tracks survive
+        // the 8-item global truncation at MAX_RESULTS_PER_SEARCH.
+        let mut per_lang_pool: HashMap<String, Vec<(CompanionCandidate, RegisteredSubtitle)>> = HashMap::new();
+        {
+            let mut by_lang: HashMap<&str, Vec<&Scored>> = HashMap::new();
+            for item in &scored {
+                if matches!(item.format, "srt" | "vtt") {
+                    by_lang.entry(item.lang.as_str()).or_default().push(item);
+                }
+            }
+            for (lang, mut list) in by_lang {
+                list.sort_by_key(|a| (std::cmp::Reverse(a.forced), std::cmp::Reverse(a.score)));
+                let entries = list
+                    .into_iter()
+                    .take(6)
+                    .map(|item| {
+                        let upstream = item.entry.url.trim();
+                        let token = sha256_hex(upstream.as_bytes());
+                        let file_key = format!("{token}.{}", item.format);
+                        let cand = CompanionCandidate {
+                            file_key,
+                            provider_forced: item.forced,
+                            label_forced: item.forced,
+                            hash_match: item.hash_match,
+                        };
+                        let reg = RegisteredSubtitle {
+                            upstream_url: upstream.to_string(),
+                            mime_type: item.mime_type.to_string(),
+                        };
+                        (cand, reg)
+                    })
+                    .collect();
+                per_lang_pool.insert(lang.to_string(), entries);
+            }
+        }
+
         scored.truncate(MAX_RESULTS_PER_SEARCH);
 
         let mut per_lang_counts: HashMap<String, usize> = HashMap::new();
         let mut registry = self.tokens.lock().unwrap();
 
         let mut out = Vec::with_capacity(scored.len());
-        let mut registrations = Vec::with_capacity(scored.len());
+        let mut registrations = Vec::with_capacity(scored.len() + 12);
+        let mut registered_keys = HashSet::new();
+        let mut companions: Vec<(String, Vec<CompanionCandidate>)> = Vec::new();
         for item in scored {
             let count = per_lang_counts.entry(item.lang.clone()).or_insert(0);
             *count += 1;
@@ -784,8 +860,30 @@ impl SubtitleService {
                 upstream_url: item.entry.url.trim().to_string(),
                 mime_type: item.mime_type.to_string(),
             };
-            registry.insert(file_key.clone(), reg.clone(), TOKEN_REGISTRY_CAPACITY);
-            registrations.push((file_key.clone(), reg));
+            if registered_keys.insert(file_key.clone()) {
+                registry.insert(file_key.clone(), reg.clone(), TOKEN_REGISTRY_CAPACITY);
+                registrations.push((file_key.clone(), reg));
+            }
+
+            if !item.forced
+                && matches!(item.format, "srt" | "vtt")
+                && let Some(lang_pool) = per_lang_pool.get(&item.lang)
+            {
+                let mut sibs = Vec::new();
+                for (cand, cand_reg) in lang_pool {
+                    if cand.file_key == file_key {
+                        continue;
+                    }
+                    if registered_keys.insert(cand.file_key.clone()) {
+                        registry.insert(cand.file_key.clone(), cand_reg.clone(), TOKEN_REGISTRY_CAPACITY);
+                        registrations.push((cand.file_key.clone(), cand_reg.clone()));
+                    }
+                    sibs.push(cand.clone());
+                }
+                if !sibs.is_empty() {
+                    companions.push((file_key.clone(), sibs));
+                }
+            }
 
             let mut label = format!("OpenSubtitles #{num}");
             if item.forced {
@@ -809,7 +907,97 @@ impl SubtitleService {
                 sync_id: None,
             });
         }
-        (out, registrations)
+        drop(registry);
+        {
+            let mut pool = self.companion_pool.lock().unwrap();
+            if pool.len() > 256 {
+                pool.clear();
+            }
+            for (k, v) in &companions {
+                pool.insert(k.clone(), v.clone());
+            }
+        }
+        (out, registrations, companions)
+    }
+
+    /// Resolves and merges a verified Forced companion onto `full_bytes` in the published time base,
+    /// returning merged bytes in the same format (SRT or WebVTT) so callers never hit MIME mismatches.
+    pub async fn merge_with_forced_companion(
+        &self,
+        full_file_key: &str,
+        full_mime: &str,
+        full_bytes: &[u8],
+        extra_candidates: &[CompanionCandidate],
+        full_hash_match: bool,
+    ) -> Option<(String, Vec<u8>)> {
+        let full_vtt = crate::watch::hls::to_webvtt(full_bytes, full_mime)?;
+        let full_cues = crate::subtitle_merge::parse_webvtt(&full_vtt);
+        if full_cues.is_empty() {
+            return None;
+        }
+
+        let mut candidates: Vec<CompanionCandidate> = {
+            let pool = self.companion_pool.lock().unwrap();
+            pool.get(full_file_key).cloned().unwrap_or_default()
+        };
+        candidates.extend_from_slice(extra_candidates);
+
+        let mut seen = HashSet::new();
+        seen.insert(full_file_key.to_string());
+        candidates.retain(|c| seen.insert(c.file_key.clone()));
+        candidates.sort_by_key(|c| (
+            std::cmp::Reverse(c.provider_forced || c.label_forced),
+            std::cmp::Reverse(c.hash_match),
+        ));
+        candidates.truncate(6);
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let best = tokio::time::timeout(Duration::from_millis(2500), async {
+            let mut best_match: Option<(i64, Vec<crate::subtitle_merge::TimedCue>, i64)> = None;
+            for cand in candidates {
+                let Ok(Some((cmime, cbytes))) = self.fetch_file(&cand.file_key).await else {
+                    continue;
+                };
+                let Some(cvtt) = crate::watch::hls::to_webvtt(&cbytes, &cmime) else {
+                    continue;
+                };
+                let ccues = crate::subtitle_merge::parse_webvtt(&cvtt);
+                if ccues.is_empty() {
+                    continue;
+                }
+                let eval = crate::subtitle_merge::classify_forced_companion(
+                    &full_cues,
+                    &ccues,
+                    cand.provider_forced,
+                    cand.label_forced,
+                    cand.hash_match && full_hash_match,
+                );
+                if !eval.accepted {
+                    continue;
+                }
+                let score = (eval.placeholder_hits as i64) * 3 + (eval.novel_count as i64)
+                    + if cand.provider_forced || cand.label_forced { 50 } else { 0 };
+                if best_match.as_ref().is_none_or(|(bs, _, _)| score > *bs) {
+                    best_match = Some((score, ccues, eval.best_offset_ms));
+                }
+            }
+            best_match
+        })
+        .await
+        .ok()
+        .flatten()?;
+
+        let (_, forced_cues, offset_ms) = best;
+        let merged = crate::subtitle_merge::merge_full_and_forced(&full_cues, &forced_cues, offset_ms);
+        if full_mime.contains("subrip") || full_file_key.ends_with(".srt") {
+            let srt = crate::subtitle_merge::format_srt(&merged, 0);
+            Some(("application/x-subrip".to_string(), srt.into_bytes()))
+        } else {
+            let vtt = crate::subtitle_merge::format_webvtt(&merged, 0);
+            Some(("text/vtt".to_string(), vtt.into_bytes()))
+        }
     }
 
     fn is_allowed_upstream_url(&self, raw: &str) -> bool {
@@ -1779,6 +1967,7 @@ mod tests {
                         mime_type: "application/x-subrip".into(),
                     },
                 )],
+                companions: Vec::new(),
             },
         );
         assert!(svc.tokens.lock().unwrap().get(&file_key).is_none());
@@ -1822,5 +2011,71 @@ mod tests {
         assert!(combine_results(Err(anyhow!("subtitle provider returned HTTP 503")), Vec::new(), &langs).is_err());
         // No addon results never hides OpenSubtitles ones.
         assert_eq!(combine_results(Ok(vec![sub("OpenSubtitles", "en")]), Vec::new(), &langs).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn merge_with_forced_companion_merges_unflagged_dune_sibling_as_srt() {
+        let svc = SubtitleService::for_test("http://127.0.0.1:9".into());
+        let full_key = format!("{}.srt", "1".repeat(64));
+        let forced_key = format!("{}.srt", "2".repeat(64));
+
+        // Build a 360-cue Dune-like Full SRT (gaps at i%30==15, SDH placeholder at i%30==5)
+        let mut full_cues = Vec::new();
+        let mut forced_cues = Vec::new();
+        for i in 0..360i64 {
+            let base = i * 20_000;
+            if i % 30 == 5 {
+                full_cues.push(crate::subtitle_merge::TimedCue {
+                    start_ms: base,
+                    end_ms: base + 2_500,
+                    settings: String::new(),
+                    lines: vec!["- [speaks Harkonnen]".into()],
+                });
+                forced_cues.push(crate::subtitle_merge::TimedCue {
+                    start_ms: base,
+                    end_ms: base + 2_400,
+                    settings: String::new(),
+                    lines: vec!["Bring me the Baron.".into()],
+                });
+            } else if i % 30 == 15 {
+                forced_cues.push(crate::subtitle_merge::TimedCue {
+                    start_ms: base,
+                    end_ms: base + 2_400,
+                    settings: String::new(),
+                    lines: vec!["Lisan al Gaib!".into()],
+                });
+            } else {
+                full_cues.push(crate::subtitle_merge::TimedCue {
+                    start_ms: base,
+                    end_ms: base + 2_500,
+                    settings: String::new(),
+                    lines: vec![format!("English line {i}.")],
+                });
+            }
+        }
+        let full_srt = crate::subtitle_merge::format_srt(&full_cues, 0);
+        let forced_srt = crate::subtitle_merge::format_srt(&forced_cues, 0);
+        svc.seed_file_for_test(&full_key, "application/x-subrip", full_srt.as_bytes().to_vec());
+        svc.seed_file_for_test(&forced_key, "application/x-subrip", forced_srt.as_bytes().to_vec());
+        svc.companion_pool.lock().unwrap().insert(
+            full_key.clone(),
+            vec![CompanionCandidate {
+                file_key: forced_key.clone(),
+                provider_forced: false,
+                label_forced: false,
+                hash_match: false,
+            }],
+        );
+
+        let merged = svc
+            .merge_with_forced_companion(&full_key, "application/x-subrip", full_srt.as_bytes(), &[], false)
+            .await
+            .expect("unflagged Dune forced companion should merge");
+        assert_eq!(merged.0, "application/x-subrip");
+        let text = String::from_utf8(merged.1).unwrap();
+        assert!(text.contains("Lisan al Gaib!"));
+        assert!(text.contains("Bring me the Baron."));
+        assert!(!text.contains("[speaks Harkonnen]"));
+        assert!(text.contains("English line 0."));
     }
 }

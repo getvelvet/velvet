@@ -67,11 +67,20 @@ object SubtitleSync {
         raw != null && raw.length in 8..128 &&
             raw.all { it in '0'..'9' || it in 'a'..'z' || it in 'A'..'Z' || it == '-' || it == '_' }
 
-    /** The sidecar to attach: `url?sync=<id>` unless there is no lease or the viewer chose original timing. */
-    fun sidecarUrl(url: String, syncId: String?, originalTiming: Boolean): String {
-        if (syncId == null || originalTiming) return url
+    /** The sidecar to attach: `url?sync=<id>` unless there is no lease or the viewer chose original timing, plus optional `companion=auto`. */
+    fun sidecarUrl(
+        url: String,
+        syncId: String?,
+        originalTiming: Boolean,
+        companionAuto: Boolean = false,
+    ): String {
+        val addSync = syncId != null && !originalTiming
+        if (!addSync && !companionAuto) return url
         val parsed = url.toHttpUrlOrNull() ?: return url
-        return parsed.newBuilder().setQueryParameter("sync", syncId).build().toString()
+        val builder = parsed.newBuilder()
+        if (addSync) builder.setQueryParameter("sync", syncId)
+        if (companionAuto) builder.setQueryParameter("companion", "auto")
+        return builder.build().toString()
     }
 
     /**

@@ -131,4 +131,6 @@ dependencies {
     testImplementation("org.json:json:20240303") // android.jar ships stubs only
     testImplementation("org.robolectric:robolectric:4.14.1")
     testImplementation("com.squareup.okhttp3:mockwebserver:4.12.0")
+    testImplementation("androidx.media3:media3-test-utils:$media3")
+    testImplementation("androidx.media3:media3-test-utils-robolectric:$media3")
 }

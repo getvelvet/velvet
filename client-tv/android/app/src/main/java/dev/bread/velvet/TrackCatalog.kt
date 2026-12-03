@@ -96,6 +96,8 @@ object TrackCatalog {
         val audioTracks: List<AudioItem>,
         /** Rail escape for an auto-synced online subtitle; see [SubtitleSync.decorate]. */
         val syncTiming: SubtitleSync.Timing = SubtitleSync.Timing.NONE,
+        /** Active forced companion overlay mode (`"embedded"`, `"online"`, or `"none"`). */
+        val forcedOverlay: String = "none",
     ) {
         fun toJson(): String = JSONObject()
             .put("audio_label", audioLabel)
@@ -107,6 +109,7 @@ object TrackCatalog {
             .put("preferred_lang_label", preferredLangLabel)
             .put("external_status", externalStatus)
             .put("external_message", externalMessage)
+            .put("forced_overlay", forcedOverlay)
             .put(
                 "sync_timing",
                 JSONObject()

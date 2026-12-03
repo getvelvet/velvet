@@ -24,6 +24,7 @@ mod scrape_target;
 pub mod series;
 pub mod setup;
 pub mod subsync;
+pub(crate) mod subtitle_merge;
 pub mod subtitles;
 mod throw;
 mod tickets;

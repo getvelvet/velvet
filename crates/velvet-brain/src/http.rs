@@ -1032,6 +1032,8 @@ struct SubtitleFileQuery {
     /// A Cue-Clock auto-sync lease (`ExternalSubtitle::sync_id`). Query only:
     /// request spans record the path, never the query.
     sync: Option<String>,
+    /// Optional forced companion merge mode (`companion=auto`).
+    companion: Option<String>,
 }
 
 /// The lease id is a capability: never printed.
@@ -1039,6 +1041,7 @@ impl std::fmt::Debug for SubtitleFileQuery {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SubtitleFileQuery")
             .field("sync", &self.sync.as_ref().map(|_| "<redacted>"))
+            .field("companion", &self.companion)
             .finish()
     }
 }
@@ -1146,7 +1149,7 @@ async fn subtitle_file_reply(
             _ => {}
         }
     }
-    let Some((mime, bytes)) = state
+    let Some((mut mime, mut bytes)) = state
         .subtitles
         .fetch_file(&filename)
         .await
@@ -1154,6 +1157,17 @@ async fn subtitle_file_reply(
     else {
         return Err(api_error(StatusCode::NOT_FOUND, "subtitle not found"));
     };
+    // Merge verified online Forced companion in the published time base BEFORE Cue-Clock so both
+    // Full and Forced ride the Full track's single frozen timing model.
+    if query.companion.as_deref() == Some("auto")
+        && let Some((merged_mime, merged_bytes)) = state
+            .subtitles
+            .merge_with_forced_companion(&filename, &mime, &bytes, &[], false)
+            .await
+    {
+        mime = merged_mime;
+        bytes = merged_bytes;
+    }
     let bytes = match lease {
         Some(id) => {
             state

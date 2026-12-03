@@ -7,6 +7,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
@@ -25,7 +26,6 @@ import androidx.media3.common.Timeline
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
-import androidx.media3.common.text.CueGroup
 import androidx.media3.common.util.Util
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -33,12 +33,16 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
+import androidx.media3.exoplayer.source.SampleStream
+import androidx.media3.exoplayer.text.TextOutput
+import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
 import java.io.IOException
@@ -204,7 +208,15 @@ class VelvetPlaybackController(
     private var pendingSelectSubtitleId: String? = null
     private var activeExternalSubtitleId: String? = null
     private val failedExternalSubtitleIds = HashSet<String>()
-    private var suppressStaleCuesUntilMs: Long = 0L
+    private val brainMergedExternalIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private var companionSelector: CompanionTrackSelector? = null
+    private var forcedOverlayEnabled: Boolean = true
+    private val overlayMerger = ForcedOverlayMerger()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var lastPublishedPrimaryStream: SampleStream? = null
+    private var stalePrimaryStreamGate: SampleStream? = null
+    private var lastCompanionStreamActive: Boolean = false
+    private val cueBridge = DualTextCueBridge(mainHandler, ::handleDualCueSnapshot)
 
     /**
      * True when the viewer chose the subtitle's published timing over the Cue-Clock copy for
@@ -316,16 +328,17 @@ class VelvetPlaybackController(
             listener.onPlaybackChanged()
         }
 
-        override fun onCues(cueGroup: CueGroup) {
-            // Never paint captions over boxed trailers or fullscreen browse dwell trailers.
-            if (mode != Mode.MEDIA || isHoldingMediaForFallback || stageBox != null) {
-                subtitles.setCues(emptyList())
-                return
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int,
+        ) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK ||
+                reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT ||
+                reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION
+            ) {
+                overlayMerger.reset()
             }
-            if (android.os.SystemClock.elapsedRealtime() < suppressStaleCuesUntilMs && cueGroup.cues.isNotEmpty()) {
-                return
-            }
-            subtitles.setCues(cueGroup.cues)
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -1036,8 +1049,20 @@ class VelvetPlaybackController(
         val p = player?.takeIf { mode == Mode.MEDIA } ?: return
         val url = currentMediaUrl ?: return
         val configs = externalSubtitles.mapNotNull { ext ->
+            val hasOnlineForced = forcedOverlayEnabled && !ext.forced &&
+                externalSubtitles.any { other ->
+                    other.id != ext.id && other.forced &&
+                        CompanionPolicy.languagesCompatible(ext.language, other.language)
+                }
+            val companionAuto = forcedOverlayEnabled && !ext.forced &&
+                ext.url.contains("/api/v1/subtitles/file/")
+            if (hasOnlineForced) {
+                brainMergedExternalIds += "ext:${ext.id}"
+            } else {
+                brainMergedExternalIds -= "ext:${ext.id}"
+            }
             // Cue-Clock copy unless the viewer chose original timing; the URL is never logged.
-            val sidecar = SubtitleSync.sidecarUrl(ext.url, ext.syncId, originalSubtitleTiming)
+            val sidecar = SubtitleSync.sidecarUrl(ext.url, ext.syncId, originalSubtitleTiming, companionAuto)
             val allowed = allowedUrl(sidecar) ?: return@mapNotNull null
             MediaItem.SubtitleConfiguration.Builder(Uri.parse(allowed))
                 .setId("ext:${ext.id}")
@@ -1204,8 +1229,12 @@ class VelvetPlaybackController(
         if (!configs.isNullOrEmpty()) {
             val reqUri = loadEventInfo.dataSpec.uri
             val resolvedUri = loadEventInfo.uri
+            fun Uri.withoutQuery(): String = buildUpon().clearQuery().build().toString()
+            val reqBase = reqUri.withoutQuery()
+            val resBase = resolvedUri.withoutQuery()
             val matched = configs.firstOrNull { cfg ->
-                cfg.uri == reqUri || cfg.uri == resolvedUri
+                cfg.uri == reqUri || cfg.uri == resolvedUri ||
+                    cfg.uri.withoutQuery() == reqBase || cfg.uri.withoutQuery() == resBase
             }
             if (matched != null) {
                 return extractExternalTrackId(matched.id)
@@ -1351,8 +1380,53 @@ class VelvetPlaybackController(
     }
 
     private fun resetSubtitlesForTrackSwitch() {
-        suppressStaleCuesUntilMs = android.os.SystemClock.elapsedRealtime() + 120L
+        stalePrimaryStreamGate = lastPublishedPrimaryStream
+        overlayMerger.reset()
         subtitles.resetTrack()
+    }
+
+    /** Enables or disables automatic Forced + Full subtitle companion overlay. */
+    fun setForcedOverlayEnabled(enabled: Boolean) {
+        if (forcedOverlayEnabled == enabled) return
+        forcedOverlayEnabled = enabled
+        companionSelector?.setCompanionEnabled(enabled)
+        if (!enabled) {
+            overlayMerger.reset()
+        }
+        if (mode == Mode.MEDIA && !isHoldingMediaForFallback) {
+            listener.onTracksUpdated(currentTrackCatalog())
+            listener.onPlaybackChanged()
+        }
+    }
+
+    private fun handleDualCueSnapshot(snapshot: DualCueSnapshot) {
+        // Never paint captions over boxed trailers or fullscreen browse dwell trailers.
+        if (mode != Mode.MEDIA || isHoldingMediaForFallback || stageBox != null) {
+            subtitles.setCues(emptyList())
+            return
+        }
+        val gated = stalePrimaryStreamGate
+        if (gated != null) {
+            if (snapshot.primaryStream === gated && snapshot.primaryCues.isNotEmpty()) {
+                return
+            }
+            if (snapshot.primaryStream !== gated) {
+                stalePrimaryStreamGate = null
+            }
+        }
+        if (snapshot.primaryStream !== lastPublishedPrimaryStream) {
+            overlayMerger.reset()
+            lastPublishedPrimaryStream = snapshot.primaryStream
+        }
+        lastCompanionStreamActive = snapshot.companionStream != null
+        val companion = if (forcedOverlayEnabled) snapshot.companionCues else emptyList()
+        val nowMs = if (snapshot.presentationTimeUs != C.TIME_UNSET) {
+            snapshot.presentationTimeUs / 1_000L
+        } else {
+            player?.currentPosition?.coerceAtLeast(0L) ?: SystemClock.elapsedRealtime()
+        }
+        val merged = overlayMerger.merge(snapshot.primaryCues, companion, nowMs)
+        subtitles.setCues(merged)
     }
 
     private fun buildTrackCatalog(tracks: Tracks): TrackCatalog.BuiltCatalog {
@@ -1425,7 +1499,7 @@ class VelvetPlaybackController(
 
         val effectiveExternalStatus = if (externalLoadErrorMessage.isNotEmpty()) "error" else externalStatus
         val effectiveExternalMessage = externalLoadErrorMessage.ifEmpty { externalMessage }
-        return TrackCatalog.build(
+        val built = TrackCatalog.build(
             subtitleInputs = subInputs,
             audioInputs = audioInputs,
             textDisabled = textDisabled,
@@ -1437,6 +1511,26 @@ class VelvetPlaybackController(
             externalStatus = effectiveExternalStatus,
             externalMessage = effectiveExternalMessage,
         )
+        val overlayMode = if (!textDisabled && tracksLoaded) {
+            CompanionPolicy.describeOverlayMode(
+                tracks = tracks,
+                enabled = forcedOverlayEnabled,
+                isBrainMergedExternal = { extId -> extId in brainMergedExternalIds },
+            )
+        } else {
+            "none"
+        }
+        if (overlayMode == "none") return built
+        val annotatedSubs = built.subtitleTracks.map { item ->
+            if (!item.selected) {
+                item
+            } else {
+                val suffix = "Includes forced translations"
+                val detail = if (item.detail.isEmpty()) suffix else "${item.detail} · $suffix"
+                item.copy(detail = detail)
+            }
+        }
+        return built.copy(subtitleTracks = annotatedSubs, forcedOverlay = overlayMode)
     }
 
     private fun toAudioInput(
@@ -1521,6 +1615,7 @@ class VelvetPlaybackController(
             "sub_count" to catalog.subtitleTracks.size,
             "unsupported_sub_count" to catalog.unsupportedSubCount,
             "has_preferred_sub" to catalog.hasPreferredSub,
+            "forced_overlay" to catalog.forcedOverlay,
             "raw_text_tracks" to textDetails.take(12).joinToString(","),
         )
     }
@@ -1550,7 +1645,9 @@ class VelvetPlaybackController(
     }
 
     private fun buildPlayer(): ExoPlayer {
-        val selector = DefaultTrackSelector(context)
+        val selector = CompanionTrackSelector(context) { extId -> extId in brainMergedExternalIds }
+        selector.setCompanionEnabled(forcedOverlayEnabled)
+        companionSelector = selector
         // Language outranks codec in Media3, so an optical-friendly dub can never win over
         // the viewer's language.
         selector.setParameters(applyPreferenceParams(selector.buildUponParameters()).build())
@@ -1565,6 +1662,23 @@ class VelvetPlaybackController(
 
         val subtitleParserFactory = VelvetSubtitleParserFactory()
         val renderers = object : DefaultRenderersFactory(context) {
+            override fun buildTextRenderers(
+                context: Context,
+                output: TextOutput,
+                outputLooper: Looper,
+                extensionRendererMode: Int,
+                out: ArrayList<Renderer>,
+            ) {
+                // Two plain stock TextRenderers with synchronous playback-thread capture
+                // (outputLooper = null) so DualTextCueBridge keys cues by SampleStream identity
+                // and coalesces both renderers before posting to the main thread.
+                val primary = TextRenderer(cueBridge.primaryOutput, null)
+                val companion = TextRenderer(cueBridge.companionOutput, null)
+                cueBridge.attachRenderers(primary, companion)
+                out.add(primary)
+                out.add(companion)
+            }
+
             override fun buildAudioSink(
                 context: Context,
                 enableFloatOutput: Boolean,
@@ -1623,6 +1737,11 @@ class VelvetPlaybackController(
         pendingSelectSubtitleId = null
         activeExternalSubtitleId = null
         failedExternalSubtitleIds.clear()
+        brainMergedExternalIds.clear()
+        lastPublishedPrimaryStream = null
+        stalePrimaryStreamGate = null
+        lastCompanionStreamActive = false
+        overlayMerger.reset()
         reapplyManualAudioAfterMerge = false
         hasMergedSubtitles = false
         manualAudioSignature = null
