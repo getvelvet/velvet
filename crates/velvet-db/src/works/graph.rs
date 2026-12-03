@@ -9,25 +9,29 @@
 //!   half.
 //! * [`VelvetDb::recall`] is the sub-50 ms local-first search tier: title
 //!   tokens, entity names, works reached through a matched entity, and
-//!   spoiler-safe tags — every probe an index range scan.
+//!   spoiler-safe tags from a single committed search snapshot.
 //!
 //! Nothing here crawls: the graph only holds what hydration of viewed and
 //! warm titles wrote.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(test)]
+use std::collections::HashSet;
 
 use anyhow::{Context, Result};
 use chrono::Utc;
-use turso::{Connection, Value as TursoValue};
+use turso::Connection;
+#[cfg(test)]
+use turso::Value as TursoValue;
 use velvet_proto::{
     ConnectionRole, EdgeKind, EdgeNodeKind, EntityHop, WorkConnection, WorkRecord,
     select_connections,
 };
 
 use super::api::fetch_works;
-use super::text::{
-    TitleForm, normalize_title, prefix_successor, query_terms, title_tokens, whole_title_token,
-};
+use super::text::{normalize_title, title_tokens};
+#[cfg(test)]
+use super::text::{TitleForm, prefix_successor, query_terms, whole_title_token};
 use super::{MatchTier, VelvetDb, col_i64, col_opt_i64, col_text, int, text};
 
 pub(crate) const GRAPH_SCHEMA: &str = r#"
@@ -51,13 +55,13 @@ CREATE INDEX IF NOT EXISTS idx_entity_name_tokens_node ON entity_name_tokens(nod
 "#;
 
 /// Most entity candidates one recall probe reads.
-const ENTITY_PROBE_CAP: i64 = 24;
+pub(super) const ENTITY_PROBE_CAP: usize = 24;
 /// Most Entity Hops a recall answer carries.
 pub const MAX_RECALL_HOPS: usize = 3;
 /// Most members a Connection Wall reads from the local graph.
-const WALL_MEMBER_CAP: i64 = 500;
+pub(super) const WALL_MEMBER_CAP: usize = 500;
 /// Shortest normalized query that probes tags (shorter ones are noise).
-const MIN_TAG_QUERY_CHARS: usize = 3;
+pub(super) const MIN_TAG_QUERY_CHARS: usize = 3;
 /// Longest display name kept for an entity.
 const MAX_ENTITY_NAME_BYTES: usize = 256;
 
@@ -115,7 +119,7 @@ fn clamp_name(name: &str) -> &str {
     &name[..end]
 }
 
-fn tag_slug(raw: &str) -> String {
+pub(super) fn tag_slug(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.trim().chars() {
         let c = c.to_ascii_lowercase();
@@ -128,8 +132,21 @@ fn tag_slug(raw: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-fn count_u32(n: i64) -> u32 {
+pub(super) fn count_u32(n: i64) -> u32 {
     u32::try_from(n.max(0)).unwrap_or(u32::MAX)
+}
+
+/// A down-level writer can add edges without touching the schema cookie.
+/// Keep this data repair available even on a schema-fast open.
+pub(crate) async fn needs_entity_name_backfill(conn: &Connection) -> Result<bool> {
+    let sql = format!(
+        "SELECT CASE WHEN EXISTS (SELECT 1 FROM entity_names) THEN 0 ELSE EXISTS (
+            SELECT 1 FROM entity_edges WHERE src_kind = 'work' AND edge_kind IN ({})
+         ) END",
+        role_kinds_sql()
+    );
+    let row = conn.prepare_cached(&sql).await?.query_row(()).await?;
+    Ok(col_i64(&row, 0)? != 0)
 }
 
 /// Create the graph tables and, once, backfill names for credit edges
@@ -302,7 +319,7 @@ async fn role_counts(
 
 /// The role a node is best known for: most local titles, ties in
 /// [`ConnectionRole::ALL`] order.
-fn dominant(counts: &[(ConnectionRole, u32)]) -> Option<(ConnectionRole, u32)> {
+pub(super) fn dominant(counts: &[(ConnectionRole, u32)]) -> Option<(ConnectionRole, u32)> {
     let mut best: Option<(ConnectionRole, u32)> = None;
     for &(role, n) in counts {
         if best.is_none_or(|(_, b)| n > b) {
@@ -440,7 +457,7 @@ impl VelvetDb {
                 text(kind.as_str()),
                 text(id),
                 text(role.as_str()),
-                int(WALL_MEMBER_CAP),
+                int(WALL_MEMBER_CAP as i64),
             ])
             .await?;
         let mut ids = Vec::new();
@@ -471,18 +488,27 @@ impl VelvetDb {
         }))
     }
 
-    /// Sub-50 ms local-first recall across English/Romaji/Native titles,
+    /// Local-first recall across English/Romaji/Native titles,
     /// normalized tokens and prefixes, entity names (directors, composers,
     /// cinematographers, studios, networks, collections), and spoiler-safe
     /// tags. Works come title matches first, then works of the leading
     /// Entity Hop, then tag matches; at most `limit` works and
     /// [`MAX_RECALL_HOPS`] hops.
     pub async fn recall(&self, query: &str, limit: usize) -> Result<RecallHits> {
+        let norm = normalize_title(query);
+        if norm.is_empty() || limit == 0 {
+            return Ok(RecallHits::default());
+        }
+        Ok(self.title_index().await?.recall(query, &norm, limit))
+    }
+
+    #[cfg(test)]
+    pub(super) async fn recall_sql(&self, query: &str, limit: usize) -> Result<RecallHits> {
         let q_norm = normalize_title(query);
         if q_norm.is_empty() || limit == 0 {
             return Ok(RecallHits::default());
         }
-        let title_hits = self.search_works(query, None, limit).await?;
+        let title_hits = self.search_works_sql(query, None, limit).await?;
         let conn = self.lock_conn().await?;
         let mut out = RecallHits::default();
         let mut seen: HashSet<i64> = HashSet::new();
@@ -507,7 +533,7 @@ impl VelvetDb {
                      ORDER BY length(token), token LIMIT ?3",
                 )
                 .await?
-                .query(vec![text(probe), text(upper), int(ENTITY_PROBE_CAP)])
+                .query(vec![text(probe), text(upper), int(ENTITY_PROBE_CAP as i64)])
                 .await?;
             while let Some(row) = rows.next().await? {
                 if let Some(kind) = EdgeNodeKind::parse(&col_text(&row, 0)?) {
@@ -528,7 +554,7 @@ impl VelvetDb {
             if probe.is_empty() {
                 continue;
             }
-            for (kind, id) in entity_word_matches(&conn, probe, ENTITY_PROBE_CAP).await? {
+            for (kind, id) in entity_word_matches(&conn, probe, ENTITY_PROBE_CAP as i64).await? {
                 if node_seen.insert((kind, id.clone())) {
                     nodes.push((false, kind, id));
                 }
@@ -574,7 +600,7 @@ impl VelvetDb {
                     text(lead.kind.as_str()),
                     text(lead.id.clone()),
                     text(lead.role.as_str()),
-                    int(WALL_MEMBER_CAP),
+                    int(WALL_MEMBER_CAP as i64),
                 ])
                 .await?;
             let mut ids = Vec::new();
@@ -651,6 +677,7 @@ impl VelvetDb {
 }
 
 /// Nodes whose name tokens carry every term as a prefix.
+#[cfg(test)]
 async fn entity_word_matches(
     conn: &Connection,
     terms: &[String],

@@ -17,13 +17,15 @@ pub(crate) mod cues;
 use super::codec::{self, Colour, DoviConfig, HdrEvidence, VideoConfig};
 use super::model::{
     AudioCodec, AudioTrack, Container, ContainerFacts, CuesState, SparseBytes, Step, SubCodec,
-    SubTrack, VideoCodec,
+    SubTrack, VideoCodec, Window,
 };
 
 /// The driver's opening window.
 const FIRST_WINDOW: u64 = 64 * 1024;
 /// Window fetched at a position whose element header is not yet known.
 const PROBE_WINDOW: u64 = 64 * 1024;
+/// Segment Info usually fits in a few hundred bytes; larger elements get an exact follow-up.
+const INFO_PROBE_WINDOW: u64 = 4 * 1024;
 /// Enough for any EBML element header (4-byte ID + 8-byte size).
 const HEADER_PROBE: u64 = 12;
 /// Cap on a single `Need`.
@@ -107,16 +109,25 @@ const TRACK_VIDEO: u64 = 1;
 const TRACK_AUDIO: u64 = 2;
 const TRACK_SUBTITLE: u64 = 17;
 
-/// Parse a Matroska/WebM file from the windows fetched so far.
+#[cfg(test)]
 pub fn parse_mkv(bytes: &SparseBytes) -> Step {
-    match analyze(bytes) {
-        Analysis::Fail(why) => Step::Fail(why),
-        Analysis::Early(offset, len) => Step::Need { offset, len },
-        Analysis::Facts {
-            need: Some((offset, len)),
-            ..
-        } => Step::Need { offset, len },
-        Analysis::Facts { facts, need: None } => Step::Done(facts),
+    probe_step(bytes, None).0
+}
+
+/// Parse from the fetched windows and say whether the optional hash tail is clear
+/// of any Attachments we know about.
+pub(super) fn probe_step(bytes: &SparseBytes, tail_at: Option<u64>) -> (Step, bool) {
+    match analyze(bytes, tail_at) {
+        Analysis::Fail(why) => (Step::Fail(why), false),
+        Analysis::Early(offset, len) => (Step::Need { offset, len }, false),
+        Analysis::Facts { facts, needs, tail_clear } => {
+            let step = match needs.as_slice() {
+                [] => Step::Done(facts),
+                &[(offset, len)] => Step::Need { offset, len },
+                _ => Step::NeedMany(needs),
+            };
+            (step, tail_clear)
+        }
     }
 }
 
@@ -125,7 +136,7 @@ pub fn parse_mkv(bytes: &SparseBytes) -> Step {
 /// `tracks_complete` is false unless `Tracks` was read in full, `cues` stays `Unknown`
 /// unless verified. `None` when the bytes are not Matroska or lack a `Segment` header.
 pub fn parse_mkv_partial(bytes: &SparseBytes) -> Option<ContainerFacts> {
-    match analyze(bytes) {
+    match analyze(bytes, None) {
         Analysis::Facts { facts, .. } => Some(facts),
         Analysis::Fail(_) | Analysis::Early(..) => None,
     }
@@ -137,11 +148,12 @@ enum Analysis {
     Early(u64, u64),
     Facts {
         facts: ContainerFacts,
-        need: Option<(u64, u64)>,
+        needs: Vec<Window>,
+        tail_clear: bool,
     },
 }
 
-fn analyze(bytes: &SparseBytes) -> Analysis {
+fn analyze(bytes: &SparseBytes, tail_at: Option<u64>) -> Analysis {
     let (seg_data, seg_end) = match open_segment(bytes) {
         Ok(bounds) => bounds,
         Err(Unopened::Early(offset, len)) => return Analysis::Early(offset, len),
@@ -150,33 +162,32 @@ fn analyze(bytes: &SparseBytes) -> Analysis {
 
     let scan = walk_segment(bytes, seg_data, seg_end);
     let seek = read_seek_index(bytes, &scan, seg_data);
-    let mut need = None;
+    let mut needs = Vec::new();
     let mut facts = ContainerFacts {
         container: Container::Mkv,
         size_bytes: bytes.total_size.or(seg_end),
         ..ContainerFacts::default()
     };
 
-    // Tracks: the one element nothing works without.
     let mut tracks = None;
     match scan.tracks.or(seek.tracks) {
         Some(at) => match fetch(bytes, at, ID_TRACKS, MAX_NEED) {
             (Got::Full(payload), _) => tracks = Some((payload, true)),
             (Got::Part(payload), more) => {
                 tracks = Some((payload, false));
-                want(&mut need, more);
+                want(&mut needs, more);
             }
-            (Got::Missing, more) => want(&mut need, more),
+            (Got::Missing, more) => want(&mut needs, more),
         },
-        None => want(&mut need, seek.need.or_else(|| scan.continuation(bytes))),
+        None => want(&mut needs, seek.need.or_else(|| scan.continuation(bytes))),
     }
 
     match scan.info.or(seek.info) {
         Some(at) => match fetch(bytes, at, ID_INFO, MAX_NEED) {
             (Got::Full(payload), _) => parse_info(payload, &mut facts),
-            (_, more) => want(&mut need, more),
+            (_, more) => want(&mut needs, more),
         },
-        None => want(&mut need, seek.need.or_else(|| scan.continuation(bytes))),
+        None => want(&mut needs, seek.need.or_else(|| scan.continuation(bytes))),
     }
 
     match scan.chapters.or(seek.chapters) {
@@ -185,14 +196,14 @@ fn analyze(bytes: &SparseBytes) -> Analysis {
             (Got::Part(payload), more) => {
                 facts.has_ordered_chapters = has_ordered_edition(payload);
                 if !facts.has_ordered_chapters {
-                    want(&mut need, more);
+                    want(&mut needs, more);
                 }
             }
-            (Got::Missing, more) => want(&mut need, more),
+            (Got::Missing, more) => want(&mut needs, more),
         },
-        None if seek.need.is_some() => want(&mut need, seek.need),
+        None if seek.need.is_some() => want(&mut needs, seek.need),
         // Without any SeekHead, keep walking towards the first Cluster.
-        None if scan.seekhead.is_none() => want(&mut need, scan.continuation(bytes)),
+        None if scan.seekhead.is_none() => want(&mut needs, scan.continuation(bytes)),
         None => {}
     }
 
@@ -204,11 +215,13 @@ fn analyze(bytes: &SparseBytes) -> Analysis {
         CuesState::Unknown
     };
     if facts.cues == CuesState::Unknown {
-        want(&mut need, seek.need);
+        want(&mut needs, seek.need);
     }
 
     // Attachments: size from the element header only, never the payload.
     if let Some(at) = scan.attachments.or(seek.attachments) {
+        // A speculative metadata window must not cross a known Attachments element.
+        bound_attachment_windows(bytes, at, &mut needs);
         match read_header(bytes.available_from(at)) {
             Hdr::Ok(h) if h.id == ID_ATTACHMENTS => {
                 facts.attachment_bytes = h.size.unwrap_or(0);
@@ -223,7 +236,7 @@ fn analyze(bytes: &SparseBytes) -> Analysis {
             }
             Hdr::Short => {
                 facts.has_font_attachments = true; // listed, size not yet read
-                want(&mut need, need_window(bytes, at, HEADER_PROBE));
+                want(&mut needs, need_window(bytes, at, HEADER_PROBE));
             }
             Hdr::Ok(_) | Hdr::Bad => {}
         }
@@ -231,10 +244,35 @@ fn analyze(bytes: &SparseBytes) -> Analysis {
 
     match tracks {
         Some((payload, full)) => apply_tracks(payload, full, &mut facts),
-        None if need.is_none() => return Analysis::Fail("matroska Tracks not found"),
+        None if needs.is_empty() => return Analysis::Fail("matroska Tracks not found"),
         None => {}
     }
-    Analysis::Facts { facts, need }
+    let tail_clear = tail_at.is_some_and(|start| hash_tail_clear(bytes, &scan, &seek, start));
+    Analysis::Facts { facts, needs, tail_clear }
+}
+
+fn hash_tail_clear(bytes: &SparseBytes, scan: &Scan, seek: &SeekIndex, start: u64) -> bool {
+    let Some(at) = scan.attachments.or(seek.attachments) else {
+        return true;
+    };
+    if at >= start {
+        return false;
+    }
+    match read_header(bytes.available_from(at)) {
+        Hdr::Ok(h) if h.id == ID_ATTACHMENTS => h.size.is_some_and(|size| {
+            at.saturating_add(h.len as u64).saturating_add(size) <= start
+        }),
+        Hdr::Ok(_) | Hdr::Bad => true, // a stale SeekHead entry
+        Hdr::Short => {
+            // An intervening top-level element bounds Attachments even before
+            // its header arrives. Otherwise defer the optional hash read.
+            [scan.info.or(seek.info), scan.tracks.or(seek.tracks),
+                scan.chapters.or(seek.chapters), scan.cues.or(seek.cues_at)]
+                .into_iter()
+                .flatten()
+                .any(|pos| at < pos && pos <= start)
+        }
+    }
 }
 
 /// The EBML header (DocType checked) and the `Segment` header: the segment's data start and,
@@ -299,10 +337,28 @@ impl Unopened {
     }
 }
 
-fn want(need: &mut Option<(u64, u64)>, candidate: Option<(u64, u64)>) {
-    if need.is_none() {
-        *need = candidate;
+fn want(needs: &mut Vec<Window>, candidate: Option<Window>) {
+    if let Some(window) = candidate.filter(|window| !needs.contains(window)) {
+        needs.push(window);
     }
+}
+
+fn bound_attachment_windows(bytes: &SparseBytes, at: u64, needs: &mut Vec<Window>) {
+    let end = match read_header(bytes.available_from(at)) {
+        Hdr::Ok(h) if h.id == ID_ATTACHMENTS => Some(
+            at.saturating_add(h.len as u64)
+                .saturating_add(h.size.unwrap_or(u64::MAX)),
+        ),
+        _ => None,
+    };
+    needs.retain_mut(|(offset, len)| {
+        if let Some(before) = at.checked_sub(*offset) {
+            *len = (*len).min(before);
+            *len > bytes.available_from(*offset).len() as u64
+        } else {
+            !end.is_some_and(|end| *offset < end)
+        }
+    });
 }
 
 /// `[at, at + len)` clamped to the file, or `None` when it is already in hand (EOF or the
@@ -425,11 +481,11 @@ fn read_seek_index(bytes: &SparseBytes, scan: &Scan, seg_data: u64) -> SeekIndex
         let (payload, full) = match fetch(bytes, at, ID_SEEKHEAD, MAX_NEED) {
             (Got::Full(payload), _) => (payload, true),
             (Got::Part(payload), more) => {
-                want(&mut index.need, more);
+                index.need = index.need.or(more);
                 (payload, false)
             }
             (Got::Missing, more) => {
-                want(&mut index.need, more);
+                index.need = index.need.or(more);
                 (&[][..], false)
             }
         };
@@ -525,7 +581,10 @@ enum Got<'a> {
 fn fetch(bytes: &SparseBytes, at: u64, id: u32, cap: u64) -> (Got<'_>, Option<(u64, u64)>) {
     let avail = bytes.available_from(at);
     match read_header(avail) {
-        Hdr::Short => (Got::Missing, need_window(bytes, at, PROBE_WINDOW)),
+        Hdr::Short => {
+            let len = if id == ID_INFO { INFO_PROBE_WINDOW } else { PROBE_WINDOW };
+            (Got::Missing, need_window(bytes, at, len))
+        }
         // A SeekHead entry pointing at the wrong element: nothing to fetch there.
         Hdr::Bad => (Got::Missing, None),
         Hdr::Ok(h) if h.id != id => (Got::Missing, None),
@@ -1114,6 +1173,15 @@ fn read_header(b: &[u8]) -> Hdr {
     let Some(&first) = b.first() else {
         return Hdr::Short;
     };
+    // Most leaf elements use a one-byte ID and size. Keep that case out of
+    // the variable-width decoder without changing unknown-size handling.
+    if first & 0x80 != 0 && let Some(&size @ 0x80..=0xff) = b.get(1) {
+        return Hdr::Ok(Header {
+            id: u32::from(first),
+            size: (size != 0xff).then_some(u64::from(size & 0x7f)),
+            len: 2,
+        });
+    }
     let id_len = first.leading_zeros() as usize + 1;
     if id_len > 4 {
         return Hdr::Bad;
@@ -1131,16 +1199,11 @@ fn read_header(b: &[u8]) -> Hdr {
     let id = raw[..id_len]
         .iter()
         .fold(0u32, |v, x| (v << 8) | u32::from(*x));
-    let marker_mask = 0xFFu64 >> size_len;
-    let mut size = u64::from(size_first) & marker_mask;
-    let mut all_ones = size == marker_mask;
-    for &x in &raw[id_len + 1..] {
-        size = (size << 8) | u64::from(x);
-        all_ones &= x == 0xFF;
-    }
+    let mask = (1u64 << (7 * size_len)) - 1;
+    let size = read_uint(&raw[id_len..]) & mask;
     Hdr::Ok(Header {
         id,
-        size: (!all_ones).then_some(size),
+        size: (size != mask).then_some(size),
         len: id_len + size_len,
     })
 }
@@ -1237,7 +1300,17 @@ fn is_master(id: u32) -> bool {
 }
 
 fn uint(b: &[u8]) -> Option<u64> {
-    (!b.is_empty() && b.len() <= 8).then(|| b.iter().fold(0u64, |v, x| (v << 8) | u64::from(*x)))
+    (1..=8).contains(&b.len()).then(|| read_uint(b))
+}
+
+fn read_uint(b: &[u8]) -> u64 {
+    match b {
+        &[a] => u64::from(a),
+        &[a, b] => u64::from(u16::from_be_bytes([a, b])),
+        &[a, b, c, d] => u64::from(u32::from_be_bytes([a, b, c, d])),
+        b if b.len() == 8 => u64::from_be_bytes(b.try_into().expect("eight bytes")),
+        b => b.iter().fold(0, |v, &x| (v << 8) | u64::from(x)),
+    }
 }
 
 fn float(b: &[u8]) -> Option<f64> {
@@ -1818,6 +1891,23 @@ mod tests {
         let signs = &facts.sub_tracks[1];
         assert!(signs.is_forced && !facts.sub_tracks[0].is_forced);
         assert_eq!(bytes.buffered_bytes(), 65_536 + chapters(true).len() as u64);
+    }
+
+    #[test]
+    fn hash_tail_is_not_read_through_attachments() {
+        let attachment = el(ID_ATTACHMENTS, &[0; 65_536]);
+        let f = file(
+            &segment(
+                &[info(1.0), tracks(&[aac(1)]), attachment],
+                &[(ID_ATTACHMENTS, 2)],
+                &[],
+            ),
+            true,
+        );
+        let bytes = sparse(&f);
+        let (step, tail_clear) = probe_step(&bytes, Some(f.len() as u64 - FIRST_WINDOW));
+        assert!(!tail_clear);
+        assert!(matches!(step, Step::Done(facts) if facts.attachment_bytes == 65_536));
     }
 
     #[test]

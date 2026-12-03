@@ -117,6 +117,76 @@ pub(super) fn rgb_strip(dst: &mut [u8], y: &[u8], cb: &[u8], cr: &[u8]) {
     super::rgb_strip(tail, &y[i..], &cb[i..], &cr[i..]);
 }
 
+#[target_feature(enable = "avx2")]
+pub(super) fn upsample_h(input: &[u8], output: &mut [u8]) {
+    if input.len() < 34 {
+        super::upsample_h(input, output);
+        return;
+    }
+    assert_eq!(output.len(), input.len() * 2);
+    output[0] = input[0];
+    output[1] = super::triangle(input[0], input[1]);
+    let weights = _mm256_set1_epi16(0x0103);
+    let bias = _mm256_set1_epi16(2);
+    let end = 1 + ((input.len() - 2) & !31);
+    for i in (1..end).step_by(32) {
+        // SAFETY: every 32-byte neighborhood has a left and right neighbor,
+        // and the output has two bytes for every input sample.
+        unsafe {
+            let p = input.as_ptr().add(i);
+            let cur = _mm256_loadu_si256(p.cast());
+            let interp = |other| {
+                let mix = |pair| {
+                    _mm256_srli_epi16::<2>(_mm256_add_epi16(
+                        _mm256_maddubs_epi16(pair, weights),
+                        bias,
+                    ))
+                };
+                _mm256_packus_epi16(
+                    mix(_mm256_unpacklo_epi8(cur, other)),
+                    mix(_mm256_unpackhi_epi8(cur, other)),
+                )
+            };
+            let left = interp(_mm256_loadu_si256(p.sub(1).cast()));
+            let right = interp(_mm256_loadu_si256(p.add(1).cast()));
+            let lo = _mm256_unpacklo_epi8(left, right);
+            let hi = _mm256_unpackhi_epi8(left, right);
+            let dst = output.as_mut_ptr().add(2 * i);
+            _mm256_storeu_si256(dst.cast(), _mm256_permute2x128_si256::<0x20>(lo, hi));
+            _mm256_storeu_si256(
+                dst.add(32).cast(),
+                _mm256_permute2x128_si256::<0x31>(lo, hi),
+            );
+        }
+    }
+    for (dst, p) in output[2 * end..]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(input[end - 1..].windows(3))
+    {
+        *dst = [super::triangle(p[1], p[0]), super::triangle(p[1], p[2])];
+    }
+    let [a, b] = *input.last_chunk::<2>().unwrap();
+    *output.last_chunk_mut::<2>().unwrap() = [super::triangle(b, a), b];
+}
+
+#[test]
+fn chroma_upsampling_matches_portable() {
+    if !std::arch::is_x86_feature_detected!("avx2") {
+        return;
+    }
+    for w in 1..172 {
+        let a: Vec<_> = (0..w).map(|x| ((x * 179 + w * 77) % 253) as u8).collect();
+        let mut expected = vec![0; 2 * w];
+        let mut actual = expected.clone();
+        super::upsample_h(&a, &mut expected);
+        // SAFETY: AVX2 detected above.
+        unsafe { upsample_h(&a, &mut actual) };
+        assert_eq!(actual, expected);
+    }
+}
+
 #[test]
 fn idct_matches_portable() {
     if !std::arch::is_x86_feature_detected!("avx2") {

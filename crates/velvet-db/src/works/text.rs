@@ -295,6 +295,7 @@ pub(crate) fn sort_title_for(title: &str) -> String {
 /// Smallest string greater than every string starting with `prefix`
 /// (exclusive upper bound of a prefix range scan), or `None` when every
 /// string with that prefix sorts last.
+#[cfg(test)]
 pub(crate) fn prefix_successor(prefix: &str) -> Option<String> {
     let mut chars: Vec<char> = prefix.chars().collect();
     while let Some(last) = chars.pop() {

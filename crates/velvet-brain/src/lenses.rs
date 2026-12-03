@@ -11,7 +11,7 @@
 //! fixed text (details only in the log). Authentication is the shared
 //! `/api/v1` layer in `http.rs`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::Json;
 use axum::body::Bytes;
@@ -19,15 +19,16 @@ use axum::extract::{RawQuery, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodRouter, get};
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
 use velvet_db::lenses::DiscoverError;
 use velvet_proto::ApiErrorBody;
 use velvet_proto::lenses::{
-    CreditEvidence, ImportReport, LensError, LensParams, LensPresetsResponse, RelationEvidence,
+    CreditEvidence, ImportReport, LensError, LensParams, RelationEvidence,
     WorkEvidence,
 };
 
 use crate::BrainState;
+use crate::http::payload::Payload;
 
 const UNAVAILABLE: &str = "discovery is temporarily unavailable";
 const NOT_JSON: &str = "expected an application/json body";
@@ -48,34 +49,69 @@ fn lens_error(err: LensError) -> Response {
     error(StatusCode::BAD_REQUEST, "INVALID_LENS", err.message())
 }
 
-async fn run(state: &BrainState, params: LensParams) -> Response {
-    match state.db.discover_params(&params, Utc::now()).await {
-        Ok(page) => Json(page).into_response(),
-        Err(DiscoverError::Lens(err)) => lens_error(err),
-        Err(DiscoverError::Db(err)) => {
+fn lens_failure(err: DiscoverError) -> Response {
+    match err {
+        DiscoverError::Lens(err) => lens_error(err),
+        DiscoverError::Db(err) => {
             tracing::warn!(error = %format!("{err:#}"), "lens query failed");
             error(StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE", UNAVAILABLE)
         }
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct LensCacheKey {
+    revision: velvet_db::CommittedRevision,
+    date: NaiveDate,
+    query: String,
+}
+
+async fn lens_get(state: &BrainState, query: String, headers: &HeaderMap) -> Response {
+    let now = Utc::now();
+    let revision = if query.len() <= 2048 {
+        state.db.committed_revision().await.ok().flatten()
+    } else {
+        None
+    };
+    let key = revision.map(|revision| LensCacheKey { revision, date: now.date_naive(), query: query.clone() });
+    if let Some(payload) = key.as_ref().and_then(|k| state.lens_payloads.get(k)) {
+        return payload.json_response(headers);
+    }
+    let params = match LensParams::from_query(&query) {
+        Ok(params) => params,
+        Err(err) => return lens_error(err),
+    };
+    let page = match state.db.discover_params(&params, now).await {
+        Ok(page) => page,
+        Err(err) => return lens_failure(err),
+    };
+    let Some(key) = key else { return Json(page).into_response() };
+    let Ok(payload) = Payload::json(&page) else { return Json(page).into_response() };
+    let response = payload.json_response(headers);
+    if state.db.committed_revision().await.ok().flatten() == Some(key.revision) {
+        state.lens_payloads.put(key, payload);
+    }
+    response
+}
+
 /// The legacy `GET /api/v1/discovery` catalog: static, except that the
 /// Studios / Networks shelves only ship when TMDb can actually serve them.
-fn legacy_catalog(state: &BrainState) -> Response {
+fn legacy_catalog(state: &BrainState, headers: &HeaderMap) -> Response {
+    static CATALOGS: [OnceLock<Payload>; 2] = [const { OnceLock::new() }; 2];
     let shelves = crate::series::tmdb_serves_shelves(&state.plugins);
-    Json(crate::series::served_discovery_catalog(shelves)).into_response()
+    CATALOGS[usize::from(shelves)]
+        .get_or_init(|| Payload::json(crate::series::served_discovery_catalog(shelves)).expect("static discovery JSON"))
+        .json_response(headers)
 }
 
 pub async fn discovery_get(
     State(state): State<Arc<BrainState>>,
     RawQuery(query): RawQuery,
+    headers: HeaderMap,
 ) -> Response {
-    match query.as_deref() {
-        None | Some("") => legacy_catalog(&state),
-        Some(raw) => match LensParams::from_query(raw) {
-            Ok(params) => run(&state, params).await,
-            Err(err) => lens_error(err),
-        },
+    match query {
+        Some(raw) if !raw.is_empty() => lens_get(&state, raw, &headers).await,
+        _ => legacy_catalog(&state, &headers),
     }
 }
 
@@ -101,7 +137,10 @@ pub async fn discovery_post(
         );
     }
     match LensParams::from_json(&body) {
-        Ok(params) => run(&state, params).await,
+        Ok(params) => match state.db.discover_params(&params, Utc::now()).await {
+            Ok(page) => Json(page).into_response(),
+            Err(err) => lens_failure(err),
+        },
         Err(err) => lens_error(err),
     }
 }
@@ -111,8 +150,18 @@ pub fn discovery_route() -> MethodRouter<Arc<BrainState>> {
     get(discovery_get).post(discovery_post)
 }
 
-pub async fn lens_presets() -> Json<LensPresetsResponse> {
-    Json(velvet_proto::lenses::lens_presets(Utc::now()))
+pub async fn lens_presets(headers: HeaderMap) -> Response {
+    static PRESETS: Mutex<Option<(NaiveDate, Payload)>> = Mutex::new(None);
+    let now = Utc::now();
+    let date = now.date_naive();
+    let mut presets = PRESETS.lock().unwrap();
+    if let Some((_, payload)) = presets.as_ref().filter(|(day, _)| *day == date) {
+        return payload.json_response(&headers);
+    }
+    let payload = Payload::json(&velvet_proto::lenses::lens_presets(now)).expect("static lens preset JSON");
+    let response = payload.json_response(&headers);
+    *presets = Some((date, payload));
+    response
 }
 
 /// The supported evidence import path: one converted provider page into
@@ -137,7 +186,7 @@ mod tests {
     use serde_json::json;
     use velvet_plugins::SecretConfig;
     use velvet_proto::lenses::{
-        DiscoveryPage, EvidenceIds, LensPreset, LensSort, WorkEvidence,
+        DiscoveryPage, EvidenceIds, LensPreset, LensPresetsResponse, LensSort, WorkEvidence,
     };
     use velvet_proto::{EntityKind, WorkDomain};
 

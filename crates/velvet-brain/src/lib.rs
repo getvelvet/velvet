@@ -37,7 +37,7 @@ mod watched;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -71,7 +71,9 @@ pub struct BrainState {
     device_updates: tokio::sync::Mutex<()>,
     pub db: VelvetDb,
     air_ledgers: RwLock<HashMap<u64, Arc<series::AirLedger>>>,
+    air_ledger_revision: AtomicU64,
     air_ledger_write: tokio::sync::Mutex<()>,
+    home_payload: Mutex<Option<(http::HomeCacheKey, http::payload::Payload)>>,
     pub plugins: PluginHost,
     pub hub: RemoteHub,
     pub http: reqwest::Client,
@@ -123,6 +125,8 @@ pub struct BrainState {
     remote_root: RwLock<Option<PathBuf>>,
     /// In-memory `/remote` static assets by sanitized relative path.
     pub(crate) remote_assets: Mutex<HashMap<String, Arc<http::StaticAsset>>>,
+    lens_payloads: http::payload::PayloadCache<lenses::LensCacheKey>,
+    wall_payloads: http::payload::PayloadCache<http::WallCacheKey>,
     /// Recent custom-addon validation probes (they make outbound requests to
     /// caller-supplied hosts), for [`ADDON_PROBES_PER_MINUTE`].
     addon_probes: Mutex<VecDeque<Instant>>,
@@ -378,7 +382,9 @@ impl BrainState {
             ws_tickets: tickets::Tickets::default(),
             pairing_attempts: Mutex::new(HashMap::new()),
             air_ledgers: RwLock::new(HashMap::new()),
+            air_ledger_revision: AtomicU64::new(0),
             air_ledger_write: tokio::sync::Mutex::new(()),
+            home_payload: Mutex::new(None),
             catalog_lock: tokio::sync::Mutex::new(()),
             palette_cache: Mutex::new(HashMap::new()),
             pending_artwork: Mutex::new(HashMap::new()),
@@ -391,6 +397,8 @@ impl BrainState {
             feed_pages: Mutex::new(HashMap::new()),
             remote_root: RwLock::new(remote_root),
             remote_assets: Mutex::new(HashMap::new()),
+            lens_payloads: Default::default(),
+            wall_payloads: Default::default(),
             addon_probes: Mutex::new(VecDeque::new()),
             preflight: Arc::new(preflight::PreflightService::new()?),
             subsync: Arc::new(subsync::SubSyncService::new()),
@@ -482,14 +490,13 @@ impl BrainState {
             }
         }
         let ledgers = self.db.kv_scan_prefix(series::AIR_LEDGER_PREFIX).await?;
-        self.air_ledgers
-            .write()
-            .unwrap()
-            .extend(ledgers.into_iter().filter_map(|(key, raw)| {
+        self.update_air_ledgers(|entries| {
+            entries.extend(ledgers.into_iter().filter_map(|(key, raw)| {
                 let id = key.strip_prefix(series::AIR_LEDGER_PREFIX)?.parse().ok()?;
                 let ledger = serde_json::from_str(&raw).ok()?;
                 Some((id, Arc::new(ledger)))
             }));
+        });
         for profile in self.db.devices().await? {
             let profile = match self.effective_device_profile(profile.clone()).await {
                 Ok(profile) => profile,
@@ -949,9 +956,19 @@ impl BrainState {
             .flatten()
     }
 
+    fn update_air_ledgers(&self, update: impl FnOnce(&mut HashMap<u64, Arc<series::AirLedger>>)) {
+        let mut ledgers = self.air_ledgers.write().unwrap();
+        update(&mut ledgers);
+        self.air_ledger_revision.fetch_add(1, Ordering::Release);
+    }
+
     pub async fn home_snapshot(&self) -> Result<HomeSnapshot> {
         self.ensure_warm_catalog().await?;
-        let today = Utc::now().date_naive();
+        self.build_home_snapshot(Utc::now().date_naive()).await.map(|(snapshot, _)| snapshot)
+    }
+
+    /// Returns whether this snapshot was computed without provider lookups.
+    async fn build_home_snapshot(&self, today: NaiveDate) -> Result<(HomeSnapshot, bool)> {
         let mut snapshot = self
             .db
             .build_home_snapshot_with(&self.config.name, |s| self.resolve_up_next(s, today))
@@ -963,7 +980,10 @@ impl BrainState {
         }
         // Anime Continue Watching cards carry their AniList work so opening one
         // lands on the same Franchise Spine as every other anime surface.
+        let mut cacheable = true;
         for rail in snapshot.rails.iter_mut().filter(|r| r.id == "continue-anime") {
+            // Non-Latin titles may need a retryable inline TMDb lookup.
+            cacheable &= rail.items.iter().all(|item| anime::is_latin_atlas_safe(item.title.trim()));
             anime_enrich::unify_anime_cards(self, &mut rail.items, None).await;
             anime_enrich::dedupe_anime_identities(self, &mut rail.items).await;
             // A native Up Next for the next cour may not have a catalog row yet:
@@ -976,6 +996,7 @@ impl BrainState {
                 .map(|(idx, _)| idx)
                 .take(CW_INLINE_HYDRATE)
                 .collect();
+            cacheable &= bare.is_empty();
             for idx in bare {
                 let id = rail.items[idx].id.clone();
                 if let Ok(Some(mut fresh)) =
@@ -988,7 +1009,7 @@ impl BrainState {
                 }
             }
         }
-        Ok(snapshot)
+        Ok((snapshot, cacheable))
     }
 
     pub fn resolve_up_next(

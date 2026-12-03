@@ -31,7 +31,9 @@
 
 mod api;
 mod graph;
+pub(crate) mod search;
 pub mod playheads;
+mod recall_index;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -54,7 +56,7 @@ use super::{
     parse_timestamp, read, write,
 };
 pub use graph::{ConnectionMembers, MAX_RECALL_HOPS, RecallHits, RecallVia, RecallWork};
-pub(crate) use graph::tx_upsert_entity_name;
+pub(crate) use graph::{needs_entity_name_backfill, tx_upsert_entity_name};
 use text::title_tokens;
 pub(crate) use text::{normalize_title, sort_title_for};
 
@@ -313,6 +315,7 @@ pub(crate) async fn migrate(conn: &Connection) -> Result<()> {
     .await
     .context("failed to seed the work id sequence")?;
     graph::migrate(conn).await?;
+    search::migrate(conn).await?;
     Ok(())
 }
 

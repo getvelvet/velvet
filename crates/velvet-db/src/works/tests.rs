@@ -234,6 +234,24 @@ async fn turso_lacks_fts5_so_titles_use_a_token_index_and_foreign_keys_are_enfor
 }
 
 #[tokio::test]
+async fn schema_stamp_detects_ddl_on_an_already_migrated_database() {
+    let (db, path) = open("schema-stamp").await;
+    {
+        let conn = db.lock_conn().await.unwrap();
+        let stamp = crate::read_integer_pragma(&conn, "PRAGMA user_version").await.unwrap();
+        assert_eq!(Some(stamp), crate::schema_stamp(&conn).await.unwrap());
+        conn.execute("DROP INDEX idx_work_titles_norm", ()).await.unwrap();
+        assert_ne!(Some(stamp), crate::schema_stamp(&conn).await.unwrap());
+    }
+    let db = VelvetDb::open(&path).await.unwrap();
+    assert_eq!(scalar(&db, "SELECT count(*) FROM sqlite_schema WHERE name='idx_work_titles_norm'").await, 1);
+    let conn = db.lock_conn().await.unwrap();
+    let stamp = crate::read_integer_pragma(&conn, "PRAGMA user_version").await.unwrap();
+    assert_eq!(Some(stamp), crate::schema_stamp(&conn).await.unwrap());
+    cleanup(&path);
+}
+
+#[tokio::test]
 async fn migration_is_idempotent_and_queries_hit_their_indexes() {
     let (db, path) = open("indexes").await;
     drop(db);
@@ -3696,6 +3714,42 @@ async fn blank_titles_from_earlier_builds_are_repaired_on_open() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
+async fn search_snapshot_tracks_commits_across_handles_and_ignores_rollbacks() {
+    let (a, path) = open("search-snapshot").await;
+    let b = VelvetDb::open(&path).await.unwrap();
+    let dune = new_work(&a, EntityKind::Movie, WorkDomain::Movie, "The Dune", None).await;
+    new_work(&a, EntityKind::Movie, WorkDomain::Movie, "Desert Dune", None).await;
+    for query in ["dune", "the dune", "des du", "dun", "desertdune", "?!"] {
+        assert_eq!(
+            b.search_works(query, None, 8).await.unwrap(),
+            b.search_works_sql(query, None, 8).await.unwrap(),
+            "{query}"
+        );
+    }
+    let before = b.search_works("dune", None, 8).await.unwrap();
+    #[cfg(unix)]
+    assert!(b.cache.search.has_wal_snapshot());
+    {
+        let conn = a.lock_conn().await.unwrap();
+        conn.execute("BEGIN IMMEDIATE", ()).await.unwrap();
+        conn.execute("UPDATE works SET year = 2042 WHERE work_id = ?1", (dune,))
+            .await.unwrap();
+        assert_eq!(b.search_works("dune", None, 8).await.unwrap(), before);
+        conn.execute("ROLLBACK", ()).await.unwrap();
+        crate::run_pragma(&conn, "PRAGMA wal_checkpoint(TRUNCATE)").await.unwrap();
+    }
+    assert_eq!(b.search_works("dune", None, 8).await.unwrap(), before);
+    let mut work = a.get_work(dune).await.unwrap().unwrap();
+    work.year = Some(2042);
+    work.canonical_title = "The Moon".into();
+    a.update_work(&work).await.unwrap();
+    assert_eq!(b.search_works("dune", None, 8).await.unwrap().len(), 1);
+    let hits = b.search_works("moon", None, 8).await.unwrap();
+    assert_eq!((hits[0].work.work_id, hits[0].work.year), (dune, Some(2042)));
+    cleanup(&path);
+}
+
+#[tokio::test]
 async fn legacy_ownership_is_checked_on_disk_across_handles() {
     let (a, path) = open("two-handles").await;
     let b = VelvetDb::open(&path).await.unwrap();
@@ -3984,6 +4038,16 @@ mod wave3a {
         assert_eq!(hits.works.len(), 1);
         assert_eq!((hits.works[0].work.work_id, hits.works[0].via), (fellowship, RecallVia::Tag));
         assert!(db.recall("wizard falls", 12).await.unwrap().works.is_empty());
+        let other = VelvetDb::open(&path).await.unwrap();
+        for query in ["Villeneuve", "Denis Vi", "denisvilleneuve", "deakins", "legend", "dune", "found fam", "wizard falls", "!?"] {
+            for limit in [0, 1, 3, 12] {
+                assert_eq!(other.recall(query, limit).await.unwrap(), db.recall_sql(query, limit).await.unwrap(), "{query}/{limit}");
+            }
+        }
+        db.set_entity_provider_titles(EdgeNodeKind::Person, VILLENEUVE, "Denis Villeneuve", 42)
+            .await.unwrap();
+        let hops = other.recall("villeneuve", 12).await.unwrap().entities;
+        assert_eq!(hops[0].titles, 42);
         cleanup(&path);
     }
 

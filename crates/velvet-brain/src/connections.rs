@@ -65,6 +65,7 @@ fn graph_ttl(_: &str) -> u64 {
 #[derive(Default)]
 struct LedgerState {
     devices: HashMap<String, HashMap<String, PrintVerdict>>,
+    revision: u64,
     len: usize,
     /// Highest `started_at` among live entries evicted at capacity; any late
     /// in-flight resolve older than or equal to this floor is dropped so
@@ -79,6 +80,12 @@ struct LedgerState {
 #[derive(Default)]
 pub struct PrintLedger {
     state: Mutex<LedgerState>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PrintStamp {
+    revision: u64,
+    first_expiry: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -97,6 +104,7 @@ impl PrintLedger {
         if inner.eviction_floor.is_some_and(|floor| started_at <= floor) {
             return;
         }
+        inner.revision = inner.revision.wrapping_add(1);
         let verdict = PrintVerdict { started_at, ready };
         if let Some(previous) = inner.devices.get_mut(device_id).and_then(|films| films.get_mut(media_id)) {
             if started_at >= previous.started_at {
@@ -139,6 +147,20 @@ impl PrintLedger {
             inner.devices.insert(device_id.to_string(), HashMap::from([(media_id.to_string(), verdict)]));
         }
         inner.len += 1;
+    }
+
+    /// Cache identity incorporates both verdict writes and natural expiry.
+    pub(crate) fn stamp(&self, device: Option<&str>) -> PrintStamp {
+        let Some(device) = device else { return PrintStamp::default() };
+        let inner = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(films) = inner.devices.get(device) else { return PrintStamp::default() };
+        let now = Instant::now();
+        let first_expiry = films.values()
+            .filter(|v| v.ready)
+            .map(|v| v.started_at + PRINT_READY_TTL)
+            .filter(|&at| at > now)
+            .min();
+        PrintStamp { revision: inner.revision, first_expiry }
     }
 
     pub fn is_ready(&self, device_id: &str, media_id: &str) -> bool {

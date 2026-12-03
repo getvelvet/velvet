@@ -1,11 +1,11 @@
-//! Streaming decode for single-scan, 4:4:4 baseline JFIF artwork. The full decoder owns
-//! every format outside this subset, including metadata and recoverable errors.
+//! Streaming decode for interleaved YCbCr JPEG artwork. Unsupported metadata,
+//! sampling, and recoverable errors go to the general decoder.
 
 use image::{DynamicImage, imageops::FilterType};
 
 use crate::{
-    ArtworkVariant, BACKDROP_PORTRAIT_MAX_ASPECT, BackdropLayout, MAX_ARTWORK_ALLOC,
-    MAX_ARTWORK_DIMENSION, resample::RgbStream,
+    ArtworkVariant, BACKDROP_PORTRAIT_MAX_ASPECT, BackdropLayout, LANDSCAPE_PORTRAIT_TOP_BIAS,
+    MAX_ARTWORK_ALLOC, MAX_ARTWORK_DIMENSION, resample::RgbStream,
 };
 #[cfg(test)]
 use image::RgbImage;
@@ -23,9 +23,7 @@ const LOOK: u32 = 10;
 // upper bits, so the common case needs only one lookup and one shift.
 struct Huffman {
     fast: [i32; 1 << LOOK],
-    end: [u32; 16],
-    base: [i32; 16],
-    symbols: [u8; 256],
+    long: Vec<i32>,
 }
 
 impl Huffman {
@@ -38,11 +36,8 @@ impl Huffman {
         let (values, rest) = rest.split_at_checked(count)?;
         let mut table = Self {
             fast: [0; 1 << LOOK],
-            end: [0; 16],
-            base: [0; 16],
-            symbols: [0; 256],
+            long: Vec::new(),
         };
-        table.symbols[..count].copy_from_slice(values);
         let (mut code, mut pos) = (0u32, 0usize);
         for (i, &n) in counts.iter().enumerate() {
             let len = i as u32 + 1;
@@ -51,8 +46,6 @@ impl Huffman {
                 // All-ones codes are reserved for padding.
                 return None;
             }
-            table.end[i] = end;
-            table.base[i] = pos as i32 - code as i32;
             for &sym in &values[pos..pos + n as usize] {
                 let size = u32::from(sym & 15);
                 if (!ac && sym > 11)
@@ -78,6 +71,18 @@ impl Huffman {
                     } else {
                         entries.fill((i32::from(sym) << 6) | len as i32);
                     }
+                } else {
+                    const STRIDE: usize = 1 << (16 - LOOK);
+                    let prefix = &mut table.fast[(code >> (len - LOOK)) as usize];
+                    if *prefix == 0 {
+                        let base = table.long.len();
+                        table.long.resize(base + STRIDE, 0);
+                        *prefix = ((base + STRIDE) as i32) << 6;
+                    }
+                    let suffix = 16 - len;
+                    let base = (*prefix >> 6) as usize - STRIDE;
+                    let slot = base + (((code << suffix) as usize) & (STRIDE - 1));
+                    table.long[slot..slot + (1 << suffix)].fill((i32::from(sym) << 6) | len as i32);
                 }
                 code += 1;
             }
@@ -98,23 +103,18 @@ impl Huffman {
             bits.drop(len);
             return Some(entry);
         }
-        self.read_slow(bits)
-    }
-
-    #[cold]
-    fn read_slow(&self, bits: &mut Bits<'_>) -> Option<i32> {
-        for len in LOOK + 1..=bits.n.min(16) {
-            let code = bits.peek(len);
-            let i = len as usize - 1;
-            if code >= self.end[i - 1] << 1 && code < self.end[i] {
-                let sym = *self.symbols.get((code as i32 + self.base[i]) as usize)?;
-                bits.drop(len);
-                return Some(i32::from(sym) << 6);
-            }
+        if len != 0 || entry == 0 {
+            return None;
         }
-        // The lookup can include zero padding at EOI. A combined entry may
-        // require more bits than remain, in which case the scan is truncated.
-        None
+        const STRIDE: usize = 1 << (16 - LOOK);
+        let slot = ((entry >> 6) as usize - STRIDE) + (bits.peek(16) as usize & (STRIDE - 1));
+        let entry = self.long[slot];
+        let len = entry as u32 & 31;
+        if len == 0 || len > bits.n {
+            return None;
+        }
+        bits.drop(len);
+        Some(entry)
     }
 }
 
@@ -196,10 +196,18 @@ impl Bits<'_> {
         Some(value)
     }
 
-    fn at_eoi(&self) -> bool {
-        self.n <= 7
-            && (self.n == 0 || self.peek(self.n) == (1 << self.n) - 1)
-            && self.data.starts_with(&[0xff, 0xd9])
+    fn marker(&mut self, expected: u8) -> Option<()> {
+        if self.n > 7 || (self.n != 0 && self.peek(self.n) != (1 << self.n) - 1) {
+            return None;
+        }
+        let (marker, tail) = marker(self.data)?;
+        if marker != expected {
+            return None;
+        }
+        self.data = tail;
+        self.word = 0;
+        self.n = 0;
+        Some(())
     }
 }
 
@@ -212,6 +220,15 @@ struct Component {
 
 struct Scan<'a> {
     size: (u32, u32),
+    sampling: (usize, usize),
+    restart: usize,
+    progressive: bool,
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        not(target_feature = "crt-static")
+    ))]
+    source: &'a [u8],
     components: [Component; 3],
     quant: [Option<[u8; 64]>; 4],
     dc: [Option<Huffman>; 4],
@@ -224,6 +241,15 @@ impl<'a> Scan<'a> {
         let mut input = bytes.strip_prefix(&[0xff, 0xd8])?;
         let mut scan = Self {
             size: (0, 0),
+            sampling: (1, 1),
+            restart: 0,
+            progressive: false,
+            #[cfg(all(
+                target_os = "linux",
+                target_env = "gnu",
+                not(target_feature = "crt-static")
+            ))]
+            source: bytes,
             components: [Component {
                 table: 0,
                 dc: 0,
@@ -234,21 +260,19 @@ impl<'a> Scan<'a> {
             ac: std::array::from_fn(|_| None),
             data: &[],
         };
-        let mut jfif = false;
         loop {
-            input = input.strip_prefix(&[0xff])?;
-            while let Some(rest) = input.strip_prefix(&[0xff]) {
-                input = rest;
-            }
-            let (&marker, rest) = input.split_first()?;
+            let (marker, rest) = marker(input)?;
             let (len, rest) = rest.split_first_chunk::<2>()?;
             let (mut part, rest) =
                 rest.split_at_checked(usize::from(u16::from_be_bytes(*len)).checked_sub(2)?)?;
             input = rest;
             match marker {
-                0xe0 if part.starts_with(b"JFIF\0") && part.len() >= 14 => jfif = true,
-                0xfe => (),
-                0xc0 if scan.size == (0, 0) => {
+                0xe1 if part.starts_with(b"Exif\0\0") => exif_upright(&part[6..])?,
+                0xee if part.starts_with(b"Adobe") && part.get(11) != Some(&1) => return None,
+                0xe0..=0xef | 0xfe => (),
+                0xdd => scan.restart = usize::from(u16::from_be_bytes(part.try_into().ok()?)),
+                0xc0 | 0xc2 if scan.size == (0, 0) => {
+                    scan.progressive = marker == 0xc2;
                     let &[
                         8,
                         h1,
@@ -269,9 +293,13 @@ impl<'a> Scan<'a> {
                     else {
                         return None;
                     };
-                    if y_sampling != 0x11 {
-                        return None;
-                    }
+                    scan.sampling = match y_sampling {
+                        0x11 => (1, 1),
+                        0x21 => (2, 1),
+                        0x12 => (1, 2),
+                        0x22 => (2, 2),
+                        _ => return None,
+                    };
                     let w = u32::from(u16::from_be_bytes([w1, w2]));
                     let h = u32::from(u16::from_be_bytes([h1, h2]));
                     if w == 0
@@ -309,7 +337,11 @@ impl<'a> Scan<'a> {
                         part = tail;
                     }
                 }
-                0xda if jfif && scan.size != (0, 0) => {
+                0xda if scan.size != (0, 0) => {
+                    scan.data = input;
+                    if scan.progressive {
+                        return Some(scan);
+                    }
                     let &[3, 1, t0, 2, t1, 3, t2, 0, 63, 0] = part else {
                         return None;
                     };
@@ -320,7 +352,6 @@ impl<'a> Scan<'a> {
                         scan.dc.get(c.dc)?.as_ref()?;
                         scan.ac.get(c.ac)?.as_ref()?;
                     }
-                    scan.data = input;
                     return Some(scan);
                 }
                 _ => return None,
@@ -328,17 +359,84 @@ impl<'a> Scan<'a> {
         }
     }
 
-    fn decode(&self, mut row_out: impl FnMut(&[u8])) -> Option<()> {
-        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
-        let mut strip = vec![0; w * 3];
-        let stride = w.next_multiple_of(8);
-        let mut channels: [_; 3] = std::array::from_fn(|_| vec![0u8; stride * 8]);
+    fn reduction(&self, (w, h): (u32, u32)) -> u32 {
+        if self.sampling == (1, 1) {
+            return 1;
+        }
+        // Use a half-size reconstruction for a single octave. For stronger
+        // reduction we still integrate the full-resolution signal: ringing,
+        // clipping, and subtle dominant-color shifts can compound when a
+        // reduced block is filtered again at very small output footprints.
+        let (sw, sh) = self.size;
+        if sw.is_multiple_of(2)
+            && sh.is_multiple_of(2)
+            && sw / 2 >= w
+            && sh / 2 >= h
+            && (sw < 4 * w || sh < 4 * h)
+        {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn shapes(&self, reduction: u32) -> [(usize, usize); 3] {
+        let n = 8 / reduction as usize;
+        let (sx, sy) = self.sampling;
+        let chroma = ((n * sx).min(8), (n * sy).min(8));
+        [(n, n), chroma, chroma]
+    }
+
+    fn decode(&self, reduction: u32, mut row_out: impl FnMut(&[u8])) -> Option<()> {
+        #[cfg(all(
+            target_os = "linux",
+            target_env = "gnu",
+            not(target_feature = "crt-static")
+        ))]
+        if (self.progressive || self.sampling != (1, 1))
+            && tail_metadata_safe(self.data, self.progressive)
+        {
+            if reduction != 1 {
+                if let Some(rgb) = crate::turbojpeg::decode_rgb(self.source, self.size, reduction) {
+                    let stride = (self.size.0 / reduction * 3) as usize;
+                    for row in rgb.chunks_exact(stride) {
+                        row_out(row);
+                    }
+                    return Some(());
+                }
+            } else if let Some(planes) =
+                crate::turbojpeg::decode_planes(self.source, self.size, self.sampling)
+            {
+                let mut color = RowColor::new(self.size.0 as usize, planes.stride, self.sampling);
+                let sy = self.sampling.1;
+                for y in 0..self.size.1 as usize {
+                    let cy = y / sy;
+                    let fy = if sy == 1 {
+                        cy
+                    } else if y.is_multiple_of(2) {
+                        cy.saturating_sub(1)
+                    } else {
+                        (cy + 1).min(planes.height[1] - 1)
+                    };
+                    color.row(&planes.data, &planes.data, y, fy, &mut row_out);
+                }
+                return Some(());
+            }
+        }
+        if self.progressive {
+            return None;
+        }
+        self.decode_baseline(reduction, &mut row_out)
+    }
+
+    fn decode_baseline(&self, reduction: u32, row_out: impl FnMut(&[u8])) -> Option<()> {
         let mut bits = Bits {
             data: self.data,
             n: 0,
             word: 0,
         };
         let mut dc = [0; 3];
+        let mut restart = Restart::new(self.restart);
         let tables = self.components.map(|c| {
             (
                 self.dc[c.dc].as_ref().unwrap(),
@@ -346,35 +444,331 @@ impl<'a> Scan<'a> {
                 self.quant[c.table].as_ref().unwrap(),
             )
         });
-        let mut block = [[0u8; 64]; 3];
-        let (kernel, color): (Idct, Color) = (idct_portable, rgb_strip);
-        #[cfg(target_arch = "x86_64")]
-        let (kernel, color): (Idct, Color) = if std::arch::is_x86_feature_detected!("avx2") {
-            (x86::idct, x86::rgb_strip)
+        let shapes = self.shapes(reduction);
+        let kernels = shapes.map(|(w, h)| scaled::select(w, h));
+        let masks = shapes.map(|(w, h)| scaled::mask(w, h, &ZIGZAG));
+        let mut block = [0; 64];
+        let (sx, sy) = self.sampling;
+        self.render(
+            reduction,
+            |i, bx, by, dst, stride| {
+                if self.restart != 0
+                    && i == 0
+                    && bx.is_multiple_of(sx)
+                    && by.is_multiple_of(sy)
+                    && restart.begin(&mut bits)?
+                {
+                    dc = [0; 3];
+                }
+                decode_block(
+                    tables[i], &mut bits, &mut dc[i], &mut block, kernels[i], masks[i],
+                )?;
+                copy_block(&block, dst, stride, shapes[i]);
+                Some(())
+            },
+            row_out,
+        )?;
+        bits.marker(0xd9)
+    }
+
+    fn render(
+        &self,
+        reduction: u32,
+        mut block: impl FnMut(usize, usize, usize, &mut [u8], usize) -> Option<()>,
+        mut row_out: impl FnMut(&[u8]),
+    ) -> Option<()> {
+        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+        let (sx, sy) = self.sampling;
+        let cols = w.div_ceil(8 * sx);
+        let rows = h.div_ceil(8 * sy);
+        let shapes = self.shapes(reduction);
+        let (w, h) = (w / reduction as usize, h / reduction as usize);
+        let strides = [
+            cols * sx * shapes[0].0,
+            cols * shapes[1].0,
+            cols * shapes[2].0,
+        ];
+        let heights = [sy * shapes[0].1, shapes[1].1, shapes[2].1];
+        let mut strips = [(); 2].map(|_| [0, 1, 2].map(|i| vec![0; strides[i] * heights[i]]));
+        let upsampling = if reduction == 1 {
+            self.sampling
         } else {
-            (kernel, color)
+            (1, 1)
         };
-        for yy in (0..h).step_by(8) {
-            for xx in (0..w).step_by(8) {
-                for i in 0..3 {
-                    decode_block(tables[i], &mut bits, &mut dc[i], &mut block[i], kernel)?;
-                    for (dest, src) in channels[i]
-                        .chunks_exact_mut(stride)
-                        .zip(block[i].as_chunks::<8>().0)
-                    {
-                        dest[xx..xx + 8].copy_from_slice(src);
+        let mut output = RowColor::new(w, strides, upsampling);
+        let vy = upsampling.1;
+        for my in 0..rows {
+            for mx in 0..cols {
+                for (i, (dst, stride)) in strips[1].iter_mut().zip(strides).enumerate() {
+                    let (nx, ny) = if i == 0 { (sx, sy) } else { (1, 1) };
+                    for by in my * ny..(my + 1) * ny {
+                        for bx in mx * nx..(mx + 1) * nx {
+                            block(
+                                i,
+                                bx,
+                                by,
+                                &mut dst[(by % ny) * shapes[i].1 * stride + bx * shapes[i].0..],
+                                stride,
+                            )?;
+                        }
                     }
                 }
             }
-            for y in 0..(h - yy).min(8) {
-                let [luma, cb, cr] = channels.each_ref().map(|v| &v[y * stride..y * stride + w]);
-                // SAFETY: AVX2 was detected before selecting that kernel.
-                unsafe { color(&mut strip, luma, cb, cr) };
-                row_out(&strip);
+            let [prev, curr] = &strips;
+            // Odd luma rows use the following chroma row. Defer the last
+            // one of a strip until its neighbor has been decoded.
+            if vy == 2 && my > 0 {
+                output.row(prev, curr, heights[0] - 1, 0, &mut row_out);
+            }
+            let count = (h - my * heights[0]).min(heights[0]);
+            let defer = usize::from(vy == 2 && my + 1 < rows);
+            let chroma_rows = count.div_ceil(vy);
+            for y in 0..count - defer {
+                let near = y / vy;
+                let far = if vy == 1 {
+                    near
+                } else if y.is_multiple_of(2) {
+                    near.saturating_sub(1)
+                } else {
+                    (near + 1).min(chroma_rows - 1)
+                };
+                if vy == 2 && my > 0 && y == 0 {
+                    output.row(curr, prev, y, heights[1] - 1, &mut row_out);
+                } else {
+                    output.row(curr, curr, y, far, &mut row_out);
+                }
+            }
+            if vy == 2 {
+                strips.swap(0, 1);
             }
         }
-        bits.at_eoi().then_some(())
+        Some(())
     }
+}
+
+fn copy_block(block: &[u8; 64], dst: &mut [u8], stride: usize, (bw, bh): (usize, usize)) {
+    for (dest, src) in dst.chunks_mut(stride).zip(block[..bw * bh].chunks(bw)) {
+        dest[..bw].copy_from_slice(src);
+    }
+}
+
+fn marker(input: &[u8]) -> Option<(u8, &[u8])> {
+    let mut input = input.strip_prefix(&[0xff])?;
+    while let Some(rest) = input.strip_prefix(&[0xff]) {
+        input = rest;
+    }
+    let (&id, rest) = input.split_first()?;
+    Some((id, rest))
+}
+
+/// Preflight the remaining marker envelope so late metadata cannot bypass the
+/// upright YCbCr restrictions, and a missing EOI cannot be silently repaired.
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    not(target_feature = "crt-static")
+))]
+fn tail_metadata_safe(mut input: &[u8], progressive: bool) -> bool {
+    while let Some(pos) = crate::turbojpeg::find_marker(input) {
+        let Some((id, rest)) = marker(&input[pos..]) else {
+            return false;
+        };
+        match id {
+            0xd9 => return true,
+            0 | 0xd0..=0xd7 => input = rest,
+            0xda | 0xc4 | 0xdd if progressive => {
+                let Some(len) = rest.first_chunk::<2>() else {
+                    return false;
+                };
+                let len = usize::from(u16::from_be_bytes(*len));
+                if len < 2 {
+                    return false;
+                }
+                let Some(tail) = rest.get(len..) else {
+                    return false;
+                };
+                input = tail;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn exif_upright(tiff: &[u8]) -> Option<()> {
+    let little = match tiff.get(..4)? {
+        b"II\x2a\0" => true,
+        b"MM\0\x2a" => false,
+        _ => return None,
+    };
+    let u16 = |b| {
+        if little {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        }
+    };
+    let u32 = |b| {
+        if little {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        }
+    };
+    let offset = usize::try_from(u32(tiff.get(4..8)?.try_into().ok()?)).ok()?;
+    let (count, entries) = tiff.get(offset..)?.split_first_chunk::<2>()?;
+    for entry in entries
+        .get(..usize::from(u16(*count)) * 12)?
+        .as_chunks::<12>()
+        .0
+    {
+        if u16(entry[..2].try_into().ok()?) == 0x112
+            && (u16(entry[2..4].try_into().ok()?) != 3
+                || u32(entry[4..8].try_into().ok()?) != 1
+                || u16(entry[8..10].try_into().ok()?) != 1)
+        {
+            return None;
+        }
+    }
+    Some(())
+}
+
+struct Restart {
+    interval: usize,
+    left: usize,
+    next: u8,
+}
+
+impl Restart {
+    fn new(interval: usize) -> Self {
+        Self {
+            interval,
+            left: interval,
+            next: 0xd0,
+        }
+    }
+
+    #[inline]
+    fn begin(&mut self, bits: &mut Bits<'_>) -> Option<bool> {
+        if self.interval == 0 {
+            return Some(false);
+        }
+        let reset = self.left == 0;
+        if reset {
+            bits.marker(self.next)?;
+            self.next = 0xd0 | ((self.next + 1) & 7);
+            self.left = self.interval;
+        }
+        self.left -= 1;
+        Some(reset)
+    }
+}
+
+fn kernels() -> (Idct, Color) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return (x86::idct, x86::rgb_strip);
+    }
+    (idct_portable, rgb_strip)
+}
+
+struct RowColor {
+    w: usize,
+    strides: [usize; 3],
+    sampling: (usize, usize),
+    rgb: Vec<u8>,
+    chroma: [Vec<u8>; 2],
+    blend: Vec<u8>,
+    kernel: Color,
+    upsample: unsafe fn(&[u8], &mut [u8]),
+}
+
+impl RowColor {
+    fn new(w: usize, strides: [usize; 3], sampling: (usize, usize)) -> Self {
+        let upsample: unsafe fn(&[u8], &mut [u8]) = upsample_h;
+        #[cfg(target_arch = "x86_64")]
+        let upsample = if std::arch::is_x86_feature_detected!("avx2") {
+            x86::upsample_h
+        } else {
+            upsample
+        };
+        Self {
+            w,
+            strides,
+            sampling,
+            rgb: vec![0; w * 3],
+            chroma: [(); 2].map(|_| vec![0; strides[0]]),
+            blend: vec![0; strides[1]],
+            kernel: kernels().1,
+            upsample,
+        }
+    }
+
+    fn row(
+        &mut self,
+        near: &[Vec<u8>; 3],
+        far: &[Vec<u8>; 3],
+        y: usize,
+        fy: usize,
+        out: &mut impl FnMut(&[u8]),
+    ) {
+        let (sx, sy) = self.sampling;
+        let row = |i: usize, y: usize| y * self.strides[i]..(y + 1) * self.strides[i];
+        let [cb, cr] = if (sx, sy) == (1, 1) {
+            [&near[1][row(1, y)], &near[2][row(2, y)]]
+        } else {
+            let cw = self.w.div_ceil(sx);
+            for (i, dst) in (1..3).zip(&mut self.chroma) {
+                let a = &near[i][row(i, y / sy)][..cw];
+                let a = if sy == 2 {
+                    let b = &far[i][row(i, fy)][..cw];
+                    let blend = &mut self.blend[..cw];
+                    for ((d, &a), &b) in blend.iter_mut().zip(a).zip(b) {
+                        *d = triangle(a, b);
+                    }
+                    &*blend
+                } else {
+                    a
+                };
+                if sx == 2 {
+                    // SAFETY: AVX2 was detected before selecting that kernel.
+                    unsafe { (self.upsample)(a, &mut dst[..cw * 2]) };
+                } else {
+                    dst[..cw].copy_from_slice(a);
+                }
+            }
+            self.chroma.each_ref().map(Vec::as_slice)
+        };
+        // SAFETY: AVX2 was detected before selecting that kernel.
+        unsafe {
+            (self.kernel)(
+                &mut self.rgb,
+                &near[0][row(0, y)][..self.w],
+                &cb[..self.w],
+                &cr[..self.w],
+            )
+        };
+        out(&self.rgb);
+    }
+}
+
+#[inline]
+fn triangle(a: u8, b: u8) -> u8 {
+    ((3 * u16::from(a) + u16::from(b) + 2) >> 2) as u8
+}
+
+fn upsample_h(input: &[u8], output: &mut [u8]) {
+    if input.len() == 1 {
+        output.fill(input[0]);
+        return;
+    }
+    let (first, middle) = output.as_chunks_mut::<2>().0.split_first_mut().unwrap();
+    *first = [input[0], triangle(input[0], input[1])];
+    for (out, p) in middle.iter_mut().zip(input.windows(3)) {
+        *out = [triangle(p[1], p[0]), triangle(p[1], p[2])];
+    }
+    let [a, b] = *input.last_chunk::<2>().unwrap();
+    *middle.last_mut().unwrap() = [triangle(b, a), b];
 }
 
 #[inline]
@@ -410,6 +804,7 @@ fn decode_block(
     dc: &mut i32,
     out: &mut [u8; 64],
     idct: Idct,
+    mask: u64,
 ) -> Option<()> {
     let category = (dc_table.read(bits)? >> 6) as u32;
     *dc += bits.signed(category)?;
@@ -445,8 +840,10 @@ fn decode_block(
         if !(-1024..=1024).contains(&value) {
             return None;
         }
-        coeff[i] = value as i16;
-        nonzero = true;
+        if mask & (1 << pos) != 0 {
+            coeff[i] = value as i16;
+            nonzero = true;
+        }
         pos += 1;
     }
     if nonzero {
@@ -524,6 +921,7 @@ fn idct_portable(coeff: &[i16; 64], out: &mut [u8; 64]) {
     }
 }
 
+mod scaled;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
@@ -539,35 +937,60 @@ pub(crate) fn pre_size(bytes: &[u8], variant: ArtworkVariant) -> Option<DynamicI
         && let Some(layout) = BackdropLayout::new(aspect, (tw, th))
     {
         let (fw, fh) = layout.foreground;
+        let reduction = scan.reduction((fw, fh));
+        let input = (w / reduction, h / reduction);
         let size = layout.ambient_source();
         let mut fg = RgbStream::new(
-            scan.size,
+            input,
             (fw, fh),
             (0, 0, fw, fh.min(th)),
             FilterType::Lanczos3,
+            scan.sampling != (1, 1),
         );
         let mut ambient = RgbStream::new(
-            scan.size,
+            input,
             size,
             (0, 0, size.0, size.1),
             FilterType::Triangle,
+            scan.sampling != (1, 1),
         );
-        scan.decode(|row| {
+        scan.decode(reduction, |row| {
             fg.push(row);
             ambient.push(row);
         })?;
         return Some(layout.compose(&fg.finish(), &ambient.finish()));
     }
-    if variant == ArtworkVariant::Landscape && aspect < BACKDROP_PORTRAIT_MAX_ASPECT {
-        return None;
+    let (scaled, top) =
+        if variant == ArtworkVariant::Landscape && aspect < BACKDROP_PORTRAIT_MAX_ASPECT {
+            let scale = (tw as f32 / w as f32).max(th as f32 / h as f32);
+            let scaled = (
+                ((w as f32 * scale).ceil() as u32).max(tw),
+                ((h as f32 * scale).ceil() as u32).max(th),
+            );
+            (
+                scaled,
+                ((scaled.1 - th) as f32 * LANDSCAPE_PORTRAIT_TOP_BIAS).round() as u32,
+            )
+        } else {
+            let scaled = crate::resample::fill_size(scan.size, (tw, th))?;
+            (scaled, (scaled.1 - th) / 2)
+        };
+    let clip = ((scaled.0 - tw) / 2, top, tw, th);
+    let reduction = scan.reduction(scaled);
+    let input = (w / reduction, h / reduction);
+    if input == scaled && clip == (0, 0, input.0, input.1) {
+        let mut pixels = Vec::with_capacity((input.0 * input.1 * 3) as usize);
+        scan.decode(reduction, |row| pixels.extend_from_slice(row))?;
+        return image::RgbImage::from_raw(input.0, input.1, pixels).map(DynamicImage::ImageRgb8);
     }
-    let scaled = crate::resample::fill_size(scan.size, (tw, th))?;
-    if scan.size == scaled {
-        return None;
-    }
-    let clip = ((scaled.0 - tw) / 2, (scaled.1 - th) / 2, tw, th);
-    let mut stream = RgbStream::new(scan.size, scaled, clip, FilterType::Lanczos3);
-    scan.decode(|row| stream.push(row))?;
+    let mut stream = RgbStream::new(
+        input,
+        scaled,
+        clip,
+        FilterType::Lanczos3,
+        scan.sampling != (1, 1),
+    );
+    scan.decode(reduction, |row| stream.push(row))?;
     Some(DynamicImage::ImageRgb8(stream.finish()))
 }
 

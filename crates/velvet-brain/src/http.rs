@@ -1,5 +1,6 @@
 mod admin;
 mod drain;
+pub(crate) mod payload;
 #[cfg(test)]
 mod handoff_tests;
 pub(crate) use admin::{ADMIN_HEADER, SETUP_HEADER};
@@ -41,6 +42,7 @@ use velvet_proto::{
 };
 
 use crate::{BrainState, ClientAccess, DeviceRegistration};
+use payload::Payload;
 
 pub(crate) struct ApiError(StatusCode, ApiErrorBody);
 
@@ -90,7 +92,13 @@ pub(crate) fn coded_error(
 fn compression() -> CompressionLayer<impl Predicate> {
     CompressionLayer::new()
         .quality(CompressionLevel::Precise(4))
-        .compress_when(DefaultPredicate::new().and(NotForContentType::const_new("font/")))
+        .compress_when(
+            DefaultPredicate::new()
+                .and(NotForContentType::const_new("font/"))
+                .and(|_, _, _: &HeaderMap, ext: &axum::http::Extensions| {
+                    ext.get::<payload::Negotiated>().is_none()
+                }),
+        )
 }
 
 /// Server-side WebSocket keepalive: NAT/Wi-Fi idle timeouts never silently
@@ -588,14 +596,39 @@ async fn pairing_exchange(
     }
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct HomeCacheKey {
+    revision: velvet_db::CommittedRevision,
+    air_revision: u64,
+    date: chrono::NaiveDate,
+    name: String,
+}
+
 async fn home(
     State(state): State<Arc<BrainState>>,
-) -> Result<Json<velvet_proto::HomeSnapshot>, ApiError> {
-    state
-        .home_snapshot()
-        .await
-        .map(Json)
-        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let error = |err: anyhow::Error| api_error(StatusCode::INTERNAL_SERVER_ERROR, err);
+    state.ensure_warm_catalog().await.map_err(error)?;
+    let date = chrono::Utc::now().date_naive();
+    let air_revision = || state.air_ledger_revision.load(std::sync::atomic::Ordering::Acquire);
+    let key = state.db.committed_revision().await.ok().flatten().map(|revision| HomeCacheKey {
+        revision, air_revision: air_revision(), date, name: state.config.name.clone(),
+    });
+    if let Some((_, payload)) = state.home_payload.lock().unwrap().as_ref().filter(|(k, _)| Some(k) == key.as_ref()) {
+        return Ok(payload.json_response(&headers));
+    }
+    let (snapshot, cacheable) = state.build_home_snapshot(date).await.map_err(error)?;
+    let Some(key) = key.filter(|_| cacheable) else { return Ok(Json(snapshot).into_response()) };
+    let payload = Payload::json(&snapshot).map_err(|err| error(err.into()))?;
+    let response = payload.json_response(&headers);
+    if payload.size() <= payload::CACHE_BYTES
+        && state.db.committed_revision().await.ok().flatten() == Some(key.revision)
+        && air_revision() == key.air_revision
+    {
+        *state.home_payload.lock().unwrap() = Some((key, payload));
+    }
+    Ok(response)
 }
 
 #[derive(Debug, Deserialize)]
@@ -646,6 +679,19 @@ async fn recall(
     ([(header::CACHE_CONTROL, "private, no-store")], Json(body)).into_response()
 }
 
+#[derive(PartialEq, Eq)]
+pub(crate) struct WallCacheKey {
+    revision: velvet_db::CommittedRevision,
+    print: crate::connections::PrintStamp,
+    kind: velvet_proto::EdgeNodeKind,
+    id: String,
+    role: Option<velvet_proto::ConnectionRole>,
+    device: Option<String>,
+}
+
+const GRAPH_CACHE_CONTROL: [(axum::http::HeaderName, &str); 1] =
+    [(header::CACHE_CONTROL, "private, no-store")];
+
 #[derive(Debug, Deserialize)]
 struct ConnectionWallParams {
     role: Option<String>,
@@ -663,6 +709,7 @@ async fn connection_wall(
     access: Option<Extension<ClientAccess>>,
     AxumPath((kind, id)): AxumPath<(String, String)>,
     Query(params): Query<ConnectionWallParams>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     // `work` is only ever a "More like this" wall (`role=similar_to`);
     // `wall_node_agrees` refuses it with any other role (or none).
@@ -688,18 +735,33 @@ async fn connection_wall(
         ));
     }
     let device = requesting_device(access.as_deref(), params.device.as_deref());
-    let wall = crate::connections::connection_wall(
-        &state,
-        kind,
-        &id,
-        role,
-        params.local == Some(1),
-        device.as_deref(),
-    )
-    .await
-    .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
-    .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "connection not found"))?;
-    Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(wall)).into_response())
+    let local = params.local == Some(1);
+    let id = crate::connections::canonical_wall_node_id(&id);
+    let key = if local && device.as_ref().is_none_or(|d| d.len() <= 256) {
+        state.db.committed_revision().await.ok().flatten().map(|revision| WallCacheKey {
+            revision,
+            print: state.prints.stamp(device.as_deref()),
+            kind, id: id.to_string(), role, device: device.clone(),
+        })
+    } else {
+        None
+    };
+    if let Some(payload) = key.as_ref().and_then(|k| state.wall_payloads.get(k)) {
+        return Ok((GRAPH_CACHE_CONTROL, payload.json_response(&headers)).into_response());
+    }
+    let wall = crate::connections::connection_wall(&state, kind, &id, role, local, device.as_deref())
+        .await
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "connection not found"))?;
+    let Some(key) = key else { return Ok((GRAPH_CACHE_CONTROL, Json(wall)).into_response()) };
+    let Ok(payload) = Payload::json(&wall) else { return Ok((GRAPH_CACHE_CONTROL, Json(wall)).into_response()) };
+    let response = (GRAPH_CACHE_CONTROL, payload.json_response(&headers)).into_response();
+    if state.db.committed_revision().await.ok().flatten() == Some(key.revision)
+        && state.prints.stamp(device.as_deref()) == key.print
+    {
+        state.wall_payloads.put(key, payload);
+    }
+    Ok(response)
 }
 
 /// The Detail Connection Strip for one title (hydrating a cold graph for a
@@ -2353,7 +2415,7 @@ async fn remote_static(
 
 /// A `/remote` file held in memory with its validator.
 pub(crate) struct StaticAsset {
-    bytes: Bytes,
+    payload: Payload,
     etag: HeaderValue,
     content_type: &'static str,
     /// Canonical on-disk target (inside the web-remote root); `None` for the
@@ -2401,26 +2463,19 @@ fn asset_response(asset: &StaticAsset, headers: &HeaderMap) -> Response {
     if asset.content_type.starts_with("text/html") {
         // The shell is opened from setup links: never store it or leak its
         // URL through Referer (`remote_shell_headers`).
-        let response = Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, asset.content_type)
-            .body(Body::from(asset.bytes.clone()))
-            .unwrap_or_else(|_| remote_fallback("The phone remote asset could not be served."));
-        return remote_shell_headers(response);
+        return remote_shell_headers(asset.payload.response(headers, asset.content_type));
     }
     let cache_control = if asset.immutable { "public, max-age=31536000, immutable" } else { "public, no-cache" };
-    let builder = Response::builder()
-        .header(header::ETAG, asset.etag.clone())
-        .header(header::CACHE_CONTROL, cache_control);
-    let response = if etag_matches(headers, &asset.etag) {
-        builder.status(StatusCode::NOT_MODIFIED).body(Body::empty())
+    let mut response = if etag_matches(headers, &asset.etag) {
+        let mut response = StatusCode::NOT_MODIFIED.into_response();
+        asset.payload.vary(&mut response);
+        response
     } else {
-        builder
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, asset.content_type)
-            .body(Body::from(asset.bytes.clone()))
+        asset.payload.response(headers, asset.content_type)
     };
-    response.unwrap_or_else(|_| remote_fallback("The phone remote asset could not be served."))
+    response.headers_mut().insert(header::ETAG, asset.etag.clone());
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static(cache_control));
+    response
 }
 
 async fn serve_remote_file(state: &BrainState, path: &str, headers: &HeaderMap) -> Response {
@@ -2463,12 +2518,15 @@ async fn serve_remote_file(state: &BrainState, path: &str, headers: &HeaderMap) 
     let asset = match read_remote_disk_asset(state, &safe, &key).await {
         Some(asset) => asset,
         None => match crate::embed::asset(&key) {
-            Some(bytes) => StaticAsset {
+            Some(embedded) => StaticAsset {
                 content_type: content_type_for(&safe),
-                len: bytes.len() as u64,
+                len: embedded.raw.len() as u64,
                 modified: None,
-                etag: content_etag(bytes),
-                bytes: Bytes::from_static(bytes),
+                etag: content_etag(embedded.raw),
+                payload: Payload {
+                    raw: Bytes::from_static(embedded.raw),
+                    gzip: embedded.gzip.map(Bytes::from_static),
+                },
                 target: None,
                 immutable: is_immutable_remote_path(&key),
             },
@@ -2527,12 +2585,17 @@ async fn read_remote_disk_asset(
         }
         _ => return None,
     };
+    let content_type = content_type_for(&file);
     Some(StaticAsset {
-        content_type: content_type_for(&file),
+        content_type,
         len: meta.len(),
         modified: meta.modified().ok(),
         etag: content_etag(&bytes),
-        bytes: Bytes::from(bytes),
+        payload: Payload::new(
+            Bytes::from(bytes),
+            content_type.starts_with("text/")
+                || matches!(content_type, "application/json" | "application/manifest+json" | "image/svg+xml"),
+        ),
         target: Some(file),
         immutable: is_immutable_remote_path(key),
     })
@@ -2566,6 +2629,7 @@ fn content_type_for(path: &std::path::Path) -> &'static str {
         "js" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
         "json" => "application/json",
+        "txt" => "text/plain; charset=utf-8",
         "webmanifest" => "application/manifest+json",
         "svg" => "image/svg+xml",
         "png" => "image/png",

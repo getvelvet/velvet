@@ -20,6 +20,8 @@ mod jpeg_stream;
 #[cfg(target_arch = "x86_64")]
 mod packed_rgb;
 mod resample;
+#[cfg(all(target_os = "linux", target_env = "gnu", not(target_feature = "crt-static")))]
+mod turbojpeg;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ArtworkVariant {
@@ -249,7 +251,7 @@ pub fn frame_landscape(img: &DynamicImage, width: u32, height: u32) -> DynamicIm
 fn ambient_canvas(small: &RgbImage, (width, height): (u32, u32), (x, y, w, h): (u32, u32, u32, u32)) -> RgbImage {
     // Heavy blur at 1/10 scale: a bright detail stretched to full height
     // must read as a soft glow, never a streak.
-    let blurred = image::imageops::blur(small, 9.0);
+    let blurred = image::imageops::fast_blur(small, 9.0);
     let mut ambient = resample::window(&DynamicImage::ImageRgb8(blurred), (width, height), (x, y, w, h), FilterType::Triangle).into_rgb8();
     ambient::tint(&mut ambient);
     if (w, h) == (width, height) {
@@ -302,6 +304,7 @@ fn composite_feathered(canvas: &mut RgbImage, fg: &RgbImage, left: u32, top: u32
     let canvas_rows: &mut [u8] = canvas.as_mut();
     let a_left = |x: usize| ramp(x as f32 + 0.5, feather.left);
     let a_right = |x: usize| ramp(fw as f32 - x as f32 - 0.5, feather.right);
+    let horizontal_alpha: Vec<_> = (0..visible_w).map(|x| (a_left(x), a_right(x))).collect();
     let opaque_start = (0..visible_w).find(|&x| a_left(x) == 1.0).unwrap_or(visible_w);
     let opaque_end = (opaque_start..visible_w).rev().find(|&x| a_right(x) == 1.0)
         .map_or(opaque_start, |x| x + 1);
@@ -314,8 +317,8 @@ fn composite_feathered(canvas: &mut RgbImage, fg: &RgbImage, left: u32, top: u32
         let mut blend = |lo: usize, hi: usize| {
             let dp = dst[lo * 3..hi * 3].as_chunks_mut::<3>().0;
             let sp = src[lo * 3..hi * 3].as_chunks::<3>().0;
-            for (x, (dp, sp)) in (lo..hi).zip(dp.iter_mut().zip(sp)) {
-                let a = ay * a_left(x) * a_right(x);
+            for (&(al, ar), (dp, sp)) in horizontal_alpha[lo..hi].iter().zip(dp.iter_mut().zip(sp)) {
+                let a = ay * al * ar;
                 for (d, &s) in dp.iter_mut().zip(sp) {
                     let blended = f32::from(s) * a + f32::from(*d) * (1.0 - a);
                     *d = blended.round() as u8;
@@ -366,6 +369,17 @@ fn is_tmdb_image_url(url: &str) -> bool {
 /// `{sha256}.webp` either way; serve with [`sniff_content_type`].
 pub fn encode_artwork(img: &DynamicImage, variant: ArtworkVariant) -> Result<Vec<u8>> {
     if variant.is_opaque() {
+        #[cfg(all(target_os = "linux", target_env = "gnu", not(target_feature = "crt-static")))]
+        if let Some(rgb) = img.as_rgb8()
+            && let Some(jpeg) = turbojpeg::encode420(rgb, OPAQUE_JPEG_QUALITY)
+        {
+            return Ok(jpeg);
+        }
+        if let Some(rgb) = img.as_rgb8()
+            && let Some(jpeg) = jpeg_encode::encode_subsampled(rgb, OPAQUE_JPEG_QUALITY)
+        {
+            return Ok(jpeg);
+        }
         encode_jpeg(img, OPAQUE_JPEG_QUALITY)
     } else {
         encode_webp(img)

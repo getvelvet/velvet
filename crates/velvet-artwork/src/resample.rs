@@ -213,10 +213,12 @@ pub(crate) struct RgbStream {
     output_rows: usize,
     capacity: usize,
     src_stride: usize,
+    direct: Option<(usize, usize)>,
     size: (u32, u32),
     lo: usize,
     xt: Vec<Tap>,
     yt: Vec<Tap>,
+    fixed: Vec<Vec<i16>>,
     ring: Vec<u8>,
     row: Vec<f32>,
     out: Vec<u8>,
@@ -230,7 +232,27 @@ impl RgbStream {
         scaled: (u32, u32),
         (x, y, w, h): (u32, u32, u32, u32),
         filter: FilterType,
+        fixed: bool,
     ) -> Self {
+        if (sw, sh) == scaled {
+            return Self {
+                input_rows: 0,
+                output_rows: 0,
+                capacity: 0,
+                src_stride: sw as usize * 3,
+                direct: Some((x as usize * 3, y as usize)),
+                size: (w, h),
+                lo: 0,
+                xt: Vec::new(),
+                yt: Vec::new(),
+                fixed: Vec::new(),
+                ring: Vec::new(),
+                row: Vec::new(),
+                out: vec![0; (w * h * 3) as usize],
+                #[cfg(target_arch = "x86_64")]
+                avx2: false,
+            };
+        }
         let xt = taps(
             sw,
             Axis {
@@ -253,16 +275,37 @@ impl RgbStream {
         let last = xt.last().unwrap();
         let channels = (last.start + last.weights.len() - lo) * 3;
         let capacity = yt.iter().map(|t| t.weights.len()).max().unwrap();
+        let fixed = if fixed && sh >= scaled.1 {
+            yt.iter()
+                .map(|tap| {
+                    let mut q: Vec<_> = tap
+                        .weights
+                        .iter()
+                        .map(|&w| (w * VERTICAL_SCALE).round() as i16)
+                        .collect();
+                    let error =
+                        VERTICAL_SCALE as i32 - q.iter().map(|&w| i32::from(w)).sum::<i32>();
+                    if let Some(peak) = q.iter_mut().max() {
+                        *peak = (i32::from(*peak) + error) as i16;
+                    }
+                    q
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let src_stride = (sw as usize) * 3;
         Self {
             input_rows: 0,
             output_rows: 0,
             capacity,
             src_stride,
+            direct: None,
             size: (w, h),
             lo,
             xt,
             yt,
+            fixed,
             ring: vec![0; capacity * src_stride * 2],
             row: vec![0.0; channels + 1],
             out: vec![0; (w * h * 3) as usize],
@@ -273,6 +316,18 @@ impl RgbStream {
 
     pub(crate) fn push(&mut self, src: &[u8]) {
         let stride = self.src_stride;
+        if let Some((x, y)) = self.direct {
+            let width = self.size.0 as usize * 3;
+            for line in src.chunks_exact(stride) {
+                if self.input_rows >= y && self.output_rows < self.size.1 as usize {
+                    let start = self.output_rows * width;
+                    self.out[start..start + width].copy_from_slice(&line[x..x + width]);
+                    self.output_rows += 1;
+                }
+                self.input_rows += 1;
+            }
+            return;
+        }
         let mirror = self.capacity * stride;
         let channels = self.row.len() - 1;
         for row in src.chunks_exact(stride) {
@@ -288,17 +343,26 @@ impl RgbStream {
                 let out_stride = self.size.0 as usize * 3;
                 let start = self.output_rows * out_stride;
                 let out = &mut self.out[start..start + out_stride];
+                let fixed = self.fixed.get(self.output_rows);
                 self.output_rows += 1;
                 #[cfg(target_arch = "x86_64")]
                 if self.avx2 {
                     // SAFETY: feature detected; the mirrored ring holds every tap row.
                     unsafe {
-                        x86::vertical(&mut self.row[..channels], src, stride, &v.weights);
+                        if let Some(fixed) = fixed {
+                            x86::vertical_fixed(&mut self.row[..channels], src, stride, fixed);
+                        } else {
+                            x86::vertical(&mut self.row[..channels], src, stride, &v.weights);
+                        }
                         x86::horizontal::<3>(out, &self.row, self.lo, &self.xt);
                     }
                     continue;
                 }
-                vertical(&mut self.row[..channels], src, stride, &v.weights);
+                if let Some(fixed) = fixed {
+                    vertical_fixed(&mut self.row[..channels], src, stride, fixed);
+                } else {
+                    vertical(&mut self.row[..channels], src, stride, &v.weights);
+                }
                 horizontal::<3>(out, &self.row, self.lo, &self.xt);
             }
         }
@@ -307,6 +371,19 @@ impl RgbStream {
     pub(crate) fn finish(self) -> image::RgbImage {
         debug_assert_eq!(self.output_rows, self.size.1 as usize);
         ImageBuffer::from_raw(self.size.0, self.size.1, self.out).unwrap()
+    }
+}
+
+const VERTICAL_SCALE: f32 = 16384.0;
+
+fn vertical_fixed(dst: &mut [f32], src: &[u8], stride: usize, weights: &[i16]) {
+    for (x, dst) in dst.iter_mut().enumerate() {
+        let sum: i32 = weights
+            .iter()
+            .enumerate()
+            .map(|(j, &w)| i32::from(w) * i32::from(src[j * stride + x]))
+            .sum();
+        *dst = sum as f32 * (1.0 / VERTICAL_SCALE);
     }
 }
 

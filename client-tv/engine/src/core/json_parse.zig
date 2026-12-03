@@ -3,6 +3,12 @@ const types = @import("types.zig");
 const clock = @import("clock.zig");
 
 const JsonScanner = @import("json_scan.zig").Scanner;
+const payloads = @import("json_payloads.zig");
+
+pub const parseHomeSnapshot = payloads.parseHomeSnapshot;
+pub const parseFeedPage = payloads.parseFeedPage;
+pub const parseSeriesPayload = payloads.parseSeriesPayload;
+pub const parseStreamResolveResponse = payloads.parseStreamResolveResponse;
 
 fn parseDocument(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(std.json.Value) {
     var arena = try allocator.create(std.heap.ArenaAllocator);
@@ -406,7 +412,7 @@ fn parseMediaItem(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.
 }
 
 /// Parses `velvet_proto::HomeSnapshot` JSON cleanly with defensive defaults.
-pub fn parseHomeSnapshot(allocator: std.mem.Allocator, json_bytes: []const u8) !types.HomeSnapshot {
+fn legacyHomeSnapshot(allocator: std.mem.Allocator, json_bytes: []const u8) !types.HomeSnapshot {
     var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
 
@@ -501,7 +507,7 @@ fn parseStreamCandidate(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !
 }
 
 /// Parses `velvet_proto::StreamResolveResponse` JSON (plus optional shell-added target/control fields).
-pub fn parseStreamResolveResponse(allocator: std.mem.Allocator, json_bytes: []const u8) !types.StreamResolveResponse {
+fn legacyStreamResolveResponse(allocator: std.mem.Allocator, json_bytes: []const u8) !types.StreamResolveResponse {
     var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
 
@@ -608,7 +614,7 @@ fn parseItemsArray(allocator: std.mem.Allocator, val: ?std.json.Value) ![]types.
 }
 
 /// Parses `velvet_proto::FeedPageResponse` (infinite Browse / Genre / List walls).
-pub fn parseFeedPage(allocator: std.mem.Allocator, json_bytes: []const u8) !types.FeedPage {
+fn legacyFeedPage(allocator: std.mem.Allocator, json_bytes: []const u8) !types.FeedPage {
     var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidFeedPage;
@@ -736,7 +742,7 @@ fn parseSeasons(allocator: std.mem.Allocator, val: ?std.json.Value) ![]types.Sea
 }
 
 /// Parses EITHER `SeriesDetailResponse` (has `item`/`seasons`) OR `SeasonEpisodesResponse` (has `season` + `episodes`).
-pub fn parseSeriesPayload(allocator: std.mem.Allocator, json_bytes: []const u8) !types.SeriesPayload {
+fn legacySeriesPayload(allocator: std.mem.Allocator, json_bytes: []const u8) !types.SeriesPayload {
     var parsed = try parseDocument(allocator, json_bytes);
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidSeriesPayload;

@@ -278,22 +278,29 @@ pub const MediaItem = struct {
     run: ?SeriesRun = null,
     /// `print_ready == "4K ready"`: a verified cached 4K print exists for THIS TV.
     print_ready: bool = false,
+    /// Wire-parsed items own their text and genre table together. `ids` keeps
+    /// independent ownership; manually constructed items and clones use loose text.
+    wire_text: ?[]align(@alignOf([]u8)) u8 = null,
 
     pub fn deinit(self: *MediaItem, allocator: std.mem.Allocator) void {
-        allocator.free(self.id);
         self.ids.deinit(allocator);
-        allocator.free(self.title);
-        if (self.premiered) |s| allocator.free(s);
-        allocator.free(self.overview);
-        if (self.certification) |s| allocator.free(s);
-        if (self.director) |s| allocator.free(s);
-        for (self.genres) |g| allocator.free(g);
-        if (self.genres.len > 0) allocator.free(self.genres);
-        if (self.poster_path) |s| allocator.free(s);
-        if (self.landscape_path) |s| allocator.free(s);
-        if (self.backdrop_path) |s| allocator.free(s);
-        if (self.clearlogo_path) |s| allocator.free(s);
-        if (self.trailer_youtube_key) |s| allocator.free(s);
+        if (self.wire_text) |storage| {
+            allocator.free(storage);
+        } else {
+            for (self.genres) |g| allocator.free(g);
+            if (self.genres.len > 0) allocator.free(self.genres);
+            allocator.free(self.id);
+            allocator.free(self.title);
+            allocator.free(self.overview);
+            if (self.premiered) |s| allocator.free(s);
+            if (self.certification) |s| allocator.free(s);
+            if (self.director) |s| allocator.free(s);
+            if (self.poster_path) |s| allocator.free(s);
+            if (self.landscape_path) |s| allocator.free(s);
+            if (self.backdrop_path) |s| allocator.free(s);
+            if (self.clearlogo_path) |s| allocator.free(s);
+            if (self.trailer_youtube_key) |s| allocator.free(s);
+        }
     }
 
     /// Deep-copies an item so screens (Detail sheet, Seasons & Episodes) can outlive feed refreshes.

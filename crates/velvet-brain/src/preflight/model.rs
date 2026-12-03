@@ -2,8 +2,8 @@
 //!
 //! The parsers (`mkv`, `mp4`, `codec`) are pure functions over [`SparseBytes`]: a few
 //! fetched windows of a remote file. They either finish with [`ContainerFacts`] or ask the
-//! async driver for exactly one more window ([`Step::Need`]). Re-running a parser over a
-//! handful of KiB costs microseconds, so the driver simply re-parses after every fetch.
+//! async driver for more windows ([`Step::Need`] or [`Step::NeedMany`]). Re-running a
+//! parser over a handful of KiB costs microseconds, so the driver re-parses after each batch.
 
 /// Fetched windows of one remote file, keyed by absolute byte offset.
 #[derive(Debug, Clone, Default)]
@@ -93,6 +93,9 @@ impl SparseBytes {
     }
 }
 
+/// A byte range expressed as `(offset, length)`.
+pub(super) type Window = (u64, u64);
+
 /// One parser step.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
@@ -102,6 +105,8 @@ pub enum Step {
         offset: u64,
         len: u64,
     },
+    /// Independent windows, in priority order. Lengths must not be widened.
+    NeedMany(Vec<Window>),
     /// Not this container, or bytes the parser refuses to trust.
     Fail(&'static str),
 }

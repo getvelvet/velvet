@@ -7,23 +7,27 @@
 //!
 //! This reader is only ever driven lazily for one file (never by facts probes). It reads
 //! the EBML/Segment headers, `Info` (the timestamp scale), `Tracks` (which tracks are
-//! subtitles) and exactly one `Cues` element, bounded by [`MAX_CUES_BYTES`].
+//! subtitles) and one `Cues` element, bounded by [`MAX_CUES_BYTES`]. When metadata
+//! needs its own fetch, a bounded first `Cues` window can ride alongside it.
 //!
 //! The same index lists every **video keyframe** (mkvmerge and FFmpeg both cue each one),
 //! which is what gives a catching phone a full VOD timeline: Watch Here cuts its HLS
 //! segments exactly at these timestamps (`watch::hls`).
 
-use super::super::model::{SparseBytes, SubTrack};
+use super::super::model::{SparseBytes, SubTrack, Window};
 use super::{
     Children, Got, Hdr, ID_CUES, ID_INFO, ID_TIMESTAMP_SCALE, ID_TRACK_ENTRY, ID_TRACKS, MAX_NEED,
-    TRACK_SUBTITLE, TRACK_VIDEO, fetch, leaves, need_window, open_segment, parse_track_entry,
-    read_header, read_seek_index, sub_track, uint, walk_segment,
+    TRACK_SUBTITLE, TRACK_VIDEO, bound_attachment_windows, fetch, leaves, need_window, open_segment,
+    parse_track_entry, read_header, read_seek_index, sub_track, uint, walk_segment, want,
 };
 
 /// The largest `Cues` element (header included) auto-sync will fetch.
 pub const MAX_CUES_BYTES: u64 = 4 * 1024 * 1024;
 /// An EBML element header is at most a 4-byte ID and an 8-byte size.
 const MAX_HEADER: u64 = 12;
+/// Speculation limit when Cues can share a round trip with Info/Tracks. Larger
+/// indexes use a second, exact request once the actual size is known.
+const CUES_LOOKAHEAD: u64 = 256 * 1024;
 /// `CuePoint`s scanned before the index counts as hostile.
 const MAX_CUE_POINTS: u32 = 250_000;
 /// Subtitle cue positions kept across all tracks.
@@ -73,67 +77,61 @@ pub struct CueIndex {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum CueStep {
-    /// Fetch `len` bytes at `offset`. `exact` requests target the `Cues` element itself and
-    /// must not be widened (the reader reads that element and nothing past it).
-    Need { offset: u64, len: u64, exact: bool },
+    Need { offset: u64, len: u64 },
+    /// Independent requests in priority order. Do not widen these ranges.
+    NeedMany(Vec<Window>),
     Done(CueIndex),
     Fail(&'static str),
-}
-
-impl CueStep {
-    /// A header or metadata window the prober may widen to its minimum.
-    fn need(offset: u64, len: u64) -> Self {
-        Self::Need {
-            offset,
-            len,
-            exact: false,
-        }
-    }
 }
 
 /// One step of the lazy Cues read over the windows fetched so far.
 pub fn read_cues(bytes: &SparseBytes) -> CueStep {
     let (seg_data, seg_end) = match open_segment(bytes) {
         Ok(bounds) => bounds,
-        Err(super::Unopened::Early(offset, len)) => return CueStep::need(offset, len),
+        Err(super::Unopened::Early(offset, len)) => return CueStep::Need { offset, len },
         Err(super::Unopened::Fail(why)) => return CueStep::Fail(why),
     };
     let scan = walk_segment(bytes, seg_data, seg_end);
     let seek = read_seek_index(bytes, &scan, seg_data);
-    let mut need = None;
-
-    let mut scale = None;
-    match scan.info.or(seek.info) {
-        Some(at) => match fetch(bytes, at, ID_INFO, MAX_NEED) {
-            (Got::Full(payload), _) => scale = Some(timestamp_scale(payload)),
-            (_, None) => return CueStep::Fail("matroska Info unreadable"),
-            (_, more) => need = need.or(more),
-        },
-        None => need = need.or(seek.need).or_else(|| scan.continuation(bytes)),
-    }
-
-    let mut subs = None;
-    let mut video = None;
-    match scan.tracks.or(seek.tracks) {
-        Some(at) => match fetch(bytes, at, ID_TRACKS, MAX_NEED) {
-            (Got::Full(payload), _) => {
-                subs = Some(subtitle_tracks(payload));
-                video = video_track(payload);
-            }
-            (_, None) => return CueStep::Fail("matroska Tracks unreadable"),
-            (_, more) => need = need.or(more),
-        },
-        None => need = need.or(seek.need).or_else(|| scan.continuation(bytes)),
-    }
-
-    let cues_at = match scan.cues.or(seek.cues_at) {
-        Some(at) => at,
-        None => {
-            if let Some((offset, len)) = need.or(seek.need).or_else(|| scan.continuation(bytes)) {
-                return CueStep::need(offset, len);
-            }
-            return CueStep::Fail("no matroska Cues");
+    let mut needs = Vec::new();
+    let info_at = scan.info.or(seek.info);
+    let tracks_at = scan.tracks.or(seek.tracks);
+    let attach_at = scan.attachments.or(seek.attachments);
+    let continuation = || seek.need.or_else(|| scan.continuation(bytes));
+    let pending = |mut needs: Vec<Window>, missing| {
+        if let Some(at) = attach_at {
+            bound_attachment_windows(bytes, at, &mut needs);
         }
+        match needs.as_slice() {
+            [] => CueStep::Fail(missing),
+            &[(offset, len)] => CueStep::Need { offset, len },
+            _ => CueStep::NeedMany(needs),
+        }
+    };
+
+    let mut info = None;
+    match info_at {
+        Some(at) => match fetch(bytes, at, ID_INFO, MAX_NEED) {
+            (Got::Full(payload), _) => info = Some(payload),
+            (_, None) => return CueStep::Fail("matroska Info unreadable"),
+            (_, more) => want(&mut needs, more),
+        },
+        None => want(&mut needs, continuation()),
+    }
+
+    let mut tracks = None;
+    match tracks_at {
+        Some(at) => match fetch(bytes, at, ID_TRACKS, MAX_NEED) {
+            (Got::Full(payload), _) => tracks = Some(payload),
+            (_, None) => return CueStep::Fail("matroska Tracks unreadable"),
+            (_, more) => want(&mut needs, more),
+        },
+        None => want(&mut needs, continuation()),
+    }
+
+    let Some(cues_at) = scan.cues.or(seek.cues_at) else {
+        want(&mut needs, continuation());
+        return pending(needs, "no matroska Cues");
     };
     // Bounds before any byte of the target is requested: a SeekHead can point anywhere.
     if cues_at < seg_data
@@ -144,19 +142,18 @@ pub fn read_cues(bytes: &SparseBytes) -> CueStep {
     }
     let cues = match read_header(bytes.available_from(cues_at)) {
         Hdr::Short => {
-            // The header alone first: it settles the ID and the size (and so the cap) before
-            // any of the payload is requested.
-            if let Some((offset, len)) = need {
-                return CueStep::need(offset, len);
-            }
-            return match need_window(bytes, cues_at, MAX_HEADER) {
-                Some((offset, len)) => CueStep::Need {
-                    offset,
-                    len,
-                    exact: true,
-                },
-                None => CueStep::Fail("truncated matroska Cues"),
-            };
+            // A standalone read starts with the header so it transfers only the
+            // element. If other metadata needs a round trip anyway, use that trip
+            // to read a bounded Cues prefix, never past a known neighboring element.
+            let limit = if needs.is_empty() { MAX_HEADER } else { CUES_LOOKAHEAD };
+            let next = [info_at, tracks_at, scan.chapters.or(seek.chapters), attach_at, seg_end]
+                .into_iter()
+                .flatten()
+                .filter(|&at| at > cues_at)
+                .min();
+            let len = next.map_or(limit, |at| limit.min(at - cues_at));
+            want(&mut needs, need_window(bytes, cues_at, len));
+            return pending(needs, "truncated matroska Cues");
         }
         Hdr::Bad => return CueStep::Fail("matroska Cues header malformed"),
         Hdr::Ok(h) if h.id != ID_CUES => return CueStep::Fail("matroska SeekHead misplaces Cues"),
@@ -179,23 +176,18 @@ pub fn read_cues(bytes: &SparseBytes) -> CueStep {
     if (in_hand.len() as u64) < total_len {
         // Ask for the rest only, never the prefix already in hand.
         let have = in_hand.len() as u64;
-        return match need {
-            Some((offset, len)) => CueStep::need(offset, len),
-            None => CueStep::Need {
-                offset: cues_at + have,
-                len: total_len - have,
-                exact: true,
-            },
-        };
+        want(&mut needs, Some((cues_at + have, total_len - have)));
+        return pending(needs, "truncated matroska Cues");
     }
-    if let Some((offset, len)) = need {
-        return CueStep::need(offset, len);
+    if !needs.is_empty() {
+        return pending(needs, "matroska Info or Tracks missing");
     }
-    let (Some(scale), Some(subs)) = (scale, subs) else {
+    let (Some(info), Some(tracks)) = (info, tracks) else {
         return CueStep::Fail("matroska Info or Tracks missing");
     };
     let payload = &in_hand[cues.len..total_len as usize];
-    match cue_times(payload, scale, &subs, video) {
+    let (subs, video) = cue_tracks(tracks);
+    match cue_times(payload, timestamp_scale(info), &subs, video) {
         Some((tracks, keyframes_ms)) => CueStep::Done(CueIndex {
             tracks,
             keyframes_ms,
@@ -213,22 +205,22 @@ fn timestamp_scale(info: &[u8]) -> u64 {
         .unwrap_or(1_000_000)
 }
 
-fn subtitle_tracks(payload: &[u8]) -> Vec<SubTrack> {
-    Children::new(payload)
-        .filter(|c| c.complete && c.id == ID_TRACK_ENTRY)
-        .map(|entry| parse_track_entry(entry.data))
-        .filter(|t| t.kind == TRACK_SUBTITLE && t.enabled && t.number > 0)
-        .filter_map(|t| sub_track(&t))
-        .collect()
-}
-
-/// The main video track's number: the first enabled video track.
-fn video_track(payload: &[u8]) -> Option<u64> {
-    Children::new(payload)
-        .filter(|c| c.complete && c.id == ID_TRACK_ENTRY)
-        .map(|entry| parse_track_entry(entry.data))
-        .find(|t| t.kind == TRACK_VIDEO && t.enabled && t.number > 0)
-        .map(|t| u64::from(t.number))
+/// Enabled subtitle tracks and the first enabled video track's number.
+fn cue_tracks(payload: &[u8]) -> (Vec<SubTrack>, Option<u64>) {
+    let mut subs = Vec::new();
+    let mut video = None;
+    for entry in Children::new(payload).filter(|c| c.complete && c.id == ID_TRACK_ENTRY) {
+        let track = parse_track_entry(entry.data);
+        if !track.enabled || track.number == 0 {
+            continue;
+        }
+        match track.kind {
+            TRACK_SUBTITLE => subs.extend(sub_track(&track)),
+            TRACK_VIDEO if video.is_none() => video = Some(u64::from(track.number)),
+            _ => {}
+        }
+    }
+    (subs, video)
 }
 
 type CueTimes = (Vec<CueTrack>, Vec<i64>);
@@ -237,7 +229,7 @@ type CueTimes = (Vec<CueTrack>, Vec<i64>);
 /// index is structurally broken (a torn `CuePoint` or no clean end); a few unusable
 /// points are skipped, not fatal.
 fn cue_times(payload: &[u8], scale_ns: u64, subs: &[SubTrack], video: Option<u64>) -> Option<CueTimes> {
-    let mut keyframes: Vec<i64> = Vec::new();
+    let mut keyframes = Vec::new();
     let mut per_track: Vec<Vec<(i64, Option<i64>)>> = vec![Vec::new(); subs.len()];
     // Track number -> slot, built once (a position lookup must not rescan the track list).
     let mut slots: std::collections::HashMap<u64, usize> = std::collections::HashMap::with_capacity(subs.len());
@@ -246,6 +238,9 @@ fn cue_times(payload: &[u8], scale_ns: u64, subs: &[SubTrack], video: Option<u64
     }
     let mut kept = 0usize;
     let mut points = Children::with_budget(payload, MAX_CUE_POINTS);
+    // Positions may precede CueTime, so collect them until the time is known.
+    // Reuse this scratch space instead of allocating it once per CuePoint.
+    let mut positions = Vec::new();
     for point in points.by_ref() {
         if !point.complete {
             return None;
@@ -254,7 +249,7 @@ fn cue_times(payload: &[u8], scale_ns: u64, subs: &[SubTrack], video: Option<u64
             continue;
         }
         let mut time = None;
-        let mut positions = Vec::new();
+        positions.clear();
         for c in leaves(point.data) {
             match c.id {
                 ID_CUE_TIME => time = uint(c.data),
@@ -265,7 +260,7 @@ fn cue_times(payload: &[u8], scale_ns: u64, subs: &[SubTrack], video: Option<u64
         let Some(start) = time.and_then(|t| to_ms(t, scale_ns)) else {
             continue;
         };
-        for pos in positions {
+        for &pos in &positions {
             let mut track = None;
             let mut duration = None;
             for c in leaves(pos) {
@@ -314,6 +309,9 @@ fn cue_times(payload: &[u8], scale_ns: u64, subs: &[SubTrack], video: Option<u64
 }
 
 fn to_ms(ticks: u64, scale_ns: u64) -> Option<i64> {
+    if scale_ns == 1_000_000 {
+        return (ticks <= MAX_CUE_MS as u64).then_some(ticks as i64);
+    }
     let ms = u128::from(ticks) * u128::from(scale_ns) / 1_000_000;
     i64::try_from(ms).ok().filter(|ms| *ms <= MAX_CUE_MS)
 }
@@ -440,13 +438,15 @@ mod tests {
         sparse.insert(0, file[..first].to_vec());
         let mut windows = Vec::new();
         for _ in 0..8 {
-            match read_cues(&sparse) {
-                CueStep::Need { offset, len, .. } => {
-                    windows.push((offset, len));
-                    let end = (offset + len).min(file.len() as u64) as usize;
-                    sparse.insert(offset, file[offset as usize..end].to_vec());
-                }
+            let needs = match read_cues(&sparse) {
+                CueStep::Need { offset, len } => vec![(offset, len)],
+                CueStep::NeedMany(needs) => needs,
                 done => return (done, windows),
+            };
+            for (offset, len) in needs {
+                windows.push((offset, len));
+                let end = (offset + len).min(file.len() as u64) as usize;
+                sparse.insert(offset, file[offset as usize..end].to_vec());
             }
         }
         panic!("reader never settled: {windows:?}")

@@ -6,14 +6,14 @@ use crate::packed_rgb::unpack;
 type V = __m256i;
 
 #[target_feature(enable = "avx2")]
-pub(super) fn encode_blocks<const C: usize>(
+pub(super) fn encode_blocks<const C: usize, const SAMPLE: bool>(
     pixels: &[u8],
     size: (usize, usize),
     q: &[[Divisor; 64]; 2],
     writer: &mut Writer,
 ) {
     // SAFETY: this function is only entered with AVX2.
-    unsafe { super::encode_blocks::<true, C>(pixels, size, q, writer) };
+    unsafe { super::encode_blocks::<true, C, SAMPLE>(pixels, size, q, writer) };
 }
 
 #[inline]
@@ -53,103 +53,83 @@ fn convert(r: V, g: V, b: V, cr: i32, cg: i32, cb: i32, bias: i32) -> V {
     ))
 }
 
+#[inline]
 #[target_feature(enable = "avx2")]
-fn transpose([a, b, c, d, e, f, g, h]: [V; 8]) -> [V; 8] {
-    let a0 = _mm256_unpacklo_epi32(a, b);
-    let a1 = _mm256_unpackhi_epi32(a, b);
-    let a2 = _mm256_unpacklo_epi32(c, d);
-    let a3 = _mm256_unpackhi_epi32(c, d);
-    let a4 = _mm256_unpacklo_epi32(e, f);
-    let a5 = _mm256_unpackhi_epi32(e, f);
-    let a6 = _mm256_unpacklo_epi32(g, h);
-    let a7 = _mm256_unpackhi_epi32(g, h);
-    let b0 = _mm256_unpacklo_epi64(a0, a2);
-    let b1 = _mm256_unpackhi_epi64(a0, a2);
-    let b2 = _mm256_unpacklo_epi64(a1, a3);
-    let b3 = _mm256_unpackhi_epi64(a1, a3);
-    let b4 = _mm256_unpacklo_epi64(a4, a6);
-    let b5 = _mm256_unpackhi_epi64(a4, a6);
-    let b6 = _mm256_unpacklo_epi64(a5, a7);
-    let b7 = _mm256_unpackhi_epi64(a5, a7);
+fn transpose([a, b, c, d, e, f, g, h]: [__m128i; 8]) -> [__m128i; 8] {
+    let p0 = _mm_unpacklo_epi16(a, b);
+    let p1 = _mm_unpackhi_epi16(a, b);
+    let p2 = _mm_unpacklo_epi16(c, d);
+    let p3 = _mm_unpackhi_epi16(c, d);
+    let p4 = _mm_unpacklo_epi16(e, f);
+    let p5 = _mm_unpackhi_epi16(e, f);
+    let p6 = _mm_unpacklo_epi16(g, h);
+    let p7 = _mm_unpackhi_epi16(g, h);
+    let q0 = _mm_unpacklo_epi32(p0, p2);
+    let q1 = _mm_unpackhi_epi32(p0, p2);
+    let q2 = _mm_unpacklo_epi32(p1, p3);
+    let q3 = _mm_unpackhi_epi32(p1, p3);
+    let q4 = _mm_unpacklo_epi32(p4, p6);
+    let q5 = _mm_unpackhi_epi32(p4, p6);
+    let q6 = _mm_unpacklo_epi32(p5, p7);
+    let q7 = _mm_unpackhi_epi32(p5, p7);
     [
-        _mm256_permute2x128_si256::<0x20>(b0, b4),
-        _mm256_permute2x128_si256::<0x20>(b1, b5),
-        _mm256_permute2x128_si256::<0x20>(b2, b6),
-        _mm256_permute2x128_si256::<0x20>(b3, b7),
-        _mm256_permute2x128_si256::<0x31>(b0, b4),
-        _mm256_permute2x128_si256::<0x31>(b1, b5),
-        _mm256_permute2x128_si256::<0x31>(b2, b6),
-        _mm256_permute2x128_si256::<0x31>(b3, b7),
+        _mm_unpacklo_epi64(q0, q4),
+        _mm_unpackhi_epi64(q0, q4),
+        _mm_unpacklo_epi64(q1, q5),
+        _mm_unpackhi_epi64(q1, q5),
+        _mm_unpacklo_epi64(q2, q6),
+        _mm_unpackhi_epi64(q2, q6),
+        _mm_unpacklo_epi64(q3, q7),
+        _mm_unpackhi_epi64(q3, q7),
     ]
 }
 
+// Sixteen-bit butterfly lanes are sufficient for the centered 8-bit samples
+// and both passes' outputs. Pairwise products expand to signed 32 bits before
+// rounding, preserving the portable encoder's two different rounding stages.
+#[inline]
 #[target_feature(enable = "avx2")]
-fn line<const FIRST: bool>(p: [V; 8]) -> [V; 8] {
-    let a = _mm256_add_epi32(p[0], p[7]);
-    let b = _mm256_add_epi32(p[1], p[6]);
-    let c = _mm256_add_epi32(p[2], p[5]);
-    let d = _mm256_add_epi32(p[3], p[4]);
-    let e = _mm256_sub_epi32(p[0], p[7]);
-    let f = _mm256_sub_epi32(p[1], p[6]);
-    let g = _mm256_sub_epi32(p[2], p[5]);
-    let h = _mm256_sub_epi32(p[3], p[4]);
-    // Local macros keep the fixed-point formula aligned with the scalar path.
-    macro_rules! add {
-        ($a:expr,$b:expr) => {
-            _mm256_add_epi32($a, $b)
+fn line<const FIRST: bool>(p: [__m128i; 8]) -> [__m128i; 8] {
+    let a = _mm_add_epi16(p[0], p[7]);
+    let b = _mm_add_epi16(p[1], p[6]);
+    let c = _mm_add_epi16(p[2], p[5]);
+    let d = _mm_add_epi16(p[3], p[4]);
+    let e = _mm_sub_epi16(p[0], p[7]);
+    let f = _mm_sub_epi16(p[1], p[6]);
+    let g = _mm_sub_epi16(p[2], p[5]);
+    let h = _mm_sub_epi16(p[3], p[4]);
+    let pair = |lo, hi| _mm256_set_m128i(_mm_unpackhi_epi16(lo, hi), _mm_unpacklo_epi16(lo, hi));
+    let ef = pair(e, f);
+    let gh = pair(g, h);
+    let ab = pair(_mm_sub_epi16(a, d), _mm_sub_epi16(b, c));
+    let mul = |p, x: i32, y: i32| _mm256_madd_epi16(p, _mm256_set1_epi32((x & 0xffff) | (y << 16)));
+    let round = |v, second| {
+        let v = if FIRST {
+            _mm256_srai_epi32::<11>(_mm256_add_epi32(v, _mm256_set1_epi32(1024)))
+        } else {
+            _mm256_srai_epi32::<15>(_mm256_add_epi32(v, _mm256_set1_epi32(second)))
         };
-    }
-    macro_rules! sub {
-        ($a:expr,$b:expr) => {
-            _mm256_sub_epi32($a, $b)
-        };
-    }
-    macro_rules! mul {
-        ($a:expr,$b:expr) => {
-            _mm256_mullo_epi32($a, _mm256_set1_epi32($b))
-        };
-    }
-    macro_rules! even {
-        ($x:expr) => {
-            if FIRST {
-                _mm256_slli_epi32::<2>($x)
-            } else {
-                _mm256_srai_epi32::<2>(add!($x, _mm256_set1_epi32(2)))
-            }
-        };
-    }
-    macro_rules! cosine {
-        ($x:expr,$round:expr) => {
-            if FIRST {
-                _mm256_srai_epi32::<11>(add!($x, _mm256_set1_epi32(1024)))
-            } else {
-                _mm256_srai_epi32::<15>(add!($x, _mm256_set1_epi32($round)))
-            }
-        };
-    }
-    macro_rules! odd {
-        ($i:literal) => {{
-            let [ce, cf, cg, ch] = ODD[$i];
-            cosine!(
-                add!(
-                    add!(mul!(e, ce), mul!(f, cf)),
-                    add!(mul!(g, cg), mul!(h, ch))
-                ),
-                1024
-            )
-        }};
-    }
-    let ad = sub!(a, d);
-    let bc = sub!(b, c);
+        _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v))
+    };
+    let odd = |[w, x, y, z]: [i32; 4]| round(_mm256_add_epi32(mul(ef, w, x), mul(gh, y, z)), 1024);
+    let even = |v| {
+        if FIRST {
+            _mm_slli_epi16::<2>(v)
+        } else {
+            _mm_srai_epi16::<2>(_mm_add_epi16(v, _mm_set1_epi16(2)))
+        }
+    };
+    let ad = _mm_add_epi16(a, d);
+    let bc = _mm_add_epi16(b, c);
     [
-        even!(add!(add!(a, d), add!(b, c))),
-        odd!(0),
-        cosine!(add!(mul!(ad, 10703), mul!(bc, 4433)), 16384),
-        odd!(1),
-        even!(sub!(add!(a, d), add!(b, c))),
-        odd!(2),
-        cosine!(sub!(mul!(ad, 4433), mul!(bc, 10704)), 16384),
-        odd!(3),
+        even(_mm_add_epi16(ad, bc)),
+        odd(ODD[0]),
+        round(mul(ab, 10703, 4433), 16384),
+        odd(ODD[1]),
+        even(_mm_sub_epi16(ad, bc)),
+        odd(ODD[2]),
+        round(mul(ab, 4433, -10704), 16384),
+        odd(ODD[3]),
     ]
 }
 
@@ -157,9 +137,10 @@ fn line<const FIRST: bool>(p: [V; 8]) -> [V; 8] {
 #[target_feature(enable = "avx2")]
 pub(super) fn transform(plane: [[i32; 8]; 8], q: &QuantVectors) -> ([i16; 64], u64) {
     // SAFETY: each input row contains exactly one vector.
-    let rows = plane
-        .each_ref()
-        .map(|row| unsafe { _mm256_loadu_si256(row.as_ptr().cast()) });
+    let rows = plane.each_ref().map(|row| unsafe {
+        let v = _mm256_loadu_si256(row.as_ptr().cast());
+        _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v))
+    });
     let rows = line::<false>(transpose(line::<true>(transpose(rows))));
     let mut coeff = [0; 64];
     let mut nonzero = 0;
@@ -173,6 +154,7 @@ pub(super) fn transform(plane: [[i32; 8]; 8], q: &QuantVectors) -> ([i16; 64], u
     {
         // SAFETY: both tables hold one full vector, and dst holds 8 i16 lanes.
         unsafe {
+            let row = _mm256_cvtepi16_epi32(row);
             let mag = _mm256_srli_epi32::<3>(_mm256_abs_epi32(row));
             let half = _mm256_loadu_si256(half.as_ptr().cast());
             let recip = _mm256_loadu_si256(recip.as_ptr().cast());

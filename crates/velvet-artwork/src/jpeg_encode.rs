@@ -9,14 +9,18 @@ use tables::*;
 use image::RgbImage;
 
 pub(super) fn encode(img: &RgbImage, quality: u8) -> Option<Vec<u8>> {
-    encode_packed::<3>(img.as_raw(), img.dimensions(), quality)
+    encode_packed::<3, false>(img.as_raw(), img.dimensions(), quality)
 }
 
 pub(super) fn encode_rgba(img: &image::RgbaImage, quality: u8) -> Option<Vec<u8>> {
-    encode_packed::<4>(img.as_raw(), img.dimensions(), quality)
+    encode_packed::<4, false>(img.as_raw(), img.dimensions(), quality)
 }
 
-fn encode_packed<const C: usize>(
+pub(super) fn encode_subsampled(img: &RgbImage, quality: u8) -> Option<Vec<u8>> {
+    encode_packed::<3, true>(img.as_raw(), img.dimensions(), quality)
+}
+
+fn encode_packed<const C: usize, const SAMPLE: bool>(
     pixels: &[u8],
     (width, height): (u32, u32),
     quality: u8,
@@ -39,7 +43,23 @@ fn encode_packed<const C: usize>(
     let [w0, w1] = width.to_be_bytes();
     writer.segment(
         0xc0,
-        &[8, h0, h1, w0, w1, 3, 1, 0x11, 0, 2, 0x11, 1, 3, 0x11, 1],
+        &[
+            8,
+            h0,
+            h1,
+            w0,
+            w1,
+            3,
+            1,
+            if SAMPLE { 0x22 } else { 0x11 },
+            0,
+            2,
+            0x11,
+            1,
+            3,
+            0x11,
+            1,
+        ],
     );
     for (id, q) in quant.iter().enumerate() {
         let mut data = [0; 65];
@@ -60,11 +80,11 @@ fn encode_packed<const C: usize>(
     #[cfg(target_arch = "x86_64")]
     if std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 was detected above.
-        unsafe { x86::encode_blocks::<C>(pixels, size, &divisors, &mut writer) };
+        unsafe { x86::encode_blocks::<C, SAMPLE>(pixels, size, &divisors, &mut writer) };
         return Some(finish(writer));
     }
     // SAFETY: the portable specialization does not call AVX2 kernels.
-    unsafe { encode_blocks::<false, C>(pixels, size, &divisors, &mut writer) };
+    unsafe { encode_blocks::<false, C, SAMPLE>(pixels, size, &divisors, &mut writer) };
     Some(finish(writer))
 }
 
@@ -76,7 +96,7 @@ fn finish(mut writer: Writer) -> Vec<u8> {
 
 /// `AVX2 = true` requires this function to be called on an AVX2 CPU.
 #[inline(always)]
-unsafe fn encode_blocks<const AVX2: bool, const C: usize>(
+unsafe fn encode_blocks<const AVX2: bool, const C: usize, const SAMPLE: bool>(
     pixels: &[u8],
     (width, height): (usize, usize),
     divisors: &[[Divisor; 64]; 2],
@@ -86,27 +106,65 @@ unsafe fn encode_blocks<const AVX2: bool, const C: usize>(
     let vectors = AVX2.then(|| divisors.each_ref().map(x86::quant_vectors));
     let mut prev = [0i32; 3];
     let stride = width * C;
+    if SAMPLE {
+        for y in (0..height).step_by(16) {
+            let rows: [&[[u8; C]]; 16] = std::array::from_fn(|i| {
+                let off = (y + i).min(height - 1) * stride;
+                pixels[off..off + stride].as_chunks::<C>().0
+            });
+            for x in (0..width).step_by(16) {
+                let mut chroma = [[[0; 8]; 8]; 2];
+                for (by, rows) in rows.as_chunks::<8>().0.iter().enumerate() {
+                    for bx in 0..2 {
+                        // SAFETY: feature selection is inherited from the caller.
+                        let [y, u, v] = unsafe { load_planes::<AVX2, C>(rows, x + bx * 8, width) };
+                        #[cfg(target_arch = "x86_64")]
+                        if let Some(q) = &vectors {
+                            // SAFETY: vectors is only set in the AVX2 specialization.
+                            let (coeff, mask) = unsafe { x86::transform(y, &q[0]) };
+                            writer.block_masked(coeff, mask, &mut prev[0], true);
+                        } else {
+                            writer.block(transform(y, &divisors[0]), &mut prev[0], true);
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        writer.block(transform(y, &divisors[0]), &mut prev[0], true);
+                        for (src, dst) in [u, v].into_iter().zip(&mut chroma) {
+                            for (row, &[a, b]) in src.as_chunks::<2>().0.iter().enumerate() {
+                                for (col, (&[p, q], &[r, s])) in a
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .zip(b.as_chunks::<2>().0)
+                                    .enumerate()
+                                {
+                                    dst[by * 4 + row][bx * 4 + col] = (p + q + r + s + 2) >> 2;
+                                }
+                            }
+                        }
+                    }
+                }
+                for (plane, dc) in chroma.into_iter().zip(&mut prev[1..]) {
+                    #[cfg(target_arch = "x86_64")]
+                    if let Some(q) = &vectors {
+                        // SAFETY: vectors is only set in the AVX2 specialization.
+                        let (coeff, mask) = unsafe { x86::transform(plane, &q[1]) };
+                        writer.block_masked(coeff, mask, dc, false);
+                        continue;
+                    }
+                    writer.block(transform(plane, &divisors[1]), dc, false);
+                }
+            }
+        }
+        return;
+    }
     for y in (0..height).step_by(8) {
         let rows: [&[[u8; C]]; 8] = std::array::from_fn(|i| {
             let off = (y + i).min(height - 1) * stride;
             pixels[off..off + stride].as_chunks::<C>().0
         });
         for x in (0..width).step_by(8) {
-            let mut planes = [[[0i32; 8]; 8]; 3];
-            for (i, row) in rows.iter().enumerate() {
-                let pixels = if let Some(inside) = row.get(x..).and_then(|p| p.first_chunk::<8>()) {
-                    *inside
-                } else {
-                    std::array::from_fn(|j| row[(x + j).min(width - 1)])
-                };
-                #[cfg(target_arch = "x86_64")]
-                if AVX2 {
-                    // SAFETY: the caller guarantees AVX2 for this specialization.
-                    unsafe { x86::fill_row(pixels, &mut planes, i) };
-                    continue;
-                }
-                fill_row(pixels, &mut planes, i);
-            }
+            // SAFETY: feature selection is inherited from the caller.
+            let planes = unsafe { load_planes::<AVX2, C>(&rows, x, width) };
             for (i, (plane, dc)) in planes.into_iter().zip(&mut prev).enumerate() {
                 let idx = usize::from(i != 0);
                 #[cfg(target_arch = "x86_64")]
@@ -120,6 +178,30 @@ unsafe fn encode_blocks<const AVX2: bool, const C: usize>(
             }
         }
     }
+}
+
+#[inline(always)]
+unsafe fn load_planes<const AVX2: bool, const C: usize>(
+    rows: &[&[[u8; C]]; 8],
+    x: usize,
+    width: usize,
+) -> [[[i32; 8]; 8]; 3] {
+    let mut planes = [[[0; 8]; 8]; 3];
+    for (i, row) in rows.iter().enumerate() {
+        let pixels = if let Some(inside) = row.get(x..).and_then(|p| p.first_chunk::<8>()) {
+            *inside
+        } else {
+            std::array::from_fn(|j| row[(x + j).min(width - 1)])
+        };
+        #[cfg(target_arch = "x86_64")]
+        if AVX2 {
+            // SAFETY: the caller guarantees AVX2 for this specialization.
+            unsafe { x86::fill_row(pixels, &mut planes, i) };
+            continue;
+        }
+        fill_row(pixels, &mut planes, i);
+    }
+    planes
 }
 
 #[inline]

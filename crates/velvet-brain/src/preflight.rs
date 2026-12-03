@@ -45,7 +45,7 @@ use velvet_ranker::{
 };
 
 pub use model::{AudioCodec, ContainerFacts, CuesState, HdrFormat, SubCodec, VideoCodec};
-use model::{AudioTrack, Container, SparseBytes, Step, SubTrack};
+use model::{AudioTrack, Container, SparseBytes, Step, SubTrack, Window};
 pub(crate) use mkv::{cues, names_commentary};
 
 /// First window of every probe (live probes: 5 of 6 real files fit in one RTT).
@@ -104,6 +104,76 @@ struct RangeReply {
     /// The server honoured `Range` (206). A 200 reply is only a prefix.
     partial: bool,
     validator: Option<String>,
+}
+
+impl RangeReply {
+    fn consistent_with(&self, total: Option<u64>, validator: &mut Option<String>) -> bool {
+        if !self.partial || self.total != total {
+            return false;
+        }
+        match (&*validator, &self.validator) {
+            (Some(expected), actual) => actual.as_deref() == Some(expected.as_str()),
+            (None, Some(seen)) => {
+                *validator = Some(seen.clone());
+                true
+            }
+            (None, None) => true,
+        }
+    }
+}
+
+fn coalesce_windows(mut windows: Vec<Window>) -> Vec<Window> {
+    if windows.len() <= 1 {
+        return windows;
+    }
+    windows.sort_unstable_by_key(|&(offset, _)| offset);
+    let mut merged: Vec<Window> = Vec::with_capacity(windows.len());
+    for (offset, len) in windows {
+        if len == 0 {
+            continue;
+        }
+        let end = offset.saturating_add(len);
+        if let Some((prev_off, prev_len)) = merged.last_mut() {
+            let prev_end = prev_off.saturating_add(*prev_len);
+            if offset <= prev_end {
+                let combined = end.max(prev_end).saturating_sub(*prev_off);
+                if combined <= MAX_NEED {
+                    *prev_len = combined;
+                    continue;
+                }
+            }
+        }
+        merged.push((offset, len));
+    }
+    merged
+}
+
+/// Reserve the whole batch before issuing any HTTP requests. Count overlapping
+/// windows at their requested sizes, not at the smaller size of their union.
+struct RangeBatch {
+    ranges: Vec<Window>,
+    bytes_left: u64,
+    windows_left: usize,
+}
+
+impl RangeBatch {
+    fn new(sparse: &SparseBytes, windows: usize) -> Self {
+        Self {
+            ranges: Vec::new(),
+            bytes_left: MAX_BUFFERED.saturating_sub(sparse.buffered_bytes()),
+            windows_left: MAX_WINDOWS.saturating_sub(windows),
+        }
+    }
+
+    fn reserve(&mut self, offset: u64, len: u64) -> bool {
+        if self.windows_left == 0 || len > self.bytes_left {
+            return false;
+        }
+        self.ranges.push((offset, len));
+        self.windows_left -= 1;
+        self.bytes_left -= len;
+        true
+    }
 }
 
 impl Prober {
@@ -165,119 +235,138 @@ impl Prober {
         let head = self.fetch(url, headers, 0, HEAD_WINDOW, deadline).await?;
         let mut sparse = SparseBytes::new(head.total);
         let partial_ok = head.partial;
-        let validator = head.validator.clone();
+        let mut validator = head.validator;
         let total = head.total;
         sparse.insert(0, head.bytes);
         let mut windows = 1;
 
-        type Partial = fn(&SparseBytes) -> Option<ContainerFacts>;
-        let (parse, partial): (fn(&SparseBytes) -> Step, Partial) =
-            match sniff(sparse.available_from(0)) {
-                Container::Mkv => (mkv::parse_mkv, mkv::parse_mkv_partial),
-                Container::Mp4 => (mp4::parse_mp4, mp4::parse_mp4_partial),
-                other => {
-                    let facts = ContainerFacts {
-                        container: other,
-                        size_bytes: total,
-                        ..ContainerFacts::default()
-                    };
-                    return Ok(ProbeReport {
-                        facts,
-                        os_file_hash: None,
-                        windows,
-                        elapsed: started.elapsed(),
-                    });
-                }
-            };
-
-        // The OpenSubtitles tail runs beside the parser's hops.
-        let tail = match total {
-            Some(size) if partial_ok && size >= OS_HASH_MIN_SIZE => {
-                windows += 1;
-                let fetch = self.fetch(url, headers, size - HEAD_WINDOW, HEAD_WINDOW, deadline);
-                Some(fetch)
-            }
-            _ => None,
-        };
-        let parse_loop = async {
-            let mut windows = windows;
-            // When a budget ends the probe early, keep what was read: unread
-            // parts stay unknown (`tracks_complete` false, cues unknown).
-            let settle = |sparse: SparseBytes, windows: usize, why: &str| {
-                let mut facts = partial(&sparse).ok_or_else(|| anyhow!("{why}"))?;
-                facts.size_bytes = facts.size_bytes.or(total);
-                Ok((facts, sparse, windows))
-            };
-            loop {
-                match parse(&sparse) {
-                    Step::Done(mut facts) => {
-                        facts.size_bytes = facts.size_bytes.or(total);
-                        return Ok((facts, sparse, windows));
-                    }
-                    Step::Fail(reason) => bail!("container parse failed: {reason}"),
-                    Step::Need { offset, len } => {
-                        if !partial_ok {
-                            return settle(sparse, windows, "server ignores Range");
-                        }
-                        if windows >= MAX_WINDOWS {
-                            return settle(sparse, windows, "probe window budget exhausted");
-                        }
-                        let len = len.clamp(MIN_NEED, MAX_NEED);
-                        let len = match total {
-                            Some(size) if offset >= size => {
-                                bail!("parser asked past the end of the file")
-                            }
-                            Some(size) => len.min(size - offset),
-                            None => len,
-                        };
-                        if sparse.buffered_bytes().saturating_add(len) > MAX_BUFFERED {
-                            return settle(sparse, windows, "probe buffer budget exhausted");
-                        }
-                        let reply = match self.fetch(url, headers, offset, len, deadline).await {
-                            Ok(reply) => reply,
-                            Err(err) => return settle(sparse, windows, &format!("{err:#}")),
-                        };
-                        if reply.total != total
-                            || (validator.is_some() && reply.validator != validator)
-                        {
-                            bail!("stream changed between range requests");
-                        }
-                        sparse.insert(reply.offset, reply.bytes);
-                        windows += 1;
-                    }
-                }
-            }
-        };
-        let (facts, sparse, windows) = match tail {
-            None => parse_loop.await?,
-            Some(tail) => {
-                let (parsed, tail) = tokio::join!(parse_loop, tail);
-                let (facts, sparse, windows) = parsed?;
-                let os_file_hash = tail.ok().and_then(|reply| {
-                    let size = total?;
-                    let consistent = reply.total == total
-                        && reply.offset == size - HEAD_WINDOW
-                        && reply.bytes.len() as u64 == HEAD_WINDOW
-                        && (validator.is_none() || reply.validator == validator);
-                    consistent.then_some(())?;
-                    oshash::opensubtitles_hash(
-                        sparse.head(HEAD_WINDOW as usize)?,
-                        &reply.bytes,
-                        size,
-                    )
-                });
+        let container = sniff(sparse.available_from(0));
+        let partial = match container {
+            Container::Mkv => mkv::parse_mkv_partial,
+            Container::Mp4 => mp4::parse_mp4_partial,
+            other => {
+                let facts = ContainerFacts {
+                    container: other,
+                    size_bytes: total,
+                    ..ContainerFacts::default()
+                };
                 return Ok(ProbeReport {
                     facts,
-                    os_file_hash,
+                    os_file_hash: None,
                     windows,
                     elapsed: started.elapsed(),
                 });
             }
         };
-        let _ = sparse;
+
+        let mut tail = total
+            .filter(|&size| partial_ok && size >= OS_HASH_MIN_SIZE)
+            .map(|size| size - HEAD_WINDOW);
+        let mut saved_tail: Option<(u64, Vec<u8>)> = None;
+        let settle = |sparse: &SparseBytes, why: &str| {
+            partial(sparse).ok_or_else(|| anyhow!("{why}"))
+        };
+        let mut facts = loop {
+            let (step, tail_clear) = if container == Container::Mkv {
+                mkv::probe_step(&sparse, tail)
+            } else {
+                (mp4::parse_mp4(&sparse), true)
+            };
+            let (ready, needs) = match step {
+                Step::Done(facts) => (Some(facts), Vec::new()),
+                Step::Fail(reason) => bail!("container parse failed: {reason}"),
+                _ if !partial_ok => break settle(&sparse, "server ignores Range")?,
+                Step::Need { offset, len } => {
+                    // MKV has already sized its requests, including header-only reads.
+                    let len = if container == Container::Mp4 { len.max(MIN_NEED) } else { len };
+                    (None, vec![(offset, len)])
+                }
+                Step::NeedMany(needs) => (None, needs),
+            };
+            let mut clamped_needs = Vec::with_capacity(needs.len());
+            for (offset, len) in needs {
+                if total.is_some_and(|size| offset >= size) {
+                    bail!("parser asked past the end of the file");
+                }
+                let len = total.map_or(len, |size| len.min(size - offset)).min(MAX_NEED);
+                if len != 0 {
+                    clamped_needs.push((offset, len));
+                }
+            }
+            let merged_needs = coalesce_windows(clamped_needs);
+
+            let mut batch = RangeBatch::new(&sparse, windows);
+            // If the pending hash tail covers part of a required parser need,
+            // reserve it first so one window serves both parser and hash.
+            // Otherwise reserve required metadata first so the optional hash
+            // never crowds out Tracks/Info/Chapters.
+            let tail_candidate = tail.filter(|_| tail_clear);
+            let tail_helps_parser = tail_candidate.is_some_and(|at| {
+                merged_needs
+                    .iter()
+                    .any(|&(offset, len)| offset.saturating_add(len) > at)
+            });
+            let mut tail_at = if tail_helps_parser {
+                tail.take().filter(|&at| batch.reserve(at, HEAD_WINDOW))
+            } else {
+                None
+            };
+            for (offset, len) in merged_needs {
+                let len = tail_at.map_or(len, |end| len.min(end.saturating_sub(offset)));
+                if len != 0 && !batch.reserve(offset, len.min(MAX_NEED)) {
+                    break;
+                }
+            }
+            if tail_at.is_none() && tail_clear && (ready.is_some() || batch.windows_left >= 2) {
+                tail_at = tail.take().filter(|&at| batch.reserve(at, HEAD_WINDOW));
+            }
+            if batch.ranges.is_empty() {
+                break match ready {
+                    Some(facts) => facts,
+                    None => settle(&sparse, "probe range budget exhausted")?,
+                };
+            }
+            windows += batch.ranges.len();
+            let replies = self.fetch_batch(url, headers, &batch, deadline).await;
+            let mut fetch_error = None;
+            for ((offset, _), reply) in batch.ranges.into_iter().zip(replies) {
+                if Some(offset) == tail_at {
+                    // A short or stale hash read is optional, not parser evidence.
+                    if let Ok(reply) = reply
+                        && reply.consistent_with(total, &mut validator)
+                        && reply.bytes.len() as u64 == HEAD_WINDOW
+                    {
+                        saved_tail = Some((offset, reply.bytes.clone()));
+                        if ready.is_none() {
+                            sparse.insert(offset, reply.bytes);
+                        }
+                    }
+                } else {
+                    match reply {
+                        Ok(reply) if reply.consistent_with(total, &mut validator) => {
+                            sparse.insert(offset, reply.bytes);
+                        }
+                        Ok(_) => bail!("stream changed between range requests"),
+                        Err(err) => fetch_error = Some(err),
+                    }
+                }
+            }
+            if let Some(facts) = ready {
+                break facts;
+            }
+            if let Some(err) = fetch_error {
+                break settle(&sparse, &format!("{err:#}"))?;
+            }
+        };
+        let os_file_hash = saved_tail.and_then(|(offset, tail_bytes)| {
+            sparse.head(HEAD_WINDOW as usize).and_then(|head| {
+                oshash::opensubtitles_hash(head, &tail_bytes, offset + HEAD_WINDOW)
+            })
+        });
+        facts.size_bytes = facts.size_bytes.or(total);
         Ok(ProbeReport {
             facts,
-            os_file_hash: None,
+            os_file_hash,
             windows,
             elapsed: started.elapsed(),
         })
@@ -307,7 +396,7 @@ impl Prober {
             bail!("server ignores Range");
         }
         let total = head.total;
-        let validator = head.validator.clone();
+        let mut validator = head.validator;
         let mut sparse = SparseBytes::new(total);
         sparse.insert(0, head.bytes);
         if sniff(sparse.available_from(0)) != Container::Mkv {
@@ -315,7 +404,7 @@ impl Prober {
         }
         let mut windows = 1;
         loop {
-            match cues::read_cues(&sparse) {
+            let needs = match cues::read_cues(&sparse) {
                 cues::CueStep::Done(index) => {
                     return Ok(CueRead {
                         index,
@@ -326,32 +415,45 @@ impl Prober {
                     });
                 }
                 cues::CueStep::Fail(reason) => bail!("cues read failed: {reason}"),
-                cues::CueStep::Need { offset, len, exact } => {
-                    if windows >= MAX_WINDOWS {
-                        bail!("cues window budget exhausted");
-                    }
-                    // The Cues element is read exactly; only header windows are widened.
-                    let len = if exact { len.clamp(1, MAX_NEED) } else { len.clamp(MIN_NEED, MAX_NEED) };
-                    let len = match total {
-                        Some(size) if offset >= size => bail!("cues read past the end of the file"),
-                        Some(size) => len.min(size - offset),
-                        None => len,
-                    };
-                    if sparse.buffered_bytes().saturating_add(len) > MAX_BUFFERED {
-                        bail!("cues buffer budget exhausted");
-                    }
-                    let reply = self.fetch(url, headers, offset, len, deadline).await?;
-                    if !reply.partial
-                        || reply.total != total
-                        || (validator.is_some() && reply.validator != validator)
-                    {
-                        bail!("stream changed between range requests");
-                    }
-                    sparse.insert(reply.offset, reply.bytes);
-                    windows += 1;
+                cues::CueStep::Need { offset, len } => vec![(offset, len)],
+                cues::CueStep::NeedMany(needs) => needs,
+            };
+            let mut batch = RangeBatch::new(&sparse, windows);
+            for (offset, len) in needs {
+                let len = match total {
+                    Some(size) if offset >= size => bail!("cues read past the end of the file"),
+                    Some(size) => len.min(size - offset),
+                    None => len,
+                };
+                if !batch.reserve(offset, len.min(MAX_NEED)) {
+                    break;
                 }
             }
+            if batch.ranges.is_empty() {
+                bail!("cues range budget exhausted");
+            }
+            windows += batch.ranges.len();
+            for reply in self.fetch_batch(url, headers, &batch, deadline).await {
+                let reply = reply?;
+                if !reply.consistent_with(total, &mut validator) {
+                    bail!("stream changed between range requests");
+                }
+                sparse.insert(reply.offset, reply.bytes);
+            }
         }
+    }
+
+    async fn fetch_batch(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+        batch: &RangeBatch,
+        deadline: Instant,
+    ) -> Vec<Result<RangeReply>> {
+        futures::future::join_all(batch.ranges.iter().map(|&(offset, len)| {
+            self.fetch(url, headers, offset, len, deadline)
+        }))
+        .await
     }
 
     async fn fetch(

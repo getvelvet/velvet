@@ -102,16 +102,16 @@ const PROGRESS_COLS: &str = "media_id, kind, title, season, episode, position_se
 /// Bound for the `get_device` memo (cleared when full).
 const DEVICE_MEMO_CAPACITY: usize = 1024;
 
-/// Connection PRAGMAs: a bounded 8 MiB page cache (whole working set of a
-/// home library, without letting the cache grow unbounded), in-memory temp
-/// B-trees, a busy timeout so a concurrent writer never surfaces as an
-/// immediate SQLITE_BUSY, and foreign keys (work cascades; verified by
-/// `works::migrate`).
+/// High half of `user_version`: Velvet's migration epoch. Bump this when
+/// changing DDL or any migration fixup, including migrations in submodules.
+/// The low half stores the engine's schema cookie, so even out-of-band DDL
+/// with our stamp intact forces the compatibility pass.
+const SCHEMA_EPOCH: i64 = 0x5601;
+
+/// Connection tuning: a bounded 8 MiB page cache and in-memory temp B-trees.
 const PRAGMAS: &[&str] = &[
-    "PRAGMA busy_timeout = 5000",
     "PRAGMA cache_size = -8192",
     "PRAGMA temp_store = MEMORY",
-    "PRAGMA foreign_keys = ON",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -119,6 +119,10 @@ pub enum EnrolledRole {
     Remote,
     Tv(String),
 }
+
+/// Opaque stamp of a committed database view. Not an ordered or persisted ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommittedRevision((u32, u64));
 
 #[derive(Clone)]
 pub struct VelvetDb {
@@ -152,6 +156,8 @@ struct DbCache {
     tombstones: RwLock<HashMap<String, DateTime<Utc>>>,
     /// Legacy title key ↔ canonical work (Foundation 1), updated after COMMIT.
     works: RwLock<works::WorkIndex>,
+    /// Lazy, versioned view of the committed title and recall corpus.
+    search: works::search::SearchCache,
     /// Set while a COMMIT is in flight until its cache publish ran. Still set
     /// when the next holder takes the connection lock means the holder was
     /// cancelled mid-commit: the caches are reloaded from disk.
@@ -249,21 +255,23 @@ impl VelvetDb {
                 format!("failed to create database directory {}", parent.display())
             })?;
         }
-        let db = Builder::new_local(&path.to_string_lossy())
+        let filename = path.to_string_lossy();
+        let file_before = works::search::file_id(&filename);
+        let db = Builder::new_local(&filename)
             .build()
             .await
             .with_context(|| format!("failed to open Turso database {}", path.display()))?;
+        let file_id = file_before.filter(|&id| works::search::file_id(&filename) == Some(id));
         let conn = db
             .connect()
             .context("failed to connect to Turso database")?;
-        for pragma in PRAGMAS {
-            if let Err(err) = run_pragma(&conn, pragma).await {
-                tracing::warn!(pragma, error = %err, "database pragma rejected; continuing with the default");
-            }
-        }
+        configure_conn(&conn).await?;
         let this = Self {
             conn: Arc::new(Mutex::new(conn)),
-            cache: Arc::new(DbCache::default()),
+            cache: Arc::new(DbCache {
+                search: works::search::SearchCache::new(&filename, file_id),
+                ..DbCache::default()
+            }),
         };
         this.migrate().await?;
         this.load_caches().await?;
@@ -412,10 +420,26 @@ impl VelvetDb {
 
     async fn migrate(&self) -> Result<()> {
         let conn = self.lock_conn().await?;
-        // Commit schema creation and its compatibility fixups together. Fresh
-        // files otherwise commit every table and index in its own transaction.
+        let stamp = read_integer_pragma(&conn, "PRAGMA user_version").await?;
+        if stamp >> 16 == SCHEMA_EPOCH
+            && Some(stamp) == schema_stamp(&conn).await?
+            && migration_rows_present(&conn).await?
+            && !works::needs_entity_name_backfill(&conn).await?
+        {
+            return Ok(());
+        }
+        // Commit schema creation, compatibility fixups and the fingerprint
+        // together. A partial or rolled-back migration is never current.
         conn.execute("BEGIN IMMEDIATE", ()).await?;
-        if let Err(err) = Self::migrate_schema(&conn).await {
+        let result = async {
+            Self::migrate_schema(&conn).await?;
+            if let Some(stamp) = schema_stamp(&conn).await? {
+                conn.execute(format!("PRAGMA user_version = {stamp}"), ()).await?;
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(err) = result {
             let _ = conn.execute("ROLLBACK", ()).await;
             return Err(err);
         }
@@ -3197,6 +3221,44 @@ async fn kind_hint_for_title(
         }
     }
     None
+}
+
+async fn configure_conn(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    // Foreign keys are required on every open, including when the schema
+    // has already been stamped.
+    run_pragma(conn, "PRAGMA foreign_keys = ON").await?;
+    for pragma in PRAGMAS {
+        if let Err(err) = run_pragma(conn, pragma).await {
+            tracing::warn!(pragma, error = %err, "database pragma rejected; continuing with the default");
+        }
+    }
+    Ok(())
+}
+
+async fn read_integer_pragma(conn: &Connection, sql: &str) -> Result<i64> {
+    let mut rows = conn.query(sql, ()).await?;
+    let value = rows.next().await?.context("missing database PRAGMA value")?.get::<i64>(0)?;
+    while rows.next().await?.is_some() {}
+    Ok(value)
+}
+
+/// Data-only compatibility fixes must still run even when no DDL changed.
+async fn migration_rows_present(conn: &Connection) -> Result<bool> {
+    let row = conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM work_id_sequence WHERE singleton = 1)
+            AND EXISTS (SELECT 1 FROM search_revision WHERE id = 1)
+            AND EXISTS (SELECT 1 FROM brain_kv WHERE key = 'lens.cursor_key')
+            AND NOT EXISTS (SELECT 1 FROM brain_kv
+               WHERE key >= 'segments:v1:introdb:' AND key < 'segments:v1:introdb;')",
+    ).await?.query_row(()).await?;
+    Ok(row.get::<i64>(0)? != 0)
+}
+
+async fn schema_stamp(conn: &Connection) -> Result<Option<i64>> {
+    let cookie = read_integer_pragma(conn, "PRAGMA schema_version").await?;
+    // If the cookie does not fit, stay on the safe migration path.
+    Ok(u16::try_from(cookie).ok().map(|cookie| (SCHEMA_EPOCH << 16) | i64::from(cookie)))
 }
 
 /// Run a PRAGMA, draining any result row it returns.

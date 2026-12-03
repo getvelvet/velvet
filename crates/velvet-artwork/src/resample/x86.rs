@@ -1,6 +1,59 @@
 use std::arch::x86_64::*;
 
-use super::Tap;
+use super::{Tap, VERTICAL_SCALE};
+
+#[target_feature(enable = "avx2")]
+pub(super) fn vertical_fixed(dst: &mut [f32], src: &[u8], stride: usize, weights: &[i16]) {
+    let end = (weights.len() - 1) * stride + dst.len();
+    let src = &src[..end];
+    let wide = dst.len() & !15;
+    let mut pairs = [_mm256_setzero_si256(); 32];
+    if weights.len() > pairs.len() * 2 {
+        return super::vertical_fixed(dst, src, stride, weights);
+    }
+    for (i, w) in weights.chunks(2).enumerate() {
+        pairs[i] =
+            _mm256_set1_epi32(i32::from(w[0] as u16) | (i32::from(*w.get(1).unwrap_or(&0)) << 16));
+    }
+    let scale = _mm256_set1_ps(1.0 / VERTICAL_SCALE);
+    for (i, dst) in dst[..wide].as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let mut lo = _mm256_setzero_si256();
+        let mut hi = lo;
+        // SAFETY: the checked source range covers all tap rows and at least
+        // 16 channels at this offset. The two stores cover the output chunk.
+        unsafe {
+            let start = src.as_ptr().add(16 * i);
+            let (pair_groups, tail) = weights.as_chunks::<2>();
+            for (j, &w) in pairs[..pair_groups.len()].iter().enumerate() {
+                let a = _mm_loadu_si128(start.add(j * 2 * stride).cast());
+                let b = _mm_loadu_si128(start.add((j * 2 + 1) * stride).cast());
+                let dot = |p| _mm256_madd_epi16(_mm256_cvtepu8_epi16(p), w);
+                lo = _mm256_add_epi32(lo, dot(_mm_unpacklo_epi8(a, b)));
+                hi = _mm256_add_epi32(hi, dot(_mm_unpackhi_epi8(a, b)));
+            }
+            if !tail.is_empty() {
+                let a = _mm_loadu_si128(start.add(pair_groups.len() * 2 * stride).cast());
+                let w = _mm256_set1_epi32(i32::from(tail[0]));
+                lo = _mm256_add_epi32(lo, _mm256_mullo_epi32(_mm256_cvtepu8_epi32(a), w));
+                hi = _mm256_add_epi32(
+                    hi,
+                    _mm256_mullo_epi32(_mm256_cvtepu8_epi32(_mm_srli_si128::<8>(a)), w),
+                );
+            }
+            _mm256_storeu_ps(
+                dst.as_mut_ptr(),
+                _mm256_mul_ps(_mm256_cvtepi32_ps(lo), scale),
+            );
+            _mm256_storeu_ps(
+                dst.as_mut_ptr().add(8),
+                _mm256_mul_ps(_mm256_cvtepi32_ps(hi), scale),
+            );
+        }
+    }
+    if wide != dst.len() {
+        super::vertical_fixed(&mut dst[wide..], &src[wide..], stride, weights);
+    }
+}
 
 #[target_feature(enable = "avx2")]
 pub(super) fn vertical(dst: &mut [f32], src: &[u8], stride: usize, weights: &[f32]) {
@@ -135,6 +188,11 @@ fn kernels_match_portable() {
     super::vertical(&mut scalar[..87], &src, 101, &weights);
     // SAFETY: feature detected above.
     unsafe { vertical(&mut simd[..87], &src, 101, &weights) };
+    assert_eq!(scalar, simd);
+    let fixed = [-318, 3304, 12576, 2123, -1301];
+    super::vertical_fixed(&mut scalar[..87], &src, 101, &fixed);
+    // SAFETY: AVX2 was detected above.
+    unsafe { vertical_fixed(&mut simd[..87], &src, 101, &fixed) };
     assert_eq!(scalar, simd);
     let taps = [
         Tap {

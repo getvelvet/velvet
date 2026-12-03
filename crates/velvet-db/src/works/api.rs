@@ -11,9 +11,9 @@ use velvet_proto::{
     WorkTitle,
 };
 
-use super::text::{
-    self, TitleForm, prefix_successor, query_terms, strip_article, title_tokens, whole_title_token,
-};
+use super::text::{self, title_tokens};
+#[cfg(test)]
+use super::text::{TitleForm, prefix_successor, query_terms, strip_article, whole_title_token};
 use super::*;
 use crate::{canonical_history_key, read};
 
@@ -731,14 +731,9 @@ impl VelvetDb {
         Ok(out)
     }
 
-    /// Local multilingual title search over canonical titles and every
-    /// `work_titles` row: folded, case-insensitive, word-prefix, and CJK
-    /// substring matching. Ranking: exact title matches, then whole-title
-    /// prefixes (shorter title first), then word matches (shorter sort title
-    /// first); ties by sort title and id. Both tiers rank distinct works and
-    /// apply `LIMIT` inside SQL, so broad prefixes cost the same as narrow
-    /// ones and one work's many titles never crowd out another work.
-    pub async fn search_works(
+    // SQL reference for parity tests while the in-memory index evolves.
+    #[cfg(test)]
+    pub(super) async fn search_works_sql(
         &self,
         query: &str,
         domain: Option<WorkDomain>,
@@ -2105,10 +2100,12 @@ impl VelvetDb {
 
 /// Tier-A ranking key of a (title form, query form) pair: (not exact,
 /// matched length). An exact match is the shortest token its probe admits.
+#[cfg(test)]
 type TitleKey = (bool, i64);
 
 /// Best verified tier-A match of one work: key (not exact, length in
 /// chars), canonical-before-alternative flag, title, and title kind.
+#[cfg(test)]
 type TitleMatch = ((bool, usize), u8, String, Option<TitleKind>);
 
 /// A unit position in a work's own numbering: season (`None` for
@@ -2407,7 +2404,7 @@ fn normalized_sort_title(w: &WorkRecord) -> String {
 
 /// Does one normalized title carry every term as a word prefix (or CJK
 /// substring), or start with the compact query form?
-fn words_match(norm: &str, terms: &[String], compact: Option<&str>) -> bool {
+pub(super) fn words_match(norm: &str, terms: &[String], compact: Option<&str>) -> bool {
     let term_hits = |term: &str| {
         norm.split(' ').any(|word| {
             word.starts_with(term)
@@ -2441,6 +2438,7 @@ fn script_boundary(word: &str, i: usize) -> bool {
 
 /// `(work_id, sort_title)` of works whose tokens are prefixed by every
 /// term, shortest sort title first, limited in SQL.
+#[cfg(test)]
 async fn word_matches(
     conn: &Connection,
     terms: &[String],
@@ -2509,6 +2507,7 @@ async fn word_matches(
 /// On modest posting lists, intersect covering index scans without either
 /// correlated seeks or SQLite's ephemeral B-trees. Larger lists fall back
 /// to SQL without accumulating an unbounded set of IDs in Rust.
+#[cfg(test)]
 async fn intersect_word_postings(
     conn: &Connection,
     terms: &[String],
@@ -2527,6 +2526,7 @@ async fn intersect_word_postings(
     result
 }
 
+#[cfg(test)]
 async fn intersect_word_postings_inner(
     conn: &Connection,
     terms: &[String],

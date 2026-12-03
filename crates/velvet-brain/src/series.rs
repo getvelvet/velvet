@@ -1375,11 +1375,9 @@ async fn store_air_ledger(
                 &serde_json::to_string(&ledger)?,
             )
             .await?;
-        state
-            .air_ledgers
-            .write()
-            .unwrap()
-            .insert(tmdb_id, Arc::new(ledger));
+        state.update_air_ledgers(|entries| {
+            entries.insert(tmdb_id, Arc::new(ledger));
+        });
     }
     Ok(())
 }
@@ -1793,7 +1791,7 @@ mod tests {
             assert_eq!(card.up_next.as_ref().unwrap().episode, episode + 1);
             assert_eq!(card.progress.as_ref().unwrap().episode, Some(episode));
         }
-        state.air_ledgers.write().unwrap().clear();
+        state.update_air_ledgers(|entries| entries.clear());
         state.initialize().await.unwrap();
         assert!(state.air_ledger_covers(9, 1));
         let _ = std::fs::remove_dir_all(dir);
