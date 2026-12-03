@@ -187,6 +187,19 @@ class PlaybackSeriesQueueTest {
         assertEquals(7, suppressed.getJSONObject("next_episode").getInt("episode"))
         val restored = JSONObject(queue.toEngineJson(900.0, "2026-11-29"))
         assertEquals(75.0, restored.getDouble("credits_window_secs"), 0.001)
+        assertFalse(restored.getBoolean("buffering"))
+    }
+
+    @Test
+    fun bufferingFlagPreservesCreditsWindowForCountdownPause() {
+        val queue = PlaybackSeriesQueue(showContext(season = 1, episode = 6), 77001L)
+        queue.mergeSeries(sampleSeries())
+        val buffering = JSONObject(queue.toEngineJson(900.0, "2026-11-29", buffering = true))
+        assertEquals(75.0, buffering.getDouble("credits_window_secs"), 0.001)
+        assertTrue(buffering.getBoolean("buffering"))
+        assertTrue(buffering.getBoolean("active"))
+        assertTrue(queue.inCreditsWindow(823.5, 900.0, "2026-11-29", exitHysteresisSecs = 2.0))
+        assertFalse(queue.inCreditsWindow(822.5, 900.0, "2026-11-29", exitHysteresisSecs = 2.0))
     }
 
     @Test

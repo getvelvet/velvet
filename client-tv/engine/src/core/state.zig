@@ -597,6 +597,7 @@ pub const UP_NEXT_COUNTDOWN_SECS: f32 = POST_EPISODE_COUNTDOWN_SECS;
 pub const UP_NEXT_HEURISTIC_AUTO_SECS: f32 = 18.0;
 pub const OVERLAY_VISIBLE_EPS: f32 = 0.01;
 pub const UP_NEXT_OK_GUARD_SECS: f32 = 0.60;
+pub const UP_NEXT_EXIT_HYSTERESIS_SECS: f32 = 2.0;
 pub const SEG_END_GUARD_SECS: f32 = 1.0;
 pub const SEG_SKIP_EPS_SECS: f32 = 0.25;
 pub const SEG_MIN_REMAINING_SECS: f32 = 2.0;
@@ -2655,10 +2656,14 @@ pub const AppState = struct {
     pub fn inCreditsWindow(self: *const AppState) bool {
         if (!self.playback.active) return false;
         const q = if (self.playback_queue.payload) |*p| p else return false;
-        if (!q.active or q.next_episode == null) return false;
-        if (q.suppress_up_next or q.credits_window_secs <= 0.0 or self.playback.dur_secs < 120.0) return false;
+        if (!q.active or q.ended or q.next_episode == null) return false;
+        if (q.suppress_up_next or q.credits_window_secs <= 0.0) return false;
+        if (self.playback.dur_secs < 120.0) {
+            return q.buffering and self.up_next_tween.open;
+        }
         const remaining = self.playback.dur_secs - self.playback.pos_secs;
-        return remaining <= q.credits_window_secs;
+        const margin: f32 = if (self.up_next_tween.open) UP_NEXT_EXIT_HYSTERESIS_SECS else 0.0;
+        return remaining <= q.credits_window_secs + margin;
     }
 
     pub fn inUpNextAutoWindow(self: *const AppState) bool {
@@ -2666,8 +2671,12 @@ pub const AppState = struct {
         if (!self.inCreditsWindow()) return false;
         const q = if (self.playback_queue.payload) |*p| p else return false;
         if (q.credits_exact) return true;
+        if (self.playback.dur_secs < 120.0) {
+            return q.buffering and self.up_next_countdown_active;
+        }
         const remaining = self.playback.dur_secs - self.playback.pos_secs;
-        return remaining <= UP_NEXT_HEURISTIC_AUTO_SECS;
+        const margin: f32 = if (self.up_next_countdown_active) UP_NEXT_EXIT_HYSTERESIS_SECS else 0.0;
+        return remaining <= UP_NEXT_HEURISTIC_AUTO_SECS + margin;
     }
 
     fn resetUpNextCountdown(self: *AppState, clear_cancelled: bool) void {
@@ -2680,7 +2689,11 @@ pub const AppState = struct {
     }
 
     pub fn syncUpNextVisibility(self: *AppState, snap: bool) void {
-        const want = self.inCreditsWindow() and !self.up_next_dismissed and
+        const buffering = if (self.playback_queue.payload) |*q| q.buffering else false;
+        // Wait for playback to resume before popping Up Next open, but once visible keep the card
+        // and focus steady across rebuffer stalls so countdown progress pauses instead of resetting.
+        const allow_when_buffering = !buffering or self.up_next_tween.open;
+        const want = self.inCreditsWindow() and allow_when_buffering and !self.up_next_dismissed and
             !self.episode_tray.open and !self.playback_rail.open and !self.playback.skip_active and
             !self.source_picker.open and !self.pairing.open and !self.resume_prompt.open and !self.isOsdVisible();
         if (snap) {
@@ -2700,7 +2713,7 @@ pub const AppState = struct {
             !self.up_next_countdown_cancelled and !self.up_next_countdown_emitted and
             self.inUpNextAutoWindow();
         if (want_countdown) {
-            if (!self.up_next_countdown_active) {
+            if (!self.up_next_countdown_active and !buffering) {
                 self.up_next_countdown_active = true;
                 self.up_next_countdown_secs = UP_NEXT_COUNTDOWN_SECS;
             }
@@ -3335,8 +3348,15 @@ pub const AppState = struct {
             self.up_next_episode_season = next.current_season;
             self.up_next_episode_number = next.current_episode;
         } else if (!same_pid) {
-            // Same episode switched to a new source/stream: reset segment masks & undo state cleanly.
+            // Same episode switched to a new source/stream: reset segment masks and active Up Next
+            // presentation so the new stream never inherits the old stream's countdown or Credit Dark.
             self.resetSkipSegmentState(true);
+            self.up_next_tween.snap(false);
+            self.up_next_visible_secs = 0.0;
+            self.resetUpNextCountdown(false);
+            if (self.focus_zone == .playback_up_next) {
+                self.focus_zone = .playback_osd;
+            }
             self.up_next_playback_id_len = copyClipped(&self.up_next_playback_id_buf, next_pid);
         }
 
@@ -8617,7 +8637,8 @@ pub const AppState = struct {
                 }
             }
             self.syncUpNextVisibility(false);
-            if (self.up_next_countdown_active and !self.playback.paused and
+            const buffering = if (self.playback_queue.payload) |*q| q.buffering else false;
+            if (self.up_next_countdown_active and !self.playback.paused and !buffering and
                 self.up_next_tween.open and self.focus_zone == .playback_up_next and
                 !self.up_next_countdown_emitted)
             {

@@ -575,10 +575,11 @@ class PlaybackSeriesQueue(
         positionSecs: Double,
         durationSecs: Double,
         todayIso: String = LocalDate.now().toString(),
+        exitHysteresisSecs: Double = 0.0,
     ): Boolean {
         val window = creditsWindowSecs(durationSecs)
         if (window <= 0.0 || nextEpisode(todayIso) == null) return false
-        return (durationSecs - positionSecs) <= window
+        return (durationSecs - positionSecs) <= window + exitHysteresisSecs
     }
 
     fun shouldPreResolve(
@@ -673,6 +674,7 @@ class PlaybackSeriesQueue(
         todayIso: String = LocalDate.now().toString(),
         suppressCredits: Boolean = false,
         playbackId: String = "",
+        buffering: Boolean = false,
     ): String {
         val next = nextEpisode(todayIso)
         val seasonsArr = JSONArray()
@@ -737,8 +739,9 @@ class PlaybackSeriesQueue(
             .put("current_episode", currentEpisode)
             .put("episode_title", episodeTitle)
             .put("credits_window_secs", if (suppressCredits || externalSegments.suppressUpNext) 0.0 else creditsWindowSecs(durationSecs))
-            .put("credits_exact", !externalSegments.suppressUpNext && hasExactCreditsChapter(durationSecs))
+            .put("credits_exact", !suppressCredits && !externalSegments.suppressUpNext && hasExactCreditsChapter(durationSecs))
             .put("suppress_up_next", externalSegments.suppressUpNext)
+            .put("buffering", buffering)
             .put("ended", ended)
             .put("current_still_path", currentStillPath ?: JSONObject.NULL)
             .put("backdrop_path", backdropPath ?: JSONObject.NULL)

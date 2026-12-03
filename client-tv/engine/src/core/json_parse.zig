@@ -840,6 +840,7 @@ pub fn parsePlaybackQueuePayload(allocator: std.mem.Allocator, json_bytes: []con
         .credits_window_secs = if (getF64(root, "credits_window_secs")) |f| @max(0.0, @as(f32, @floatCast(f))) else 0.0,
         .credits_exact = getBool(root, "credits_exact"),
         .suppress_up_next = getBool(root, "suppress_up_next"),
+        .buffering = getBool(root, "buffering"),
         .ended = getBool(root, "ended"),
         .segments_settled = getBool(root, "segments_settled"),
         .seekable = getBoolOpt(root, "seekable") orelse true,

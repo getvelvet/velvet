@@ -50,6 +50,7 @@ class ShellSeamTest {
         val homes = CopyOnWriteArrayList<JSONObject>()
         @Volatile var playback: VelvetEngineView.PlaybackState? = null
         val playbackStates = CopyOnWriteArrayList<VelvetEngineView.PlaybackState>()
+        val playbackEvents = CopyOnWriteArrayList<String>()
         @Volatile var trailerStops = 0
         val subtitleSettings = CopyOnWriteArrayList<Triple<String, String, String>>()
         val navSounds = CopyOnWriteArrayList<String>()
@@ -91,6 +92,7 @@ class ShellSeamTest {
         }
 
         override fun setPlaybackQueueJson(json: String) {
+            playbackEvents += "queue"
             playbackQueues += JSONObject(json)
         }
 
@@ -99,6 +101,7 @@ class ShellSeamTest {
         }
 
         override fun setPlaybackState(state: VelvetEngineView.PlaybackState) {
+            playbackEvents += "state"
             playback = state
             playbackStates += state
         }
@@ -1781,6 +1784,31 @@ class ShellSeamTest {
         activity.onRemoteCommand(RemoteCommand.Control(PlaybackAction.SEEK, 65.0))
         assertEquals(65.0, engine.playback!!.posSecs.toDouble(), 0.01)
         assertEquals(false, engine.playback!!.paused)
+    }
+
+    @Test
+    fun syncPlaybackPushesStateBeforeQueueOnBufferingTransition() {
+        playEpisode()
+        await("video buffering") { playback.isBuffering }
+        await("initial queue loaded") {
+            engine.playbackQueues.any { it.optBoolean("active") && it.optBoolean("buffering") }
+        }
+        // Simulate transitioning from playing (lastPushedQueueBuffering=false) into STATE_BUFFERING
+        // through the real syncPlayback() path triggered by onPlaybackChanged().
+        MainActivity::class.java.getDeclaredField("lastPushedQueueBuffering")
+            .apply { isAccessible = true }.setBoolean(activity, false)
+        engine.playbackQueues.clear()
+        engine.playbackEvents.clear()
+
+        activity.onPlaybackChanged()
+        settle()
+
+        val pushed = engine.playbackQueues.lastOrNull()
+        assertNotNull("syncPlayback must push queue JSON when buffering toggles", pushed)
+        assertEquals(true, pushed!!.getBoolean("buffering"))
+        val queueIdx = engine.playbackEvents.indexOf("queue")
+        val stateIdx = engine.playbackEvents.indexOf("state")
+        assertTrue("setPlaybackState must precede setPlaybackQueueJson on buffering push", stateIdx in 0 until queueIdx)
     }
 
     @Test

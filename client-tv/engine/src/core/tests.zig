@@ -2535,6 +2535,183 @@ test "Up Next 8s auto-countdown: confidence-gated for exact MKV chapters vs heur
     try std.testing.expect(!app.up_next_countdown_active);
 }
 
+test "up next: buffering pauses countdown without hiding or resetting, and tolerates boundary jitter" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(SAMPLE_HOME_JSON);
+
+    const exact_playing =
+        \\{"active":true,"series_id":"series:77001","show_title":"Chainsaw Man","is_anime":true,
+        \\"current_season":1,"current_episode":6,"episode_title":"Kill Denji",
+        \\"credits_window_secs":90.0,"credits_exact":true,"buffering":false,"ended":false,
+        \\"seasons":[{"season_number":1,"name":"Season 1","episode_count":12}],
+        \\"loaded_season":1,"episodes":[{"season":1,"episode":6,"title":"Kill Denji"}],
+        \\"next_episode":{"season":1,"episode":7,"title":"The Taste of a Kiss","runtime_mins":24}}
+    ;
+    const exact_buffering =
+        \\{"active":true,"series_id":"series:77001","show_title":"Chainsaw Man","is_anime":true,
+        \\"current_season":1,"current_episode":6,"episode_title":"Kill Denji",
+        \\"credits_window_secs":90.0,"credits_exact":true,"buffering":true,"ended":false,
+        \\"seasons":[{"season_number":1,"name":"Season 1","episode_count":12}],
+        \\"loaded_season":1,"episodes":[{"season":1,"episode":6,"title":"Kill Denji"}],
+        \\"next_episode":{"season":1,"episode":7,"title":"The Taste of a Kiss","runtime_mins":24}}
+    ;
+
+    // 1. Buffering before Up Next opens delays initial presentation until playback resumes.
+    app.setPlaybackState(true, false, 1351.0, 1440.0, "Chainsaw Man", "1080p");
+    try app.setPlaybackQueueJson(exact_buffering);
+    app.onDpad(.back); // dismiss OSD
+    try std.testing.expect(!app.isUpNextVisible());
+    try std.testing.expect(!app.up_next_countdown_active);
+
+    // Resuming playback opens Up Next and arms the 8s countdown.
+    try app.setPlaybackQueueJson(exact_playing);
+    try std.testing.expect(app.isUpNextVisible());
+    try std.testing.expectEqual(types.FocusZone.playback_up_next, app.focus_zone);
+    try std.testing.expect(app.up_next_countdown_active);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), app.up_next_countdown_secs, 0.001);
+
+    // 2. Repeated play / rebuffer cycles pause progress without resetting, hiding, or flickering Credit Dark.
+    for (0..60) |_| app.update(0.05); // 3.0s elapsed -> 5.0s remaining; Credit Dark settled at 1.0
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), app.up_next_countdown_secs, 0.05);
+    try std.testing.expectEqual(@as(f32, 1.0), app.credit_dark.level);
+    const visible_before_stall = app.up_next_visible_secs;
+    try std.testing.expect(visible_before_stall > state.UP_NEXT_OK_GUARD_SECS);
+
+    // Stall #1 with retrograde timestamp jitter (< 2s before the credits boundary).
+    try app.setPlaybackQueueJson(exact_buffering);
+    app.setPlaybackState(true, false, 1349.0, 1440.0, "Chainsaw Man", "1080p");
+    for (0..100) |_| app.update(0.05); // 5.0s stalled
+    try std.testing.expect(app.isUpNextVisible());
+    try std.testing.expectEqual(types.FocusZone.playback_up_next, app.focus_zone);
+    try std.testing.expect(app.up_next_countdown_active);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), app.up_next_countdown_secs, 0.05);
+    try std.testing.expectEqual(@as(f32, 1.0), app.credit_dark.level);
+    try std.testing.expect(app.up_next_visible_secs >= visible_before_stall);
+    try std.testing.expect(!app.up_next_countdown_emitted);
+
+    // Brief 2.0s play burst -> 3.0s remaining.
+    try app.setPlaybackQueueJson(exact_playing);
+    app.setPlaybackState(true, false, 1353.0, 1440.0, "Chainsaw Man", "1080p");
+    for (0..40) |_| app.update(0.05);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), app.up_next_countdown_secs, 0.05);
+
+    // Stall #2 with transient duration=0 (C.TIME_UNSET during rebuffer) must still hold progress.
+    try app.setPlaybackQueueJson(exact_buffering);
+    app.setPlaybackState(true, false, 0.0, 0.0, "Chainsaw Man", "1080p");
+    for (0..60) |_| app.update(0.05); // 3.0s stalled
+    try std.testing.expect(app.isUpNextVisible());
+    try std.testing.expect(app.up_next_countdown_active);
+    try std.testing.expectApproxEqAbs(@as(f32, 3.0), app.up_next_countdown_secs, 0.05);
+
+    // Resume playback (state before queue, matching MainActivity.syncPlayback ordering) ->
+    // finishes the remaining 3.0s and emits play_next_episode once.
+    drainCmds(&app);
+    app.setPlaybackState(true, false, 1355.0, 1440.0, "Chainsaw Man", "1080p");
+    try app.setPlaybackQueueJson(exact_playing);
+    for (0..65) |_| app.update(0.05); // 3.25s elapsed -> expires
+    try std.testing.expect(!app.up_next_countdown_active);
+    try std.testing.expect(app.up_next_countdown_emitted);
+    try expectCmd(&app, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":1,\"episode\":7,\"mark_current_watched\":true");
+
+    // 3. Pressing OK during a buffering stall still triggers Play Next immediately.
+    const ep7_playing =
+        \\{"active":true,"series_id":"series:77001","show_title":"Chainsaw Man","is_anime":true,
+        \\"current_season":1,"current_episode":7,"episode_title":"The Taste of a Kiss",
+        \\"credits_window_secs":90.0,"credits_exact":true,"buffering":false,"ended":false,
+        \\"next_episode":{"season":1,"episode":8,"title":"Gunfire","runtime_mins":24}}
+    ;
+    const ep7_buffering =
+        \\{"active":true,"series_id":"series:77001","show_title":"Chainsaw Man","is_anime":true,
+        \\"current_season":1,"current_episode":7,"episode_title":"The Taste of a Kiss",
+        \\"credits_window_secs":90.0,"credits_exact":true,"buffering":true,"ended":false,
+        \\"next_episode":{"season":1,"episode":8,"title":"Gunfire","runtime_mins":24}}
+    ;
+    try app.setPlaybackQueueJson(ep7_playing);
+    app.setPlaybackState(true, false, 1360.0, 1440.0, "Chainsaw Man", "1080p");
+    app.onDpad(.back);
+    for (0..20) |_| app.update(0.05); // 1.0s visible (> OK guard)
+    try app.setPlaybackQueueJson(ep7_buffering);
+    drainCmds(&app);
+    app.onDpad(.select);
+    try expectCmd(&app, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":1,\"episode\":8,\"mark_current_watched\":true");
+
+    // 4. A real rewind well before the credits boundary (> 2s hysteresis) closes Up Next and resets countdown.
+    const ep8_playing =
+        \\{"active":true,"series_id":"series:77001","show_title":"Chainsaw Man","is_anime":true,
+        \\"playback_id":"pb-ep8-a","current_season":1,"current_episode":8,"episode_title":"Gunfire",
+        \\"credits_window_secs":90.0,"credits_exact":true,"buffering":false,"ended":false,
+        \\"next_episode":{"season":1,"episode":9,"title":"From Kyoto","runtime_mins":24}}
+    ;
+    const ep8_switch_buffering =
+        \\{"active":true,"series_id":"series:77001","show_title":"Chainsaw Man","is_anime":true,
+        \\"playback_id":"pb-ep8-b","current_season":1,"current_episode":8,"episode_title":"Gunfire",
+        \\"credits_window_secs":90.0,"credits_exact":true,"buffering":true,"ended":false,
+        \\"next_episode":{"season":1,"episode":9,"title":"From Kyoto","runtime_mins":24}}
+    ;
+    try app.setPlaybackQueueJson(ep8_playing);
+    app.setPlaybackState(true, false, 1360.0, 1440.0, "Chainsaw Man", "1080p");
+    app.onDpad(.back);
+    for (0..40) |_| app.update(0.05);
+    try std.testing.expect(app.up_next_countdown_active);
+    app.setPlaybackState(true, false, 1340.0, 1440.0, "Chainsaw Man", "1080p"); // 100s left > 90 + 2
+    try std.testing.expect(!app.up_next_tween.open);
+    try std.testing.expect(!app.up_next_countdown_active);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), app.up_next_countdown_secs, 0.001);
+
+    // 5. Same-episode source switch (!same_pid) with buffering=true must NOT carry over Up Next, countdown, or Credit Dark.
+    app.setPlaybackState(true, false, 1360.0, 1440.0, "Chainsaw Man", "1080p");
+    for (0..40) |_| app.update(0.05);
+    try std.testing.expect(app.isUpNextVisible());
+    try std.testing.expect(app.up_next_countdown_active);
+    try std.testing.expectEqual(@as(f32, 1.0), app.credit_dark.level);
+
+    try app.setPlaybackQueueJson(ep8_switch_buffering);
+    for (0..20) |_| app.update(0.05);
+    try std.testing.expect(!app.isUpNextVisible());
+    try std.testing.expect(!app.up_next_countdown_active);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), app.up_next_countdown_secs, 0.001);
+    try std.testing.expectEqual(@as(f32, 0.0), app.credit_dark.level);
+
+    // 6. Heuristic credits (credits_exact=false): waits for !buffering to arm at 18s and applies 2s exit hysteresis.
+    const ep9_playing =
+        \\{"active":true,"series_id":"series:77001","show_title":"Chainsaw Man","is_anime":true,
+        \\"current_season":1,"current_episode":9,"episode_title":"From Kyoto",
+        \\"credits_window_secs":75.0,"credits_exact":false,"buffering":false,"ended":false,
+        \\"next_episode":{"season":1,"episode":10,"title":"Bruised & Battered","runtime_mins":24}}
+    ;
+    const ep9_buffering =
+        \\{"active":true,"series_id":"series:77001","show_title":"Chainsaw Man","is_anime":true,
+        \\"current_season":1,"current_episode":9,"episode_title":"From Kyoto",
+        \\"credits_window_secs":75.0,"credits_exact":false,"buffering":true,"ended":false,
+        \\"next_episode":{"season":1,"episode":10,"title":"Bruised & Battered","runtime_mins":24}}
+    ;
+    try app.setPlaybackQueueJson(ep9_playing);
+    app.setPlaybackState(true, false, 1390.0, 1440.0, "Chainsaw Man", "1080p"); // 50s left (manual)
+    app.onDpad(.back);
+    try std.testing.expect(app.isUpNextVisible());
+    try std.testing.expect(!app.up_next_countdown_active);
+
+    // Entering final 18s while buffering keeps card open without arming countdown until unbuffered.
+    try app.setPlaybackQueueJson(ep9_buffering);
+    app.setPlaybackState(true, false, 1423.0, 1440.0, "Chainsaw Man", "1080p"); // 17s left
+    try std.testing.expect(app.isUpNextVisible());
+    try std.testing.expect(!app.up_next_countdown_active);
+
+    try app.setPlaybackQueueJson(ep9_playing);
+    try std.testing.expect(app.up_next_countdown_active);
+    for (0..40) |_| app.update(0.05); // 2.0s elapsed -> 6.0s left
+    // Retrograde jitter to 19.5s remaining (within 18 + 2s hysteresis) holds countdown; 21s resets to manual.
+    app.setPlaybackState(true, false, 1420.5, 1440.0, "Chainsaw Man", "1080p");
+    try std.testing.expect(app.up_next_countdown_active);
+    try std.testing.expectApproxEqAbs(@as(f32, 6.0), app.up_next_countdown_secs, 0.05);
+    app.setPlaybackState(true, false, 1419.0, 1440.0, "Chainsaw Man", "1080p"); // 21s left > 18 + 2
+    try std.testing.expect(app.isUpNextVisible());
+    try std.testing.expect(!app.up_next_countdown_active);
+    try std.testing.expectApproxEqAbs(@as(f32, 8.0), app.up_next_countdown_secs, 0.001);
+}
+
 test "source picker: unsolicited play_media fallback replaces stale title, target, and play_stream context" {
     const alloc = std.testing.allocator;
     var app = state.AppState.init(alloc);

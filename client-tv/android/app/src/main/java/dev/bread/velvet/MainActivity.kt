@@ -258,7 +258,7 @@ class MainActivity :
     private var playbackOverlayUpNext = false
     private var playbackOverlayPostEpisode = false
     private var lastPushedQueueDurationSecs = 0.0
-    private var lastPushedCreditsSuppressed = false
+    private var lastPushedQueueBuffering = false
     private var lastCreditsWindowEntered = false
 
     /** Per-playback id the phone remote echoes back with `skip_segment`, so stale taps miss. */
@@ -3594,6 +3594,7 @@ class MainActivity :
         playbackOverlayPostEpisode = false
         lastCreditsWindowEntered = false
         lastPushedQueueDurationSecs = 0.0
+        lastPushedQueueBuffering = false
         // The brain's lease id when it minted one, so now_playing names the exact source a phone can catch.
         playbackSessionId = session.brainPlaybackId?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
         if (!yielded.isYielded(playbackSessionId)) yielded.clear()
@@ -4303,15 +4304,16 @@ class MainActivity :
     private fun pushPlaybackQueueJson(
         queue: PlaybackSeriesQueue,
         durationSecs: Double = playback.snapshot().durationSecs,
-        suppressCredits: Boolean = !queue.ended && playback.isBuffering,
+        buffering: Boolean = !queue.ended && playback.isBuffering,
         syncPositionFirst: Boolean = true,
     ) {
         if (durationSecs >= 120.0) {
             lastPushedQueueDurationSecs = durationSecs
         }
-        // A stalled player is still trying to play. Suspend the credits window without
-        // turning on Zig's paused OSD or dropping the episode tray's queue.
-        lastPushedCreditsSuppressed = suppressCredits
+        // A stalled player is still trying to play. Report buffering separately so Zig
+        // pauses an active credits countdown in place without hiding Up Next or resetting
+        // progress, and without turning on Zig's paused OSD or dropping the episode tray's queue.
+        lastPushedQueueBuffering = buffering
         if (syncPositionFirst) {
             val snap = playback.snapshot()
             if (snap.mode == VelvetPlaybackController.Mode.MEDIA && snap.session != null) {
@@ -4326,7 +4328,12 @@ class MainActivity :
             }
         }
         engine?.setPlaybackQueueJson(
-            queue.toEngineJson(durationSecs, todayProvider(), suppressCredits, playbackId = playbackSessionId),
+            queue.toEngineJson(
+                durationSecs,
+                todayProvider(),
+                playbackId = playbackSessionId,
+                buffering = buffering,
+            ),
         )
     }
 
@@ -5006,19 +5013,19 @@ class MainActivity :
 
         var creditsJustEntered = false
         var segmentPhaseChanged = false
-        var queuePushed = false
+        var shouldPushQueue = false
+        var queueBuffering = false
         val queue = playbackQueue
-        if (media && queue != null) {
-            val buffering = playback.isBuffering
+        if (media && queue != null && snapshot.session != null) {
+            queueBuffering = !queue.ended && playback.isBuffering
             val seekableChanged = snapshot.seekable != queue.seekable
             if (seekableChanged) queue.seekable = snapshot.seekable
             if (seekableChanged ||
-                buffering != lastPushedCreditsSuppressed ||
+                queueBuffering != lastPushedQueueBuffering ||
                 (snapshot.durationSecs >= 120.0 && abs(snapshot.durationSecs - lastPushedQueueDurationSecs) > 2.0)
             ) {
                 maybeSubmitEpisodeTimeline(queue, snapshot.durationSecs, playbackQueueGeneration)
-                pushPlaybackQueueJson(queue, snapshot.durationSecs, suppressCredits = buffering, syncPositionFirst = false)
-                queuePushed = true
+                shouldPushQueue = true
             }
             // Crossing into or out of a segment (or replacing its markers) must reach the engine even with OSD hidden.
             val segmentPhase = queue.segmentPhase(snapshot.positionSecs, snapshot.durationSecs)
@@ -5029,7 +5036,12 @@ class MainActivity :
                 segmentPhaseChanged = true
             }
             val today = todayProvider()
-            val inCredits = queue.inCreditsWindow(snapshot.positionSecs, snapshot.durationSecs, today)
+            val inCredits = queue.inCreditsWindow(
+                snapshot.positionSecs,
+                snapshot.durationSecs,
+                today,
+                exitHysteresisSecs = if (lastCreditsWindowEntered) 2.0 else 0.0,
+            )
             if (inCredits && !lastCreditsWindowEntered) {
                 lastCreditsWindowEntered = true
                 creditsJustEntered = true
@@ -5043,7 +5055,9 @@ class MainActivity :
 
         // Avoid waking the dirty-mode GL overlay and crossing JNI 4x/sec while fullscreen video
         // plays with its OSD hidden; push immediately whenever metadata, credits boundary, or OSD visibility changes.
-        if (forcePosition || !media || osdVisible || creditsJustEntered || segmentPhaseChanged || queuePushed ||
+        // Push playback state BEFORE queue JSON so Zig always evaluates buffering/credits changes
+        // against the live playhead rather than a stale hidden-OSD position.
+        if (forcePosition || !media || osdVisible || creditsJustEntered || segmentPhaseChanged || shouldPushQueue ||
             mediaMetaKey != lastPushedMediaKey
         ) {
             lastPushedMediaKey = mediaMetaKey
@@ -5062,6 +5076,9 @@ class MainActivity :
                     VelvetPlaybackController.Mode.IDLE -> VelvetEngineView.PlaybackState(false, false, 0f, 0f, "", "")
                 },
             )
+        }
+        if (shouldPushQueue && queue != null) {
+            pushPlaybackQueueJson(queue, snapshot.durationSecs, buffering = queueBuffering, syncPositionFirst = false)
         }
         if (!media) {
             engineOsdVisible = false

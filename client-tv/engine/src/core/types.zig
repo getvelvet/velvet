@@ -2385,6 +2385,7 @@ pub const PlaybackQueuePayload = struct {
     credits_window_secs: f32 = 0.0,
     credits_exact: bool = false,
     suppress_up_next: bool = false,
+    buffering: bool = false,
     ended: bool = false,
     segments: [MAX_SKIP_SEGMENTS]SkipSegment = .{SkipSegment{}} ** MAX_SKIP_SEGMENTS,
     segment_count: u8 = 0,
