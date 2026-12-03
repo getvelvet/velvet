@@ -368,14 +368,9 @@ impl VelvetDb {
     /// Insert or replace the facts for `(info_hash, file_idx)`. A row with an older
     /// `probed_at` than the stored one is ignored.
     pub async fn upsert_release_facts(&self, row: &ReleaseFactsRow) -> Result<()> {
-        let params = facts_params(row)?;
         let conn = self.conn.lock().await;
         heal_abandoned_tx(&conn).await?;
-        let mut stmt = conn.prepare_cached(UPSERT_FACTS_SQL.as_str()).await?;
-        stmt.execute(params)
-            .await
-            .context("failed to upsert release facts")?;
-        Ok(())
+        write_facts(&conn, row).await
     }
 
     /// Facts for every requested `(info_hash, file_idx)` that has them, keyed by the
@@ -685,6 +680,14 @@ impl VelvetDb {
 }
 
 /// Bound parameters for [`UPSERT_FACTS_SQL`], normalized and validated.
+pub(crate) async fn write_facts(conn: &Connection, row: &ReleaseFactsRow) -> Result<()> {
+    let mut stmt = conn.prepare_cached(UPSERT_FACTS_SQL.as_str()).await?;
+    stmt.execute(facts_params(row)?)
+        .await
+        .context("failed to upsert release facts")?;
+    Ok(())
+}
+
 fn facts_params(row: &ReleaseFactsRow) -> Result<Vec<Value>> {
     let info_hash = normalize_info_hash(&row.info_hash);
     if info_hash.is_empty() {

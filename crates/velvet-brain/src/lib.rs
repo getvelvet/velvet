@@ -17,6 +17,7 @@ pub mod http;
 mod identity;
 pub mod lenses;
 pub mod mdns;
+mod local;
 pub mod preflight;
 pub mod providers;
 pub mod remote;
@@ -70,6 +71,7 @@ pub struct BrainState {
     provider_http: reqwest::Client,
     device_updates: tokio::sync::Mutex<()>,
     pub db: VelvetDb,
+    pub(crate) local: local::LocalMedia,
     air_ledgers: RwLock<HashMap<u64, Arc<series::AirLedger>>>,
     air_ledger_revision: AtomicU64,
     air_ledger_write: tokio::sync::Mutex<()>,
@@ -270,6 +272,7 @@ impl BrainState {
         secrets: SecretConfig,
         plugin_transport: Option<Arc<dyn velvet_plugins::HttpTransport>>,
     ) -> Result<Self> {
+        config.validate_local_libraries(None)?;
         std::fs::create_dir_all(&config.data_dir).with_context(|| {
             format!(
                 "failed to create data directory {}",
@@ -318,7 +321,7 @@ impl BrainState {
         };
         plugins.set_builtin_scrapers(config.builtin_scrapers);
         let durable = config::load_secrets(&config.secrets_path)?;
-        let initially_ready = !Self::secrets_need_setup_for_plugins(&durable, &plugins);
+        let initially_ready = config.has_local_libraries() || !Self::secrets_need_setup_for_plugins(&durable, &plugins);
         let was_completed = db.kv_get("setup_completed").await?.as_deref() == Some("1");
         let setup_completed = initially_ready || was_completed;
         if initially_ready && !was_completed {
@@ -364,6 +367,7 @@ impl BrainState {
             provider_http,
             device_updates: tokio::sync::Mutex::new(()),
             db,
+            local: local::LocalMedia::new()?,
             plugins,
             hub: RemoteHub::default(),
             http,
@@ -404,6 +408,21 @@ impl BrainState {
             subsync: Arc::new(subsync::SubSyncService::new()),
             watch,
         })
+    }
+
+    pub fn spawn_local_scanner(self: &Arc<Self>) {
+        if !self.config.has_local_libraries() {
+            return;
+        }
+        let state = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if let Err(err) = state.scan_local_libraries().await {
+                    tracing::warn!(error = %err, "local inventory refresh failed");
+                }
+                tokio::time::sleep(Duration::from_secs(300)).await;
+            }
+        });
     }
 
     /// Let preflight probe loopback/LAN stream URLs (local fixtures and tests).
@@ -539,7 +558,7 @@ impl BrainState {
                 tracing::warn!("could not check durable setup credentials");
                 return;
             };
-            if Self::secrets_need_setup_for_plugins(&durable, &self.plugins) {
+            if !self.config.has_local_libraries() && Self::secrets_need_setup_for_plugins(&durable, &self.plugins) {
                 return;
             }
             self.setup_tokens.revoke_all();
@@ -607,7 +626,8 @@ impl BrainState {
     }
 
     pub fn needs_setup(&self) -> bool {
-        Self::secrets_need_setup_for_plugins(&self.secrets.read().unwrap(), &self.plugins)
+        !self.config.has_local_libraries()
+            && Self::secrets_need_setup_for_plugins(&self.secrets.read().unwrap(), &self.plugins)
     }
 
     pub fn reload_secrets_from_disk(&self) -> Result<()> {
@@ -1567,8 +1587,13 @@ impl BrainState {
         // Only the ids are needed here: artwork materialization for the
         // hydrated item continues in the background instead of delaying scrapes.
         // Native `al:<id>` / `work:<id>` requests without TMDb never need TMDb hydration.
+        let has_scrapers = (self.plugins.builtin_scrapers_enabled()
+            && self.plugins.builtin_scraper_count() > 0)
+            || self.plugins.active_addon_count() > 0;
+        let scrape_enabled = has_scrapers && local::file_id(&request.media_id).is_none();
         let tmdb_for_hydrate = request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id));
-        if request.ids.imdb.as_deref().map(str::trim).unwrap_or("").is_empty()
+        if (scrape_enabled || !self.config.has_local_libraries())
+            && request.ids.imdb.as_deref().map(str::trim).unwrap_or("").is_empty()
             && (!is_native_anime || tmdb_for_hydrate.is_some())
         {
             let tmdb_hint = tmdb_for_hydrate;
@@ -1631,9 +1656,6 @@ impl BrainState {
             (None, Some(screen)) => DeviceProfile::for_screen(screen, screen_bitrate_mbps.unwrap_or(40)),
             (None, None) => DeviceProfile::generic("unknown"),
         };
-        let has_scrapers = (self.plugins.builtin_scrapers_enabled()
-            && self.plugins.builtin_scraper_count() > 0)
-            || self.plugins.active_addon_count() > 0;
         let is_native_work = native_work_id.is_some() || native_anilist_id.is_some();
         let (mut scrape_season, mut scrape_episode, mut remapped_from) = if is_native_work {
             if request.kind == MediaKind::Movie {
@@ -1646,7 +1668,7 @@ impl BrainState {
             }
         } else {
             match (request.season, request.episode) {
-                (Some(s), Some(e)) if request.kind != MediaKind::Movie && has_scrapers => {
+                (Some(s), Some(e)) if request.kind != MediaKind::Movie && scrape_enabled => {
                     let tmdb_id = request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id));
                     let mapped = episode_map::resolve_episode(
                         self,
@@ -1664,7 +1686,7 @@ impl BrainState {
         };
         // Anime ids and the work-relative episode come from native `work_id` /
         // `al:<id>` first, falling back to the request's TMDb coordinates.
-        let anime = if has_scrapers {
+        let anime = if scrape_enabled {
             scrape_target::anime_coordinates_native(
                 &self.db,
                 native_work_id,
@@ -1723,7 +1745,7 @@ impl BrainState {
         let mut crosswalked = false;
         if is_native_work
             && request.kind != MediaKind::Movie
-            && has_scrapers
+            && scrape_enabled
             && let Some(xw) = self.crosswalk_scrape_coords(anime.work_id, scrape_episode).await
         {
             crosswalked = true;
@@ -1746,7 +1768,11 @@ impl BrainState {
             remapped_from,
             &anime,
         );
-        let scraped = self.plugins.scrape_all_target_numbered(&primary).await;
+        let scraped = if scrape_enabled {
+            self.plugins.scrape_all_target_numbered(&primary).await
+        } else {
+            Default::default()
+        };
         let mut candidates = scraped.candidates;
         let mut scrape_hints = scraped.hints;
         // Torrents only TMDb-numbered routes found (a `tmdb:` addon pair at
@@ -1783,7 +1809,7 @@ impl BrainState {
                 );
             }
         }
-        if candidates.is_empty()
+        if scrape_enabled && candidates.is_empty()
             && let (Some((orig_s, orig_e)), Some(retry)) = (remapped_from, retry)
         {
             tracing::debug!(
@@ -1825,6 +1851,10 @@ impl BrainState {
                 candidate.cached = true;
                 candidate.debrid_provider = Some(provider.clone());
             }
+        }
+        match self.local_candidates(&request).await {
+            Ok(local) => candidates.extend(local),
+            Err(error) => tracing::warn!(%error, "local inventory lookup failed during stream resolve"),
         }
         let candidates = if candidates.is_empty() {
             candidates
@@ -1944,7 +1974,7 @@ impl BrainState {
                 .collect();
             if mask.iter().any(|&keep| keep) {
                 let mut keep = mask.into_iter();
-                candidates.retain(|_| keep.next().unwrap_or(false));
+                candidates.retain(|c| keep.next().unwrap_or(false) || local::is_candidate(c));
                 exact_movie = !wanted.is_empty();
             }
         }
@@ -2006,7 +2036,9 @@ impl BrainState {
                 let episode = preflight::file_key(kind, None, request.season, request.episode);
                 // The episode key describes what plays for this request (an
                 // episode match beats a stale index), so it is read first.
-                if kind != MediaKind::Movie && c.file_idx.is_some() && episode != -1 {
+                if local::is_candidate(c) {
+                    vec![(hash, 0)]
+                } else if kind != MediaKind::Movie && c.file_idx.is_some() && episode != -1 {
                     vec![(hash.clone(), episode), (hash, primary)]
                 } else {
                     vec![(hash, primary)]
@@ -2038,6 +2070,22 @@ impl BrainState {
             (facts, outcomes)
         };
 
+        let mut local_subs = HashMap::new();
+        if kind == MediaKind::Anime {
+            for candidate in candidates.iter().filter(|c| local::is_candidate(c)) {
+                if let Some(id) = local::file_id(&candidate.id)
+                    && let Ok(sidecars) = self.db.local_sidecars(id).await
+                {
+                    let styled = sidecars.iter().filter(|s| !s.forced && s.lang.as_deref() == Some(&subtitle_lang))
+                        .map(|s| matches!(s.format.as_str(), "ass" | "ssa"))
+                        .max();
+                    if let Some(styled) = styled {
+                        local_subs.insert(candidate.id.as_str(), styled);
+                    }
+                }
+            }
+        }
+
         let title_tokens: HashSet<String> = release_tokens(&request.title).collect();
         let wanted_episodes: Vec<(u16, u16)> = [(request.season, request.episode), (scrape_season, scrape_episode)]
             .into_iter()
@@ -2050,7 +2098,9 @@ impl BrainState {
             .iter()
             .zip(&keys)
             .map(|(c, key)| {
+                let is_local = local::is_candidate(c);
                 let identity = match kind {
+                    _ if is_local => IdentityTier::Exact,
                     MediaKind::Movie if exact_movie => IdentityTier::Exact,
                     MediaKind::Movie => IdentityTier::Plausible,
                     _ => episode_identity(&c.raw_title, c.filename.as_deref(), &wanted_episodes, kind),
@@ -2067,7 +2117,12 @@ impl BrainState {
                 let fact = key.iter().find_map(|k| facts.get(k).map(|row| (k.1, row)));
                 let truth = fact.map(|(k, row)| {
                     let specific = k != -1 || kind == MediaKind::Movie;
-                    preflight::truth_from_facts(row, &langs, kind, specific)
+                    let mut truth = preflight::truth_from_facts(row, &langs, kind, specific);
+                    if let Some(&styled) = local_subs.get(c.id.as_str()) {
+                        truth.has_target_sub = true;
+                        truth.has_styled_sub |= styled;
+                    }
+                    truth
                 });
                 // The Print's bitrate: the container's own size over its own duration.
                 let measured_kbps = fact.and_then(|(_, row)| {
@@ -2089,7 +2144,7 @@ impl BrainState {
                 let canon_hash = c
                     .info_hash
                     .as_deref()
-                    .and_then(velvet_plugins::canonical_info_hash);
+                    .and_then(|h| local::local_uid(h).map(str::to_owned).or_else(|| velvet_plugins::canonical_info_hash(h)));
                 let hint = canon_hash.as_deref().and_then(|h| scrape_hints.get(h));
                 let curation = match hint.and_then(|h| h.curation.as_deref()) {
                     Some("best") => CurationTier::Best,
@@ -2104,11 +2159,12 @@ impl BrainState {
                         }
                 });
                 let size_trusted = c.size_bytes > 0
-                    && (hint.is_some_and(|h| h.size_is_file_for(c.file_idx))
+                    && (is_local || hint.is_some_and(|h| h.size_is_file_for(c.file_idx))
                         || kind == MediaKind::Movie
                         || (c.file_idx.is_some()
                             && episode_markers(c.filename.as_deref().unwrap_or(&c.raw_title)).len() <= 1));
                 CandidateSignals {
+                    is_local,
                     identity,
                     // Verified tracks outrank the release-name language guess.
                     lang_fit: if verified_tracks { 3 } else if foreign { 0 } else { 2 },
@@ -2147,6 +2203,14 @@ impl BrainState {
         peer: subsync::Peer,
     ) -> Result<SubtitleSearchResponse> {
         let started = Instant::now();
+        if let Some(uid) = request.info_hash.as_deref().and_then(local::local_uid) {
+            let tracks = self.local_subtitle_tracks(uid, &request.languages).await?;
+            if !tracks.is_empty() {
+                return Ok(SubtitleSearchResponse {
+                    subtitles: tracks, elapsed_ms: started.elapsed().as_millis() as u64,
+                });
+            }
+        }
         let mut imdb = request
             .imdb_id
             .as_deref()
@@ -2185,7 +2249,11 @@ impl BrainState {
             let Some(imdb_id) = imdb.as_deref() else {
                 return Ok(Vec::new());
             };
-            let hint = self.subtitle_hint(&request, peer).await;
+            let hint = if request.info_hash.as_deref().is_some_and(local::is_local_identity) {
+                subtitles::VideoHint::default()
+            } else {
+                self.subtitle_hint(&request, peer).await
+            };
             if let Some((season, episode)) = remapped {
                 let mut mapped_req = request.clone();
                 mapped_req.season = Some(season);

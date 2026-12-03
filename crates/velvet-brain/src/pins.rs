@@ -125,6 +125,20 @@ async fn upsert(
         return Err(bad_request("invalid pin metadata or inventory size"));
     }
     let (files, ignored_file_indices) = prepare_inventory(&req)?;
+    let local_uid = crate::local::local_uid(&req.spec.info_hash);
+    if (req.spec.provider_id == "local") != local_uid.is_some() {
+        return Err(bad_request("print pin provider and source identity disagree"));
+    }
+    if let Some(uid) = local_uid {
+        let source = state.local_source(None, Some(uid)).await.map_err(pin_error)?
+            .ok_or_else(exact_unavailable)?;
+        if source.file.work_id != Some(work)
+            || !matches!(files.as_slice(), [file] if file.file_idx == 0
+                && file.byte_length == source.file.revision.size_bytes as u64)
+        {
+            return Err(bad_request("local print inventory does not match this work"));
+        }
+    }
     let inventory = state
         .db
         .install_print_pin(work, req.expected, req.spec, files)
@@ -239,7 +253,8 @@ async fn resolve(
     Json(req): Json<PinResolveRequest>,
 ) -> axum::response::Response {
     let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
-    let response = match resolve_pin(&state, work, req, lan, peer_ip(connect.as_ref()).filter(|_| !crate::http::forwarded(&headers))).await {
+    let base = crate::http::local_media_origin(&state, &headers);
+    let response = match resolve_pin(&state, work, req, lan, peer_ip(connect.as_ref()).filter(|_| !crate::http::forwarded(&headers)), &base).await {
         Ok(response) => Json(response).into_response(),
         Err(error) => error.into_response(),
     };
@@ -252,6 +267,7 @@ async fn resolve_pin(
     req: PinResolveRequest,
     lan: bool,
     peer: Option<IpAddr>,
+    local_origin: &str,
 ) -> Result<PinResolveResponse, ApiError> {
     valid_work(work)?;
     let (hit, binding, confirm) = match req {
@@ -281,6 +297,9 @@ async fn resolve_pin(
             }
             let mut providers = state.plugins.debrid_provider_ids();
             providers.retain(|provider| state.plugins.supports_exact_resolve(provider));
+            if state.config.has_local_libraries() {
+                providers.push("local".into());
+            }
             let hit = state
                 .db
                 .bind_print_pin(
@@ -313,14 +332,28 @@ async fn resolve_pin(
     let credits_window = binding.is_none();
     let provider = &hit.pin.spec.provider_id;
     let origin = crate::debrid_play::RouteOrigin::from_peer(lan, peer);
-    let reservation = if !confirm
+    let reservation = if !confirm && provider != "local"
         && state.config.debrid_ip_policy(provider) == crate::config::DebridIpPolicy::SingleIp
     {
         Some(state.preflight.debrid_routes.reserve(provider, origin).map_err(upstream_error)?)
     } else {
         None
     };
-    let (primary, fallback_url, mut created_guards) = if confirm {
+    let (primary, fallback_url, mut created_guards) = if provider == "local" {
+        let uid = crate::local::local_uid(&hit.pin.spec.info_hash).ok_or_else(exact_unavailable)?;
+        let local = state.local_source(None, Some(uid)).await.map_err(pin_error)?
+            .filter(|source| source.file.work_id == Some(work) && hit.file.file_idx == 0
+                && source.file.revision.size_bytes as u64 == hit.file.byte_length)
+            .ok_or_else(exact_unavailable)?;
+        local.check().await.map_err(|status| api_error(status, "local print revision unavailable"))?;
+        let primary = (!confirm).then(|| ResolvedPinUrl {
+            direct_url: format!("{local_origin}{}", local.media_path(&state.local.tickets)),
+            provider_id: "local".into(),
+            headers: Vec::new(),
+            expires_at: Some(Utc::now() + crate::local::stream::TICKET_TTL),
+        });
+        (primary, None, Vec::new())
+    } else if confirm {
         (None, None, Vec::new())
     } else {
         if !state.plugins.supports_exact_resolve(provider)
@@ -402,6 +435,9 @@ fn normalize_identity(identity: FileIdentity) -> Result<FileIdentity, ApiError> 
 
 fn normalize_hash(hash: &str) -> Option<String> {
     let hash = hash.trim();
+    if let Some(uid) = crate::local::local_uid(hash) {
+        return Some(uid.into());
+    }
     if hash.len() == 40 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Some(hash.to_ascii_lowercase());
     }

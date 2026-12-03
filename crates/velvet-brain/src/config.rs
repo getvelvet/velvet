@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+pub use crate::local::{LocalLibraryConfig, LocalLibraryKind};
+use crate::local::validate_libraries;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
@@ -51,6 +54,7 @@ pub struct BrainConfig {
     /// read from config files: an internal seam for local test doubles.
     pub tmdb_api_base: Option<String>,
     pub debrid: HashMap<String, DebridProviderConfig>,
+    pub local_libraries: Vec<LocalLibraryConfig>,
 }
 
 impl Default for BrainConfig {
@@ -73,11 +77,40 @@ impl Default for BrainConfig {
             segments_online: true,
             tmdb_api_base: None,
             debrid: HashMap::new(),
+            local_libraries: Vec::new(),
         }
     }
 }
 
 impl BrainConfig {
+    pub(crate) fn has_local_libraries(&self) -> bool {
+        self.local_libraries.iter().any(|l| l.enabled)
+    }
+
+    pub(crate) fn validate_local_libraries(&self, config_dir: Option<&Path>) -> Result<()> {
+        if self.local_libraries.is_empty() {
+            return Ok(());
+        }
+        let paths = [Some(self.data_dir.as_path()), config_dir, Some(self.secrets_path.as_path())];
+        let mut protected = Vec::new();
+        for path in paths.into_iter().flatten() {
+            let absolute = std::path::absolute(if path.as_os_str().is_empty() { Path::new(".") } else { path })?;
+            let mut normalized = PathBuf::new();
+            for part in absolute.components() {
+                if part == Component::ParentDir {
+                    normalized.pop();
+                } else {
+                    normalized.push(part);
+                }
+            }
+            if let Ok(resolved) = std::fs::canonicalize(&normalized) {
+                protected.push(resolved);
+            }
+            protected.push(normalized);
+        }
+        validate_libraries(&self.local_libraries, &protected)
+    }
+
     pub(crate) fn debrid_ip_policy(&self, provider: &str) -> DebridIpPolicy {
         self.debrid.get(provider).map_or_else(
             || match provider {
@@ -178,6 +211,12 @@ pub(crate) fn load_brain(cli: &CliOptions) -> Result<BrainConfig> {
         brain.enable_web_remote = false;
     }
 
+    // Validate against both the named config directory and its resolved target.
+    let parent = |path: &Path| path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
+    brain.validate_local_libraries(Some(&parent(&config_path)))?;
+    if !brain.local_libraries.is_empty() && let Ok(real) = fs::canonicalize(&config_path) {
+        brain.validate_local_libraries(Some(&parent(&real)))?;
+    }
     Ok(brain)
 }
 
@@ -509,6 +548,8 @@ struct FileConfig {
     debrid: HashMap<String, DebridProviderConfig>,
     #[serde(default)]
     secrets: SecretsPathSection,
+    #[serde(default)]
+    local_libraries: Vec<LocalLibraryConfig>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -574,6 +615,7 @@ struct SecretsFile {
 
 fn apply_brain_file(config: &mut BrainConfig, file: FileConfig) -> Result<()> {
     config.debrid = file.debrid;
+    config.local_libraries = file.local_libraries;
     let b = file.brain;
     config.enable_mdns = b.enable_mdns;
     if let Some(v) = b.name {

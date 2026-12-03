@@ -58,7 +58,7 @@ use super::{
 };
 pub use graph::{ConnectionMembers, MAX_RECALL_HOPS, RecallHits, RecallVia, RecallWork};
 pub(crate) use graph::{needs_entity_name_backfill, tx_upsert_entity_name};
-use text::title_tokens;
+pub(crate) use text::title_tokens;
 pub(crate) use text::{normalize_title, sort_title_for};
 
 /// Reserved alias namespace for legacy title keys (bridge-owned).

@@ -1,0 +1,812 @@
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::fs::{self, File};
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use anyhow::Result;
+use velvet_db::VelvetDb;
+use velvet_db::local::{FileRevision, LocalFile, LocalFileUpdate, LocalLibrary, LocalSidecar};
+
+use super::{LocalLibraryConfig, fs_safe, matcher, probe};
+use crate::preflight::{ProbeReport, facts_row};
+
+type DirectoryRevision = (i64, i64, i64, i64, i64, i64);
+type DirectoryCache = HashMap<PathBuf, (DirectoryRevision, Vec<OsString>)>;
+#[derive(Default)]
+pub struct LibraryCache {
+    directories: DirectoryCache,
+    rejected: HashMap<PathBuf, FileRevision>,
+}
+
+pub type ScanCache = HashMap<String, LibraryCache>;
+
+struct Seen {
+    path: String,
+    revision: FileRevision,
+    os_hash: Option<String>,
+    report: Option<ProbeReport>,
+    sidecars: Vec<LocalSidecar>,
+}
+
+struct Walk<'a> {
+    library_id: &'a str,
+    previous: &'a HashMap<(String, String), LocalFile>,
+    fast: LibraryCache,
+    scanned: LibraryCache,
+    directories: HashSet<(i64, i64)>,
+    incomplete: HashSet<PathBuf>,
+    video_entries: bool,
+    seen: Vec<Seen>,
+}
+
+#[derive(Default)]
+struct Siblings {
+    sidecars: Vec<(PathBuf, FileRevision, String)>,
+    videos: Vec<Seen>,
+}
+
+fn directory_revision(meta: &fs::Metadata) -> DirectoryRevision {
+    let (dev, ino) = fs_safe::identity(meta);
+    (
+        dev,
+        ino,
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    )
+}
+
+fn skip_dir(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase()
+            .replace(['_', '-', '.'], " ")
+            .as_str(),
+        "extras"
+            | "trailers"
+            | "deleted scenes"
+            | "featurettes"
+            | "behind the scenes"
+            | "interviews"
+            | "shorts"
+            | "other"
+    )
+}
+
+fn suffix(path: &Path) -> String {
+    path.extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+}
+
+fn subtitle_format(format: &str) -> bool {
+    matches!(format, "srt" | "ass" | "ssa" | "vtt")
+}
+
+fn ignored_video(path: &Path, rev: FileRevision) -> bool {
+    if rev.size_bytes < fs_safe::MIN_VIDEO {
+        return true;
+    }
+    path.file_stem()
+        .and_then(OsStr::to_str)
+        .is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            name.ends_with("-trailer")
+                || name.contains("-trailer.")
+                || name.ends_with(".trailer")
+                || name.contains(".trailer.")
+                || (rev.size_bytes < 300_000_000
+                    && name
+                        .split(|c: char| !c.is_alphanumeric())
+                        .any(|part| part == "sample"))
+        })
+}
+
+fn make_sidecar(path: &Path, rev: FileRevision, format: String, flags: &str) -> LocalSidecar {
+    let mut sidecar = LocalSidecar {
+        rel_path: path.to_str().unwrap_or_default().into(),
+        format,
+        lang: None,
+        forced: false,
+        sdh: false,
+        is_default: false,
+        size_bytes: rev.size_bytes,
+        mtime_ns: rev.mtime_ns,
+    };
+    for flag in flags.split('.') {
+        match flag.to_ascii_lowercase().as_str() {
+            "forced" => sidecar.forced = true,
+            "sdh" | "hi" => sidecar.sdh = true,
+            "default" => sidecar.is_default = true,
+            lang if sidecar.lang.is_none() => {
+                sidecar.lang = crate::subtitles::normalize_lang_code(lang)
+            }
+            _ => {}
+        }
+    }
+    sidecar
+}
+
+impl Walk<'_> {
+    fn visit(&mut self, dir: &File, relative: &Path, depth: usize) -> io::Result<()> {
+        let before = directory_revision(&dir.metadata()?);
+        if depth > 128 || !self.directories.insert((before.0, before.1)) {
+            return Err(io::Error::other(
+                "library contains a cyclic or too-deep directory",
+            ));
+        }
+        let names = match self.fast.directories.remove(relative) {
+            Some((stamp, names)) if stamp == before => names,
+            _ => {
+                let mut names = Vec::new();
+                for entry in fs::read_dir(fs_safe::descriptor_path(dir))? {
+                    match entry {
+                        Ok(entry) => names.push(entry.file_name()),
+                        Err(error) => self.skip(relative, &error),
+                    }
+                }
+                names
+            }
+        };
+        let mut siblings = Siblings::default();
+        let mut complete = !self.incomplete.contains(relative);
+        for name in &names {
+            let path = relative.join(name);
+            if let Err(error) = self.visit_entry(dir, name, &path, depth, &mut siblings) {
+                self.skip(&path, &error);
+                complete = false;
+            }
+        }
+        let Siblings {
+            sidecars,
+            mut videos,
+        } = siblings;
+        // Longest stem wins ("Movie.Commentary.srt" belongs to
+        // "Movie.Commentary.mkv" if present, otherwise it can belong to Movie).
+        let stems: Vec<_> = videos
+            .iter()
+            .map(|v| {
+                Path::new(&v.path)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_owned()
+            })
+            .collect();
+        for (path, rev, format) in sidecars {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default();
+            let owner = stems
+                .iter()
+                .filter(|v| {
+                    stem.strip_prefix(v.as_str())
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                })
+                .max_by_key(|v| v.len());
+            if let Some(owner) = owner {
+                for (video, vstem) in videos
+                    .iter_mut()
+                    .zip(&stems)
+                    .filter(|(_, vstem)| *vstem == owner)
+                {
+                    video.sidecars.push(make_sidecar(
+                        &path,
+                        rev,
+                        format.clone(),
+                        &stem[vstem.len()..],
+                    ));
+                }
+            }
+        }
+        for video in &mut videos {
+            video
+                .sidecars
+                .sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        }
+        self.seen.extend(videos);
+        if directory_revision(&dir.metadata()?) != before {
+            self.skip(
+                relative,
+                &io::Error::other("directory changed during library scan"),
+            );
+        } else if complete {
+            self.scanned
+                .directories
+                .insert(relative.to_path_buf(), (before, names));
+        }
+        Ok(())
+    }
+
+    fn visit_entry(
+        &mut self,
+        dir: &File,
+        name: &OsStr,
+        path: &Path,
+        depth: usize,
+        siblings: &mut Siblings,
+    ) -> io::Result<()> {
+        let Some(name_str) = name.to_str() else {
+            return Ok(());
+        };
+        let pin = fs_safe::inspect(dir, name)?;
+        let meta = pin.metadata()?;
+        if meta.is_dir() && !skip_dir(name_str) {
+            let child = fs_safe::open_dir(dir, name)?;
+            if fs_safe::identity(&child.metadata()?) != fs_safe::identity(&meta) {
+                return Err(io::Error::other("directory changed during library scan"));
+            }
+            self.visit(&child, path, depth + 1)?;
+        } else if meta.is_file() {
+            let rev = fs_safe::revision(&meta);
+            let ext = suffix(path);
+            if subtitle_format(&ext) {
+                if (1..=fs_safe::MAX_SIDECAR).contains(&rev.size_bytes) {
+                    siblings.sidecars.push((path.to_path_buf(), rev, ext));
+                }
+            } else if matches!(
+                ext.as_str(),
+                "mkv"
+                    | "mp4"
+                    | "m4v"
+                    | "mov"
+                    | "avi"
+                    | "ts"
+                    | "m2ts"
+                    | "webm"
+                    | "mpg"
+                    | "mpeg"
+                    | "wmv"
+            ) && !ignored_video(path, rev)
+            {
+                self.video_entries = true;
+                if let Some(video) = self.probe_video(&pin, path, rev)? {
+                    siblings.videos.push(video);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn probe_video(
+        &mut self,
+        pin: &File,
+        path: &Path,
+        rev: FileRevision,
+    ) -> io::Result<Option<Seen>> {
+        let rel = path.to_str().expect("walk requires UTF-8").to_owned();
+        let old = self
+            .previous
+            .get(&(self.library_id.to_owned(), rel.clone()))
+            .filter(|f| f.revision == rev && f.probed_fp == probe_fingerprint(rev));
+        let (os_hash, report) = if let Some(old) = old {
+            (old.os_hash.clone(), None)
+        } else {
+            if self.fast.rejected.get(path) == Some(&rev) {
+                self.scanned.rejected.insert(path.to_path_buf(), rev);
+                return Ok(None);
+            }
+            let file = fs_safe::read_regular(pin)?;
+            let report = probe::probe(&file, rev.size_bytes as u64)?;
+            if fs_safe::revision(&file.metadata()?) != rev {
+                return Err(io::Error::other("file changed during library scan"));
+            }
+            let Some(report) = report else {
+                self.scanned.rejected.insert(path.to_path_buf(), rev);
+                return Ok(None);
+            };
+            (report.os_file_hash.clone(), Some(report))
+        };
+        Ok(Some(Seen {
+            path: rel,
+            revision: rev,
+            os_hash,
+            report,
+            sidecars: Vec::new(),
+        }))
+    }
+
+    fn skip(&mut self, path: &Path, error: &io::Error) {
+        tracing::warn!(library = %self.library_id, path = %path.display(), %error, "skipping local scan entry");
+        self.incomplete.insert(path.to_path_buf());
+    }
+}
+
+fn probe_fingerprint(revision: FileRevision) -> i64 {
+    use sha2::{Digest, Sha256};
+
+    let mut digest = Sha256::new();
+    digest.update(b"velvet local probe v1");
+    for field in [
+        revision.dev,
+        revision.ino,
+        revision.size_bytes,
+        revision.mtime_ns,
+    ] {
+        digest.update(field.to_le_bytes());
+    }
+    i64::from_le_bytes(digest.finalize()[..8].try_into().expect("sha256 prefix"))
+}
+
+struct RootStamp {
+    identity: (i64, i64),
+    sentinel: Option<String>,
+}
+
+struct RootScan {
+    library: LocalLibrary,
+    remounted: bool,
+    seen: Vec<Seen>,
+    incomplete: HashSet<PathBuf>,
+    cache: LibraryCache,
+}
+
+fn inspect_root(
+    cfg: &LocalLibraryConfig,
+    library: &LocalLibrary,
+    walk: &mut Walk<'_>,
+    roots: &HashSet<(i64, i64)>,
+    populated: bool,
+) -> io::Result<RootStamp> {
+    let (root, marker) = fs_safe::open_root(cfg)?;
+    let stamp = fs_safe::identity(&root.metadata()?);
+    if roots.contains(&stamp) {
+        return Err(io::Error::other("duplicate local library root inode"));
+    }
+    let saved_marker = library
+        .sentinel_stamp
+        .as_deref()
+        .filter(|saved| saved.rsplit_once(':').map(|(name, _)| name) == cfg.sentinel.as_deref());
+    let empty_to_content = saved_marker.is_some_and(|s| s.ends_with(':'))
+        && marker.as_deref().is_some_and(|m| !m.ends_with(':'))
+        && library.root.is_none_or(|old| old == stamp);
+    if saved_marker.is_some() && marker.as_deref() != saved_marker && !empty_to_content {
+        return Err(io::Error::other("library sentinel changed"));
+    }
+
+    walk.visit(&root, Path::new(""), 0)?;
+    if !walk.video_entries && walk.incomplete.is_empty() && (populated || cfg.removable) {
+        return Err(io::Error::new(
+            ErrorKind::NotFound,
+            "library mount is empty",
+        ));
+    }
+    if populated && library.root.is_some_and(|old| old != stamp) {
+        // An empty or as-yet-unrecorded marker only establishes presence.
+        // Confirm continuity by media at its known path in that case.
+        let marker_verified = saved_marker.is_some_and(|saved| !saved.ends_with(':'));
+        let known_file = (cfg.sentinel.is_some() || !cfg.removable)
+            && walk.seen.iter().any(|seen| {
+                walk.previous
+                    .get(&(cfg.id.clone(), seen.path.clone()))
+                    .is_some_and(|old| same_hash(old, seen))
+            });
+        if !marker_verified && !known_file {
+            return Err(io::Error::other(
+                "could not verify remounted library identity",
+            ));
+        }
+    }
+    fs_safe::verify_root(cfg, stamp, marker.as_deref())?;
+    Ok(RootStamp {
+        identity: stamp,
+        sentinel: marker,
+    })
+}
+
+fn scan_root(
+    cfg: &LocalLibraryConfig,
+    previous: &HashMap<(String, String), LocalFile>,
+    saved: Option<&LocalLibrary>,
+    fast: LibraryCache,
+    roots: &HashSet<(i64, i64)>,
+    populated: bool,
+) -> RootScan {
+    let started = Instant::now();
+    let root_path = cfg.path.to_str().expect("validated root").to_owned();
+    let saved = saved.filter(|l| Path::new(&l.root_path) == cfg.path);
+    let mut library = LocalLibrary {
+        library_id: cfg.id.clone(),
+        kind: cfg.kind.as_str().into(),
+        status: "disabled".into(),
+        root: saved.and_then(|l| l.root),
+        sentinel_stamp: saved.and_then(|l| l.sentinel_stamp.clone()),
+        root_path,
+        last_scan_at: saved.and_then(|l| l.last_scan_at.clone()),
+        scan_ms: saved.and_then(|l| l.scan_ms),
+    };
+    let mut walk = Walk {
+        library_id: &cfg.id,
+        previous,
+        fast,
+        scanned: LibraryCache::default(),
+        directories: HashSet::new(),
+        incomplete: HashSet::new(),
+        video_entries: false,
+        seen: Vec::new(),
+    };
+    let mut remounted = false;
+    if cfg.enabled {
+        match inspect_root(cfg, &library, &mut walk, roots, populated) {
+            Ok(stamp) => {
+                remounted = library.root.is_some_and(|old| old != stamp.identity);
+                library.root = Some(stamp.identity);
+                library.sentinel_stamp = stamp.sentinel;
+                library.status = "online".into();
+                library.last_scan_at = Some(chrono::Utc::now().to_rfc3339());
+            }
+            Err(error) => {
+                library.status = "offline".into();
+                walk.seen.clear();
+                walk.scanned = LibraryCache::default();
+                tracing::warn!(library = %cfg.id, %error, "local library scan could not be verified");
+            }
+        }
+        library.scan_ms = i64::try_from(started.elapsed().as_millis()).ok();
+    }
+    RootScan {
+        library,
+        remounted,
+        seen: walk.seen,
+        incomplete: walk.incomplete,
+        cache: walk.scanned,
+    }
+}
+
+pub async fn rescan(
+    db: &VelvetDb,
+    configs: Vec<LocalLibraryConfig>,
+    cache: ScanCache,
+    force: bool,
+) -> Result<ScanCache> {
+    if configs.is_empty() {
+        return Ok(ScanCache::new());
+    }
+    let previous: HashMap<_, _> = db
+        .local_inventory()
+        .await?
+        .into_iter()
+        .map(|f| ((f.library_id.clone(), f.rel_path.clone()), f))
+        .collect();
+    let saved: HashMap<_, _> = db
+        .local_libraries()
+        .await?
+        .into_iter()
+        .map(|l| (l.library_id.clone(), l))
+        .collect();
+    let (scans, previous) = tokio::task::spawn_blocking(move || {
+        let mut cache = cache;
+        let mut roots = HashSet::new();
+        let populated: HashSet<_> = previous.values().map(|f| f.library_id.as_str()).collect();
+        let scans: Vec<_> = configs
+            .into_iter()
+            .map(|cfg| {
+                let mut fast = cache.remove(&cfg.id).unwrap_or_default();
+                if force {
+                    fast.directories.clear();
+                }
+                let root = scan_root(
+                    &cfg,
+                    &previous,
+                    saved.get(&cfg.id),
+                    fast,
+                    &roots,
+                    populated.contains(cfg.id.as_str()),
+                );
+                if root.library.status == "online"
+                    && let Some(stamp) = root.library.root
+                {
+                    roots.insert(stamp);
+                }
+                (cfg, root)
+            })
+            .collect();
+        (scans, previous)
+    })
+    .await?;
+
+    let online: HashMap<_, _> = scans
+        .iter()
+        .filter(|(_, s)| s.library.status == "online")
+        .map(|(cfg, scan)| (cfg.id.as_str(), scan))
+        .collect();
+    let present: HashMap<_, _> = scans
+        .iter()
+        .flat_map(|(cfg, s)| s.seen.iter().map(|f| ((cfg.id.clone(), f.path.clone()), f)))
+        .collect();
+    let identity = |r: FileRevision| (r.dev, r.ino);
+    let keeps_path = |old: &LocalFile, seen: &Seen| {
+        identity(old.revision) == identity(seen.revision)
+            || (online[old.library_id.as_str()].remounted && same_hash(old, seen))
+    };
+    let checked = |file: &LocalFile| {
+        online.get(file.library_id.as_str()).is_some_and(|scan| {
+            !Path::new(&file.rel_path)
+                .ancestors()
+                .any(|path| scan.incomplete.contains(path))
+        })
+    };
+    let mut new_inodes = HashMap::new();
+    let mut new_hashes = HashMap::new();
+    for (path, seen) in &present {
+        if previous.get(path).is_some_and(|old| keeps_path(old, seen)) {
+            continue;
+        }
+        *new_inodes.entry(identity(seen.revision)).or_insert(0usize) += 1;
+        if let Some(hash) = seen.os_hash.as_deref() {
+            *new_hashes
+                .entry((hash, seen.revision.size_bytes))
+                .or_insert(0usize) += 1;
+        }
+    }
+    let mut inodes: HashMap<_, Vec<_>> = HashMap::new();
+    let mut hashes: HashMap<_, Vec<_>> = HashMap::new();
+    for (path, f) in &previous {
+        // A still-present copy or an offline volume's inventory cannot be
+        // consumed as a move. A missing row remains eligible when its root
+        // has been verified again.
+        if !checked(f) || present.get(path).is_some_and(|seen| keeps_path(f, seen)) {
+            continue;
+        }
+        inodes
+            .entry((f.revision.dev, f.revision.ino))
+            .or_default()
+            .push(f);
+        if let Some(hash) = f.os_hash.as_deref() {
+            hashes
+                .entry((hash, f.revision.size_bytes))
+                .or_default()
+                .push(f);
+        }
+    }
+    let mut claimed = HashSet::new();
+    let old_sidecars = db.local_sidecar_inventory().await?;
+    let mut updates = Vec::new();
+    for (cfg, scan) in &scans {
+        for seen in &scan.seen {
+            let path = (cfg.id.clone(), seen.path.clone());
+            let current = previous.get(&path);
+            let inode = identity(seen.revision);
+            let exact = current.filter(|f| keeps_path(f, seen));
+            let renamed = (new_inodes.get(&inode) == Some(&1))
+                .then(|| unique(&inodes, inode))
+                .flatten();
+            let copied = seen
+                .os_hash
+                .as_deref()
+                .and_then(|h| {
+                    let key = (h, seen.revision.size_bytes);
+                    (new_hashes.get(&key) == Some(&1))
+                        .then(|| unique(&hashes, key))
+                        .flatten()
+                })
+                .filter(|f| !new_inodes.contains_key(&identity(f.revision)));
+            let same_path_copy = current
+                .filter(|f| same_hash(f, seen) && !new_inodes.contains_key(&identity(f.revision)));
+            let old = exact
+                .or(renamed)
+                .or(same_path_copy)
+                .or(copied)
+                .filter(|f| claimed.insert(f.file_id.clone()));
+            let unchanged = old.is_some_and(|f| {
+                f.library_id == cfg.id
+                    && f.rel_path == seen.path
+                    && f.revision == seen.revision
+                    && f.missing_since.is_none()
+                    && f.match_state != 0
+                    && seen.report.is_none()
+                    && old_sidecars.get(&f.file_id).map_or(&[][..], Vec::as_slice) == seen.sidecars
+                    && (cfg.kind == super::LocalLibraryKind::Mixed
+                        || cfg.kind.media_kind() == f.media_kind)
+            });
+            if unchanged && !force {
+                continue;
+            }
+            let (file_id, uid) = match old {
+                Some(f) => (f.file_id.clone(), f.uid.clone()),
+                None => {
+                    let mut bytes = [0; 24];
+                    getrandom::fill(&mut bytes)
+                        .map_err(|err| anyhow::anyhow!("local media identity: {err}"))?;
+                    (
+                        hex::encode(&bytes[..16]),
+                        format!("loc:{}", hex::encode(&bytes[16..])),
+                    )
+                }
+            };
+            let parsed = matcher::parse(Path::new(&seen.path), cfg.kind);
+            let mut file = LocalFile {
+                file_id,
+                uid,
+                library_id: cfg.id.clone(),
+                rel_path: seen.path.clone(),
+                revision: seen.revision,
+                os_hash: seen.os_hash.clone(),
+                probed_fp: probe_fingerprint(seen.revision),
+                media_kind: parsed.kind.as_str().into(),
+                title: parsed.title.clone(),
+                year: parsed.year,
+                tmdb_id: None,
+                imdb_id: None,
+                work_id: None,
+                match_state: 0,
+                missing_since: None,
+            };
+            if let Some(old) = exact.filter(|old| {
+                scan.remounted
+                    && same_hash(old, seen)
+                    && old.match_state != 0
+                    && old.media_kind == parsed.kind.as_str()
+            }) {
+                file.tmdb_id = old.tmdb_id;
+                file.imdb_id.clone_from(&old.imdb_id);
+                file.work_id = old.work_id;
+                file.match_state = old.match_state;
+            } else {
+                matcher::match_file(db, &mut file, &parsed).await?;
+            }
+            let facts = seen
+                .report
+                .as_ref()
+                .map(|report| facts_row(&file.uid, 0, report));
+            updates.push(LocalFileUpdate {
+                file,
+                units: parsed.units,
+                sidecars: seen.sidecars.clone(),
+                facts,
+            });
+        }
+    }
+    let missing: Vec<_> = previous
+        .values()
+        .filter(|f| checked(f) && f.missing_since.is_none() && !claimed.contains(&f.file_id))
+        .map(|f| f.file_id.clone())
+        .collect();
+    let checks: Vec<_> = scans
+        .iter()
+        .filter_map(|(cfg, scan)| {
+            (scan.library.status == "online")
+                .then_some(scan.library.root)
+                .flatten()
+                .map(|root| (cfg.clone(), root, scan.library.clone()))
+        })
+        .collect();
+    let failed = tokio::task::spawn_blocking(move || {
+        checks
+            .into_iter()
+            .filter_map(|(cfg, root, mut library)| {
+                if fs_safe::verify_root(&cfg, root, library.sentinel_stamp.as_deref()).is_ok() {
+                    return None;
+                }
+                library.status = "offline".into();
+                Some(library)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await?;
+    if !failed.is_empty() {
+        // A move can span two roots. Keep the whole inventory snapshot intact
+        // when any contributing root vanished before this scan could commit.
+        db.apply_local_scan(&failed, &[], &[]).await?;
+        return Ok(ScanCache::new());
+    }
+    let mut libraries = Vec::new();
+    let mut cache = ScanCache::new();
+    for (cfg, scan) in scans {
+        cache.insert(cfg.id, scan.cache);
+        libraries.push(scan.library);
+    }
+    db.apply_local_scan(&libraries, &updates, &missing).await?;
+    Ok(cache)
+}
+
+fn unique<'a, K: std::hash::Hash + Eq>(
+    index: &HashMap<K, Vec<&'a LocalFile>>,
+    key: K,
+) -> Option<&'a LocalFile> {
+    match index.get(&key)?.as_slice() {
+        [one] => Some(one),
+        _ => None,
+    }
+}
+
+fn same_hash(old: &LocalFile, seen: &Seen) -> bool {
+    seen.os_hash.is_some()
+        && seen.os_hash == old.os_hash
+        && old.revision.size_bytes == seen.revision.size_bytes
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::local::tests::{config, state};
+    use crate::preflight::mp4;
+
+    #[tokio::test]
+    async fn vanished_entry_keeps_root_online_and_indexes_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(&dir);
+        fs::create_dir(&cfg.path).unwrap();
+        fs::write(cfg.path.join(".mounted"), "").unwrap();
+        let vanished = cfg.path.join("Vanished.mp4");
+        fs::write(&vanished, mp4::local_fixture()).unwrap();
+        let brain = state(&dir, cfg.clone(), false).await;
+        fs::remove_file(&vanished).unwrap();
+        fs::write(cfg.path.join("Sibling.mp4"), mp4::local_fixture()).unwrap();
+
+        // Model readdir returning the filename just before the file disappeared.
+        let mut cached = brain.local.scan.lock().await;
+        let stamp = directory_revision(&fs::metadata(&cfg.path).unwrap());
+        cached.get_mut(&cfg.id).unwrap().directories.insert(
+            PathBuf::new(),
+            (stamp, vec!["Vanished.mp4".into(), "Sibling.mp4".into()]),
+        );
+        drop(cached);
+        brain.scan_local_libraries().await.unwrap();
+
+        let library = brain.db.local_libraries().await.unwrap().pop().unwrap();
+        assert_eq!(library.status, "online");
+        let inventory = brain.db.local_inventory().await.unwrap();
+        assert!(
+            inventory
+                .iter()
+                .any(|f| f.rel_path == "Sibling.mp4" && f.missing_since.is_none())
+        );
+        assert!(
+            inventory
+                .iter()
+                .any(|f| f.rel_path == "Vanished.mp4" && f.missing_since.is_none())
+        );
+        brain.scan_local_libraries().await.unwrap();
+        assert!(
+            brain
+                .db
+                .local_inventory()
+                .await
+                .unwrap()
+                .iter()
+                .any(|f| f.rel_path == "Vanished.mp4" && f.missing_since.is_some())
+        );
+    }
+
+    #[tokio::test]
+    async fn negative_probe_cache_tracks_the_revision_of_a_corrupt_video() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(&dir);
+        fs::create_dir(&cfg.path).unwrap();
+        fs::write(cfg.path.join(".mounted"), "").unwrap();
+        let name = Path::new("Movie.mp4");
+        let file = cfg.path.join(name);
+        fs::File::create(&file)
+            .unwrap()
+            .set_len(fs_safe::MIN_VIDEO as u64)
+            .unwrap();
+        let brain = state(&dir, cfg.clone(), false).await;
+        assert!(brain.db.local_inventory().await.unwrap().is_empty());
+        assert!(
+            brain.local.scan.lock().await[&cfg.id]
+                .rejected
+                .contains_key(name)
+        );
+
+        brain.scan_local_libraries().await.unwrap();
+        assert!(
+            brain.local.scan.lock().await[&cfg.id]
+                .rejected
+                .contains_key(name)
+        );
+        fs::write(&file, mp4::local_fixture()).unwrap();
+        brain.scan_local_libraries().await.unwrap();
+        assert_eq!(brain.db.local_inventory().await.unwrap().len(), 1);
+        assert!(
+            !brain.local.scan.lock().await[&cfg.id]
+                .rejected
+                .contains_key(name)
+        );
+    }
+}

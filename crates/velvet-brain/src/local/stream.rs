@@ -1,0 +1,656 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{self, ErrorKind};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Result, anyhow};
+use axum::body::Body;
+use axum::extract::{Path as RoutePath, Query, RawQuery, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use ring::{digest, hmac};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use velvet_db::local::{FileRevision, LocalFile, LocalSidecar};
+use velvet_proto::ExternalSubtitle;
+
+use super::{LocalLibraryConfig, filename, fs_safe, probe, valid_id};
+use crate::BrainState;
+use crate::preflight::{ProbeReport, sniff};
+use crate::watch::proxy::{self, ByteRange, RelayCtx};
+
+pub(crate) const TICKET_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const PAYLOAD: usize = 8 + 4 * 8 + 32 + 16;
+const VIDEO_SCOPE: [u8; 32] = [0; 32];
+const CHUNK: u64 = 256 * 1024;
+
+/// A server-owned origin. Neither host paths nor an HTTP URL supplied by the
+/// client can create one. The root and file revisions travel with a session.
+pub(crate) struct LocalSource {
+    pub cfg: LocalLibraryConfig,
+    pub root: (i64, i64),
+    pub sentinel_stamp: Option<String>,
+    pub file: LocalFile,
+}
+
+impl LocalSource {
+    fn open(&self) -> Result<File, StatusCode> {
+        let root = fs_safe::verify_root(&self.cfg, self.root, self.sentinel_stamp.as_deref())
+            .map_err(|_| StatusCode::GONE)?;
+        let file = fs_safe::open_regular_anchored(&root, Path::new(&self.file.rel_path))
+            .map_err(|_| StatusCode::GONE)?;
+        if file.metadata().map(|m| fs_safe::revision(&m)).ok() != Some(self.file.revision) {
+            return Err(StatusCode::CONFLICT);
+        }
+        fs_safe::verify_root(&self.cfg, self.root, self.sentinel_stamp.as_deref())
+            .map_err(|_| StatusCode::GONE)?;
+        Ok(file)
+    }
+
+    pub async fn check(self: &Arc<Self>) -> Result<(), StatusCode> {
+        let source = self.clone();
+        tokio::task::spawn_blocking(move || source.open().map(drop))
+            .await
+            .unwrap_or(Err(StatusCode::GONE))
+    }
+
+    pub async fn probe(self: &Arc<Self>) -> Option<ProbeReport> {
+        let source = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let file = source.open().ok()?;
+            let report = probe::probe(&file, source.file.revision.size_bytes as u64).ok()??;
+            (fs_safe::revision(&file.metadata().ok()?) == source.file.revision).then_some(report)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    fn read_subtitle(&self, sidecar: &LocalSidecar) -> Result<(String, Vec<u8>), StatusCode> {
+        self.open()?;
+        let root = fs_safe::verify_root(&self.cfg, self.root, self.sentinel_stamp.as_deref())
+            .map_err(|_| StatusCode::GONE)?;
+        let file = fs_safe::open_regular_anchored(&root, Path::new(&sidecar.rel_path))
+            .map_err(|_| StatusCode::GONE)?;
+        let revision = file
+            .metadata()
+            .map(|m| fs_safe::revision(&m))
+            .map_err(|_| StatusCode::GONE)?;
+        if revision.size_bytes != sidecar.size_bytes
+            || revision.mtime_ns != sidecar.mtime_ns
+            || !(1..=fs_safe::MAX_SIDECAR).contains(&revision.size_bytes)
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        let bytes =
+            probe::read_at(&file, 0, revision.size_bytes as usize).map_err(|_| StatusCode::GONE)?;
+        if file.metadata().map(|m| fs_safe::revision(&m)).ok() != Some(revision) {
+            return Err(StatusCode::CONFLICT);
+        }
+        self.open()?;
+        let mime = crate::subtitles::mime_for_format(&sidecar.format);
+        let bytes = crate::subtitles::normalize_subtitle_bytes_for_format(&bytes, mime)
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        Ok((mime.into(), bytes))
+    }
+
+    pub fn media_path(&self, tickets: &Tickets) -> String {
+        format!(
+            "/api/v1/local/media/{}?t={}",
+            self.file.file_id,
+            tickets.mint(&self.file, VIDEO_SCOPE)
+        )
+    }
+}
+
+pub(crate) struct Tickets {
+    key: hmac::Key,
+    started: Instant,
+    // Restarting rotates the signing key, invalidating all outstanding grants.
+    revoked: Mutex<HashMap<[u8; 16], u64>>,
+    #[cfg(test)]
+    clock_offset_secs: std::sync::atomic::AtomicU64,
+}
+
+struct Grant {
+    expires_at: u64,
+    revision: FileRevision,
+    scope: [u8; 32],
+    nonce: [u8; 16],
+}
+
+impl Tickets {
+    pub fn new() -> Result<Self> {
+        let mut key = [0; 32];
+        getrandom::fill(&mut key).map_err(|err| anyhow!("local media ticket key: {err}"))?;
+        Ok(Self {
+            key: hmac::Key::new(hmac::HMAC_SHA256, &key),
+            started: Instant::now(),
+            revoked: Mutex::default(),
+            #[cfg(test)]
+            clock_offset_secs: Default::default(),
+        })
+    }
+
+    fn mint(&self, file: &LocalFile, scope: [u8; 32]) -> String {
+        let mut signed = Vec::with_capacity(PAYLOAD + 64);
+        signed.extend_from_slice(file.file_id.as_bytes());
+        signed.extend_from_slice(&(self.now() + TICKET_TTL.as_secs()).to_be_bytes());
+        let r = file.revision;
+        for value in [r.dev, r.ino, r.mtime_ns, r.size_bytes] {
+            signed.extend_from_slice(&value.to_be_bytes());
+        }
+        signed.extend_from_slice(&scope);
+        signed.extend_from_slice(uuid::Uuid::new_v4().as_bytes());
+        let tag = hmac::sign(&self.key, &signed);
+        signed.extend_from_slice(tag.as_ref());
+        hex::encode(&signed[32..])
+    }
+
+    fn verify(&self, id: &str, query: Option<&str>) -> Option<Grant> {
+        let grant = self.issued(id, query_token(query)?)?;
+        (grant.expires_at > self.now()
+            && !self
+                .revoked
+                .lock()
+                .expect("revoked local tickets")
+                .contains_key(&grant.nonce))
+        .then_some(grant)
+    }
+
+    fn revoke(&self, id: &str, token: &str) -> Option<()> {
+        let grant = self.issued(id, token)?;
+        let now = self.now();
+        let mut revoked = self.revoked.lock().expect("revoked local tickets");
+        revoked.retain(|_, expiry| *expiry > now);
+        if grant.expires_at > now {
+            revoked.insert(grant.nonce, grant.expires_at);
+        }
+        Some(())
+    }
+
+    fn issued(&self, id: &str, token: &str) -> Option<Grant> {
+        if !valid_id(id) || token.len() != (PAYLOAD + 32) * 2 {
+            return None;
+        }
+        let mut signed = [0; 32 + PAYLOAD + 32];
+        signed[..32].copy_from_slice(id.as_bytes());
+        hex::decode_to_slice(token, &mut signed[32..]).ok()?;
+        let (payload, tag) = signed.split_at(32 + PAYLOAD);
+        hmac::verify(&self.key, payload, tag).ok()?;
+        let expires_at = u64::from_be_bytes(payload[32..40].try_into().ok()?);
+        let read =
+            |at| i64::from_be_bytes(payload[at..at + 8].try_into().expect("fixed ticket layout"));
+        Some(Grant {
+            expires_at,
+            revision: FileRevision {
+                dev: read(40),
+                ino: read(48),
+                mtime_ns: read(56),
+                size_bytes: read(64),
+            },
+            scope: payload[72..104].try_into().ok()?,
+            nonce: payload[104..].try_into().ok()?,
+        })
+    }
+
+    fn now(&self) -> u64 {
+        let now = self.started.elapsed().as_secs();
+        #[cfg(test)]
+        let now = now
+            + self
+                .clock_offset_secs
+                .load(std::sync::atomic::Ordering::Relaxed);
+        now
+    }
+
+    #[cfg(test)]
+    pub(super) fn advance_clock(&self, duration: Duration) {
+        self.clock_offset_secs
+            .fetch_add(duration.as_secs(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+fn query_token(query: Option<&str>) -> Option<&str> {
+    let mut pairs = query?.split('&');
+    let token = pairs.next()?.strip_prefix("t=")?;
+    pairs.all(|pair| pair == "companion=auto").then_some(token)
+}
+
+fn sidecar_scope(idx: usize, sidecar: &LocalSidecar) -> [u8; 32] {
+    let mut hash = digest::Context::new(&digest::SHA256);
+    hash.update(b"velvet local subtitles");
+    hash.update(&(idx as u64).to_be_bytes());
+    hash.update(&sidecar.size_bytes.to_be_bytes());
+    hash.update(&sidecar.mtime_ns.to_be_bytes());
+    hash.update(sidecar.rel_path.as_bytes());
+    hash.finish().as_ref().try_into().expect("sha256 size")
+}
+
+pub(crate) fn subtitles_for(
+    tickets: &Tickets,
+    source: &LocalSource,
+    sidecars: &[LocalSidecar],
+    languages: &[String],
+) -> Vec<ExternalSubtitle> {
+    let langs = crate::subtitles::normalize_wanted_languages(languages);
+    let mut matches: Vec<_> = sidecars
+        .iter()
+        .enumerate()
+        .filter(|(_, sub)| sub.lang.as_ref().is_none_or(|lang| langs.contains(lang)))
+        .collect();
+    matches.sort_by_key(|(_, s)| (!s.is_default, s.forced, s.sdh));
+    matches
+        .into_iter()
+        .map(|(idx, sub)| {
+            let language = sub.lang.clone().unwrap_or_else(|| "und".into());
+            let language_name = if sub.lang.is_some() {
+                crate::subtitles::language_display_name(&language)
+            } else {
+                "Unknown language"
+            }
+            .to_owned();
+            let mut label = format!("{language_name} · Local");
+            if sub.forced {
+                label.push_str(" · Forced");
+            }
+            if sub.sdh {
+                label.push_str(" · SDH");
+            }
+            let id = &source.file.file_id;
+            let t = tickets.mint(&source.file, sidecar_scope(idx, sub));
+            ExternalSubtitle {
+                id: format!("local:{id}:{idx}"),
+                provider: "local".into(),
+                language,
+                language_name,
+                label,
+                format: sub.format.clone(),
+                mime_type: crate::subtitles::mime_for_format(&sub.format).into(),
+                url: format!("/api/v1/local/subs/{id}/{idx}?t={t}"),
+                hearing_impaired: sub.sdh,
+                forced: sub.forced,
+                hash_match: true,
+                sync_id: None,
+            }
+        })
+        .collect()
+}
+
+pub(crate) fn media_routes() -> Router<Arc<BrainState>> {
+    Router::new()
+        .route("/api/v1/local/media/{file_id}", get(media))
+        .route("/api/v1/local/subs/{file_id}/{idx}", get(subtitle))
+}
+
+pub(crate) fn control_routes() -> Router<Arc<BrainState>> {
+    Router::new()
+        .route("/api/v1/local/libraries", get(libraries))
+        .route("/api/v1/local/rescan", post(rescan))
+        .route("/api/v1/local/revoke", post(revoke))
+        .route("/api/v1/local/unmatched", get(unmatched))
+}
+
+async fn libraries(
+    State(state): State<Arc<BrainState>>,
+) -> Result<Json<Value>, crate::http::ApiError> {
+    let rows = state.db.local_libraries().await.map_err(db_error)?;
+    let items: Vec<_> = state.config.local_libraries.iter().map(|cfg| {
+        let row = rows.iter().find(|l| l.library_id == cfg.id && Path::new(&l.root_path) == cfg.path);
+        json!({
+            "id": cfg.id, "name": cfg.name, "kind": cfg.kind.as_str(), "enabled": cfg.enabled,
+            "removable": cfg.removable,
+            "status": if !cfg.enabled { "disabled" } else { row.map_or("pending", |r| r.status.as_str()) },
+            "last_scan_at": row.and_then(|r| r.last_scan_at.as_deref()), "scan_ms": row.and_then(|r| r.scan_ms),
+        })
+    }).collect();
+    Ok(Json(json!({ "libraries": items })))
+}
+
+async fn rescan(state: State<Arc<BrainState>>) -> Result<Json<Value>, crate::http::ApiError> {
+    state.request_local_rescan().await.map_err(db_error)?;
+    libraries(state).await
+}
+
+#[derive(Deserialize)]
+struct RevokeRequest {
+    file_id: String,
+    ticket: String,
+}
+
+async fn revoke(
+    State(state): State<Arc<BrainState>>,
+    Json(request): Json<RevokeRequest>,
+) -> StatusCode {
+    match state
+        .local
+        .tickets
+        .revoke(&request.file_id, &request.ticket)
+    {
+        Some(()) => StatusCode::NO_CONTENT,
+        None => StatusCode::NOT_FOUND,
+    }
+}
+
+#[derive(Deserialize)]
+struct UnmatchedQuery {
+    after: Option<String>,
+    limit: Option<u16>,
+}
+
+async fn unmatched(
+    State(state): State<Arc<BrainState>>,
+    Query(q): Query<UnmatchedQuery>,
+) -> Result<Json<Value>, crate::http::ApiError> {
+    let after = q.after.as_deref().unwrap_or_default();
+    if !after.is_empty() && !valid_id(after) {
+        return Err(crate::http::api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid cursor",
+        ));
+    }
+    let limit = usize::from(q.limit.unwrap_or(100).clamp(1, 200));
+    let files = state
+        .db
+        .local_unmatched(after, limit as i64 + 1)
+        .await
+        .map_err(db_error)?;
+    let next = (files.len() > limit).then(|| files[limit - 1].file_id.clone());
+    let mut items = Vec::new();
+    for file in files
+        .iter()
+        .take(limit)
+        .filter(|f| state.local_config(&f.library_id).is_some())
+    {
+        items.push(json!({
+            "media_id": format!("local:{}", file.file_id), "file_id": file.file_id, "uid": file.uid,
+            "library_id": file.library_id, "title": file.title, "year": file.year, "kind": file.media_kind,
+            "filename": filename(file), "size_bytes": file.revision.size_bytes,
+            "units": state.db.local_units(&file.file_id).await.map_err(db_error)?,
+        }));
+    }
+    Ok(Json(json!({ "items": items, "next": next })))
+}
+
+fn db_error(err: anyhow::Error) -> crate::http::ApiError {
+    tracing::warn!(error = %err, "local inventory operation failed");
+    crate::http::api_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "local inventory unavailable",
+    )
+}
+
+async fn media(
+    State(state): State<Arc<BrainState>>,
+    RoutePath(id): RoutePath<String>,
+    RawQuery(query): RawQuery,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let Some(grant) = state
+        .local
+        .tickets
+        .verify(&id, query.as_deref())
+        .filter(|g| g.scope == VIDEO_SCOPE)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let source = match granted_source(&state, &id, grant.revision).await {
+        Ok(source) => source,
+        Err(status) => return status.into_response(),
+    };
+    let range = match request_range(&headers) {
+        Ok(range) => range,
+        Err(_) => return proxy::unsatisfiable(Some(source.file.revision.size_bytes as u64)),
+    };
+    relay(source, range, method == Method::HEAD, None, |_| {}).await
+}
+
+pub(crate) fn request_range(headers: &HeaderMap) -> Result<ByteRange, proxy::Unsatisfiable> {
+    let mut headers = headers.get_all(header::RANGE).iter();
+    let Some(value) = headers.next() else {
+        return Ok(ByteRange::Full);
+    };
+    let value = value.to_str().map_err(|_| proxy::Unsatisfiable)?;
+    if headers.next().is_some() || value.trim().is_empty() {
+        return Err(proxy::Unsatisfiable);
+    }
+    proxy::parse_range(Some(value))
+}
+
+async fn granted_source(
+    state: &BrainState,
+    id: &str,
+    revision: FileRevision,
+) -> Result<Arc<LocalSource>, StatusCode> {
+    let source = state
+        .local_source(Some(id), None)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::GONE)?;
+    if revision != source.file.revision {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(source)
+}
+
+async fn subtitle(
+    State(state): State<Arc<BrainState>>,
+    RoutePath((id, idx)): RoutePath<(String, String)>,
+    RawQuery(query): RawQuery,
+) -> Response {
+    let Some(grant) = state
+        .local
+        .tickets
+        .verify(&id, query.as_deref())
+        .filter(|g| g.scope != VIDEO_SCOPE)
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(idx) = idx.parse::<usize>() else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let source = match granted_source(&state, &id, grant.revision).await {
+        Ok(source) => source,
+        Err(status) => return status.into_response(),
+    };
+    let Ok(sidecars) = state.db.local_sidecars(&id).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if sidecars
+        .get(idx)
+        .is_none_or(|s| sidecar_scope(idx, s) != grant.scope)
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let overlay = query
+        .as_deref()
+        .is_some_and(|q| q.split('&').any(|pair| pair == "companion=auto"));
+    match load_sidecar(source, sidecars, idx, overlay, false).await {
+        Ok((mime, bytes)) => ([(header::CONTENT_TYPE, mime)], bytes).into_response(),
+        Err(status) => status.into_response(),
+    }
+}
+
+pub(crate) async fn watch_subtitle(
+    state: &BrainState,
+    source: &Arc<LocalSource>,
+    selected: &ExternalSubtitle,
+) -> Option<Vec<u8>> {
+    // The Watch session capability already grants access. The internally
+    // minted ticket only pins the sidecar behind this ordinal across scans.
+    let (path, query) = selected.url.split_once('?')?;
+    let idx: usize = path.rsplit('/').next()?.parse().ok()?;
+    let grant = state
+        .local
+        .tickets
+        .issued(&source.file.file_id, query_token(Some(query))?)?;
+    let sidecars = state.db.local_sidecars(&source.file.file_id).await.ok()?;
+    if grant.revision != source.file.revision
+        || sidecar_scope(idx, sidecars.get(idx)?) != grant.scope
+    {
+        return None;
+    }
+    load_sidecar(source.clone(), sidecars, idx, true, true)
+        .await
+        .ok()
+        .map(|(_, bytes)| bytes)
+}
+
+async fn load_sidecar(
+    source: Arc<LocalSource>,
+    sidecars: Vec<LocalSidecar>,
+    idx: usize,
+    overlay: bool,
+    webvtt: bool,
+) -> Result<(String, Vec<u8>), StatusCode> {
+    tokio::task::spawn_blocking(move || {
+        let selected = sidecars.get(idx).ok_or(StatusCode::NOT_FOUND)?;
+        let (mut mime, mut bytes) = source.read_subtitle(selected)?;
+        if webvtt && mime != "text/vtt" {
+            let vtt = crate::watch::hls::to_webvtt(&bytes, &mime)
+                .ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+            bytes = vtt.into_bytes();
+            mime = "text/vtt".into();
+        }
+        if selected.forced || !overlay {
+            return Ok((mime, bytes));
+        }
+        // Explicit sibling flags establish that both tracks are from this file.
+        // Use the same overlap/dedup rules as the online Forced+Full overlay.
+        if let Some(forced) = sidecars
+            .iter()
+            .find(|s| s.forced && s.lang == selected.lang)
+            && let Ok((other_mime, other)) = source.read_subtitle(forced)
+            && let Some((out_mime, merged)) =
+                crate::subtitles::merge_local_sidecars(&mime, &bytes, &other_mime, &other)
+        {
+            return Ok((out_mime, merged));
+        }
+        Ok((mime, bytes))
+    })
+    .await
+    .unwrap_or(Err(StatusCode::GONE))
+}
+
+pub(crate) async fn relay(
+    source: Arc<LocalSource>,
+    range: ByteRange,
+    head: bool,
+    ctx: Option<RelayCtx<'_>>,
+    on_bytes: impl Fn(u64) + Send + Sync + 'static,
+) -> Response {
+    let revision = source.file.revision;
+    let size = revision.size_bytes as u64;
+    let (start, end) = match range {
+        ByteRange::Full => (0, size),
+        ByteRange::From(start) => (start, size),
+        ByteRange::Span(start, end) => (start, end.saturating_add(1).min(size)),
+        ByteRange::Suffix(n) => (size.saturating_sub(n), size),
+    };
+    if start >= end {
+        return proxy::unsatisfiable(Some(size));
+    }
+    let control = ctx.map(|ctx| (ctx.shutdown, ctx.session_cancel, ctx.lease_hold));
+    if control
+        .as_ref()
+        .is_some_and(|(shutdown, cancel, _)| *shutdown.borrow() || *cancel.borrow())
+    {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let opened = tokio::task::spawn_blocking(move || {
+        let file = source.open()?;
+        let head = probe::read_at(&file, 0, 384).map_err(|_| StatusCode::GONE)?;
+        if file.metadata().map(|m| fs_safe::revision(&m)).ok() != Some(revision) {
+            return Err(StatusCode::CONFLICT);
+        }
+        let mime = match sniff(&head) {
+            crate::preflight::model::Container::Mkv => "video/x-matroska",
+            crate::preflight::model::Container::Mp4 => "video/mp4",
+            crate::preflight::model::Container::Avi => "video/x-msvideo",
+            crate::preflight::model::Container::Ts => "video/mp2t",
+            _ => return Err(StatusCode::GONE),
+        };
+        Ok((file, mime))
+    })
+    .await;
+    let (file, mime) = match opened {
+        Ok(Ok(result)) => result,
+        Ok(Err(status)) => return status.into_response(),
+        Err(_) => return StatusCode::GONE.into_response(),
+    };
+    let body = if head {
+        Body::empty()
+    } else {
+        let chunks = futures::stream::unfold(
+            (Arc::new(file), start, on_bytes, control),
+            move |(file, at, on_bytes, mut control)| async move {
+                if at == end {
+                    return None;
+                }
+                let reader = file.clone();
+                let count = (end - at).min(CHUNK) as usize;
+                let read = tokio::task::spawn_blocking(move || {
+                    if fs_safe::revision(&reader.metadata()?) != revision {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "local file revision changed",
+                        ));
+                    }
+                    let bytes = probe::read_at(&reader, at, count)?;
+                    if fs_safe::revision(&reader.metadata()?) != revision {
+                        return Err(io::Error::new(
+                            ErrorKind::InvalidData,
+                            "local file revision changed",
+                        ));
+                    }
+                    Ok(bytes)
+                });
+                let result = if let Some((shutdown, cancel, _)) = &mut control {
+                    if *shutdown.borrow() || *cancel.borrow() {
+                        return None;
+                    }
+                    tokio::select! {
+                        _ = shutdown.changed() => return None,
+                        _ = cancel.changed() => return None,
+                        result = read => result,
+                    }
+                } else {
+                    read.await
+                };
+                let result = result.unwrap_or_else(|_| Err(io::Error::other("local read failed")));
+                let next = if let Ok(bytes) = &result {
+                    on_bytes(bytes.len() as u64);
+                    at + bytes.len() as u64
+                } else {
+                    end
+                };
+                Some((result, (file, next, on_bytes, control)))
+            },
+        );
+        Body::from_stream(chunks)
+    };
+    let mut response = Response::new(body);
+    let headers = response.headers_mut();
+    proxy::private_headers(headers);
+    headers.insert(header::CONTENT_TYPE, header::HeaderValue::from_static(mime));
+    headers.insert(
+        header::ACCEPT_RANGES,
+        header::HeaderValue::from_static("bytes"),
+    );
+    headers.insert(header::CONTENT_LENGTH, (end - start).into());
+    if range != ByteRange::Full {
+        headers.insert(
+            header::CONTENT_RANGE,
+            format!("bytes {start}-{}/{size}", end - 1)
+                .parse()
+                .expect("numeric range"),
+        );
+        *response.status_mut() = StatusCode::PARTIAL_CONTENT;
+    }
+    response
+}

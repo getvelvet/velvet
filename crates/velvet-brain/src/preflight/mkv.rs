@@ -116,7 +116,7 @@ pub fn parse_mkv(bytes: &SparseBytes) -> Step {
 
 /// Parse from the fetched windows and say whether the optional hash tail is clear
 /// of any Attachments we know about.
-pub(super) fn probe_step(bytes: &SparseBytes, tail_at: Option<u64>) -> (Step, bool) {
+pub(crate) fn probe_step(bytes: &SparseBytes, tail_at: Option<u64>) -> (Step, bool) {
     match analyze(bytes, tail_at) {
         Analysis::Fail(why) => (Step::Fail(why), false),
         Analysis::Early(offset, len) => (Step::Need { offset, len }, false),
@@ -129,6 +129,42 @@ pub(super) fn probe_step(bytes: &SparseBytes, tail_at: Option<u64>) -> (Step, bo
             (step, tail_clear)
         }
     }
+}
+
+/// Walk Segment element headers and jump over payloads. A local file can
+/// afford these small seeks even when neither its SeekHead nor its tail
+/// establishes whether a Cues element exists.
+pub(crate) fn scan_local_cues(
+    bytes: &SparseBytes,
+    size: u64,
+    mut read: impl FnMut(u64, usize) -> std::io::Result<Vec<u8>>,
+) -> std::io::Result<CuesState> {
+    let Ok((mut at, end)) = open_segment(bytes) else { return Ok(CuesState::Unknown) };
+    let end = end.unwrap_or(size).min(size);
+    for _ in 0..262_144 {
+        if at == end {
+            return Ok(CuesState::Absent);
+        }
+        let len = (end - at).min(12) as usize;
+        let header = match bytes.get(at, len) {
+            Some(present) => read_header(present),
+            None => read_header(&read(at, len)?),
+        };
+        let Hdr::Ok(h) = header else { break };
+        at += h.len as u64;
+        if h.id == ID_CUES && h.size.is_some_and(|n| n <= end - at) {
+            return Ok(CuesState::Present);
+        }
+        match h.size {
+            Some(len) if len <= end - at => {
+                at += len;
+            }
+            None if h.id == ID_CLUSTER => {},
+            // Unknown-size child elements have no safe jump target.
+            _ => break,
+        }
+    }
+    Ok(CuesState::Unknown)
 }
 
 /// Best-effort facts from the windows fetched so far, for when the driver's hop budget
@@ -1338,6 +1374,9 @@ fn text(b: &[u8]) -> Option<String> {
 // Tests
 // ---------------------------------------------------------------------------------------
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::local_fixture;
+
 #[cfg(test)]
 mod tests {
     use super::super::codec::tests::{X265_HDR10_HVCC, crafted_hevc_sps, hex, hvcc_with_sps};
@@ -1345,6 +1384,16 @@ mod tests {
     use super::*;
 
     // ----- EBML writer -----------------------------------------------------------------
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn local_fixture(cues: bool) -> Vec<u8> {
+        let mut children = vec![info(90_000.0), tracks(&[aac(1)]), el(ID_CLUSTER, &vec![0; 1 << 20])];
+        if cues {
+            children.push(master(ID_CUES, &[master(0xBB, &[uint_el(0xB3, 0)])]));
+        }
+        children.push(el(0xEC, &vec![0; 256 * 1024]));
+        [ebml_header("matroska"), master(ID_SEGMENT, &children)].concat()
+    }
 
     fn id_bytes(id: u32) -> Vec<u8> {
         let b = id.to_be_bytes();

@@ -101,6 +101,10 @@ async fn index() -> Json<serde_json::Value> {
         ),
         ("POST", "/api/v1/streams/resolve", "Find and rank streams"),
         ("POST", "/api/v1/streams/play", "Resolve a playable URL"),
+        ("GET", "/api/v1/local/libraries", "List host-configured local library status"),
+        ("POST", "/api/v1/local/rescan", "Rescan host-configured local libraries"),
+        ("POST", "/api/v1/local/revoke", "Revoke a local media or subtitle ticket"),
+        ("GET", "/api/v1/local/unmatched", "List unmatched playable local files"),
         ("GET", "/api/v1/trailer/{kind}/{tmdb_id}", "Trailer"),
         ("POST", "/api/v1/progress", "Update watch progress"),
         (
@@ -450,7 +454,8 @@ async fn diagnostics(
             })
             .collect::<Vec<_>>();
         (
-            BrainState::secrets_need_setup_for_plugins(&secrets, &state.plugins),
+            !state.config.has_local_libraries()
+                && BrainState::secrets_need_setup_for_plugins(&secrets, &state.plugins),
             inputs,
         )
     };

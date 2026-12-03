@@ -291,6 +291,11 @@ pub(crate) async fn probe_source(state: &BrainState, source: &SourceRecord) -> O
     if let Some(cached) = state.watch.probed(&source.source_id) {
         return Some(cached);
     }
+    if let Some(local) = source.local() {
+        let report = local.probe().await?;
+        let facts = SourceFacts::from_container(&report.facts, report.facts.video_sample_entry);
+        return Some(state.watch.remember_probe(&source.source_id, ProbedSource { facts, keyframes_ms: None }));
+    }
     let prober = state.preflight.prober();
     let report = tokio::time::timeout(PROBE_BUDGET, prober.probe(source.url(), source.headers()))
         .await

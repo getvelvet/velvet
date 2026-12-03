@@ -181,8 +181,7 @@ fn lease_state(playhead: &Playhead) -> WatchLeaseState {
 
 /// A source the brain resolved itself (never a client-supplied URL).
 pub(crate) struct ResolvedSource {
-    pub url: String,
-    pub headers: Vec<(String, String)>,
+    pub origin: crate::watch::SourceOrigin,
     pub filename: Option<String>,
     pub size_bytes: Option<u64>,
     pub info_hash: Option<String>,
@@ -206,10 +205,9 @@ pub(crate) async fn after_play(state: &Arc<BrainState>, principal: &Principal, p
     let playback_id = play.attempt_id.clone().unwrap_or_else(|| uuid::Uuid::new_v4().simple().to_string());
     let tv = speaking_tv(principal, play.claimed_device);
     if let Some(source) = play.source {
-        state.watch.remember_source(SourceRecord::new(
+        state.watch.remember_source(SourceRecord::from_origin(
             playback_id.clone(),
-            source.url,
-            source.headers,
+            source.origin,
             source.filename,
             source.size_bytes,
             source.info_hash,
@@ -562,6 +560,11 @@ pub(crate) async fn undo_catch(state: &Arc<BrainState>, session: &Arc<Session>) 
 /// Subtitles for a session's title: one search, with Cue-Clock leases against the
 /// session's own server-owned source when it is Matroska.
 pub(crate) async fn session_subtitles(state: &Arc<BrainState>, session: &Session) -> Vec<velvet_proto::ExternalSubtitle> {
+    if let Some(source) = session.source.local() {
+        let sidecars = state.db.local_sidecars(&source.file.file_id).await.unwrap_or_default();
+        let langs = [session.meta.preferred_subtitle_lang.clone().unwrap_or_else(|| "en".into()), "en".into()];
+        return crate::local::stream::subtitles_for(&state.local.tickets, source, &sidecars, &langs);
+    }
     let meta = &session.meta;
     let (imdb, tmdb) = state.imdb_and_tmdb_for_media(&meta.media_id).await;
     if imdb.is_none() && tmdb.is_none() {

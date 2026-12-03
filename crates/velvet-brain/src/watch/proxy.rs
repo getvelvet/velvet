@@ -213,6 +213,9 @@ pub async fn relay(
     content_type: &'static str,
     on_bytes: impl Fn(u64) + Send + Sync + 'static,
 ) -> Response {
+    if let Some(local) = source.local() {
+        return crate::local::stream::relay(local.clone(), range, head, Some(ctx), on_bytes).await;
+    }
     if let (Some(total), Some(start)) = (source.size_bytes, range.start())
         && start >= total
     {

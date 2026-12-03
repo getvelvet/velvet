@@ -72,13 +72,19 @@ const MAX_START_KEYS: usize = 128;
 const AHEAD_SEGMENTS: usize = 12;
 const REAP_EVERY: Duration = Duration::from_secs(5);
 
+/// The relay dispatches by the origin the Brain resolved.
+#[derive(Clone)]
+pub(crate) enum SourceOrigin {
+    Http { url: String, headers: Vec<(String, String)> },
+    Local(Arc<crate::local::stream::LocalSource>),
+}
+
 /// A source the brain resolved itself (debrid or a ticketed addon) for a TV play.
 #[derive(Clone)]
 pub struct SourceRecord {
     /// The `playback_id` of the play that resolved it.
     pub source_id: String,
-    url: String,
-    headers: Vec<(String, String)>,
+    origin: SourceOrigin,
     pub filename: Option<String>,
     pub size_bytes: Option<u64>,
     pub info_hash: Option<String>,
@@ -97,7 +103,7 @@ impl std::fmt::Debug for SourceRecord {
         f.debug_struct("SourceRecord")
             .field("source_id", &self.source_id)
             .field("url", &"<redacted>")
-            .field("headers", &self.headers.len())
+            .field("headers", &self.headers().len())
             .field("filename", &self.filename)
             .finish()
     }
@@ -115,10 +121,21 @@ impl SourceRecord {
         file_key: Option<i64>,
         media: (Option<String>, Option<u16>, Option<u16>),
     ) -> Self {
+        Self::from_origin(source_id, SourceOrigin::Http { url, headers }, filename, size_bytes, info_hash, file_key, media)
+    }
+
+    pub(crate) fn from_origin(
+        source_id: String,
+        origin: SourceOrigin,
+        filename: Option<String>,
+        size_bytes: Option<u64>,
+        info_hash: Option<String>,
+        file_key: Option<i64>,
+        media: (Option<String>, Option<u16>, Option<u16>),
+    ) -> Self {
         Self {
             source_id,
-            url,
-            headers,
+            origin,
             filename,
             size_bytes,
             info_hash,
@@ -134,11 +151,24 @@ impl SourceRecord {
     }
 
     pub(crate) fn url(&self) -> &str {
-        &self.url
+        match &self.origin {
+            SourceOrigin::Http { url, .. } => url,
+            SourceOrigin::Local(_) => "",
+        }
     }
 
     pub(crate) fn headers(&self) -> &[(String, String)] {
-        &self.headers
+        match &self.origin {
+            SourceOrigin::Http { headers, .. } => headers,
+            SourceOrigin::Local(_) => &[],
+        }
+    }
+
+    pub(crate) fn local(&self) -> Option<&Arc<crate::local::stream::LocalSource>> {
+        match &self.origin {
+            SourceOrigin::Local(source) => Some(source),
+            SourceOrigin::Http { .. } => None,
+        }
     }
 
     pub(crate) fn with_facts(mut self, facts: &lanes::SourceFacts) -> Self {
@@ -155,7 +185,7 @@ impl SourceRecord {
             return container;
         }
         // Unprobed handoffs keep their filename-based content type.
-        let name = self.filename.as_deref().unwrap_or(&self.url).to_ascii_lowercase();
+        let name = self.filename.as_deref().unwrap_or_else(|| self.url()).to_ascii_lowercase();
         let name = name.split('?').next().unwrap_or_default();
         if name.ends_with(".mp4") || name.ends_with(".m4v") || name.ends_with(".mov") {
             Container::Mp4
@@ -506,7 +536,7 @@ impl Session {
         let q = self.media_query_for(revision);
         let base = format!("/api/v1/watch/{}", self.sid);
         let (url, playlist) = match plan.lane {
-            Lane::Direct { via: lanes::DirectVia::Cdn } => (Some(self.source.url.clone()), None),
+            Lane::Direct { via: lanes::DirectVia::Cdn } if self.source.local().is_none() => (Some(self.source.url().to_owned()), None),
             Lane::Direct { .. } => (Some(format!("{base}/file{q}")), None),
             Lane::Remux { playlist, .. } => (
                 Some(format!("{base}/index.m3u8{q}")),
@@ -740,6 +770,9 @@ impl WatchService {
     /// Does `source`'s upstream pass the host checks (scheme, no userinfo, no loopback or
     /// private address, literal or resolved)? A source that fails is never offered.
     pub async fn upstream_allowed(&self, source: &SourceRecord) -> bool {
+        if let Some(local) = source.local() {
+            return local.check().await.is_ok();
+        }
         proxy::validate_upstream(source.url(), self.allows_private()).await.is_ok()
     }
 

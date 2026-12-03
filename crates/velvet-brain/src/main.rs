@@ -78,6 +78,7 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
     let listener = tokio::net::TcpListener::bind(&loaded.brain.bind_addr).await?;
     let state = Arc::new(BrainState::new(loaded.brain, loaded.secrets).await?);
     state.initialize().await?;
+    state.spawn_local_scanner();
     #[cfg(unix)]
     listen_for_reload(state.clone());
     // Background, throttled: legacy lossless artwork -> JPEG q84 in place.

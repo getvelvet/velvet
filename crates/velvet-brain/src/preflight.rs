@@ -21,11 +21,11 @@
 pub mod accounts;
 pub mod budget;
 mod codec;
-mod mkv;
+pub(crate) mod mkv;
 pub mod model;
-mod mp4;
+pub(crate) mod mp4;
 pub mod oracle;
-mod oshash;
+pub(crate) mod oshash;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
@@ -558,7 +558,7 @@ fn parse_content_range(raw: &str) -> Option<(u64, u64, Option<u64>)> {
     Some((a, b, total))
 }
 
-fn sniff(head: &[u8]) -> Container {
+pub(crate) fn sniff(head: &[u8]) -> Container {
     if head.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         return Container::Mkv;
     }
@@ -570,7 +570,7 @@ fn sniff(head: &[u8]) -> Container {
     {
         return Container::Mp4;
     }
-    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..11] == b"AVI" {
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"AVI " {
         return Container::Avi;
     }
     if head.len() > 376 && head[0] == 0x47 && head[188] == 0x47 && head[376] == 0x47 {

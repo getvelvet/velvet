@@ -1087,11 +1087,23 @@ fn be64(b: &[u8], at: usize) -> Option<u64> {
 // Tests
 // ---------------------------------------------------------------------------------------
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use tests::local_fixture;
+
 #[cfg(test)]
 mod tests {
     use super::super::codec::tests::{X264_HI10P_AVCC, crafted_hevc_sps, hex, hvcc_with_sps};
     use super::super::model::HdrFormat;
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn local_fixture() -> Vec<u8> {
+        let video = trak(1, true, b"vide", "und", visual(b"avc1", 1280, 720, &[]), &[], None);
+        let audio = trak(2, true, b"soun", "eng",
+            audio(b"mp4a", 2, &[esds_aac(&[0x11, 0xB0])]), &[], None);
+        [ftyp(), bx(b"mdat", &vec![0; 1 << 20]), movie_box(&[video, audio]),
+            bx(b"free", &vec![0; 256 * 1024])].concat()
+    }
 
     fn bx(typ: &[u8; 4], payload: &[u8]) -> Vec<u8> {
         [

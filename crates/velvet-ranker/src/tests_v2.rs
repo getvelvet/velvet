@@ -1548,3 +1548,48 @@ fn equally_ranked_codecs_break_ties_like_the_tv() {
         (Some(WhyAudio::Flac), Some("5.1"))
     );
 }
+
+#[test]
+fn local_disk_keeps_the_device_link_cap_and_hardware_vetoes() {
+    let caps = DeviceCaps {
+        max_bitrate_mbps: 1,
+        supports_hevc: false,
+        has_hi10p_hw: false,
+        ..fire_tv()
+    };
+    let title = "Feature.720p.WEB-DL.AVC";
+    let local = CandidateSignals { is_local: true, ..plain() };
+    let local_score = score_release_v2(title, None, 120 * GB, 0, true, &caps, &movie(), &local);
+    let remote_score = score_release_v2(title, None, 120 * GB, 0, true, &caps, &movie(), &plain());
+    assert_eq!(remote_score.veto & VETO_OVER_LINK, VETO_OVER_LINK);
+    assert_eq!(local_score.veto, remote_score.veto);
+    let prepared = crate::prepare_release(title, None);
+    let prepared_caps = prepare_caps(&caps);
+    let prepared_score = score_prepared_v2(&prepared, 120 * GB, 0, true, &prepared_caps, &movie(), &local);
+    assert_eq!(prepared_score.veto & VETO_OVER_LINK, VETO_OVER_LINK);
+    assert_eq!(ScoreResult { key: (1 << 35) - 1, ..Default::default() }.compat_score(), 1 << 30);
+
+    let truth = ContainerTruth { height: 720, ..mkv_truth() };
+    let mut prints = [
+        candidate(0, title, 120 * GB),
+        candidate(1, title, 120 * GB),
+        candidate(2, "Feature.720p.HEVC.mkv", 120 * GB),
+        candidate(3, "Feature.720p.Hi10P.AVC.mkv", 120 * GB),
+        candidate(4, "Feature.720p.XviD.avi", 120 * GB),
+        candidate(5, title, 200_000_000),
+    ];
+    prints[1].provider = "local".into();
+    prints[1].seeders = 0;
+    let unsupported = CandidateSignals { truth: Some(truth), ..local.clone() };
+    let mut signals = vec![plain(), local.clone(), unsupported, local.clone(), local.clone(), local];
+    signals[4].legacy_container = true;
+    rank_candidates_v2(&mut prints, &caps, &movie(), &signals);
+    let print = |id: &str| prints.iter().find(|c| c.id == id).unwrap();
+    assert_eq!(prints[0].id, "5");
+    assert_eq!(print("1").veto & VETO_OVER_LINK, VETO_OVER_LINK);
+    assert!(print("5").provenance.as_deref().unwrap().starts_with("Local disk"));
+    assert_eq!(print("0").veto & VETO_OVER_LINK, VETO_OVER_LINK);
+    assert_eq!(print("2").veto & VETO_CODEC_UNSUPPORTED, VETO_CODEC_UNSUPPORTED);
+    assert_eq!(print("3").veto & VETO_HI10P_NO_HW_DECODE, VETO_HI10P_NO_HW_DECODE);
+    assert_eq!(print("4").veto & VETO_LEGACY_CONTAINER, VETO_LEGACY_CONTAINER);
+}

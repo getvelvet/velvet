@@ -284,7 +284,7 @@ async fn original_file(
         Ok(found) => found,
         Err(reply) => return reply,
     };
-    let range = match proxy::parse_range(headers.get(header::RANGE).and_then(|v| v.to_str().ok())) {
+    let range = match crate::local::stream::request_range(&headers) {
         Ok(range) => range,
         Err(proxy::Unsatisfiable) => return proxy::unsatisfiable(session.source.size_bytes),
     };
@@ -789,10 +789,9 @@ async fn start_watch(
         let (source, reservation) = match resolved {
             Ok(out) => {
                 let source_id = uuid::Uuid::new_v4().simple().to_string();
-                let record = SourceRecord::new(
+                let record = SourceRecord::from_origin(
                     source_id,
-                    out.source.url,
-                    out.source.headers,
+                    out.source.origin,
                     out.source.filename,
                     out.source.size_bytes,
                     out.source.info_hash,
@@ -1183,7 +1182,7 @@ async fn end(
 pub(crate) fn loopback_router(service: Weak<WatchService>) -> Router {
     Router::new().route(
         "/src/{sid}",
-        get(move |Path(sid): Path<String>, RawQuery(query): RawQuery, headers: HeaderMap| {
+        get(move |Path(sid): Path<String>, RawQuery(query): RawQuery, method: Method, headers: HeaderMap| {
             let service = service.clone();
             async move {
                 let Some(service) = service.upgrade() else {
@@ -1198,12 +1197,12 @@ pub(crate) fn loopback_router(service: Weak<WatchService>) -> Router {
                 let Some(session) = service.loopback_session(&sid, token) else {
                     return StatusCode::NOT_FOUND.into_response();
                 };
-                let range = match proxy::parse_range(headers.get(header::RANGE).and_then(|v| v.to_str().ok())) {
+                let range = match crate::local::stream::request_range(&headers) {
                     Ok(range) => range,
                     Err(proxy::Unsatisfiable) => return proxy::unsatisfiable(session.source.size_bytes),
                 };
                 // ffmpeg's reads are not viewer consumption: no idle renewal here.
-                proxy::relay(service.relay_ctx_for(&session), &session.source, range, false, "application/octet-stream", |_| {}).await
+                proxy::relay(service.relay_ctx_for(&session), &session.source, range, method == Method::HEAD, "application/octet-stream", |_| {}).await
             }
         }),
     )
@@ -1231,6 +1230,12 @@ impl Session {
             return;
         }
         let preferred = self.meta.preferred_subtitle_lang.as_deref();
+        if self.source.local().is_some() {
+            let mut found = crate::playhead::session_subtitles(state, self).await;
+            sort_subtitles(&mut found, preferred);
+            *self.subtitles.lock().unwrap() = Some(found);
+            return;
+        }
         let (mut found, preferred_tracks) = tokio::join!(
             crate::playhead::session_subtitles(state, self),
             preferred_session_subtitles(state, self),
@@ -1274,6 +1279,17 @@ impl Session {
                 .collect();
             (picked, sibs)
         };
+        if let Some(local) = self.source.local() {
+            let bytes = crate::local::stream::watch_subtitle(state, local, &subtitle).await?;
+            let vtt = String::from_utf8(bytes).ok()?;
+            let offset_ms = (self.offset_secs() * 1000.0).round() as i64;
+            return if offset_ms > 0 {
+                let cues = crate::subtitle_merge::parse_webvtt(&vtt);
+                Some(crate::subtitle_merge::format_webvtt(&cues, offset_ms))
+            } else {
+                Some(vtt)
+            };
+        }
         let filename = subtitle.url.rsplit('/').next()?.split('?').next()?.to_string();
         let (mut mime, mut bytes) = state.subtitles.fetch_file(&filename).await.ok()??;
         // For non-forced tracks, automatically merge a verified same-language Forced companion in

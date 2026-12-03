@@ -1,3 +1,4 @@
+pub mod local;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -106,7 +107,7 @@ const DEVICE_MEMO_CAPACITY: usize = 1024;
 /// changing DDL or any migration fixup, including migrations in submodules.
 /// The low half stores the engine's schema cookie, so even out-of-band DDL
 /// with our stamp intact forces the compatibility pass.
-const SCHEMA_EPOCH: i64 = 0x5601;
+const SCHEMA_EPOCH: i64 = 0x5602;
 
 /// Connection tuning: a bounded 8 MiB page cache and in-memory temp B-trees.
 const PRAGMAS: &[&str] = &[
@@ -586,6 +587,7 @@ impl VelvetDb {
             .context("failed to migrate the plan schema")?;
         lenses::init_schema(conn).await?;
         releases::init_schema(conn).await?;
+        local::init_schema(conn).await?;
         Ok(())
     }
 

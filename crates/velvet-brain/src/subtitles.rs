@@ -240,10 +240,12 @@ impl SubtitleService {
             _ => imdb.to_string(),
         };
 
-        let normalized_filename = request
-            .filename
-            .as_deref()
+        let local = request.info_hash.as_deref().is_some_and(crate::local::is_local_identity);
+        let normalized_filename = request.filename.as_deref()
+            .filter(|_| !local)
             .and_then(normalize_release_filename);
+        let empty_hint = VideoHint::default();
+        let hint = if local { &empty_hint } else { hint };
         let hashed = hint.hash_and_size();
         let mut cache_key = build_cache_key(
             stremio_type,
@@ -1165,11 +1167,32 @@ fn parse_token_filename(filename: &str) -> Option<(&str, &str)> {
 }
 
 /// MIME type for a subtitle format (`srt`, `vtt`, `ass`).
-fn mime_for_format(format: &str) -> &'static str {
+pub(crate) fn mime_for_format(format: &str) -> &'static str {
     match format {
         "vtt" => "text/vtt",
-        "ass" => "text/x-ssa",
+        "ass" | "ssa" => "text/x-ssa",
         _ => "application/x-subrip",
+    }
+}
+
+pub(crate) fn merge_local_sidecars(
+    full_mime: &str, full: &[u8], forced_mime: &str, forced: &[u8],
+) -> Option<(String, Vec<u8>)> {
+    use crate::subtitle_merge::{format_srt, format_webvtt, merge_full_and_forced, parse_webvtt};
+    use crate::watch::hls::to_webvtt;
+
+    let full = parse_webvtt(&to_webvtt(full, full_mime)?);
+    let forced = parse_webvtt(&to_webvtt(forced, forced_mime)?);
+    if full.is_empty() || forced.is_empty() {
+        return None;
+    }
+    let merged = merge_full_and_forced(&full, &forced, 0);
+    match full_mime {
+        "application/x-subrip" => Some((full_mime.into(), format_srt(&merged, 0).into_bytes())),
+        "text/vtt" => Some((full_mime.into(), format_webvtt(&merged, 0).into_bytes())),
+        // Keep the original styled ASS/SSA track. Watch Here can request
+        // a WebVTT rendition and apply the same overlay there.
+        _ => None,
     }
 }
 
@@ -1528,6 +1551,39 @@ mod tests {
             String::from_utf8(out_gz).unwrap(),
             "1\n00:00:01,000 --> 00:00:02,000\nDon\u{2019}t blink \u{2014} now.\n"
         );
+    }
+
+    #[tokio::test]
+    async fn local_subtitle_fallback_sends_only_title_and_episode_identity() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let service = SubtitleService::for_test(format!("http://{}", listener.local_addr().unwrap()));
+        let (seen, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().fallback(get(move |uri: axum::http::Uri| {
+            let seen = seen.clone();
+            async move {
+                seen.send(uri.to_string()).unwrap();
+                axum::Json(serde_json::json!({"subtitles": []}))
+            }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        service.search_with_hint(
+            &SubtitleSearchRequest {
+                kind: MediaKind::Series,
+                imdb_id: Some("tt0360486".into()),
+                tmdb_id: None,
+                season: Some(2),
+                episode: Some(4),
+                languages: vec!["en".into()],
+                info_hash: Some("loc:0123456789abcdef".into()),
+                file_idx: Some(0),
+                filename: Some("private-file.mkv".into()),
+            },
+            "tt0360486",
+            &VideoHint { os_hash: Some("1111222233334444".into()), size_bytes: Some(9000), fps_milli: None },
+        ).await.unwrap();
+        assert_eq!(requests.try_recv().unwrap(), "/subtitles/series/tt0360486:2:4.json");
+        assert!(requests.try_recv().is_err());
+        server.abort();
     }
 
     #[tokio::test]

@@ -59,3 +59,18 @@ path = "./secrets.toml"
 # P2P/torrent mode and debrid mode both work: torrents resolve through
 # Velvet's debrid accounts; debrid links play through the brain, so the
 # addon's key never reaches your TV.
+
+# Local libraries are configured on the Linux Brain host or in its Linux container.
+# Use an absolute directory with no symlink components and a stable ID per root.
+# For removable disks and NAS mounts, create the sentinel on the mounted volume.
+# Put a stable, unique text value in the sentinel (up to 4 KiB) so Brain can
+# recognize the volume after a remount even if its device and inode change.
+# Set scrapers.builtin = false for a local-only setup.
+# [[local_libraries]]
+# id = "movies"
+# name = "Local Movies"
+# path = "/mnt/media/movies"
+# kind = "movies"  # movies, series, anime, or mixed
+# enabled = true
+# removable = true
+# sentinel = ".velvet-library"

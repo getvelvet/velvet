@@ -293,6 +293,8 @@ pub struct OutcomeSignal {
 /// Per-candidate evidence gathered by the brain before ranking.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CandidateSignals {
+    /// Trusted Brain-owned disk origin. Keep the device's hardware limits.
+    pub is_local: bool,
     pub identity: IdentityTier,
     /// Language and track fit, 0..=3: 0 foreign-only, 2 neutral, 3 verified.
     pub lang_fit: u8,
@@ -311,6 +313,7 @@ pub struct CandidateSignals {
 impl Default for CandidateSignals {
     fn default() -> Self {
         Self {
+            is_local: false,
             identity: IdentityTier::Plausible,
             lang_fit: 2,
             curation: CurationTier::None,
@@ -390,6 +393,7 @@ struct KernelTruth {
     pad2: [u16; 3],
 }
 
+#[derive(Clone, Copy)]
 #[repr(C)]
 struct KernelCaps {
     flags: u32,
@@ -755,10 +759,11 @@ pub fn score_release_v2(
     signals: &CandidateSignals,
 ) -> ScoreResult {
     let parsed = KernelRelease::parse(title, filename);
+    let caps = KernelCaps::from(caps);
     score_kernel_v2(
         &parsed,
         signals.truth.as_ref(),
-        &KernelCaps::from(caps),
+        &caps,
         &KernelRoom::from(room),
         kernel_signals(signals, cached, room.duration_trusted),
         size_bytes,
@@ -842,6 +847,12 @@ pub fn rank_candidates_v2(
         candidate.veto = result.veto;
         candidate.why = result.why;
         candidate.provenance = why.line_for(caps, result.veto);
+        if signal.is_local && result.feasible() {
+            candidate.provenance = Some(match candidate.provenance.take() {
+                Some(line) => format!("Local disk · {line}"),
+                None => "Local disk".into(),
+            });
+        }
         candidate.print = why.print(
             signal.measured_kbps,
             PrintEvidence::from_truth(signal.truth.as_ref()),

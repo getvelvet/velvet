@@ -173,7 +173,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/media/{id}", get(media_detail))
         .route("/api/v1/media/{id}/connections", get(media_connections))
         .route("/api/v1/streams/resolve", post(resolve_stream))
-        .route("/api/v1/streams/play", post(play_stream))
+        .route("/api/v1/streams/play", post(play_stream).layer(middleware::map_response(no_store_async)))
         .route("/api/v1/streams/release", post(release_stream))
         .route("/api/v1/playback/outcome", post(playback_outcome))
         .route("/api/v1/subtitles/search", post(search_subtitles))
@@ -199,6 +199,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .merge(crate::plans::routes())
         .merge(crate::household::routes())
         .merge(crate::watch::routes::control_routes())
+        .merge(crate::local::stream::control_routes())
         .merge(crate::pins::routes())
         .merge(admin::routes())
         .layer(compression())
@@ -220,6 +221,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         // Watch Here media: no bearer (a native <video> cannot send one), the session
         // capability instead; outside CORS and compression.
         .merge(crate::watch::routes::media_routes())
+        .merge(crate::local::stream::media_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_trusted_host,
@@ -1159,7 +1161,7 @@ async fn subtitle_sync_status(
 /// exists: every reply on those paths — a bearer `401`, a host `403`, a `404` — is never
 /// cached and sends no Referer onward.
 fn is_private_route(path: &str) -> bool {
-    ["/api/v1/plans", "/api/v1/watch", "/api/v1/household"]
+    ["/api/v1/plans", "/api/v1/watch", "/api/v1/household", "/api/v1/local"]
         .iter()
         .any(|prefix| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
 }
@@ -1171,6 +1173,7 @@ async fn private_route_headers(request: Request, next: Next) -> Response {
         let headers = response.headers_mut();
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
         headers.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
+        headers.insert("x-content-type-options", HeaderValue::from_static("nosniff"));
     }
     response
 }
@@ -1563,11 +1566,15 @@ async fn play_stream(
     let outcome = play_stream_inner(state.clone(), access, connect, headers, request).await?;
     let mut body = outcome.body;
     let attempt_id = body.get("playback_id").and_then(|v| v.as_str()).map(str::to_owned);
+    let local_media_id = outcome.source.as_ref().and_then(|source| match &source.origin {
+        crate::watch::SourceOrigin::Local(local) => Some(format!("local:{}", local.file.file_id)),
+        crate::watch::SourceOrigin::Http { .. } => None,
+    });
     let playback_id = crate::playhead::after_play(
         &state,
         &principal,
         crate::playhead::PlayStarted {
-            media_id: media_id.as_deref(),
+            media_id: media_id.as_deref().or(local_media_id.as_deref()),
             season,
             episode,
             claimed_device: claimed.as_deref(),
@@ -1599,6 +1606,24 @@ async fn play_stream_inner(
     }
     let device_id = requesting_device(access.as_ref().map(|Extension(a)| a), request.device_id.as_deref());
     let candidate = request.candidate;
+    if let Some(local) = resolve_local_play(
+        &state, request.stream_id.as_deref(), candidate.as_ref(), request.info_hash.as_deref(),
+    ).await? {
+        let name = crate::local::filename(&local.file);
+        let size = local.file.revision.size_bytes;
+        let base = local_media_origin(&state, &headers);
+        let url = format!("{base}{}", local.media_path(&state.local.tickets));
+        let model = match device_id.as_deref() {
+            Some(id) => state.db.get_device(id).await.ok().flatten().map(|d| d.model),
+            None => None,
+        };
+        let attempt = model.map(|model| state.preflight.register_attempt(&local.file.uid, 0, &model));
+        return Ok(PlayOutcome {
+            body: json!({ "direct_url": url, "filename": name, "size_bytes": size, "headers": [],
+                          "playback_id": attempt }),
+            source: Some(local_resolved_source(local)),
+        });
+    }
     // Debrid-mode addon streams carry neither a hash nor a URL, only a
     // ticketed id: the brain follows the addon's link (which embeds its
     // debrid key) and returns just the redirect target.
@@ -1626,8 +1651,7 @@ async fn play_stream_inner(
                 "headers": [],
             }),
             source: Some(crate::playhead::ResolvedSource {
-                url: playback.direct_url.clone(),
-                headers: Vec::new(),
+                origin: crate::watch::SourceOrigin::Http { url: playback.direct_url.clone(), headers: Vec::new() },
                 filename: playback.filename.clone(),
                 size_bytes: playback.size_bytes,
                 info_hash: None,
@@ -1825,14 +1849,60 @@ async fn play_stream_inner(
             "lease_id": lease_id,
         }),
         source: Some(crate::playhead::ResolvedSource {
-            url: playback.direct_url.clone(),
-            headers: playback.headers.clone(),
+            origin: crate::watch::SourceOrigin::Http { url: playback.direct_url.clone(), headers: playback.headers.clone() },
             filename: playback.filename.clone(),
             size_bytes: playback.size_bytes,
             info_hash: Some(info_hash.clone()),
             file_key,
         }),
     })
+}
+
+pub(crate) fn local_media_origin(state: &BrainState, headers: &HeaderMap) -> String {
+    let pairing = state.pairing_info();
+    let host = headers.get(header::HOST).and_then(|value| value.to_str().ok());
+    for configured in [pairing.tailscale_url.as_deref(), Some(pairing.lan_url.as_str())].into_iter().flatten() {
+        if let Ok(url) = url::Url::parse(configured)
+            && matches!(url.scheme(), "http" | "https")
+            && host.is_some_and(|h| url.authority().eq_ignore_ascii_case(h))
+        {
+            return url.origin().ascii_serialization();
+        }
+    }
+    if !forwarded(headers) && let Some(host) = host.filter(|h| admin::host_allowed(h, state)) {
+        return format!("http://{host}");
+    }
+    pairing.lan_url.trim_end_matches('/').to_owned()
+}
+
+async fn resolve_local_play(
+    state: &BrainState, stream_id: Option<&str>, candidate: Option<&StreamCandidate>, hash: Option<&str>,
+) -> Result<Option<Arc<crate::local::stream::LocalSource>>, ApiError> {
+    let id = stream_id.into_iter().chain(candidate.map(|c| c.id.as_str()))
+        .find_map(crate::local::file_id);
+    let supplied = hash.or_else(|| candidate.and_then(|c| c.info_hash.as_deref()));
+    let uid = supplied.and_then(crate::local::local_uid);
+    if id.is_none() && uid.is_none() {
+        return Ok(None);
+    }
+    if supplied.is_some() && uid.is_none() {
+        return Err(api_error(StatusCode::BAD_REQUEST, "local stream identity mismatch"));
+    }
+    let local = state.local_source(id, uid).await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "local inventory unavailable"))?
+        .ok_or_else(|| api_error(StatusCode::GONE, "local media unavailable"))?;
+    local.check().await.map_err(|status| api_error(status, "local media revision unavailable"))?;
+    Ok(Some(local))
+}
+
+fn local_resolved_source(local: Arc<crate::local::stream::LocalSource>) -> crate::playhead::ResolvedSource {
+    crate::playhead::ResolvedSource {
+        filename: Some(crate::local::filename(&local.file).to_owned()),
+        size_bytes: Some(local.file.revision.size_bytes as u64),
+        info_hash: Some(local.file.uid.clone()),
+        file_key: Some(0),
+        origin: crate::watch::SourceOrigin::Local(local),
+    }
 }
 
 /// A server-resolved source for `POST /api/v1/watch` (no playhead lease acquired yet).
@@ -1853,6 +1923,9 @@ pub(crate) async fn resolve_candidate_for_watch(
     season: Option<u16>,
     episode: Option<u16>,
 ) -> Result<WatchResolvedSource, ApiError> {
+    if let Some(local) = resolve_local_play(state, stream_id, candidate, None).await? {
+        return Ok(WatchResolvedSource { source: local_resolved_source(local), reservation: None });
+    }
     let ticketed = candidate
         .map(|c| c.id.as_str())
         .into_iter()
@@ -1868,8 +1941,7 @@ pub(crate) async fn resolve_candidate_for_watch(
             .map_err(|err| playback_error(err.for_remote()))?;
         return Ok(WatchResolvedSource {
             source: crate::playhead::ResolvedSource {
-                url: playback.direct_url,
-                headers: Vec::new(),
+                origin: crate::watch::SourceOrigin::Http { url: playback.direct_url, headers: Vec::new() },
                 filename: playback.filename,
                 size_bytes: playback.size_bytes,
                 info_hash: None,
@@ -1899,8 +1971,7 @@ pub(crate) async fn resolve_candidate_for_watch(
         if let Some(direct_url) = candidate.direct_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
             return Ok(WatchResolvedSource {
                 source: crate::playhead::ResolvedSource {
-                    url: direct_url.to_string(),
-                    headers: Vec::new(),
+                    origin: crate::watch::SourceOrigin::Http { url: direct_url.to_string(), headers: Vec::new() },
                     filename: candidate.filename.clone(),
                     size_bytes: Some(candidate.size_bytes),
                     info_hash: None,
@@ -2015,8 +2086,7 @@ pub(crate) async fn resolve_candidate_for_watch(
     let file_key = Some(crate::preflight::file_key(kind, candidate.file_idx, season, episode));
     Ok(WatchResolvedSource {
         source: crate::playhead::ResolvedSource {
-            url: playback.direct_url,
-            headers: playback.headers,
+            origin: crate::watch::SourceOrigin::Http { url: playback.direct_url, headers: playback.headers },
             filename: playback.filename,
             size_bytes: playback.size_bytes,
             info_hash: Some(info_hash.to_string()),
