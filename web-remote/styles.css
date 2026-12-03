@@ -1872,6 +1872,13 @@ button {
 .segmented:has(> [role="radio"]:nth-child(3)[aria-checked="true"])::before {
   transform: translateX(calc(200% + 8px));
 }
+/* A fourth section (opt-in Wrestling) only when it is shown; hidden, the three-up control is untouched. */
+.segmented:has(> [role="radio"]:nth-child(4):not([hidden])) { grid-template-columns: repeat(4, 1fr); }
+.segmented:has(> [role="radio"]:nth-child(4):not([hidden]))::before { width: calc((100% - 20px) / 4); }
+.segmented:has(> [role="radio"]:nth-child(4):not([hidden])) [role="radio"] { font-size: 15px; }
+.segmented:has(> [role="radio"]:nth-child(4):not([hidden])[aria-checked="true"])::before {
+  transform: translateX(calc(300% + 12px));
+}
 .segmented [role="radio"] {
   position: relative;
   z-index: 1;
@@ -2872,6 +2879,7 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
 .watch-night[aria-checked="true"] .watch-switch { background: var(--accent); border-color: var(--accent); }
 .watch-night[aria-checked="true"] .watch-switch::after { transform: translateX(18px); background: var(--on-accent); }
 .watch-night:disabled { opacity: 0.6; }
+.setup-library { margin-top: 16px; }
 
 /* ---------- Watch here: full-screen controls ---------- */
 /* Hidden outside full screen. In full screen a tap shows them; playing, they fade after 3.5 s.

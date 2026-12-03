@@ -1369,7 +1369,7 @@ pub async fn attach_known_connections(state: &Arc<BrainState>, item: &mut MediaI
 // Cards from works (database only: the recall hot path)
 // ---------------------------------------------------------------------------
 
-fn bare_item(id: String, kind: MediaKind, title: String) -> MediaItem {
+pub(crate) fn bare_item(id: String, kind: MediaKind, title: String) -> MediaItem {
     MediaItem {
         id,
         ids: ExternalIds::default(),
@@ -1404,6 +1404,15 @@ fn bare_item(id: String, kind: MediaKind, title: String) -> MediaItem {
     }
 }
 
+/// Does this work play as a single title (the legacy movie shape)? A
+/// wrestling premium live event (`EntityKind::Special` in the wrestling
+/// domain) is a one-off card: projecting it as a series would hand the TV a
+/// broken `work:<id>` season list.
+pub(crate) fn plays_as_movie(work: &WorkRecord) -> bool {
+    work.entity_kind == EntityKind::Movie
+        || (work.domain == WorkDomain::Wrestling && work.entity_kind == EntityKind::Special)
+}
+
 /// Legacy media ids a work answers to, most specific first.
 fn media_ids_for(
     work: &WorkRecord,
@@ -1433,7 +1442,7 @@ fn media_ids_for(
         {
             out.push((format!("movie:{t}"), MediaKind::Movie, Some(t)));
         }
-    } else if work.entity_kind == EntityKind::Movie {
+    } else if plays_as_movie(work) {
         if let Some(t) = confirmed("tmdb", "movie") {
             out.push((format!("movie:{t}"), MediaKind::Movie, Some(t)));
         }
@@ -1479,6 +1488,9 @@ pub async fn works_to_media_items(state: &Arc<BrainState>, works: &[WorkRecord])
         };
         if let Some(mut item) = found {
             item.work_id = Some(work.work_id);
+            if work.domain == WorkDomain::Wrestling {
+                crate::wrestling::tag_genre(&mut item);
+            }
             out.push(item);
             continue;
         }
@@ -1487,11 +1499,7 @@ pub async fn works_to_media_items(state: &Arc<BrainState>, works: &[WorkRecord])
             continue;
         }
         let (id, kind, tmdb) = ids.into_iter().next().unwrap_or_else(|| {
-            let kind = if work.entity_kind == EntityKind::Movie {
-                MediaKind::Movie
-            } else {
-                MediaKind::Series
-            };
+            let kind = if plays_as_movie(work) { MediaKind::Movie } else { MediaKind::Series };
             (format!("work:{}", work.work_id), kind, None)
         });
         let mut item = bare_item(id, kind, work.canonical_title.clone());
@@ -1504,6 +1512,11 @@ pub async fn works_to_media_items(state: &Arc<BrainState>, works: &[WorkRecord])
         item.backdrop_path = work.backdrop_url.clone();
         item.landscape_path = work.backdrop_url.clone();
         item.work_id = Some(work.work_id);
+        if work.domain == WorkDomain::Wrestling {
+            // The marker survives the catalog upsert below, so a cached card
+            // is still recognized (and hidden) after the section turns off.
+            crate::wrestling::tag_genre(&mut item);
+        }
         fresh.push(out.len());
         out.push(item);
     }
@@ -1532,16 +1545,28 @@ pub async fn recall(state: &Arc<BrainState>, query: &str, device: Option<&str>) 
             Default::default()
         }
     };
-    let works: Vec<WorkRecord> = hits.works.into_iter().map(|w| w.work).collect();
+    let wrestling = state.wrestling_enabled();
+    let works: Vec<WorkRecord> = hits
+        .works
+        .into_iter()
+        .map(|w| w.work)
+        .filter(|w| crate::wrestling::work_visible(w, wrestling))
+        .collect();
     let mut items = works_to_media_items(state, &works).await;
     let mut seen = HashSet::new();
     items.retain(|i| seen.insert(i.id.clone()));
+    // Works were filtered by domain above; wrestling-domain cards also carry the genre marker.
+    crate::wrestling::retain_visible(&mut items, wrestling);
+    let mut entities = hits.entities;
+    if !wrestling {
+        entities.retain(|hop| !crate::wrestling::is_promotion_entity(hop));
+    }
     let _ = state.db.attach_latest_progress(&mut items).await;
     state.prints.apply(device, &mut items);
     RecallResponse {
         query: query.to_string(),
         works: items,
-        entities: hits.entities,
+        entities,
         elapsed_us: started.elapsed().as_micros() as u64,
     }
 }

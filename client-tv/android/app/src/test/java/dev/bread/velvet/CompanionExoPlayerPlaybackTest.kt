@@ -430,6 +430,11 @@ class CompanionExoPlayerPlaybackTest {
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                 .setOverrideForType(TrackSelectionOverride(okGroup.mediaTrackGroup, 0))
                 .build()
+            // The sidecar arrives on a real MockWebServer thread while the FakeClock auto-advances:
+            // let the selection land and every source finish loading before the clock runs, so the
+            // online cue never races the playhead (it did whenever the test JVM was busier).
+            TestPlayerRunHelper.runUntilPendingCommandsAreFullyHandled(h.player)
+            TestPlayerRunHelper.runUntilIsLoading(h.player, false)
             h.player.play()
             TestPlayerRunHelper.playUntilPosition(h.player, /* mediaItemIndex = */ 0, /* positionMs = */ 2_600L)
             val allMerged = h.mergedHistory.flatten()

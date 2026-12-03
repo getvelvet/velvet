@@ -1454,6 +1454,15 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expectEqual(types.SettingsRowId.device_codecs, app.focusedSettingsRow());
     app.onDpad(.down);
     try std.testing.expectEqual(types.SettingsRowId.about_velvet, app.focusedSettingsRow());
+    // LIBRARY: the household Wrestling opt-in toggles and asks the shell to store it.
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.wrestling_section, app.focusedSettingsRow());
+    app.onDpad(.select);
+    try std.testing.expect(app.wrestling_enabled);
+    try expectCmd(&app, "{\"cmd\":\"set_wrestling_enabled\",\"enabled\":true}");
+    app.onDpad(.select);
+    try std.testing.expect(!app.wrestling_enabled);
+    try expectCmd(&app, "{\"cmd\":\"set_wrestling_enabled\",\"enabled\":false}");
     app.onDpad(.down); // clear_cache
     try std.testing.expectEqual(types.SettingsRowId.clear_cache, app.focusedSettingsRow());
     app.onDpad(.select);

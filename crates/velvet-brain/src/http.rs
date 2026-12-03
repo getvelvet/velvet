@@ -198,6 +198,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         .route("/api/v1/devices/{device_id}/audience", post(set_audience))
         .merge(crate::plans::routes())
         .merge(crate::household::routes())
+        .merge(crate::wrestling::routes())
         .merge(crate::watch::routes::control_routes())
         .merge(crate::local::stream::control_routes())
         .merge(crate::pins::routes())
@@ -610,6 +611,8 @@ pub(crate) struct HomeCacheKey {
     air_revision: u64,
     date: chrono::NaiveDate,
     name: String,
+    /// The opt-in wrestling section adds / hides `continue-wrestling`.
+    wrestling_enabled: bool,
 }
 
 async fn home(
@@ -622,6 +625,7 @@ async fn home(
     let air_revision = || state.air_ledger_revision.load(std::sync::atomic::Ordering::Acquire);
     let key = state.db.committed_revision().await.ok().flatten().map(|revision| HomeCacheKey {
         revision, air_revision: air_revision(), date, name: state.config.name.clone(),
+        wrestling_enabled: state.wrestling_enabled(),
     });
     if let Some((_, payload)) = state.home_payload.lock().unwrap().as_ref().filter(|(k, _)| Some(k) == key.as_ref()) {
         return Ok(payload.json_response(&headers));
@@ -651,7 +655,11 @@ async fn feed_page(
     access: Option<Extension<ClientAccess>>,
     AxumPath(feed): AxumPath<String>,
     Query(params): Query<FeedPageParams>,
-) -> Result<Json<velvet_proto::FeedPageResponse>, ApiError> {
+) -> Result<Response, ApiError> {
+    if crate::wrestling::is_wrestling_feed(&feed) {
+        // Hidden (404) while the section is off; never a provider call.
+        return Ok(crate::wrestling::serve_feed(&state, &feed, params.page.unwrap_or(1)).await);
+    }
     if crate::series::is_unknown_shelf_feed(&feed) {
         return Err(api_error(StatusCode::BAD_REQUEST, "unknown studio or network shelf"));
     }
@@ -663,7 +671,7 @@ async fn feed_page(
         let device = requesting_device(access.as_deref(), params.device.as_deref());
         state.prints.apply(device.as_deref(), &mut page.items);
     }
-    Ok(Json(page))
+    Ok(Json(page).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -862,7 +870,16 @@ async fn work_unit_timeline_response(
 ) -> impl IntoResponse {
     let response = if work_id > 0 && unit > 0 && query.valid() && crate::segments::valid_input(&input) {
         match crate::anime::fetch_work_unit_timeline(&state, work_id, unit, query, input).await {
-            Ok(seg) => Json(seg).into_response(),
+            Ok(seg) => {
+                let wrestling = state
+                    .db
+                    .get_work(work_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|w| w.domain == velvet_proto::WorkDomain::Wrestling);
+                Json(if wrestling { crate::segments::wrestling_guard(seg) } else { seg }).into_response()
+            }
             Err(err) => api_error(StatusCode::NOT_FOUND, err).into_response(),
         }
     } else {
@@ -999,6 +1016,8 @@ async fn search(
         // Return immediately with content-addressed (fetch-through) artwork
         // paths; downloads, palettes and the catalog upsert finish in the
         // background.
+        let mut plugin_results = plugin_results;
+        crate::wrestling::retain_visible_works(&state, &mut plugin_results).await;
         let mut plugin_results = crate::series::dedupe_by_id(state.defer_catalog_items(plugin_results).await);
         crate::anime_enrich::unify_anime_cards(&state, &mut plugin_results, Some(&state)).await;
         let _ = state.db.attach_latest_progress(&mut plugin_results).await;
@@ -1013,6 +1032,7 @@ async fn search(
         .search_catalog(&params.q, kind, 32)
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    crate::wrestling::retain_visible_works(&state, &mut local).await;
     crate::anime_enrich::unify_anime_cards(&state, &mut local, Some(&state)).await;
     if let Err(err) = state.db.attach_latest_progress(&mut local).await {
         tracing::debug!(error = %err, "batched progress lookup failed");
@@ -1158,10 +1178,10 @@ async fn subtitle_sync_status(
 }
 
 /// Plans and Watch Here sessions carry capabilities, and even a refusal says whether one
-/// exists: every reply on those paths — a bearer `401`, a host `403`, a `404` — is never
+/// exists (a household's wrestling opt-in is household state too): every reply on those paths — a bearer `401`, a host `403`, a `404` — is never
 /// cached and sends no Referer onward.
 fn is_private_route(path: &str) -> bool {
-    ["/api/v1/plans", "/api/v1/watch", "/api/v1/household", "/api/v1/local"]
+    ["/api/v1/plans", "/api/v1/watch", "/api/v1/household", "/api/v1/local", "/api/v1/wrestling"]
         .iter()
         .any(|prefix| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
 }
@@ -2611,6 +2631,9 @@ async fn remote_socket(socket: WebSocket, state: Arc<BrainState>, access: Client
         match crate::household::load(&state).await {
             Ok(prefs) => state.hub.send_household_prefs(connection_id, &prefs),
             Err(err) => tracing::debug!(error = %err, "household prefs unavailable for a new remote client"),
+        }
+        if let Ok(prefs) = crate::wrestling::load(&state).await {
+            state.hub.send_wrestling_prefs(connection_id, &prefs);
         }
     }
     let (mut sender, mut receiver) = socket.split();

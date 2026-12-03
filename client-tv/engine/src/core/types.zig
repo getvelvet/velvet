@@ -583,8 +583,18 @@ pub const Section = enum(usize) {
     anime = 2,
     search = 3,
     settings = 4,
+    /// Opt-in (Stage 4B): appended so `search` / `settings` keep their values. Its drawer
+    /// position (right after Anime) comes from `drawerSections`, never the enum value.
+    wrestling = 5,
 
-    pub const count: usize = 5;
+    /// The drawer while wrestling is off: exactly the pre-wrestling five, in order.
+    pub const drawer_core = [_]Section{ .movies, .tv_shows, .anime, .search, .settings };
+    /// The drawer once the household opts in: Wrestling joins the browsable group.
+    pub const drawer_with_wrestling = [_]Section{ .movies, .tv_shows, .anime, .wrestling, .search, .settings };
+
+    pub fn drawerSections(wrestling_enabled: bool) []const Section {
+        return if (wrestling_enabled) &drawer_with_wrestling else &drawer_core;
+    }
 
     pub fn label(self: Section) []const u8 {
         return switch (self) {
@@ -593,11 +603,12 @@ pub const Section = enum(usize) {
             .anime => "Anime",
             .search => "Search",
             .settings => "Settings",
+            .wrestling => "Wrestling",
         };
     }
 
     pub fn isBrowsable(self: Section) bool {
-        return self == .movies or self == .tv_shows or self == .anime;
+        return self == .movies or self == .tv_shows or self == .anime or self == .wrestling;
     }
 
     pub fn railSectionKey(self: Section) []const u8 {
@@ -607,6 +618,7 @@ pub const Section = enum(usize) {
             .anime => "anime",
             .search => "search",
             .settings => "settings",
+            .wrestling => "wrestling",
         };
     }
 };
@@ -730,6 +742,7 @@ pub const SettingsRowId = enum {
     // System
     device_codecs,
     about_velvet,
+    wrestling_section,
     clear_cache,
     reset_settings,
 
@@ -753,6 +766,7 @@ pub const SettingsRowId = enum {
             .sub_stream_styling => "SEMANTICS",
             .phone_pairing => "COMPANION",
             .brain_address => "VELVET BRAIN",
+            .wrestling_section => "LIBRARY",
             .device_codecs => "THIS TV",
             .clear_cache => "MAINTENANCE",
             else => null,
@@ -761,7 +775,7 @@ pub const SettingsRowId = enum {
 
     pub fn isToggle(self: SettingsRowId) bool {
         return switch (self) {
-            .volume_leveling, .instant_trailer, .auto_play_next, .chapters, .match_frame_rate, .reduced_motion, .sub_speaker_sfx => true,
+            .volume_leveling, .instant_trailer, .auto_play_next, .chapters, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .wrestling_section => true,
             else => false,
         };
     }
@@ -2410,6 +2424,8 @@ pub const PlaybackQueuePayload = struct {
     series_id: []u8,
     show_title: []u8,
     is_anime: bool = false,
+    /// Wrestling (Stage 4B): never an Up Next card or post-episode countdown over a finish.
+    is_wrestling: bool = false,
     current_season: u16 = 1,
     current_episode: u16 = 1,
     episode_title: []u8,

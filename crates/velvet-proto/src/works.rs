@@ -83,19 +83,45 @@ string_enum! {
     /// Which library section a work lives in. Decides the watched threshold:
     /// anime episodes end with credits plus a next-episode preview (88%),
     /// everything else needs 90%.
+    ///
+    /// `Wrestling` is an opt-in section (weekly shows and premium live
+    /// events). It is never part of [`WorkDomain::CORE`]: every surface that
+    /// is not explicitly wrestling-aware sees only the core domains, so a
+    /// household that never enables wrestling never sees a wrestling byte.
     pub enum WorkDomain {
         Movie => "movie",
         Tv => "tv",
         Anime => "anime",
+        Wrestling => "wrestling",
     }
 }
 
 impl WorkDomain {
+    /// The always-on library sections. Anything that is not explicitly
+    /// wrestling-aware (an empty lens `domain`, recall, search, home rails)
+    /// scopes itself to these.
+    pub const CORE: [Self; 3] = [Self::Movie, Self::Tv, Self::Anime];
+
+    /// Is this domain part of [`Self::CORE`]?
+    pub const fn is_core(self) -> bool {
+        !matches!(self, Self::Wrestling)
+    }
+
+    /// Domains visible to a household: [`Self::CORE`], plus `Wrestling`
+    /// when the household opted in.
+    pub fn visible(wrestling_enabled: bool) -> &'static [Self] {
+        if wrestling_enabled {
+            Self::ALL
+        } else {
+            &Self::CORE
+        }
+    }
+
     /// Percent at which a unit of a work in this domain counts as watched.
     pub const fn watched_threshold(self) -> f32 {
         match self {
             Self::Anime => 88.0,
-            Self::Movie | Self::Tv => 90.0,
+            Self::Movie | Self::Tv | Self::Wrestling => 90.0,
         }
     }
 
@@ -731,5 +757,19 @@ mod tests {
         assert!(!WorkDomain::Tv.is_watched(false, 89.9));
         assert!(WorkDomain::Movie.is_watched(false, 90.0));
         assert!(WorkDomain::Tv.is_watched(true, 1.0));
+        assert!(!WorkDomain::Wrestling.is_watched(false, 89.9));
+        assert!(WorkDomain::Wrestling.is_watched(false, 90.0));
+    }
+
+    #[test]
+    fn wrestling_is_outside_the_core_domains() {
+        assert_eq!(WorkDomain::parse("wrestling"), Some(WorkDomain::Wrestling));
+        assert_eq!(WorkDomain::ALL.len(), 4);
+        assert_eq!(WorkDomain::CORE, [WorkDomain::Movie, WorkDomain::Tv, WorkDomain::Anime]);
+        assert!(!WorkDomain::CORE.contains(&WorkDomain::Wrestling));
+        assert!(WorkDomain::CORE.iter().all(|d| d.is_core()));
+        assert!(!WorkDomain::Wrestling.is_core());
+        assert_eq!(WorkDomain::visible(false), &WorkDomain::CORE[..]);
+        assert_eq!(WorkDomain::visible(true), WorkDomain::ALL);
     }
 }

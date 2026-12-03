@@ -229,7 +229,10 @@ impl LensPreset {
         match self {
             Self::Under95Min => WorkDomain::Movie,
             Self::Miniseries => WorkDomain::Tv,
-            _ => WorkDomain::Anime,
+            Self::SeasonalAnime
+            | Self::CurrentlyAiring
+            | Self::AnimeFilms
+            | Self::AnimeOvaOna => WorkDomain::Anime,
         }
     }
 

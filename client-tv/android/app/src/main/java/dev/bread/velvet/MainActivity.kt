@@ -193,6 +193,14 @@ class MainActivity :
     /** True when `connect()` cancelled an in-flight/retrying anime discovery merge for [baseDiscoveryRaw]. */
     private var animeDiscoveryInterrupted = false
 
+    // Stage 4B opt-in Wrestling section. Off: the engine sees the exact Brain catalog and this TV
+    // never requests `/api/v1/wrestling/discovery`.
+    private var wrestlingEnabled = false
+    private var wrestlingRev = 0L
+    private var wrestlingCategories: JSONArray? = null
+    private var wrestlingDiscoveryGeneration = 0
+    private var lastDiscoveryJson: String? = null
+
     private data class ResolvedSourceSet(
         val resolveId: Long,
         val context: PlayContext,
@@ -477,6 +485,7 @@ class MainActivity :
         brainName = choice.name
         brainId = choice.id
         captionSettings = loadCaptionSettings()
+        wrestlingEnabled = loadWrestlingEnabled()
 
         brain = VelvetBrainClient(cacheDir, filesDir, profile, this)
         artwork = ArtworkLoader(brain.http) { key, art, priority ->
@@ -817,6 +826,7 @@ class MainActivity :
             .put("chapters_enabled", pb.chaptersEnabled)
             .put("reduced_motion", pb.reducedMotion)
             .put("tray_hint_uses", loadTrayHintUses())
+            .put("wrestling_enabled", wrestlingEnabled)
             .put("lights_out_mins", loadLightsOut() ?: JSONObject.NULL)
             .put("sub_default", sub.defaultMode.wire)
             .put("sub_lang", sub.language.wire)
@@ -1226,7 +1236,7 @@ class MainActivity :
                 baseDiscoveryRaw = raw
                 animeDiscoveryPending = false
                 animeDiscoveryInterrupted = false
-                engine?.setDiscoveryJson(raw)
+                publishDiscovery(raw)
                 // Additive anime-native discovery catalog: merges This Season, real Genres,
                 // Studios, and Films when the Brain exposes `/api/v1/anime/discovery`.
                 fetchAndMergeAnimeDiscovery(gen, catalog, baseCategories, allowRetry = true)
@@ -1276,10 +1286,80 @@ class MainActivity :
                     animeCats.optJSONObject(i)?.let { merged.put(it) }
                 }
                 val combined = JSONObject(catalog.toString()).put("categories", merged)
-                engine?.setDiscoveryJson(combined.toString())
+                publishDiscovery(combined.toString())
             }.onFailure {
                 animeDiscoveryPending = false
             }
+        }
+    }
+
+    /** Hands the engine [catalogJson], plus the Wrestling categories only while the section is on. */
+    private fun publishDiscovery(catalogJson: String) {
+        lastDiscoveryJson = catalogJson
+        val wrestling = if (wrestlingEnabled) wrestlingCategories else null
+        engine?.setDiscoveryJson(WrestlingSync.mergeDiscovery(catalogJson, wrestling))
+    }
+
+    /** `GET /api/v1/wrestling/discovery`, only ever while the section is on. */
+    private fun fetchWrestlingDiscovery() {
+        if (!wrestlingEnabled) return
+        val gen = ++wrestlingDiscoveryGeneration
+        brain.fetchWrestlingDiscovery { result ->
+            if (isDestroyed || gen != wrestlingDiscoveryGeneration || !wrestlingEnabled) return@fetchWrestlingDiscovery
+            result.onSuccess { catalog ->
+                wrestlingCategories = catalog.optJSONArray("categories")
+                lastDiscoveryJson?.let { publishDiscovery(it) }
+            }.onFailure { Log.d(TAG, "Wrestling discovery unavailable: ${it.message}") }
+        }
+    }
+
+    private fun loadWrestlingEnabled(): Boolean = preferences().getBoolean(PREF_WRESTLING_ENABLED, false)
+
+    /**
+     * A Brain value for the Wrestling flag (reply or broadcast), applied unless older than the
+     * last accepted one. Turning it off drops the categories at once; Home is refetched so the
+     * Continue Wrestling rail follows.
+     */
+    private fun adoptWrestlingEnabled(enabled: Boolean, rev: Long) {
+        if (!WrestlingSync.shouldAdopt(rev, wrestlingRev)) return
+        wrestlingRev = rev
+        val changed = enabled != wrestlingEnabled
+        wrestlingEnabled = enabled
+        preferences().edit().putBoolean(PREF_WRESTLING_ENABLED, enabled).apply()
+        engine?.setSettingsJson(WrestlingSync.engineSettingsJson(enabled))
+        if (!changed) {
+            if (enabled && wrestlingCategories == null) fetchWrestlingDiscovery()
+            return
+        }
+        wrestlingDiscoveryGeneration++
+        wrestlingCategories = null
+        lastDiscoveryJson?.let { publishDiscovery(it) }
+        if (WrestlingSync.dropsSearchOnChange(wasEnabled = !enabled, enabled = enabled)) {
+            // Stale Wrestling hits and promotion hops vanish at once, not on the next query.
+            searchResults = null
+            searchEntities = null
+            publishHome()
+        }
+        if (enabled) fetchWrestlingDiscovery()
+        brain.refreshHome()
+    }
+
+    /** Settings › System › Wrestling. The Brain owns the flag; on failure the TV shows the real one. */
+    private fun setWrestlingEnabledFromTv(enabled: Boolean) {
+        brain.postWrestlingSettings(enabled) { result ->
+            if (isDestroyed) return@postWrestlingSettings
+            result.onSuccess { adoptWrestlingEnabled(it.enabled, it.rev) }.onFailure {
+                engine?.setSettingsJson(WrestlingSync.engineSettingsJson(wrestlingEnabled))
+                showNotice("Couldn't change Wrestling")
+            }
+        }
+    }
+
+    private fun syncWrestlingSettings() {
+        brain.getWrestlingSettings { result ->
+            if (isDestroyed) return@getWrestlingSettings
+            result.onSuccess { adoptWrestlingEnabled(it.enabled, it.rev) }
+                .onFailure { Log.d(TAG, "Wrestling settings unavailable: ${it.message}") }
         }
     }
 
@@ -1290,7 +1370,12 @@ class MainActivity :
         brainUrl = next
         // Nothing from the old brain may survive into the new one.
         saveLightsOutRev(0L)
-        preferences().edit().remove(PREF_LIGHTS_OUT_SYNCED).apply()
+        preferences().edit().remove(PREF_LIGHTS_OUT_SYNCED).remove(PREF_WRESTLING_ENABLED).apply()
+        wrestlingEnabled = false
+        wrestlingRev = 0L
+        wrestlingCategories = null
+        wrestlingDiscoveryGeneration++
+        lastDiscoveryJson = null
         homeText = null
         home = null
         searchResults = null
@@ -1971,6 +2056,7 @@ class MainActivity :
             is EngineCommand.LoadConnections -> loadConnections(command.mediaId)
             is EngineCommand.OpenConnection -> openConnection(command)
             is EngineCommand.SetLightsOut -> setLightsOutFromTv(command.mins)
+            is EngineCommand.SetWrestlingEnabled -> setWrestlingEnabledFromTv(command.enabled)
             is EngineCommand.SetVideoFit -> setVideoFitFromTv(command.fill)
             EngineCommand.StopPlayback -> stopEverything()
             EngineCommand.Exit -> moveTaskToBack(true)
@@ -2363,6 +2449,7 @@ class MainActivity :
         lastDeviceStateKey = ""
         syncPlayback()
         syncHouseholdPrefs()
+        syncWrestlingSettings()
     }
 
     override fun onRemoteCommand(command: RemoteCommand) {
@@ -2387,6 +2474,7 @@ class MainActivity :
             is RemoteCommand.ProgressUpdated -> onProgressBroadcast(command.progress)
             is RemoteCommand.WatchedChanged -> onWatchedChanged(command)
             is RemoteCommand.HouseholdPrefs -> adoptHouseholdLightsOut(command.lightsOutMins, command.rev, fromEvent = true)
+            is RemoteCommand.WrestlingPrefs -> adoptWrestlingEnabled(command.enabled, command.rev)
             is RemoteCommand.Control -> {
                 touchOsd()
                 when (command.action) {
@@ -5517,6 +5605,7 @@ class MainActivity :
         private const val PREF_LIGHTS_OUT_PENDING = "lights_out_pending"
         private const val PREF_LIGHTS_OUT_SYNCED = "lights_out_synced"
         private const val PREF_TRAY_HINT_USES = "tray_hint_uses"
+        private const val PREF_WRESTLING_ENABLED = "wrestling_enabled"
         private const val TRAY_HINT_RETIRE_USES = 2
 
         private const val TICK_MS = 250L

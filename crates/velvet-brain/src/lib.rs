@@ -34,6 +34,7 @@ pub mod trailer;
 mod trakt_ratings;
 pub mod watch;
 mod watched;
+pub mod wrestling;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -151,6 +152,11 @@ pub struct BrainState {
     pub(crate) xwalk_forward_cooldown: Mutex<HashMap<u64, Instant>>,
     /// Trakt episode-rating backfill: API base and the shared failure cooldown.
     pub(crate) trakt_ratings: trakt_ratings::TraktRatings,
+    /// Stage 4B: the household's opt-in wrestling section, mirrored from its
+    /// own `brain_kv` key ([`wrestling::WRESTLING_KV_KEY`]).
+    pub(crate) wrestling_enabled: AtomicBool,
+    /// Serializes wrestling flag writes so revisions never repeat.
+    pub(crate) wrestling_write: tokio::sync::Mutex<()>,
 }
 
 /// Custom-addon manifest probes allowed per minute across all callers
@@ -353,7 +359,17 @@ impl BrainState {
             .unwrap_or_else(|| infer_lan_url(&config.bind_addr));
         let remote_root = std::fs::canonicalize(&config.web_remote_dir).ok();
         let watch = Arc::new(watch::WatchService::new(&config.data_dir)?);
+        // One local KV read: nothing wrestling is seeded or fetched at startup.
+        let wrestling_enabled = wrestling::load_from_db(&db).await.map(|p| p.enabled).unwrap_or(false);
+        // Curated wrestling titles always live in the wrestling domain (a
+        // local re-domain of works watch history already created; nothing is
+        // seeded or fetched), so core lenses never reach them while it is off.
+        if let Err(err) = wrestling::reconcile_legacy_domains(&db).await {
+            tracing::warn!(error = %format!("{err:#}"), "wrestling domain reconcile failed");
+        }
         Ok(Self {
+            wrestling_enabled: AtomicBool::new(wrestling_enabled),
+            wrestling_write: tokio::sync::Mutex::new(()),
             config,
             secrets: RwLock::new(secrets),
             secret_updates: Mutex::new(()),
@@ -443,6 +459,16 @@ impl BrainState {
         let root = std::fs::canonicalize(&self.config.web_remote_dir).ok()?;
         *self.remote_root.write().unwrap() = Some(root.clone());
         Some(root)
+    }
+
+    /// Has the household opted into the wrestling section?
+    pub fn wrestling_enabled(&self) -> bool {
+        self.wrestling_enabled.load(Ordering::Acquire)
+    }
+
+    /// Forget the memoized `/api/v1/home` payload.
+    pub(crate) fn invalidate_home_payload(&self) {
+        *self.home_payload.lock().unwrap() = None;
     }
 
     /// Memoized deserialized feed page for `key`.
@@ -797,6 +823,9 @@ impl BrainState {
                 Ok(prefs) => self.hub.send_household_prefs(connection, &prefs),
                 Err(err) => tracing::debug!(error = %err, "household prefs unavailable for a registering TV"),
             }
+            if let Ok(prefs) = wrestling::load(self).await {
+                self.hub.send_wrestling_prefs(connection, &prefs);
+            }
             let registered = self.hub.register_device(connection, effective.clone());
             if !registered {
                 // A slow connection can be evicted while the DB write is in flight.
@@ -993,6 +1022,7 @@ impl BrainState {
             .db
             .build_home_snapshot_with(&self.config.name, |s| self.resolve_up_next(s, today))
             .await?;
+        partition_wrestling_rails(&mut snapshot.rails, self.wrestling_enabled());
         // Stored anime rails may carry a work_id cached before a legacy
         // bookmark no span covers existed: that card keeps the legacy view.
         for rail in snapshot.rails.iter_mut().filter(|r| r.section == "anime" && r.id != "continue-anime") {
@@ -1156,8 +1186,12 @@ impl BrainState {
         };
         let mut seen = std::collections::HashSet::new();
         let mut missing = Vec::new();
+        let wrestling = self.wrestling_enabled();
         for item in continue_items {
             if item.poster_path.is_some() || item.backdrop_path.is_some() || !seen.insert(item.id.clone()) {
+                continue;
+            }
+            if !wrestling && wrestling::is_wrestling_item(&item) {
                 continue;
             }
             if velvet_db::is_native_media_id(&item.id) {
@@ -1183,6 +1217,9 @@ impl BrainState {
         kind: MediaKind,
         tmdb_id: Option<u64>,
     ) -> Option<MediaItem> {
+        if wrestling::provider_blocked(self.wrestling_enabled(), media_id, kind, tmdb_id) {
+            return None;
+        }
         if velvet_db::is_native_media_id(media_id) {
             return anime::hydrate_native_media_item(self, media_id).await;
         }
@@ -1200,9 +1237,12 @@ impl BrainState {
     }
 
     pub(crate) async fn run_history_hydration(&self) {
-        let Ok(candidates) = self.db.unhydrated_history_candidates(48).await else {
+        let Ok(mut candidates) = self.db.unhydrated_history_candidates(48).await else {
             return;
         };
+        // Saved wrestling history is never hydrated while the section is off.
+        let wrestling = self.wrestling_enabled();
+        candidates.retain(|(id, kind, tmdb_id)| !wrestling::provider_blocked(wrestling, id, *kind, *tmdb_id));
         futures::stream::iter(candidates.into_iter().map(|(id, kind, tmdb_id)| async move {
             let _ = self.hydrate_history_item(&id, kind, tmdb_id).await;
         }))
@@ -1965,8 +2005,11 @@ impl BrainState {
             OutcomeSignal, RoomPrefs,
         };
         let kind = request.kind;
+        // A wrestling show or event is matched date-first (see
+        // `wrestling::WrestlingTarget::identity`); local reads only.
+        let wrestling_target = wrestling::target_for_request(self, request).await;
         let mut exact_movie = false;
-        if kind == MediaKind::Movie {
+        if kind == MediaKind::Movie && wrestling_target.is_none() {
             let wanted = significant_title_tokens(&request.title);
             let mask: Vec<bool> = candidates
                 .iter()
@@ -2101,9 +2144,21 @@ impl BrainState {
                 let is_local = local::is_candidate(c);
                 let identity = match kind {
                     _ if is_local => IdentityTier::Exact,
-                    MediaKind::Movie if exact_movie => IdentityTier::Exact,
-                    MediaKind::Movie => IdentityTier::Plausible,
-                    _ => episode_identity(&c.raw_title, c.filename.as_deref(), &wanted_episodes, kind),
+                    MediaKind::Movie => match wrestling_target
+                        .as_ref()
+                        .and_then(|w| w.identity(&c.raw_title, c.filename.as_deref()))
+                    {
+                        Some(tier) => tier,
+                        None if exact_movie => IdentityTier::Exact,
+                        None => IdentityTier::Plausible,
+                    },
+                    _ => episode_identity(
+                        &c.raw_title,
+                        c.filename.as_deref(),
+                        &wanted_episodes,
+                        kind,
+                        wrestling_target.as_ref(),
+                    ),
                 };
                 let foreign = is_foreign_only_release(
                     &c.raw_title,
@@ -2544,6 +2599,9 @@ impl BrainState {
         kind: MediaKind,
         tmdb_hint: Option<u64>,
     ) -> Option<MediaItem> {
+        if wrestling::provider_blocked(self.wrestling_enabled(), media_id, kind, tmdb_hint) {
+            return None;
+        }
         match self.hydrate_details(media_id, kind, tmdb_hint).await? {
             Hydration::Ready(item) => Some(item),
             Hydration::Fetched { merged, marker, observed_at } => {
@@ -2584,6 +2642,10 @@ impl BrainState {
         kind: MediaKind,
         tmdb_hint: Option<u64>,
     ) -> Option<Hydration> {
+        // A disabled wrestling section never reaches TMDb.
+        if wrestling::provider_blocked(self.wrestling_enabled(), media_id, kind, tmdb_hint) {
+            return None;
+        }
         let cached = self.db.get_catalog_item(media_id).await.ok().flatten();
         if let Some(item) = &cached
             && !needs_hydration(item)
@@ -3120,18 +3182,70 @@ fn is_foreign_only_release(
     !tagged_langs.contains(&wanted_lang)
 }
 
+/// Wrestling cards never sit in `continue-movies` / `continue-tv` (on or
+/// off). While the section is on they move to their own `continue-wrestling`
+/// rail right after `continue-anime`; while it is off they are dropped from
+/// every rail, so a household that never enabled it gets the exact
+/// pre-wrestling payload.
+fn partition_wrestling_rails(rails: &mut Vec<HomeRail>, enabled: bool) {
+    let mut continuing: Vec<MediaItem> = Vec::new();
+    for rail in rails.iter_mut() {
+        if rail.id.starts_with("continue-") {
+            if rail.items.iter().any(wrestling::is_wrestling_item) {
+                let (hit, rest): (Vec<_>, Vec<_>) =
+                    std::mem::take(&mut rail.items).into_iter().partition(wrestling::is_wrestling_item);
+                rail.items = rest;
+                continuing.extend(hit);
+            }
+        } else if !enabled {
+            rail.items.retain(|item| !wrestling::is_wrestling_item(item));
+        }
+    }
+    if !enabled {
+        return;
+    }
+    continuing.iter_mut().for_each(wrestling::tag_genre);
+    continuing.sort_by(|a, b| {
+        let at = |i: &MediaItem| i.progress.as_ref().map(|p| p.last_played);
+        at(b).cmp(&at(a))
+    });
+    let at = rails
+        .iter()
+        .position(|r| r.id == "continue-anime")
+        .map_or(rails.len().min(3), |idx| idx + 1);
+    rails.insert(
+        at,
+        HomeRail {
+            id: wrestling::CONTINUE_RAIL.into(),
+            section: wrestling::SECTION.into(),
+            title: "Continue Watching".into(),
+            card_style: CardStyle::Landscape,
+            items: continuing,
+        },
+    );
+}
+
 /// Episode identity from an explicit `SxxEyy` marker in the filename (or the
 /// label's first line). A single marker naming another episode is ambiguous;
 /// ranges and multi-episode files stay plausible. Anime numbering (absolute,
 /// cour splits) disagrees with TMDb too often to veto on, so anime never
 /// becomes ambiguous.
+///
+/// A wrestling weekly show (`wrestling`) is matched date-first: shoulder
+/// programming is ambiguous, an air date within ±1 day is exact even when
+/// `SxxEyy` is absent or disagrees, any other date is ambiguous; only a
+/// name without dates falls through to the `SxxEyy` rules.
 fn episode_identity(
     raw_title: &str,
     filename: Option<&str>,
     wanted: &[(u16, u16)],
     kind: MediaKind,
+    wrestling: Option<&wrestling::WrestlingTarget>,
 ) -> velvet_ranker::IdentityTier {
     use velvet_ranker::IdentityTier;
+    if let Some(tier) = wrestling.and_then(|w| w.identity(raw_title, filename)) {
+        return tier;
+    }
     let text = filename.unwrap_or_else(|| raw_title.lines().next().unwrap_or_default());
     let markers = episode_markers(text);
     if markers.is_empty() || wanted.is_empty() {
@@ -3974,7 +4088,7 @@ mod tests {
         assert!(episode_markers("XS01E03").is_empty());
         assert!(episode_markers("Show.S01E0345").is_empty());
         assert_eq!(
-            episode_identity("Show.S01E04", None, &[(1, 3)], MediaKind::Anime),
+            episode_identity("Show.S01E04", None, &[(1, 3)], MediaKind::Anime, None),
             velvet_ranker::IdentityTier::Plausible,
             "anime numbering never vetoes"
         );

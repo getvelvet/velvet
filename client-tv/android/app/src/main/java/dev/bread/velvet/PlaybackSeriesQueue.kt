@@ -72,6 +72,10 @@ class PlaybackSeriesQueue(
         initialContext.mediaId.startsWith("work:") ||
         hasAnimeGenre(initialContext.item)
         private set
+
+    /** A wrestling show (the Brain tags it with the "Wrestling" genre): no Up Next countdown. */
+    var isWrestling: Boolean = hasGenre(initialContext.item, WRESTLING_GENRE)
+        private set
     var backdropPath: String? =
         initialContext.item?.str("backdrop_path") ?: initialContext.item?.str("landscape_path")
         private set
@@ -184,6 +188,7 @@ class PlaybackSeriesQueue(
             seriesItem = context.item
             context.item.str("title")?.takeIf { it.isNotEmpty() }?.let { showTitle = it }
             isAnime = isAnime || context.kind == "anime" || context.mediaId.startsWith("anime:") || hasAnimeGenre(context.item)
+            isWrestling = isWrestling || hasGenre(context.item, WRESTLING_GENRE)
             backdropPath = context.item.str("backdrop_path") ?: context.item.str("landscape_path") ?: backdropPath
             if (originalLanguage == null) {
                 TrackCatalog.normalizeLanguageTag(context.item.str("original_language"))?.let { originalLanguage = it }
@@ -388,6 +393,7 @@ class PlaybackSeriesQueue(
             seriesItem = item
             item.str("title")?.takeIf { it.isNotEmpty() }?.let { showTitle = it }
             isAnime = isAnime || item.str("kind") == "anime" || hasAnimeGenre(item)
+            isWrestling = isWrestling || hasGenre(item, WRESTLING_GENRE)
             backdropPath = item.str("backdrop_path") ?: item.str("landscape_path") ?: backdropPath
             TrackCatalog.normalizeLanguageTag(item.str("original_language"))?.let { originalLanguage = it }
         }
@@ -735,6 +741,7 @@ class PlaybackSeriesQueue(
             .put("series_id", seriesId)
             .put("show_title", showTitle)
             .put("is_anime", isAnime)
+            .put("is_wrestling", isWrestling)
             .put("current_season", currentSeason)
             .put("current_episode", currentEpisode)
             .put("episode_title", episodeTitle)
@@ -779,10 +786,14 @@ class PlaybackSeriesQueue(
         private fun overlapSecs(aStart: Double, aEnd: Double, bStart: Double, bEnd: Double): Double =
             min(aEnd, bEnd) - max(aStart, bStart)
 
-        private fun hasAnimeGenre(item: JSONObject?): Boolean {
+        private const val WRESTLING_GENRE = "Wrestling"
+
+        private fun hasAnimeGenre(item: JSONObject?): Boolean = hasGenre(item, "anime")
+
+        private fun hasGenre(item: JSONObject?, genre: String): Boolean {
             val arr = item?.optJSONArray("genres") ?: return false
             for (i in 0 until arr.length()) {
-                if (arr.optString(i, "").equals("anime", ignoreCase = true)) return true
+                if (arr.optString(i, "").equals(genre, ignoreCase = true)) return true
             }
             return false
         }

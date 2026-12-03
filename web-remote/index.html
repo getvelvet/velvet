@@ -347,6 +347,7 @@
         <button type="button" role="radio" aria-checked="true" tabindex="0" data-section="movies">Movies</button>
         <button type="button" role="radio" aria-checked="false" tabindex="-1" data-section="tv">Series</button>
         <button type="button" role="radio" aria-checked="false" tabindex="-1" data-section="anime">Anime</button>
+        <button type="button" role="radio" aria-checked="false" tabindex="-1" data-section="wrestling" id="browse-section-wrestling" hidden>Wrestling</button>
       </div>
       <div class="chips shelf-groups" id="shelf-groups" role="radiogroup" aria-label="Shelf"></div>
       <div class="chips shelf-chips" id="shelf-chips" role="radiogroup" aria-label="Shelf picks" hidden></div>
@@ -668,6 +669,15 @@
           to add scrapers and debrid providers. You can also add a custom Stremio addon under Stream Sources.
         </p>
         <div class="setup-groups" id="setup-groups"></div>
+        <section class="setup-library" id="setup-library" aria-label="Library sections" hidden>
+          <button type="button" class="watch-night" id="setup-wrestling" role="switch" aria-checked="false" aria-labelledby="setup-wrestling-label" aria-describedby="setup-wrestling-detail">
+            <span class="watch-night-copy">
+              <span class="watch-night-title" id="setup-wrestling-label">Pro Wrestling</span>
+              <span class="watch-night-detail" id="setup-wrestling-detail">Adds a Wrestling section for the whole household. Turning it off hides it again and keeps everyone’s progress.</span>
+            </span>
+            <span class="watch-switch" aria-hidden="true"></span>
+          </button>
+        </section>
       </section>
 
       <section class="tab-panel" id="panel-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>

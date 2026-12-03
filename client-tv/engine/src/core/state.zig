@@ -1115,6 +1115,9 @@ pub const AppState = struct {
     audio_lang: types.AudioLanguagePref = .original,
     seek_step: types.SeekStep = .s15,
     instant_trailer_enabled: bool = false,
+    /// Household opt-in wrestling section (Brain `GET/POST /api/v1/wrestling/settings`).
+    /// Off: the drawer is exactly the five pre-wrestling sections.
+    wrestling_enabled: bool = false,
     auto_play_next_enabled: bool = true,
     skip_segments_mode: types.SkipSegmentsMode = .ask,
     /// Settings › Playback › Chapters (default Off): gates every chapter surface — scrub ticks,
@@ -1259,6 +1262,7 @@ pub const AppState = struct {
         if (patch.tray_hint_uses) |v| self.tray_hint_uses = v;
         if (patch.reduced_motion) |v| self.setReducedMotion(v);
         if (patch.lights_out) |v| self.setLightsOut(v, false);
+        if (patch.wrestling_enabled) |v| self.setWrestlingEnabled(v, false);
 
         if (patch.sub_default) |v| self.subtitle_default = v;
         if (patch.sub_lang) |v| self.subtitle_lang = v;
@@ -2599,7 +2603,7 @@ pub const AppState = struct {
                     .settings_options => self.focusedSettingsRow().optionCount() > 0,
                     else => false,
                 },
-                .movies, .tv_shows, .anime => switch (z) {
+                .movies, .tv_shows, .anime, .wrestling => switch (z) {
                     .top_tabs => true,
                     .category_strip => self.tabHasCategoryStrip(self.tab),
                     .content_grid => self.gridCount() > 0,
@@ -2663,7 +2667,7 @@ pub const AppState = struct {
         if (!self.playback.active) return false;
         const q = if (self.playback_queue.payload) |*p| p else return false;
         if (!q.active or q.ended or q.next_episode == null) return false;
-        if (q.suppress_up_next or q.credits_window_secs <= 0.0) return false;
+        if (q.suppress_up_next or q.is_wrestling or q.credits_window_secs <= 0.0) return false;
         if (self.playback.dur_secs < 120.0) {
             return q.buffering and self.up_next_tween.open;
         }
@@ -3186,7 +3190,7 @@ pub const AppState = struct {
             pe.next_overview_len = copyClipped(&pe.next_overview_buf, nxt.overview);
             pe.next_runtime_mins = nxt.runtime_mins;
             pe.action = .play_next;
-            pe.countdown_active = self.auto_play_next_enabled and !self.up_next_countdown_cancelled and !self.up_next_countdown_emitted;
+            pe.countdown_active = !q.is_wrestling and self.auto_play_next_enabled and !self.up_next_countdown_cancelled and !self.up_next_countdown_emitted;
             pe.countdown_secs = if (pe.countdown_active) POST_EPISODE_COUNTDOWN_SECS else 0.0;
         } else {
             pe.has_next = false;
@@ -3735,6 +3739,13 @@ pub const AppState = struct {
             },
             .movies => if (tab == .popular) .{ .group = "studio", .label = "Studios", .noun = "studio" } else null,
             .tv_shows => if (tab == .popular) .{ .group = "network", .label = "Networks", .noun = "network" } else null,
+            .wrestling => switch (tab) {
+                .trending => .{ .group = "this_week", .label = "This Week", .noun = "show" },
+                .popular => .{ .group = "promotion", .label = "Promotions", .noun = "promotion" },
+                .genres => .{ .group = "show", .label = "Shows", .noun = "show" },
+                .lists => .{ .group = "event", .label = "Events", .noun = "event" },
+                else => null,
+            },
             .search, .settings => null,
         };
     }
@@ -4399,13 +4410,56 @@ pub const AppState = struct {
         self.syncPlaybackOverlayState();
     }
 
+    // ---------------------------------------------------------------- Wrestling (opt-in)
+    /// The drawer's sections in order: the exact pre-wrestling five while wrestling is off,
+    /// with `.wrestling` right after `.anime` once the household opts in.
+    pub fn drawerSections(self: *const AppState) []const types.Section {
+        return types.Section.drawerSections(self.wrestling_enabled);
+    }
+
+    fn drawerIndexOf(self: *const AppState, section: types.Section) usize {
+        for (self.drawerSections(), 0..) |s, i| {
+            if (s == section) return i;
+        }
+        return 0;
+    }
+
+    /// Applies the household wrestling flag (from the shell's settings sync or the System row).
+    /// Turning it off while Wrestling is on screen lands on Movies immediately; `emit` asks the
+    /// shell to store the change on the Brain.
+    pub fn setWrestlingEnabled(self: *AppState, enabled: bool, emit: bool) void {
+        const changed = self.wrestling_enabled != enabled;
+        // The row the drawer highlighted, by section: Wrestling inserting or vanishing shifts
+        // every row after Anime, and the highlight must stay on the same section (Search stays
+        // Search), falling back to Movies only when Wrestling itself was highlighted.
+        const before = self.drawerSections();
+        const highlighted = before[@min(self.drawer_idx, before.len - 1)];
+        self.wrestling_enabled = enabled;
+        if (changed and !enabled and self.section == .wrestling) {
+            self.changeSection(.movies);
+            if (self.drawer.open) self.focus_zone = .drawer else self.focus_zone = self.sectionHomeZone();
+        }
+        if (self.drawer.open) {
+            const keep: types.Section = if (!enabled and highlighted == .wrestling) .movies else highlighted;
+            self.drawer_idx = self.drawerIndexOf(keep);
+        } else {
+            self.drawer_idx = self.drawerIndexOf(self.section);
+        }
+        if (emit) {
+            var buf: [64]u8 = undefined;
+            const msg = std.fmt.bufPrint(&buf, "{{\"cmd\":\"set_wrestling_enabled\",\"enabled\":{s}}}", .{if (enabled) "true" else "false"}) catch return;
+            self.pushCommand(msg);
+        }
+        if (changed) self.syncFocusTargets(false);
+    }
+
     // ---------------------------------------------------------------- Drawer
     pub fn openDrawer(self: *AppState) void {
         if (self.screen_mode != .browse) return;
         self.stopTrailerIfActive();
         self.settings_reset_armed = false;
         self.drawer.set(true, self.reduced_motion);
-        self.drawer_idx = @intFromEnum(self.section);
+        self.drawer_idx = self.drawerIndexOf(self.section);
         self.focus_zone = .drawer;
         self.syncFocusTargets(false);
         self.syncCaptionSafeRect();
@@ -4424,7 +4478,7 @@ pub const AppState = struct {
         return switch (self.section) {
             .search => .search_keyboard,
             .settings => .content_grid,
-            .movies, .tv_shows, .anime => .top_tabs,
+            .movies, .tv_shows, .anime, .wrestling => .top_tabs,
         };
     }
 
@@ -4444,10 +4498,11 @@ pub const AppState = struct {
                 if (self.drawer_idx > 0) self.drawer_idx -= 1;
             },
             .down => {
-                if (self.drawer_idx + 1 < types.Section.count) self.drawer_idx += 1;
+                if (self.drawer_idx + 1 < self.drawerSections().len) self.drawer_idx += 1;
             },
             .select => {
-                const next: types.Section = @enumFromInt(self.drawer_idx);
+                const sections = self.drawerSections();
+                const next = sections[@min(self.drawer_idx, sections.len - 1)];
                 if (next != self.section) self.changeSection(next);
                 self.closeDrawer();
             },
@@ -4805,6 +4860,8 @@ pub const AppState = struct {
                 buf[n] = .device_codecs;
                 n += 1;
                 buf[n] = .about_velvet;
+                n += 1;
+                buf[n] = .wrestling_section;
                 n += 1;
                 buf[n] = .clear_cache;
                 n += 1;
@@ -5166,6 +5223,7 @@ pub const AppState = struct {
                 self.instant_trailer_enabled = !self.instant_trailer_enabled;
                 self.emitPlaybackSettings();
             },
+            .wrestling_section => self.setWrestlingEnabled(!self.wrestling_enabled, true),
             .auto_play_next => {
                 self.auto_play_next_enabled = !self.auto_play_next_enabled;
                 self.emitPlaybackSettings();
@@ -8595,6 +8653,7 @@ pub const AppState = struct {
         // Instant Trailer dwell timer (Browse poster wall only)
         self.trailer_dwelling = false;
         if (self.instant_trailer_enabled and
+            self.section != .wrestling and
             !self.trailer_requested_for_focus and
             self.screen_mode == .browse and
             !self.drawer.open and

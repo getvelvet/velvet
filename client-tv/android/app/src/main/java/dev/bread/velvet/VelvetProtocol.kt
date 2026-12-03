@@ -304,6 +304,9 @@ sealed interface EngineCommand {
      */
     data class SetLightsOut(val mins: Int?) : EngineCommand
 
+    /** Settings › System › Wrestling: the household opt-in (stored on the Brain). */
+    data class SetWrestlingEnabled(val enabled: Boolean) : EngineCommand
+
     /** Projectionist Rail › Picture: zoom non-16:9 video to fill ([fill]) or show it whole. */
     data class SetVideoFit(val fill: Boolean) : EngineCommand
     data class RestoreHistory(val removalId: String, val mediaId: String) : EngineCommand
@@ -548,6 +551,7 @@ sealed interface EngineCommand {
                     o.isNull("mins") -> SetLightsOut(null)
                     else -> o.intOrNull("mins")?.let { normalizeLightsOutMins(it) }?.let { SetLightsOut(it) }
                 }
+                "set_wrestling_enabled" -> (o.opt("enabled") as? Boolean)?.let { SetWrestlingEnabled(it) }
                 "set_video_fit" -> when (o.str("mode")) {
                     "fill" -> SetVideoFit(true)
                     "fit" -> SetVideoFit(false)
@@ -636,6 +640,9 @@ sealed interface RemoteCommand {
      */
     data class HouseholdPrefs(val lightsOutMins: Int?, val rev: Long) : RemoteCommand
 
+    /** `wrestling_prefs` (broadcast): the household turned its Wrestling section on or off. */
+    data class WrestlingPrefs(val enabled: Boolean, val rev: Long) : RemoteCommand
+
     companion object {
         /** Returns null for other devices' commands and for events a TV only ever sends. */
         fun parse(json: String, deviceId: String): RemoteCommand? {
@@ -669,6 +676,10 @@ sealed interface RemoteCommand {
                     o.intOrNull("lights_out_mins")?.let { EngineCommand.normalizeLightsOutMins(it) } ?: return null
                 }
                 return HouseholdPrefs(mins, o.optLong("rev", 0L))
+            }
+            if (type == "wrestling_prefs") {
+                val enabled = o.opt("enabled") as? Boolean ?: return null
+                return WrestlingPrefs(enabled, o.optLong("rev", 0L))
             }
             if (type == "watch_progress") {
                 return o.optJSONObject("progress")?.takeIf { it.str("media_id") != null }?.let { ProgressUpdated(it) }

@@ -248,7 +248,7 @@ fn fixture(seed: u64, n: usize) -> Fixture {
         let scheduled = match domain {
             WorkDomain::Anime => r.chance(45),
             WorkDomain::Tv => r.chance(10),
-            WorkDomain::Movie => false,
+            WorkDomain::Movie | WorkDomain::Wrestling => false,
         };
         if scheduled {
             f.scheds.push(FSched {
@@ -973,7 +973,7 @@ async fn committed_lens_view_matches_sql_pages_and_driver_accounting() {
     for query in queries {
         let mut p = params(&format!("{query}&limit=4"));
         let limits = if query.contains("tags_none=space") {
-            Limits { visit_budget: 12, driver_cap: 0 }
+            Limits { visit_budget: 12, driver_cap: 0, ..Limits::default() }
         } else {
             Limits::default()
         };
@@ -1106,7 +1106,7 @@ async fn deep_pages_and_budget_exhaustion_report_partial_and_resume_exactly() {
     // Force the walk (the rare tag would otherwise drive) with a small budget.
     let base = params("domain=movie&formats=movie&tags_all=rare,common&limit=3");
     for budget in [100, 257, 4096] {
-        let limits = Limits { driver_cap: 0, visit_budget: budget };
+        let limits = Limits { driver_cap: 0, visit_budget: budget, ..Limits::default() };
         let (ids, pages) = walk_pages(&db, &base, limits).await;
         let applied = &pages[0].0.applied_lens;
         assert_eq!(ids, oracle.ordered(&applied.query, applied.effective_sort), "budget {budget}");

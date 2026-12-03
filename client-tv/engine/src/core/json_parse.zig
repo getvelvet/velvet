@@ -840,6 +840,7 @@ pub fn parsePlaybackQueuePayload(allocator: std.mem.Allocator, json_bytes: []con
         .series_id = &.{},
         .show_title = &.{},
         .is_anime = getBool(root, "is_anime"),
+        .is_wrestling = getBool(root, "is_wrestling"),
         .current_season = current_season,
         .current_episode = if (getU64(root, "current_episode")) |n| @intCast(@min(n, 65535)) else 1,
         .episode_title = &.{},
@@ -959,6 +960,7 @@ pub const SettingsPatch = struct {
     tray_hint_uses: ?u8 = null,
     reduced_motion: ?bool = null,
     lights_out: ?types.LightsOut = null,
+    wrestling_enabled: ?bool = null,
 
     sub_default: ?types.SubtitleDefaultMode = null,
     sub_lang: ?types.SubtitleLanguagePref = null,
@@ -1032,6 +1034,7 @@ pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) 
     patch.chapters_enabled = getBoolOpt(o, "chapters_enabled");
     if (getU64(o, "tray_hint_uses")) |n| patch.tray_hint_uses = @intCast(@min(n, 255));
     patch.reduced_motion = getBoolOpt(o, "reduced_motion");
+    patch.wrestling_enabled = getBoolOpt(o, "wrestling_enabled");
     // `null` is Off (distinct from a missing key, which leaves Lights out unchanged); a number
     // must be a plausible bedtime (17:00..24:00 or 00:00..04:00, 1440 -> 0).
     if (o.get("lights_out_mins")) |v| switch (v) {

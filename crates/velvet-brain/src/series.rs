@@ -375,6 +375,7 @@ pub async fn fetch_feed_page(
         }
     };
 
+    crate::wrestling::retain_visible(&mut items, state.wrestling_enabled());
     // Progress is per-user state: never cached, attached in one batched query.
     if let Err(err) = state.db.attach_latest_progress(&mut items).await {
         tracing::debug!(feed, error = %err, "batched feed progress failed");
@@ -411,6 +412,9 @@ async fn fetch_history_feed_page(
         .db
         .history_items(section, page, HISTORY_PAGE_SIZE)
         .await?;
+    // Wrestling history lives only in `history_wrestling`, never in TV,
+    // movie or anime history (on or off; disabling never deletes it).
+    items.retain(|item| !crate::wrestling::is_wrestling_item(item));
 
     // TMDb titles hydrate from TMDb; native `al:` / `work:` titles from AniList.
     let unhydrated: Vec<(usize, String, MediaKind, Option<u64>)> = items
@@ -674,17 +678,25 @@ pub async fn fetch_series_detail(
         .into_iter()
         .filter(|s| s.episode_count.unwrap_or(0) > 0 && s.season_number >= 0)
         .collect();
-    raw_seasons.sort_by_key(|s| {
-        if s.season_number == 0 {
-            u16::MAX
-        } else {
-            s.season_number as u16
-        }
-    });
+    // A wrestling weekly show is newest-first (its newest year is what
+    // anyone watches) and always opens on its newest season.
+    let wrestling_show = crate::wrestling::weekly_show_by_tmdb(tmdb_id);
+    if wrestling_show.is_some() {
+        crate::wrestling::sort_seasons_newest_first(&mut raw_seasons, |s| s.season_number as u16);
+    } else {
+        raw_seasons.sort_by_key(|s| {
+            if s.season_number == 0 {
+                u16::MAX
+            } else {
+                s.season_number as u16
+            }
+        });
+    }
 
     // Validate the prediction against the show, falling back to the first
     // regular season (or Specials if it is the only season).
     let active_season = last_season
+        .filter(|_| wrestling_show.is_none())
         .filter(|s| raw_seasons.iter().any(|x| x.season_number as u16 == *s))
         .or_else(|| raw_seasons.first().map(|s| s.season_number as u16))
         .unwrap_or(1);
@@ -750,7 +762,8 @@ pub async fn fetch_series_detail(
                         format!("Season {snum}")
                     }
                 }),
-            overview: s.overview.unwrap_or_default(),
+            // A wrestling season overview can name champions: never shipped.
+            overview: if wrestling_show.is_some() { String::new() } else { s.overview.unwrap_or_default() },
             air_date: s.air_date.filter(|d| !d.trim().is_empty()),
             episode_count: s.episode_count.unwrap_or(0),
             poster_path,
@@ -762,7 +775,12 @@ pub async fn fetch_series_detail(
     // A speculative next season is only used if the actual episode list
     // confirms that Next Up should advance into it; otherwise dropping
     // `spec_next` aborts the in-flight request immediately.
-    let next_season_episodes = match next_season_needed(&season_resp.episodes, &all_progress, &seasons) {
+    let next_needed = if wrestling_show.is_some() {
+        None
+    } else {
+        next_season_needed(&season_resp.episodes, &all_progress, &seasons)
+    };
+    let next_season_episodes = match next_needed {
         Some(next) => {
             let detail = match spec_next {
                 Some((season, handle)) if season == next => match handle.join().await {
@@ -779,14 +797,16 @@ pub async fn fetch_series_detail(
         None => Vec::new(),
     };
     ensure_air_ledger_from_cache(state, tmdb_id, active_season).await;
-    let next_up = compute_next_up(
-        &season_resp.episodes,
-        &all_progress,
-        &seasons,
-        &next_season_episodes,
-    );
+    let next_up = if wrestling_show.is_some() {
+        crate::wrestling::next_up(&season_resp.episodes)
+    } else {
+        compute_next_up(&season_resp.episodes, &all_progress, &seasons, &next_season_episodes)
+    };
 
     crate::anime_enrich::refresh_crosswalk_ratings(state, std::slice::from_mut(&mut item), Some(state)).await;
+    if wrestling_show.is_some() {
+        crate::wrestling::tag_genre(&mut item);
+    }
     Ok(SeriesDetailResponse {
         item,
         seasons,
@@ -827,15 +847,17 @@ async fn season_episodes_with_progress(
     detail: TmdbSeasonDetail,
 ) -> SeasonEpisodesResponse {
     let mut progress_map = build_progress_map(all_progress);
+    let wrestling_show = crate::wrestling::weekly_show_by_tmdb(tmdb_id);
 
     // Cache stills for an eager window (bounded concurrency) around where
     // the viewer is; every other episode gets its content-addressed URL now
     // and is fetched through on demand / prewarmed in the background.
+    // A wrestling still can show a finish: never fetched or shipped.
     let still_urls: Vec<Option<String>> = detail
         .episodes
         .iter()
         .map(|ep| match ep.still_path.as_deref() {
-            Some(p) if !p.is_empty() => Some(format!("{TMDB_IMG}/w780{p}")),
+            Some(p) if !p.is_empty() && wrestling_show.is_none() => Some(format!("{TMDB_IMG}/w780{p}")),
             _ => None,
         })
         .collect();
@@ -893,6 +915,9 @@ async fn season_episodes_with_progress(
         episodes.iter_mut().map(|ep| ((ep.season, ep.episode), &mut ep.rating)),
     )
     .await;
+    if let Some(show) = wrestling_show {
+        crate::wrestling::present_episodes(show, &mut episodes, Utc::now().date_naive());
+    }
 
     SeasonEpisodesResponse {
         media_id: format!("series:{tmdb_id}"),
@@ -1244,6 +1269,23 @@ pub(crate) async fn cached_episode_runtime_secs(
     (mins > 0).then_some(u32::from(mins) * 60)
 }
 
+/// An episode's air date from the cached season (never fetched: the resolve
+/// path must not reach a provider).
+pub(crate) async fn cached_episode_air_date(
+    state: &BrainState,
+    tmdb_id: u64,
+    season: u16,
+    episode: u16,
+) -> Option<NaiveDate> {
+    let raw = state.db.kv_get(&season_cache_key(tmdb_id, season)).await.ok()??;
+    let detail: TmdbSeasonDetail = serde_json::from_str(&raw).ok()?;
+    let ep = detail
+        .episodes
+        .into_iter()
+        .find(|ep| ep.episode_number == episode && ep.season_number.unwrap_or(season) == season)?;
+    parse_air_date(ep.air_date.as_deref())
+}
+
 async fn load_season_raw(
     state: &BrainState,
     tmdb_id: u64,
@@ -1495,7 +1537,11 @@ pub(crate) fn progress_series_season(progress: &WatchProgress) -> Option<(u64, u
 
 pub async fn rebuild_air_ledger(state: &BrainState, tmdb_id: u64, anchor: u16) {
     let job = format!("upnext:{tmdb_id}");
-    if !state.has_secret("tmdb") || !state.try_begin_job(&job) {
+    // A disabled wrestling section never reaches TMDb, saved progress or not.
+    if crate::wrestling::show_fetch_blocked(state.wrestling_enabled(), tmdb_id)
+        || !state.has_secret("tmdb")
+        || !state.try_begin_job(&job)
+    {
         return;
     }
     if let Err(err) = rebuild_air_ledger_inner(state, tmdb_id, anchor).await {
@@ -1557,8 +1603,11 @@ pub async fn refresh_up_next_index(state: &BrainState) {
         return;
     }
     match state.db.watched_series_candidates().await {
-        Ok(candidates) => {
+        Ok(mut candidates) => {
             let now = Utc::now();
+            // Saved wrestling progress is never indexed while the section is off.
+            let wrestling = state.wrestling_enabled();
+            candidates.retain(|(tmdb_id, _, _)| !crate::wrestling::show_fetch_blocked(wrestling, *tmdb_id));
             futures::stream::iter(candidates)
                 .for_each_concurrent(4, |(tmdb_id, anchor, _)| async move {
                     let stale =

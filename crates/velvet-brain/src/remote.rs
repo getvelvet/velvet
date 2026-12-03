@@ -583,6 +583,22 @@ impl RemoteHub {
         }
     }
 
+    /// The wrestling section was turned on or off: every screen hears it.
+    pub fn broadcast_wrestling_prefs(&self, prefs: &crate::wrestling::WrestlingPrefs) {
+        if self.connection_count() != 0 {
+            self.broadcast_raw(crate::wrestling::prefs_message(prefs));
+        }
+    }
+
+    /// Bring one (re)connecting screen up to date with the wrestling flag,
+    /// only once the household has ever set it (a household that never
+    /// touched it sees no new event).
+    pub fn send_wrestling_prefs(&self, connection_id: Uuid, prefs: &crate::wrestling::WrestlingPrefs) {
+        if prefs.rev > 0 {
+            self.send_to_connection(connection_id, crate::wrestling::prefs_message(prefs));
+        }
+    }
+
     /// Bring one (re)connecting screen up to date with the household's
     /// preferences.
     pub fn send_household_prefs(&self, connection_id: Uuid, prefs: &velvet_proto::HouseholdPrefs) {

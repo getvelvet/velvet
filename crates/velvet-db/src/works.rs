@@ -1431,8 +1431,11 @@ async fn create_legacy_works(
             pending.set(key, LegacyWork { work_id, domain });
             continue;
         }
-        let (entity_kind, domain) = shapes[&key];
-        let seed = seed_alias_target(&key, domain);
+        let (entity_kind, shaped) = shapes[&key];
+        let seed = seed_alias_target(&key, shaped);
+        // A reserved key (an opt-in section's curated title) is created in
+        // its section's domain, never in the domain its evidence suggests.
+        let domain = read(&cache.reserved_domains).get(&key).copied().unwrap_or(shaped);
         let is_anilist_key = key.starts_with("al:");
         let compatible = |kind: EntityKind| match entity_kind {
             EntityKind::Movie => kind == EntityKind::Movie,
@@ -1450,7 +1453,12 @@ async fn create_legacy_works(
         };
         let probe = seeds.get(&key);
         if let Some(&(work_id, kind, existing_domain)) = probe.and_then(|p| p.adopt.as_ref())
-            && compatible(kind)
+            && (compatible(kind)
+                // A wrestling premium live event is seeded as a special; its
+                // legacy `movie:` key adopts it rather than splitting it.
+                || (entity_kind == EntityKind::Movie
+                    && kind == EntityKind::Special
+                    && existing_domain == WorkDomain::Wrestling))
         {
             if !pending.is_claimed(cache, work_id) && !has_projection_receipts(conn, work_id).await? {
                 alias_rows.push(alias_params(

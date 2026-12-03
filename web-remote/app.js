@@ -712,6 +712,7 @@
       setLinkState("live");
       if (!setupStatus && !setupUnsupported) loadSetupStatus({ silent: true });
       loadHousehold();
+      loadWrestling();
       render();
     });
 
@@ -870,6 +871,11 @@
       applyWatchedChanged(event);
       return;
     }
+    if (event.type === "wrestling_prefs") {
+      // The household turned the opt-in Wrestling section on or off (TV, another phone, or us).
+      applyWrestling(wrestlingPrefsFrom(event));
+      return;
+    }
     if (event.type === "household_prefs") {
       // The TV or another phone changed lights out; an older event never undoes a newer choice.
       applyHousehold(householdPrefsFrom(event), { fromEvent: true });
@@ -1000,7 +1006,7 @@
     container.addEventListener("keydown", (event) => {
       const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
       if (!step) return;
-      const radios = [...container.querySelectorAll('[role="radio"]')];
+      const radios = [...container.querySelectorAll('[role="radio"]')].filter((radio) => !radio.hidden);
       const index = radios.indexOf(document.activeElement);
       if (index < 0) return;
       event.preventDefault();
@@ -2124,6 +2130,10 @@
   const LIGHTS_OUT_KEY = "velvet.lightsOut"; // offline cache of the brain's household pref: minutes, or "off"
   const LIGHTS_OUT_SYNCED_KEY = "velvet.lightsOut.synced";
   const HOUSEHOLD_PREFS_PATH = "/api/v1/household/prefs";
+  const WRESTLING_SETTINGS_PATH = "/api/v1/wrestling/settings";
+  const WRESTLING_DISCOVERY_PATH = "/api/v1/wrestling/discovery";
+  /** The opt-in Wrestling flag as the brain last told us (`known` once it answered at all). */
+  const wrestling = { enabled: false, rev: 0, known: false, pending: false, gen: 0 };
   // Lights out lives between 5 PM and 4 AM, in minutes after midnight (Midnight is 0).
   const LIGHTS_OUT_FROM_MINS = 17 * 60;
   const LIGHTS_OUT_TO_MINS = 4 * 60;
@@ -4467,6 +4477,8 @@
     movies: { trending: "trending_movies", trendingLabel: "Trending", groups: [["studio", "Studios"], ["genre", "Genres"], ["list", "Lists"]] },
     tv: { trending: "trending_tv", trendingLabel: "Trending", groups: [["network", "Networks"], ["genre", "Genres"], ["list", "Lists"]] },
     anime: { trending: "trending_anime", trendingLabel: "Trending", groups: [["studio", "Studios"], ["genre", "Genres"], ["list", "Lists"]], season: true },
+    // Opt-in: reachable only while the household has Wrestling on (see `applyWrestling`).
+    wrestling: { trending: "wrestling_this_week", trendingLabel: "This Week", groups: [["promotion", "Promotions"], ["show", "Shows"], ["event", "Events"]] },
   };
 
   /**
@@ -4585,13 +4597,18 @@
     loadContinue();
     setText($("browse-status"), "Gathering titles…");
     try {
-      const [main, anime] = await Promise.all([
+      const wrestlingGen = wrestling.gen;
+      const [main, anime, ring] = await Promise.all([
         getJson("/api/v1/discovery").catch(() => null),
         getJson("/api/v1/anime/discovery").catch(() => null),
+        // Never asked for while the household has Wrestling off.
+        wrestling.enabled ? getJson(WRESTLING_DISCOVERY_PATH).catch(() => null) : null,
       ]);
       const categories = [
-        ...(Array.isArray(main?.categories) ? main.categories.filter((c) => c?.section !== "anime") : []),
+        ...(Array.isArray(main?.categories) ? main.categories.filter((c) => c?.section !== "anime" && c?.section !== "wrestling") : []),
         ...(Array.isArray(anime?.categories) ? anime.categories : []),
+        // A flag change mid-load already (re)fetched the Wrestling shelves: keep those.
+        ...(!wrestling.enabled ? [] : wrestlingGen === wrestling.gen ? wrestlingCategoriesFrom(ring) : browse.categories.filter((c) => c?.section === "wrestling")),
       ];
       // Anime discovery unavailable: fall back to the legacy catalog's anime shelves.
       if (!Array.isArray(anime?.categories) && Array.isArray(main?.categories)) {
@@ -4667,6 +4684,7 @@
 
   function selectSection(section, { force = false } = {}) {
     if (!BROWSE_SECTIONS[section]) return;
+    if (section === "wrestling" && !wrestling.enabled) return;
     if (!force && section === browse.section && browse.groupKey) return;
     browse.section = section;
     for (const button of $("browse-sections").children) {
@@ -4709,7 +4727,7 @@
     row.hidden = group.chips.length === 0;
     row.setAttribute("aria-label", group.chipsLabel || group.label);
     const active = group.chips.find((c) => c.id === chipId)?.id || group.defaultChip || null;
-    const SECTION_NOUN = { movies: "movies", tv: "series", anime: "anime" };
+    const SECTION_NOUN = { movies: "movies", tv: "series", anime: "anime", wrestling: "wrestling" };
     const labelGrid = (id) => {
       const chipLabel = group.key === "tonight"
         ? id === "lights:off" ? "Tonight" : `Ending before ${group.chips.find((c) => c.id === id)?.label || ""}`
@@ -4924,6 +4942,12 @@
     episodeWatchedBody,
     detailView: () => ({ selectedKey: detail.selectedKey, printsKey: detail.printsKey }),
     householdView: () => ({ lightsOut: household.lightsOut, rev: household.rev, pending: household.pending }),
+    loadWrestling,
+    applyWrestling,
+    setWrestlingEnabled,
+    selectSection,
+    wrestlingView: () => ({ enabled: wrestling.enabled, rev: wrestling.rev, known: wrestling.known }),
+    browseView: () => ({ section: browse.section, loaded: browse.loaded, sections: [...new Set(browse.categories.map((c) => c.section))] }),
   };
 
   async function loadFeed(feed, { append = false } = {}) {
@@ -5013,6 +5037,92 @@
   radioKeys($("browse-sections"));
   radioKeys($("shelf-groups"));
   radioKeys($("shelf-chips"));
+
+  /* ---------- Opt-in Wrestling ---------- */
+
+  /**
+   * The household's opt-in Wrestling section. The flag lives on the brain
+   * (`GET|POST /api/v1/wrestling/settings`, pushed as `wrestling_prefs`).
+   * While it is off nothing changes: the fourth Browse radio stays hidden and
+   * `/api/v1/wrestling/discovery` is never requested.
+   */
+  function wrestlingPrefsFrom(raw) {
+    if (!raw || typeof raw !== "object" || typeof raw.enabled !== "boolean") return null;
+    return { enabled: raw.enabled, rev: Number.isInteger(raw.rev) && raw.rev >= 0 ? raw.rev : 0 };
+  }
+
+  function wrestlingCategoriesFrom(raw) {
+    return (Array.isArray(raw?.categories) ? raw.categories : []).filter((c) => c?.section === "wrestling");
+  }
+
+  function renderWrestling() {
+    $("browse-section-wrestling").hidden = !wrestling.enabled;
+    const toggle = $("setup-wrestling");
+    toggle.setAttribute("aria-checked", String(wrestling.enabled));
+    toggle.disabled = wrestling.pending;
+    $("setup-library").hidden = !wrestling.known;
+  }
+
+  /** Adopts the brain's flag unless it is older than the one we hold. */
+  function applyWrestling(prefs) {
+    if (!prefs || prefs.rev < wrestling.rev) return false;
+    wrestling.rev = prefs.rev;
+    wrestling.known = true;
+    const changed = prefs.enabled !== wrestling.enabled;
+    wrestling.enabled = prefs.enabled;
+    if (changed) {
+      wrestling.gen++;
+      browse.categories = browse.categories.filter((c) => c?.section !== "wrestling");
+      if (!wrestling.enabled) {
+        browse.selection.delete("wrestling");
+        if (browse.section === "wrestling") {
+          browse.section = "movies";
+          if (browse.loaded && browse.categories.length) selectSection("movies", { force: true });
+        }
+      } else if (browse.loaded) loadWrestlingDiscovery();
+    }
+    renderWrestling();
+    return changed;
+  }
+
+  /** Adds the Wrestling shelves to a loaded Browse once the household turns the section on. */
+  async function loadWrestlingDiscovery() {
+    if (!wrestling.enabled) return;
+    const gen = wrestling.gen;
+    const ring = await getJson(WRESTLING_DISCOVERY_PATH).catch(() => null);
+    if (gen !== wrestling.gen || !wrestling.enabled) return;
+    browse.categories = [...browse.categories.filter((c) => c?.section !== "wrestling"), ...wrestlingCategoriesFrom(ring)];
+    if (browse.section === "wrestling") selectSection("wrestling", { force: true });
+  }
+
+  /** On connect: the household's flag (an older brain without the route keeps it off and the row hidden). */
+  async function loadWrestling() {
+    try {
+      applyWrestling(wrestlingPrefsFrom(await getJson(WRESTLING_SETTINGS_PATH)));
+    } catch { /* off until the brain answers */ }
+  }
+
+  /** Setup › Pro Wrestling. The brain owns the flag; on failure the row shows the real one. */
+  async function setWrestlingEnabled(enabled) {
+    if (wrestling.pending) return;
+    wrestling.pending = true;
+    renderWrestling();
+    try {
+      const res = await apiJson(WRESTLING_SETTINGS_PATH, { method: "POST", body: { enabled }, includeSetupToken: false, timeoutMs: 12000 });
+      wrestling.pending = false;
+      applyWrestling(wrestlingPrefsFrom(res));
+    } catch {
+      wrestling.pending = false;
+      toast("Couldn’t change Pro Wrestling");
+    }
+    renderWrestling();
+  }
+
+  $("setup-wrestling").addEventListener("click", () => {
+    haptic();
+    setWrestlingEnabled(!wrestling.enabled);
+  });
+  renderWrestling();
 
   /* ---------- Pairing and brain status ---------- */
 

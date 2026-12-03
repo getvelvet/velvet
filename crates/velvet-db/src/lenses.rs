@@ -199,6 +199,9 @@ impl From<turso::Error> for DiscoverError {
 pub(crate) struct Limits {
     pub driver_cap: usize,
     pub visit_budget: i64,
+    /// Domains an empty `domain` stands for, and the only domains a lens may
+    /// name: [`WorkDomain::CORE`] unless the household opted into wrestling.
+    pub scope: &'static [WorkDomain],
 }
 
 impl Default for Limits {
@@ -206,6 +209,7 @@ impl Default for Limits {
         Self {
             driver_cap: DRIVER_CAP,
             visit_budget: VISIT_BUDGET,
+            scope: &WorkDomain::CORE,
         }
     }
 }
@@ -1495,16 +1499,31 @@ impl VelvetDb {
     }
 
     /// Resolve client parameters against `now` (or a cursor's frozen
-    /// defaults) and run the lens.
+    /// defaults) and run the lens over the core domains
+    /// ([`WorkDomain::CORE`]): an empty `domain` never reaches an opt-in
+    /// domain, and naming one is [`LensError::InvalidDomain`].
     pub async fn discover_params(
         &self,
         params: &LensParams,
         now: DateTime<Utc>,
     ) -> Result<DiscoveryPage, DiscoverError> {
-        Ok(self
-            .discover_with_stats(params, now, Limits::default())
-            .await?
-            .0)
+        self.discover_params_scoped(params, now, false).await
+    }
+
+    /// [`Self::discover_params`] for a household whose opt-in wrestling
+    /// section is `wrestling_enabled`: when on, an empty `domain` spans
+    /// every domain and `domain=wrestling` is allowed.
+    pub async fn discover_params_scoped(
+        &self,
+        params: &LensParams,
+        now: DateTime<Utc>,
+        wrestling_enabled: bool,
+    ) -> Result<DiscoveryPage, DiscoverError> {
+        let limits = Limits {
+            scope: WorkDomain::visible(wrestling_enabled),
+            ..Limits::default()
+        };
+        Ok(self.discover_with_stats(params, now, limits).await?.0)
     }
 
     pub(crate) async fn discover_with_stats(
@@ -1533,7 +1552,23 @@ impl VelvetDb {
             None => pre,
             Some(p) => params.resolve_frozen(now, p.frozen_season()?)?,
         };
-        let q = &resolved.query;
+        // The asked lens (echoed, and hashed into cursors) stays exactly as
+        // requested; the planner runs a copy whose empty `domain` is the
+        // household's scope, so an opt-in domain is never reached implicitly.
+        let asked = &resolved.query;
+        if asked.domain.iter().any(|d| !limits.scope.contains(d)) {
+            return Err(LensError::InvalidDomain.into());
+        }
+        let scoped;
+        let q = if asked.domain.is_empty() && limits.scope.len() < WorkDomain::ALL.len() {
+            scoped = LensQuery {
+                domain: limits.scope.to_vec(),
+                ..asked.clone()
+            };
+            &scoped
+        } else {
+            asked
+        };
         let requested = q.sort;
         let start = match &payload {
             None => None,
@@ -1548,7 +1583,7 @@ impl VelvetDb {
                     requested
                 };
                 // 3. Both sorts and the explicit-or-frozen defaults are hashed.
-                if cursor::fingerprint(q, frozen_sort) != p.fp || p.sort != frozen_sort {
+                if cursor::fingerprint(asked, frozen_sort) != p.fp || p.sort != frozen_sort {
                     return Err(LensError::CursorMismatch.into());
                 }
                 Some((frozen_sort, p.position()?))
@@ -1613,14 +1648,14 @@ impl VelvetDb {
                 let frozen = resolved.season_default;
                 Some(cursor::encode(
                     &k,
-                    &CursorPayload::new(cursor::fingerprint(q, effective), effective, at, frozen),
+                    &CursorPayload::new(cursor::fingerprint(asked, effective), effective, at, frozen),
                 ))
             }
             _ => None,
         };
         drop(stmts);
         drop(conn);
-        let mut applied = q.clone();
+        let mut applied = asked.clone();
         applied.cursor = None;
         Ok((
             DiscoveryPage {

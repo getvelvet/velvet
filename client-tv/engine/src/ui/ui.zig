@@ -903,6 +903,7 @@ pub const VelvetUi = struct {
                 .movies => "No movies watched yet",
                 .tv_shows => "No shows watched yet",
                 .anime => "No anime watched yet",
+                .wrestling => "No wrestling watched yet",
                 else => "Nothing watched yet",
             };
             const ends_before_empty = !waiting and !app.feed_failed and app.tonightLens() == .ends_before;
@@ -1270,9 +1271,9 @@ pub const VelvetUi = struct {
             .floating = rootFloat(x, 0, 45),
         });
 
-        for (0..core.Section.count) |i| {
-            const sec: core.Section = @enumFromInt(i);
-            if (i == 3) {
+        // Off: exactly the five pre-wrestling rows; on: Wrestling right after Anime.
+        for (app.drawerSections(), 0..) |sec, i| {
+            if (sec == .search) {
                 space(1, 22);
                 open(.{
                     .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(1) } },
@@ -1281,7 +1282,7 @@ pub const VelvetUi = struct {
                 close();
                 space(1, 22);
             }
-            const major = i < 3;
+            const major = sec.isBrowsable();
             const focused = app.drawerOpen() and app.drawer_idx == i;
             const active = app.section == sec;
             const row_h: f32 = if (major) 78 else 62;
@@ -1622,6 +1623,7 @@ pub const VelvetUi = struct {
             .reset_settings => "Reset settings",
             .device_codecs => "Device & codecs",
             .about_velvet => "About Velvet",
+            .wrestling_section => "Wrestling",
         };
     }
 
@@ -1634,6 +1636,7 @@ pub const VelvetUi = struct {
             .chapters => app.chapters_enabled,
             .reduced_motion => app.reduced_motion,
             .sub_speaker_sfx => app.speaker_sfx_styling,
+            .wrestling_section => app.wrestling_enabled,
             else => null,
         };
     }
@@ -1670,7 +1673,7 @@ pub const VelvetUi = struct {
             .reset_settings => if (app.settings_reset_armed) "Confirm reset" else "Restore",
             .device_codecs => app.runtime.deviceModel(),
             .about_velvet => self.fmt("v{s}", .{app.runtime.appVersion()}),
-            .volume_leveling, .instant_trailer, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx => "",
+            .volume_leveling, .instant_trailer, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .wrestling_section => "",
         };
     }
 
@@ -2411,6 +2414,18 @@ pub const VelvetUi = struct {
                 self.settingsSpecRow("Chapters list", if (app.chapters_enabled) "In playback controls" else "Hidden", app.chapters_enabled, null);
                 self.settingsSpecRow("Intro & recap skipping", "Works independently", false, null);
                 settingsInspectorFooter("Only files with marked chapters show them. Skip intros & recaps and Up Next keep working either way.");
+            },
+            .wrestling_section => {
+                settingsInspectorHeader(
+                    "LIBRARY",
+                    "Wrestling",
+                    "Adds a Wrestling section after Anime: this week's shows, promotions and premium live events, matched by air date.",
+                    false,
+                );
+                self.settingsSpecRow("Section", if (app.wrestling_enabled) "In the menu" else "Hidden", app.wrestling_enabled, null);
+                self.settingsSpecRow("Spoilers", "No results, stills or Up Next", false, null);
+                self.settingsSpecRow("Every screen", "Shared by the household", false, null);
+                settingsInspectorFooter("Turning it off hides wrestling everywhere and keeps your progress.");
             },
             .instant_trailer => {
                 settingsInspectorHeader(

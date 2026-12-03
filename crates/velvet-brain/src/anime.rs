@@ -925,7 +925,7 @@ pub(crate) async fn display_rating(db: &velvet_db::VelvetDb, work: &WorkRecord) 
     }
     let (key, source) = match work.domain {
         WorkDomain::Anime => ("anilist", RatingSource::Anilist),
-        WorkDomain::Movie | WorkDomain::Tv => ("tmdb", RatingSource::Tmdb),
+        WorkDomain::Movie | WorkDomain::Tv | WorkDomain::Wrestling => ("tmdb", RatingSource::Tmdb),
     };
     let rating = db.work_rating(work.work_id, key).await.ok().flatten().map(|score| f32::from(score) / 10.0);
     (rating, Some(source))

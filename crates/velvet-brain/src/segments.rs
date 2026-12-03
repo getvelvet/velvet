@@ -783,6 +783,16 @@ pub(crate) async fn episode_timeline(
     query: TimelineQuery,
     input: TimelineInput,
 ) -> EpisodeSegmentsResponse {
+    if crate::wrestling::weekly_show_by_tmdb(tmdb_id).is_some() {
+        // No intro / skip databases cover wrestling: local markers only, and
+        // never an Up Next card.
+        return wrestling_guard(merge_timeline(
+            EpisodeSegmentsResponse::default(),
+            EpisodeSegmentsResponse::default(),
+            input,
+            query.actual_duration_ms,
+        ));
+    }
     let deadline = Instant::now() + LOOKUP_TIMEOUT;
     let (intro, ani) = if state.config.segments_online {
         tokio::join!(intro_segments(state, tmdb_id, season, episode), async {
@@ -857,6 +867,15 @@ pub(crate) async fn work_timeline(
         Default::default()
     };
     merge_timeline(intro, ani, input, query.actual_duration_ms)
+}
+
+/// Every wrestling timeline suppresses Up Next: its "credits" are a
+/// main-event finish or a post-match angle, never something to slide a
+/// next-episode card over.
+pub(crate) fn wrestling_guard(mut timeline: EpisodeSegmentsResponse) -> EpisodeSegmentsResponse {
+    timeline.suppress_up_next = true;
+    timeline.outro_start_ms = None;
+    timeline
 }
 
 fn from_work(span: Option<AliasSpan>, unit: u32) -> Option<u32> {

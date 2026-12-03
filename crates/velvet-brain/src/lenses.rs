@@ -63,6 +63,9 @@ fn lens_failure(err: DiscoverError) -> Response {
 pub(crate) struct LensCacheKey {
     revision: velvet_db::CommittedRevision,
     date: NaiveDate,
+    /// Toggling the opt-in wrestling section changes what an empty `domain`
+    /// spans, so it invalidates every cached lens immediately.
+    wrestling_enabled: bool,
     query: String,
 }
 
@@ -73,7 +76,13 @@ async fn lens_get(state: &BrainState, query: String, headers: &HeaderMap) -> Res
     } else {
         None
     };
-    let key = revision.map(|revision| LensCacheKey { revision, date: now.date_naive(), query: query.clone() });
+    let wrestling_enabled = state.wrestling_enabled();
+    let key = revision.map(|revision| LensCacheKey {
+        revision,
+        date: now.date_naive(),
+        wrestling_enabled,
+        query: query.clone(),
+    });
     if let Some(payload) = key.as_ref().and_then(|k| state.lens_payloads.get(k)) {
         return payload.json_response(headers);
     }
@@ -81,7 +90,7 @@ async fn lens_get(state: &BrainState, query: String, headers: &HeaderMap) -> Res
         Ok(params) => params,
         Err(err) => return lens_error(err),
     };
-    let page = match state.db.discover_params(&params, now).await {
+    let page = match state.db.discover_params_scoped(&params, now, wrestling_enabled).await {
         Ok(page) => page,
         Err(err) => return lens_failure(err),
     };
@@ -137,7 +146,7 @@ pub async fn discovery_post(
         );
     }
     match LensParams::from_json(&body) {
-        Ok(params) => match state.db.discover_params(&params, Utc::now()).await {
+        Ok(params) => match state.db.discover_params_scoped(&params, Utc::now(), state.wrestling_enabled()).await {
             Ok(page) => Json(page).into_response(),
             Err(err) => lens_failure(err),
         },

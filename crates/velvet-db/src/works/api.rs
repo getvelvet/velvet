@@ -302,6 +302,89 @@ impl VelvetDb {
         .await
     }
 
+    /// Reserve legacy title keys for a domain (replacing any earlier
+    /// reservation): a work watch history creates for one of these keys is
+    /// created in that domain. Memory only; pair it with
+    /// [`Self::claim_works_for_domain`] for works that already exist.
+    pub fn reserve_legacy_domains(&self, keys: impl IntoIterator<Item = (String, WorkDomain)>) {
+        *crate::write(&self.cache.reserved_domains) = keys.into_iter().collect();
+    }
+
+    /// Move every work that carries one of `aliases` (`namespace`,
+    /// `entity_kind`, `external_id`, e.g. `("tmdb", "tv", "1234")` or
+    /// `("legacy", "work", "show:1234")`) into `domain`, in one transaction.
+    /// Works already there are untouched (a consistent graph writes
+    /// nothing). Returns how many works moved.
+    pub async fn claim_works_for_domain(
+        &self,
+        domain: WorkDomain,
+        aliases: &[(String, String, String)],
+    ) -> Result<usize> {
+        if aliases.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.lock_conn().await?;
+        let mut work_ids: Vec<i64> = Vec::new();
+        let mut groups: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
+        for (namespace, kind, external_id) in aliases {
+            groups.entry((namespace, kind)).or_default().push(external_id);
+        }
+        for ((namespace, kind), exts) in groups {
+            for chunk in exts.chunks(IN_CHUNK) {
+                let mut params = vec![
+                    TursoValue::Text(namespace.to_string()),
+                    TursoValue::Text(kind.to_string()),
+                    TursoValue::Text(domain.as_str().to_string()),
+                ];
+                params.extend(chunk.iter().map(|e| TursoValue::Text(e.to_string())));
+                let sql = format!(
+                    "SELECT DISTINCT a.work_id FROM entity_aliases a JOIN works w ON w.work_id = a.work_id \
+                     WHERE a.namespace = ?1 AND a.entity_kind = ?2 AND w.domain != ?3 AND a.external_id {}",
+                    padded_in(4, chunk.len(), &mut params)
+                );
+                let mut rows = conn
+                    .prepare_cached(&sql)
+                    .await?
+                    .query(params)
+                    .await
+                    .context("failed to find works to claim")?;
+                while let Some(row) = rows.next().await? {
+                    work_ids.push(col_i64(&row, 0)?);
+                }
+            }
+        }
+        work_ids.sort_unstable();
+        work_ids.dedup();
+        if work_ids.is_empty() {
+            return Ok(0);
+        }
+        let legacy: Vec<(String, i64)> = {
+            let index = read(&self.cache.works);
+            work_ids
+                .iter()
+                .filter_map(|&id| index.key_of(id).map(|key| (key.to_string(), id)))
+                .collect()
+        };
+        self.in_write_tx(&conn, "claim works for domain", async {
+            let now = now_ts();
+            let mut moved = 0;
+            for &work_id in &work_ids {
+                moved += conn
+                    .prepare_cached("UPDATE works SET domain = ?2, updated_at = ?3 WHERE work_id = ?1 AND domain != ?2")
+                    .await?
+                    .execute((work_id, domain.as_str().to_string(), now.clone()))
+                    .await
+                    .context("failed to claim work for domain")? as usize;
+            }
+            let mut pending = PendingIndex::default();
+            for (key, work_id) in legacy {
+                pending.set(key, LegacyWork { work_id, domain });
+            }
+            Ok((moved, pending))
+        })
+        .await
+    }
+
     pub async fn get_work(&self, work_id: i64) -> Result<Option<WorkRecord>> {
         let conn = self.lock_conn().await?;
         fetch_work(&conn, work_id).await
@@ -1389,7 +1472,11 @@ impl VelvetDb {
         let derived_kind = match domain {
             WorkDomain::Movie => MediaKind::Movie,
             WorkDomain::Anime => MediaKind::Anime,
-            WorkDomain::Tv => MediaKind::Series,
+            // `MediaKind` is a frozen wire contract: a wrestling premium live
+            // event (legacy `movie:` key) plays as a movie, a weekly show
+            // projects onto the legacy series shape.
+            WorkDomain::Wrestling if key.starts_with("movie:") => MediaKind::Movie,
+            WorkDomain::Tv | WorkDomain::Wrestling => MediaKind::Series,
         };
         let newest_title = pick(&|_| true).map(|r| r.title.clone());
         WatchProgress {

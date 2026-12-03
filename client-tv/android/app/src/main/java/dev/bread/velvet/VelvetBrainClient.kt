@@ -1205,6 +1205,27 @@ class VelvetBrainClient(
         }
     }
 
+    /** `GET /api/v1/wrestling/settings`: the household's opt-in Wrestling flag and its rev. */
+    fun getWrestlingSettings(done: (Result<WrestlingPrefsReply>) -> Unit) {
+        val url = apiUrl("wrestling", "settings") ?: return done(Result.failure(IOException("Bad brain URL")))
+        execute(api, Request.Builder().url(url).build(), parse = WrestlingPrefsReply::parse, done = done)
+    }
+
+    /** `POST /api/v1/wrestling/settings` `{"enabled":bool}`. */
+    fun postWrestlingSettings(enabled: Boolean, done: (Result<WrestlingPrefsReply>) -> Unit) {
+        val body = JSONObject().put("enabled", enabled)
+        post(api, "/api/v1/wrestling/settings", body, parse = WrestlingPrefsReply::parse) { result ->
+            result.onFailure { Log.w(TAG, "Wrestling settings update failed: ${it.message}") }
+            done(result)
+        }
+    }
+
+    /** `GET /api/v1/wrestling/discovery` (only ever called while the section is on). */
+    fun fetchWrestlingDiscovery(onResult: (Result<JSONObject>) -> Unit) {
+        val url = apiUrl("wrestling", "discovery") ?: return onResult(Result.failure(IOException("Bad brain URL")))
+        execute(api, Request.Builder().url(url).build(), parse = ::JSONObject, done = onResult)
+    }
+
     private fun apiUrl(vararg segments: String): HttpUrl? {
         val builder = "$baseUrl/api/v1".toHttpUrlOrNull()?.newBuilder() ?: return null
         segments.forEach { builder.addPathSegment(it) }

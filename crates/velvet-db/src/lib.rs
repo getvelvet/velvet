@@ -157,6 +157,10 @@ struct DbCache {
     tombstones: RwLock<HashMap<String, DateTime<Utc>>>,
     /// Legacy title key ↔ canonical work (Foundation 1), updated after COMMIT.
     works: RwLock<works::WorkIndex>,
+    /// Legacy title keys (`show:<tmdb>`, `movie:<tmdb>`, `tt…`) whose new
+    /// works belong to a fixed domain (an opt-in section's curated titles),
+    /// whatever the watch-history evidence alone would say.
+    reserved_domains: RwLock<HashMap<String, velvet_proto::WorkDomain>>,
     /// Lazy, versioned view of the committed title and recall corpus.
     search: works::search::SearchCache,
     lenses: lenses::LensViewCache,

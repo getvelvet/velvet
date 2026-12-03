@@ -3998,3 +3998,93 @@ test("Stage 2 (#77): Audio and Subtitles pickers support WCAG 2.2 arrow-key focu
     await settle();
   }
 });
+
+test("opt-in Wrestling: hidden with zero discovery calls while off, a fourth Browse section once on", async () => {
+  const calls = [];
+  let flag = { enabled: false, rev: 0 };
+  const WRESTLING_CATS = {
+    categories: [
+      { id: "wrestling_this_week", label: "This Week", group: "this_week", section: "wrestling" },
+      { id: "wrestling_promotion_wwe", label: "WWE", group: "promotion", section: "wrestling" },
+      { id: "wrestling_weekly", label: "Weekly Shows", group: "show", section: "wrestling" },
+      { id: "wrestling_events", label: "All Events", group: "event", section: "wrestling" },
+    ],
+  };
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url, "http://127.0.0.1:7420");
+    const method = init.method || "GET";
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    calls.push({ method, url: u.pathname + u.search, body });
+    if (u.pathname === "/api/v1/wrestling/settings") {
+      if (method === "POST") flag = { enabled: body.enabled, rev: flag.rev + 1 };
+      return jsonReply(200, flag);
+    }
+    if (u.pathname === "/api/v1/discovery") {
+      return jsonReply(200, { categories: [{ id: "trending_movies", label: "Trending", group: "trending", section: "movies" }] });
+    }
+    if (u.pathname === "/api/v1/anime/discovery") return jsonReply(200, { categories: [] });
+    if (u.pathname === "/api/v1/wrestling/discovery") return jsonReply(flag.enabled ? 200 : 404, flag.enabled ? WRESTLING_CATS : { code: "NOT_FOUND" });
+    if (u.pathname.startsWith("/api/v1/feed/")) return jsonReply(200, { items: [], has_more: false });
+    if (u.pathname === "/api/v1/home") return jsonReply(200, { rails: [] });
+    return jsonReply(404, {});
+  };
+  const remote = loadRemoteHelpers({ fetchImpl });
+  const { api } = remote;
+  const discoveryCalls = () => calls.filter((c) => c.url.startsWith("/api/v1/wrestling/discovery"));
+  const radio = remote.elementById("browse-section-wrestling");
+
+  // The shipped markup hides the fourth radio; the 3-up control is untouched until it shows.
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  assert.match(html, /<button type="button" role="radio" aria-checked="false" tabindex="-1" data-section="wrestling" id="browse-section-wrestling" hidden>Wrestling<\/button>/);
+  assert.match(html, /<section class="setup-library" id="setup-library"[^>]*hidden>/);
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  assert.match(css, /\.segmented \{[^}]*grid-template-columns: repeat\(3, 1fr\);/);
+  assert.match(css, /\.segmented::before \{[^}]*width: calc\(\(100% - 16px\) \/ 3\);/);
+  assert.ok(css.includes('.segmented:has(> [role="radio"]:nth-child(4):not([hidden])) { grid-template-columns: repeat(4, 1fr); }'));
+  assert.ok(css.includes('.segmented:has(> [role="radio"]:nth-child(4):not([hidden]))::before { width: calc((100% - 20px) / 4); }'));
+  assert.match(css, /\.segmented:has\(> \[role="radio"\]:nth-child\(4\):not\(\[hidden\]\)\[aria-checked="true"\]\)::before \{\s*transform: translateX\(calc\(300% \+ 12px\)\);/);
+
+  // Off: hidden before and after the brain answers, and Browse never asks for Wrestling.
+  assert.equal(radio.hidden, true);
+  await api.loadWrestling();
+  assert.deepEqual({ ...api.wrestlingView() }, { enabled: false, rev: 0, known: true });
+  assert.equal(radio.hidden, true);
+  assert.equal(remote.elementById("setup-library").hidden, false, "the opt-in row shows once the brain answers");
+  assert.equal(remote.elementById("setup-wrestling").getAttribute("aria-checked"), "false");
+  api.setMode("browse");
+  await settle(20);
+  assert.equal(api.browseView().loaded, true);
+  assert.deepEqual([...api.browseView().sections], ["movies"]);
+  api.selectSection("wrestling");
+  assert.equal(api.browseView().section, "movies", "an off section can't be selected");
+  assert.equal(discoveryCalls().length, 0, calls.map((c) => c.url).join("\n"));
+
+  // Turned on from Setup: the brain stores it, the radio appears and the shelves load.
+  await api.setWrestlingEnabled(true);
+  await settle(20);
+  const post = calls.find((c) => c.method === "POST" && c.url === "/api/v1/wrestling/settings");
+  assert.deepEqual({ ...post.body }, { enabled: true });
+  assert.equal(radio.hidden, false);
+  assert.equal(remote.elementById("setup-wrestling").getAttribute("aria-checked"), "true");
+  assert.equal(discoveryCalls().length, 1);
+  assert.ok(api.browseView().sections.includes("wrestling"));
+  api.selectSection("wrestling");
+  await settle(20);
+  assert.equal(api.browseView().section, "wrestling");
+  assert.ok(calls.some((c) => c.url.startsWith("/api/v1/feed/wrestling_this_week")), calls.map((c) => c.url).join("\n"));
+  const groups = api.shelfGroupsFor("wrestling", WRESTLING_CATS.categories).map((g) => g.key);
+  assert.deepEqual([...groups], ["trending", "promotion", "show", "event"]);
+
+  // Another screen turns it off: hidden at once, Browse falls back to Movies, Wrestling shelves dropped.
+  await api.connect();
+  remote.socket.receive({ type: "wrestling_prefs", enabled: false, rev: 2 });
+  assert.equal(radio.hidden, true);
+  assert.equal(api.browseView().section, "movies");
+  assert.ok(!api.browseView().sections.includes("wrestling"));
+  // An older broadcast never undoes it.
+  remote.socket.receive({ type: "wrestling_prefs", enabled: true, rev: 1 });
+  assert.equal(radio.hidden, true);
+  assert.equal(api.wrestlingView().enabled, false);
+  await settle(20);
+  assert.equal(discoveryCalls().length, 1, "no Wrestling discovery while off");
+});
