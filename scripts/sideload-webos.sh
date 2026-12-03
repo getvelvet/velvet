@@ -1,0 +1,211 @@
+#!/usr/bin/env bash
+# Package and sideload Velvet for LG webOS (`client-tv/webos/`) onto an LG TV over SSH.
+# Works with zero external SDKs (no ares-cli required) on both Developer Mode (port 9922)
+# and rooted (port 22) TVs. Rebuilds `zig build wasm` automatically when `--build` is passed.
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_DIR="$ROOT_DIR/client-tv/webos"
+OUT_DIR="$ROOT_DIR/client-tv/webos/dist"
+
+TV_IP="${VELVET_WEBOS_IP:-}"
+SSH_USER="${VELVET_WEBOS_USER:-}"
+SSH_PORT="${VELVET_WEBOS_PORT:-}"
+SSH_KEY="${VELVET_WEBOS_KEY:-}"
+PACK_ONLY=0
+NO_LAUNCH=0
+BUILD_WASM=0
+USE_ROOT=0
+DEBUG_PKG=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --tv) TV_IP="$2"; shift 2 ;;
+    --user) SSH_USER="$2"; shift 2 ;;
+    --port) SSH_PORT="$2"; shift 2 ;;
+    --key) SSH_KEY="$2"; shift 2 ;;
+    --pack-only) PACK_ONLY=1; shift ;;
+    --no-launch) NO_LAUNCH=1; shift ;;
+    --build) BUILD_WASM=1; shift ;;
+    --root) USE_ROOT=1; shift ;;
+    --debug) DEBUG_PKG=1; shift ;;
+    -h|--help)
+      echo "Usage: $0 --tv IP [--user USER] [--port PORT] [--key KEY_PATH] [--root] [--build] [--debug] [--pack-only] [--no-launch]"
+      exit 0
+      ;;
+    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ "$PACK_ONLY" -eq 0 && -z "$TV_IP" ]]; then
+  echo "Error: pass --tv <TV_IP> or set VELVET_WEBOS_IP (or use --pack-only)" >&2
+  exit 2
+fi
+
+if [[ "$BUILD_WASM" -eq 1 ]]; then
+  (cd "$ROOT_DIR/client-tv/engine" && zig build wasm)
+  cp "$ROOT_DIR/client-tv/engine/zig-out/web/velvet_core.wasm" "$APP_DIR/wasm/"
+  cp "$ROOT_DIR/client-tv/engine/zig-out/web/velvet_core_simd.wasm" "$APP_DIR/wasm/"
+  cp "$ROOT_DIR/client-tv/engine/zig-out/web/abi_layout.js" "$APP_DIR/js/abi_layout.js"
+fi
+
+if [[ ! -f "$APP_DIR/wasm/velvet_core.wasm" ]]; then
+  echo "Error: $APP_DIR/wasm/velvet_core.wasm missing; rerun with --build" >&2
+  exit 1
+fi
+
+mkdir -p "$OUT_DIR"
+
+# 1. Pack .ipk cleanly from an explicit allowlist, rejecting symlinks and unsafe IDs.
+PACK_META="$(python3 - "$APP_DIR" "$OUT_DIR" "$DEBUG_PKG" <<'PYEOF'
+import io, json, os, re, sys, tarfile, time
+from pathlib import Path
+
+app_dir = Path(sys.argv[1]).resolve()
+out_dir = Path(sys.argv[2]).resolve()
+debug_pkg = sys.argv[3] == "1"
+
+appinfo = json.loads((app_dir / "appinfo.json").read_text(encoding="utf-8"))
+app_id = str(appinfo["id"])
+version = str(appinfo["version"])
+
+if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{2,64}", app_id):
+    raise SystemExit(f"Refusing invalid app_id: {app_id!r}")
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([a-z0-9.-]*)", version):
+    raise SystemExit(f"Refusing invalid version: {version!r}")
+
+appinfo["inspectable"] = bool(debug_pkg)
+
+ALLOWED_TOP = {"appinfo.json", "index.html", "styles.css", "assets", "audio", "fonts", "js", "wasm"}
+
+def ar_entry(name: str, data: bytes) -> bytes:
+    hdr = f"{name:<16}{int(time.time()):<12}{'0':<6}{'0':<6}{'100644':<8}{len(data):<10}`\n".encode("ascii")
+    return hdr + data + (b"\n" if len(data) % 2 else b"")
+
+def make_tgz(files: dict[str, bytes]) -> bytes:
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        for rel, content in sorted(files.items()):
+            ti = tarfile.TarInfo(name=rel)
+            ti.size = len(content)
+            ti.mode = 0o644
+            ti.mtime = int(time.time())
+            tf.addfile(ti, io.BytesIO(content))
+    return buf.getvalue()
+
+prefix = f"./usr/palm/applications/{app_id}"
+data_files = {}
+for p in sorted(app_dir.rglob("*")):
+    if p.is_symlink():
+        raise SystemExit(f"Refusing symlink in webOS package: {p}")
+    if p.is_dir():
+        continue
+    rel = p.relative_to(app_dir)
+    if rel.parts[0] not in ALLOWED_TOP:
+        continue
+    if p.name == ".DS_Store":
+        continue
+    if rel.as_posix() == "appinfo.json":
+        data_files[f"{prefix}/appinfo.json"] = (json.dumps(appinfo, indent=2) + "\n").encode("utf-8")
+    else:
+        data_files[f"{prefix}/{rel.as_posix()}"] = p.read_bytes()
+
+data_tgz = make_tgz(data_files)
+control = (
+    f"Package: {app_id}\n"
+    f"Version: {version}\n"
+    f"Section: misc\n"
+    f"Priority: optional\n"
+    f"Architecture: all\n"
+    f"Installed-Size: {len(data_tgz)}\n"
+    f"Maintainer: Velvet <maintainers@getvelvet.tv>\n"
+    f"Description: Velvet cinema TV client for LG webOS\n"
+    f"webOS-Package-Format-Version: 2\n"
+    f"webOS-Packager-Version: 1.0.0\n"
+).encode("utf-8")
+control_tgz = make_tgz({"./control": control})
+
+ipk_bytes = (
+    b"!<arch>\n"
+    + ar_entry("debian-binary", b"2.0\n")
+    + ar_entry("control.tar.gz", control_tgz)
+    + ar_entry("data.tar.gz", data_tgz)
+)
+out_path = out_dir / f"{app_id}_{version}_all.ipk"
+out_path.write_bytes(ipk_bytes)
+print(f"{out_path}|{app_id}|{version}")
+PYEOF
+)"
+
+IFS="|" read -r IPK_PATH APP_ID APP_VERSION <<< "$PACK_META"
+echo "Packed: $IPK_PATH ($(du -h "$IPK_PATH" | cut -f1)) [id=$APP_ID version=$APP_VERSION debug=$DEBUG_PKG]"
+if [[ "$PACK_ONLY" -eq 1 ]]; then
+  exit 0
+fi
+
+# 2. Select transport explicitly (Developer Mode port 9922 default; --root for port 22).
+port_open() {
+  python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(1.5); sys.exit(0 if s.connect_ex((sys.argv[1], int(sys.argv[2])))==0 else 1)' "$1" "$2"
+}
+if [[ -z "$SSH_PORT" ]]; then
+  if [[ "$USE_ROOT" -eq 1 ]] && port_open "$TV_IP" 22; then
+    SSH_PORT=22
+    SSH_USER="${SSH_USER:-root}"
+    SSH_KEY="${SSH_KEY:-$HOME/.config/velvet/webos_root_ed25519}"
+  elif [[ -f "$HOME/.config/velvet/webos_dev_rsa" ]] && port_open "$TV_IP" 9922; then
+    SSH_PORT=9922
+    SSH_USER="${SSH_USER:-prisoner}"
+    SSH_KEY="${SSH_KEY:-$HOME/.config/velvet/webos_dev_rsa}"
+  elif [[ -f "$HOME/.config/velvet/webos_root_ed25519" ]] && port_open "$TV_IP" 22; then
+    SSH_PORT=22
+    SSH_USER="${SSH_USER:-root}"
+    SSH_KEY="${SSH_KEY:-$HOME/.config/velvet/webos_root_ed25519}"
+  else
+    SSH_PORT=9922
+    SSH_USER="${SSH_USER:-prisoner}"
+  fi
+fi
+
+SSH_BASE=(-o BatchMode=yes -o ConnectTimeout=6 -o StrictHostKeyChecking=accept-new)
+if [[ -n "$SSH_KEY" ]]; then
+  SSH_BASE+=(-i "$SSH_KEY")
+fi
+if [[ "$SSH_PORT" == "9922" ]]; then
+  SSH_BASE+=(-o PubkeyAcceptedAlgorithms=+ssh-rsa -o HostKeyAlgorithms=+ssh-rsa)
+fi
+SSH_OPTS=("${SSH_BASE[@]}" -p "$SSH_PORT")
+SCP_OPTS=("${SSH_BASE[@]}" -P "$SSH_PORT")
+
+REMOTE_IPK="/tmp/${APP_ID}_${APP_VERSION}.ipk"
+echo "Uploading to ${SSH_USER}@${TV_IP}:${SSH_PORT}..."
+scp -O "${SCP_OPTS[@]}" "$IPK_PATH" "${SSH_USER}@${TV_IP}:${REMOTE_IPK}"
+
+echo "Installing ${APP_ID} v${APP_VERSION}..."
+ssh "${SSH_OPTS[@]}" "${SSH_USER}@${TV_IP}" bash -s -- "$APP_ID" "$REMOTE_IPK" <<'REMOTE_EOF'
+set -euo pipefail
+APP_ID="$1"
+REMOTE_IPK="$2"
+if command -v luna-send >/dev/null 2>&1; then
+  luna-send -n 1 luna://com.webos.appInstallService/dev/install "{\"id\":\"${APP_ID}\",\"ipkUrl\":\"${REMOTE_IPK}\",\"subscribe\":false}" || true
+fi
+# Root fallback: unpack directly into /media/developer/apps if appInstallService is gated
+if [[ "$(id -u)" -eq 0 ]]; then
+  APP_DEST="/media/developer/apps/usr/palm/applications/${APP_ID}"
+  TMP_DIR="$(mktemp -d)"
+  (cd "$TMP_DIR" && ar x "$REMOTE_IPK" data.tar.gz && tar -xzf data.tar.gz)
+  rm -rf "$APP_DEST"
+  mkdir -p "$(dirname "$APP_DEST")"
+  cp -a "$TMP_DIR/usr/palm/applications/${APP_ID}" "$APP_DEST"
+  rm -rf "$TMP_DIR"
+  luna-send -n 1 luna://com.webos.applicationManager/rescan '{}' >/dev/null 2>&1 || true
+fi
+rm -f "$REMOTE_IPK"
+REMOTE_EOF
+
+if [[ "$NO_LAUNCH" -eq 0 ]]; then
+  echo "Launching ${APP_ID}..."
+  LAUNCH_OUT="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${TV_IP}" "luna-send -n 1 luna://com.webos.applicationManager/launch '{\"id\":\"${APP_ID}\"}'")"
+  echo "$LAUNCH_OUT"
+  python3 -c 'import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if d.get("returnValue") else 1)' "$LAUNCH_OUT"
+fi
+echo "Done: ${APP_ID} v${APP_VERSION} installed on ${TV_IP}"

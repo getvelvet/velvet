@@ -947,6 +947,9 @@ pub const AppState = struct {
     tab: types.FilterTab = .continue_watching,
     focus_zone: types.FocusZone = .top_tabs,
     focused_item_idx: usize = 0,
+    /// True when the last focus move came from a pointer (Magic Remote hover), suppressing
+    /// automatic scroll-into-view feedback loops until the next D-pad press.
+    focus_from_pointer: bool = false,
 
     // Collapsible left drawer (240ms in / 180ms out)
     drawer: motion.Tween = motion.Tween.init(0.24, 0.18),
@@ -4226,6 +4229,7 @@ pub const AppState = struct {
     }
 
     pub fn onDpadRepeat(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
+        self.focus_from_pointer = false;
         if (is_repeat) {
             if (self.repeat_latch) |latched| {
                 if (latched == action) return;
@@ -4285,7 +4289,7 @@ pub const AppState = struct {
         self.syncPlaybackOverlayState();
     }
 
-    fn dispatchDpad(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
+    pub fn dispatchDpad(self: *AppState, action: types.DpadAction, is_repeat: bool) void {
         if (action == .home) {
             self.goHome();
             return;
@@ -4513,7 +4517,7 @@ pub const AppState = struct {
     }
 
     /// Never leave focus stranded on a zone that does not exist on the current screen.
-    fn ensureValidBrowseFocus(self: *AppState) void {
+    pub fn ensureValidBrowseFocus(self: *AppState) void {
         if (self.playback.active or self.post_episode.active or
             self.episode_tray.open or self.playback_rail.open or
             self.source_picker.open or self.pairing.open or self.resume_prompt.open) return;
@@ -8394,7 +8398,7 @@ pub const AppState = struct {
         }
     }
 
-    fn onFocusedCardMoved(self: *AppState) void {
+    pub fn onFocusedCardMoved(self: *AppState) void {
         self.stopTrailerIfActive();
         self.trailer_dwell_secs = 0.0;
         self.trailer_requested_for_focus = false;
@@ -8423,7 +8427,7 @@ pub const AppState = struct {
         return idx % MAX_CARD_ANIM;
     }
 
-    fn syncFocusTargets(self: *AppState, snap: bool) void {
+    pub fn syncFocusTargets(self: *AppState, snap: bool) void {
         if (self.screen_mode == .connection_wall) {
             self.syncWallTargets(snap);
             return;
@@ -8446,8 +8450,11 @@ pub const AppState = struct {
         }
 
         // Scroll so the focused row is always fully framed (one row visible under the hero,
-        // the next row peeking below so the wall reads as infinite).
-        self.grid_scroll_y.setTarget(self.gridScrollTarget(), s);
+        // the next row peeking below so the wall reads as infinite). Pointer hover keeps the
+        // grid stationary so a parked Magic Remote cursor never triggers a scroll feedback loop.
+        if (!self.focus_from_pointer) {
+            self.grid_scroll_y.setTarget(self.gridScrollTarget(), s);
+        }
         self.syncBackdrop(snap);
     }
 

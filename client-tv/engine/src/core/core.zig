@@ -4,6 +4,7 @@ pub const clock = @import("clock.zig");
 pub const json_parse = @import("json_parse.zig");
 pub const qr = @import("qr.zig");
 pub const state = @import("state.zig");
+pub const pointer = @import("pointer.zig");
 
 pub const AppState = state.AppState;
 pub const DpadAction = types.DpadAction;

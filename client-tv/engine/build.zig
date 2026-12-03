@@ -194,6 +194,14 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run Velvet core, LZ4, and text/UI unit tests");
     test_step.dependOn(&run_core_tests.step);
 
+    const pointer_tests = b.addTest(.{
+        .root_source_file = b.path("src/core/pointer.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const run_pointer_tests = b.addRunArtifact(pointer_tests);
+    test_step.dependOn(&run_pointer_tests.step);
+
     // CPU-only text atlas tests (glyph coverage, kerning, tracking, UTF-8 metrics) — no GL context needed.
     const text_tests = b.addTest(.{
         .root_source_file = b.path("src/text_tests.zig"),
@@ -275,6 +283,63 @@ pub fn build(b: *std.Build) void {
         }),
         .optimize = if (optimize == .Debug) .ReleaseFast else optimize,
     });
+
+    // -------------------------------------------------------------------------
+    // 5. `zig build wasm` — Path A2 freestanding Wasm32 core (LG webOS & Tizen)
+    //    Independent of JNI, NDK, Clay, and the GLES text atlas.
+    // -------------------------------------------------------------------------
+    const wasm_step = b.step("wasm", "Build Wasm32 TV core (MVP + SIMD) and abi_layout.js");
+    addWasmCore(b, wasm_step);
+}
+
+fn addWasmCore(b: *std.Build, step: *std.Build.Step) void {
+    const mvp_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+        .cpu_model = .{ .explicit = &std.Target.wasm.cpu.mvp },
+    });
+    const mvp = b.addExecutable(.{
+        .name = "velvet_core",
+        .root_source_file = b.path("src/wasm_main.zig"),
+        .target = mvp_target,
+        .optimize = .ReleaseSmall,
+        .strip = true,
+    });
+    mvp.entry = .disabled;
+    mvp.rdynamic = true;
+    mvp.max_memory = 64 * 1024 * 1024;
+    const install_mvp = b.addInstallFileWithDir(mvp.getEmittedBin(), .{ .custom = "web" }, "velvet_core.wasm");
+    step.dependOn(&install_mvp.step);
+
+    const simd_target = b.resolveTargetQuery(.{
+        .cpu_arch = .wasm32,
+        .os_tag = .freestanding,
+        .cpu_model = .{ .explicit = &std.Target.wasm.cpu.generic },
+        .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
+    });
+    const simd = b.addExecutable(.{
+        .name = "velvet_core_simd",
+        .root_source_file = b.path("src/wasm_main.zig"),
+        .target = simd_target,
+        .optimize = .ReleaseSmall,
+        .strip = true,
+    });
+    simd.entry = .disabled;
+    simd.rdynamic = true;
+    simd.max_memory = 64 * 1024 * 1024;
+    const install_simd = b.addInstallFileWithDir(simd.getEmittedBin(), .{ .custom = "web" }, "velvet_core_simd.wasm");
+    step.dependOn(&install_simd.step);
+
+    const gen = b.addExecutable(.{
+        .name = "gen_layout",
+        .root_source_file = b.path("src/gen_layout_main.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    const run_gen = b.addRunArtifact(gen);
+    const out_js = run_gen.addOutputFileArg("abi_layout.js");
+    const install_js = b.addInstallFileWithDir(out_js, .{ .custom = "web" }, "abi_layout.js");
+    step.dependOn(&install_js.step);
 }
 
 fn addFontImports(b: *std.Build, exe: *std.Build.Step.Compile) void {

@@ -1,0 +1,236 @@
+//! Wasm32 core ABI adapter: single growable input arena, FeedKind dispatch,
+//! zero-copy FrameBlock, dirty-region JSON snapshots, and NUL-delimited command drain.
+
+const std = @import("std");
+const core = @import("../core/core.zig");
+const fb = @import("frame_block.zig");
+const snap = @import("snapshot.zig");
+
+pub const ABI_VERSION: u32 = 1;
+pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
+
+pub const FeedKind = enum(u32) {
+    home = 1,
+    feed = 2,
+    discovery = 3,
+    series = 4,
+    streams = 5,
+    pairing = 6,
+    resume_prompt = 7,
+    playback_queue = 8,
+    settings = 9,
+    playback_tracks = 10,
+    playback_info = 11,
+    video_geometry = 12,
+    history_action = 13,
+    connections = 14,
+    connection_wall = 15,
+    subtitle_settings = 16,
+    nav_sound = 17,
+    playback_meta = 18,
+    search_query = 19,
+
+    pub fn fromCode(code: u32) ?FeedKind {
+        inline for (@typeInfo(FeedKind).@"enum".fields) |f| {
+            if (code == f.value) return @enumFromInt(f.value);
+        }
+        return null;
+    }
+};
+
+pub const WasmCore = struct {
+    allocator: std.mem.Allocator,
+    state: core.AppState,
+    frame: fb.FrameBlock = .{},
+    snapshots: snap.SnapshotTracker,
+    input_buf: std.ArrayListUnmanaged(u8) = .{},
+    cmd_buf: std.ArrayListUnmanaged(u8) = .{},
+    pb_title_buf: [160]u8 = .{0} ** 160,
+    pb_title_len: usize = 0,
+    pb_badge_buf: [160]u8 = .{0} ** 160,
+    pb_badge_len: usize = 0,
+    dirty_regions: bool = true,
+    was_low_rate: bool = false,
+    tick_accum: f32 = 0.0,
+
+    pub fn init(allocator: std.mem.Allocator, flags: u32) !*WasmCore {
+        const self = try allocator.create(WasmCore);
+        self.* = .{
+            .allocator = allocator,
+            .state = core.AppState.init(allocator),
+            .snapshots = snap.SnapshotTracker.init(allocator),
+        };
+        if ((flags & 1) != 0) self.state.reduced_motion = true;
+        self.frame.syncFromState(&self.state);
+        _ = self.snapshots.refreshRevs(&self.state, &self.frame);
+        self.dirty_regions = false;
+        return self;
+    }
+
+    pub fn deinit(self: *WasmCore) void {
+        self.input_buf.deinit(self.allocator);
+        self.cmd_buf.deinit(self.allocator);
+        self.snapshots.deinit();
+        self.state.deinit();
+        self.allocator.destroy(self);
+    }
+
+    pub fn ensureInputBuffer(self: *WasmCore, cap: usize) ?[*]u8 {
+        if (cap > MAX_INPUT_BYTES) return null;
+        const target = @max(cap, 4096);
+        self.input_buf.ensureTotalCapacity(self.allocator, target) catch return null;
+        self.input_buf.items.len = target;
+        return self.input_buf.items.ptr;
+    }
+
+    pub fn feed(self: *WasmCore, kind: FeedKind, len: usize, arg: u32) i32 {
+        if (len > self.input_buf.items.len) return -1;
+        const payload = self.input_buf.items[0..len];
+        const res: anyerror!void = switch (kind) {
+            .home => self.state.setHomeJson(payload),
+            .feed => self.state.setFeedJson(payload, arg != 0),
+            .discovery => self.state.setDiscoveryJson(payload),
+            .series => self.state.setSeriesJson(payload),
+            .streams => self.state.setStreamsJson(payload),
+            .pairing => self.state.setPairingJson(payload),
+            .resume_prompt => self.state.setResumePromptJson(payload),
+            .playback_queue => self.state.setPlaybackQueueJson(payload),
+            .settings => self.state.setSettingsJson(payload),
+            .playback_tracks => self.state.setPlaybackTracksJson(payload),
+            .playback_info => self.state.setPlaybackInfoJson(payload),
+            .video_geometry => self.state.setVideoGeometryJson(payload),
+            .history_action => self.state.setHistoryActionJson(payload),
+            .connections => self.state.setConnectionsJson(payload),
+            .connection_wall => self.state.setConnectionWallJson(payload),
+            .subtitle_settings => blk: {
+                // "style|size|stream_styling"
+                var it = std.mem.splitScalar(u8, payload, '|');
+                const st = it.next() orelse "";
+                const sz = it.next() orelse "";
+                const ss = it.next() orelse "";
+                self.state.setSubtitleSettings(st, sz, ss);
+                break :blk {};
+            },
+            .nav_sound => blk: {
+                self.state.setNavSound(payload);
+                break :blk {};
+            },
+            .playback_meta => blk: {
+                // "title\0badge"
+                var it = std.mem.splitScalar(u8, payload, 0);
+                const t = it.next() orelse "";
+                const b = it.next() orelse "";
+                const tn = @min(t.len, self.pb_title_buf.len);
+                @memcpy(self.pb_title_buf[0..tn], t[0..tn]);
+                self.pb_title_len = tn;
+                const bn = @min(b.len, self.pb_badge_buf.len);
+                @memcpy(self.pb_badge_buf[0..bn], b[0..bn]);
+                self.pb_badge_len = bn;
+                break :blk {};
+            },
+            .search_query => blk: {
+                const n = @min(payload.len, self.state.search_query_buf.len);
+                @memcpy(self.state.search_query_buf[0..n], payload[0..n]);
+                self.state.search_query_len = n;
+                break :blk {};
+            },
+        };
+        res catch return -2;
+        self.dirty_regions = true;
+        return 0;
+    }
+
+    pub fn feedFailed(self: *WasmCore, kind: FeedKind) void {
+        switch (kind) {
+            .feed => self.state.onFeedFailed(),
+            .series => self.state.onSeriesFailed(),
+            else => {},
+        }
+        self.dirty_regions = true;
+    }
+
+    pub fn setPlaybackClock(self: *WasmCore, flags: u32, pos: f32, dur: f32) void {
+        const playing = (flags & 1) != 0;
+        const paused = (flags & 2) != 0;
+        self.state.setPlaybackState(
+            playing,
+            paused,
+            pos,
+            dur,
+            self.pb_title_buf[0..self.pb_title_len],
+            self.pb_badge_buf[0..self.pb_badge_len],
+        );
+        self.dirty_regions = true;
+    }
+
+    pub fn onDpad(self: *WasmCore, code: i32, repeat: bool) void {
+        if (core.DpadAction.fromCode(code)) |act| {
+            self.state.onDpadRepeat(act, repeat);
+            self.dirty_regions = true;
+        }
+    }
+
+    pub fn onSeekInput(self: *WasmCore, dir: i32, repeat: bool) void {
+        if (dir == 0) return;
+        self.state.onSeekInput(if (dir < 0) -1 else 1, repeat);
+        self.dirty_regions = true;
+    }
+
+    pub fn onPointer(self: *WasmCore, kind_code: u32, zone_code: u32, index: u32) u32 {
+        const kind = core.pointer.PointerKind.fromCode(kind_code) orelse return 0;
+        const zone = core.pointer.zoneFromCode(zone_code) orelse return 0;
+        if (core.pointer.handle(&self.state, kind, zone, index)) {
+            self.dirty_regions = true;
+            return 1;
+        }
+        return 0;
+    }
+
+    /// Advance springs & timers, refresh FrameBlock and dirty region hashes.
+    /// Status bits match Android `frame_status`:
+    ///   bit 0 (1): needsNextFrame
+    ///   bit 1 (2): commands pending
+    ///   bit 2 (4): transparent playback
+    ///   bit 3 (8): wantsLowRateFrames (~4 Hz idle)
+    ///   bit 4 (16): at least one region_rev bumped
+    pub fn tick(self: *WasmCore, dt: f32) u32 {
+        const safe_dt = if (std.math.isFinite(dt) and dt >= 0.0) @min(dt, 0.25) else 0.016;
+        const max_motion_dt: f32 = if (self.was_low_rate) 1.0 / 60.0 else 0.1;
+        self.state.updateWithMotionCap(safe_dt, max_motion_dt);
+        self.frame.syncFromState(&self.state);
+
+        self.tick_accum += safe_dt;
+        var rev_bumped = false;
+        if (self.dirty_regions or self.tick_accum >= 0.25) {
+            self.tick_accum = 0.0;
+            self.dirty_regions = false;
+            rev_bumped = self.snapshots.refreshRevs(&self.state, &self.frame);
+        }
+
+        var status: u32 = if (self.state.needsNextFrame()) 1 else 0;
+        if (self.state.commands.items.len != 0) status |= 2;
+        if (self.state.transparentPlayback()) status |= 4;
+        if ((status & 1) == 0 and self.state.wantsLowRateFrames()) status |= 8;
+        if (rev_bumped) status |= 16;
+        self.was_low_rate = ((status & 1) == 0) and ((status & 8) != 0);
+        return status;
+    }
+
+    /// Drain all pending commands into `{u32 byte_len, cmd1\0cmd2\0...}`.
+    pub fn drainCommands(self: *WasmCore) [*]const u8 {
+        self.cmd_buf.clearRetainingCapacity();
+        self.cmd_buf.appendNTimes(self.allocator, 0, 4) catch return self.cmd_buf.items.ptr;
+        while (self.state.popCommand()) |cmd| {
+            defer self.allocator.free(cmd);
+            self.cmd_buf.appendSlice(self.allocator, cmd) catch break;
+            self.cmd_buf.append(self.allocator, 0) catch break;
+        }
+        const payload_len: u32 = @intCast(self.cmd_buf.items.len - 4);
+        std.mem.writeInt(u32, self.cmd_buf.items[0..4], payload_len, .little);
+        return self.cmd_buf.items.ptr;
+    }
+
+    pub fn pollNavSound(self: *WasmCore) i32 {
+        return @intFromEnum(self.state.pollNavSound());
+    }
+};

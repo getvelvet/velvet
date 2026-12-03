@@ -1,0 +1,268 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=1920, initial-scale=1.0, user-scalable=no">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' http: https: data:; media-src http: https:; connect-src 'self' http: https: ws: wss:; font-src 'self';">
+  <title>Velvet</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body data-input="dpad">
+  <!-- Full-screen Starfish hardware video layer -->
+  <video id="starfish-video" class="starfish-video" playsinline hidden></video>
+
+  <!-- 1920x1080 fixed living-room stage -->
+  <div id="stage" class="stage">
+    <!-- Backdrop crossfade (compositor-only opacity, zero filter / backdrop-filter) -->
+    <div id="backdrop-layer" class="backdrop-layer">
+      <img id="backdrop-prev" class="backdrop-img" alt="">
+      <img id="backdrop-curr" class="backdrop-img" alt="">
+      <div class="backdrop-scrim"></div>
+      <div id="ambient-floor" class="ambient-floor"></div>
+    </div>
+
+    <!-- Main UI root (hidden via display:none while video plays so Starfish punches through) -->
+    <div id="app" class="app">
+      <!-- Top Bar (88px margin, y=40): velvet | ≡ Section + live 12-hour clock -->
+      <header id="top-bar" class="top-bar">
+        <div class="top-brand">
+          <span class="wordmark">velvet</span>
+          <span class="brand-sep" aria-hidden="true"></span>
+          <button id="drawer-trigger" class="section-crumb" type="button" tabindex="-1">
+            <span class="crumb-bars" aria-hidden="true">&#8801;</span>
+            <span id="section-label">Movies</span>
+          </button>
+        </div>
+        <div id="clock-label" class="top-clock"></div>
+      </header>
+
+      <!-- Collapsed Drawer Edge Pull (4x64 at x=36) -->
+      <div id="drawer-edge-pull" class="drawer-edge-pull" aria-hidden="true"></div>
+
+      <!-- Browse View: 640px Hero + 6-Tab Bar at y=432 + Optional Strip + Wall -->
+      <main id="view-browse" class="view view-browse">
+        <section id="hero" class="hero">
+          <div id="hero-logo-wrap" class="hero-logo-wrap" hidden>
+            <img id="hero-clearlogo" class="hero-clearlogo" alt="">
+          </div>
+          <h1 id="hero-title" class="hero-title"></h1>
+          <div id="hero-meta" class="hero-meta"></div>
+          <p id="hero-overview" class="hero-overview"></p>
+        </section>
+
+        <nav id="tab-bar" class="tab-bar" aria-label="Browse tabs"></nav>
+        <div id="category-strip" class="category-strip" hidden></div>
+
+        <div id="wall-viewport" class="wall-viewport">
+          <div id="wall-track" class="wall-track">
+            <div id="wall-focus-lamp" class="focus-lamp" hidden></div>
+            <div id="wall-grid" class="wall-grid"></div>
+          </div>
+          <div id="wall-empty" class="empty-state" hidden>
+            <h2 id="empty-title" class="empty-title"></h2>
+            <p id="empty-body" class="empty-body"></p>
+          </div>
+        </div>
+      </main>
+
+      <!-- Detail View (540px left column, 2-col 64px actions, Connections strip, 16:9 stage) -->
+      <section id="view-detail" class="view view-detail" hidden>
+        <div class="detail-left">
+          <div id="detail-logo-wrap" class="detail-logo-wrap" hidden>
+            <img id="detail-clearlogo" class="detail-clearlogo" alt="">
+          </div>
+          <h1 id="detail-title" class="detail-title"></h1>
+          <div id="detail-meta" class="detail-meta"></div>
+          <p id="detail-overview" class="detail-overview"></p>
+          <div id="detail-actions" class="detail-actions"></div>
+          <div id="detail-connections" class="detail-connections" hidden></div>
+        </div>
+        <div class="detail-stage">
+          <img id="detail-stage-img" class="detail-stage-img" alt="">
+        </div>
+      </section>
+
+      <!-- Series View (left season stack + right expanding episode rows) -->
+      <section id="view-series" class="view view-series" hidden>
+        <div class="series-left">
+          <h1 id="series-title" class="series-title"></h1>
+          <div id="series-meta" class="series-meta"></div>
+          <div id="series-seasons" class="series-seasons"></div>
+        </div>
+        <div class="series-right">
+          <div id="series-episodes" class="series-episodes"></div>
+        </div>
+      </section>
+
+      <!-- Search View (on-screen 6x6 keyboard + optional IME input + 5-col results) -->
+      <section id="view-search" class="view view-search" hidden>
+        <div class="search-left">
+          <div class="search-query-box">
+            <input id="search-input" class="search-input" type="text" placeholder="Search films, shows, anime…" autocomplete="off">
+          </div>
+          <div id="search-filters" class="search-filters"></div>
+          <div id="search-keyboard" class="search-keyboard"></div>
+        </div>
+        <div class="search-right">
+          <div id="search-grid" class="search-grid"></div>
+        </div>
+      </section>
+
+      <!-- Settings View (5 canonical tabs + rows + right inspector) -->
+      <section id="view-settings" class="view view-settings" hidden>
+        <div id="settings-tabs" class="settings-tabs"></div>
+        <div class="settings-body">
+          <div id="settings-rows" class="settings-rows"></div>
+          <aside id="settings-inspector" class="settings-inspector">
+            <h2 id="inspector-title" class="inspector-title">Velvet Brain</h2>
+            <p id="inspector-desc" class="inspector-desc"></p>
+            <div class="inspector-form" id="brain-connect-panel">
+              <label class="field-label" for="brain-url-input">BRAIN ADDRESS</label>
+              <input id="brain-url-input" class="text-field" type="text" placeholder="http://192.168.1.50:7420">
+              <div class="field-actions">
+                <button id="btn-brain-connect" class="btn-ivory" type="button">Connect</button>
+                <button id="btn-brain-discover" class="btn-subtle" type="button">Find on Network</button>
+              </div>
+              <label class="field-label" for="tv-pair-input">TV PAIR CODE</label>
+              <input id="tv-pair-input" class="text-field" type="text" placeholder="6-character code">
+              <div class="field-actions">
+                <button id="btn-tv-pair" class="btn-subtle" type="button">Pair TV</button>
+              </div>
+              <div id="inspector-status" class="inspector-status"></div>
+            </div>
+          </aside>
+        </div>
+      </section>
+
+      <!-- Connection Wall View -->
+      <section id="view-wall" class="view view-wall" hidden>
+        <h1 id="wall-title" class="wall-view-title"></h1>
+        <div id="wall-items" class="wall-items"></div>
+      </section>
+
+      <!-- 450px Slide Drawer (opaque panel, translate3d driven by Wasm drawer_t) -->
+      <aside id="drawer" class="drawer" hidden>
+        <div class="drawer-brand">velvet</div>
+        <nav id="drawer-nav" class="drawer-nav" aria-label="Sections"></nav>
+      </aside>
+    </div>
+
+    <!-- Source Picker Modal -->
+    <div id="modal-picker" class="modal-scrim" hidden>
+      <div class="modal-panel picker-panel">
+        <div class="modal-head">
+          <div class="modal-eyebrow">CHOOSE SOURCE</div>
+          <h2 id="picker-title" class="modal-title"></h2>
+          <div id="picker-subtitle" class="modal-subtitle"></div>
+        </div>
+        <div id="picker-list" class="picker-list"></div>
+        <div id="picker-print" class="picker-print" hidden></div>
+      </div>
+    </div>
+
+    <!-- Resume Cue Modal -->
+    <div id="modal-resume" class="modal-scrim" hidden>
+      <div class="modal-panel resume-panel">
+        <div class="modal-eyebrow">THE CUE</div>
+        <h2 id="resume-title" class="modal-title"></h2>
+        <div id="resume-subtitle" class="modal-subtitle"></div>
+        <div id="resume-actions" class="resume-actions"></div>
+      </div>
+    </div>
+
+    <!-- Phone Pairing Modal -->
+    <div id="modal-pairing" class="modal-scrim" hidden>
+      <div class="modal-panel pairing-panel">
+        <div class="modal-eyebrow">COMPANION REMOTE</div>
+        <h2 class="modal-title">Pair Phone Remote</h2>
+        <div id="pairing-code" class="pairing-code"></div>
+        <div id="pairing-url" class="pairing-url"></div>
+        <div class="resume-actions" id="pairing-actions"></div>
+      </div>
+    </div>
+
+    <!-- Playback Overlay Layer (transparent over Starfish video plane) -->
+    <div id="playback-layer" class="playback-layer" hidden>
+      <div id="captions-layer" class="captions-layer" data-style="minimal" data-size="medium" data-color="white">
+        <div id="caption-top" class="caption-slot caption-top" hidden></div>
+        <div id="caption-bottom" class="caption-slot caption-bottom" hidden></div>
+      </div>
+
+      <div id="skip-chip" class="skip-chip" hidden>Skip Intro</div>
+
+      <div id="up-next-card" class="up-next-card" hidden>
+        <div class="modal-eyebrow">UP NEXT</div>
+        <div id="up-next-title" class="up-next-title"></div>
+        <div id="up-next-countdown" class="up-next-countdown"></div>
+      </div>
+
+      <!-- Cinema OSD -->
+      <div id="osd" class="osd">
+        <div class="osd-top">
+          <div>
+            <h2 id="osd-title" class="osd-title"></h2>
+            <div id="osd-badge" class="osd-badge"></div>
+          </div>
+          <div class="osd-clock-col">
+            <div id="osd-clock" class="osd-clock"></div>
+            <div id="osd-ends-at" class="osd-ends-at"></div>
+          </div>
+        </div>
+        <div class="osd-bottom">
+          <div class="osd-times">
+            <span id="osd-pos">0:00</span>
+            <span id="osd-dur">0:00</span>
+          </div>
+          <div class="osd-scrub-track" id="osd-scrub-track">
+            <div id="osd-scrub-fill" class="osd-scrub-fill"></div>
+          </div>
+          <div id="osd-pills" class="osd-pills"></div>
+        </div>
+      </div>
+
+      <!-- 600px Projectionist Rail -->
+      <aside id="rail" class="rail" hidden>
+        <div id="rail-tabs" class="rail-tabs"></div>
+        <div id="rail-list" class="rail-list"></div>
+      </aside>
+    </div>
+
+    <!-- First-run Setup / Reconnect Sheet -->
+    <div id="setup-overlay" class="modal-scrim" hidden>
+      <div class="modal-panel setup-panel">
+        <div class="modal-eyebrow">VELVET FOR LG WEBOS</div>
+        <h2 class="modal-title">Connect to your Velvet Brain</h2>
+        <p id="setup-message" class="modal-subtitle">Searching your home network for Velvet Brain…</p>
+        <div class="setup-fields">
+          <label class="field-label" for="setup-url">BRAIN ADDRESS</label>
+          <input id="setup-url" class="text-field" type="text" placeholder="http://192.168.1.50:7420">
+          <div id="setup-pair-row" hidden>
+            <label class="field-label" for="setup-code">TV PAIR CODE</label>
+            <input id="setup-code" class="text-field" type="text" placeholder="6-character code from Brain">
+          </div>
+          <div class="field-actions">
+            <button id="setup-connect-btn" class="btn-ivory" type="button">Connect</button>
+            <button id="setup-discover-btn" class="btn-subtle" type="button">Scan Network</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 10-foot Bottom Hints Line -->
+    <footer id="hints-bar" class="hints-bar"></footer>
+
+    <!-- Quiet Toast -->
+    <div id="toast" class="toast" hidden></div>
+  </div>
+
+  <!-- Classic scripts only (packaged file:// apps on webOS block ES modules) -->
+  <script src="js/abi_layout.js"></script>
+  <script src="js/core-host.js"></script>
+  <script src="js/luna.js"></script>
+  <script src="js/brain.js"></script>
+  <script src="js/captions.js"></script>
+  <script src="js/nav-sounds.js"></script>
+  <script src="js/player.js"></script>
+  <script src="js/app.js"></script>
+</body>
+</html>

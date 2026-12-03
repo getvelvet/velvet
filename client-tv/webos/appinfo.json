@@ -1,0 +1,18 @@
+{
+  "id": "dev.bread.velvet",
+  "version": "0.2.0",
+  "vendor": "Velvet",
+  "type": "web",
+  "main": "index.html",
+  "title": "Velvet",
+  "icon": "assets/icon.png",
+  "largeIcon": "assets/largeIcon.png",
+  "bgColor": "#0A0908",
+  "iconColor": "#5C1420",
+  "resolution": "1920x1080",
+  "inspectable": true,
+  "disableBackHistoryAPI": true,
+  "handlesRelaunch": true,
+  "noSplashOnLaunch": false,
+  "spinnerOnLaunch": false
+}

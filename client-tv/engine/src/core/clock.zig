@@ -5,6 +5,11 @@ const c_time = if (builtin.link_libc) @cImport({
     @cInclude("time.h");
 }) else struct {};
 
+const wasm_clock = if (builtin.target.os.tag == .freestanding) struct {
+    extern "env" fn velvet_host_now_unix() f64;
+    extern "env" fn velvet_host_utc_offset_secs() i32;
+} else struct {};
+
 pub const CivilDate = struct {
     year: i32,
     month: u8, // 1..12
@@ -136,6 +141,25 @@ pub const WallClock = struct {
                 self.utc_offset_secs = @intCast(off);
                 return;
             }
+        }
+        if (comptime builtin.target.os.tag == .freestanding) {
+            const raw_now = wasm_clock.velvet_host_now_unix();
+            if (std.math.isFinite(raw_now) and raw_now > 0.0) {
+                const now_secs: i64 = @intFromFloat(@floor(raw_now));
+                const off: i64 = std.math.clamp(@as(i64, wasm_clock.velvet_host_utc_offset_secs()), -50400, 50400);
+                const local_secs = now_secs + off;
+                const days = @divFloor(local_secs, 86400);
+                const civil = civilFromDays(days);
+                const secs_today: u64 = @intCast(@mod(local_secs, 86400));
+                self.hour = @intCast((secs_today / 3600) % 24);
+                self.minute = @intCast((secs_today / 60) % 60);
+                self.year = civil.year;
+                self.month = civil.month;
+                self.day = civil.day;
+                self.wday = civil.wday;
+                self.utc_offset_secs = @intCast(off);
+            }
+            return;
         }
         const ts = std.time.timestamp();
         if (ts > 0) {

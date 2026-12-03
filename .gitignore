@@ -7,6 +7,7 @@ client-tv/android/.gradle/
 client-tv/android/build/
 client-tv/android/app/build/
 client-tv/android/local.properties
+client-tv/webos/dist/
 plugins/**/_build/
 plugins/**/target/
 *.component.wasm
