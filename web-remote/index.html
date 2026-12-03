@@ -444,6 +444,9 @@
         <svg class="icon"><use href="#i-play"/></svg><span class="btn-label btn-play-label" id="title-play-label">Play on TV</span>
       </button>
       <div class="title-actions">
+        <button type="button" class="btn-secondary title-watch-here" id="title-watch-here" hidden>
+          <svg class="icon"><use href="#i-play"/></svg><span id="title-watch-here-label">Watch here</span>
+        </button>
         <button type="button" class="btn-secondary title-sources" id="title-sources">
           <svg class="icon"><use href="#i-sources"/></svg><span>Choose Source</span>
         </button>
@@ -477,6 +480,10 @@
       <button type="button" class="icon-button" data-close aria-label="Close sources"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
     <div class="sheet-body">
+      <div class="prints-dest" id="prints-dest" role="radiogroup" aria-label="Rank and play on" hidden>
+        <button type="button" role="radio" aria-checked="true" data-dest="tv" id="prints-dest-tv">TV</button>
+        <button type="button" role="radio" aria-checked="false" data-dest="here" id="prints-dest-here">This phone</button>
+      </div>
       <p class="pair-hint" id="prints-hint">Every print your brain found, ranked for your TV. Pick one to play exactly that.</p>
       <p class="search-status" id="prints-status" role="status"></p>
       <button type="button" class="text-button" id="prints-retry" hidden>Try again</button>

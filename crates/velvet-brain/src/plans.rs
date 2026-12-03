@@ -91,10 +91,10 @@ struct PlanRecord {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct CatchTrackHints {
-    tv_audio_track: Option<String>,
-    preferred_subtitle_lang: Option<String>,
-    is_anime: bool,
+pub(crate) struct CatchTrackHints {
+    pub(crate) tv_audio_track: Option<String>,
+    pub(crate) preferred_subtitle_lang: Option<String>,
+    pub(crate) is_anime: bool,
 }
 
 impl CatchTrackHints {
@@ -106,21 +106,27 @@ impl CatchTrackHints {
         }
     }
 
-    fn select_audio(&self, probed: &ProbedSource) -> SourceFacts {
+    pub(crate) fn select_audio(&self, probed: &ProbedSource) -> SourceFacts {
         probed.facts.clone().with_audio_hints(self.tv_audio_track.as_deref(), self.is_anime)
     }
 }
 
-fn is_anime_media(media_id: &str) -> bool {
+pub(crate) fn is_anime_media(media_id: &str) -> bool {
     media_id.starts_with("anime:") || velvet_db::is_native_media_id(media_id)
 }
 
 /// A unit as a TV reports it in `now_playing` (`docs/HANDOFF.md`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct WireUnit {
-    media_id: String,
-    season: Option<u16>,
-    episode: Option<u16>,
+pub(crate) struct WireUnit {
+    pub(crate) media_id: String,
+    pub(crate) season: Option<u16>,
+    pub(crate) episode: Option<u16>,
+    #[serde(default)]
+    pub(crate) work_id: Option<i64>,
+    #[serde(default)]
+    pub(crate) is_movie: bool,
+    #[serde(default)]
+    pub(crate) title: Option<String>,
 }
 
 /// The wire unit a native anime play lands on: a franchise container (`work:<franchise>`)
@@ -130,7 +136,7 @@ struct WireUnit {
 /// episode (a film part: neither). A concrete part with season 1 already names its own
 /// wire coordinates (matching `MediaIds.namesSpinePart` on TV) and returns `None`.
 /// Read from the brain's own works graph only: a plan never resolves a provider.
-async fn anime_wire_unit(state: &BrainState, media_id: &str, season: Option<u16>, episode: Option<u16>) -> Option<WireUnit> {
+pub(crate) async fn anime_wire_unit(state: &BrainState, media_id: &str, season: Option<u16>, episode: Option<u16>) -> Option<WireUnit> {
     use velvet_proto::works::{AliasState, EntityKind};
     let season = season?;
     let index = usize::from(season).checked_sub(1)?;
@@ -159,6 +165,9 @@ async fn anime_wire_unit(state: &BrainState, media_id: &str, season: Option<u16>
         media_id: wire_id,
         season: (!film).then_some(1),
         episode: episode.filter(|_| !film),
+        work_id: Some(part_id),
+        is_movie: film,
+        title: (!part.work.canonical_title.trim().is_empty()).then(|| part.work.canonical_title.clone()),
     })
 }
 
@@ -227,7 +236,7 @@ fn sentence(raw: &str) -> String {
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
-fn locality(principal: &Principal, headers: &HeaderMap) -> Locality {
+pub(crate) fn locality(principal: &Principal, headers: &HeaderMap) -> Locality {
     let forwarded = ["forwarded", "x-forwarded-for", "x-real-ip", "tailscale-user-login"]
         .iter()
         .any(|h| headers.contains_key(*h));
@@ -278,7 +287,7 @@ fn media_id_of_title_key(title_key: &str) -> String {
 }
 
 /// Byte-probe a server-owned source once (facts + the Matroska keyframe grid).
-async fn probe_source(state: &BrainState, source: &SourceRecord) -> Option<Arc<ProbedSource>> {
+pub(crate) async fn probe_source(state: &BrainState, source: &SourceRecord) -> Option<Arc<ProbedSource>> {
     if let Some(cached) = state.watch.probed(&source.source_id) {
         return Some(cached);
     }
@@ -947,6 +956,7 @@ async fn start_catch(state: &Arc<BrainState>, principal: &Principal, record: &Pl
             owner_principal: principal.id.clone(),
             playback_id,
             audio_channels: facts.as_ref().and_then(|facts| facts.main_audio?.channels),
+            debrid_lease: None,
         })
         .ok()?;
     session.set_sync_peer(principal.peer);
@@ -1026,7 +1036,7 @@ mod tests {
         record.media_id = Some("al:111".into());
         record.season = Some(3);
         record.episode = Some(4);
-        record.wire_unit = Some(WireUnit { media_id: "al:222".into(), season: Some(1), episode: Some(4) });
+        record.wire_unit = Some(WireUnit { media_id: "al:222".into(), season: Some(1), episode: Some(4), work_id: None, is_movie: false, title: None });
         let now = |media_id: &str, season, episode, paused| velvet_proto::NowPlayingState {
             media_id: media_id.into(),
             title: String::new(),
@@ -1048,7 +1058,7 @@ mod tests {
         assert!(!shows_planned(&record, &now("al:111", Some(1), Some(4), false)), "the first part is not the third");
         assert!(!shows_planned(&record, &now("al:222", Some(1), Some(5), false)), "another episode");
         assert!(shows_planned(&record, &now("al:111", Some(3), Some(4), false)), "the plan's own spelling still counts");
-        record.wire_unit = Some(WireUnit { media_id: "work:9".into(), season: None, episode: None });
+        record.wire_unit = Some(WireUnit { media_id: "work:9".into(), season: None, episode: None, work_id: None, is_movie: true, title: None });
         assert!(shows_planned(&record, &now("work:9", None, None, false)), "a film part has no season or episode");
     }
 

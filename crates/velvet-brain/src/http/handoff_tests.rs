@@ -383,6 +383,7 @@ fn direct_session(state: &BrainState, print: &str) -> Arc<crate::watch::Session>
             owner_principal: "lan:127.0.0.1".into(),
             playback_id: "pb-direct".into(),
             audio_channels: None,
+            debrid_lease: None,
         })
         .unwrap()
 }
@@ -1354,6 +1355,336 @@ async fn a_named_viewers_playhead_moved_never_reaches_the_households_tvs() {
     let moved = moved_to(&mut den.rx, &lr_household).await;
     assert_eq!(moved["viewer_id"], "household");
     assert_eq!(moved["prev_playback_id"], den_id.as_str(), "the Den's lease is the one replaced");
+    state.watch.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Issue #76: Direct Play Here works with ZERO registered TVs, serves a real ranged MP4
+/// privately, fences its playhead claim on first frame, rejects TV credentials and stale
+/// stream ids, deduplicates idempotency keys, ignores undo (no source TV), and cleanly
+/// throws to a TV that comes online mid-session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_watch_starts_with_zero_tvs_fences_lease_and_throws_when_tv_wakes() {
+    use velvet_proto::{MediaKind, ParsedRelease, StreamCandidate};
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let (print, raw_bytes) = cdn().await;
+
+    // Seed a server-owned candidate in the resolve cache (simulating Choose Source).
+    let mut cand = StreamCandidate {
+        id: "cand:matrix-mp4".into(),
+        provider: "fixture".into(),
+        debrid_provider: None,
+        raw_title: "The.Matrix.1999.1080p.WEB-DL.H264.AAC2.0.mp4".into(),
+        filename: Some("matrix.mp4".into()),
+        info_hash: None,
+        file_idx: None,
+        direct_url: Some(print.clone()),
+        size_bytes: 512 * 1024,
+        seeders: 42,
+        cached: true,
+        parsed: ParsedRelease {
+            resolution: 1080,
+            codec: "AVC".into(),
+            hdr: "SDR".into(),
+            audio: "AAC".into(),
+            channels: "2.0".into(),
+            is_webdl: true,
+            ..Default::default()
+        },
+        score: 900,
+        optical_badge: velvet_proto::OpticalAudioBadge::Unknown,
+        veto: 0,
+        why: 0,
+        provenance: None,
+        veto_line: None,
+        print: None,
+        release_group: None,
+    };
+    state
+        .watch
+        .remember_candidates(MOVIE, None, None, "The Matrix", MediaKind::Movie, std::slice::from_ref(&cand));
+
+    let screen = json!({
+        "mse": true,
+        "hevc": true,
+        "hdr_display": false,
+        "audio_decode": ["aac"],
+        "containers": ["mp4", "hls_fmp4"],
+        "max_height": 1080
+    });
+
+    // 1. Expired/unknown stream_id returns 410 PLAYBACK_EXPIRED (never trusts client URLs).
+    let (status, gone) = post(
+        &client,
+        format!("{base}/api/v1/watch"),
+        json!({
+            "media": { "media_id": MOVIE, "stream_id": "cand:missing" },
+            "screen": screen,
+            "direct_url": "https://evil.example/payload.mp4"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE, "{gone}");
+    assert_eq!(gone["code"], "PLAYBACK_EXPIRED");
+
+    // 2. Start Watch Here with ZERO TVs online, using an idempotency key.
+    let start_body = json!({
+        "media": { "media_id": MOVIE, "stream_id": "cand:matrix-mp4", "title": "The Matrix" },
+        "screen": screen,
+        "start_secs": 120.0,
+        "idempotency_key": "watch-key-1"
+    });
+    let resp = client
+        .post(format!("{base}/api/v1/watch"))
+        .json(&start_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("private, no-store"));
+    assert_eq!(resp.headers().get("referrer-policy").and_then(|v| v.to_str().ok()), Some("no-referrer"));
+    let watch: Value = resp.json().await.unwrap();
+    let sid = watch["sid"].as_str().unwrap().to_string();
+    let playback_id = watch["playback_id"].as_str().unwrap().to_string();
+    assert!(watch["from_device"].is_null(), "TV-less watch has no from_device");
+    assert_eq!(state.watch.running_children().await, 0, "zero ffmpeg children at start");
+
+    // 3. Same idempotency key replays the exact same session; different payload conflicts (409).
+    let (status, replay) = post(&client, format!("{base}/api/v1/watch"), start_body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{replay}");
+    assert_eq!(replay["sid"], sid);
+    let (status, conflict) = post(
+        &client,
+        format!("{base}/api/v1/watch"),
+        json!({
+            "media": { "media_id": MOVIE, "stream_id": "cand:matrix-mp4", "title": "The Matrix" },
+            "screen": screen,
+            "start_secs": 999.0,
+            "idempotency_key": "watch-key-1"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], "IDEMPOTENCY_CONFLICT");
+
+    // 4. Ranged bytes serve privately over Brain (/file?c=...) with 206 Partial Content.
+    let (status, ticket) = post(&client, format!("{base}/api/v1/watch/{sid}/handoff"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{ticket}");
+    let file_url = format!("{base}{}", ticket["url"].as_str().unwrap());
+    let ranged = client.get(&file_url).header("range", "bytes=0-127").send().await.unwrap();
+    assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(ranged.bytes().await.unwrap().as_ref(), &raw_bytes[..128]);
+
+    // 5. Before first-frame claim, DB has NO playhead lease yet; claim takes epoch 1.
+    let key = velvet_db::PlayheadKey::for_media(velvet_db::HOUSEHOLD_VIEWER, MOVIE, None, None);
+    assert!(state.db.playhead(&key).await.unwrap().is_none(), "start must not steal playhead before first frame");
+    let (status, lease) = post(&client, format!("{base}/api/v1/watch/{sid}/claim"), json!({"position_secs": 120.0})).await;
+    assert_eq!(status, StatusCode::OK, "{lease}");
+    assert_eq!(lease["playback_id"], playback_id);
+    assert_eq!(lease["epoch"], 1);
+
+    // 6. A TV wakes up mid-session: Throw from the TV-less Watch session dispatches & confirms!
+    let mut lr = tv(&state, "tv-lr", "Living Room");
+    let (status, throw_plan) = post(
+        &client,
+        format!("{base}/api/v1/plans"),
+        json!({"intent": "throw", "to": "tv-lr", "session": sid, "start_secs": 145.0}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{throw_plan}");
+    let throw_id = throw_plan["plan_id"].as_str().unwrap().to_string();
+    let hub_state = state.clone();
+    let conn = lr.conn;
+    let mut rx = std::mem::replace(&mut lr.rx, mpsc::channel(1).1);
+    let responder = tokio::spawn(async move {
+        let sent = next_of(&mut rx, "play_media").await;
+        let tv = Tv { conn, rx };
+        report(&hub_state, &tv, "tv-lr", Some(now_playing(145.0, Some("tv-p1"), false)), "player");
+        (sent, tv.rx)
+    });
+    let (status, committed) = post(&client, format!("{base}/api/v1/plans/{throw_id}/commit"), json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{committed}");
+    assert_eq!(committed["state"], "confirmed", "{committed}");
+    let (sent, rx) = responder.await.unwrap();
+    assert_eq!(sent["media_id"], MOVIE);
+    lr.rx = rx;
+
+    // 7. While that live TV holds the lease and is actively playing MOVIE, starting a new
+    //    Play Here on MOVIE returns 409 PLAYING_ELSEWHERE so the client can offer Catch.
+    let (status, tv_play) = post(
+        &client,
+        format!("{base}/api/v1/streams/play"),
+        json!({"media_id": MOVIE, "direct_url": "https://cdn.example/m.mkv", "device_id": "tv-lr"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tv_play}");
+    let tv_pid = tv_play["playback_id"].as_str().unwrap().to_string();
+    report(&state, &lr, "tv-lr", Some(now_playing(200.0, Some(&tv_pid), false)), "player");
+    let (status, elsewhere) = post(
+        &client,
+        format!("{base}/api/v1/watch"),
+        json!({
+            "media": { "media_id": MOVIE, "stream_id": "cand:matrix-mp4" },
+            "screen": screen
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{elsewhere}");
+    assert_eq!(elsewhere["code"], "PLAYING_ELSEWHERE");
+    assert_eq!(elsewhere["owner_device"], "tv-lr");
+
+    // 8. Guest night starts cleanly without conflicting or writing to household playhead,
+    //    and release { undo: true } on a TV-less session is a safe no-op on the lease.
+    cand.id = "cand:matrix-guest".into();
+    state
+        .watch
+        .remember_candidates(MOVIE, None, None, "The Matrix", MediaKind::Movie, std::slice::from_ref(&cand));
+    let (status, guest_watch) = post(
+        &client,
+        format!("{base}/api/v1/watch"),
+        json!({
+            "media": { "media_id": MOVIE, "stream_id": "cand:matrix-guest" },
+            "screen": screen,
+            "audience": { "kind": "guest" }
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{guest_watch}");
+    let guest_sid = guest_watch["sid"].as_str().unwrap().to_string();
+    let (status, guest_lease) = post(&client, format!("{base}/api/v1/watch/{guest_sid}/claim"), json!({"position_secs": 30.0})).await;
+    assert_eq!(status, StatusCode::OK, "{guest_lease}");
+    assert_eq!(guest_lease["epoch"], 0);
+    let (status, rel) = post(&client, format!("{base}/api/v1/watch/{guest_sid}/release"), json!({"undo": true})).await;
+    assert_eq!(status, StatusCode::OK, "{rel}");
+    assert!(rel["lease"].is_null());
+    assert_eq!(state.db.playhead(&key).await.unwrap().unwrap().playback_id, tv_pid, "household TV lease untouched");
+
+    state.watch.shutdown().await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stage1_candidate_binding_idempotency_and_close_races_hold() {
+    use velvet_proto::{MediaKind, ParsedRelease, StreamCandidate};
+    let (base, state, dir) = server().await;
+    let client = reqwest::Client::new();
+    let (print, _) = cdn().await;
+
+    let make_cand = |id: &str| StreamCandidate {
+        id: id.into(),
+        provider: "fixture".into(),
+        debrid_provider: None,
+        raw_title: "Show.S01.1080p.WEB-DL".into(),
+        filename: Some("ep.mp4".into()),
+        info_hash: None,
+        file_idx: None,
+        direct_url: Some(print.clone()),
+        size_bytes: 256 * 1024,
+        seeders: 10,
+        cached: true,
+        parsed: ParsedRelease {
+            resolution: 1080,
+            codec: "AVC".into(),
+            hdr: "SDR".into(),
+            audio: "AAC".into(),
+            channels: "2.0".into(),
+            is_webdl: true,
+            ..Default::default()
+        },
+        score: 800,
+        optical_badge: velvet_proto::OpticalAudioBadge::Unknown,
+        veto: 0,
+        why: 0,
+        provenance: None,
+        veto_line: None,
+        print: None,
+        release_group: None,
+    };
+
+    // P1-1: same stream_id across two episodes of a season pack must NOT overwrite S1E1.
+    let mut ep1 = make_cand("pack:1");
+    ep1.filename = Some("Show.S01E01.mp4".into());
+    let mut ep2 = make_cand("pack:1");
+    ep2.filename = Some("Show.S01E02.mp4".into());
+    state.watch.remember_candidates("series:100", Some(1), Some(1), "Show", MediaKind::Series, &[ep1]);
+    state.watch.remember_candidates("series:100", Some(1), Some(2), "Show", MediaKind::Series, &[ep2]);
+    let found_e1 = state.watch.lookup_candidate("pack:1", &[("series:100", Some(1), Some(1))]).unwrap();
+    let found_e2 = state.watch.lookup_candidate("pack:1", &[("series:100", Some(1), Some(2))]).unwrap();
+    assert_eq!(found_e1.candidate.filename.as_deref(), Some("Show.S01E01.mp4"));
+    assert_eq!(found_e2.candidate.filename.as_deref(), Some("Show.S01E02.mp4"));
+    assert!(state.watch.lookup_candidate("pack:1", &[("series:100", Some(2), Some(1))]).is_none());
+
+    let screen = json!({
+        "mse": true,
+        "hevc": true,
+        "hdr_display": false,
+        "audio_decode": ["aac"],
+        "containers": ["mp4", "hls_fmp4"],
+        "max_height": 1080
+    });
+
+    // P1-1: an addon playback ticket not bound to the requested title is rejected with 410.
+    let (status, ticket_gone) = post(
+        &client,
+        format!("{base}/api/v1/watch"),
+        json!({
+            "media": { "media_id": MOVIE, "stream_id": "addon:demo:deadbeef" },
+            "screen": screen
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::GONE, "{ticket_gone}");
+
+    // P1-2: conflicting episode vs unit returns 400.
+    let (status, bad_coords) = post(
+        &client,
+        format!("{base}/api/v1/watch"),
+        json!({
+            "media": { "media_id": "work:42", "season": 1, "episode": 1, "unit": 2 },
+            "screen": screen
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_coords}");
+
+    // P1-4: in-flight start key is never evicted under capacity pressure.
+    let leader = state.watch.begin_start_idempotency("lan:1", "in-flight", "hash-a");
+    let crate::watch::StartIdempotency::Leader(guard) = leader else {
+        panic!("expected leader");
+    };
+    for i in 0..140 {
+        let k = format!("ready-{i}");
+        if let crate::watch::StartIdempotency::Leader(g) = state.watch.begin_start_idempotency("lan:1", &k, "h") {
+            g.finish(format!("sid-{i}"));
+        }
+    }
+    assert!(
+        matches!(
+            state.watch.begin_start_idempotency("lan:1", "in-flight", "hash-a"),
+            crate::watch::StartIdempotency::Follow(_)
+        ),
+        "in-flight key must survive capacity pressure"
+    );
+    drop(guard);
+
+    // P1-6: claiming a session after end_session cannot acquire a playhead lease.
+    let session = direct_session(&state, &print);
+    let sid = session.sid.clone();
+    assert!(state.watch.end_session(&sid).await);
+    let principal = crate::playhead::Principal {
+        id: "lan:127.0.0.1".into(),
+        tv: None,
+        peer: None,
+        name: "Phone".into(),
+    };
+    let claim_err = crate::playhead::claim_for_session(&state, &session, &principal, 10.0)
+        .await
+        .expect_err("closed session must reject queued claim");
+    assert_eq!(claim_err.status(), StatusCode::NOT_FOUND);
+    let key = velvet_db::PlayheadKey::for_media(velvet_db::HOUSEHOLD_VIEWER, MOVIE, None, None);
+    assert!(state.db.playhead(&key).await.unwrap().is_none(), "closed session wrote no playhead");
+
     state.watch.shutdown().await;
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -83,7 +83,7 @@ struct ProviderRoutes {
     leases: HashMap<uuid::Uuid, Lease>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct DebridRoutes(Arc<Mutex<HashMap<String, ProviderRoutes>>>);
 
 impl DebridRoutes {

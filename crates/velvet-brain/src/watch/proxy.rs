@@ -133,12 +133,14 @@ pub async fn validate_upstream(raw: &str, allow_private: bool) -> Result<reqwest
     if any { Ok(url) } else { Err(UpstreamRefused::Unresolved) }
 }
 
-/// What a relay runs with: the upstream client, whether local fixtures are allowed, and
-/// the brain's shutdown signal.
+/// What a relay runs with: the upstream client, whether local fixtures are allowed,
+/// the brain's shutdown signal, and the owning session's cancellation/lease lifetime.
 pub struct RelayCtx<'a> {
     pub client: &'a reqwest::Client,
     pub allow_private: bool,
     pub shutdown: tokio::sync::watch::Receiver<bool>,
+    pub session_cancel: tokio::sync::watch::Receiver<bool>,
+    pub(crate) lease_hold: Option<std::sync::Arc<super::DebridLease>>,
 }
 
 /// Headers every relayed media reply carries: never cached, never a Referer onward.
@@ -221,7 +223,9 @@ pub async fn relay(
         return StatusCode::BAD_GATEWAY.into_response();
     };
     let mut shutdown = ctx.shutdown;
-    if *shutdown.borrow() {
+    let mut session_cancel = ctx.session_cancel;
+    let lease_hold = ctx.lease_hold;
+    if *shutdown.borrow() || *session_cancel.borrow() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
     let ask = if head { ByteRange::Span(0, 0) } else { range };
@@ -233,10 +237,11 @@ pub async fn relay(
         request = request.header(reqwest::header::RANGE, value);
     }
     // The header wait is bounded and cancellable too: a CDN that accepts the connection and
-    // never answers can't hold a request (or the brain's shutdown) open.
+    // never answers can't hold a request (or the brain's shutdown / session teardown) open.
     let upstream = tokio::select! {
         biased;
         _ = shutdown.wait_for(|stop| *stop) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        _ = session_cancel.wait_for(|stop| *stop) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
         sent = tokio::time::timeout(HEADER_WAIT, request.send()) => match sent {
             Ok(Ok(response)) => response,
             // Never the URL: reqwest errors print it.
@@ -276,23 +281,24 @@ pub async fn relay(
         copy_header(upstream.headers(), &mut headers, header::CONTENT_RANGE);
     }
     let stream = futures::stream::unfold(
-        (Some(upstream), on_bytes, shutdown),
-        |(upstream, on_bytes, mut shutdown)| async move {
+        (Some(upstream), on_bytes, shutdown, session_cancel, lease_hold),
+        |(upstream, on_bytes, mut shutdown, mut session_cancel, lease_hold)| async move {
             let mut upstream = upstream?;
             let next = tokio::select! {
                 biased;
-                // Brain shutdown: end the body now so the HTTP drain never waits on it.
+                // Brain shutdown or session close: end the body now so no upstream fetch outlives teardown or its route lease.
                 _ = shutdown.wait_for(|stop| *stop) => return None,
+                _ = session_cancel.wait_for(|stop| *stop) => return None,
                 next = tokio::time::timeout(RELAY_IDLE, upstream.chunk()) => next,
             };
             match next {
                 Ok(Ok(Some(bytes))) => {
                     on_bytes(bytes.len() as u64);
-                    Some((Ok::<_, std::io::Error>(bytes), (Some(upstream), on_bytes, shutdown)))
+                    Some((Ok::<_, std::io::Error>(bytes), (Some(upstream), on_bytes, shutdown, session_cancel, lease_hold)))
                 }
                 Ok(Ok(None)) => None,
-                Ok(Err(_)) => Some((Err(std::io::Error::other("upstream read failed")), (None, on_bytes, shutdown))),
-                Err(_) => Some((Err(std::io::Error::other("upstream went quiet")), (None, on_bytes, shutdown))),
+                Ok(Err(_)) => Some((Err(std::io::Error::other("upstream read failed")), (None, on_bytes, shutdown, session_cancel, lease_hold))),
+                Err(_) => Some((Err(std::io::Error::other("upstream went quiet")), (None, on_bytes, shutdown, session_cancel, lease_hold))),
             }
         },
     );
@@ -353,7 +359,8 @@ mod tests {
         );
         let upstream = Upstream::new().unwrap();
         let (_tx, rx) = tokio::sync::watch::channel(false);
-        let ctx = RelayCtx { client: upstream.client(false), allow_private: false, shutdown: rx };
+        let (_ctx, srx) = tokio::sync::watch::channel(false);
+        let ctx = RelayCtx { client: upstream.client(false), allow_private: false, shutdown: rx, session_cancel: srx, lease_hold: None };
         let reply = relay(ctx, &source, ByteRange::Full, false, "video/x-matroska", |_| {}).await;
         assert_eq!(reply.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "nothing was fetched");
@@ -374,7 +381,8 @@ mod tests {
         let source = SourceRecord::new("pb".into(), format!("http://{addr}/m.mkv"), Vec::new(), None, None, None, None, (None, None, None));
         let upstream = Upstream::new().unwrap();
         let (stop, rx) = tokio::sync::watch::channel(false);
-        let ctx = RelayCtx { client: upstream.client(true), allow_private: true, shutdown: rx };
+        let (_ctx, srx) = tokio::sync::watch::channel(false);
+        let ctx = RelayCtx { client: upstream.client(true), allow_private: true, shutdown: rx, session_cancel: srx, lease_hold: None };
         let stopper = async {
             tokio::time::sleep(Duration::from_millis(150)).await;
             stop.send_replace(true);

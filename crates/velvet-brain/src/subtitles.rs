@@ -698,6 +698,7 @@ impl SubtitleService {
         Some(hit.0)
     }
 
+    #[allow(clippy::type_complexity)]
     fn rank_and_register(
         &self,
         raw: Vec<StremioSubtitleEntry>,

@@ -484,6 +484,7 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
             work_id: Some(detail.work_id),
             unit: Some(9),
             audio_mode: None,
+            screen: None,
         })
         .send()
         .await
@@ -524,6 +525,7 @@ async fn zero_tmdb_anime_vertical_slice_browse_spine_resolve_rank_and_timeline()
             work_id: Some(detail.work_id),
             unit: Some(8),
             audio_mode: None,
+            screen: None,
         })
         .send()
         .await

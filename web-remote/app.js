@@ -47,9 +47,15 @@
     pendingSeek: null, // media time to seek to once metadata loads
     claimed: false,
     claiming: false,
+    movedWhileClaiming: null, // owner name if playhead_moved arrived while /claim was in flight
     seq: 0,
     reportTimer: 0,
     reportChain: Promise.resolve(),
+    mutQueue: [], // serialized /resume and /audio mutations for the active SID
+    mutRunning: false,
+    mutPlayIntent: null, // preserved across pauseVideo() during a queued mutation batch
+    mutResumeTarget: null,
+    startGen: 0, // monotonic generation to cancel/release superseded start attempts
     skipPauseReport: false,
     hold: "",
     holdTimer: 0,
@@ -1921,7 +1927,7 @@
 
   function playLabel(prefix = "Play") {
     const name = tvName();
-    return name ? `${prefix} on ${name}` : `${prefix} on TV`;
+    return name ? `${prefix} on ${name}` : `${prefix} on ${hereNoun(hereScreen.form)}`;
   }
 
   /**
@@ -1966,18 +1972,23 @@
     if ($("title-sheet").open || $("prints-sheet").open) updatePrintsTarget();
   }
 
-  const NO_TV_HINT = "No TV connected. Open Velvet on a TV, then play.";
-
-  /** Play buttons look idle and explain themselves while no TV is online. */
+  /**
+   * With zero TVs online, Play buttons stay active and play directly on this phone or
+   * computer via `POST /api/v1/watch`. When a TV IS online, a secondary "Watch here"
+   * button in Title Detail still offers direct browser playback in one tap.
+   */
   function syncNoTv() {
     const online = Boolean(activeDevice()?.online);
     for (const button of document.querySelectorAll(".btn-play")) {
-      if (online) button.removeAttribute("aria-disabled");
-      else button.setAttribute("aria-disabled", "true");
+      button.removeAttribute("aria-disabled");
     }
     for (const hint of document.querySelectorAll(".no-tv-hint")) {
-      setText(hint, NO_TV_HINT);
-      hint.hidden = online;
+      hint.hidden = true;
+    }
+    const watchHereBtn = $("title-watch-here");
+    if (watchHereBtn) {
+      watchHereBtn.hidden = !online || !detail.primaryTarget;
+      setText($("title-watch-here-label"), `Watch on ${hereNoun(hereScreen.form)}`);
     }
   }
 
@@ -2314,7 +2325,9 @@
     play.addEventListener("click", (event) => {
       event.stopPropagation();
       // Null season/episode: the TV resumes where you were, or starts at S1 E1.
-      playOnTv({ mediaId: title.mediaId }, play);
+      // With no TV online, Play Here starts directly on this screen (#76).
+      if (activeDevice()?.online) playOnTv({ mediaId: title.mediaId }, play);
+      else watchHereTitle({ mediaId: title.mediaId, title: title.title, kind: title.kind, year: title.year, poster: title.poster }, { button: play });
     });
     return play;
   }
@@ -2449,7 +2462,11 @@
       play.type = "button";
       play.append(svgIcon("i-play"), tvLabel(element("span", "btn-label"), { suffix: hasEpisode ? ` · ${formatEpisodeTag(view.season, view.episode)}` : "" }));
       play.addEventListener("click", () => {
-        if (playOnTv(target, play)) returnToRemote();
+        if (activeDevice()?.online) {
+          if (playOnTv(target, play)) returnToRemote();
+        } else {
+          watchHereTitle({ ...target, title: title.title, kind: title.kind, year: title.year, poster: title.poster }, { button: play });
+        }
       });
       const more = element("button", "btn-secondary throw-more");
       more.type = "button";
@@ -2548,6 +2565,7 @@
     printsGen: 0,
     printsAbort: null,
     printsKey: null,
+    printsDest: "tv", // "tv" | "here" (automatically "here" when zero TVs are online)
     seasonGen: 0,
     seasonAbort: null,
   };
@@ -3109,7 +3127,7 @@
    * Plays at once when there's nothing to resume (one tap, as ever); otherwise asks on the
    * phone, so the TV is never left on a Resume prompt nobody is looking at.
    */
-  function playOrAskResume(target, { button = null, onSent = null, direct }) {
+  function playOrAskResume(target, { button = null, onSent = null, dest = null, direct }) {
     const plan = resumePlanFor(target);
     if (!plan) {
       direct();
@@ -3117,7 +3135,7 @@
     }
     haptic();
     const copy = resumeCopy(target, plan);
-    resumeAsk = { target, resumeSecs: plan.resumeSecs, button, onSent };
+    resumeAsk = { target, resumeSecs: plan.resumeSecs, button, onSent, dest: dest || (activeDevice()?.online ? "tv" : "here") };
     setText($("resume-context"), copy.context);
     $("resume-context").hidden = !copy.context;
     setText($("resume-heading"), copy.heading);
@@ -3134,6 +3152,13 @@
     if (!ask) return;
     const startSecs = choice === "restart" ? 0 : ask.resumeSecs;
     const target = Number.isFinite(startSecs) ? { ...ask.target, startSecs } : ask.target;
+    if (ask.dest === "here" || !activeDevice()?.online) {
+      resumeAsk = null;
+      $("resume-sheet").close();
+      ask.onSent?.();
+      watchHereTitle(target, { button: ask.button });
+      return;
+    }
     // A refused send (no TV, or the TV just changed) keeps the question up for a second tap.
     if (!playOnTv(target, ask.button)) return;
     resumeAsk = null;
@@ -3185,7 +3210,15 @@
     };
     play.addEventListener("click", () => {
       selectEpisode(ep);
-      playOrAskResume(ep.target, { onSent: markSent, direct: () => playOnTv(ep.target) });
+      const dest = activeDevice()?.online ? "tv" : "here";
+      playOrAskResume(ep.target, {
+        dest,
+        onSent: markSent,
+        direct: () => {
+          if (dest === "here") watchHereTitle(ep.target);
+          else playOnTv(ep.target);
+        },
+      });
     });
     const prints = element("button", "icon-button quiet episode-prints");
     prints.type = "button";
@@ -3539,10 +3572,38 @@
     return { ...target, label: fields.episode !== null ? formatEpisodeTag(fields.season, fields.episode) : "" };
   }
 
+  function printsDestMode() {
+    return activeDevice()?.online && detail.printsDest !== "here" ? "tv" : "here";
+  }
+
   function updatePrintsTarget() {
     const target = printsTarget();
+    const online = Boolean(activeDevice()?.online);
+    const dest = printsDestMode();
     const name = tvName();
-    setText($("prints-hint"), `Every print your brain found, ranked for ${name || "your TV"}. Pick one to play exactly that.`);
+    const here = hereNoun(hereScreen.form);
+    const destEl = $("prints-dest");
+    if (destEl) {
+      destEl.hidden = !online;
+      const tvBtn = $("prints-dest-tv");
+      const hereBtn = $("prints-dest-here");
+      if (tvBtn) {
+        setText(tvBtn, name || "TV");
+        setAttr(tvBtn, "aria-checked", String(dest === "tv"));
+        tvBtn.tabIndex = dest === "tv" ? 0 : -1;
+      }
+      if (hereBtn) {
+        setText(hereBtn, here.charAt(0).toUpperCase() + here.slice(1));
+        setAttr(hereBtn, "aria-checked", String(dest === "here"));
+        hereBtn.tabIndex = dest === "here" ? 0 : -1;
+      }
+    }
+    setText(
+      $("prints-hint"),
+      dest === "here"
+        ? `Every print your brain found, ranked for ${here}. Pick one to play right here.`
+        : `Every print your brain found, ranked for ${name || "your TV"}. Pick one to play exactly that.`,
+    );
     setText($("prints-target"), target?.label || "");
     if ($("prints-sheet").open && printsKeyFor(target) !== detail.printsKey) loadPrints();
   }
@@ -3554,18 +3615,20 @@
    */
   function openPrints(ep = null) {
     if (ep) selectEpisode(ep);
+    detail.printsDest = activeDevice()?.online ? "tv" : "here";
     updatePrintsTarget();
     openSheet($("prints-sheet"));
     loadPrints();
   }
 
-  /** Prints are specific to one title/episode and ranked for one TV. */
+  /** Prints are specific to one title/episode and ranked for one target screen. */
   function printsKeyFor(target) {
-    return target ? JSON.stringify({ ...playFields(target), tv: activeDevice()?.id || null }) : null;
+    const dest = printsDestMode();
+    return target ? JSON.stringify({ ...playFields(target), dest, tv: dest === "tv" ? activeDevice()?.id || null : null }) : null;
   }
 
-  /** StreamResolveRequest for the phone's print picker, ranked for the active TV. */
-  function streamResolveBody(title, target, item, deviceId) {
+  /** StreamResolveRequest for the print picker, ranked for the active TV or this screen. */
+  function streamResolveBody(title, target, item, deviceId, screen = null) {
     const native = Number.isInteger(target.workId) && target.workId > 0;
     const kind = target.kind === "movie" ? "movie" : native ? "anime" : title.kind;
     const ids = item?.ids && typeof item.ids === "object" && !native
@@ -3586,6 +3649,7 @@
       device_id: deviceId || null,
       ...(native ? { work_id: target.workId } : {}),
       ...(native && kind !== "movie" && positiveInt(target.unit) ? { unit: target.unit } : {}),
+      ...(!deviceId && screen ? { screen } : {}),
     };
   }
 
@@ -3630,9 +3694,16 @@
     list.replaceChildren();
     setText(status, "Finding the best prints for your setup…");
     try {
+      const dest = printsDestMode();
       const res = await apiJson("/api/v1/streams/resolve", {
         method: "POST",
-        body: streamResolveBody(detail.title, target, detail.item, activeDevice()?.id),
+        body: streamResolveBody(
+          detail.title,
+          target,
+          detail.item,
+          dest === "tv" ? activeDevice()?.id : null,
+          dest === "here" ? screenCaps() : null,
+        ),
         signal: abort.signal,
         timeoutMs: 45000,
         includeSetupToken: false,
@@ -3690,13 +3761,20 @@
         return;
       }
       const exact = { ...target, streamId: candidate.id };
+      const dest = printsDestMode();
       const markSent = () => {
         row.dataset.sent = "true";
         setTimeout(() => delete row.dataset.sent, 2400);
       };
       playOrAskResume(exact, {
+        dest,
         onSent: markSent,
         direct: () => {
+          if (dest === "here") {
+            markSent();
+            watchHereTitle(exact);
+            return;
+          }
           if (!playOnTv(exact)) return;
           markSent();
           returnToRemote();
@@ -3707,15 +3785,39 @@
     return row;
   }
 
+  $("prints-dest")?.addEventListener("click", (event) => {
+    const btn = event.target?.closest?.("[data-dest]");
+    if (!btn) return;
+    const next = btn.dataset.dest === "here" ? "here" : "tv";
+    if (detail.printsDest === next) return;
+    haptic();
+    detail.printsDest = next;
+    updatePrintsTarget();
+  });
+
   $("title-play").addEventListener("click", () => {
     const target = detail.primaryTarget;
     if (!target) return;
     const button = $("title-play");
+    const dest = activeDevice()?.online ? "tv" : "here";
     playOrAskResume(target, {
       button,
+      dest,
       direct: () => {
-        if (playOnTv(target, button)) returnToRemote();
+        if (dest === "here") watchHereTitle(target, { button });
+        else if (playOnTv(target, button)) returnToRemote();
       },
+    });
+  });
+
+  $("title-watch-here")?.addEventListener("click", () => {
+    const target = detail.primaryTarget;
+    if (!target) return;
+    const button = $("title-watch-here");
+    playOrAskResume(target, {
+      button,
+      dest: "here",
+      direct: () => watchHereTitle(target, { button }),
     });
   });
   $("resume-continue").addEventListener("click", () => playFromResume("resume"));
@@ -7862,7 +7964,7 @@
 
   /* A zero-dependency fMP4 feeder: HLS media playlist → MediaSource, ~30 s ahead. */
 
-  function createFeeder(video, { src, mime, vod, startAt, wantsPlay, pendingSeek, onBuffered, onActivity, onFatal, onOutside }) {
+  function createFeeder(video, { src, mime, vod, startAt, eventDuration = null, wantsPlay, pendingSeek, onBuffered, onReady, onActivity, onFatal, onOutside }) {
     const mediaSource = new globalThis.MediaSource();
     const objectUrl = URL.createObjectURL(mediaSource);
     const playlistUrl = new URL(src, location.href).href;
@@ -7879,6 +7981,8 @@
     let pollAt = 0;
     let failures = 0;
     let durationSet = false;
+    let readyFired = false;
+    let abortUpdate = null;
 
     const ranges = () => (buffer ? buffer.buffered : video.buffered);
     function cursor() {
@@ -7903,24 +8007,36 @@
     }
     function update(run) {
       return new Promise((resolve, reject) => {
-        const cleanup = () => {
-          buffer.removeEventListener("updateend", onEnd);
-          buffer.removeEventListener("error", onError);
-        };
+        if (stopped || !buffer) {
+          reject(Object.assign(new Error("aborted"), { name: "AbortError" }));
+          return;
+        }
+        let settled = false;
         let failed = false;
-        const onEnd = () => {
+        const cleanup = () => {
+          buffer?.removeEventListener("updateend", onEnd);
+          buffer?.removeEventListener("error", onError);
+          buffer?.removeEventListener("abort", onAbort);
+          if (abortUpdate === onAbort) abortUpdate = null;
+        };
+        const finish = (err) => {
+          if (settled) return;
+          settled = true;
           cleanup();
-          if (failed) reject(new Error("SourceBuffer update failed"));
+          if (err) reject(err);
           else resolve();
         };
+        const onEnd = () => finish(failed ? new Error("SourceBuffer update failed") : null);
         const onError = () => { failed = true; };
+        const onAbort = () => finish(Object.assign(new Error("SourceBuffer aborted"), { name: "AbortError" }));
+        abortUpdate = onAbort;
         buffer.addEventListener("updateend", onEnd);
         buffer.addEventListener("error", onError);
+        buffer.addEventListener("abort", onAbort);
         try {
           run();
         } catch (err) {
-          cleanup();
-          reject(err);
+          finish(err);
         }
       });
     }
@@ -7955,7 +8071,7 @@
       const raw = await fetchMedia(playlistUrl, "text");
       if (!current()) return;
       playlist = parseMediaPlaylist(raw, playlistUrl);
-      pollAt = performance.now() + 2000;
+      pollAt = performance.now() + (playlist.segments.length === 0 ? 400 : 2000);
       if (prevCount < 0 || playlist.segments.length > prevCount) onActivity?.();
     }
     function queue(ms) {
@@ -7985,17 +8101,30 @@
           next = segmentIndexAt(playlist.segments, queuedSeek ?? startAt);
           queuedSeek = null;
         }
-        if (vod && !durationSet && playlist.ended && playlist.total > 0 && mediaSource.readyState === "open") {
-          try { mediaSource.duration = playlist.total; } catch { /* a late duration is cosmetic */ }
-          durationSet = true;
-        }
+        const applyDuration = () => {
+          if (durationSet || mediaSource.readyState !== "open") return;
+          const targetDur = vod
+            ? (playlist.ended && playlist.total > 0 ? playlist.total : null)
+            : (Number.isFinite(eventDuration) && eventDuration > 5 ? eventDuration : null);
+          if (targetDur !== null) {
+            try {
+              mediaSource.duration = targetDur;
+              durationSet = true;
+            } catch { /* retry on next tick once SourceBuffer settles */ }
+          }
+        };
         if (playlist.init && playlist.init !== initUrl) {
           const bytes = await fetchMedia(playlist.init, "arrayBuffer");
           if (!current()) return;
           await append(bytes, () => !stopped);
           initUrl = playlist.init;
           if (!current()) return;
+          // Set duration AFTER init.mp4 so mvhd metadata doesn't collide, and set known
+          // Event-lane duration too so Chrome classifies the player as persistent long-form
+          // audio rather than a ~2s transient one-shot clip (#75).
+          applyDuration();
         }
+        applyDuration();
         onBuffered?.(ranges());
         const segments = playlist.segments;
         while (next < segments.length && isBuffered(segments[next].start + segments[next].duration / 2)) next++;
@@ -8005,11 +8134,24 @@
           await append(bytes, current);
           if (!current()) return;
           next++;
+          applyDuration();
           onBuffered?.(ranges());
+          if (!readyFired && bufferedAhead() > 0) {
+            readyFired = true;
+            onReady?.();
+          }
           await evict();
           again = 0;
-        } else if (playlist.ended && next >= segments.length && mediaSource.readyState === "open" && !buffer.updating) {
-          try { mediaSource.endOfStream(); } catch { /* already ended */ }
+        } else {
+          // Only declare readiness when playable media is actually buffered at the playhead
+          // — never after init.mp4 alone on an empty Event playlist (#75).
+          if (!readyFired && bufferedAhead() > 0) {
+            readyFired = true;
+            onReady?.();
+          }
+          if (playlist.ended && next >= segments.length && mediaSource.readyState === "open" && !buffer.updating) {
+            try { mediaSource.endOfStream(); } catch { /* already ended */ }
+          }
         }
         failures = 0;
       } catch (err) {
@@ -8032,6 +8174,19 @@
         else if (wantsPlay() || !playlist || again === 0) queue(again);
       }
     }
+    let cleaned = false;
+    function cleanup() {
+      if (cleaned) return;
+      cleaned = true;
+      stopped = true;
+      clearTimeout(timer);
+      controller?.abort();
+      abortUpdate?.();
+      try {
+        if (mediaSource.readyState === "open") mediaSource.endOfStream();
+      } catch { /* closing anyway */ }
+      URL.revokeObjectURL(objectUrl);
+    }
     mediaSource.addEventListener("sourceopen", () => {
       if (stopped) return;
       try {
@@ -8044,6 +8199,7 @@
       }
       queue(0);
     }, { once: true });
+    mediaSource.addEventListener("sourceclose", cleanup, { once: true });
     video.src = objectUrl;
     return {
       seeking(target) {
@@ -8056,15 +8212,7 @@
       poke() {
         if (!busy) queue(0);
       },
-      destroy() {
-        stopped = true;
-        clearTimeout(timer);
-        controller?.abort();
-        try {
-          if (mediaSource.readyState === "open") mediaSource.endOfStream();
-        } catch { /* closing anyway */ }
-        URL.revokeObjectURL(objectUrl);
-      },
+      destroy: cleanup,
     };
   }
 
@@ -8164,12 +8312,33 @@
     setText($("watch-hold"), watch.hold);
   }
 
+  const watchDiag = [];
+  function recordWatchDiag(phase, extra = null) {
+    watchDiag.push({
+      phase,
+      at: Date.now(),
+      lane: watch.lane?.kind || null,
+      muted: Boolean(watchVideo?.muted),
+      volume: Number(watchVideo?.volume ?? 1),
+      readyState: Number(watchVideo?.readyState ?? 0),
+      audioBytes: Number(watchVideo?.webkitAudioDecodedByteCount ?? 0),
+      ...(extra || {}),
+    });
+    if (watchDiag.length > 48) watchDiag.shift();
+  }
+
   function primeVideo() {
-    // iOS only lets a page start sound from a tap: claim the element now, inside the tap.
+    // Only Apple/WebKit (iOS or Safari on macOS) requires an in-gesture play() to unlock
+    // the element across async network calls. On Android/desktop Chromium (including macOS
+    // Chromium), calling play() on a sourceless <video> can leave Bluetooth A2DP silent (#75).
     try {
       watchVideo.muted = false;
-      const attempt = watchVideo.play?.();
-      attempt?.catch?.(() => {});
+      watchVideo.volume = 1;
+      const caps = screenCaps();
+      if (hereScreen.platform === "ios" || (hereScreen.platform === "macos" && caps.prefer_native_hls)) {
+        const attempt = watchVideo.play?.();
+        attempt?.catch?.(() => {});
+      }
     } catch { /* nothing to unlock */ }
   }
 
@@ -8180,10 +8349,14 @@
       media.resuming.autoplay = true;
       return;
     }
+    media.autoplayPending = false;
     const attemptId = ++media.playAttempt;
     setPlayIntent(true);
+    try { watchVideo.muted = false; watchVideo.volume = 1; } catch { /* ignore */ }
+    recordWatchDiag("play");
     const rejected = (err) => {
       if (watchMedia !== media || attemptId !== media.playAttempt || !media.wantPlay) return;
+      recordWatchDiag("play_error", { error: err?.name || "error" });
       if (err?.name === "NotAllowedError") {
         setPlayIntent(false);
         setHold("Tap play to start");
@@ -8271,6 +8444,7 @@
   }
 
   function detachMedia() {
+    const hadFeeder = Boolean(watch.feeder);
     if (watchMedia) {
       clearTimeout(watchMedia.stallTimer);
       if (watchMedia.frame !== null) watchVideo.cancelVideoFrameCallback?.(watchMedia.frame);
@@ -8280,10 +8454,13 @@
     watch.feeder = null;
     watch.pendingSeek = null;
     for (const track of watchVideo.querySelectorAll?.("track") || []) track.remove?.();
-    try {
-      watchVideo.removeAttribute?.("src");
-      watchVideo.load?.();
-    } catch { /* nothing loaded */ }
+    const hadSource = hadFeeder || Boolean(watchVideo.hasAttribute?.("src") || watchVideo.currentSrc || watchVideo.src) || watchVideo.paused === false;
+    if (hadSource) {
+      try {
+        watchVideo.removeAttribute?.("src");
+        watchVideo.load?.();
+      } catch { /* nothing loaded */ }
+    }
   }
 
   function attachSession(session, { at = null, autoplay = true, recoveryUsed = false } = {}) {
@@ -8300,21 +8477,30 @@
     watch.pendingSeek = mediaStart;
     const media = watchMedia = {
       metadata: false, started: false, internalSeek: null, seekVersion: 0, frame: null,
-      wantPlay: autoplay, playAttempt: 0, lastTime: mediaStart, stallTimer: 0,
+      wantPlay: autoplay, autoplayPending: autoplay, playAttempt: 0, lastTime: mediaStart, stallTimer: 0,
       resuming: null, recoveryUsed, failed: false,
     };
     clearTimeout(watch.holdTimer);
     setHold("Getting it ready…");
+    if (autoplay) setPlayIntent(true);
     const src = new URL(lane.src, location.href).href;
+    const eventDuration = Number.isFinite(session.duration_secs)
+      ? Math.max(0, Number(session.duration_secs) - (Number(session.offset_secs) || 0))
+      : null;
     if (lane.kind === "mse") {
       watch.feeder = createFeeder(watchVideo, {
         src,
         mime: lane.mime,
         vod: session.playlist === "vod",
         startAt: mediaStart,
+        eventDuration,
         wantsPlay: () => media.wantPlay,
         pendingSeek: () => watch.pendingSeek,
         onBuffered: (r) => { touchStallTimer(media); applyPendingSeek(r); },
+        onReady: () => {
+          recordWatchDiag("ready");
+          if (watchMedia === media && media.autoplayPending) tryPlay();
+        },
         onActivity: () => touchStallTimer(media),
         onFatal: () => recoverWatch(media),
         onOutside: (target) => resumeHere(target + watchOffset()),
@@ -8323,7 +8509,6 @@
       watchVideo.src = src;
     }
     addSubtitleTracks(session);
-    if (autoplay) tryPlay();
     renderWatch();
   }
 
@@ -8438,10 +8623,26 @@
     } catch { /* Media Session is a nicety */ }
   }
 
+  function setMediaSessionPlaybackState(state) {
+    const media = navigator.mediaSession;
+    if (!media) return;
+    try {
+      media.playbackState = state;
+      if (state === "playing" && typeof media.setPositionState === "function") {
+        const dur = watchDuration();
+        const pos = Math.min(Math.max(0, titleTime()), dur || 0);
+        if (Number.isFinite(dur) && dur > 0) {
+          media.setPositionState({ duration: dur, position: pos, playbackRate: Number(watchVideo?.playbackRate) || 1 });
+        }
+      }
+    } catch { /* ignore unsupported position state */ }
+  }
+
   function clearMediaSession() {
     const media = navigator.mediaSession;
     if (!media) return;
     try {
+      media.playbackState = "none";
       media.metadata = null;
       for (const action of ["play", "pause", "seekbackward", "seekforward", "seekto", "stop"]) {
         try { media.setActionHandler(action, null); } catch { /* unsupported action */ }
@@ -8518,11 +8719,22 @@
     row.disabled = watch.busy;
   }
 
+  function releaseOrphanSession(session) {
+    if (!session?.sid) return;
+    apiJson(watchPath(session, "/release"), {
+      method: "POST",
+      body: {},
+      includeSetupToken: false,
+      timeoutMs: 8000,
+    }).catch(() => {});
+  }
+
   async function catchHere() {
     const device = activeDevice();
     const playing = device?.online ? device.nowPlaying : null;
     if (!playing || watch.busy || watchActive()) return;
     watch.busy = true;
+    const startGen = ++watch.startGen;
     haptic();
     primeVideo();
     const art = $("now-art");
@@ -8542,6 +8754,7 @@
         includeSetupToken: false,
         timeoutMs: 10000,
       });
+      if (watch.startGen !== startGen) return;
       if (plan?.preview?.lane === "unavailable") {
         throw Object.assign(new Error("unavailable"), { friendly: plan.preview.truth || "This one only plays on the TV" });
       }
@@ -8551,11 +8764,16 @@
         includeSetupToken: false,
         timeoutMs: 20000,
       });
+      if (watch.startGen !== startGen) {
+        releaseOrphanSession(commit?.watch);
+        return;
+      }
       if (commit?.state !== "confirmed" || !commit.watch) {
         throw Object.assign(new Error("stale"), { friendly: `${device.name} changed what it’s showing — try again` });
       }
       startWatch(commit.watch, watch.opening);
     } catch (err) {
+      if (watch.startGen !== startGen) return;
       watch.opening = null;
       watch.busy = false; // before render, so the row is tappable again at once
       detachMedia();
@@ -8563,7 +8781,96 @@
       toast(err?.friendly || (err?.code === "STALE" ? `${device.name} changed what it’s showing — try again` : "Couldn’t start it here"));
       render();
     } finally {
+      if (watch.startGen === startGen) watch.busy = false;
+    }
+  }
+
+  /** Direct Play Here on this phone or computer without requiring an active TV (#76). */
+  async function watchHereTitle(target, { button = null } = {}) {
+    const fields = playFields(target);
+    if (!fields.media_id || watch.busy) return false;
+    watch.busy = true;
+    const startGen = ++watch.startGen;
+    cancelReturnToRemote();
+    if (watchActive()) await stopWatching({ keepGen: true });
+    if (watch.startGen !== startGen) return false;
+    haptic();
+    primeVideo();
+    recordWatchDiag("tap", { mode: "direct_watch" });
+    const titleObj = detail.title;
+    const art = artworkUrl(target?.poster || titleObj?.poster || detail.item?.poster);
+    const titleName = cleanString(target?.title) || cleanString(titleObj?.title) || cleanString(detail.item?.title) || "";
+    const epTag = fields.season && fields.episode ? formatEpisodeTag(fields.season, fields.episode) : "";
+    for (const id of ["connection-sheet", "resume-sheet", "prints-sheet", "title-sheet", "search-sheet"]) {
+      const dialog = $(id);
+      if (dialog?.open) dialog.close();
+    }
+    setMode("remote");
+    watch.opening = { title: titleName, subtitle: epTag, art: art || null };
+    watch.lane = null;
+    setHold("Getting it ready…");
+    render();
+    try {
+      const native = Number.isInteger(target?.workId) && target.workId > 0;
+      const kind = target?.kind === "movie" ? "movie" : native ? "anime" : (target?.kind || titleObj?.kind || undefined);
+      const ids = detail.item?.ids && typeof detail.item.ids === "object" && !native ? detail.item.ids : undefined;
+      const key = idempotencyKey();
+      const session = await apiJson("/api/v1/watch", {
+        method: "POST",
+        body: {
+          media: {
+            media_id: fields.media_id,
+            season: fields.season,
+            episode: fields.episode,
+            stream_id: fields.stream_id,
+            ...(kind ? { kind } : {}),
+            ...(titleName ? { title: titleName } : {}),
+            ...(positiveInt(target?.year ?? titleObj?.year) ? { year: positiveInt(target?.year ?? titleObj?.year) } : {}),
+            ...(ids ? { ids } : {}),
+            ...(native ? { work_id: target.workId } : {}),
+            ...(native && positiveInt(target?.unit) ? { unit: target.unit } : {}),
+          },
+          screen: screenCaps(),
+          ...(Number.isFinite(fields.start_secs) ? { start_secs: fields.start_secs } : {}),
+          audience: watch.audience,
+          idempotency_key: key,
+        },
+        includeSetupToken: false,
+        timeoutMs: 45000,
+      });
+      if (watch.startGen !== startGen) {
+        releaseOrphanSession(session);
+        return false;
+      }
+      if (!session?.sid) throw new Error("no session");
+      recordWatchDiag("session", { lane: session.lane });
+      if (button) flashSent(button, "Playing");
+      startWatch(session, watch.opening);
+      return true;
+    } catch (err) {
+      if (watch.startGen !== startGen) return false;
+      watch.opening = null;
       watch.busy = false;
+      detachMedia();
+      setHold("");
+      if (err?.status === 409 && err.code === "PLAYING_ELSEWHERE") {
+        const owner = err.body?.owner_name || "your TV";
+        const ownerDevice = cleanString(err.body?.owner_device);
+        toast(`Already playing on ${owner}`, ownerDevice ? {
+          action: "Watch here",
+          onAction: () => {
+            selectDevice(ownerDevice);
+            catchHere();
+          },
+          ms: 8000,
+        } : undefined);
+      } else {
+        toast(codedPlaybackMessage(err) || err?.friendly || "Couldn’t start it here");
+      }
+      render();
+      return false;
+    } finally {
+      if (watch.startGen === startGen) watch.busy = false;
     }
   }
 
@@ -8571,7 +8878,12 @@
     watch.session = { ...session, artwork: session.artwork || opening?.art || null };
     watch.opening = null;
     watch.claimed = false;
+    watch.movedWhileClaiming = null;
     watch.seq = 0;
+    watch.mutQueue = [];
+    watch.mutRunning = false;
+    watch.mutPlayIntent = null;
+    watch.mutResumeTarget = null;
     watch.resumeAt = null;
     watch.subId = -1;
     watch.activeTrackEl = null;
@@ -8584,7 +8896,6 @@
     watch.audience = normalizeAudience(session.audience ?? watch.audience);
     watch.session.audience = watch.audience;
     writePreference("velvet.audience", JSON.stringify(watch.audience));
-    setMediaSession(watch.session);
     attachSession(watch.session);
     render();
     refreshSessionInfo(watch.session);
@@ -8594,6 +8905,7 @@
     const session = watch.session;
     if (!session || watch.claimed || watch.claiming) return Promise.resolve(null);
     watch.claiming = true;
+    watch.movedWhileClaiming = null;
     return apiJson(watchPath(session, "/claim"), {
       method: "POST",
       body: { position_secs: titleTime() },
@@ -8602,6 +8914,12 @@
     })
       .then((lease) => {
         if (watch.session !== session) return null;
+        const moved = watch.movedWhileClaiming;
+        watch.movedWhileClaiming = null;
+        if (moved && (moved.prevPlaybackId === session.playback_id || moved.epoch >= (Number(lease?.epoch) || 0))) {
+          ownershipMoved(moved.ownerName);
+          return null;
+        }
         watch.claimed = true;
         scheduleReport();
         return lease;
@@ -8611,19 +8929,22 @@
         // The TV restarted it (or another screen took it) before this first frame: the
         // brain kept their lease, so this screen pauses rather than playing over it.
         if (err?.status === 409 && err.code === "SUPERSEDED") ownershipMoved(err.body?.owner_name);
-        else toast(`Couldn’t pause ${session.from_name || "the TV"}`);
+        else toast(session.from_device ? `Couldn’t pause ${session.from_name || "the TV"}` : "Couldn’t save your place");
         return null;
       })
       .finally(() => { watch.claiming = false; });
   }
 
-  /** First frame on the phone: only now does the TV pause. */
+  /** First frame on the phone: only now does the TV pause (or a direct session claim its lease). */
   function onFirstFrame() {
     const session = watch.session;
     if (!session || watch.claimed || watch.pendingSeek !== null) return;
+    recordWatchDiag("first_frame");
     claimHere().then((lease) => {
       if (!lease || watch.session !== session) return;
-      toast(`Moved to ${hereNoun(hereScreen.form)}`, { action: "Undo", onAction: () => undoCatch(session), ms: UNDO_TOAST_MS });
+      if (session.from_device) {
+        toast(`Moved to ${hereNoun(hereScreen.form)}`, { action: "Undo", onAction: () => undoCatch(session), ms: UNDO_TOAST_MS });
+      }
     });
   }
 
@@ -8712,18 +9033,34 @@
 
   function onPlayheadMoved(event) {
     const session = watch.session;
-    if (!session || !watch.claimed || !event || event.playback_id === session.playback_id) return;
-    // When the brain names the lease that was replaced, only the screen playing under it lost it.
-    if (event.prev_playback_id && event.prev_playback_id !== session.playback_id) return;
-    if (event.media_id !== session.media_id) return;
-    if ((event.season ?? null) !== (session.season ?? null) || (event.episode ?? null) !== (session.episode ?? null)) return;
+    if (!session || (!watch.claimed && !watch.claiming) || !event || event.playback_id === session.playback_id) return;
+    // When the brain names the lease that was replaced, trust prev_playback_id directly
+    // even if media_id spelling differs (e.g. tv: vs series:).
+    const matches = event.prev_playback_id
+      ? event.prev_playback_id === session.playback_id
+      : event.media_id === session.media_id &&
+        (event.season ?? null) === (session.season ?? null) &&
+        (event.episode ?? null) === (session.episode ?? null);
+    if (!matches) return;
+    if (!watch.claimed && watch.claiming) {
+      watch.movedWhileClaiming = {
+        ownerName: event.owner_name,
+        prevPlaybackId: event.prev_playback_id || null,
+        epoch: Number(event.epoch) || 0,
+      };
+      return;
+    }
     ownershipMoved(event.owner_name);
   }
 
-  async function stopWatching() {
+  async function stopWatching({ keepGen = false } = {}) {
+    if (!keepGen) {
+      watch.startGen += 1;
+      watch.busy = false;
+    }
     const session = watch.session;
     if (!session) {
-      endWatch();
+      endWatch({ keepGen });
       return;
     }
     const position = titleTime();
@@ -8735,10 +9072,14 @@
       includeSetupToken: false,
       timeoutMs: 8000,
     }).catch(() => {});
-    endWatch();
+    endWatch({ keepGen });
   }
 
-  function endWatch() {
+  function endWatch({ keepGen = false } = {}) {
+    if (!keepGen) {
+      watch.startGen += 1;
+      watch.busy = false;
+    }
     // Leaving the player leaves full screen with it, never a full-screen empty stage.
     if (isFullscreen()) exitFullscreen();
     clearInterval(watch.reportTimer);
@@ -8751,6 +9092,11 @@
     watch.opening = null;
     watch.lane = null;
     watch.claimed = false;
+    watch.movedWhileClaiming = null;
+    watch.mutQueue = [];
+    watch.mutRunning = false;
+    watch.mutPlayIntent = null;
+    watch.mutResumeTarget = null;
     watch.resumeAt = null;
     watch.rotate = 0;
     watch.sending = false;
@@ -8928,44 +9274,121 @@
     else tryPlay();
   }
 
+  /**
+   * Drain queued `/resume` and `/audio` mutations strictly one at a time for `sid`, then
+   * attach ONCE to the final server revision with the preserved play intent.
+   */
+  async function drainWatchMutations(sid) {
+    if (watch.mutRunning) return;
+    watch.mutRunning = true;
+    let lastAttach = null;
+    try {
+      while (watch.mutQueue.length > 0 && watch.session?.sid === sid) {
+        const item = watch.mutQueue.shift();
+        if (item.sid !== sid) continue;
+        const current = watch.session;
+        const currentMedia = watchMedia;
+        if (item.type === "resume") {
+          if (!currentMedia || currentMedia.failed) break;
+          currentMedia.resuming = { autoplay: Boolean(watch.mutPlayIntent) };
+          try {
+            const next = await apiJson(watchPath(current, "/resume"), {
+              method: "POST",
+              body: { position_secs: item.at },
+              includeSetupToken: false,
+              timeoutMs: 8000,
+            });
+            if (watch.session?.sid !== sid) return;
+            if (!next?.sid) {
+              if (watch.mutQueue.length === 0) failWatch(watchMedia || currentMedia);
+              lastAttach = null;
+              break;
+            }
+            watch.session = mergeSession(watch.session, next);
+            watch.mutResumeTarget = item.at;
+            watch.pendingSeek = Math.max(0, item.at - watchOffset());
+            lastAttach = { at: item.at, recoveryUsed: item.recoveryUsed };
+          } catch {
+            if (watch.session?.sid === sid && watch.mutQueue.length === 0) {
+              failWatch(watchMedia || currentMedia);
+            }
+            lastAttach = null;
+            break;
+          } finally {
+            if (watchMedia === currentMedia) currentMedia.resuming = null;
+          }
+        } else if (item.type === "audio") {
+          const at = Number.isFinite(watch.mutResumeTarget) ? watch.mutResumeTarget : titleTime();
+          try {
+            const next = await apiJson(watchPath(current, "/audio"), {
+              method: "POST",
+              body: { ...item.change, position_secs: at },
+              includeSetupToken: false,
+              timeoutMs: 8000,
+            });
+            if (watch.session?.sid !== sid || !next?.sid) continue;
+            watch.pausedAt = 0;
+            const merged = mergeSession(watch.session, next);
+            if (Number.isInteger(item.change.audio_index) && !Number.isInteger(next.audio_index)) {
+              merged.audio_index = item.change.audio_index;
+            }
+            if (typeof item.change.night === "boolean" && typeof next.night_mix !== "boolean") {
+              merged.night_mix = item.change.night;
+            }
+            watch.session = merged;
+            watch.mutResumeTarget = at;
+            lastAttach = { at, recoveryUsed: lastAttach?.recoveryUsed ?? false };
+            toast(item.describe(watch.session));
+          } catch {
+            toast("Couldn’t switch the audio");
+          } finally {
+            watch.audioBusy = false;
+            if (watch.session) renderAudioSheet();
+          }
+        }
+      }
+      if (lastAttach && watch.session?.sid === sid) {
+        attachSession(watch.session, {
+          at: lastAttach.at,
+          autoplay: Boolean(watch.mutPlayIntent),
+          recoveryUsed: lastAttach.recoveryUsed,
+        });
+      }
+    } finally {
+      watch.mutRunning = false;
+      watch.mutPlayIntent = null;
+      watch.mutResumeTarget = null;
+      if (watch.mutQueue.length > 0 && watch.session?.sid === sid) {
+        drainWatchMutations(sid);
+      }
+    }
+  }
+
   /** `/resume`: the brain restarts the event playlist at `at`; the new offset maps its zero. */
-  async function resumeHere(at, { autoplay = watchMedia?.wantPlay ?? true, recoveryUsed = false } = {}) {
+  function resumeHere(at, { autoplay = watchMedia?.wantPlay ?? true, recoveryUsed = false } = {}) {
     const session = watch.session;
     const media = watchMedia;
-    if (!session || !media || media.failed) return;
-    if (media.resuming) {
-      media.resuming.next = { at, recoveryUsed };
-      return;
-    }
+    if (!session || !media || media.failed) return Promise.resolve();
+    const sid = session.sid;
+    // Preserve play intent BEFORE pauseVideo() clears watchMedia.wantPlay.
+    const wantPlay = watch.mutRunning ? (watch.mutPlayIntent ?? autoplay) : autoplay;
+    watch.mutPlayIntent = wantPlay;
+    watch.mutResumeTarget = at;
     pauseVideo({ report: false });
-    const resume = media.resuming = { autoplay, next: null };
+    media.resuming = { autoplay: wantPlay };
     watch.feeder?.destroy();
     watch.feeder = null;
     watch.pendingSeek = Math.max(0, at - watchOffset());
     watch.pausedAt = 0;
     setHold("Getting it ready…");
-    try {
-      const next = await apiJson(watchPath(session, "/resume"), {
-        method: "POST",
-        body: { position_secs: at },
-        includeSetupToken: false,
-        timeoutMs: 8000,
-      });
-      if (watch.session !== session || watchMedia !== media || resume.next) return;
-      if (!next?.sid) {
-        failWatch(media);
-        return;
-      }
-      watch.session = mergeSession(session, next);
-      attachSession(watch.session, { at, autoplay: resume.autoplay, recoveryUsed });
-    } catch {
-      if (watch.session === session && watchMedia === media && !resume.next) failWatch(media);
-    } finally {
-      if (watchMedia === media) {
-        media.resuming = null;
-        if (resume.next) resumeHere(resume.next.at, { autoplay: resume.autoplay, recoveryUsed: resume.next.recoveryUsed });
-      }
+    const tail = watch.mutQueue.at(-1);
+    if (tail && tail.type === "resume" && tail.sid === sid) {
+      tail.at = at;
+      tail.recoveryUsed = recoveryUsed;
+    } else {
+      watch.mutQueue.push({ type: "resume", sid, at, recoveryUsed });
     }
+    return drainWatchMutations(sid);
   }
 
   /* The Subtitles and Audio pickers: sheets inside the stage, so they open in full screen too. */
@@ -9098,37 +9521,20 @@
   }
 
   /**
-   * One audio change: the brain restarts the stream with it at the viewer's place (an event
-   * playlist's new offset_secs maps its zero), and the player reattaches there.
+   * One audio change: serialized with `/resume` per SID so overlapping server revisions
+   * always carry the latest seek and play intent into the final attach.
    */
-  async function switchAudio(change, describe) {
-    const session = watch.session;
-    if (!session || watch.audioBusy) return;
-    const at = titleTime();
+  function switchAudio(change, describe) {
+    const initial = watch.session;
+    if (!initial || watch.audioBusy) return Promise.resolve();
+    const sid = initial.sid;
     const wasPlaying = watchVideo.paused === false;
+    const currentWantPlay = watchMedia ? watchMedia.wantPlay : wasPlaying;
+    watch.mutPlayIntent = watch.mutRunning ? (watch.mutPlayIntent ?? currentWantPlay) : currentWantPlay;
     watch.audioBusy = true;
     renderAudioSheet();
-    try {
-      const next = await apiJson(watchPath(session, "/audio"), {
-        method: "POST",
-        body: { ...change, position_secs: at },
-        includeSetupToken: false,
-        timeoutMs: 8000,
-      });
-      if (watch.session !== session || !next?.sid) return;
-      watch.pausedAt = 0;
-      const merged = mergeSession(session, next);
-      if (Number.isInteger(change.audio_index) && !Number.isInteger(next.audio_index)) merged.audio_index = change.audio_index;
-      if (typeof change.night === "boolean" && typeof next.night_mix !== "boolean") merged.night_mix = change.night;
-      watch.session = merged;
-      attachSession(watch.session, { at, autoplay: wasPlaying });
-      toast(describe(watch.session));
-    } catch {
-      toast("Couldn’t switch the audio");
-    } finally {
-      watch.audioBusy = false;
-      if (watch.session) renderAudioSheet();
-    }
+    watch.mutQueue.push({ type: "audio", sid, change, describe });
+    return drainWatchMutations(sid);
   }
 
   /* The full-screen controls: a tap shows them; playing, they fade after a moment. */
@@ -9383,6 +9789,7 @@
     const name = tv?.name || session?.from_name || "the TV";
     const off = !tv?.online;
     const send = $("watch-send");
+    send.hidden = !session?.from_device && off;
     send.disabled = !session || off || watch.sending;
     setText($("watch-send-label"), off ? `${name} is off` : watch.sending ? `Sending to ${name}…` : `Send to ${name}`);
 
@@ -9603,6 +10010,7 @@
     if (!watchMedia || watchMedia.resuming) return;
     watchMedia.metadata = true;
     applyPendingSeek();
+    if (watchMedia.autoplayPending && watch.lane?.kind !== "mse") tryPlay();
   });
   watchVideo.textTracks?.addEventListener?.("addtrack", () => applySubs());
   watchVideo.addEventListener("seeking", () => {
@@ -9646,6 +10054,9 @@
     applyPendingSeek();
     clearTimeout(watch.holdTimer);
     if (watch.hold === "Loading…" || watch.hold === "Getting it ready…" || watch.hold === "Tap play to start" || watch.hold.startsWith("Playing on ")) setHold("");
+    if (watch.session) setMediaSession(watch.session);
+    setMediaSessionPlaybackState("playing");
+    recordWatchDiag("playing");
     acquireWakeLock();
     renderWatch();
     awaitWatchFrame();
@@ -9654,6 +10065,7 @@
   watchVideo.addEventListener("pause", () => {
     if (watchVideo.paused) setPlayIntent(false);
     watch.pausedAt = Date.now();
+    setMediaSessionPlaybackState("paused");
     releaseWakeLock();
     if (watch.skipPauseReport) watch.skipPauseReport = false;
     else reportProgress();
@@ -9735,6 +10147,8 @@
       createFeeder,
       fireSleep,
       get watchState() { return watch; },
+      get watchDiag() { return watchDiag; },
+      watchHereTitle,
       refreshSessionInfo,
       get searchView() { return { query: searchView.query, ids: searchView.items.map((i) => i.id), hops: searchView.hops.map((h) => h.name) }; },
       mergeSearchResults,

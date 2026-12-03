@@ -64,6 +64,10 @@ pub const TICKET_TTL: Duration = Duration::from_secs(4 * 3600);
 const SOURCE_TTL: Duration = Duration::from_secs(12 * 3600);
 const MAX_SOURCES: usize = 64;
 const MAX_SESSIONS: usize = 16;
+/// Server-owned resolved candidates remembered for Choose Source → Play Here.
+const CANDIDATE_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_CANDIDATES: usize = 2048;
+const MAX_START_KEYS: usize = 128;
 /// Segments a running generation may lag behind a request before it is replaced.
 const AHEAD_SEGMENTS: usize = 12;
 const REAP_EVERY: Duration = Duration::from_secs(5);
@@ -259,6 +263,27 @@ struct PlaybackPlan {
     audio_channels: Option<u8>,
 }
 
+pub(crate) struct DebridLease {
+    routes: crate::debrid_play::DebridRoutes,
+    lease_id: uuid::Uuid,
+}
+
+impl DebridLease {
+    pub(crate) fn new(routes: crate::debrid_play::DebridRoutes, lease_id: uuid::Uuid) -> Self {
+        Self { routes, lease_id }
+    }
+
+    pub(crate) fn renew(&self) {
+        self.routes.renew(self.lease_id);
+    }
+}
+
+impl Drop for DebridLease {
+    fn drop(&mut self) {
+        self.routes.release(self.lease_id);
+    }
+}
+
 pub struct Session {
     pub sid: String,
     cap: String,
@@ -284,7 +309,9 @@ pub struct Session {
     pub(crate) subtitles_gate: tokio::sync::Mutex<()>,
     /// Set only once the first claim took the lease.
     pub claimed: AtomicBool,
-    /// Serializes claims, so two racing first frames take the lease once.
+    /// Set under `claim_gate` when this session closes so a queued claim can never write after release.
+    closed: AtomicBool,
+    /// Serializes claims and close, so two racing first frames take the lease once and release wins cleanly.
     pub(crate) claim_gate: tokio::sync::Mutex<()>,
     bytes_served: AtomicU64,
     /// Bumped when the media changes under the same URLs: every URI
@@ -297,6 +324,10 @@ pub struct Session {
     parked: AtomicBool,
     /// The last event playlist served (generation, raw text).
     last_playlist: Mutex<Option<(u32, String)>>,
+    /// Flipped when this session ends/evicts/shuts down so in-flight `/file` & loopback relays stop immediately.
+    cancelled: tokio::sync::watch::Sender<bool>,
+    /// Drop-owned debrid route lease shared with active relays (released once teardown cancels & drains relays).
+    debrid_lease: Mutex<Option<Arc<DebridLease>>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -387,6 +418,31 @@ impl Session {
         *self.sync_peer.lock().unwrap() = peer;
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn mark_closed_locked(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn close_claim_gate(&self) {
+        let _gate = self.claim_gate.lock().await;
+        self.closed.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn cancel_relays(&self) {
+        self.cancelled.send_replace(true);
+    }
+
+    pub(crate) fn debrid_lease_handle(&self) -> Option<Arc<DebridLease>> {
+        self.debrid_lease.lock().unwrap().clone()
+    }
+
+    pub(crate) fn release_debrid_lease(&self) {
+        let _ = self.debrid_lease.lock().unwrap().take();
+    }
+
     /// Check a presented capability (constant time). Tickets past their TTL are dropped.
     pub fn access(&self, presented: Option<&str>) -> MediaAccess {
         let Some(presented) = presented.filter(|p| !p.is_empty()) else {
@@ -421,6 +477,9 @@ impl Session {
         *self.last_media.lock().unwrap() = Instant::now();
         *self.last_seen.lock().unwrap() = Instant::now();
         self.bytes_served.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(lease) = self.debrid_lease.lock().unwrap().as_ref() {
+            lease.renew();
+        }
     }
 
     pub fn touch_seen(&self) {
@@ -504,6 +563,7 @@ pub struct NewSession {
     pub owner_principal: String,
     pub playback_id: String,
     pub audio_channels: Option<u8>,
+    pub(crate) debrid_lease: Option<DebridLease>,
 }
 
 /// Why a watch operation could not be completed.
@@ -527,6 +587,86 @@ pub struct ProbedSource {
     pub keyframes_ms: Option<Vec<i64>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CandidateCacheKey {
+    stream_id: String,
+    title_key: String,
+    season: Option<u16>,
+    episode: Option<u16>,
+}
+
+/// A server-owned candidate remembered from `resolve_streams` so `POST /api/v1/watch`
+/// with an explicit `stream_id` never accepts client URLs or re-scrapes providers.
+#[derive(Clone)]
+pub struct ResolvedCandidateEntry {
+    pub candidate: velvet_proto::StreamCandidate,
+    pub media_id: String,
+    pub season: Option<u16>,
+    pub episode: Option<u16>,
+    pub title: String,
+    pub kind: velvet_proto::MediaKind,
+    pub recorded: Instant,
+}
+
+enum StartKeyState {
+    InFlight(tokio::sync::watch::Receiver<Option<Result<String, ()>>>),
+    Ready(String),
+}
+
+struct StartKeyEntry {
+    id: u64,
+    payload_hash: String,
+    created: Instant,
+    state: StartKeyState,
+}
+
+type StartKeysMap = Arc<Mutex<HashMap<(String, String), StartKeyEntry>>>;
+
+pub(crate) enum StartIdempotency {
+    Leader(StartKeyGuard),
+    Follow(tokio::sync::watch::Receiver<Option<Result<String, ()>>>),
+    Replay(String),
+    Conflict,
+}
+
+/// Drops an in-flight start key unless `finish(sid)` records the winning session id.
+pub(crate) struct StartKeyGuard {
+    map: StartKeysMap,
+    key: (String, String),
+    entry_id: u64,
+    tx: Option<tokio::sync::watch::Sender<Option<Result<String, ()>>>>,
+    finished: bool,
+}
+
+impl StartKeyGuard {
+    pub(crate) fn finish(mut self, sid: String) {
+        self.finished = true;
+        if let Some(entry) = self.map.lock().unwrap().get_mut(&self.key)
+            && entry.id == self.entry_id
+        {
+            entry.state = StartKeyState::Ready(sid.clone());
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(Ok(sid)));
+        }
+    }
+}
+
+impl Drop for StartKeyGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let mut map = self.map.lock().unwrap();
+            if map.get(&self.key).is_some_and(|e| e.id == self.entry_id) {
+                map.remove(&self.key);
+            }
+            drop(map);
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(Some(Err(())));
+            }
+        }
+    }
+}
+
 pub struct WatchService {
     root: PathBuf,
     /// [`STARTUP_DEADLINE`] (tests shorten it).
@@ -536,6 +676,9 @@ pub struct WatchService {
     sources: Mutex<HashMap<String, SourceRecord>>,
     probed: Mutex<HashMap<String, Arc<ProbedSource>>>,
     sessions: Mutex<HashMap<String, Arc<Session>>>,
+    candidates: Mutex<HashMap<CandidateCacheKey, ResolvedCandidateEntry>>,
+    start_keys: StartKeysMap,
+    next_start_key_id: AtomicU64,
     ffmpeg: tokio::sync::OnceCell<Option<FfmpegInfo>>,
     permits: Arc<Semaphore>,
     upstream: proxy::Upstream,
@@ -558,6 +701,9 @@ impl WatchService {
             sources: Mutex::new(HashMap::new()),
             probed: Mutex::new(HashMap::new()),
             sessions: Mutex::new(HashMap::new()),
+            candidates: Mutex::new(HashMap::new()),
+            start_keys: Arc::new(Mutex::new(HashMap::new())),
+            next_start_key_id: AtomicU64::new(1),
             ffmpeg: tokio::sync::OnceCell::new(),
             permits: Arc::new(Semaphore::new(supervisor::MAX_FFMPEG)),
             upstream: proxy::Upstream::new().context("failed to build the watch relay client")?,
@@ -579,9 +725,16 @@ impl WatchService {
         self.upstream.client(self.allows_private())
     }
 
-    /// What a relay of one of this service's sources runs with.
-    pub(crate) fn relay_ctx(&self) -> proxy::RelayCtx<'_> {
-        proxy::RelayCtx { client: self.client(), allow_private: self.allows_private(), shutdown: self.stopping.subscribe() }
+    /// What a relay of one of this service's sessions runs with: tracks both brain shutdown
+    /// and per-session teardown, and keeps the session's debrid lease alive until the body drops.
+    pub(crate) fn relay_ctx_for(&self, session: &Session) -> proxy::RelayCtx<'_> {
+        proxy::RelayCtx {
+            client: self.client(),
+            allow_private: self.allows_private(),
+            shutdown: self.stopping.subscribe(),
+            session_cancel: session.cancelled.subscribe(),
+            lease_hold: session.debrid_lease_handle(),
+        }
     }
 
     /// Does `source`'s upstream pass the host checks (scheme, no userinfo, no loopback or
@@ -693,6 +846,153 @@ impl WatchService {
         self.sessions.lock().unwrap().len()
     }
 
+    /// Remember server-owned candidates produced by `resolve_streams` so Choose Source →
+    /// Play Here can resolve an explicit `stream_id` without re-scraping or trusting client URLs.
+    /// Keyed by `(stream_id, canonical_title_key, season, episode)` so distinct episodes from
+    /// the same season pack never overwrite each other.
+    pub fn remember_candidates(
+        &self,
+        media_id: &str,
+        season: Option<u16>,
+        episode: Option<u16>,
+        title: &str,
+        kind: velvet_proto::MediaKind,
+        candidates: &[velvet_proto::StreamCandidate],
+    ) {
+        if candidates.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let title_key = velvet_db::canonical_history_key(media_id);
+        let mut cache = self.candidates.lock().unwrap();
+        cache.retain(|_, entry| now.duration_since(entry.recorded) < CANDIDATE_TTL);
+        for candidate in candidates {
+            if candidate.id.trim().is_empty() {
+                continue;
+            }
+            let key = CandidateCacheKey {
+                stream_id: candidate.id.clone(),
+                title_key: title_key.clone(),
+                season,
+                episode,
+            };
+            if cache.len() >= MAX_CANDIDATES
+                && !cache.contains_key(&key)
+                && let Some(oldest) = cache.iter().min_by_key(|(_, e)| e.recorded).map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest);
+            }
+            cache.insert(
+                key,
+                ResolvedCandidateEntry {
+                    candidate: candidate.clone(),
+                    media_id: media_id.to_string(),
+                    season,
+                    episode,
+                    title: title.to_string(),
+                    kind,
+                    recorded: now,
+                },
+            );
+        }
+    }
+
+    /// Look up a previously resolved server-owned candidate, requiring an exact match against
+    /// one of the caller's authorized `(media_id, season, episode)` targets (the normalized
+    /// wire unit, or the exact raw franchise unit that normalized to it).
+    pub fn lookup_candidate(
+        &self,
+        stream_id: &str,
+        targets: &[(&str, Option<u16>, Option<u16>)],
+    ) -> Option<ResolvedCandidateEntry> {
+        let now = Instant::now();
+        let cache = self.candidates.lock().unwrap();
+        for &(media_id, season, episode) in targets {
+            let key = CandidateCacheKey {
+                stream_id: stream_id.to_string(),
+                title_key: velvet_db::canonical_history_key(media_id),
+                season,
+                episode,
+            };
+            if let Some(entry) = cache.get(&key)
+                && now.duration_since(entry.recorded) < CANDIDATE_TTL
+            {
+                return Some(entry.clone());
+            }
+        }
+        None
+    }
+
+    /// Single-flight idempotency for `POST /api/v1/watch`: identical retries share one
+    /// in-flight resolve and one `sid`; payload mismatch conflicts. In-flight keys are
+    /// never evicted under capacity pressure.
+    pub(crate) fn begin_start_idempotency(
+        &self,
+        principal_id: &str,
+        key: &str,
+        payload_hash: &str,
+    ) -> StartIdempotency {
+        let map_key = (principal_id.to_string(), key.to_string());
+        let now = Instant::now();
+        let mut keys = self.start_keys.lock().unwrap();
+        keys.retain(|_, entry| {
+            matches!(entry.state, StartKeyState::InFlight(_)) || now.duration_since(entry.created) < SESSION_TTL
+        });
+        if let Some(entry) = keys.get(&map_key) {
+            if entry.payload_hash != payload_hash {
+                return StartIdempotency::Conflict;
+            }
+            match &entry.state {
+                StartKeyState::InFlight(rx) => return StartIdempotency::Follow(rx.clone()),
+                StartKeyState::Ready(sid) => {
+                    if self.sessions.lock().unwrap().contains_key(sid) {
+                        return StartIdempotency::Replay(sid.clone());
+                    }
+                    // The previous session ended/expired; allow a fresh start under the same key.
+                    keys.remove(&map_key);
+                }
+            }
+        }
+        if keys.len() >= MAX_START_KEYS
+            && let Some(oldest) = keys
+                .iter()
+                .filter(|(_, e)| matches!(e.state, StartKeyState::Ready(_)))
+                .min_by_key(|(_, e)| e.created)
+                .map(|(k, _)| k.clone())
+        {
+            keys.remove(&oldest);
+        }
+        let entry_id = self.next_start_key_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        keys.insert(
+            map_key.clone(),
+            StartKeyEntry {
+                id: entry_id,
+                payload_hash: payload_hash.to_string(),
+                created: now,
+                state: StartKeyState::InFlight(rx),
+            },
+        );
+        StartIdempotency::Leader(StartKeyGuard {
+            map: self.start_keys.clone(),
+            key: map_key,
+            entry_id,
+            tx: Some(tx),
+            finished: false,
+        })
+    }
+
+    /// Drop a `Ready(sid)` idempotency record when its session disappeared between admission and lookup.
+    pub(crate) fn clear_stale_start_key(&self, principal_id: &str, key: &str, stale_sid: &str) {
+        let map_key = (principal_id.to_string(), key.to_string());
+        let mut keys = self.start_keys.lock().unwrap();
+        if let Some(entry) = keys.get(&map_key)
+            && matches!(&entry.state, StartKeyState::Ready(sid) if sid == stale_sid)
+        {
+            keys.remove(&map_key);
+        }
+    }
+
     pub fn create_session(&self, new: NewSession) -> Result<Arc<Session>> {
         let sid = uuid::Uuid::new_v4().simple().to_string();
         let segments = match (&new.keyframes_ms, &new.plan.lane) {
@@ -737,12 +1037,15 @@ impl WatchService {
             subtitles: Mutex::new(None),
             subtitles_gate: tokio::sync::Mutex::new(()),
             claimed: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
             claim_gate: tokio::sync::Mutex::new(()),
             bytes_served: AtomicU64::new(0),
             rev: AtomicU32::new(1),
             sync_peer: Mutex::new(None),
             parked: AtomicBool::new(false),
             last_playlist: Mutex::new(None),
+            cancelled: tokio::sync::watch::channel(false).0,
+            debrid_lease: Mutex::new(new.debrid_lease.map(Arc::new)),
         });
         let evicted = {
             let mut sessions = self.sessions.lock().unwrap();
@@ -759,10 +1062,14 @@ impl WatchService {
             evict
         };
         if let Some(old) = evicted {
-            // An evicted session takes its child and every byte of its scratch with it.
+            // An evicted session cancels its relays, closes its claim gate, reaps its child,
+            // drops its debrid route lease once relays unwind, and sweeps its scratch.
             old.revoke_tickets();
+            old.cancel_relays();
             tokio::spawn(async move {
+                old.close_claim_gate().await;
                 stop_generation(&old).await;
+                old.release_debrid_lease();
                 let _ = tokio::fs::remove_dir_all(&old.dir).await;
             });
         }
@@ -855,13 +1162,16 @@ impl WatchService {
         self.set_audio(session, Some(night), None, position_secs).await.unwrap_or(false)
     }
 
-    /// End a session now: child reaped, scratch removed, capability dead.
+    /// End a session now: relays cancelled, claim gate closed, child reaped, debrid lease released, scratch removed, capability dead.
     pub async fn end_session(&self, sid: &str) -> bool {
         let session = self.sessions.lock().unwrap().remove(sid);
         match session {
             Some(session) => {
                 session.revoke_tickets();
+                session.cancel_relays();
+                session.close_claim_gate().await;
                 stop_generation(&session).await;
+                session.release_debrid_lease();
                 let _ = tokio::fs::remove_dir_all(&session.dir).await;
                 true
             }
@@ -884,7 +1194,11 @@ impl WatchService {
         }
         let sessions: Vec<_> = self.sessions.lock().unwrap().drain().map(|(_, s)| s).collect();
         for session in sessions {
+            session.revoke_tickets();
+            session.cancel_relays();
+            session.close_claim_gate().await;
             stop_generation(&session).await;
+            session.release_debrid_lease();
         }
         let _ = tokio::fs::remove_dir_all(&self.root).await;
     }

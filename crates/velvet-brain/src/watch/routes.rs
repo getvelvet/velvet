@@ -20,11 +20,17 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json};
 use serde_json::json;
-use velvet_proto::{ExternalSubtitle, HandoffTicket, WatchClaimRequest, WatchLeaseState, WatchReleaseRequest, WatchSession, WatchSubtitle};
+use velvet_proto::{
+    ExternalSubtitle, HandoffTicket, IDEMPOTENCY_KEY_MAX, MediaKind, ScreenCaps, StreamCandidate, StreamResolveRequest,
+    WatchClaimRequest, WatchLeaseState, WatchReleaseRequest, WatchSession, WatchStartRequest, WatchSubtitle,
+};
 
-use super::lanes::{Lane, PlaylistKind};
+use super::lanes::{self, DirectVia, Env, Lane, LanePlan, Locality, PlaylistKind};
 use super::proxy;
-use super::{MediaAccess, Session, WatchError, WatchService, hls, read_scratch};
+use super::{
+    MediaAccess, NewSession, ProbedSource, Session, SessionMeta, SourceRecord, StartIdempotency, WatchError,
+    WatchService, hls, read_scratch,
+};
 #[cfg(test)]
 use super::regular_file;
 use crate::{BrainState, ClientAccess};
@@ -48,6 +54,7 @@ pub(crate) fn media_routes() -> Router<Arc<BrainState>> {
 /// Control routes: inside the bearer layer.
 pub(crate) fn control_routes() -> Router<Arc<BrainState>> {
     Router::new()
+        .route("/api/v1/watch", post(start_watch))
         .route("/api/v1/watch/{sid}", get(session_info))
         .route("/api/v1/watch/{sid}/lease", post(lease_cookie))
         .route("/api/v1/watch/{sid}/claim", post(claim))
@@ -287,7 +294,7 @@ async fn original_file(
         session.touch_seen();
     }
     let tracker = session.clone();
-    proxy::relay(state.watch.relay_ctx(), &session.source, range, head, content_type, move |n| tracker.touch_media(n)).await
+    proxy::relay(state.watch.relay_ctx_for(&session), &session.source, range, head, content_type, move |n| tracker.touch_media(n)).await
 }
 
 async fn subtitle_file(
@@ -341,6 +348,601 @@ fn caller(
 ) -> crate::playhead::Principal {
     let peer: Option<IpAddr> = connect.map(|Extension(ConnectInfo(addr))| addr.ip());
     crate::playhead::principal(state, access.map(|Extension(a)| a), headers, peer)
+}
+
+fn start_payload_hash(request: &WatchStartRequest) -> String {
+    let mut canonical = request.clone();
+    canonical.idempotency_key = None;
+    velvet_artwork::sha256_hex(serde_json::to_string(&canonical).unwrap_or_default().as_bytes())
+}
+
+fn infer_media_kind(media_id: &str, season: Option<u16>, episode: Option<u16>) -> MediaKind {
+    if media_id.starts_with("movie:") {
+        MediaKind::Movie
+    } else if crate::plans::is_anime_media(media_id) {
+        MediaKind::Anime
+    } else if media_id.starts_with("series:") || media_id.starts_with("tv:") || season.is_some() || episode.is_some() {
+        MediaKind::Series
+    } else {
+        MediaKind::Movie
+    }
+}
+
+/// Pure, zero-network lane playability predictor matching `lanes::plan_lane`'s early exits,
+/// including 8-bit vs 10-bit HEVC/AV1/AVC checks.
+fn predict_browser_playable(candidate: &StreamCandidate, screen: &ScreenCaps) -> bool {
+    let parsed = &candidate.parsed;
+    if parsed.dv_profile == Some(velvet_proto::DolbyVisionProfile::Profile5) {
+        return false;
+    }
+    let hdr = parsed.hdr.as_str();
+    let is_hdr = matches!(hdr, "DV" | "DV+HDR10" | "HDR10+" | "HDR10" | "HLG");
+    if is_hdr && !screen.hdr_display {
+        return false;
+    }
+    if hdr == "DV" && parsed.dv_profile != Some(velvet_proto::DolbyVisionProfile::Profile8) {
+        return false;
+    }
+    let fields = velvet_ranker::parse_kernel_fields(&candidate.raw_title, candidate.filename.as_deref());
+    let is_10bit = if fields.bit_depth > 0 {
+        fields.bit_depth > 8
+    } else {
+        is_hdr
+    };
+    match parsed.codec.as_str() {
+        "AVC" => !is_10bit,
+        "HEVC" if is_10bit => screen.hevc_10.unwrap_or(screen.hevc),
+        "HEVC" => screen.hevc,
+        "AV1" if is_10bit => screen.av1_10.unwrap_or(screen.av1),
+        "AV1" => screen.av1,
+        _ => true,
+    }
+}
+
+/// Prioritize up to 3 cached candidates for browser auto-pick:
+/// 1. Unvetoed, positively scored, predicted browser-playable prints.
+/// 2. Unvetoed, positively scored prints.
+/// 3. Soft-vetoed (`VETO_OVER_RESOLUTION | VETO_OVER_LINK` only) cached prints.
+/// 4. Compatibility-vetoed cached prints whose byte probe (`plan_lane`) can verify playability
+///    or offer handoff — NEVER CAM, 3D SBS, ambiguous identity, wrong language/sub, broken
+///    container/seekability, ordered chapters, or prior failed outcomes.
+fn browser_shortlist(candidates: &[StreamCandidate], screen: &ScreenCaps) -> Vec<StreamCandidate> {
+    const SOFT_BROWSER_VETOS: u32 = velvet_ranker::VETO_OVER_RESOLUTION | velvet_ranker::VETO_OVER_LINK;
+    const PROBE_RESOLVABLE_VETOS: u32 = SOFT_BROWSER_VETOS
+        | velvet_ranker::VETO_CODEC_UNSUPPORTED
+        | velvet_ranker::VETO_HI10P_NO_HW_DECODE
+        | velvet_ranker::VETO_DV_EL_UNSUPPORTED;
+    let mut picked = Vec::with_capacity(3);
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |cand: &StreamCandidate| {
+        if picked.len() < 3 && seen.insert(cand.id.clone()) {
+            picked.push(cand.clone());
+        }
+    };
+    for c in candidates.iter().filter(|c| c.cached && c.veto == 0 && c.score > 0 && predict_browser_playable(c, screen)) {
+        push(c);
+    }
+    for c in candidates.iter().filter(|c| c.cached && c.veto == 0 && c.score > 0) {
+        push(c);
+    }
+    for c in candidates.iter().filter(|c| c.cached && (c.veto & !SOFT_BROWSER_VETOS) == 0) {
+        push(c);
+    }
+    for c in candidates.iter().filter(|c| c.cached && (c.veto & !PROBE_RESOLVABLE_VETOS) == 0) {
+        push(c);
+    }
+    picked
+}
+
+/// Start a Watch Here session directly on a phone or desktop browser without an active TV
+/// (Issue #76). Resolves server-owned sources only, pins the current playhead lease
+/// without acquiring it (claiming waits for the browser's first frame), and never spawns
+/// ffmpeg until media is actually requested.
+async fn start_watch(
+    State(state): State<Arc<BrainState>>,
+    access: Option<Extension<ClientAccess>>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
+    Json(request): Json<WatchStartRequest>,
+) -> Response {
+    let principal = caller(&state, access.as_ref(), connect.as_ref(), &headers);
+    if principal.tv.is_some() {
+        return crate::http::api_error(
+            StatusCode::FORBIDDEN,
+            "a TV credential cannot start a browser watch session",
+        )
+        .into_response();
+    }
+    let raw_media_id = request.media.media_id.trim();
+    if raw_media_id.is_empty() {
+        return crate::http::api_error(StatusCode::BAD_REQUEST, "watch requires media.media_id").into_response();
+    }
+    let idem_key = match request.idempotency_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
+        Some(k) if k.len() > IDEMPOTENCY_KEY_MAX => {
+            return crate::http::api_error(StatusCode::BAD_REQUEST, "idempotency_key is too long").into_response();
+        }
+        other => other.map(str::to_owned),
+    };
+
+    if let (Some(ep), Some(unit)) = (request.media.episode, request.media.unit)
+        && u32::from(ep) != unit
+    {
+        return crate::http::api_error(
+            StatusCode::BAD_REQUEST,
+            "media.episode and media.unit disagree",
+        )
+        .into_response();
+    }
+    let req_episode = match (request.media.episode, request.media.unit) {
+        (Some(ep), _) => Some(ep),
+        (None, Some(0)) => {
+            return crate::http::api_error(StatusCode::BAD_REQUEST, "media.unit must be positive").into_response();
+        }
+        (None, Some(u)) => match u16::try_from(u) {
+            Ok(ep) => Some(ep),
+            Err(_) => {
+                return crate::http::api_error(StatusCode::BAD_REQUEST, "media.unit is out of range").into_response();
+            }
+        },
+        (None, None) => None,
+    };
+
+    // Single-flight idempotency keyed by (principal, key).
+    let mut idem_guard = None;
+    if let Some(key) = idem_key.as_deref() {
+        let hash = start_payload_hash(&request);
+        loop {
+            match state.watch.begin_start_idempotency(&principal.id, key, &hash) {
+                StartIdempotency::Conflict => {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": "idempotency_key already used with a different watch request",
+                            "code": "IDEMPOTENCY_CONFLICT",
+                        })),
+                    )
+                        .into_response();
+                }
+                StartIdempotency::Replay(sid) => {
+                    if let Some(session) = state.watch.session(&sid)
+                        && session.owner_principal == principal.id
+                    {
+                        return Json(session.wire()).into_response();
+                    }
+                    // The replayed session ended between admission and lookup; clear the stale record and re-enter admission.
+                    state.watch.clear_stale_start_key(&principal.id, key, &sid);
+                }
+                StartIdempotency::Follow(mut rx) => {
+                    if rx.wait_for(|v| v.is_some()).await.is_ok()
+                        && let Some(Ok(sid)) = rx.borrow().as_ref()
+                        && let Some(session) = state.watch.session(sid)
+                        && session.owner_principal == principal.id
+                    {
+                        return Json(session.wire()).into_response();
+                    }
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(header::RETRY_AFTER, "1")],
+                        Json(json!({"error": "concurrent watch start failed; retry"})),
+                    )
+                        .into_response();
+                }
+                StartIdempotency::Leader(guard) => {
+                    idem_guard = Some(guard);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Normalize anime franchise/spine coordinates up front so candidate lookup, scraper
+    // input, playheads, and a later Throw share the exact concrete part identity.
+    let wire_unit = crate::plans::anime_wire_unit(&state, raw_media_id, request.media.season, req_episode).await;
+    let (wire_media_id, wire_season, wire_episode, wire_work_id, rewritten_part) = match &wire_unit {
+        Some(unit) => (
+            unit.media_id.clone(),
+            unit.season,
+            unit.episode,
+            unit.work_id.or_else(|| crate::parse_work_id(&unit.media_id)),
+            true,
+        ),
+        None => (
+            raw_media_id.to_string(),
+            request.media.season,
+            req_episode,
+            request.media.work_id.or_else(|| crate::parse_work_id(raw_media_id)),
+            false,
+        ),
+    };
+
+    let audience = crate::playhead::audience_or_everyone(request.audience.clone());
+    let viewer_id = audience.viewer_id();
+
+    // Snapshot the unit's current playhead lease BEFORE any slow scraping or debrid I/O.
+    let existing = match viewer_id.as_deref() {
+        Some(viewer) => {
+            let key = velvet_db::PlayheadKey::for_media(viewer, &wire_media_id, wire_season, wire_episode);
+            match state.db.playhead(&key).await {
+                Ok(found) => found,
+                Err(err) => {
+                    return crate::http::api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
+                }
+            }
+        }
+        None => None,
+    };
+
+    // Refuse silent hijacking if a live TV is actively playing this exact unit; client offers Catch.
+    if let Some(lease) = existing.as_ref()
+        && let Some(owner_device) = lease.owner_device.as_deref()
+        && let Some(tv) = state.hub.device(owner_device)
+        && tv.online
+        && tv
+            .now_playing
+            .as_ref()
+            .and_then(|n| n.playback_id.as_deref())
+            == Some(lease.playback_id.as_str())
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": format!("already playing on {}", tv.name),
+                "code": "PLAYING_ELSEWHERE",
+                "owner_device": tv.device_id,
+                "owner_name": tv.name,
+            })),
+        )
+            .into_response();
+    }
+
+    let expected_lease = viewer_id.as_ref().map(|_| velvet_db::LeaseExpectation {
+        playback_id: existing.as_ref().map(|p| p.playback_id.clone()),
+        epoch: existing.as_ref().map(|p| p.epoch),
+    });
+    let start_secs = request
+        .start_secs
+        .filter(|s| s.is_finite() && *s >= 0.0)
+        .or_else(|| existing.as_ref().and_then(|p| p.position_secs).map(|s| s.max(0.0)))
+        .unwrap_or(0.0);
+
+    let loc = crate::plans::locality(&principal, &headers);
+    let screen_bitrate = if loc == Locality::Lan { 40 } else { 20 };
+    let env = Env {
+        ffmpeg: state.watch.ffmpeg().await.is_some(),
+        locality: loc,
+    };
+    let explicit_stream_id = request
+        .media
+        .stream_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut title = wire_unit
+        .as_ref()
+        .and_then(|u| u.title.clone())
+        .or_else(|| {
+            request
+                .media
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+        });
+    let mut kind = if let Some(unit) = wire_unit.as_ref() {
+        if unit.is_movie { MediaKind::Movie } else { MediaKind::Anime }
+    } else {
+        request
+            .media
+            .kind
+            .unwrap_or_else(|| infer_media_kind(&wire_media_id, wire_season, wire_episode))
+    };
+
+    // Build candidate list: explicit stream_id (1 exact print bound to this title unit,
+    // including addon tickets) OR browser-ranked shortlist (<= 3).
+    enum CandidateChoice {
+        Ticketed(String),
+        Resolved(Box<StreamCandidate>),
+    }
+    let choices: Vec<CandidateChoice> = if let Some(stream_id) = explicit_stream_id {
+        let mut targets = vec![(wire_media_id.as_str(), wire_season, wire_episode)];
+        if rewritten_part {
+            targets.push((raw_media_id, request.media.season, req_episode));
+        }
+        let Some(entry) = state.watch.lookup_candidate(stream_id, &targets) else {
+            return crate::http::coded_error(
+                StatusCode::GONE,
+                "PLAYBACK_EXPIRED",
+                "selected stream expired",
+                Some("Open Choose Source again to refresh available streams."),
+            )
+            .into_response();
+        };
+        if title.is_none() && !entry.title.trim().is_empty() {
+            title = Some(entry.title);
+        }
+        if !rewritten_part {
+            kind = entry.kind;
+        }
+        if velvet_plugins::PluginHost::is_playback_stream(&entry.candidate.id) {
+            vec![CandidateChoice::Ticketed(entry.candidate.id)]
+        } else {
+            vec![CandidateChoice::Resolved(Box::new(entry.candidate))]
+        }
+    } else {
+        // When a franchise coordinate was rewritten to a concrete spine part, never carry
+        // stale parent franchise IMDb/TMDb IDs into the scraper; look them up for the part.
+        let mut ids = if rewritten_part {
+            velvet_proto::ExternalIds::default()
+        } else {
+            request.media.ids.clone().unwrap_or_default()
+        };
+        if ids.imdb.is_none() || ids.tmdb.is_none() {
+            let (imdb, tmdb) = state.imdb_and_tmdb_for_media(&wire_media_id).await;
+            if ids.imdb.is_none() {
+                ids.imdb = imdb;
+            }
+            if ids.tmdb.is_none() {
+                ids.tmdb = tmdb;
+            }
+        }
+        if title.is_none()
+            && let Some(wid) = wire_work_id
+            && let Ok(Some(work)) = state.db.get_work(wid).await
+        {
+            title = Some(work.canonical_title);
+        }
+        let resolve_req = StreamResolveRequest {
+            media_id: wire_media_id.clone(),
+            ids,
+            kind,
+            title: title.clone().unwrap_or_default(),
+            year: if rewritten_part { None } else { request.media.year },
+            season: wire_season,
+            episode: wire_episode,
+            device_id: None,
+            preferred_audio_lang: None,
+            preferred_subtitle_lang: None,
+            original_language: None,
+            work_id: wire_work_id,
+            unit: wire_episode.map(u32::from),
+            audio_mode: request.media.audio_mode.clone(),
+            screen: Some(request.screen.clone()),
+        };
+        let resolved = match state
+            .resolve_streams_with_bitrate(resolve_req, Some(screen_bitrate))
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                return crate::http::api_error(StatusCode::BAD_GATEWAY, err).into_response();
+            }
+        };
+        browser_shortlist(&resolved.candidates, &request.screen)
+            .into_iter()
+            .map(|c| {
+                if velvet_plugins::PluginHost::is_playback_stream(&c.id) {
+                    CandidateChoice::Ticketed(c.id)
+                } else {
+                    CandidateChoice::Resolved(Box::new(c))
+                }
+            })
+            .collect()
+    };
+
+    if choices.is_empty() {
+        return crate::http::coded_error(
+            StatusCode::NOT_FOUND,
+            "NO_SOURCE",
+            "no playable stream available for this title",
+            Some("Check your stream providers or try another print."),
+        )
+        .into_response();
+    }
+
+    let track_hints = crate::plans::CatchTrackHints {
+        tv_audio_track: None,
+        preferred_subtitle_lang: None,
+        is_anime: kind == MediaKind::Anime || crate::plans::is_anime_media(&wire_media_id),
+    };
+
+    struct PlannedCandidate {
+        source: SourceRecord,
+        probed: Option<Arc<ProbedSource>>,
+        facts: Option<lanes::SourceFacts>,
+        plan: LanePlan,
+        reservation: Option<crate::debrid_play::Reservation>,
+    }
+
+    let mut winner: Option<PlannedCandidate> = None;
+    let mut fallback_handoff: Option<PlannedCandidate> = None;
+    let mut last_error: Option<crate::http::ApiError> = None;
+
+    for choice in &choices {
+        // Always resolve through `resolve_candidate_for_watch` so file selection (`file_key`)
+        // and Brain's LAN egress route reservation (`debrid_routes`) are enforced consistently.
+        let resolved = match choice {
+            CandidateChoice::Ticketed(id) => {
+                crate::http::resolve_candidate_for_watch(
+                    &state,
+                    None,
+                    Some(id),
+                    &wire_media_id,
+                    wire_season,
+                    wire_episode,
+                )
+                .await
+            }
+            CandidateChoice::Resolved(cand) => {
+                crate::http::resolve_candidate_for_watch(
+                    &state,
+                    Some(cand),
+                    None,
+                    &wire_media_id,
+                    wire_season,
+                    wire_episode,
+                )
+                .await
+            }
+        };
+        let (source, reservation) = match resolved {
+            Ok(out) => {
+                let source_id = uuid::Uuid::new_v4().simple().to_string();
+                let record = SourceRecord::new(
+                    source_id,
+                    out.source.url,
+                    out.source.headers,
+                    out.source.filename,
+                    out.source.size_bytes,
+                    out.source.info_hash,
+                    out.source.file_key,
+                    (Some(wire_media_id.clone()), wire_season, wire_episode),
+                );
+                (record, out.reservation)
+            }
+            Err(err) => {
+                // Missing debrid credentials or expired explicit pick fail immediately.
+                if matches!(err.status(), StatusCode::SERVICE_UNAVAILABLE | StatusCode::GONE)
+                    || explicit_stream_id.is_some()
+                {
+                    return err.into_response();
+                }
+                last_error = Some(err);
+                continue;
+            }
+        };
+
+        if !state.watch.upstream_allowed(&source).await {
+            continue;
+        }
+        state.watch.remember_source(source.clone());
+        let probed = crate::plans::probe_source(&state, &source).await;
+        let facts = probed.as_deref().map(|probe| track_hints.select_audio(probe));
+        let plan = match &facts {
+            Some(facts) => {
+                let mut plan = lanes::plan_lane(facts, &request.screen, &env, request.night_mix);
+                if let Lane::Direct { .. } = plan.lane {
+                    plan.lane = Lane::Direct { via: DirectVia::Brain };
+                }
+                if let Lane::Remux { playlist, .. } = &mut plan.lane
+                    && probed.as_ref().and_then(|p| p.keyframes_ms.as_ref()).is_none()
+                {
+                    *playlist = PlaylistKind::Event;
+                }
+                if matches!(plan.lane, Lane::Sibling { .. }) {
+                    plan = LanePlan {
+                        lane: Lane::Handoff,
+                        truth: plan.truth,
+                        print: plan.print,
+                        mime: None,
+                    };
+                }
+                plan
+            }
+            None => LanePlan {
+                lane: Lane::Handoff,
+                truth: lanes::handoff_truth(&request.screen),
+                print: String::new(),
+                mime: None,
+            },
+        };
+        let is_browser_playable = matches!(plan.lane, Lane::Direct { .. } | Lane::Remux { .. });
+        let candidate_plan = PlannedCandidate {
+            source,
+            probed,
+            facts,
+            plan,
+            reservation,
+        };
+        if is_browser_playable {
+            winner = Some(candidate_plan);
+            break;
+        }
+        if fallback_handoff.is_none() {
+            fallback_handoff = Some(candidate_plan);
+        }
+    }
+
+    let Some(chosen) = winner.or(fallback_handoff) else {
+        if let Some(err) = last_error {
+            return err.into_response();
+        }
+        return crate::http::coded_error(
+            StatusCode::NOT_FOUND,
+            "NO_SOURCE",
+            "no playable stream available for this title",
+            None,
+        )
+        .into_response();
+    };
+
+    let playback_id = uuid::Uuid::new_v4().simple().to_string();
+    let source = match &chosen.facts {
+        Some(facts) => chosen.source.with_facts(facts),
+        None => chosen.source,
+    };
+    let subtitle_line = match (wire_season, wire_episode) {
+        (Some(s), Some(e)) => Some(format!("S{s} E{e}")),
+        (None, Some(e)) => Some(format!("Episode {e}")),
+        _ => None,
+    };
+    let duration_secs = chosen
+        .probed
+        .as_ref()
+        .and_then(|p| p.facts.duration_ms)
+        .map(|ms| ms as f64 / 1000.0);
+    let audio_channels = chosen.facts.as_ref().and_then(|f| f.main_audio?.channels);
+    // Commit the debrid lease BEFORE publishing the session so eviction or shutdown can never miss it.
+    let debrid_lease = chosen.reservation.map(|reservation| {
+        let lease_id = reservation.commit(
+            &crate::debrid_play::Viewer {
+                peer: principal.peer,
+                media_id: Some(&wire_media_id),
+                season: wire_season,
+                episode: wire_episode,
+            },
+            Some(&playback_id),
+            false,
+        );
+        super::DebridLease::new(state.preflight.debrid_routes.clone(), lease_id)
+    });
+    let session = match state.watch.create_session(NewSession {
+        source,
+        plan: chosen.plan,
+        keyframes_ms: chosen.probed.as_ref().and_then(|p| p.keyframes_ms.clone()),
+        start_secs,
+        meta: SessionMeta {
+            title: title.unwrap_or_else(|| wire_media_id.clone()),
+            subtitle: subtitle_line,
+            artwork: None,
+            media_id: wire_media_id.clone(),
+            season: wire_season,
+            episode: wire_episode,
+            audience,
+            from_device: None,
+            from_name: None,
+            from_playback_id: None,
+            duration_secs,
+            preferred_subtitle_lang: None,
+            expected_lease,
+        },
+        owner_principal: principal.id.clone(),
+        playback_id: playback_id.clone(),
+        audio_channels,
+        debrid_lease,
+    }) {
+        Ok(session) => session,
+        Err(err) => {
+            return crate::http::api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
+        }
+    };
+    session.set_sync_peer(principal.peer);
+    state.watch.spawn_reaper();
+    if let Some(guard) = idem_guard {
+        guard.finish(session.sid.clone());
+    }
+    Json(session.wire()).into_response()
 }
 
 async fn session_info(
@@ -442,7 +1044,7 @@ async fn release(
         Err(reply) => return reply,
     };
     let request = body.map(|Json(b)| b).unwrap_or_default();
-    let lease: Option<WatchLeaseState> = if request.undo {
+    let lease: Option<WatchLeaseState> = if request.undo && session.meta.from_device.is_some() {
         match crate::playhead::undo_catch(&state, &session).await {
             Ok(lease) => lease,
             Err(err) => return err.into_response(),
@@ -601,7 +1203,7 @@ pub(crate) fn loopback_router(service: Weak<WatchService>) -> Router {
                     Err(proxy::Unsatisfiable) => return proxy::unsatisfiable(session.source.size_bytes),
                 };
                 // ffmpeg's reads are not viewer consumption: no idle renewal here.
-                proxy::relay(service.relay_ctx(), &session.source, range, false, "application/octet-stream", |_| {}).await
+                proxy::relay(service.relay_ctx_for(&session), &session.source, range, false, "application/octet-stream", |_| {}).await
             }
         }),
     )
@@ -836,5 +1438,82 @@ mod tests {
         sort_subtitles(&mut fallback, None);
         assert_eq!(fallback[0].label, "English");
         assert_eq!(fallback[1].label, "Italian forced");
+    }
+
+    fn test_candidate(id: &str, raw_title: &str, codec: &str, hdr: &str, veto: u32, score: i32) -> StreamCandidate {
+        StreamCandidate {
+            id: id.into(),
+            provider: "fixture".into(),
+            debrid_provider: None,
+            raw_title: raw_title.into(),
+            filename: Some(format!("{raw_title}.mkv")),
+            info_hash: None,
+            file_idx: None,
+            direct_url: None,
+            size_bytes: 2_000_000_000,
+            seeders: 10,
+            cached: true,
+            parsed: velvet_proto::ParsedRelease {
+                resolution: 1080,
+                codec: codec.into(),
+                hdr: hdr.into(),
+                audio: "AAC".into(),
+                channels: "2.0".into(),
+                is_webdl: true,
+                ..Default::default()
+            },
+            score,
+            optical_badge: velvet_proto::OpticalAudioBadge::Unknown,
+            veto,
+            why: 0,
+            provenance: None,
+            veto_line: None,
+            print: None,
+            release_group: None,
+        }
+    }
+
+    #[test]
+    fn browser_shortlist_never_admits_cam_or_ambiguous_identity_vetoes() {
+        let screen = ScreenCaps {
+            mse: true,
+            hevc: true,
+            hevc_10: Some(false),
+            hdr_display: false,
+            ..Default::default()
+        };
+        let candidates = vec![
+            test_candidate("cam", "Movie.2025.1080p.HDCAM", "AVC", "SDR", velvet_ranker::VETO_CAM, i32::MIN),
+            test_candidate("ambig", "Movie.2025.1080p.WEB-DL", "AVC", "SDR", velvet_ranker::VETO_IDENTITY_AMBIGUOUS, i32::MIN),
+            test_candidate("sbs", "Movie.2025.1080p.3D.SBS", "AVC", "SDR", velvet_ranker::VETO_3D_SBS, i32::MIN),
+            test_candidate("overlink", "Movie.2025.2160p.WEB-DL", "HEVC", "SDR", velvet_ranker::VETO_OVER_LINK, i32::MIN),
+        ];
+        let picked = browser_shortlist(&candidates, &screen);
+        assert_eq!(picked.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["overlink"]);
+    }
+
+    #[test]
+    fn predict_browser_playable_distinguishes_8bit_from_10bit_hevc_and_av1() {
+        let screen = ScreenCaps {
+            mse: true,
+            hevc: true,
+            hevc_10: Some(false),
+            av1: true,
+            av1_10: Some(false),
+            hdr_display: true,
+            ..Default::default()
+        };
+        let hevc8 = test_candidate("h8", "Movie.2025.1080p.x265.WEB-DL", "HEVC", "SDR", 0, 800);
+        let hevc10 = test_candidate("h10", "Movie.2025.1080p.10bit.x265.WEB-DL", "HEVC", "SDR", 0, 800);
+        let av1_8 = test_candidate("a8", "Movie.2025.1080p.AV1.WEB-DL", "AV1", "SDR", 0, 800);
+        let av1_hdr = test_candidate("a10", "Movie.2025.2160p.AV1.HDR10", "AV1", "HDR10", 0, 800);
+        assert!(predict_browser_playable(&hevc8, &screen));
+        assert!(!predict_browser_playable(&hevc10, &screen));
+        assert!(predict_browser_playable(&av1_8, &screen));
+        assert!(!predict_browser_playable(&av1_hdr, &screen));
+        let profile = velvet_proto::DeviceProfile::for_screen(&screen, 40);
+        assert!(profile.supports_hevc, "8-bit HEVC screen stays HEVC-capable for ranking");
+        assert!(profile.supports_av1, "8-bit AV1 screen stays AV1-capable for ranking");
+        assert!(!profile.supports_hdr10, "HDR10 requires 10-bit decode");
     }
 }

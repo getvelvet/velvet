@@ -173,6 +173,7 @@ fn new_session(rig: &Rig, start: f64) -> NewSession {
         owner_principal: "remote:test".into(),
         playback_id: "catch-1".into(),
         audio_channels: rig.probed.facts.main_audio.and_then(|track| track.channels),
+        debrid_lease: None,
     }
 }
 
@@ -397,6 +398,7 @@ impl Fake {
                 owner_principal: "remote:test".into(),
                 playback_id: "catch-fake".into(),
                 audio_channels: Some(2),
+                debrid_lease: None,
             })
             .unwrap()
     }
@@ -606,6 +608,7 @@ async fn catch_and_audio_routes_preserve_track_choices_and_restart_remuxes() {
         owner_principal: "lan:unknown".into(),
         playback_id: "direct".into(),
         audio_channels: Some(2),
+        debrid_lease: None,
     }).unwrap();
     let direct_audio = client.post(url(&format!("/api/v1/watch/{}/audio", direct.sid)))
         .json(&json!({"audio_index": 0})).send().await.unwrap();

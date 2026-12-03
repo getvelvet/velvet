@@ -211,6 +211,7 @@ async fn kitsu_addon_serves_subtitles_and_streams_for_a_title_without_imdb() {
         work_id: None,
         unit: None,
         audio_mode: None,
+        screen: None,
     };
     let raw = client
         .post(format!("{base}/api/v1/streams/resolve"))

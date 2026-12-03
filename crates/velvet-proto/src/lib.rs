@@ -537,6 +537,66 @@ impl DeviceProfile {
             containers: Vec::new(),
         }
     }
+
+    /// Neutral fallback profile when resolving streams without a registered device or
+    /// explicit browser `ScreenCaps`. Avoids hardware-specific Dolby Vision, optical
+    /// audio, or model-keyed outcome history assumptions (Issue #80).
+    pub fn generic(device_id: impl Into<String>) -> Self {
+        Self {
+            device_id: device_id.into(),
+            name: "Generic screen".into(),
+            model: String::new(),
+            max_width: 3840,
+            max_height: 2160,
+            supports_hevc: true,
+            supports_av1: false,
+            supports_dolby_vision: false,
+            supports_dv_fel: false,
+            supports_hdr10: true,
+            audio_output: AudioOutputProfile::StereoPcm,
+            max_bitrate_mbps: 60,
+            has_hi10p_hw: false,
+            supports_ordered_chapters: false,
+            device_class: DeviceClass::Tv,
+            audio_decode: Vec::new(),
+            hdr_display: true,
+            containers: Vec::new(),
+        }
+    }
+
+    /// Browser-specific ranking profile derived from measured `ScreenCaps` (Issue #76).
+    /// Leaves `model` empty so browser resolves never inherit TV `release_outcomes`.
+    pub fn for_screen(screen: &ScreenCaps, max_bitrate_mbps: u16) -> Self {
+        let hevc = screen.hevc || screen.hevc_10.unwrap_or(false);
+        let av1 = screen.av1 || screen.av1_10.unwrap_or(false);
+        let hevc_10 = screen.hevc_10.unwrap_or(screen.hevc);
+        let av1_10 = screen.av1_10.unwrap_or(screen.av1);
+        let max_height = match screen.max_height {
+            Some(h) if h >= 1440 => 2160,
+            _ => 1080,
+        };
+        let max_width = if max_height >= 2160 { 3840 } else { 1920 };
+        Self {
+            device_id: "screen".into(),
+            name: "Browser screen".into(),
+            model: String::new(),
+            max_width,
+            max_height,
+            supports_hevc: hevc,
+            supports_av1: av1,
+            supports_dolby_vision: false,
+            supports_dv_fel: false,
+            supports_hdr10: screen.hdr_display && (hevc_10 || av1_10),
+            audio_output: AudioOutputProfile::StereoPcm,
+            max_bitrate_mbps,
+            has_hi10p_hw: false,
+            supports_ordered_chapters: false,
+            device_class: DeviceClass::Browser,
+            audio_decode: screen.audio_decode.clone(),
+            hdr_display: screen.hdr_display,
+            containers: screen.containers.clone(),
+        }
+    }
 }
 
 /// Candidate stream returned by MoonBit scraper plugins before/after Goose ranking.
@@ -651,6 +711,10 @@ pub struct StreamResolveRequest {
     /// Explicit room audio mode (`original`, `sub`, `dub`, `dual`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio_mode: Option<String>,
+    /// Measured browser capabilities when ranking for a phone or desktop screen
+    /// directly without a target TV (Issue #76).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<ScreenCaps>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

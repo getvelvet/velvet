@@ -46,6 +46,12 @@ use payload::Payload;
 
 pub(crate) struct ApiError(StatusCode, ApiErrorBody);
 
+impl ApiError {
+    pub(crate) fn status(&self) -> StatusCode {
+        self.0
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.0, Json(self.1)).into_response()
@@ -1047,13 +1053,21 @@ async fn media_detail(
 async fn resolve_stream(
     State(state): State<Arc<BrainState>>,
     access: Option<Extension<ClientAccess>>,
+    connect: Option<Extension<ConnectInfo<SocketAddr>>>,
+    headers: HeaderMap,
     Json(mut request): Json<StreamResolveRequest>,
 ) -> Result<Json<velvet_proto::StreamResolveResponse>, ApiError> {
     // A device-bound TV bearer always speaks for its own TV: a forged `device_id`
     // never reaches another TV's print ledger, caps or trace.
     request.device_id = requesting_device(access.as_deref(), request.device_id.as_deref());
+    let screen_bitrate = if request.device_id.is_none() && request.screen.is_some() {
+        let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
+        Some(if lan { 40 } else { 20 })
+    } else {
+        None
+    };
     state
-        .resolve_streams(request)
+        .resolve_streams_with_bitrate(request, screen_bitrate)
         .await
         .map(Json)
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
@@ -1818,6 +1832,197 @@ async fn play_stream_inner(
             info_hash: Some(info_hash.clone()),
             file_key,
         }),
+    })
+}
+
+/// A server-resolved source for `POST /api/v1/watch` (no playhead lease acquired yet).
+pub(crate) struct WatchResolvedSource {
+    pub(crate) source: crate::playhead::ResolvedSource,
+    pub(crate) reservation: Option<crate::debrid_play::Reservation>,
+}
+
+/// Resolve a server-owned `StreamCandidate` (or ticketed addon stream id) into a
+/// playable upstream source for `POST /api/v1/watch` WITHOUT side effects on the
+/// household playhead lease. Brain always fetches Watch Here bytes from its own egress,
+/// so debrid reservations use `RouteOrigin::Lan`.
+pub(crate) async fn resolve_candidate_for_watch(
+    state: &Arc<BrainState>,
+    candidate: Option<&velvet_proto::StreamCandidate>,
+    stream_id: Option<&str>,
+    media_id: &str,
+    season: Option<u16>,
+    episode: Option<u16>,
+) -> Result<WatchResolvedSource, ApiError> {
+    let ticketed = candidate
+        .map(|c| c.id.as_str())
+        .into_iter()
+        .chain(stream_id)
+        .find(|id| velvet_plugins::PluginHost::is_playback_stream(id));
+    if let Some(stream_id) = ticketed
+        && candidate.is_none_or(|c| c.info_hash.is_none() && c.direct_url.is_none())
+    {
+        let playback = state
+            .plugins
+            .resolve_playback(stream_id)
+            .await
+            .map_err(|err| playback_error(err.for_remote()))?;
+        return Ok(WatchResolvedSource {
+            source: crate::playhead::ResolvedSource {
+                url: playback.direct_url,
+                headers: Vec::new(),
+                filename: playback.filename,
+                size_bytes: playback.size_bytes,
+                info_hash: None,
+                file_key: None,
+            },
+            reservation: None,
+        });
+    }
+
+    let Some(candidate) = candidate else {
+        return Err(coded_error(
+            StatusCode::GONE,
+            "PLAYBACK_EXPIRED",
+            "stream selection expired",
+            Some("Refresh Choose Source and pick a stream again."),
+        ));
+    };
+
+    let info_hash = candidate
+        .info_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty());
+
+    let Some(info_hash) = info_hash else {
+        // Server-owned addon direct URL (from our own resolve cache, never client-supplied).
+        if let Some(direct_url) = candidate.direct_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            return Ok(WatchResolvedSource {
+                source: crate::playhead::ResolvedSource {
+                    url: direct_url.to_string(),
+                    headers: Vec::new(),
+                    filename: candidate.filename.clone(),
+                    size_bytes: Some(candidate.size_bytes),
+                    info_hash: None,
+                    file_key: None,
+                },
+                reservation: None,
+            });
+        }
+        return Err(coded_error(
+            StatusCode::NOT_FOUND,
+            "NO_SOURCE",
+            "selected stream has no playable source",
+            None,
+        ));
+    };
+
+    let missing_key = !state.has_debrid_key()
+        && !state.plugins.loaded_plugins().iter().any(|plugin| {
+            plugin.roles.iter().any(|role| role == "debrid")
+                && !velvet_plugins::is_known_slot(&plugin.id)
+        });
+    if missing_key {
+        return Err(coded_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "MISSING_DEBRID_KEY",
+            "no debrid credential configured",
+            Some("Configure a debrid provider at /remote#setup."),
+        ));
+    }
+
+    let is_native_media = crate::parse_work_id(media_id).is_some() || crate::parse_anilist_id(media_id).is_some();
+    let req_season = if is_native_media { episode.map(|_| 1) } else { season };
+    let native_plan: Vec<FileCoords> = match episode {
+        Some(unit) if is_native_media => {
+            let local = (Some(1u16), Some(unit));
+            let (primary_show, tmdb_span) = match state.native_show_coords(media_id, unit).await {
+                Some(((ps, pe), Some((ts, te)))) => (Some((Some(ps), Some(pe))), Some((Some(ts), Some(te)))),
+                Some(((ps, pe), None)) => (Some((Some(ps), Some(pe))), None),
+                None => (None, None),
+            };
+            let recorded = state
+                .preflight
+                .native_numbering(media_id, unit, info_hash)
+                .map(|n| ((Some(n.season), Some(n.episode)), n.show_first));
+            native_file_plan(local, recorded, primary_show, tmdb_span)
+        }
+        _ => Vec::new(),
+    };
+    let mapped = match (req_season, episode) {
+        _ if is_native_media => None,
+        (Some(s), Some(e)) if state.preflight.is_tmdb_numbered(media_id, s, e, info_hash) => None,
+        (Some(s), Some(e)) if !media_id.starts_with("movie:") => {
+            let (imdb, tmdb) = state.imdb_and_tmdb_for_media(media_id).await;
+            Some(crate::episode_map::resolve_episode(state, imdb.as_deref(), tmdb, s, e).await)
+        }
+        _ => None,
+    };
+    let (play_season, play_episode) = match (mapped, native_plan.first()) {
+        (Some(m), _) => (Some(m.season), Some(m.episode)),
+        (None, Some(&first)) => first,
+        (None, None) => (req_season, episode),
+    };
+
+    // Watch Here always fetches upstream bytes from Brain's own egress (DirectVia::Brain or
+    // loopback ffmpeg), so debrid single-IP routing uses RouteOrigin::Lan.
+    let providers = crate::debrid_play::provider_order(
+        state,
+        info_hash,
+        candidate.debrid_provider.as_deref(),
+        true,
+    )
+    .await;
+    let play = DebridPlay {
+        providers,
+        hash: info_hash,
+        file_idx: candidate.file_idx,
+        origin: crate::debrid_play::RouteOrigin::Lan,
+    };
+    let mut result = play.resolve(state, (play_season, play_episode)).await;
+    if let (Err(err), Some(m)) = (&result, mapped)
+        && m.remapped
+        && err.contains("no file matches")
+    {
+        if let Some(abs_ep) = m.absolute {
+            result = play.resolve(state, (None, Some(abs_ep))).await;
+        }
+        if let Err(err2) = &result
+            && err2.contains("no file matches")
+        {
+            result = play.resolve(state, (season, episode)).await;
+        }
+    }
+    for &(s, e) in native_plan.iter().skip(1) {
+        let Err(err) = &result else { break };
+        if !err.contains("no file matches") {
+            break;
+        }
+        result = play.resolve(state, (s, e)).await;
+    }
+    let (playback, reservation, pending_created) = result.map_err(|err| {
+        if err.contains(TORBOX_MONTHLY_LIMIT) {
+            torbox_monthly_limit()
+        } else {
+            api_error(StatusCode::BAD_GATEWAY, err)
+        }
+    })?;
+    if let Some((memo_key, guard)) = pending_created {
+        guard.keep();
+        state.preflight.memo.publish(memo_key, playback.clone());
+    }
+    let kind = kind_for_media(Some(media_id), season, episode);
+    let file_key = Some(crate::preflight::file_key(kind, candidate.file_idx, season, episode));
+    Ok(WatchResolvedSource {
+        source: crate::playhead::ResolvedSource {
+            url: playback.direct_url,
+            headers: playback.headers,
+            filename: playback.filename,
+            size_bytes: playback.size_bytes,
+            info_hash: Some(info_hash.to_string()),
+            file_key,
+        },
+        reservation,
     })
 }
 

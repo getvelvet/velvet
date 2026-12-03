@@ -69,7 +69,7 @@ impl Audience {
     }
 }
 
-/// A title reference inside a plan.
+/// A title reference inside a plan or direct Watch Here request.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PlanMedia {
     pub media_id: String,
@@ -79,6 +79,37 @@ pub struct PlanMedia {
     pub episode: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::MediaKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ids: Option<crate::ExternalIds>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_mode: Option<String>,
+}
+
+/// Start a Watch Here session directly on a phone or desktop browser without an
+/// active TV (`POST /api/v1/watch`, Issue #76). Carries no URL-capable fields:
+/// `media.stream_id` only references server-owned candidates or addon tickets.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WatchStartRequest {
+    pub media: PlanMedia,
+    pub screen: ScreenCaps,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_secs: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<Audience>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub night_mix: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
 }
 
 /// The catching screen, as its browser measured it (`POST /api/v1/plans`, `catch`).
@@ -475,7 +506,13 @@ mod tests {
         let full = PlanRequest {
             intent: PlanIntent::Throw,
             to: Some("tv-1".into()),
-            media: Some(PlanMedia { media_id: "series:1".into(), season: Some(1), episode: Some(2), stream_id: None }),
+            media: Some(PlanMedia {
+                media_id: "series:1".into(),
+                season: Some(1),
+                episode: Some(2),
+                stream_id: None,
+                ..Default::default()
+            }),
             start_secs: Some(4313.0),
             audience: Some(Audience { kind: AudienceKind::Guest, name: None }),
             idempotency_key: Some("k-1".into()),
@@ -500,5 +537,45 @@ mod tests {
             assert_eq!(CommitState::parse(state.as_str()), Some(state));
             assert_eq!(serde_json::to_value(state).unwrap(), state.as_str());
         }
+    }
+
+    #[test]
+    fn watch_start_request_and_neutral_and_screen_profiles_behave_as_specified() {
+        let minimal: WatchStartRequest = serde_json::from_value(serde_json::json!({
+            "media": { "media_id": "movie:603" },
+            "screen": { "mse": true, "audio_decode": ["aac"] },
+            "direct_url": "https://evil.example/ignored.mkv"
+        }))
+        .unwrap();
+        assert_eq!(minimal.media.media_id, "movie:603");
+        assert!(minimal.screen.mse);
+        assert!(!minimal.night_mix);
+
+        let generic = crate::DeviceProfile::generic("unknown");
+        assert!(generic.model.is_empty(), "neutral fallback must never inherit model-keyed outcomes");
+        assert!(generic.supports_hevc);
+        assert!(!generic.supports_dolby_vision);
+        assert!(generic.supports_hdr10);
+        assert_eq!(generic.audio_output, crate::AudioOutputProfile::StereoPcm);
+
+        let phone_sdr = crate::DeviceProfile::for_screen(
+            &ScreenCaps {
+                mse: true,
+                hevc: true,
+                hevc_10: Some(false),
+                hdr_display: false,
+                max_height: Some(750),
+                audio_decode: vec!["aac".into()],
+                ..Default::default()
+            },
+            20,
+        );
+        assert_eq!(phone_sdr.device_class, crate::DeviceClass::Browser);
+        assert!(phone_sdr.model.is_empty());
+        assert_eq!(phone_sdr.max_height, 1080, "browser floor avoids vetoing 1080p on small phones");
+        assert!(phone_sdr.supports_hevc, "8-bit HEVC stays enabled for ranking; 10-bit is gated by hdr10/lanes");
+        assert!(!phone_sdr.supports_hdr10, "HDR10 requires 10-bit decode and HDR display");
+        assert!(!phone_sdr.supports_dolby_vision);
+        assert_eq!(phone_sdr.max_bitrate_mbps, 20);
     }
 }

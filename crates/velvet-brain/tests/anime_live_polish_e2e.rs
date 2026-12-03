@@ -576,6 +576,7 @@ async fn native_cour_playback_with(pack: bool) {
             work_id: Some(cour2),
             unit: Some(2),
             audio_mode: None,
+            screen: None,
         })
         .send()
         .await

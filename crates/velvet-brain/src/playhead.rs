@@ -453,6 +453,9 @@ pub(crate) async fn claim_for_session(
 ) -> Result<WatchLeaseState, Box<Response>> {
     let meta = &session.meta;
     let _gate = session.claim_gate.lock().await;
+    if session.is_closed() {
+        return Err(Box::new(crate::http::api_error(StatusCode::NOT_FOUND, "watch session not found").into_response()));
+    }
     let viewer = meta.audience.viewer_id();
     if session.claimed.load(Ordering::SeqCst) {
         return match viewer {
@@ -514,10 +517,16 @@ fn guest_lease(session: &Session, principal: &Principal, position: f64) -> Watch
 }
 
 /// Undo a catch: the lease goes back to the screen it came from, which resumes (only if
-/// it is still on the title it was caught from).
+/// it is still on the title it was caught from). A TV-less Play Here session has no
+/// source screen to undo back to.
 pub(crate) async fn undo_catch(state: &Arc<BrainState>, session: &Arc<Session>) -> Result<Option<WatchLeaseState>, crate::http::ApiError> {
+    if session.meta.from_device.is_none() {
+        return Ok(None);
+    }
     let _gate = session.claim_gate.lock().await;
-    let restored = if session.meta.audience.viewer_id().is_some() {
+    session.mark_closed_locked();
+    let is_saved_viewer = session.meta.audience.viewer_id().is_some();
+    let restored = if is_saved_viewer {
         state
             .db
             .restore_previous_playhead(&session.playback_id)
@@ -536,7 +545,9 @@ pub(crate) async fn undo_catch(state: &Arc<BrainState>, session: &Arc<Session>) 
         };
         broadcast_moved(state, &session.meta.media_id, playhead, Some(&phone));
     }
-    if session.claimed.load(Ordering::SeqCst)
+    let may_resume_tv = !is_saved_viewer || restored.is_some();
+    if may_resume_tv
+        && session.claimed.load(Ordering::SeqCst)
         && let Some(tv) = session.meta.from_device.as_deref()
         && tv_still_on(state, tv, &session.meta)
     {

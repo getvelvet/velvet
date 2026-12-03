@@ -1437,16 +1437,44 @@ impl BrainState {
         self: &Arc<Self>,
         request: StreamResolveRequest,
     ) -> Result<StreamResolveResponse> {
+        self.resolve_streams_with_bitrate(request, None).await
+    }
+
+    pub async fn resolve_streams_with_bitrate(
+        self: &Arc<Self>,
+        request: StreamResolveRequest,
+        screen_bitrate_mbps: Option<u16>,
+    ) -> Result<StreamResolveResponse> {
         let started = Instant::now();
         let device_id: Option<String> = request
             .device_id
             .as_ref()
             .map(|id| id.chars().take(256).collect());
         let media_id: String = request.media_id.chars().take(256).collect();
-        let title = request.title.chars().take(512).collect();
+        let title: String = request.title.chars().take(512).collect();
+        let req_kind = request.kind;
+        let req_season = request.season;
+        let req_episode = request.episode.or_else(|| {
+            request
+                .unit
+                .filter(|&u| u > 0)
+                .and_then(|u| u16::try_from(u).ok())
+        });
         // "4K ready" speaks for one (TV, film): only the film this resolve actually scrapes.
         let print_claim = connections::PrintClaim::for_request(&request);
-        let result = self.resolve_streams_inner(request, started).await;
+        let result = self
+            .resolve_streams_inner(request, started, screen_bitrate_mbps)
+            .await;
+        if let Ok(response) = result.as_ref() {
+            self.watch.remember_candidates(
+                &media_id,
+                req_season,
+                req_episode,
+                &title,
+                req_kind,
+                &response.candidates,
+            );
+        }
         if let (Some(claim), Some(device), Ok(response)) =
             (print_claim.as_ref(), device_id.as_deref(), result.as_ref())
             && let Some(film) = claim.verify(self).await
@@ -1487,6 +1515,7 @@ impl BrainState {
         self: &Arc<Self>,
         mut request: StreamResolveRequest,
         started: Instant,
+        screen_bitrate_mbps: Option<u16>,
     ) -> Result<StreamResolveResponse> {
         // Prefer authoritative hydrated/catalog original_language over any
         // client-supplied hint (e.g. a sparse History card) so a guessed
@@ -1594,12 +1623,13 @@ impl BrainState {
             original_language = Some("ja".to_string());
         }
 
-        let device = match request.device_id.as_deref() {
-            Some(device_id) => match self.db.get_device(device_id).await? {
+        let device = match (request.device_id.as_deref(), request.screen.as_ref()) {
+            (Some(device_id), _) => match self.db.get_device(device_id).await? {
                 Some(profile) => self.effective_device_profile(profile).await?,
-                None => DeviceProfile::chromecast_sabrina(device_id),
+                None => DeviceProfile::generic(device_id),
             },
-            None => DeviceProfile::chromecast_sabrina("unknown"),
+            (None, Some(screen)) => DeviceProfile::for_screen(screen, screen_bitrate_mbps.unwrap_or(40)),
+            (None, None) => DeviceProfile::generic("unknown"),
         };
         let has_scrapers = (self.plugins.builtin_scrapers_enabled()
             && self.plugins.builtin_scraper_count() > 0)
@@ -1997,10 +2027,14 @@ impl BrainState {
                 tracing::warn!(error = %err, "release facts lookup failed; ranking from names");
                 HashMap::new()
             });
-            let outcomes = self.db.release_outcomes(&device.model, &unique).await.unwrap_or_else(|err| {
-                tracing::warn!(error = %err, "release outcome lookup failed");
+            let outcomes = if device.model.is_empty() {
                 HashMap::new()
-            });
+            } else {
+                self.db.release_outcomes(&device.model, &unique).await.unwrap_or_else(|err| {
+                    tracing::warn!(error = %err, "release outcome lookup failed");
+                    HashMap::new()
+                })
+            };
             (facts, outcomes)
         };
 
@@ -3528,6 +3562,7 @@ mod tests {
             work_id: None,
             unit: None,
             audio_mode: None,
+            screen: None,
         }
     }
 
@@ -3721,6 +3756,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn neutral_fallback_ignores_sabrina_outcomes_and_omits_optical_badges() {
+        let (brain, dir) = v2_brain().await;
+        let generic = DeviceProfile::generic("unknown");
+        let dv5 = "Film.2024.2160p.WEB-DL.DV.P5.HEVC.DDP5.1-GRP";
+        let hdr = "Film.2024.2160p.WEB-DL.HDR10.HEVC.AC3.5.1-GRP";
+        let hdr_hash = "b".repeat(40);
+        // Poison Sabrina's outcome history — generic fallback must never inherit it.
+        for _ in 0..4 {
+            let _ = brain
+                .db
+                .record_release_outcome(&velvet_db::OutcomeReport {
+                    device_model: "sabrina".into(),
+                    info_hash: hdr_hash.clone(),
+                    file_idx: 0,
+                    kind: velvet_db::PlaybackOutcomeKind::DecoderError,
+                    ttff_ms: None,
+                    drops_per_min: None,
+                    error_code: Some("decoder".into()),
+                    at: chrono::Utc::now(),
+                })
+                .await;
+        }
+        let request = v2_request(MediaKind::Movie, "Film", None, None);
+        let ranked = brain
+            .rank_with_goose_v2(
+                vec![
+                    v2_candidate("dv5", dv5, 'a', 18_000_000_000),
+                    v2_candidate("hdr", hdr, 'b', 16_000_000_000),
+                ],
+                &request,
+                &generic,
+                Some("en"),
+                (7200, true),
+                (None, None),
+            )
+            .await;
+        assert_eq!(ranked[0].id, "hdr", "HDR10 wins over vetoed DV5 and ignores Sabrina failures");
+        assert_eq!(ranked[0].veto, 0);
+        assert_ne!(ranked[0].optical_badge, velvet_proto::OpticalAudioBadge::OpticalNative);
+        assert_ne!(ranked[1].veto, 0, "DV5 without HDR10 base must be vetoed on neutral fallback");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
     async fn goose_v2_resolves_the_optical_remux_paradox_from_stored_facts() {
         let (brain, dir) = v2_brain().await;
         let device = DeviceProfile::fire_tv_aftdct31("optical");
@@ -3869,6 +3948,7 @@ mod tests {
                     work_id: None,
                     unit: None,
                     audio_mode: None,
+                    screen: None,
                 })
                 .await
                 .unwrap();

@@ -139,8 +139,8 @@ pub fn format_srt(cues: &[TimedCue], offset_ms: i64) -> String {
 pub fn is_placeholder_line(line: &str) -> bool {
     let s = line
         .trim()
-        .trim_start_matches(|c: char| matches!(c, '-' | '–' | '—' | '♪' | '♫' | ' '))
-        .trim_end_matches(|c: char| matches!(c, '♪' | '♫' | ' '));
+        .trim_start_matches(['-', '–', '—', '♪', '♫', ' '])
+        .trim_end_matches(['♪', '♫', ' ']);
     if s.len() < 3 {
         return false;
     }

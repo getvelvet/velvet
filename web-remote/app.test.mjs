@@ -781,7 +781,7 @@ function watchRemote(routes = {}, options = {}) {
     calls.push({ path, method, body });
     const handler = routes[`${method} ${path.split("?")[0]}`];
     if (!handler) return jsonReply(404, { error: "not found" });
-    const [status, reply] = handler(body, calls);
+    const [status, reply] = await handler(body, calls);
     return typeof reply === "string" ? textReply(status, reply) : jsonReply(status, reply);
   };
   const remote = loadRemoteHelpers({
@@ -1670,7 +1670,7 @@ test("an event segment that is gone (the brain tore the generation down) resumes
 
 test("Tonight's audience sheet: device lists don't rebuild it, arrows only move focus, and Enter or a tap chooses", async () => {
   const routes = { "POST /api/v1/devices/tv-1/audience": (body) => [200, { ok: true, audience: body.audience }] };
-  const { remote, sent } = watchRemote(routes, { preset: { "velvet.viewers": JSON.stringify(["Sam", "Robin"]) } });
+  const { remote, video, sent } = watchRemote(routes, { preset: { "velvet.viewers": JSON.stringify(["Sam", "Robin"]) } });
   const { api, sandbox } = remote;
   assert.equal(api.audienceRenderKey({ id: "tv-1", name: "Living Room" }, ["Sam", "Robin"], null), api.audienceRenderKey({ id: "tv-1", name: "Living Room" }, ["Robin", "Sam"], { kind: "everyone" }));
   assert.notEqual(api.audienceRenderKey({ id: "tv-1", name: "Living Room" }, ["Sam"], null), api.audienceRenderKey({ id: "tv-1", name: "Living Room" }, ["Sam"], { kind: "guest" }));
@@ -1816,6 +1816,9 @@ test("an event session: the paused feeder stops polling, Late-night audio restar
   const [resume] = sent("/resume");
   assert.deepEqual(resume.body, { position_secs: 4397 });
   assert.equal(remote.api.watchState.session.offset_secs, 4397);
+  assert.equal(video.paused, true, "never calls play() before MediaSource buffers initial media (#75)");
+  mse.sources.at(-1).open();
+  await sleep(30);
   assert.equal(video.paused, false);
 
   const api = remote.api;
@@ -3487,4 +3490,395 @@ test("Mark watched on an anime part posts the part's media id and work id, by ep
     work_id: 7,
   });
   assert.equal(remote.elementById("season-watched").textContent, "Mark season unwatched");
+});
+
+test("Issue #76: Direct Play Here works with zero TVs online, switches Choose Source target, and reveals Send to TV when a TV wakes", async () => {
+  const directSession = {
+    sid: "s-direct",
+    playback_id: "p-direct",
+    lane: "direct",
+    url: "/api/v1/watch/s-direct/file?c=cap&v=0",
+    title: "The Matrix",
+    media_id: "movie:603",
+    start_secs: 0,
+    duration_secs: 8160,
+    truth: "Same print",
+    from_device: null,
+    from_name: null,
+    audience: { kind: "everyone" },
+    subtitles: [],
+    audio_tracks: [],
+  };
+  const routes = catchRoutes({
+    "GET /api/v1/media/movie%3A603": () => [200, MATRIX],
+    "POST /api/v1/watch": () => [200, directSession],
+    "GET /api/v1/watch/s-direct": () => [200, directSession],
+    "POST /api/v1/watch/s-direct/claim": (body) => [200, { playback_id: "p-direct", epoch: 1, owner_name: "Phone", position_secs: body.position_secs }],
+    "POST /api/v1/watch/s-direct/release": () => [200, { ok: true, lease: null }],
+    "POST /api/v1/streams/resolve": () => [200, {
+      auto_play: { id: "c-browser", raw_title: "The.Matrix.1999.1080p.WEB-DL.AAC.mp4", cached: true, parsed: { resolution: 1080, hdr: "SDR", audio: "AAC", channels: "2.0" } },
+      candidates: [{ id: "c-browser", raw_title: "The.Matrix.1999.1080p.WEB-DL.AAC.mp4", cached: true, parsed: { resolution: 1080, hdr: "SDR", audio: "AAC", channels: "2.0" } }],
+    }],
+  });
+  const { remote, video, sent } = watchRemote(routes, { dom: true });
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [] });
+  await settle();
+
+  remote.api.setMode("browse");
+  remote.api.openTitle(remote.api.titleFromItem(MATRIX));
+  await settle(20);
+  const titlePlay = remote.elementById("title-play");
+  assert.equal(titlePlay.getAttribute("aria-disabled"), null, "Play stays enabled with zero TVs online");
+  assert.equal(remote.elementById("title-play-label").textContent, "Play on this phone");
+  assert.equal(remote.elementById("title-watch-here").hidden, true, "no duplicate Watch here button when primary already plays here");
+
+  // Choose Source with zero TVs ranks using ScreenCaps (device_id: null).
+  remote.elementById("title-sources").dispatch("click");
+  await settle(20);
+  const resolveReq = sent("/api/v1/streams/resolve").at(-1);
+  assert.equal(resolveReq.body.device_id, null);
+  assert.equal(resolveReq.body.screen?.device_class, "browser");
+  remote.elementById("prints-sheet").close();
+
+  // Direct Play Here posts POST /api/v1/watch, closes Title Detail, switches to player, and hides Send to TV.
+  titlePlay.dispatch("click");
+  await settle(20);
+  const [watchReq] = sent("/api/v1/watch");
+  assert.equal(watchReq.body.media.media_id, "movie:603");
+  assert.equal(watchReq.body.screen.device_class, "browser");
+  assert.ok(watchReq.body.idempotency_key);
+  assert.equal(remote.elementById("title-sheet").open, false);
+  assert.equal(remote.elementById("watch").hidden, false);
+  assert.equal(remote.elementById("watch-send").hidden, true, "Send to TV stays hidden when zero TVs are online");
+
+  // First frame claims lease WITHOUT showing the Catch Undo toast.
+  video.dispatch("loadedmetadata");
+  video.dispatch("playing");
+  await settle(10);
+  assert.equal(sent("/claim").length, 1);
+  assert.notEqual(remote.elementById("toast-text").textContent, "Moved to this phone");
+
+  // When a TV wakes up mid-session, Send to TV appears live.
+  remote.socket.receive({ type: "device_list", devices: [TV] });
+  await settle(10);
+  assert.equal(remote.elementById("watch-send").hidden, false);
+  assert.equal(remote.elementById("watch-send-label").textContent, "Send to Living Room");
+
+  // playhead_moved with matching prev_playback_id pauses even if media_id spelling differs.
+  remote.socket.receive({ type: "playhead_moved", media_id: "tv:603", playback_id: "p-tv", prev_playback_id: "p-direct", owner_name: "Living Room" });
+  assert.equal(remote.api.watchState.claimed, false);
+  assert.equal(video.paused, true);
+
+  remote.elementById("watch-stop").dispatch("click");
+  await settle(10);
+});
+
+test("Issue #75: Android Chrome avoids sourceless play() and cold load(), sets Event duration, and updates MediaSession playbackState", async () => {
+  let playCalls = 0;
+  let loadCalls = 0;
+  const mse = fakeMse();
+  const REMUX = {
+    ...SESSION,
+    lane: "remux",
+    playlist: "event",
+    url: "/api/v1/watch/s1/index.m3u8?c=cap&v=0",
+    mime: 'video/mp4; codecs="avc1.640028,mp4a.40.2"',
+    offset_secs: 4355,
+    duration_secs: 8160,
+  };
+  const playlist = '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MAP:URI="ev/1/init.mp4"\n#EXTINF:2.0,\nev/1/0.m4s\n';
+  const routes = catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", command_id: "c1", state: "confirmed", watch: REMUX }],
+    "GET /api/v1/watch/s1": () => [200, REMUX],
+    "GET /api/v1/watch/s1/index.m3u8": () => [200, playlist],
+    "GET /api/v1/watch/s1/ev/1/init.mp4": () => [200, "init"],
+    "GET /api/v1/watch/s1/ev/1/0.m4s": () => [200, "seg0"],
+  });
+  const mediaSession = { playbackState: "none", metadata: null, setActionHandler() {} };
+  const { remote, video } = watchRemote(routes, {
+    globals: {
+      MediaSource: mse.MediaSource,
+      URL: mse.URL,
+      navigator: { ...PIXEL, vibrate() {}, mediaSession },
+    },
+  });
+  const origPlay = video.play.bind(video);
+  video.play = () => { playCalls += 1; return origPlay(); };
+  video.load = () => { loadCalls += 1; };
+
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+  await settle();
+  remote.elementById("catch-here").dispatch("click");
+  assert.equal(playCalls, 0, "Android Chrome must NOT call play() on an empty <video> during tap");
+  await settle();
+  assert.equal(loadCalls, 0, "cold attach must NOT call load() on an unattached <video>");
+  assert.equal(playCalls, 0, "MSE attach must NOT call play() before sourceopen + init + first segment");
+
+  mse.sources[0].open();
+  await sleep(30);
+  assert.equal(mse.sources[0].duration, 8160 - 4355, "Event lane sets MediaSource duration so Chrome treats audio as long-form");
+  assert.equal(playCalls, 1, "exactly one play() after init + first segment append");
+
+  video.dispatch("playing");
+  assert.equal(mediaSession.playbackState, "playing");
+  video.paused = true;
+  video.dispatch("pause");
+  assert.equal(mediaSession.playbackState, "paused");
+
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+  assert.equal(mediaSession.playbackState, "none");
+});
+
+test("Stage 1 review fixes: Stop during pending Watch start releases orphan SID and never reopens player", async () => {
+  let resolveWatch;
+  const released = [];
+  const routes = catchRoutes({
+    "GET /api/v1/media/movie%3A603": () => [200, MATRIX],
+    "POST /api/v1/watch": () => new Promise((resolve) => {
+      resolveWatch = () => resolve([200, { ...SESSION, sid: "orphan-sid", from_device: null, from_name: null }]);
+    }),
+    "POST /api/v1/watch/orphan-sid/release": () => {
+      released.push("orphan-sid");
+      return [200, { ok: true }];
+    },
+  });
+  const { remote } = watchRemote(routes, { dom: true });
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [] });
+  await settle();
+
+  remote.api.setMode("browse");
+  remote.api.openTitle(remote.api.titleFromItem(MATRIX));
+  await settle(20);
+  remote.elementById("title-play").dispatch("click");
+  await settle();
+  assert.equal(remote.elementById("watch").hidden, false, "opening state visible");
+
+  // User taps Stop BEFORE POST /api/v1/watch responds.
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+  assert.equal(remote.elementById("watch").hidden, true);
+
+  // Delayed POST /api/v1/watch finally resolves.
+  resolveWatch();
+  await settle();
+  assert.equal(remote.elementById("watch").hidden, true, "cancelled start must NOT reopen player");
+  assert.deepEqual(released, ["orphan-sid"], "orphaned session must be released");
+});
+
+test("Stage 1 review fixes: init-only Event playlist does not autoplay before media appends, and duration retries", async () => {
+  let playCalls = 0;
+  let durationAttempts = 0;
+  let serveSeg = false;
+  const mse = fakeMse();
+  const REMUX = {
+    ...SESSION,
+    lane: "remux",
+    playlist: "event",
+    url: "/api/v1/watch/s1/index.m3u8?c=cap&v=0",
+    mime: 'video/mp4; codecs="avc1.640028,mp4a.40.2"',
+    start_secs: 100,
+    offset_secs: 100,
+    duration_secs: 7200,
+  };
+  const routes = catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", command_id: "c1", state: "confirmed", watch: REMUX }],
+    "GET /api/v1/watch/s1": () => [200, REMUX],
+    "GET /api/v1/watch/s1/index.m3u8": () => [
+      200,
+      serveSeg
+        ? '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MAP:URI="ev/1/init.mp4"\n#EXTINF:2.0,\nev/1/0.m4s\n'
+        : '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MAP:URI="ev/1/init.mp4"\n',
+    ],
+    "GET /api/v1/watch/s1/ev/1/init.mp4": () => [200, "init"],
+    "GET /api/v1/watch/s1/ev/1/0.m4s": () => [200, "seg0"],
+  });
+  const { remote, video } = watchRemote(routes, {
+    globals: {
+      MediaSource: mse.MediaSource,
+      URL: mse.URL,
+      navigator: { ...PIXEL, vibrate() {} },
+    },
+  });
+  const origPlay = video.play.bind(video);
+  video.play = () => { playCalls += 1; return origPlay(); };
+
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+  await settle();
+  remote.elementById("catch-here").dispatch("click");
+  await settle();
+
+  const src = mse.sources[0];
+  let durVal = NaN;
+  Object.defineProperty(src, "duration", {
+    get() { return durVal; },
+    set(v) {
+      durationAttempts += 1;
+      if (durationAttempts === 1) throw new Error("updating");
+      durVal = v;
+    },
+  });
+
+  src.open();
+  await sleep(40);
+  assert.equal(playCalls, 0, "init-only Event playlist must NOT call video.play() with no buffered media");
+
+  serveSeg = true;
+  await sleep(600);
+  assert.equal(playCalls, 1, "play() fires once the first media segment appends");
+  assert.equal(durVal, 7100, "MediaSource.duration retries after initial assignment throws");
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+test("Stage 1 review fixes: overlapping /resume and /audio serialize to latest revision", async () => {
+  let resolveResume;
+  const order = [];
+  const REMUX_V1 = {
+    ...SESSION,
+    lane: "remux",
+    playlist: "event",
+    url: "/api/v1/watch/s1/index.m3u8?c=cap&v=1",
+    mime: 'video/mp4; codecs="avc1.640028,mp4a.40.2"',
+    start_secs: 100,
+    offset_secs: 100,
+    duration_secs: 7200,
+    night_mix_available: true,
+    night_mix: false,
+  };
+  const REMUX_V2 = { ...REMUX_V1, url: "/api/v1/watch/s1/index.m3u8?c=cap&v=2", start_secs: 50, offset_secs: 50 };
+  const REMUX_V3 = { ...REMUX_V2, url: "/api/v1/watch/s1/index.m3u8?c=cap&v=3", night_mix: true };
+  const mse = fakeMse();
+  const routes = catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", command_id: "c1", state: "confirmed", watch: REMUX_V1 }],
+    "GET /api/v1/watch/s1": () => [200, REMUX_V1],
+    "POST /api/v1/watch/s1/resume": () => {
+      order.push("resume");
+      return new Promise((resolve) => {
+        resolveResume = () => resolve([200, REMUX_V2]);
+      });
+    },
+    "POST /api/v1/watch/s1/audio": (body) => {
+      order.push(`audio@${body.position_secs}`);
+      return [200, REMUX_V3];
+    },
+    "GET /api/v1/watch/s1/index.m3u8": () => [200, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MAP:URI="ev/3/init.mp4"\n#EXTINF:2.0,\nev/3/0.m4s\n'],
+    "GET /api/v1/watch/s1/ev/3/init.mp4": () => [200, "init"],
+    "GET /api/v1/watch/s1/ev/3/0.m4s": () => [200, "seg0"],
+  });
+  const { remote, video, sent } = watchRemote(routes, {
+    globals: {
+      MediaSource: mse.MediaSource,
+      URL: mse.URL,
+      navigator: { ...PIXEL, vibrate() {} },
+    },
+  });
+
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+  await settle();
+  remote.elementById("catch-here").dispatch("click");
+  await settle();
+  mse.sources.at(-1).open();
+  await sleep(30);
+
+  // Trigger a seek outside Event window (/resume) AND toggle Late-night audio (/audio) before /resume resolves.
+  const scrub = remote.elementById("watch-scrub");
+  scrub.value = "50";
+  scrub.dispatch("change");
+  await settle();
+  remote.elementById("watch-audio").dispatch("click");
+  remote.elementById("watch-night").dispatch("click");
+  await settle();
+  assert.deepEqual(order, ["resume"], "/audio waits behind in-flight /resume");
+
+  resolveResume();
+  await sleep(40);
+  mse.sources.at(-1).open();
+  await sleep(40);
+  assert.deepEqual(order, ["resume", "audio@50"], "/audio runs after /resume at the resumed seek position");
+  assert.ok(sent("index.m3u8").some((r) => r.path.includes("v=3")), "player attaches latest v=3 revision");
+  assert.equal(video.paused, false, "playing -> seek -> Late-night preserves play intent");
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+test("Stage 1 review fixes: two seeks during in-flight /resume attach cleanly to the final revision", async () => {
+  const resolvers = [];
+  const positions = [];
+  const REMUX_V1 = {
+    ...SESSION,
+    lane: "remux",
+    playlist: "event",
+    url: "/api/v1/watch/s1/index.m3u8?c=cap&v=1",
+    mime: 'video/mp4; codecs="avc1.640028,mp4a.40.2"',
+    start_secs: 200,
+    offset_secs: 200,
+    duration_secs: 7200,
+  };
+  const mse = fakeMse();
+  let rev = 1;
+  const routes = catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", command_id: "c1", state: "confirmed", watch: REMUX_V1 }],
+    "GET /api/v1/watch/s1": () => [200, REMUX_V1],
+    "POST /api/v1/watch/s1/resume": (body) => {
+      positions.push(body.position_secs);
+      const nextRev = ++rev;
+      return new Promise((resolve) => {
+        resolvers.push(() => resolve([200, {
+          ...REMUX_V1,
+          url: `/api/v1/watch/s1/index.m3u8?c=cap&v=${nextRev}`,
+          start_secs: body.position_secs,
+          offset_secs: body.position_secs,
+        }]));
+      });
+    },
+    "GET /api/v1/watch/s1/index.m3u8": () => [200, '#EXTM3U\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MAP:URI="ev/1/init.mp4"\n#EXTINF:2.0,\nev/1/0.m4s\n'],
+    "GET /api/v1/watch/s1/ev/1/init.mp4": () => [200, "init"],
+    "GET /api/v1/watch/s1/ev/1/0.m4s": () => [200, "seg0"],
+  });
+  const { remote, video, sent } = watchRemote(routes, {
+    globals: {
+      MediaSource: mse.MediaSource,
+      URL: mse.URL,
+      navigator: { ...PIXEL, vibrate() {} },
+    },
+  });
+
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+  await settle();
+  remote.elementById("catch-here").dispatch("click");
+  await settle();
+  mse.sources.at(-1).open();
+  await sleep(30);
+  assert.equal(video.paused, false);
+
+  // Two rapid seeks while the first /resume is still in flight.
+  const scrub = remote.elementById("watch-scrub");
+  scrub.value = "80";
+  scrub.dispatch("change");
+  await settle();
+  scrub.value = "20";
+  scrub.dispatch("change");
+  await settle();
+  assert.deepEqual(positions, [80], "second seek waits behind first /resume");
+
+  resolvers.shift()();
+  await sleep(20);
+  assert.deepEqual(positions, [80, 20], "second /resume fires after first finishes");
+
+  resolvers.shift()();
+  await sleep(20);
+  mse.sources.at(-1).open();
+  await sleep(30);
+  assert.ok(sent("index.m3u8").some((r) => r.path.includes("v=3")), "attaches to final v=3 revision");
+  assert.equal(video.paused, false, "player resumes playing instead of stranding paused");
+
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
 });
