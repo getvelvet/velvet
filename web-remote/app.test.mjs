@@ -60,6 +60,12 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
             el.children.push(n);
           }
         },
+        remove() {
+          if (!el.parent) return;
+          const idx = el.parent.children.indexOf(el);
+          if (idx >= 0) el.parent.children.splice(idx, 1);
+          el.parent = null;
+        },
         prepend(...nodes) {
           for (const n of nodes) n.parent = el;
           el.children.unshift(...nodes);
@@ -3154,8 +3160,10 @@ test("the Audio chip opens a picker: every track, a seamless switch at the viewe
 test("the Subtitles chip opens a picker: Off and every track, Forced tagged, and the TV's language picked once without overriding a hand choice", async () => {
   const { remote, video } = await catchPicker(pickerRoutes());
   const { api } = remote;
+  const mountedTracks = () => video.children.filter((n) => String(n.id || "").startsWith("watch-sub-"));
   assert.equal(api.watchState.subId, 2, "the TV's English, the full track before the forced one");
   assert.deepEqual(showing(video), ["watch-sub-2"]);
+  assert.equal(mountedTracks().length, 1, "at most one <track> is mounted so Chrome cannot show two English tracks at once");
   assert.equal(remote.elementById("watch-subs-value").textContent, "English");
 
   const sheet = remote.elementById("watch-subs-sheet");
@@ -3170,12 +3178,14 @@ test("the Subtitles chip opens a picker: Off and every track, Forced tagged, and
   assert.equal(sheet.open, false);
   assert.equal(api.watchState.subId, 3);
   assert.deepEqual(showing(video), ["watch-sub-3"]);
+  assert.equal(mountedTracks().length, 1, "switching replaces the single mounted <track>");
   assert.equal(remote.elementById("watch-subs-value").textContent, "Español");
 
   remote.elementById("watch-subs").dispatch("click");
   rows()[0].dispatch("click", { stopPropagation() {} });
   assert.equal(api.watchState.subId, -1);
   assert.deepEqual(showing(video), []);
+  assert.equal(mountedTracks().length, 0, "Off unmounts every <track>");
   assert.equal(remote.elementById("watch-subs-value").textContent, "Off");
 
   // Another info refresh never undoes the viewer's Off.

@@ -76,8 +76,15 @@ html {
   -webkit-tap-highlight-color: transparent;
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
-  overscroll-behavior: none;
+  /* Allow native pull-to-refresh while keeping horizontal edge bounce quiet. */
+  overscroll-behavior-x: none;
+  overscroll-behavior-y: auto;
   background: var(--canvas);
+}
+
+/* Never trigger pull-to-refresh while actively watching video on this phone. */
+html:has(.app[data-here="true"]) {
+  overscroll-behavior-y: none;
 }
 
 body {

@@ -8328,26 +8328,45 @@
   }
 
   function addSubtitleTracks(session) {
-    for (const track of watchVideo.querySelectorAll?.("track") || []) track.remove?.();
-    for (const sub of session.subtitles || []) {
+    if (watch.activeTrackEl) {
+      if (watch.activeTrackEl.track) watch.activeTrackEl.track.mode = "disabled";
+      watch.activeTrackEl.remove?.();
+      watch.activeTrackEl = null;
+    }
+    for (const track of watchVideo.querySelectorAll?.("track") || []) {
+      if (track.track) track.track.mode = "disabled";
+      track.remove?.();
+    }
+    // Mount at most ONE <track> element (the single active choice). Mounting every
+    // subtitle candidate lets Chrome's automatic track selector enable multiple English
+    // tracks at once (e.g. SDH + regular), and real HTML5 TextTrack.id is "" for <track>.
+    const active = (session?.subtitles || []).find((s) => s.id === watch.subId);
+    if (active) {
       const track = document.createElement("track");
       track.kind = "subtitles";
-      track.label = sub.label || "Subtitles";
-      if (sub.lang) track.srclang = sub.lang;
-      track.id = `watch-sub-${sub.id}`;
-      track.src = new URL(sub.vtt_url, location.href).href;
+      track.label = active.label || "Subtitles";
+      if (active.lang) track.srclang = active.lang;
+      track.id = `watch-sub-${active.id}`;
+      track.default = true;
+      track.src = new URL(active.vtt_url, location.href).href;
       watchVideo.append(track);
+      watch.activeTrackEl = track;
     }
     applySubs();
   }
 
   function applySubs() {
+    const wantTrack = watch.activeTrackEl?.track || null;
+    const wantId = watch.subId >= 0 ? `watch-sub-${watch.subId}` : "";
     const list = watchVideo.textTracks;
-    if (!list) return;
-    for (let i = 0; i < list.length; i++) {
-      const track = list[i];
-      track.mode = track.id === `watch-sub-${watch.subId}` ? "showing" : "disabled";
+    if (list) {
+      for (let i = 0; i < list.length; i++) {
+        const track = list[i];
+        const show = wantTrack ? track === wantTrack : Boolean(wantId && track.id === wantId);
+        track.mode = show ? "showing" : "disabled";
+      }
     }
+    if (wantTrack) wantTrack.mode = watch.subId >= 0 ? "showing" : "disabled";
   }
 
   async function refreshSessionInfo(session) {
@@ -8361,8 +8380,7 @@
       const fresh = Array.isArray(info.subtitles);
       if (fresh) watch.session.subtitles = info.subtitles;
       const picked = autoPickSubtitle(watch.session);
-      if (fresh) addSubtitleTracks(watch.session);
-      else if (picked) applySubs();
+      if (fresh || picked) addSubtitleTracks(watch.session);
       renderWatch();
     } catch { /* subtitles stay as they are */ }
   }
@@ -8556,6 +8574,7 @@
     watch.seq = 0;
     watch.resumeAt = null;
     watch.subId = -1;
+    watch.activeTrackEl = null;
     watch.subTouched = false;
     watch.subAuto = false;
     watch.audioBusy = false;
@@ -9015,7 +9034,7 @@
   function chooseSubtitle(id) {
     watch.subId = id;
     watch.subTouched = true;
-    applySubs();
+    addSubtitleTracks(watch.session);
     haptic();
     $("watch-subs-sheet").close?.();
     renderWatch();
@@ -9580,10 +9599,12 @@
   });
 
   watchVideo.addEventListener("loadedmetadata", () => {
+    applySubs();
     if (!watchMedia || watchMedia.resuming) return;
     watchMedia.metadata = true;
     applyPendingSeek();
   });
+  watchVideo.textTracks?.addEventListener?.("addtrack", () => applySubs());
   watchVideo.addEventListener("seeking", () => {
     if (!watchMedia?.metadata || watchMedia.resuming || watchMedia.failed) return;
     const time = watchVideo.currentTime;
