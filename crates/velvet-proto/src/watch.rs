@@ -327,20 +327,52 @@ pub struct PlanStatus {
     pub result: Option<serde_json::Value>,
 }
 
+/// Where a Watch Here subtitle track came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleOrigin {
+    Embedded,
+    Online,
+    Local,
+    #[serde(other)]
+    Unknown,
+}
+
+/// What kind of subtitle track this is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleRole {
+    Full,
+    Signs,
+    Forced,
+    Sdh,
+    #[serde(other)]
+    Unknown,
+}
+
 /// One subtitle the catching screen can show.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchSubtitle {
-    /// Track index inside the session (`/subs/{id}.vtt`).
+    /// Session-stable track id (`/subs/{id}.vtt`). Never an unstable list index.
     pub id: u32,
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lang: Option<String>,
     /// Brain-relative WebVTT URL (capability included).
     pub vtt_url: String,
-    /// Single-segment WebVTT rendition playlist for native HLS.
+    /// WebVTT rendition playlist for native HLS.
     pub playlist_url: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub forced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<SubtitleOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<SubtitleRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// True when the track is fetched in title-time windows (`?from=<secs>`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub progressive: bool,
 }
 
 /// One audio track in the catching screen's source.
@@ -387,6 +419,10 @@ pub struct WatchSession {
     pub truth: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subtitles: Vec<WatchSubtitle>,
+    /// Brain-chosen automatic subtitle id (`null` means explicitly Off). Always serialized
+    /// so clients can distinguish a Brain decision from an older server.
+    #[serde(default)]
+    pub auto_subtitle: Option<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub audio_tracks: Vec<WatchAudioTrack>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -506,7 +542,34 @@ mod tests {
         ]));
         assert_eq!(wire["audio_index"], 0);
         assert_eq!(wire["preferred_subtitle_lang"], "it");
+        assert_eq!(wire["auto_subtitle"], serde_json::Value::Null);
         assert_eq!(serde_json::from_value::<WatchSession>(wire).unwrap(), session);
+
+        let sub = WatchSubtitle {
+            id: 2,
+            label: "English · Signs & Songs".into(),
+            lang: Some("en".into()),
+            vtt_url: "/api/v1/watch/s/subs/2.vtt?c=k&v=1".into(),
+            playlist_url: "/api/v1/watch/s/subs/2.m3u8?c=k&v=1".into(),
+            forced: true,
+            origin: Some(SubtitleOrigin::Embedded),
+            role: Some(SubtitleRole::Signs),
+            detail: Some("Signs & Songs [GJM]".into()),
+            progressive: true,
+        };
+        let sub_wire = to_value(&sub).unwrap();
+        assert_eq!(sub_wire["origin"], "embedded");
+        assert_eq!(sub_wire["role"], "signs");
+        assert_eq!(sub_wire["detail"], "Signs & Songs [GJM]");
+        assert_eq!(sub_wire["progressive"], true);
+        assert_eq!(serde_json::from_value::<WatchSubtitle>(sub_wire).unwrap(), sub);
+        let unknown_sub: WatchSubtitle = serde_json::from_value(json!({
+            "id": 0, "label": "English", "vtt_url": "/a", "playlist_url": "/b",
+            "origin": "future_origin", "role": "future_role"
+        })).unwrap();
+        assert_eq!(unknown_sub.origin, Some(SubtitleOrigin::Unknown));
+        assert_eq!(unknown_sub.role, Some(SubtitleRole::Unknown));
+        assert!(!unknown_sub.progressive);
     }
 
     #[test]

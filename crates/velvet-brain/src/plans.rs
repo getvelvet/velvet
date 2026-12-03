@@ -294,7 +294,25 @@ pub(crate) async fn probe_source(state: &BrainState, source: &SourceRecord) -> O
     if let Some(local) = source.local() {
         let report = local.probe().await?;
         let facts = SourceFacts::from_container(&report.facts, report.facts.video_sample_entry);
-        return Some(state.watch.remember_probe(&source.source_id, ProbedSource { facts, keyframes_ms: None }));
+        let cue_index = if facts.container == crate::preflight::model::Container::Mkv
+            && facts.cues == crate::preflight::CuesState::Present
+        {
+            local.read_cue_index().await.map(Arc::new)
+        } else {
+            None
+        };
+        let keyframes_ms = cue_index
+            .as_ref()
+            .map(|idx| idx.keyframes_ms.clone())
+            .filter(|k| k.len() >= 2);
+        return Some(state.watch.remember_probe(
+            &source.source_id,
+            ProbedSource {
+                facts,
+                keyframes_ms,
+                cue_index,
+            },
+        ));
     }
     let prober = state.preflight.prober();
     let report = tokio::time::timeout(PROBE_BUDGET, prober.probe(source.url(), source.headers()))
@@ -304,19 +322,29 @@ pub(crate) async fn probe_source(state: &BrainState, source: &SourceRecord) -> O
     // MP4 prints carry their video sample entry (`hvc1` vs `hev1`): a verified `hvc1`
     // HEVC MP4 may take the direct lane.
     let facts = SourceFacts::from_container(&report.facts, report.facts.video_sample_entry);
-    let keyframes_ms = if facts.container == crate::preflight::model::Container::Mkv
+    let cue_index = if facts.container == crate::preflight::model::Container::Mkv
         && facts.cues == crate::preflight::CuesState::Present
     {
         prober
             .read_cue_index(source.url(), source.headers(), PROBE_BUDGET)
             .await
             .ok()
-            .map(|read| read.index.keyframes_ms)
-            .filter(|k| k.len() >= 2)
+            .map(|read| Arc::new(read.index))
     } else {
         None
     };
-    Some(state.watch.remember_probe(&source.source_id, ProbedSource { facts, keyframes_ms }))
+    let keyframes_ms = cue_index
+        .as_ref()
+        .map(|idx| idx.keyframes_ms.clone())
+        .filter(|k| k.len() >= 2);
+    Some(state.watch.remember_probe(
+        &source.source_id,
+        ProbedSource {
+            facts,
+            keyframes_ms,
+            cue_index,
+        },
+    ))
 }
 
 /// Plan the lane for a catch (sibling prints only from other remembered sources).
@@ -937,6 +965,7 @@ async fn start_catch(state: &Arc<BrainState>, principal: &Principal, record: &Pl
             source,
             plan,
             keyframes_ms: probed.as_ref().and_then(|p| p.keyframes_ms.clone()),
+            cue_index: probed.as_ref().and_then(|p| p.cue_index.clone()),
             start_secs: record.response.preview.start_secs.unwrap_or(0.0),
             meta: SessionMeta {
                 title: record.title.clone().unwrap_or_default(),
@@ -966,6 +995,7 @@ async fn start_catch(state: &Arc<BrainState>, principal: &Principal, record: &Pl
         .ok()?;
     session.set_sync_peer(principal.peer);
     state.watch.spawn_reaper();
+    state.watch.prewarm_auto_embedded_subtitle(&session);
     Some(session)
 }
 

@@ -14,11 +14,12 @@
 //! which is what gives a catching phone a full VOD timeline: Watch Here cuts its HLS
 //! segments exactly at these timestamps (`watch::hls`).
 
-use super::super::model::{SparseBytes, SubTrack, Window};
+use super::super::model::{SparseBytes, SubCodec, SubTrack, Window};
 use super::{
     Children, Got, Hdr, ID_CUES, ID_INFO, ID_TIMESTAMP_SCALE, ID_TRACK_ENTRY, ID_TRACKS, MAX_NEED,
-    TRACK_SUBTITLE, TRACK_VIDEO, bound_attachment_windows, fetch, leaves, need_window, open_segment,
-    parse_track_entry, read_header, read_seek_index, sub_track, uint, walk_segment, want,
+    TRACK_SUBTITLE, TRACK_VIDEO, TrackEncoding, bound_attachment_windows, fetch, leaves, need_window,
+    open_segment, parse_track_entry, read_header, read_seek_index, sub_track, uint, walk_segment,
+    want,
 };
 
 /// The largest `Cues` element (header included) auto-sync will fetch.
@@ -41,14 +42,39 @@ const ID_CUE_POINT: u32 = 0xBB;
 const ID_CUE_TIME: u32 = 0xB3;
 const ID_CUE_TRACK_POSITIONS: u32 = 0xB7;
 const ID_CUE_TRACK: u32 = 0xF7;
+const ID_CUE_CLUSTER_POSITION: u32 = 0xF1;
+const ID_CUE_RELATIVE_POSITION: u32 = 0xF0;
 const ID_CUE_DURATION: u32 = 0xB2;
 
-/// One embedded subtitle track and the cue times the index lists for it.
+/// Cap on `CodecPrivate` kept per subtitle track (ASS script header & styles).
+const MAX_SUB_CODEC_PRIVATE: usize = 64 * 1024;
+
+/// One addressed subtitle cue from Matroska `Cues`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CueEvent {
+    pub start_ms: i64,
+    pub dur_ms: Option<i64>,
+    /// `CueClusterPosition` (0xF1): offset of the `Cluster` relative to `seg_data`.
+    pub cluster_pos: Option<u64>,
+    /// `CueRelativePosition` (0xF0): offset of the `BlockGroup`/`SimpleBlock` inside the `Cluster`'s payload.
+    pub rel_pos: Option<u64>,
+}
+
+/// One embedded subtitle track and the cue times + byte addresses the index lists for it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CueTrack {
     pub sub: SubTrack,
-    /// `(start_ms, duration_ms)` in presentation order, deduplicated.
+    /// `(start_ms, duration_ms)` in presentation order, deduplicated by start time (used by Cue-Clock).
     pub cues: Vec<(i64, Option<i64>)>,
+    /// Full cue events with byte addresses, preserving simultaneous events at the same `start_ms`.
+    pub events: Vec<CueEvent>,
+    /// Unencoded `CodecPrivate` bytes (ASS `[Script Info]` / `[V4+ Styles]`), when present and bounded.
+    pub codec_private: Option<Vec<u8>>,
+    /// Frame-level `ContentEncoding` (`None`, `Zlib`, `HeaderStrip`, or `Unsupported`).
+    pub(crate) encoding: TrackEncoding,
+    /// True when the track is a supported text codec (`Ass`/`Srt`/`Webvtt`), not encrypted/unsupported,
+    /// and >= 95% of its cue events carry both `CueClusterPosition` and `CueRelativePosition`.
+    pub addressable: bool,
 }
 
 impl CueTrack {
@@ -73,6 +99,10 @@ pub struct CueIndex {
     pub keyframes_ms: Vec<i64>,
     /// Size of the `Cues` element that was read (header included).
     pub cues_bytes: u64,
+    /// Byte offset where the Matroska `Segment` payload begins (`CueClusterPosition` is relative to this).
+    pub seg_data: u64,
+    /// `TimestampScale` from `Info` in nanoseconds (defaults to `1_000_000` = 1 ms).
+    pub timestamp_scale_ns: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -186,12 +216,15 @@ pub fn read_cues(bytes: &SparseBytes) -> CueStep {
         return CueStep::Fail("matroska Info or Tracks missing");
     };
     let payload = &in_hand[cues.len..total_len as usize];
+    let scale_ns = timestamp_scale(info);
     let (subs, video) = cue_tracks(tracks);
-    match cue_times(payload, timestamp_scale(info), &subs, video) {
+    match cue_times(payload, scale_ns, &subs, video) {
         Some((tracks, keyframes_ms)) => CueStep::Done(CueIndex {
             tracks,
             keyframes_ms,
             cues_bytes: total_len,
+            seg_data,
+            timestamp_scale_ns: scale_ns,
         }),
         None => CueStep::Fail("matroska Cues malformed"),
     }
@@ -205,8 +238,14 @@ fn timestamp_scale(info: &[u8]) -> u64 {
         .unwrap_or(1_000_000)
 }
 
-/// Enabled subtitle tracks and the first enabled video track's number.
-fn cue_tracks(payload: &[u8]) -> (Vec<SubTrack>, Option<u64>) {
+struct ParsedSubTrack {
+    sub: SubTrack,
+    codec_private: Option<Vec<u8>>,
+    encoding: TrackEncoding,
+}
+
+/// Enabled subtitle tracks (with CodecPrivate & ContentEncoding) and the first enabled video track's number.
+fn cue_tracks(payload: &[u8]) -> (Vec<ParsedSubTrack>, Option<u64>) {
     let mut subs = Vec::new();
     let mut video = None;
     for entry in Children::new(payload).filter(|c| c.complete && c.id == ID_TRACK_ENTRY) {
@@ -215,7 +254,19 @@ fn cue_tracks(payload: &[u8]) -> (Vec<SubTrack>, Option<u64>) {
             continue;
         }
         match track.kind {
-            TRACK_SUBTITLE => subs.extend(sub_track(&track)),
+            TRACK_SUBTITLE => {
+                if let Some(sub) = sub_track(&track) {
+                    let codec_private = track
+                        .private
+                        .filter(|p| !track.private_encoded && !p.is_empty() && p.len() <= MAX_SUB_CODEC_PRIVATE)
+                        .map(|p| p.to_vec());
+                    subs.push(ParsedSubTrack {
+                        sub,
+                        codec_private,
+                        encoding: track.encoding,
+                    });
+                }
+            }
             TRACK_VIDEO if video.is_none() => video = Some(u64::from(track.number)),
             _ => {}
         }
@@ -225,16 +276,16 @@ fn cue_tracks(payload: &[u8]) -> (Vec<SubTrack>, Option<u64>) {
 
 type CueTimes = (Vec<CueTrack>, Vec<i64>);
 
-/// Per-subtitle-track cue times and the main video track's keyframes. `None` when the
+/// Per-subtitle-track cue times/addresses and the main video track's keyframes. `None` when the
 /// index is structurally broken (a torn `CuePoint` or no clean end); a few unusable
 /// points are skipped, not fatal.
-fn cue_times(payload: &[u8], scale_ns: u64, subs: &[SubTrack], video: Option<u64>) -> Option<CueTimes> {
+fn cue_times(payload: &[u8], scale_ns: u64, subs: &[ParsedSubTrack], video: Option<u64>) -> Option<CueTimes> {
     let mut keyframes = Vec::new();
-    let mut per_track: Vec<Vec<(i64, Option<i64>)>> = vec![Vec::new(); subs.len()];
+    let mut per_track: Vec<Vec<CueEvent>> = vec![Vec::new(); subs.len()];
     // Track number -> slot, built once (a position lookup must not rescan the track list).
     let mut slots: std::collections::HashMap<u64, usize> = std::collections::HashMap::with_capacity(subs.len());
-    for (slot, sub) in subs.iter().enumerate() {
-        slots.entry(u64::from(sub.track_idx)).or_insert(slot);
+    for (slot, entry) in subs.iter().enumerate() {
+        slots.entry(u64::from(entry.sub.track_idx)).or_insert(slot);
     }
     let mut kept = 0usize;
     let mut points = Children::with_budget(payload, MAX_CUE_POINTS);
@@ -263,9 +314,13 @@ fn cue_times(payload: &[u8], scale_ns: u64, subs: &[SubTrack], video: Option<u64
         for &pos in &positions {
             let mut track = None;
             let mut duration = None;
+            let mut cluster_pos = None;
+            let mut rel_pos = None;
             for c in leaves(pos) {
                 match c.id {
                     ID_CUE_TRACK => track = uint(c.data),
+                    ID_CUE_CLUSTER_POSITION => cluster_pos = uint(c.data),
+                    ID_CUE_RELATIVE_POSITION => rel_pos = uint(c.data),
                     ID_CUE_DURATION => duration = uint(c.data).and_then(|d| to_ms(d, scale_ns)),
                     _ => {}
                 }
@@ -284,7 +339,12 @@ fn cue_times(payload: &[u8], scale_ns: u64, subs: &[SubTrack], video: Option<u64
                 return None;
             }
             kept += 1;
-            per_track[slot].push((start, duration));
+            per_track[slot].push(CueEvent {
+                start_ms: start,
+                dur_ms: duration,
+                cluster_pos,
+                rel_pos,
+            });
         }
     }
     if !points.clean() {
@@ -294,17 +354,32 @@ fn cue_times(payload: &[u8], scale_ns: u64, subs: &[SubTrack], video: Option<u64
     keyframes.dedup();
     let tracks = subs
         .iter()
-            .zip(per_track)
-            .filter(|(_, cues)| !cues.is_empty())
-            .map(|(sub, mut cues)| {
-                cues.sort_unstable();
-                cues.dedup_by_key(|(start, _)| *start);
-                CueTrack {
-                    sub: sub.clone(),
-                    cues,
-                }
-            })
-            .collect();
+        .zip(per_track)
+        .filter(|(_, events)| !events.is_empty())
+        .map(|(entry, mut events)| {
+            events.sort_unstable_by_key(|e| (e.start_ms, e.cluster_pos, e.rel_pos, e.dur_ms));
+            events.dedup();
+            let mut cues: Vec<(i64, Option<i64>)> = events.iter().map(|e| (e.start_ms, e.dur_ms)).collect();
+            cues.dedup_by_key(|(start, _)| *start);
+            let is_text = matches!(entry.sub.codec, SubCodec::Ass | SubCodec::Srt | SubCodec::Webvtt);
+            let located = events
+                .iter()
+                .filter(|e| e.cluster_pos.is_some() && e.rel_pos.is_some())
+                .count();
+            let addressable = is_text
+                && entry.encoding != TrackEncoding::Unsupported
+                && !events.is_empty()
+                && located.saturating_mul(100) >= events.len().saturating_mul(95);
+            CueTrack {
+                sub: entry.sub.clone(),
+                cues,
+                events,
+                codec_private: entry.codec_private.clone(),
+                encoding: entry.encoding.clone(),
+                addressable,
+            }
+        })
+        .collect();
     Some((tracks, keyframes))
 }
 

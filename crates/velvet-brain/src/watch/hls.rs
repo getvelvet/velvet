@@ -131,12 +131,32 @@ fn sanitize_attr(raw: &str) -> String {
     raw.chars().filter(|c| !matches!(c, '"' | '\n' | '\r' | ',')).take(64).collect()
 }
 
-/// Single-segment WebVTT rendition playlist.
+/// Single-segment WebVTT rendition playlist (complete external/local tracks).
 pub fn vtt_playlist(id: u32, duration_secs: f64, query: &str) -> String {
     let dur = duration_secs.max(1.0).ceil() as u64;
     format!(
         "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{dur}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:{dur}.000,\n{id}.vtt{query}\n#EXT-X-ENDLIST\n"
     )
+}
+
+/// Multi-segment WebVTT VOD rendition playlist for progressive embedded MKV tracks on
+/// native HLS (iOS/Safari), fetching 60 s windows on demand as playback advances or seeks.
+pub fn vtt_segmented_playlist(id: u32, duration_secs: f64, segment_secs: u64, query: &str) -> String {
+    let seg_len = segment_secs.max(10);
+    let total = duration_secs.max(1.0).ceil() as u64;
+    let count = total.div_ceil(seg_len).clamp(1, 480);
+    let sep = if query.contains('?') { '&' } else { '?' };
+    let mut out = format!(
+        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:{seg_len}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n"
+    );
+    for idx in 0..count {
+        let start = idx * seg_len;
+        let rem = total.saturating_sub(start);
+        let dur = if idx + 1 == count && rem > 0 { rem.min(seg_len) } else { seg_len };
+        out.push_str(&format!("#EXTINF:{dur}.000,\n{id}.vtt{query}{sep}seg={idx}\n"));
+    }
+    out.push_str("#EXT-X-ENDLIST\n");
+    out
 }
 
 /// Shift every WebVTT cue `offset` seconds earlier (a growing playlist starts at the

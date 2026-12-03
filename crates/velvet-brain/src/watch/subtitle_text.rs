@@ -844,12 +844,23 @@ fn dedupe_and_merge_signs(mut cues: Vec<Cue>) -> Vec<Cue> {
     out
 }
 
-fn serialize_cues(mut cues: Vec<Cue>) -> Option<String> {
+fn serialize_cues(cues: Vec<Cue>) -> Option<String> {
     if cues.is_empty() {
         return None;
     }
+    Some(serialize_cues_with_header(cues, None))
+}
+
+fn serialize_cues_with_header(mut cues: Vec<Cue>, header_extra: Option<&str>) -> String {
     cues.sort_by_key(|c| (c.start_ms, c.end_ms));
-    let mut out = String::from("WEBVTT\n\n");
+    let mut out = String::from("WEBVTT\n");
+    if let Some(extra) = header_extra.filter(|s| !s.is_empty()) {
+        out.push_str(extra);
+        if !extra.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+    out.push('\n');
     for cue in cues {
         out.push_str(&format_vtt_time_ms(cue.start_ms));
         out.push_str(" --> ");
@@ -862,7 +873,168 @@ fn serialize_cues(mut cues: Vec<Cue>) -> Option<String> {
         out.push_str(&cue.text);
         out.push_str("\n\n");
     }
-    Some(out)
+    out
+}
+
+/// Insert an extra header line (e.g. `NOTE velvet from=... until=... complete=1` or
+/// `X-TIMESTAMP-MAP=...`) directly beneath the `WEBVTT` signature of an existing WebVTT file.
+pub(crate) fn add_vtt_header_line(vtt: &str, extra_line: &str) -> String {
+    if let Some(rest) = vtt.strip_prefix("WEBVTT\n\n") {
+        format!("WEBVTT\n{extra_line}\n\n{rest}")
+    } else if let Some(rest) = vtt.strip_prefix("WEBVTT\n") {
+        format!("WEBVTT\n{extra_line}\n{rest}")
+    } else {
+        format!("WEBVTT\n{extra_line}\n\n{vtt}")
+    }
+}
+
+fn parse_ass_header(codec_private: &[u8]) -> (u8, HashMap<String, StyleDefaults>) {
+    let text = String::from_utf8_lossy(codec_private.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(codec_private));
+    let mut section = "";
+    let mut wrap_style: u8 = 0;
+    let mut style_format: Vec<String> = Vec::new();
+    let mut styles: HashMap<String, StyleDefaults> = HashMap::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line;
+            continue;
+        }
+        if section.eq_ignore_ascii_case("[Script Info]") {
+            if let Some(rest) = line.strip_prefix("WrapStyle:")
+                && let Ok(ws) = rest.trim().parse::<u8>()
+            {
+                wrap_style = ws;
+            }
+            continue;
+        }
+        if section.eq_ignore_ascii_case("[V4+ Styles]") || section.eq_ignore_ascii_case("[V4 Styles]") {
+            if let Some(rest) = line.strip_prefix("Format:") {
+                style_format = rest.split(',').map(|f| f.trim().to_ascii_lowercase()).collect();
+            } else if let Some(rest) = line.strip_prefix("Style:") {
+                if style_format.is_empty() {
+                    continue;
+                }
+                let fields: Vec<&str> = rest.splitn(style_format.len(), ',').collect();
+                let get = |name: &str| {
+                    style_format
+                        .iter()
+                        .position(|f| f == name)
+                        .and_then(|i| fields.get(i))
+                        .map(|s| s.trim())
+                };
+                if let Some(name) = get("name") {
+                    let flag = |v: Option<&str>| v.is_some_and(|s| s == "-1" || s == "1");
+                    let alignment = get("alignment").and_then(|s| s.parse::<u8>().ok()).and_then(|a| {
+                        if section.eq_ignore_ascii_case("[V4 Styles]") {
+                            legacy_ass_align_to_numpad(a)
+                        } else if (1..=9).contains(&a) {
+                            Some(a)
+                        } else {
+                            None
+                        }
+                    });
+                    styles.insert(
+                        name.to_ascii_lowercase(),
+                        StyleDefaults {
+                            italic: flag(get("italic")),
+                            bold: flag(get("bold")),
+                            underline: flag(get("underline")),
+                            alignment,
+                        },
+                    );
+                }
+            }
+        }
+    }
+    (wrap_style, styles)
+}
+
+/// Render extracted Matroska subtitle blocks (`S_TEXT/ASS`, `S_TEXT/UTF8`, `S_TEXT/WEBVTT`)
+/// into cleaned browser-safe WebVTT, optionally shifted by `offset_ms` and annotated with a
+/// header line (`NOTE velvet ...` or `X-TIMESTAMP-MAP=...`).
+///
+/// Always returns valid WebVTT (even with zero cues for a silent window).
+pub(crate) fn embedded_events_to_vtt(
+    codec: crate::preflight::model::SubCodec,
+    codec_private: Option<&[u8]>,
+    events: &[crate::preflight::mkv::subblocks::ExtractedSubEvent],
+    offset_ms: i64,
+    header_extra: Option<&str>,
+) -> String {
+    use crate::preflight::model::SubCodec;
+    let (wrap_style, styles) = if codec == SubCodec::Ass {
+        codec_private.map(parse_ass_header).unwrap_or_default()
+    } else {
+        (0, HashMap::new())
+    };
+    let mut cues: Vec<Cue> = Vec::with_capacity(events.len());
+    for ev in events {
+        if ev.end_ms <= ev.start_ms {
+            continue;
+        }
+        let (start_ms, end_ms) = if offset_ms > 0 {
+            let off = offset_ms as u64;
+            if ev.end_ms <= off {
+                continue;
+            }
+            (ev.start_ms.saturating_sub(off), ev.end_ms.saturating_sub(off))
+        } else {
+            (ev.start_ms, ev.end_ms)
+        };
+        if end_ms <= start_ms {
+            continue;
+        }
+        match codec {
+            SubCodec::Ass => {
+                // Matroska S_TEXT/ASS block: ReadOrder,Layer,Style,Name,MarginL,MarginR,MarginV,Effect,Text
+                let parts: Vec<&str> = ev.payload.splitn(9, ',').collect();
+                let (style_name, effect, body) = if parts.len() == 9 {
+                    (parts[2].trim(), parts[7].trim(), parts[8])
+                } else if parts.len() == 8 {
+                    (parts[2].trim(), "", parts[7])
+                } else {
+                    ("", "", ev.payload.as_str())
+                };
+                if is_karaoke_or_romaji_style(style_name) {
+                    continue;
+                }
+                let defaults = styles
+                    .get(&style_name.to_ascii_lowercase())
+                    .copied()
+                    .unwrap_or_default();
+                if let Some(cue) = parse_ass_dialogue_body(
+                    start_ms,
+                    end_ms,
+                    body,
+                    defaults,
+                    wrap_style,
+                    !effect.is_empty() || is_sign_style(style_name),
+                ) {
+                    cues.push(cue);
+                }
+            }
+            SubCodec::Srt | SubCodec::Webvtt => {
+                let normalized = ev.payload.replace("\r\n", "\n").replace('\r', "\n");
+                let (cleaned, align, is_sign) = clean_srt_vtt_line(&normalized);
+                if !cleaned.trim().is_empty() {
+                    let settings = merge_settings(None, align, is_sign);
+                    cues.push(Cue {
+                        start_ms,
+                        end_ms,
+                        settings,
+                        text: cleaned,
+                        is_sign,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    serialize_cues_with_header(dedupe_and_merge_signs(cues), header_extra)
 }
 
 #[cfg(test)]
@@ -941,5 +1113,62 @@ mod tests {
         let srt = "1\n00:00:01,000 --> 00:00:02,000\n\u{0001}script\u{0002}hi\n";
         let vtt = to_webvtt(srt.as_bytes(), "application/x-subrip").unwrap();
         assert!(!vtt.contains("<script>"), "{vtt}");
+    }
+
+    #[test]
+    fn embedded_ass_blocks_honor_codec_private_styles_and_window_note() {
+        use crate::preflight::mkv::subblocks::ExtractedSubEvent;
+        use crate::preflight::model::SubCodec;
+        let header = concat!(
+            "[Script Info]\nWrapStyle: 0\n\n",
+            "[V4+ Styles]\n",
+            "Format: Name, Fontname, Fontsize, Bold, Italic, Underline, Alignment\n",
+            "Style: Thoughts,Arial,20,0,-1,0,2\n",
+            "Style: TopSign,Arial,20,0,0,0,8\n",
+            "Style: OP_Romaji,Arial,20,0,0,0,8\n"
+        );
+        let events = vec![
+            ExtractedSubEvent {
+                start_ms: 10_000,
+                end_ms: 12_500,
+                payload: "1,0,Thoughts,,0,0,0,,Wait, what?\\NStay back!".into(),
+            },
+            ExtractedSubEvent {
+                start_ms: 10_000,
+                end_ms: 12_500,
+                payload: "2,0,TopSign,,0,0,0,,{\\pos(640,80)}Shibuya Station".into(),
+            },
+            ExtractedSubEvent {
+                start_ms: 10_000,
+                end_ms: 12_500,
+                payload: "3,0,OP_Romaji,,0,0,0,,KICK BACK".into(),
+            },
+            ExtractedSubEvent {
+                start_ms: 10_000,
+                end_ms: 12_500,
+                payload: "4,0,Default,,0,0,0,,{\\p1}m 0 0 l 100 100{\\p0}".into(),
+            },
+        ];
+        let vtt = embedded_events_to_vtt(
+            SubCodec::Ass,
+            Some(header.as_bytes()),
+            &events,
+            0,
+            Some("NOTE velvet from=0.000 until=90.000 complete=0"),
+        );
+        assert!(vtt.starts_with("WEBVTT\nNOTE velvet from=0.000 until=90.000 complete=0\n\n"), "{vtt}");
+        assert!(vtt.contains("00:00:10.000 --> 00:00:12.500\n<i>Wait, what?</i>\n<i>Stay back!</i>\n"), "{vtt}");
+        assert!(vtt.contains("00:00:10.000 --> 00:00:12.500 line:6%\nShibuya Station\n"), "{vtt}");
+        assert!(!vtt.contains("KICK BACK"), "romaji style dropped: {vtt}");
+        assert!(!vtt.contains("m 0 0"), "drawing dropped: {vtt}");
+
+        let empty = embedded_events_to_vtt(
+            SubCodec::Ass,
+            None,
+            &[],
+            0,
+            Some("NOTE velvet from=0.000 until=90.000 complete=0"),
+        );
+        assert_eq!(empty, "WEBVTT\nNOTE velvet from=0.000 until=90.000 complete=0\n\n");
     }
 }

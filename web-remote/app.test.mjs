@@ -4246,3 +4246,171 @@ test("screenCaps reports device form factor for phone, tablet, and desktop brows
   });
   assert.equal(desktop.api.screenCaps().form, "desktop");
 });
+
+test("parseWebVtt parses NOTE velvet headers, cue settings, and drops reversed spans", () => {
+  const { api } = loadRemoteHelpers();
+  const parsed = JSON.parse(JSON.stringify(api.parseWebVtt(
+    "WEBVTT\nNOTE velvet from=0.000 until=120.000 complete=0\n\n" +
+    "00:00:05.000 --> 00:00:07.500 line:6% align:left\nShibuya Station\nLine 2\n\n" +
+    "00:00:10.000 --> 00:00:08.000\nReversed dropped\n",
+  )));
+  assert.deepEqual(parsed.note, { from: 0, until: 120, complete: false });
+  assert.equal(parsed.cues.length, 1);
+  assert.equal(parsed.cues[0].start, 5);
+  assert.equal(parsed.cues[0].end, 7.5);
+  assert.deepEqual(parsed.cues[0].line, { value: 6, pct: true });
+  assert.equal(parsed.cues[0].align, "left");
+  assert.equal(parsed.cues[0].text, "Shibuya Station\nLine 2");
+});
+
+test("embedded MKV subtitles render 'In this file' tag, obey Brain auto_subtitle, and stream windowed cues without flicker", async () => {
+  const EMBEDDED_SUBS = [
+    {
+      id: 0,
+      label: "English",
+      lang: "en",
+      vtt_url: "/api/v1/watch/s1/subs/0.vtt?c=cap&v=1",
+      playlist_url: "/api/v1/watch/s1/subs/0.m3u8?c=cap&v=1",
+      forced: false,
+      origin: "embedded",
+      role: "full",
+      detail: "Full Subtitles [GJM]",
+      progressive: true,
+    },
+    {
+      id: 1,
+      label: "English · Signs & Songs",
+      lang: "en",
+      vtt_url: "/api/v1/watch/s1/subs/1.vtt?c=cap&v=1",
+      playlist_url: "/api/v1/watch/s1/subs/1.m3u8?c=cap&v=1",
+      forced: true,
+      origin: "embedded",
+      role: "signs",
+      detail: "Signs & Songs [GJM]",
+      progressive: true,
+    },
+  ];
+  const vttFetches = [];
+  class FakeVTTCue {
+    constructor(startTime, endTime, text) {
+      this.startTime = startTime;
+      this.endTime = endTime;
+      this.text = text;
+      this.snapToLines = true;
+      this.line = "auto";
+      this.align = "center";
+    }
+  }
+  const routes = pickerRoutes({
+    session: {
+      start_secs: 0,
+      subtitles: EMBEDDED_SUBS,
+      auto_subtitle: 0,
+      duration_secs: 240,
+      preferred_subtitle_lang: "en",
+    },
+    info: {
+      subtitles: EMBEDDED_SUBS,
+      auto_subtitle: 0,
+    },
+  });
+
+  let createdTracks = 0;
+  let scriptTrack = null;
+  const { remote, video } = await catchPicker(
+    routes,
+    { navigator: PIXEL, globals: { VTTCue: FakeVTTCue } },
+    ({ remote: r }) => {
+      const origFetch = r.sandbox.fetch;
+      r.sandbox.fetch = async (url, init) => {
+        const s = String(url);
+        if (s.includes("/subs/0.vtt")) {
+          vttFetches.push(s);
+          const fromMatch = /[?&]from=([0-9.]+)/.exec(s);
+          const from = fromMatch ? Number(fromMatch[1]) : 0;
+          const body = from >= 80
+            ? "WEBVTT\nNOTE velvet from=90.000 until=240.000 complete=1\n\n00:02:10.000 --> 00:02:12.000 line:6%\nLater sign\n"
+            : "WEBVTT\nNOTE velvet from=0.000 until=120.000 complete=0\n\n00:00:05.000 --> 00:00:07.000\nFirst line\n";
+          return { ok: true, status: 200, text: async () => body };
+        }
+        if (s.includes("/subs/1.vtt")) {
+          vttFetches.push(s);
+          return {
+            ok: true,
+            status: 200,
+            text: async () => "WEBVTT\nNOTE velvet from=0.000 until=240.000 complete=1\n\n00:00:10.000 --> 00:00:12.000 line:6%\nSigns track\n",
+          };
+        }
+        return origFetch(url, init);
+      };
+      const v = r.elementById("watch-video");
+      const trackList = [];
+      Object.defineProperty(v, "textTracks", { configurable: true, value: trackList });
+      v.addTextTrack = (kind, label, lang) => {
+        createdTracks += 1;
+        const cues = [];
+        scriptTrack = {
+          kind,
+          label,
+          language: lang,
+          mode: "disabled",
+          cues,
+          addCue(c) { cues.push(c); },
+          removeCue(c) {
+            const idx = cues.indexOf(c);
+            if (idx >= 0) cues.splice(idx, 1);
+          },
+        };
+        trackList.push(scriptTrack);
+        return scriptTrack;
+      };
+    },
+  );
+  const { api } = remote;
+  await settle();
+
+  assert.equal(api.watchState.subId, 0, "Brain auto_subtitle picked embedded Full immediately");
+  assert.equal(createdTracks, 1, "creates one reusable script-owned TextTrack");
+  assert.equal(scriptTrack.mode, "showing");
+  assert.equal(scriptTrack.cues.length, 1);
+  assert.equal(scriptTrack.cues[0].text, "First line");
+  assert.ok(vttFetches[0].includes("from="), "fetched windowed VTT");
+
+  // Picker displays "In this file" tag and Brain-composed detail.
+  remote.elementById("watch-subs").dispatch("click");
+  await settle();
+  const rows = remote.elementById("watch-subs-list").children;
+  const optionTag = (row) => row.children[0].children[0].children[0]?.textContent || "";
+  const optionDetail = (row) => row.children[0].children[1]?.textContent || "";
+  assert.deepEqual(rows.map(optionTag), ["", "In this file", "In this file"]);
+  assert.deepEqual(rows.map(optionDetail), ["", "Full Subtitles [GJM]", "Signs & Songs [GJM]"]);
+
+  // Advancing playhead past until - 45s prefetches the next window and appends without duplicating/removing cues.
+  video.currentTime = 85;
+  api.pokeSubtitles();
+  await settle();
+  assert.equal(scriptTrack.cues.length, 2, "second window appended alongside first");
+  assert.equal(scriptTrack.cues[1].text, "Later sign");
+  assert.equal(scriptTrack.cues[1].snapToLines, false);
+  assert.equal(scriptTrack.cues[1].line, 6);
+
+  // Switching track swaps cues cleanly on ready while reusing the same single TextTrack.
+  rows[2].dispatch("click", { stopPropagation() {} });
+  await settle();
+  assert.equal(createdTracks, 1, "still only one TextTrack created");
+  assert.equal(api.watchState.subId, 1);
+  assert.equal(scriptTrack.cues.length, 1);
+  assert.equal(scriptTrack.cues[0].text, "Signs track");
+
+  // Re-attaching with a new offset rebases cues in-place without another network fetch.
+  const fetchesBeforeOffset = vttFetches.length;
+  api.watchState.session.offset_secs = 4;
+  await api.refreshSessionInfo(api.watchState.session);
+  await settle();
+  assert.equal(vttFetches.length, fetchesBeforeOffset, "no refetch on offset rebase");
+  assert.equal(scriptTrack.cues[0].startTime, 6);
+  assert.equal(scriptTrack.cues[0].endTime, 8);
+
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});

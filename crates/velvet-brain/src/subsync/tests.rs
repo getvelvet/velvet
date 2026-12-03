@@ -638,39 +638,25 @@ fn references_prefer_full_dialogue_text_in_the_subtitles_language() {
                 is_sdh: sdh,
             }
         };
+    let mk = |sub, cues| CueTrack {
+        sub,
+        cues,
+        events: Vec::new(),
+        codec_private: None,
+        encoding: Default::default(),
+        addressable: false,
+    };
     let index = CueIndex {
         tracks: vec![
-            CueTrack {
-                sub: sub(3, SubCodec::Pgs, "eng", false, false, None),
-                cues: cues(900),
-            },
-            CueTrack {
-                sub: sub(4, SubCodec::Srt, "eng", true, false, None),
-                cues: cues(40),
-            },
-            CueTrack {
-                sub: sub(5, SubCodec::Srt, "fre", false, false, None),
-                cues: cues(700),
-            },
-            CueTrack {
-                sub: sub(6, SubCodec::Srt, "eng", false, true, None),
-                cues: cues(800),
-            },
-            CueTrack {
-                sub: sub(7, SubCodec::Srt, "eng", false, false, Some("Commentary")),
-                cues: cues(600),
-            },
-            CueTrack {
-                sub: sub(8, SubCodec::Ass, "eng", false, false, None),
-                cues: cues(650),
-            },
-            CueTrack {
-                sub: sub(9, SubCodec::Srt, "eng", false, false, None),
-                cues: cues(10),
-            },
+            mk(sub(3, SubCodec::Pgs, "eng", false, false, None), cues(900)),
+            mk(sub(4, SubCodec::Srt, "eng", true, false, None), cues(40)),
+            mk(sub(5, SubCodec::Srt, "fre", false, false, None), cues(700)),
+            mk(sub(6, SubCodec::Srt, "eng", false, true, None), cues(800)),
+            mk(sub(7, SubCodec::Srt, "eng", false, false, Some("Commentary")), cues(600)),
+            mk(sub(8, SubCodec::Ass, "eng", false, false, None), cues(650)),
+            mk(sub(9, SubCodec::Srt, "eng", false, false, None), cues(10)),
         ],
-        keyframes_ms: Vec::new(),
-        cues_bytes: 0,
+        ..Default::default()
     };
     let order: Vec<u32> = references(&index, &english())
         .iter()
@@ -695,11 +681,14 @@ fn two_track_index(first: &[i64], second: &[i64]) -> CueIndex {
             is_sdh: false,
         },
         cues: starts.iter().map(|&t| (t, Some(1_500))).collect(),
+        events: Vec::new(),
+        codec_private: None,
+        encoding: Default::default(),
+        addressable: false,
     };
     CueIndex {
         tracks: vec![track(3, first), track(4, &second[..second.len() - 1])],
-        keyframes_ms: Vec::new(),
-        cues_bytes: 0,
+        ..Default::default()
     }
 }
 

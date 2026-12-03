@@ -64,7 +64,21 @@
     rotate: 0,
     subId: -1,
     subTouched: false, // the viewer chose subtitles by hand: never auto-pick over that
-    subAuto: false, // the preferred-language pick already ran for this session
+    subAuto: false, // the preferred-language pick already ran for this session (legacy Brain fallback)
+    subTrack: null, // single reusable script-owned TextTrack for flicker-free windowed cues
+    subState: {
+      gen: 0,
+      sid: "",
+      subId: -1,
+      url: "",
+      progressive: false,
+      cuesByKey: new Map(),
+      covered: [],
+      complete: false,
+      inflight: false,
+      backoffMs: 0,
+      retryAt: 0,
+    },
     audioBusy: false, // an audio switch is on its way to the brain
     hudTimer: 0, // hides the full-screen controls while the picture plays
     fsScrubbing: false,
@@ -9134,7 +9148,284 @@
     renderWatch();
   }
 
+  function parseVttTimestamp(raw) {
+    const parts = String(raw || "").trim().split(":");
+    if (parts.length !== 2 && parts.length !== 3) return null;
+    const nums = parts.map(Number);
+    if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    return parts.length === 3 ? nums[0] * 3600 + nums[1] * 60 + nums[2] : nums[0] * 60 + nums[1];
+  }
+
+  /** Parse WebVTT with optional `NOTE velvet from=... until=... complete=0|1` window header. */
+  function parseWebVtt(raw) {
+    const text = String(raw || "").replace(/\r\n?/g, "\n");
+    let note = null;
+    const cues = [];
+    const blocks = text.split(/\n{2,}/);
+    for (const block of blocks) {
+      const lines = block.split("\n").map((l) => l.trimEnd()).filter((l) => l.length > 0);
+      if (!lines.length) continue;
+      for (const l of lines) {
+        const m = /^NOTE\s+velvet\s+from=([0-9.]+)\s+until=([0-9.]+)\s+complete=([01])\b/.exec(l.trim());
+        if (m) {
+          note = { from: Number(m[1]), until: Number(m[2]), complete: m[3] === "1" };
+        }
+      }
+      const arrowIdx = lines.findIndex((l) => l.includes(" --> "));
+      if (arrowIdx < 0) continue;
+      const [startRaw, rest] = lines[arrowIdx].split(" --> ");
+      const [endRaw, ...settings] = rest.trim().split(/\s+/);
+      const start = parseVttTimestamp(startRaw);
+      const end = parseVttTimestamp(endRaw);
+      if (start === null || end === null || end <= start) continue;
+      const body = lines.slice(arrowIdx + 1).join("\n").trim();
+      if (!body) continue;
+      let line = null;
+      let align = null;
+      for (const token of settings) {
+        if (token.startsWith("line:")) {
+          const val = token.slice(5);
+          if (val.endsWith("%")) {
+            const pct = Number(val.slice(0, -1));
+            if (Number.isFinite(pct)) line = { value: pct, pct: true };
+          } else {
+            const num = Number(val);
+            if (Number.isFinite(num)) line = { value: num, pct: false };
+          }
+        } else if (token.startsWith("align:")) {
+          const a = token.slice(6);
+          if (a === "left" || a === "center" || a === "right" || a === "start" || a === "end") align = a;
+        }
+      }
+      cues.push({ start, end, line, align, text: body });
+    }
+    return { note, cues };
+  }
+
+  function mergeCoveredRanges(ranges, from, until) {
+    if (!Number.isFinite(from) || !Number.isFinite(until) || until <= from) return ranges;
+    const next = [...ranges, [from, until]].sort((a, b) => a[0] - b[0]);
+    const out = [];
+    for (const [s, e] of next) {
+      const last = out.at(-1);
+      if (last && s <= last[1] + 0.5) last[1] = Math.max(last[1], e);
+      else out.push([s, e]);
+    }
+    return out;
+  }
+
+  function coveredUntilAt(ranges, t) {
+    for (const [s, e] of ranges) {
+      if (t >= s - 0.5 && t <= e + 0.5) return e;
+    }
+    return null;
+  }
+
+  function canUseScriptTextTrack() {
+    return typeof watchVideo.addTextTrack === "function" && typeof globalThis.VTTCue === "function";
+  }
+
+  function ensureScriptTextTrack() {
+    if (!watch.subTrack && canUseScriptTextTrack()) {
+      watch.subTrack = watchVideo.addTextTrack("subtitles", "Subtitles", "");
+      if (watch.subTrack) watch.subTrack.mode = "disabled";
+    }
+    return watch.subTrack;
+  }
+
+  function clearScriptCues() {
+    const track = watch.subTrack;
+    if (track?.cues) {
+      const list = Array.from(track.cues);
+      for (const cue of list) {
+        try { track.removeCue(cue); } catch { /* cue already removed */ }
+      }
+    }
+    if (track) track.mode = "disabled";
+  }
+
+  function resetScriptSubState() {
+    watch.subState.gen += 1;
+    watch.subState.sid = "";
+    watch.subState.subId = -1;
+    watch.subState.url = "";
+    watch.subState.progressive = false;
+    watch.subState.cuesByKey = new Map();
+    watch.subState.covered = [];
+    watch.subState.complete = false;
+    watch.subState.inflight = false;
+    watch.subState.backoffMs = 0;
+    watch.subState.retryAt = 0;
+    clearScriptCues();
+  }
+
+  function makeVttCue(entry, offset) {
+    const start = Math.max(0, entry.start - offset);
+    const end = Math.max(0, entry.end - offset);
+    if (end <= start) return null;
+    const cue = new globalThis.VTTCue(start, end, entry.text);
+    if (entry.line) {
+      if (entry.line.pct) cue.snapToLines = false;
+      cue.line = entry.line.value;
+    }
+    if (entry.align) cue.align = entry.align;
+    return cue;
+  }
+
+  function rebaseScriptSubtitles() {
+    const track = watch.subTrack;
+    if (!track || watch.subState.subId < 0) return;
+    const offset = watchOffset();
+    const list = track.cues ? Array.from(track.cues) : [];
+    for (const cue of list) {
+      try { track.removeCue(cue); } catch { /* ignore */ }
+    }
+    for (const entry of watch.subState.cuesByKey.values()) {
+      const cue = makeVttCue(entry, offset);
+      entry.cue = cue;
+      if (cue) {
+        try { track.addCue(cue); } catch { /* ignore */ }
+      }
+    }
+    track.mode = watch.subId >= 0 ? "showing" : "disabled";
+  }
+
+  async function fetchSubtitleWindow(session, sub, fromSecs, { swap = false, gen } = {}) {
+    const st = watch.subState;
+    if (st.gen !== gen || watch.session?.sid !== session.sid || watch.subId !== sub.id) return;
+    st.inflight = true;
+    const sep = sub.vtt_url.includes("?") ? "&" : "?";
+    const reqUrl = new URL(`${sub.vtt_url}${sep}from=${Math.max(0, fromSecs).toFixed(3)}`, location.href).href;
+    const prevMaxUntil = st.covered.length ? st.covered[st.covered.length - 1][1] : -1;
+    try {
+      const resp = await fetch(reqUrl, { credentials: "same-origin" });
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const raw = await resp.text();
+      if (st.gen !== gen || watch.session?.sid !== session.sid || watch.subId !== sub.id) return;
+      const track = ensureScriptTextTrack();
+      if (!track) return;
+      const parsed = parseWebVtt(raw);
+      if (swap) {
+        clearScriptCues();
+        st.cuesByKey = new Map();
+        st.covered = [];
+        st.complete = false;
+      }
+      const offset = watchOffset();
+      for (const c of parsed.cues) {
+        const key = `${c.start.toFixed(3)}|${c.end.toFixed(3)}|${c.text}`;
+        if (st.cuesByKey.has(key)) continue;
+        const entry = { ...c, cue: null };
+        const cue = makeVttCue(entry, offset);
+        entry.cue = cue;
+        st.cuesByKey.set(key, entry);
+        if (cue) {
+          try { track.addCue(cue); } catch { /* ignore */ }
+        }
+      }
+      if (parsed.note) {
+        st.covered = mergeCoveredRanges(st.covered, parsed.note.from, parsed.note.until);
+        st.complete = Boolean(parsed.note.complete);
+        const newMaxUntil = st.covered.length ? st.covered[st.covered.length - 1][1] : -1;
+        if (!st.complete && newMaxUntil <= prevMaxUntil && !swap) {
+          st.backoffMs = st.backoffMs ? Math.min(8000, st.backoffMs * 2) : 2000;
+          st.retryAt = Date.now() + st.backoffMs;
+        } else {
+          st.backoffMs = 0;
+          st.retryAt = 0;
+        }
+      } else {
+        st.complete = !sub.progressive;
+      }
+      track.mode = watch.subId === sub.id ? "showing" : "disabled";
+    } catch {
+      if (st.gen === gen) {
+        st.backoffMs = st.backoffMs ? Math.min(8000, st.backoffMs * 2) : 2000;
+        st.retryAt = Date.now() + st.backoffMs;
+      }
+    } finally {
+      if (st.gen === gen) st.inflight = false;
+    }
+  }
+
+  function pokeSubtitles({ sought = false } = {}) {
+    const session = watch.session;
+    const st = watch.subState;
+    if (!session || st.subId < 0 || !st.progressive || st.complete || st.inflight) return;
+    if (!sought && Date.now() < st.retryAt) return;
+    const sub = (session.subtitles || []).find((s) => s.id === st.subId);
+    if (!sub) return;
+    const pos = Math.max(0, titleTime());
+    const until = coveredUntilAt(st.covered, pos);
+    if (until === null) {
+      fetchSubtitleWindow(session, sub, Math.max(0, pos - 15), { swap: false, gen: st.gen });
+    } else if (pos + 45 > until) {
+      fetchSubtitleWindow(session, sub, Math.max(0, until - 5), { swap: false, gen: st.gen });
+    }
+  }
+
   function addSubtitleTracks(session) {
+    const active = (session?.subtitles || []).find((s) => s.id === watch.subId) || null;
+    if (canUseScriptTextTrack()) {
+      // Remove any legacy <track> elements once script-owned TextTrack is active.
+      if (watch.activeTrackEl) {
+        if (watch.activeTrackEl.track) watch.activeTrackEl.track.mode = "disabled";
+        watch.activeTrackEl.remove?.();
+        watch.activeTrackEl = null;
+      }
+      for (const track of watchVideo.querySelectorAll?.("track") || []) {
+        if (track.track) track.track.mode = "disabled";
+        track.remove?.();
+      }
+      if (!active) {
+        resetScriptSubState();
+        applySubs();
+        return;
+      }
+      const st = watch.subState;
+      const sameTrack = st.sid === session.sid && st.subId === active.id;
+      if (sameTrack) {
+        // Offset or URL revision changed on the same subtitle track: rebase in-place without refetching.
+        st.url = active.vtt_url;
+        st.progressive = Boolean(active.progressive);
+        rebaseScriptSubtitles();
+        applySubs();
+        return;
+      }
+      // Switch to a new track: fetch its first window before swapping cues so captions never blink.
+      const swap = st.subId >= 0 && st.sid === session.sid;
+      st.gen += 1;
+      const gen = st.gen;
+      st.sid = session.sid;
+      st.subId = active.id;
+      st.url = active.vtt_url;
+      st.progressive = Boolean(active.progressive);
+      st.inflight = false;
+      st.backoffMs = 0;
+      st.retryAt = 0;
+      if (!swap) {
+        st.cuesByKey = new Map();
+        st.covered = [];
+        st.complete = false;
+        clearScriptCues();
+      }
+      ensureScriptTextTrack();
+      applySubs();
+      fetchSubtitleWindow(session, active, Math.max(0, titleTime() - 15), { swap, gen });
+      return;
+    }
+
+    // Fallback `<track>` path (environments without `addTextTrack`/`VTTCue`): skip remount when unchanged.
+    const nextUrl = active ? new URL(active.vtt_url, location.href).href : "";
+    if (
+      active &&
+      watch.activeTrackEl &&
+      watch.activeTrackEl.id === `watch-sub-${active.id}` &&
+      watch.activeTrackEl.src === nextUrl
+    ) {
+      applySubs();
+      return;
+    }
     if (watch.activeTrackEl) {
       if (watch.activeTrackEl.track) watch.activeTrackEl.track.mode = "disabled";
       watch.activeTrackEl.remove?.();
@@ -9147,7 +9438,6 @@
     // Mount at most ONE <track> element (the single active choice). Mounting every
     // subtitle candidate lets Chrome's automatic track selector enable multiple English
     // tracks at once (e.g. SDH + regular), and real HTML5 TextTrack.id is "" for <track>.
-    const active = (session?.subtitles || []).find((s) => s.id === watch.subId);
     if (active) {
       const track = document.createElement("track");
       track.kind = "subtitles";
@@ -9155,7 +9445,7 @@
       if (active.lang) track.srclang = active.lang;
       track.id = `watch-sub-${active.id}`;
       track.default = true;
-      track.src = new URL(active.vtt_url, location.href).href;
+      track.src = nextUrl;
       watchVideo.append(track);
       watch.activeTrackEl = track;
     }
@@ -9163,7 +9453,10 @@
   }
 
   function applySubs() {
-    const wantTrack = watch.activeTrackEl?.track || null;
+    const scriptTrack = watch.subTrack || null;
+    const wantTrack = scriptTrack && watch.subState.subId >= 0
+      ? scriptTrack
+      : (watch.activeTrackEl?.track || null);
     const wantId = watch.subId >= 0 ? `watch-sub-${watch.subId}` : "";
     const list = watchVideo.textTracks;
     if (list) {
@@ -9177,13 +9470,16 @@
   }
 
   async function refreshSessionInfo(session) {
+    const sid = session.sid;
+    const startGen = watch.startGen;
     try {
       const info = await getJson(watchPath(session));
-      if (watch.session?.sid !== session.sid || !info || typeof info !== "object") return;
+      if (watch.session?.sid !== sid || watch.startGen !== startGen || !info || typeof info !== "object") return;
       // The audio list and the TV's subtitle language ride along with the subtitles.
       if (Array.isArray(info.audio_tracks) && info.audio_tracks.length) watch.session.audio_tracks = info.audio_tracks;
       if (Number.isInteger(info.audio_index) && !Number.isInteger(watch.session.audio_index)) watch.session.audio_index = info.audio_index;
       if (cleanString(info.preferred_subtitle_lang)) watch.session.preferred_subtitle_lang = info.preferred_subtitle_lang;
+      if ("auto_subtitle" in info) watch.session.auto_subtitle = info.auto_subtitle;
       const fresh = Array.isArray(info.subtitles);
       if (fresh) watch.session.subtitles = info.subtitles;
       const picked = autoPickSubtitle(watch.session);
@@ -9193,11 +9489,18 @@
   }
 
   /**
-   * The first time a catch learns its subtitles, it turns on the one the TV was showing (by
-   * language), unless the viewer already chose here.
+   * Adopt the Brain's `auto_subtitle` decision when present (allowing upgrades when online
+   * tracks arrive and clean audio-language swaps), falling back to language matching on older Brains.
    */
   function autoPickSubtitle(session) {
-    if (watch.subTouched || watch.subAuto || !session.subtitles?.length) return false;
+    if (watch.subTouched || !session) return false;
+    if ("auto_subtitle" in session) {
+      const nextId = Number.isInteger(session.auto_subtitle) ? session.auto_subtitle : -1;
+      if (watch.subId === nextId) return false;
+      watch.subId = nextId;
+      return true;
+    }
+    if (watch.subAuto || !session.subtitles?.length) return false;
     watch.subAuto = true;
     const pick = preferredSubtitle(session.subtitles, session.preferred_subtitle_lang);
     if (!pick) return false;
@@ -9207,7 +9510,7 @@
 
   /** A brain reply over the session it answers: lists it left out stay as they were. */
   function mergeSession(session, next) {
-    return {
+    const merged = {
       ...session,
       ...next,
       subtitles: next.subtitles?.length ? next.subtitles : session.subtitles,
@@ -9216,6 +9519,10 @@
       artwork: session.artwork,
       audience: session.audience,
     };
+    if (!("auto_subtitle" in next) && "auto_subtitle" in session) {
+      merged.auto_subtitle = session.auto_subtitle;
+    }
+    return merged;
   }
 
   function setMediaSession(session) {
@@ -9511,6 +9818,7 @@
     watch.activeTrackEl = null;
     watch.subTouched = false;
     watch.subAuto = false;
+    resetScriptSubState();
     watch.audioBusy = false;
     watch.sleep = { step: "off", until: 0, bookmark: null, timer: 0 };
     watch.pausedAt = 0;
@@ -9518,6 +9826,7 @@
     watch.audience = normalizeAudience(session.audience ?? watch.audience);
     watch.session.audience = watch.audience;
     writePreference("velvet.audience", JSON.stringify(watch.audience));
+    autoPickSubtitle(watch.session);
     attachSession(watch.session);
     render();
     refreshSessionInfo(watch.session);
@@ -9708,6 +10017,7 @@
     clearTimeout(watch.sleep.timer);
     clearTimeout(watch.holdTimer);
     detachMedia();
+    resetScriptSubState();
     releaseWakeLock();
     clearMediaSession();
     watch.session = null;
@@ -9959,15 +10269,19 @@
             }
             watch.session = merged;
             // If the viewer hasn't manually picked subtitles and just switched audio language
-            // (e.g., Japanese -> English dub or vice versa), recalculate automatic captions.
-            if (Number.isInteger(item.change.audio_index) && !watch.subTouched && watch.session.subtitles?.length) {
-              const track = (watch.session.audio_tracks || []).find((t) => t.index === watch.session.audio_index);
-              const audioLang = langKey(track?.lang);
-              if (audioLang === "en") {
-                watch.subId = -1;
-              } else if (audioLang && audioLang !== "en") {
-                const pick = preferredSubtitle(watch.session.subtitles, watch.session.preferred_subtitle_lang || "en");
-                watch.subId = pick ? pick.id : -1;
+            // (e.g., Japanese -> English dub or vice versa), adopt the Brain's updated auto_subtitle.
+            if (Number.isInteger(item.change.audio_index) && !watch.subTouched) {
+              if ("auto_subtitle" in watch.session) {
+                autoPickSubtitle(watch.session);
+              } else if (watch.session.subtitles?.length) {
+                const track = (watch.session.audio_tracks || []).find((t) => t.index === watch.session.audio_index);
+                const audioLang = langKey(track?.lang);
+                if (audioLang === "en") {
+                  watch.subId = -1;
+                } else if (audioLang && audioLang !== "en") {
+                  const pick = preferredSubtitle(watch.session.subtitles, watch.session.preferred_subtitle_lang || "en");
+                  watch.subId = pick ? pick.id : -1;
+                }
               }
             }
             watch.mutResumeTarget = at;
@@ -10058,6 +10372,7 @@
   }
 
   function subtitleOptionDetail(sub) {
+    if (cleanString(sub.detail)) return sub.detail.trim();
     const name = languageName(sub.lang);
     return name && name.toLowerCase() !== String(sub.label || "").toLowerCase() ? name : "";
   }
@@ -10069,7 +10384,7 @@
       ...subs.map((sub) => watchOption({
         label: sub.label || languageName(sub.lang) || "Subtitles",
         detail: subtitleOptionDetail(sub),
-        tag: sub.forced === true ? "(Forced)" : "",
+        tag: sub.origin === "embedded" ? "In this file" : (sub.forced === true ? "(Forced)" : ""),
         checked: sub.id === watch.subId,
         onPick: () => chooseSubtitle(sub.id),
       })),
@@ -10712,6 +11027,7 @@
     if (!watchMedia) return;
     watchMedia.internalSeek = null;
     applyPendingSeek();
+    pokeSubtitles({ sought: true });
     awaitWatchFrame();
   });
   watchVideo.addEventListener("progress", () => applyPendingSeek());
@@ -10722,6 +11038,7 @@
   watchVideo.addEventListener("timeupdate", () => {
     watch.feeder?.poke();
     applyPendingSeek();
+    pokeSubtitles();
     watchProgress();
     awaitWatchFrame();
     renderWatchTimes();
@@ -10839,6 +11156,8 @@
       get watchDiag() { return watchDiag; },
       watchHereTitle,
       refreshSessionInfo,
+      parseWebVtt,
+      pokeSubtitles,
       get searchView() { return { query: searchView.query, ids: searchView.items.map((i) => i.id), hops: searchView.hops.map((h) => h.name) }; },
       mergeSearchResults,
       connectionChips,

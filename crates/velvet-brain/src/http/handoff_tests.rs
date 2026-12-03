@@ -378,6 +378,7 @@ fn direct_session(state: &BrainState, print: &str) -> Arc<crate::watch::Session>
             source: SourceRecord::new("src-1".into(), print.into(), Vec::new(), Some("print.mkv".into()), Some(256 * 1024), None, None, (Some(MOVIE.into()), None, None)),
             plan: LanePlan { lane: Lane::Direct { via: DirectVia::Brain }, truth: "Same print".into(), print: "1080p".into(), mime: None },
             keyframes_ms: None,
+            cue_index: None,
             start_secs: 0.0,
             meta: SessionMeta { title: "The Matrix".into(), media_id: MOVIE.into(), ..Default::default() },
             owner_principal: "lan:127.0.0.1".into(),

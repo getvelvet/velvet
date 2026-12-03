@@ -143,9 +143,11 @@ async fn rig(name: &str) -> Option<Rig> {
     let report = prober.probe(&url, &[]).await.unwrap();
     let facts = lanes::SourceFacts::from_container(&report.facts, None);
     let read = prober.read_cue_index(&url, &[], Duration::from_secs(5)).await.unwrap();
+    let cue_index = Arc::new(read.index);
     let probed = ProbedSource {
         facts,
-        keyframes_ms: Some(read.index.keyframes_ms),
+        keyframes_ms: Some(cue_index.keyframes_ms.clone()),
+        cue_index: Some(cue_index),
     };
     let size = std::fs::metadata(&file).unwrap().len();
     let source = SourceRecord::new(
@@ -168,6 +170,7 @@ fn new_session(rig: &Rig, start: f64) -> NewSession {
         source: rig.source.clone().with_facts(&rig.probed.facts),
         plan,
         keyframes_ms: rig.probed.keyframes_ms.clone(),
+        cue_index: rig.probed.cue_index.clone(),
         start_secs: start,
         meta: SessionMeta { title: "Fixture".into(), media_id: "movie:1".into(), duration_secs: Some(90.0), ..Default::default() },
         owner_principal: "remote:test".into(),
@@ -393,6 +396,7 @@ impl Fake {
                 source,
                 plan,
                 keyframes_ms: (playlist == PlaylistKind::Vod).then(|| (0..45).map(|i| i * 2000).collect()),
+                cue_index: None,
                 start_secs: start,
                 meta: SessionMeta { title: "Fake".into(), media_id: "movie:1".into(), duration_secs: Some(90.0), ..Default::default() },
                 owner_principal: "remote:test".into(),
@@ -475,7 +479,7 @@ async fn catch_and_audio_routes_preserve_track_choices_and_restart_remuxes() {
         (Some("movie:438631".into()), None, None),
     );
     state.watch.remember_source(source.clone());
-    state.watch.remember_probe(&source.source_id, ProbedSource { facts: facts.clone(), keyframes_ms: None });
+    state.watch.remember_probe(&source.source_id, ProbedSource { facts: facts.clone(), keyframes_ms: None, cue_index: None });
     let (tv, _rx) = state.hub.connect().unwrap();
     state.hub.handle_event(tv, RemoteEvent::RegisterDevice { profile: DeviceProfile::fire_tv_aftdct31("tv") });
     state.hub.handle_event(tv, RemoteEvent::DeviceState {
@@ -603,6 +607,7 @@ async fn catch_and_audio_routes_preserve_track_choices_and_restart_remuxes() {
         source: source.with_facts(&facts),
         plan: LanePlan { lane: Lane::Direct { via: lanes::DirectVia::Brain }, truth: String::new(), print: String::new(), mime: None },
         keyframes_ms: None,
+        cue_index: None,
         start_secs: 0.0,
         meta: SessionMeta::default(),
         owner_principal: "lan:unknown".into(),
@@ -1121,4 +1126,389 @@ fn browser_shortlist_reserves_lightest_over_cap_fallback_and_excludes_hard_vetoe
         routes::replace_truth_lead("Same print · Stereo for headphones", "Sized for this phone"),
         "Sized for this phone · Stereo for headphones"
     );
+}
+
+#[test]
+fn embedded_subtitles_seed_immediately_keep_stable_ids_and_follow_gjm_auto_pick_matrix() {
+    use crate::preflight::cues::{CueEvent, CueIndex, CueTrack};
+    use crate::preflight::mkv::TrackEncoding;
+    use crate::preflight::model::{SubCodec, SubTrack};
+    use velvet_proto::{ExternalSubtitle, SubtitleOrigin, SubtitleRole, WatchAudioTrack};
+
+    let event = |t| CueEvent {
+        start_ms: t,
+        dur_ms: Some(2_000),
+        cluster_pos: Some(128),
+        rel_pos: Some(64),
+    };
+    let mk_track = |idx, codec, lang: Option<&str>, title: Option<&str>, is_default, is_forced, is_sdh, addressable| CueTrack {
+        sub: SubTrack {
+            track_idx: idx,
+            codec,
+            lang: lang.map(str::to_owned),
+            title: title.map(str::to_owned),
+            is_default,
+            is_forced,
+            is_sdh,
+        },
+        cues: vec![(1_000, Some(2_000))],
+        events: vec![event(1_000)],
+        codec_private: None,
+        encoding: TrackEncoding::None,
+        addressable,
+    };
+
+    let index = CueIndex {
+        tracks: vec![
+            // PGS bitmap is non-addressable and omitted.
+            mk_track(3, SubCodec::Pgs, Some("eng"), Some("PGS"), false, false, false, false),
+            // GJM Signs & Songs (English, forced).
+            mk_track(4, SubCodec::Ass, Some("eng"), Some("Signs & Songs [GJM]"), false, true, false, true),
+            // GJM Full Dialogue (English, default).
+            mk_track(5, SubCodec::Ass, Some("eng"), Some("Full Subtitles [GJM]"), true, false, false, true),
+            // Spanish full.
+            mk_track(6, SubCodec::Ass, Some("spa"), Some("Español"), false, false, false, true),
+        ],
+        seg_data: 48,
+        timestamp_scale_ns: 1_000_000,
+        ..Default::default()
+    };
+
+    let mut subs = seed_embedded_subtitles(Some(&index));
+    assert_eq!(subs.entries.len(), 3, "PGS omitted, 3 addressable text tracks seeded");
+    assert_eq!(subs.entries[0].id, 0);
+    assert_eq!(subs.entries[0].label, "English · Signs & Songs");
+    assert_eq!(subs.entries[0].role, SubtitleRole::Signs);
+    assert_eq!(subs.entries[0].origin, SubtitleOrigin::Embedded);
+    assert!(subs.entries[0].progressive);
+    assert_eq!(subs.entries[0].detail.as_deref(), Some("Signs & Songs [GJM]"));
+    assert_eq!(subs.entries[1].id, 1);
+    assert_eq!(subs.entries[1].label, "English");
+    assert_eq!(subs.entries[1].role, SubtitleRole::Full);
+    assert_eq!(subs.entries[1].detail.as_deref(), Some("Full Subtitles [GJM]"));
+
+    let audio = vec![
+        WatchAudioTrack { index: 0, label: "Japanese".into(), lang: Some("ja".into()), codec: Some("aac".into()), channels: Some(2), is_default: true },
+        WatchAudioTrack { index: 1, label: "English".into(), lang: Some("en".into()), codec: Some("aac".into()), channels: Some(2), is_default: false },
+    ];
+    // Japanese audio -> Full Dialogue (id 1).
+    assert_eq!(compute_auto_subtitle(&subs.entries, &audio, Some(0), Some("en")), Some(1));
+    // English dub -> Signs & Songs (id 0).
+    assert_eq!(compute_auto_subtitle(&subs.entries, &audio, Some(1), Some("en")), Some(0));
+
+    // Appending 25 online tracks preserves embedded IDs (0, 1, 2) and keeps all 3 within the 24 cap.
+    for i in 0..25 {
+        let id = subs.next_id();
+        subs.entries.push(make_external_sub_entry(
+            id,
+            ExternalSubtitle {
+                id: format!("ext-{i}"),
+                provider: "OpenSubtitles".into(),
+                language: "en".into(),
+                language_name: "English".into(),
+                label: format!("English {}", i + 2),
+                format: "srt".into(),
+                mime_type: "application/x-subrip".into(),
+                url: format!("/api/v1/subtitles/file/ext-{i}.srt"),
+                hearing_impaired: false,
+                forced: false,
+                hash_match: i == 0,
+                sync_id: None,
+            },
+            false,
+        ));
+    }
+    let ordered = display_ordered_subtitles(&subs.entries, Some("en"), "sid", "?c=k&v=1");
+    assert_eq!(ordered.len(), 24);
+    // Display puts English full embedded (id=1) first, then Signs & Songs (id=0), then hash-matched online (id=3).
+    assert_eq!(ordered[0].id, 1);
+    assert_eq!(ordered[1].id, 0);
+    assert_eq!(ordered[2].id, 3);
+    assert_eq!(ordered[2].detail.as_deref(), Some("OpenSubtitles · Matched to this print"));
+    // Spanish embedded (id=2) still survives the 24-track cap.
+    assert!(ordered.iter().any(|s| s.id == 2 && s.origin == Some(SubtitleOrigin::Embedded)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn embedded_mkv_subtitles_serve_windowed_vtt_hls_segments_and_keep_idle_clock_untouched() {
+    use axum::{Router, http::HeaderMap, response::IntoResponse, routing::get};
+    use std::sync::atomic::AtomicUsize;
+
+    fn id_b(id: u32) -> Vec<u8> {
+        let bytes = id.to_be_bytes();
+        let skip = bytes.iter().position(|&b| b != 0).unwrap_or(3);
+        bytes[skip..].to_vec()
+    }
+    fn el(id: u32, payload: &[u8]) -> Vec<u8> {
+        let mut out = id_b(id);
+        let mut sz = (payload.len() as u64).to_be_bytes();
+        sz[0] = 0x01;
+        out.extend_from_slice(&sz);
+        out.extend_from_slice(payload);
+        out
+    }
+    fn u_el(id: u32, v: u64) -> Vec<u8> {
+        el(id, &v.to_be_bytes())
+    }
+    fn s_el(id: u32, s: &str) -> Vec<u8> {
+        el(id, s.as_bytes())
+    }
+    fn block_group(track_num: u8, payload: &[u8]) -> Vec<u8> {
+        let mut body = vec![0x80 | track_num, 0x00, 0x00, 0x00];
+        body.extend_from_slice(payload);
+        el(0xA0, &el(0xA1, &body))
+    }
+
+    let ass_hdr = "[Script Info]\nWrapStyle: 0\n\n[V4+ Styles]\nFormat: Name, Bold, Italic, Underline, Alignment\nStyle: Default,0,0,0,2\n";
+    let info = el(0x1549_A966, &u_el(0x2A_D7B1, 1_000_000));
+    let track3 = el(
+        0xAE,
+        &[
+            u_el(0xD7, 3),
+            u_el(0x83, 17),
+            s_el(0x86, "S_TEXT/ASS"),
+            s_el(0x22_B59C, "eng"),
+            s_el(0x536E, "Full Subtitles [GJM]"),
+            el(0x63A2, ass_hdr.as_bytes()),
+        ]
+        .concat(),
+    );
+    let tracks = el(0x1654_AE6B, &track3);
+    let seek = |target: u32, pos: u64| el(0x4DBB, &[el(0x53AB, &id_b(target)), u_el(0x53AC, pos)].concat());
+    let seek_len = el(0x114D_9B74, &[seek(0x1549_A966, 0), seek(0x1654_AE6B, 0), seek(0x1C53_BB6B, 0)].concat()).len() as u64;
+    let info_at = seek_len;
+    let tracks_at = info_at + info.len() as u64;
+    let cluster_at = tracks_at + tracks.len() as u64;
+
+    let mut cluster_payload = u_el(0xE7, 0);
+    let rel1 = cluster_payload.len() as u64;
+    cluster_payload.extend_from_slice(&block_group(3, b"1,0,Default,,0,0,0,,{\\i1}First window line{\\i0}"));
+    let rel2 = cluster_payload.len() as u64;
+    cluster_payload.extend_from_slice(&block_group(3, b"2,0,Default,,0,0,0,,{\\an8}Second window sign"));
+    let cluster = el(0x1F43_B675, &cluster_payload);
+
+    let cp = |t: u64, d: u64, rel: u64| {
+        el(
+            0xBB,
+            &[
+                u_el(0xB3, t),
+                el(0xB7, &[u_el(0xF7, 3), u_el(0xF1, cluster_at), u_el(0xF0, rel), u_el(0xB2, d)].concat()),
+            ]
+            .concat(),
+        )
+    };
+    let cues = el(0x1C53_BB6B, &[cp(5_000, 2_000, rel1), cp(130_000, 2_500, rel2)].concat());
+    let cues_at = cluster_at + cluster.len() as u64;
+    let seekhead = el(0x114D_9B74, &[seek(0x1549_A966, info_at), seek(0x1654_AE6B, tracks_at), seek(0x1C53_BB6B, cues_at)].concat());
+    let head = el(0x1A45_DFA3, &s_el(0x4282, "matroska"));
+    let mkv_bytes = Arc::new([head, el(0x1853_8067, &[seekhead, info, tracks, cluster, cues].concat())].concat());
+
+    // Range-counting upstream server.
+    let upstream_hits = Arc::new(AtomicUsize::new(0));
+    let bytes_clone = mkv_bytes.clone();
+    let hits_clone = upstream_hits.clone();
+    let upstream_app = Router::new().route(
+        "/ep.mkv",
+        get(move |headers: HeaderMap| {
+            let bytes = bytes_clone.clone();
+            let hits = hits_clone.clone();
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                let total = bytes.len();
+                let range = headers.get("range").and_then(|v| v.to_str().ok()).unwrap_or("");
+                let (s, e) = range
+                    .strip_prefix("bytes=")
+                    .and_then(|r| r.split_once('-'))
+                    .and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?)))
+                    .unwrap_or((0, total - 1));
+                let e = e.min(total - 1);
+                let slice = bytes[s..=e].to_vec();
+                (
+                    axum::http::StatusCode::PARTIAL_CONTENT,
+                    [
+                        (axum::http::header::CONTENT_RANGE, format!("bytes {s}-{e}/{total}")),
+                        (axum::http::header::ETAG, "\"v1\"".to_string()),
+                    ],
+                    slice,
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let u_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mkv_url = format!("http://{}/ep.mkv", u_listener.local_addr().unwrap());
+    let u_srv = tokio::spawn(async move {
+        let _ = axum::serve(u_listener, upstream_app).await;
+    });
+
+    // Probe Cues via Prober and create a Watch session on a real Brain router.
+    let prober = crate::preflight::Prober::for_local_testing();
+    let cue_read = prober.read_cue_index(&mkv_url, &[], Duration::from_secs(5)).await.unwrap();
+    let cue_index = Arc::new(cue_read.index);
+    assert_eq!(cue_index.tracks.len(), 1);
+    assert!(cue_index.tracks[0].addressable);
+
+    let data = std::env::temp_dir().join(format!("velvet-embedded-sub-test-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&data).unwrap();
+    let cfg = crate::config::BrainConfig {
+        bind_addr: "127.0.0.1:0".into(),
+        data_dir: data.clone(),
+        plugins_dir: data.join("plugins"),
+        secrets_path: data.join("secrets.toml"),
+        ..Default::default()
+    };
+    let state = Arc::new(crate::BrainState::new(cfg, velvet_plugins::SecretConfig::default()).await.unwrap());
+    state.watch.set_allow_private(true);
+
+    let mut source = SourceRecord::new(
+        "src-emb".into(),
+        mkv_url,
+        Vec::new(),
+        Some("ep.mkv".into()),
+        Some(mkv_bytes.len() as u64),
+        None,
+        None,
+        (Some("anime:1".into()), Some(1), Some(1)),
+    );
+    source.audio_tracks = vec![velvet_proto::WatchAudioTrack {
+        index: 0,
+        label: "Japanese".into(),
+        lang: Some("ja".into()),
+        codec: Some("aac".into()),
+        channels: Some(2),
+        is_default: true,
+    }];
+    source.audio_index = Some(0);
+    let session = state
+        .watch
+        .create_session(NewSession {
+            source,
+            plan: LanePlan {
+                lane: Lane::Remux {
+                    playlist: PlaylistKind::Vod,
+                    video: lanes::VideoCopy { tag_hvc1: false, strip_dv: false },
+                    audio: AudioPlan::Copy,
+                },
+                truth: "Same print".into(),
+                print: "1080p".into(),
+                mime: Some("video/mp4; codecs=\"avc1.640028,mp4a.40.2\"".into()),
+            },
+            keyframes_ms: Some(vec![0, 60_000, 120_000]),
+            cue_index: Some(cue_index),
+            start_secs: 0.0,
+            meta: SessionMeta {
+                title: "Episode 1".into(),
+                media_id: "anime:1".into(),
+                duration_secs: Some(150.0),
+                preferred_subtitle_lang: Some("en".into()),
+                ..Default::default()
+            },
+            owner_principal: "lan:127.0.0.1".into(),
+            playback_id: "pb-emb".into(),
+            audio_channels: Some(2),
+            debrid_lease: None,
+        })
+        .unwrap();
+
+    // First wire reply already carries embedded subtitle + auto_subtitle before OpenSubtitles.
+    let wire = session.wire();
+    assert_eq!(wire.subtitles.len(), 1);
+    assert_eq!(wire.auto_subtitle, Some(0));
+    assert!(wire.subtitles[0].progressive);
+    assert_eq!(wire.subtitles[0].origin, Some(velvet_proto::SubtitleOrigin::Embedded));
+
+    let app = Router::new()
+        .merge(routes::control_routes())
+        .merge(routes::media_routes())
+        .with_state(state.clone());
+    let b_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let b_base = format!("http://{}", b_listener.local_addr().unwrap());
+    let b_srv = tokio::spawn(async move {
+        let _ = axum::serve(b_listener, app).await;
+    });
+
+    let client = reqwest::Client::new();
+    let hits_before = upstream_hits.load(Ordering::Relaxed);
+
+    // Window 0 (?from=0) returns cleaned title-time WebVTT with NOTE velvet header.
+    let vtt0 = client
+        .get(format!("{b_base}{}&from=0", wire.subtitles[0].vtt_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(vtt0.starts_with("WEBVTT\nNOTE velvet from=0.000 until=120.000 complete=0\n\n"), "{vtt0}");
+    assert!(vtt0.contains("00:00:05.000 --> 00:00:07.000\n<i>First window line</i>\n"), "{vtt0}");
+    assert!(!vtt0.contains("Second window sign"), "later window not leaked into 0..120s: {vtt0}");
+    let hits_after_first = upstream_hits.load(Ordering::Relaxed);
+    assert!(hits_after_first > hits_before);
+
+    // Repeat fetch of window 0 hits the single-flight window cache (0 extra upstream requests).
+    let _ = client
+        .get(format!("{b_base}{}&from=0", wire.subtitles[0].vtt_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(upstream_hits.load(Ordering::Relaxed), hits_after_first, "cached window avoids upstream hit");
+
+    // Window 2 (?from=120) returns the top sign with complete=0 (start_win > 0) and line:6%.
+    let vtt2 = client
+        .get(format!("{b_base}{}&from=120", wire.subtitles[0].vtt_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(vtt2.contains("00:02:10.000 --> 00:02:12.500 line:6%\nSecond window sign\n"), "{vtt2}");
+
+    // Native HLS segmented playlist (.m3u8) lists 60s segments; unknown track id returns 404.
+    let m3u8 = client
+        .get(format!("{b_base}{}", wire.subtitles[0].playlist_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(m3u8.contains("&seg=0") && m3u8.contains("&seg=2"), "{m3u8}");
+    let hls_seg0 = client
+        .get(format!("{b_base}{}&seg=0", wire.subtitles[0].vtt_url))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(hls_seg0.contains("X-TIMESTAMP-MAP=MPEGTS:0,LOCAL:00:00:00.000"), "{hls_seg0}");
+    let bad_m3u8 = client
+        .get(format!("{b_base}/api/v1/watch/{}/subs/99.m3u8{}", session.sid, session.media_query()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_m3u8.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Subtitle fetches never renew media bytes_served or start ffmpeg.
+    assert_eq!(session.bytes_served(), 0);
+    assert_eq!(state.watch.running_children().await, 0);
+
+    b_srv.abort();
+    u_srv.abort();
+    state.watch.shutdown().await;
+    let _ = std::fs::remove_dir_all(&data);
 }

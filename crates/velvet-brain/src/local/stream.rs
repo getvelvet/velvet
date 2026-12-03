@@ -70,6 +70,72 @@ impl LocalSource {
         .flatten()
     }
 
+    pub async fn read_range(self: &Arc<Self>, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let source = self.clone();
+        tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let file = source
+                .open()
+                .map_err(|s| anyhow!("local source unavailable ({s})"))?;
+            let total = source.file.revision.size_bytes.max(0) as u64;
+            if offset >= total || len == 0 {
+                return Ok(Vec::new());
+            }
+            let to_read = (len as u64).min(total - offset) as usize;
+            let bytes = probe::read_at(&file, offset, to_read)?;
+            if file.metadata().map(|m| fs_safe::revision(&m)).ok() != Some(source.file.revision) {
+                return Err(anyhow!("local file changed during read"));
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(|e| anyhow!("local range task failed: {e}"))?
+    }
+
+    /// Read a local MKV's `Cues` index (bounded by the same caps as remote preflight).
+    pub async fn read_cue_index(self: &Arc<Self>) -> Option<crate::preflight::cues::CueIndex> {
+        let source = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let file = source.open().ok()?;
+            let total = source.file.revision.size_bytes.max(0) as u64;
+            let mut sparse = crate::preflight::model::SparseBytes::new(Some(total));
+            let head_len = (64 * 1024u64).min(total) as usize;
+            let head = probe::read_at(&file, 0, head_len).ok()?;
+            sparse.insert(0, head);
+            if sniff(sparse.available_from(0)) != crate::preflight::model::Container::Mkv {
+                return None;
+            }
+            let mut windows = 1usize;
+            for _ in 0..16 {
+                let needs = match crate::preflight::cues::read_cues(&sparse) {
+                    crate::preflight::cues::CueStep::Done(index) => {
+                        return (file.metadata().map(|m| fs_safe::revision(&m)).ok()
+                            == Some(source.file.revision))
+                        .then_some(index);
+                    }
+                    crate::preflight::cues::CueStep::Fail(_) => return None,
+                    crate::preflight::cues::CueStep::Need { offset, len } => vec![(offset, len)],
+                    crate::preflight::cues::CueStep::NeedMany(needs) => needs,
+                };
+                for (offset, len) in needs {
+                    if offset >= total || windows >= 32 {
+                        return None;
+                    }
+                    let capped = len.min(4 * 1024 * 1024).min(total - offset) as usize;
+                    if capped == 0 {
+                        continue;
+                    }
+                    let bytes = probe::read_at(&file, offset, capped).ok()?;
+                    sparse.insert(offset, bytes);
+                    windows += 1;
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
     fn read_subtitle(&self, sidecar: &LocalSidecar) -> Result<(String, Vec<u8>), StatusCode> {
         self.open()?;
         let root = fs_safe::verify_root(&self.cfg, self.root, self.sentinel_stamp.as_deref())

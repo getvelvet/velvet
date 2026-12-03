@@ -36,7 +36,7 @@ pub mod supervisor;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -45,8 +45,13 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use tokio::sync::Semaphore;
-use velvet_proto::{Audience, WatchAudioTrack, WatchSession, WatchSubtitle};
+use velvet_proto::{Audience, SubtitleOrigin, SubtitleRole, WatchAudioTrack, WatchSession, WatchSubtitle};
 
+use crate::preflight::cues::CueIndex;
+use crate::preflight::mkv::subblocks::{
+    DEFAULT_WINDOW_BYTE_BUDGET, ExtractedSubEvent, HttpRangeSource, LocalRangeSource, RangeSource,
+    extract_window,
+};
 use crate::preflight::model::Container;
 
 use lanes::{AudioPlan, Lane, LanePlan, PlaylistKind};
@@ -330,12 +335,410 @@ impl Drop for DebridLease {
     }
 }
 
+/// Duration of one cached embedded subtitle window (60 s).
+pub(crate) const SUB_WINDOW_SECS: u64 = 60;
+pub(crate) const SUB_WINDOW_MS: u64 = SUB_WINDOW_SECS * 1_000;
+/// Concurrent HTTP range permits reserved exclusively for embedded subtitle extraction.
+const MAX_SUB_RANGE_PERMITS: usize = 4;
+/// Maximum cached 60 s subtitle windows across sessions.
+const MAX_CACHED_SUB_WINDOWS: usize = 128;
+
+#[derive(Debug, Clone)]
+pub(crate) enum SessionSubKind {
+    Embedded {
+        /// Index into `Session.cue_index.tracks`.
+        track_slot: usize,
+        is_default: bool,
+    },
+    External(Box<velvet_proto::ExternalSubtitle>),
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct SessionSubEntry {
+    pub(crate) id: u32,
+    pub(crate) label: String,
+    pub(crate) lang: Option<String>,
+    pub(crate) forced: bool,
+    pub(crate) origin: SubtitleOrigin,
+    pub(crate) role: SubtitleRole,
+    pub(crate) detail: Option<String>,
+    pub(crate) progressive: bool,
+    pub(crate) hash_match: bool,
+    pub(crate) kind: SessionSubKind,
+}
+
+impl SessionSubEntry {
+    pub(crate) fn is_default(&self) -> bool {
+        matches!(self.kind, SessionSubKind::Embedded { is_default: true, .. })
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct SessionSubs {
+    pub(crate) entries: Vec<SessionSubEntry>,
+    pub(crate) externals_loaded: bool,
+    /// `(audio_index, picked_sub_id)` so auto-select upgrades `None -> Some(id)` without
+    /// yanking an already-chosen subtitle mid-play, while recomputing cleanly on audio switch.
+    pub(crate) last_auto: Option<(Option<usize>, Option<u32>)>,
+}
+
+impl SessionSubs {
+    pub(crate) fn next_id(&self) -> u32 {
+        self.entries.len() as u32
+    }
+
+    pub(crate) fn by_id(&self, id: u32) -> Option<&SessionSubEntry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+}
+
+pub(crate) fn language_display_name(code: Option<&str>) -> String {
+    match code.and_then(crate::subtitles::normalize_lang_code).as_deref() {
+        Some("en") => "English".into(),
+        Some("ja") => "Japanese".into(),
+        Some("es") => "Spanish".into(),
+        Some("fr") => "French".into(),
+        Some("de") => "German".into(),
+        Some("it") => "Italian".into(),
+        Some("pt") => "Portuguese".into(),
+        Some("ko") => "Korean".into(),
+        Some("zh") => "Chinese".into(),
+        Some("ru") => "Russian".into(),
+        Some("ar") => "Arabic".into(),
+        Some("hi") => "Hindi".into(),
+        Some("nl") => "Dutch".into(),
+        Some("pl") => "Polish".into(),
+        Some("sv") => "Swedish".into(),
+        Some("tr") => "Turkish".into(),
+        Some("vi") => "Vietnamese".into(),
+        Some("th") => "Thai".into(),
+        Some("id") => "Indonesian".into(),
+        Some(other) => other.to_ascii_uppercase(),
+        None => "Subtitles".into(),
+    }
+}
+
+fn title_names_signs(title: Option<&str>) -> bool {
+    let Some(t) = title else {
+        return false;
+    };
+    let lower = t.to_ascii_lowercase();
+    (lower.contains("sign") || lower.contains("song"))
+        && !lower.contains("full")
+        && !lower.contains("dialogue")
+        && !lower.contains("dialog")
+}
+
+/// Seed session-stable embedded subtitle entries (`0..k`) synchronously from a probed MKV `CueIndex`.
+pub(crate) fn seed_embedded_subtitles(cue_index: Option<&CueIndex>) -> SessionSubs {
+    let Some(index) = cue_index else {
+        return SessionSubs::default();
+    };
+    let mut subs = SessionSubs::default();
+    for (track_slot, track) in index.tracks.iter().enumerate() {
+        if !track.addressable {
+            continue;
+        }
+        let norm_lang = track
+            .sub
+            .lang
+            .as_deref()
+            .and_then(crate::subtitles::normalize_lang_code);
+        let role = if track.sub.is_sdh {
+            SubtitleRole::Sdh
+        } else if track.sub.is_forced {
+            if title_names_signs(track.sub.title.as_deref()) {
+                SubtitleRole::Signs
+            } else {
+                SubtitleRole::Forced
+            }
+        } else {
+            SubtitleRole::Full
+        };
+        let lang_name = language_display_name(norm_lang.as_deref());
+        let label = match role {
+            SubtitleRole::Signs => format!("{lang_name} · Signs & Songs"),
+            SubtitleRole::Forced => format!("{lang_name} · Forced"),
+            SubtitleRole::Sdh => format!("{lang_name} · SDH"),
+            _ => lang_name.clone(),
+        };
+        let detail = track
+            .sub
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case(&label) && !t.eq_ignore_ascii_case(&lang_name))
+            .map(str::to_owned);
+        let id = subs.next_id();
+        subs.entries.push(SessionSubEntry {
+            id,
+            label,
+            lang: norm_lang,
+            forced: matches!(role, SubtitleRole::Signs | SubtitleRole::Forced),
+            origin: SubtitleOrigin::Embedded,
+            role,
+            detail,
+            progressive: true,
+            hash_match: false,
+            kind: SessionSubKind::Embedded {
+                track_slot,
+                is_default: track.sub.is_default,
+            },
+        });
+    }
+    subs
+}
+
+/// Convert an external/local subtitle into a session-stable entry with assigned `id`.
+pub(crate) fn make_external_sub_entry(id: u32, sub: velvet_proto::ExternalSubtitle, is_local: bool) -> SessionSubEntry {
+    let norm_lang = crate::subtitles::normalize_lang_code(&sub.language);
+    let role = if sub.hearing_impaired {
+        SubtitleRole::Sdh
+    } else if sub.forced {
+        SubtitleRole::Forced
+    } else {
+        SubtitleRole::Full
+    };
+    let origin = if is_local {
+        SubtitleOrigin::Local
+    } else {
+        SubtitleOrigin::Online
+    };
+    let detail = if is_local {
+        Some("Local sidecar".into())
+    } else if sub.hash_match {
+        Some("OpenSubtitles · Matched to this print".into())
+    } else if !sub.provider.trim().is_empty() && !sub.provider.eq_ignore_ascii_case("fixture") {
+        Some(sub.provider.clone())
+    } else {
+        None
+    };
+    let label = if !sub.label.trim().is_empty() {
+        sub.label.clone()
+    } else {
+        language_display_name(norm_lang.as_deref())
+    };
+    SessionSubEntry {
+        id,
+        label,
+        lang: norm_lang,
+        forced: sub.forced,
+        origin,
+        role,
+        detail,
+        progressive: false,
+        hash_match: sub.hash_match,
+        kind: SessionSubKind::External(Box::new(sub)),
+    }
+}
+
+/// Sort entries for display (capped at 24, preserving embedded tracks first) without changing
+/// any entry's permanent `id`.
+pub(crate) fn display_ordered_subtitles(
+    entries: &[SessionSubEntry],
+    preferred: Option<&str>,
+    sid: &str,
+    q: &str,
+) -> Vec<WatchSubtitle> {
+    let pref = preferred
+        .and_then(crate::subtitles::normalize_lang_code)
+        .unwrap_or_else(|| "en".to_string());
+    let mut ranked: Vec<&SessionSubEntry> = entries.iter().collect();
+    ranked.sort_by_key(|e| {
+        let is_pref = e.lang.as_deref() == Some(pref.as_str());
+        let is_en = e.lang.as_deref() == Some("en");
+        let is_embedded = e.origin == SubtitleOrigin::Embedded;
+        let is_external_forced = !is_embedded && e.forced;
+        let lang_tier = if is_pref && !is_external_forced {
+            0u8
+        } else if is_en && !is_external_forced {
+            1
+        } else if e.lang.is_none() && is_embedded {
+            2
+        } else {
+            3
+        };
+        let origin_role_tier = match (e.origin, e.role, e.hash_match) {
+            (SubtitleOrigin::Embedded, SubtitleRole::Full, _) => 0u8,
+            (SubtitleOrigin::Embedded, SubtitleRole::Signs, _) => 1,
+            (SubtitleOrigin::Embedded, SubtitleRole::Forced, _) => 2,
+            (SubtitleOrigin::Embedded, SubtitleRole::Sdh, _) => 3,
+            (SubtitleOrigin::Local, SubtitleRole::Full, _) => 4,
+            (SubtitleOrigin::Online, SubtitleRole::Full, true) => 5,
+            (SubtitleOrigin::Online, SubtitleRole::Full, false) => 6,
+            (_, SubtitleRole::Sdh, _) => 7,
+            (_, SubtitleRole::Signs | SubtitleRole::Forced, _) => 8,
+            _ => 9,
+        };
+        (lang_tier, origin_role_tier, !e.is_default(), e.id)
+    });
+    // Guarantee all embedded tracks survive the 24-track cap even if providers return many tracks.
+    let mut chosen: Vec<&SessionSubEntry> = Vec::with_capacity(ranked.len().min(24));
+    let embedded_count = ranked.iter().filter(|e| e.origin == SubtitleOrigin::Embedded).count();
+    let mut non_embedded_budget = 24usize.saturating_sub(embedded_count.min(24));
+    for e in ranked {
+        if chosen.len() >= 24 {
+            break;
+        }
+        if e.origin == SubtitleOrigin::Embedded {
+            chosen.push(e);
+        } else if non_embedded_budget > 0 {
+            non_embedded_budget -= 1;
+            chosen.push(e);
+        }
+    }
+    chosen
+        .into_iter()
+        .map(|e| WatchSubtitle {
+            id: e.id,
+            label: e.label.clone(),
+            lang: e.lang.clone(),
+            vtt_url: format!("/api/v1/watch/{sid}/subs/{}.vtt{q}", e.id),
+            playlist_url: format!("/api/v1/watch/{sid}/subs/{}.m3u8{q}", e.id),
+            forced: e.forced,
+            origin: Some(e.origin),
+            role: Some(e.role),
+            detail: e.detail.clone(),
+            progressive: e.progressive,
+        })
+        .collect()
+}
+
+/// Pure Brain auto-subtitle decision.
+///
+/// * Foreign audio (e.g. Japanese anime): embedded full (default first) -> sole untagged
+///   embedded full -> embedded SDH -> online hash-matched -> online -> forced last resort.
+/// * Audio already in the viewer's language (e.g. GJM English dub, Dune English): embedded
+///   signs/forced in that language, else `None` (Off).
+pub(crate) fn compute_auto_subtitle(
+    entries: &[SessionSubEntry],
+    audio_tracks: &[WatchAudioTrack],
+    audio_index: Option<usize>,
+    preferred_subtitle_lang: Option<&str>,
+) -> Option<u32> {
+    if entries.is_empty() {
+        return None;
+    }
+    let pref = preferred_subtitle_lang
+        .and_then(crate::subtitles::normalize_lang_code)
+        .unwrap_or_else(|| "en".to_string());
+    let active_audio = audio_index
+        .and_then(|idx| audio_tracks.iter().find(|t| t.index == idx))
+        .or_else(|| audio_tracks.iter().find(|t| t.is_default))
+        .or_else(|| audio_tracks.first());
+    let audio_lang = active_audio
+        .and_then(|t| t.lang.as_deref())
+        .and_then(crate::subtitles::normalize_lang_code);
+
+    let audio_is_preferred = audio_lang.as_deref() == Some(pref.as_str());
+    let audio_is_known_foreign = audio_lang.as_deref().is_some_and(|l| l != pref.as_str());
+
+    if audio_is_preferred {
+        // Audio matches viewer language: turn on embedded Signs & Songs / Forced only.
+        return entries
+            .iter()
+            .filter(|e| {
+                e.origin == SubtitleOrigin::Embedded
+                    && matches!(e.role, SubtitleRole::Signs | SubtitleRole::Forced)
+                    && e.lang.as_deref() == Some(pref.as_str())
+            })
+            .min_by_key(|e| (!e.is_default(), e.role != SubtitleRole::Signs, e.id))
+            .map(|e| e.id);
+    }
+
+    let has_default_embedded_full = entries
+        .iter()
+        .any(|e| e.origin == SubtitleOrigin::Embedded && e.role == SubtitleRole::Full && e.is_default());
+    let wants_foreign_subs = audio_is_known_foreign
+        || (audio_lang.is_none() && (preferred_subtitle_lang.is_some() || has_default_embedded_full));
+    if !wants_foreign_subs {
+        return None;
+    }
+
+    // 1. Embedded Full in preferred language (default flag first).
+    if let Some(e) = entries
+        .iter()
+        .filter(|e| {
+            e.origin == SubtitleOrigin::Embedded
+                && e.role == SubtitleRole::Full
+                && e.lang.as_deref() == Some(pref.as_str())
+        })
+        .min_by_key(|e| (!e.is_default(), e.id))
+    {
+        return Some(e.id);
+    }
+
+    // 2. Sole untagged embedded Full text track.
+    let untagged_full: Vec<&SessionSubEntry> = entries
+        .iter()
+        .filter(|e| {
+            e.origin == SubtitleOrigin::Embedded
+                && e.role == SubtitleRole::Full
+                && e.lang.is_none()
+        })
+        .collect();
+    if untagged_full.len() == 1 {
+        return Some(untagged_full[0].id);
+    }
+
+    // 3. Embedded SDH in preferred language.
+    if let Some(e) = entries
+        .iter()
+        .filter(|e| {
+            e.origin == SubtitleOrigin::Embedded
+                && e.role == SubtitleRole::Sdh
+                && e.lang.as_deref() == Some(pref.as_str())
+        })
+        .min_by_key(|e| (!e.is_default(), e.id))
+    {
+        return Some(e.id);
+    }
+
+    // 4. Online/local full (hash-matched first) in preferred language.
+    if let Some(e) = entries
+        .iter()
+        .filter(|e| {
+            e.origin != SubtitleOrigin::Embedded
+                && e.role == SubtitleRole::Full
+                && e.lang.as_deref() == Some(pref.as_str())
+        })
+        .min_by_key(|e| (!e.hash_match, e.id))
+    {
+        return Some(e.id);
+    }
+
+    // 5. Online/local SDH in preferred language.
+    if let Some(e) = entries
+        .iter()
+        .filter(|e| {
+            e.origin != SubtitleOrigin::Embedded
+                && e.role == SubtitleRole::Sdh
+                && e.lang.as_deref() == Some(pref.as_str())
+        })
+        .min_by_key(|e| (!e.hash_match, e.id))
+    {
+        return Some(e.id);
+    }
+
+    // 6. Forced/Signs in preferred language as a last resort.
+    entries
+        .iter()
+        .filter(|e| {
+            matches!(e.role, SubtitleRole::Signs | SubtitleRole::Forced)
+                && e.lang.as_deref() == Some(pref.as_str())
+        })
+        .min_by_key(|e| (e.origin != SubtitleOrigin::Embedded, !e.is_default(), e.id))
+        .map(|e| e.id)
+}
+
 pub struct Session {
     pub sid: String,
     cap: String,
     loop_token: String,
     tickets: Mutex<HashMap<String, Instant>>,
     pub source: SourceRecord,
+    /// Matroska `Cues` index (with subtitle track metadata & block byte offsets), when probed.
+    pub(crate) cue_index: Option<Arc<CueIndex>>,
     plan: Mutex<PlaybackPlan>,
     pub playback_id: String,
     pub meta: SessionMeta,
@@ -350,8 +753,8 @@ pub struct Session {
     last_seen: Mutex<Instant>,
     /// The event playlist's media time zero (seconds into the title).
     offset_secs: Mutex<f64>,
-    pub(crate) subtitles: Mutex<Option<Vec<velvet_proto::ExternalSubtitle>>>,
-    /// Serializes the one-shot subtitle lookup without blocking wire reads or `/audio`.
+    pub(crate) subtitles: Mutex<SessionSubs>,
+    /// Serializes the one-shot external subtitle lookup without blocking wire reads or `/audio`.
     pub(crate) subtitles_gate: tokio::sync::Mutex<()>,
     /// Set only once the first claim took the lease.
     pub claimed: AtomicBool,
@@ -548,6 +951,7 @@ impl Session {
     fn wire_with_revision(&self) -> (WatchSession, u32) {
         let playback = self.plan.lock().unwrap();
         let plan = &playback.lane;
+        let audio_index = playback.audio_index;
         let revision = self.revision();
         let q = self.media_query_for(revision);
         let base = format!("/api/v1/watch/{}", self.sid);
@@ -564,6 +968,33 @@ impl Session {
             _ => (None, None),
         };
         let night = matches!(plan.lane, Lane::Remux { audio: AudioPlan::Aac { night: true }, .. });
+        let (subtitles, auto_subtitle) = {
+            let mut subs = self.subtitles.lock().unwrap();
+            let list = display_ordered_subtitles(
+                &subs.entries,
+                self.meta.preferred_subtitle_lang.as_deref(),
+                &self.sid,
+                &q,
+            );
+            let auto = match subs.last_auto {
+                Some((prev_audio, Some(prev_id)))
+                    if prev_audio == audio_index && subs.by_id(prev_id).is_some() =>
+                {
+                    Some(prev_id)
+                }
+                _ => {
+                    let pick = compute_auto_subtitle(
+                        &subs.entries,
+                        &self.source.audio_tracks,
+                        audio_index,
+                        self.meta.preferred_subtitle_lang.as_deref(),
+                    );
+                    subs.last_auto = Some((audio_index, pick));
+                    pick
+                }
+            };
+            (list, auto)
+        };
         let watch = WatchSession {
             sid: self.sid.clone(),
             playback_id: self.playback_id.clone(),
@@ -577,9 +1008,10 @@ impl Session {
             subtitle: self.meta.subtitle.clone(),
             artwork: self.meta.artwork.clone(),
             truth: plan.truth.clone(),
-            subtitles: Vec::<WatchSubtitle>::new(),
+            subtitles,
+            auto_subtitle,
             audio_tracks: self.source.audio_tracks.clone(),
-            audio_index: playback.audio_index,
+            audio_index,
             preferred_subtitle_lang: self.meta.preferred_subtitle_lang.clone(),
             night_mix_available: matches!(plan.lane, Lane::Remux { audio, .. } if audio != AudioPlan::None),
             night_mix: night,
@@ -604,6 +1036,7 @@ pub struct NewSession {
     pub source: SourceRecord,
     pub plan: LanePlan,
     pub keyframes_ms: Option<Vec<i64>>,
+    pub cue_index: Option<Arc<CueIndex>>,
     pub start_secs: f64,
     pub meta: SessionMeta,
     pub owner_principal: String,
@@ -631,6 +1064,37 @@ pub struct ProbedSource {
     pub facts: lanes::SourceFacts,
     /// Video keyframe starts from Matroska `Cues` (the VOD grid).
     pub keyframes_ms: Option<Vec<i64>>,
+    /// Full Matroska `Cues` index (tracks + byte addresses) for windowed embedded subtitles.
+    pub cue_index: Option<Arc<CueIndex>>,
+}
+
+type SubWindowKey = (String, u32, u32);
+type SubWindowCell = Arc<tokio::sync::OnceCell<Arc<Vec<ExtractedSubEvent>>>>;
+type ClusterHdrMap = Arc<Mutex<HashMap<u64, u64>>>;
+
+#[derive(Default)]
+struct SubWindowCache {
+    cells: HashMap<SubWindowKey, SubWindowCell>,
+    order: VecDeque<SubWindowKey>,
+}
+
+impl SubWindowCache {
+    fn get_or_insert(&mut self, key: SubWindowKey) -> SubWindowCell {
+        if let Some(cell) = self.cells.get(&key) {
+            return cell.clone();
+        }
+        while self.cells.len() >= MAX_CACHED_SUB_WINDOWS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.cells.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        let cell = Arc::new(tokio::sync::OnceCell::new());
+        self.cells.insert(key.clone(), cell.clone());
+        self.order.push_back(key);
+        cell
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -727,6 +1191,10 @@ pub struct WatchService {
     next_start_key_id: AtomicU64,
     ffmpeg: tokio::sync::OnceCell<Option<FfmpegInfo>>,
     permits: Arc<Semaphore>,
+    /// Dedicated range-fetch semaphore for embedded MKV subtitles (isolated from preflight & ffmpeg).
+    sub_range_permits: Arc<Semaphore>,
+    sub_window_cache: Mutex<SubWindowCache>,
+    cluster_hdr_cache: Mutex<HashMap<String, ClusterHdrMap>>,
     upstream: proxy::Upstream,
     allow_private: AtomicBool,
     loopback: tokio::sync::OnceCell<SocketAddr>,
@@ -752,11 +1220,108 @@ impl WatchService {
             next_start_key_id: AtomicU64::new(1),
             ffmpeg: tokio::sync::OnceCell::new(),
             permits: Arc::new(Semaphore::new(supervisor::MAX_FFMPEG)),
+            sub_range_permits: Arc::new(Semaphore::new(MAX_SUB_RANGE_PERMITS)),
+            sub_window_cache: Mutex::new(SubWindowCache::default()),
+            cluster_hdr_cache: Mutex::new(HashMap::new()),
             upstream: proxy::Upstream::new().context("failed to build the watch relay client")?,
             allow_private: AtomicBool::new(false),
             loopback: tokio::sync::OnceCell::new(),
             reaper: Mutex::new(None),
         })
+    }
+
+    fn cluster_hdr_cache_for(&self, source_id: &str) -> ClusterHdrMap {
+        let mut map = self.cluster_hdr_cache.lock().unwrap();
+        if map.len() >= 64 && !map.contains_key(source_id) {
+            map.clear();
+        }
+        map.entry(source_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(HashMap::new())))
+            .clone()
+    }
+
+    /// Extract (or return cached) 60 s window `window_idx` of an embedded MKV subtitle track.
+    /// Single-flight per `(source_id, track_idx, window_idx)` so concurrent requests share one fetch.
+    pub(crate) async fn extract_embedded_window(
+        &self,
+        session: &Session,
+        track_slot: usize,
+        window_idx: u32,
+    ) -> Result<Arc<Vec<ExtractedSubEvent>>> {
+        let Some(index) = session.cue_index.as_ref() else {
+            anyhow::bail!("session has no MKV Cues index");
+        };
+        let Some(track) = index.tracks.get(track_slot) else {
+            anyhow::bail!("embedded subtitle track slot out of range");
+        };
+        let key = (session.source.source_id.clone(), track.sub.track_idx, window_idx);
+        let cell = self.sub_window_cache.lock().unwrap().get_or_insert(key);
+        let events = cell
+            .get_or_try_init(|| async {
+                let from_ms = (u64::from(window_idx) * SUB_WINDOW_MS) as i64;
+                let to_ms = ((u64::from(window_idx) + 1) * SUB_WINDOW_MS) as i64;
+                let hdr_cache = self.cluster_hdr_cache_for(&session.source.source_id);
+                let extracted = if let Some(local) = session.source.local() {
+                    let src = LocalRangeSource::new(local.clone());
+                    extract_window(
+                        &src as &dyn RangeSource,
+                        index,
+                        track,
+                        from_ms,
+                        to_ms,
+                        &hdr_cache,
+                        DEFAULT_WINDOW_BYTE_BUDGET,
+                    )
+                    .await?
+                } else {
+                    let src = HttpRangeSource::new(
+                        self.client().clone(),
+                        session.source.url().to_owned(),
+                        session.source.headers().to_vec(),
+                        self.sub_range_permits.clone(),
+                        self.allows_private(),
+                        session.source.size_bytes,
+                    );
+                    extract_window(
+                        &src as &dyn RangeSource,
+                        index,
+                        track,
+                        from_ms,
+                        to_ms,
+                        &hdr_cache,
+                        DEFAULT_WINDOW_BYTE_BUDGET,
+                    )
+                    .await?
+                };
+                Ok::<Arc<Vec<ExtractedSubEvent>>, anyhow::Error>(Arc::new(extracted.events))
+            })
+            .await?;
+        Ok(events.clone())
+    }
+
+    /// Best-effort background pre-warm of the first 60 s window for the auto-selected embedded
+    /// subtitle track so initial cues are already cached when the browser attaches.
+    pub(crate) fn prewarm_auto_embedded_subtitle(self: &Arc<Self>, session: &Arc<Session>) {
+        let wire = session.wire();
+        let Some(auto_id) = wire.auto_subtitle else {
+            return;
+        };
+        let track_slot = {
+            let subs = session.subtitles.lock().unwrap();
+            match subs.by_id(auto_id).map(|e| &e.kind) {
+                Some(SessionSubKind::Embedded { track_slot, .. }) => Some(*track_slot),
+                _ => None,
+            }
+        };
+        let Some(track_slot) = track_slot else {
+            return;
+        };
+        let start_window = ((session.start_secs().max(0.0) as u64) / SUB_WINDOW_SECS) as u32;
+        let svc = self.clone();
+        let sess = session.clone();
+        tokio::spawn(async move {
+            let _ = svc.extract_embedded_window(&sess, track_slot, start_window).await;
+        });
     }
 
     pub fn set_allow_private(&self, allow: bool) {
@@ -1062,6 +1627,7 @@ impl WatchService {
         // An event playlist's zero is the start point from the outset, so subtitles fetched
         // before the first generation are already on its timeline.
         let offset = if matches!(plan.lane, Lane::Remux { playlist: PlaylistKind::Event, .. }) { start_secs } else { 0.0 };
+        let seeded_subs = seed_embedded_subtitles(new.cue_index.as_deref());
         let session = Arc::new(Session {
             sid: sid.clone(),
             cap: random_token(),
@@ -1073,6 +1639,7 @@ impl WatchService {
                 audio_channels: new.audio_channels,
             }),
             source: new.source,
+            cue_index: new.cue_index,
             playback_id: new.playback_id,
             meta: new.meta,
             owner_principal: new.owner_principal,
@@ -1083,7 +1650,7 @@ impl WatchService {
             last_media: Mutex::new(Instant::now()),
             last_seen: Mutex::new(Instant::now()),
             offset_secs: Mutex::new(offset),
-            subtitles: Mutex::new(None),
+            subtitles: Mutex::new(seeded_subs),
             subtitles_gate: tokio::sync::Mutex::new(()),
             claimed: AtomicBool::new(false),
             closed: AtomicBool::new(false),

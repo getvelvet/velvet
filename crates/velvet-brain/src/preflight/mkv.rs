@@ -13,6 +13,7 @@
 //! `Need` sizes are capped; arithmetic is checked.
 
 pub(crate) mod cues;
+pub(crate) mod subblocks;
 
 use super::codec::{self, Colour, DoviConfig, HdrEvidence, VideoConfig};
 use super::model::{
@@ -84,8 +85,22 @@ const ID_BLOCK_ADD_ID_EXTRA_DATA: u32 = 0x41ED;
 const ID_CONTENT_ENCODINGS: u32 = 0x6D80;
 const ID_CONTENT_ENCODING: u32 = 0x6240;
 const ID_CONTENT_ENCODING_SCOPE: u32 = 0x5032;
+const ID_CONTENT_ENCODING_TYPE: u32 = 0x5033;
 const ID_CONTENT_COMPRESSION: u32 = 0x5034;
+const ID_CONTENT_COMP_ALGO: u32 = 0x4254;
+const ID_CONTENT_COMP_SETTINGS: u32 = 0x4255;
 const ID_CONTENT_ENCRYPTION: u32 = 0x5035;
+
+/// Frame-level `ContentEncoding` (scope bit 1) on a Matroska track.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum TrackEncoding {
+    #[default]
+    None,
+    Zlib,
+    HeaderStrip(Vec<u8>),
+    /// Encrypted, multi-layer, or an unknown compression algorithm.
+    Unsupported,
+}
 const ID_CHAPTERS: u32 = 0x1043_A770;
 const ID_EDITION_ENTRY: u32 = 0x45B9;
 const ID_EDITION_FLAG_ORDERED: u32 = 0x45DD;
@@ -736,6 +751,8 @@ struct TrackRec<'a> {
     private: Option<&'a [u8]>,
     /// `ContentEncoding` (compression/encryption) applies to `CodecPrivate`.
     private_encoded: bool,
+    /// Frame-level `ContentEncoding` (zlib, header stripping, or unsupported/encrypted).
+    encoding: TrackEncoding,
     width: Option<u32>,
     height: Option<u32>,
     stereo_mode: u64,
@@ -764,6 +781,7 @@ impl Default for TrackRec<'_> {
             codec_id: b"",
             private: None,
             private_encoded: false,
+            encoding: TrackEncoding::None,
             width: None,
             height: None,
             stereo_mode: 0,
@@ -835,7 +853,10 @@ fn parse_track_entry(data: &[u8]) -> TrackRec<'_> {
             ID_LANGUAGE_IETF => t.language_ietf = text(c.data),
             ID_CODEC_ID => t.codec_id = trim_nul(c.data),
             ID_CODEC_PRIVATE => t.private = Some(c.data),
-            ID_CONTENT_ENCODINGS => t.private_encoded |= private_is_encoded(c.data),
+            ID_CONTENT_ENCODINGS => {
+                t.private_encoded |= private_is_encoded(c.data);
+                t.encoding = merge_track_encoding(std::mem::take(&mut t.encoding), parse_frame_encoding(c.data));
+            }
             ID_VIDEO => parse_video(c.data, &mut t),
             ID_AUDIO => {
                 if let Some(ch) = leaves(c.data).find(|a| a.id == ID_CHANNELS) {
@@ -944,6 +965,65 @@ fn private_is_encoded(data: &[u8]) -> bool {
             }
             transforms && scope & 2 != 0
         })
+}
+
+fn merge_track_encoding(prev: TrackEncoding, next: TrackEncoding) -> TrackEncoding {
+    match (prev, next) {
+        (TrackEncoding::None, other) | (other, TrackEncoding::None) => other,
+        _ => TrackEncoding::Unsupported,
+    }
+}
+
+fn parse_frame_encoding(data: &[u8]) -> TrackEncoding {
+    let mut found = TrackEncoding::None;
+    for encoding in leaves(data).filter(|c| c.id == ID_CONTENT_ENCODING) {
+        let mut scope = 1u64;
+        let mut enc_type = 0u64;
+        let mut has_encryption = false;
+        let mut comp_algo: Option<u64> = None;
+        let mut comp_settings: Option<&[u8]> = None;
+        for c in leaves(encoding.data) {
+            match c.id {
+                ID_CONTENT_ENCODING_SCOPE => scope = uint(c.data).unwrap_or(1),
+                ID_CONTENT_ENCODING_TYPE => enc_type = uint(c.data).unwrap_or(0),
+                ID_CONTENT_ENCRYPTION => has_encryption = true,
+                ID_CONTENT_COMPRESSION => {
+                    // Default algorithm in Matroska spec is 0 (zlib).
+                    let mut algo = 0u64;
+                    let mut settings: Option<&[u8]> = None;
+                    for cc in leaves(c.data) {
+                        match cc.id {
+                            ID_CONTENT_COMP_ALGO => algo = uint(cc.data).unwrap_or(0),
+                            ID_CONTENT_COMP_SETTINGS => settings = Some(cc.data),
+                            _ => {}
+                        }
+                    }
+                    comp_algo = Some(algo);
+                    comp_settings = settings;
+                }
+                _ => {}
+            }
+        }
+        if scope & 1 == 0 {
+            continue;
+        }
+        let layer = if has_encryption || enc_type != 0 {
+            TrackEncoding::Unsupported
+        } else {
+            match comp_algo {
+                None => TrackEncoding::None,
+                Some(0) => TrackEncoding::Zlib,
+                Some(3) => match comp_settings {
+                    Some(s) if s.len() <= 256 => TrackEncoding::HeaderStrip(s.to_vec()),
+                    None => TrackEncoding::HeaderStrip(Vec::new()),
+                    _ => TrackEncoding::Unsupported,
+                },
+                Some(_) => TrackEncoding::Unsupported,
+            }
+        };
+        found = merge_track_encoding(found, layer);
+    }
+    found
 }
 
 /// The first enabled video track, preferring a recognised codec, then `FlagDefault`.
