@@ -188,14 +188,92 @@
     if (label) label.click();
   }
 
+  // iOS Safari only triggers CSS :active reliably when an ancestor has a touch listener.
+  document.addEventListener("touchstart", () => {}, { passive: true });
+  // Keyboard navigation never waits on transition delays (Emil invariant).
+  document.addEventListener("keydown", (event) => {
+    const ds = document.documentElement?.dataset;
+    if (ds && !event.repeat && !event.ctrlKey && !event.metaKey && !event.altKey && ds.input !== "key") {
+      ds.input = "key";
+    }
+  }, true);
+  document.addEventListener("pointerdown", () => {
+    const ds = document.documentElement?.dataset;
+    if (ds?.input) delete ds.input;
+  }, true);
+
+  function swapText(el, text) {
+    if (!el || el.textContent === text) return;
+    el.textContent = text;
+    if (reducedMotion() || document.documentElement?.dataset?.input === "key" || typeof el.animate !== "function") return;
+    el.getAnimations?.().forEach((a) => a.cancel());
+    try {
+      el.animate([{ opacity: 0.4, filter: "blur(2px)" }, { opacity: 1, filter: "blur(0px)" }], {
+        duration: 200,
+        easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+      });
+    } catch { /* older engines without WAAPI filter support */ }
+  }
+
   let toastTimer = 0;
   let toastActionHandler = null;
+  let toastDeadline = 0;
+  let toastRemaining = 0;
+  let toastPaused = false;
+  let toastHovered = false;
+  let toastGen = 0;
+  let toastLayerSeq = 0;
+
+  function armToast(ms) {
+    clearTimeout(toastTimer);
+    toastTimer = 0;
+    toastRemaining = Math.max(0, ms);
+    if (document.visibilityState === "hidden") {
+      toastPaused = true;
+      return;
+    }
+    if (toastPaused) return;
+    toastDeadline = performance.now() + toastRemaining;
+    toastTimer = setTimeout(hideToast, toastRemaining);
+  }
+
+  function pauseToastTimer() {
+    if (toastPaused) return;
+    toastPaused = true;
+    if (toastTimer) {
+      clearTimeout(toastTimer);
+      toastTimer = 0;
+      toastRemaining = Math.max(400, toastDeadline - performance.now());
+    }
+  }
+
+  function resumeToastTimer() {
+    if (!toastPaused || document.visibilityState === "hidden") return;
+    toastPaused = false;
+    const node = $("toast");
+    if (node?.dataset.empty === "false" && toastRemaining > 0) armToast(toastRemaining);
+  }
+
   /** A short status line; `action` adds one button (Undo) for the toast's lifetime. */
   function toast(message, { action = "", onAction = null, ms = 2400 } = {}) {
     const node = $("toast");
     const text = $("toast-text") || node;
     const button = $("toast-action");
-    text.textContent = message;
+    const gen = ++toastGen;
+    const isOpen = Boolean(node.showPopover && node.matches?.(":popover-open"));
+    const needsPromote = isOpen && sheetSeq > toastLayerSeq;
+    node.getAnimations?.().forEach((a) => a.cancel());
+    node.style.removeProperty("transform");
+    node.style.removeProperty("opacity");
+    if (isOpen && !needsPromote) {
+      if (text.textContent === message && !reducedMotion() && typeof text.animate === "function") {
+        text.animate([{ opacity: 0.55 }, { opacity: 1 }], { duration: 180, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
+      } else {
+        swapText(text, message);
+      }
+    } else {
+      text.textContent = message;
+    }
     node.dataset.empty = "false";
     toastActionHandler = action && typeof onAction === "function" ? onAction : null;
     if (button) {
@@ -203,24 +281,115 @@
       button.hidden = !toastActionHandler;
     }
     // A popover sits in the top layer, so it stays visible above an open sheet.
+    // Re-promote if a modal opened after this toast; otherwise update cleanly in place.
     if (node.showPopover) {
-      if (node.matches(":popover-open")) node.hidePopover();
-      node.showPopover();
+      if (needsPromote) {
+        node.hidePopover?.();
+        node.showPopover();
+        toastLayerSeq = sheetSeq;
+      } else if (!isOpen) {
+        node.showPopover();
+        toastLayerSeq = sheetSeq;
+      }
     }
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(hideToast, ms);
+    const stillHovered = Boolean(toastHovered || (document.activeElement && node.contains?.(document.activeElement)));
+    toastPaused = stillHovered || document.visibilityState === "hidden";
+    if (gen === toastGen) armToast(ms);
   }
 
   function hideToast() {
     const node = $("toast");
+    toastGen++;
     clearTimeout(toastTimer);
+    toastTimer = 0;
+    toastRemaining = 0;
+    toastPaused = false;
+    toastHovered = false;
     toastActionHandler = null;
+    if (node.hidePopover) {
+      if (node.matches?.(":popover-open")) node.hidePopover();
+      node.dataset.empty = "true";
+      return;
+    }
     const button = $("toast-action");
     if (button) button.hidden = true;
-    if (node.hidePopover && node.matches(":popover-open")) node.hidePopover();
     node.dataset.empty = "true";
     ($("toast-text") || node).textContent = "";
   }
+
+  (() => {
+    const node = $("toast");
+    if (!node) return;
+    node.addEventListener("pointerenter", (e) => {
+      if (e.pointerType !== "mouse") return;
+      toastHovered = true;
+      pauseToastTimer();
+    });
+    node.addEventListener("pointerleave", (e) => {
+      if (e.pointerType !== "mouse") return;
+      toastHovered = false;
+      resumeToastTimer();
+    });
+    node.addEventListener("focusin", pauseToastTimer);
+    node.addEventListener("focusout", resumeToastTimer);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") pauseToastTimer();
+      else resumeToastTimer();
+    });
+    let drag = null;
+    node.addEventListener("pointerdown", (e) => {
+      if (!e.isPrimary || e.button !== 0 || e.target?.closest?.("button")) return;
+      pauseToastTimer();
+      drag = { id: e.pointerId, y0: e.clientY, t0: e.timeStamp, dy: 0 };
+      node.setPointerCapture?.(e.pointerId);
+    });
+    node.addEventListener("pointermove", (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      const raw = e.clientY - drag.y0;
+      drag.dy = raw <= 0 ? raw : 8 * (1 - Math.exp(-raw / 40));
+      node.style.transform = `translateY(${drag.dy}px)`;
+    });
+    const finish = (e, cancelled) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      const g = drag;
+      drag = null;
+      if (node.hasPointerCapture?.(e.pointerId)) node.releasePointerCapture(e.pointerId);
+      const speed = -g.dy / Math.max(1, e.timeStamp - g.t0);
+      if (!cancelled && (g.dy < -20 || speed > 0.11)) {
+        const swipeGen = toastGen;
+        if (!reducedMotion() && typeof node.animate === "function") {
+          const anim = node.animate(
+            [{ transform: `translateY(${g.dy}px)`, opacity: 1 }, { transform: `translateY(${g.dy - 24}px)`, opacity: 0 }],
+            { duration: 160, easing: "cubic-bezier(0.22, 1, 0.36, 1)", fill: "forwards" },
+          );
+          anim.finished.then(() => {
+            if (toastGen !== swipeGen) return;
+            hideToast();
+            node.style.removeProperty("transform");
+            node.style.removeProperty("opacity");
+            anim.cancel();
+          }, () => {});
+        } else {
+          hideToast();
+          node.style.removeProperty("transform");
+        }
+        return;
+      }
+      if (Math.abs(g.dy) > 1 && !reducedMotion() && typeof node.animate === "function") {
+        const anim = node.animate(
+          [{ transform: `translateY(${g.dy}px)` }, { transform: "translateY(0px)" }],
+          { duration: 200, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+        );
+        anim.finished.then(() => node.style.removeProperty("transform"), () => {});
+      } else {
+        node.style.removeProperty("transform");
+      }
+      resumeToastTimer();
+    };
+    node.addEventListener("pointerup", (e) => finish(e, false));
+    node.addEventListener("pointercancel", (e) => finish(e, true));
+    node.addEventListener("lostpointercapture", (e) => { if (e.target === node) finish(e, true); });
+  })();
 
   $("toast-action")?.addEventListener("click", () => {
     const handler = toastActionHandler;
@@ -1231,6 +1400,8 @@
       }
       setText($("idle-title"), title);
       setText($("idle-detail"), detail);
+      const idleBrowse = $("idle-browse");
+      if (idleBrowse) idleBrowse.hidden = !(isLive() && !device?.online);
       timeDom.key = "";
       syncTimesTimer();
       return;
@@ -1403,14 +1574,23 @@
     let timer = 0;
     let armed = false;
     const cancel = () => {
+      const fired = ok.classList.contains("long-fired");
       clearTimeout(timer);
       armed = false;
       ok.classList.remove("pressing", "long-fired");
       holds.delete(cancel);
+      if (fired) {
+        ok.dataset.ring = "spent";
+        setTimeout(() => {
+          ok.dataset.ring = "reset";
+          requestAnimationFrame(() => delete ok.dataset.ring);
+        }, 240);
+      }
     };
     ok.addEventListener("pointerdown", (event) => {
       if (!isPrimaryPress(event)) return;
       stopAllHolds();
+      delete ok.dataset.ring;
       armed = true;
       holds.add(cancel);
       ok.classList.add("pressing");
@@ -1451,16 +1631,22 @@
     });
   }
 
+  $("idle-browse")?.addEventListener("click", () => {
+    haptic();
+    setMode("browse");
+  });
+
   // Desktop: the keyboard drives the TV whenever nothing else wants the keys.
   document.addEventListener("keydown", (event) => {
     if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
+    // Open modal dialogs always own Escape and keyboard navigation first (WCAG 2.1.1 / 2.4.3).
+    if (document.querySelector("dialog[open]")?.open) return;
     // Watching on your side, Escape turns the picture upright; it never reaches the TV.
     if (event.key === "Escape" && watch.rotate !== 0 && watchActive()) {
       event.preventDefault();
       setRotation(0);
       return;
     }
-    if (document.querySelector("dialog[open]")) return;
     const focused = typeof Element !== "undefined" && event.target instanceof Element ? event.target : document.body;
     if (focused?.closest?.('input, textarea, select, [role="radiogroup"]')) return;
     if ((event.key === "Enter" || event.key === " ") && focused?.closest?.("button, a")) return;
@@ -1469,13 +1655,13 @@
       watchKey(event);
       return;
     }
-    // Browse is for the phone only: keys scroll the page instead of driving the TV.
-    if (app.dataset.mode === "browse") return;
     if (event.key === "/") {
       event.preventDefault();
       openSearch();
       return;
     }
+    // Browse is for the phone/computer only: other keys scroll instead of driving the TV.
+    if (app.dataset.mode === "browse") return;
     const action = {
       ArrowUp: "up", ArrowDown: "down", ArrowLeft: "left", ArrowRight: "right",
       Enter: event.shiftKey ? "long_select" : "select",
@@ -1488,11 +1674,18 @@
 
   /**
    * A key while watching on this screen: Space or K plays and pauses, ← and → skip 15 s, F
-   * goes full screen where it can. Escape only ever turns the picture upright (above) and is
-   * otherwise left to the browser. The TV's keys (↑ ↓ Enter Backspace H T) do nothing here.
+   * goes full screen where it can. In full screen, M / ↑ / ↓ reveal the HUD when hidden so
+   * keyboard users can always reach track pickers and exit. Escape only ever turns the
+   * picture upright (above) and is otherwise left to the browser.
    */
   function watchKey(event) {
     const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
+    if (stageFullscreen() && $("watch-stage").dataset.fsHud !== "true" && ["m", "ArrowUp", "ArrowDown"].includes(key)) {
+      event.preventDefault();
+      showHud();
+      $("watch-fs-play")?.focus?.();
+      return;
+    }
     const local = {
       " ": () => togglePlay(),
       k: () => togglePlay(),
@@ -1531,15 +1724,218 @@
   }
 
   for (const dialog of document.querySelectorAll("dialog")) {
+    let backdropDown = false;
+    dialog.addEventListener("pointerdown", (event) => {
+      if (event.target !== dialog) { backdropDown = false; return; }
+      const rect = dialog.getBoundingClientRect();
+      backdropDown = event.clientY < rect.top || event.clientY > rect.bottom || event.clientX < rect.left || event.clientX > rect.right;
+    });
     dialog.addEventListener("click", (event) => {
+      const startedOnBackdrop = backdropDown;
+      backdropDown = false;
       if (event.target.closest("[data-close]")) {
         haptic();
         dialog.close();
       }
-      // A click on the dialog element itself, above the sheet, is the backdrop.
-      else if (event.target === dialog && event.clientY < dialog.getBoundingClientRect().top) dialog.close();
+      // A click on the dialog element itself, outside the sheet box, is the backdrop.
+      // Require pointerdown on the backdrop too so text selection dragged out of a drawer never closes it.
+      else if (event.target === dialog && startedOnBackdrop) {
+        const rect = dialog.getBoundingClientRect();
+        if (event.clientY < rect.top || event.clientY > rect.bottom || event.clientX < rect.left || event.clientX > rect.right) {
+          dialog.close();
+        }
+      }
     });
   }
+
+  /* ---------- Sheet gestures: Vaul-grade drag to dismiss (mobile bottom sheets) ---------- */
+  const SHEET_SLOP = 10;
+  const SHEET_INTERACTIVE_SLOP = 16;
+  const SHEET_DISMISS_FRACTION = 0.35;
+  const SHEET_DISMISS_VELOCITY = 0.11;
+  const SHEET_REVERSE_VELOCITY = -0.05;
+  const SHEET_RUBBER_MAX = 24;
+  const SHEET_RUBBER_K = 120;
+  const SHEET_SCROLL_LOCK_MS = 300;
+  const SHEET_NO_DRAG = 'input, textarea, select, [contenteditable="true"], [data-no-drag]';
+  const SHEET_INTERACTIVE = 'button, a, [role="tab"], [role="radio"], [role="switch"], summary';
+  const LINEAR_EASING = globalThis.CSS?.supports?.("transition-timing-function", "linear(0, 1)") === true;
+
+  /** Brand TV focus spring (k 260, c 28, m 1), seeded with release velocity, as CSS linear(). */
+  function springEasing(distance, velocity) {
+    if (Math.abs(distance) < 0.5) return { duration: 1, easing: "linear" };
+    if (!LINEAR_EASING) return { duration: 240, easing: "cubic-bezier(0.22, 1, 0.36, 1)" };
+    const k = 260, c = 28, dt = 1 / 240;
+    let x = 0, v = velocity / distance, t = 0;
+    const stops = ["0"];
+    for (let i = 1; i <= 480; i++) {
+      v += (-k * (x - 1) - c * v) * dt;
+      x += v * dt;
+      t += dt;
+      if (i % 4 === 0) stops.push(x.toFixed(4));
+      if (Math.abs(1 - x) * Math.abs(distance) < 0.5 && Math.abs(v * distance) < 30) break;
+    }
+    stops.push("1");
+    return { duration: Math.round(t * 1000), easing: `linear(${stops.join(", ")})` };
+  }
+
+  function recentVelocity(samples) {
+    const last = samples[samples.length - 1];
+    const first = samples.find((s) => last[0] - s[0] <= 80) ?? last;
+    const dt = last[0] - first[0];
+    return dt > 0 ? (last[1] - first[1]) / dt : 0;
+  }
+
+  function attachSheetDrag(sheet) {
+    if (!sheet || typeof sheet.addEventListener !== "function") return;
+    let g = null;
+    let settling = null;
+    let y = 0;
+    let lastScroll = -Infinity;
+    let swallowClickUntil = 0;
+
+    const dimAt = (offset, h) => Math.min(1, Math.max(0, 1 - offset / Math.max(1, h)));
+    const place = (offset, h) => {
+      y = offset;
+      sheet.style.transform = `translateY(${offset}px)`;
+      sheet.style.setProperty("--sheet-dim", dimAt(offset, h).toFixed(3));
+    };
+    const reset = () => {
+      sheet.style.removeProperty("transform");
+      sheet.style.removeProperty("--sheet-dim");
+      delete sheet.dataset.dragging;
+      y = 0;
+    };
+    const catchSettling = () => {
+      const m = typeof DOMMatrixReadOnly === "function" && typeof getComputedStyle === "function"
+        ? new DOMMatrixReadOnly(getComputedStyle(sheet).transform).m42
+        : y;
+      settling.move.cancel();
+      settling.dim?.cancel();
+      settling = null;
+      return m;
+    };
+    const start = (e) => {
+      g.active = g.decided = true;
+      sheet.setPointerCapture?.(e.pointerId);
+      sheet.dataset.dragging = "";
+      place(g.from, g.h);
+    };
+
+    sheet.addEventListener("scroll", () => { lastScroll = performance.now(); }, { capture: true, passive: true });
+    sheet.addEventListener("pointerdown", (e) => {
+      if (g || !e.isPrimary || e.button !== 0) return;
+      // Match the exact desktop drawer/modal breakpoint so touch tablets never get vertical drag on side drawers.
+      if (window.matchMedia?.("(min-width: 768px) and (min-height: 540px)")?.matches) return;
+      if (sheet.dataset.dragDismiss === "off") return;
+      const rect = sheet.getBoundingClientRect?.();
+      if (e.target === sheet && rect && e.clientY < rect.top) return;
+      if (e.target?.closest?.(SHEET_NO_DRAG)) return;
+      const caught = settling !== null;
+      const interactive = Boolean(e.target?.closest?.(SHEET_INTERACTIVE));
+      g = {
+        id: e.pointerId,
+        x0: e.clientX,
+        y0: e.clientY,
+        t0: e.timeStamp,
+        h: sheet.offsetHeight || rect?.height || 400,
+        from: caught ? catchSettling() : 0,
+        scroller: e.target?.closest?.(".sheet-body") || null,
+        slop: interactive ? SHEET_INTERACTIVE_SLOP : SHEET_SLOP,
+        rawDy: 0,
+        decided: false,
+        active: false,
+        samples: [[e.timeStamp, e.clientY]],
+      };
+      if (caught) start(e);
+    });
+
+    sheet.addEventListener("pointermove", (e) => {
+      if (!g || e.pointerId !== g.id) return;
+      const dx = e.clientX - g.x0, dy = e.clientY - g.y0;
+      g.rawDy = dy;
+      if (!g.decided) {
+        if (Math.hypot(dx, dy) < g.slop) return;
+        g.decided = true;
+        const vertical = Math.abs(dy) > Math.abs(dx);
+        const bodyHandsOff = !g.scroller ||
+          (g.scroller.scrollTop <= 0 && dy > 0 && e.timeStamp - lastScroll > SHEET_SCROLL_LOCK_MS);
+        if (!vertical || !bodyHandsOff) { g = null; return; }
+        start(e);
+      }
+      if (!g.active) return;
+      const raw = g.from + dy;
+      place(raw >= 0 ? raw : -SHEET_RUBBER_MAX * (1 - Math.exp(raw / SHEET_RUBBER_K)), g.h);
+      g.samples.push([e.timeStamp, e.clientY]);
+      if (g.samples.length > 8) g.samples.shift();
+    });
+
+    sheet.addEventListener("touchmove", (e) => { if (g?.active && e.cancelable) e.preventDefault(); }, { passive: false });
+
+    function release(e, cancelled) {
+      if (!g || e.pointerId !== g.id) return;
+      const gest = g;
+      g = null;
+      if (!gest.active) return;
+      gest.samples.push([e.timeStamp, e.clientY]);
+      if (sheet.hasPointerCapture?.(e.pointerId)) sheet.releasePointerCapture(e.pointerId);
+      // Compare raw pointer travel (not rubber-banded offset) so upward handle drags also swallow spurious clicks.
+      if (Math.abs(gest.rawDy) >= gest.slop || Math.abs(y - gest.from) >= gest.slop) {
+        swallowClickUntil = e.timeStamp + 400;
+      }
+      const avg = (y - gest.from) / Math.max(1, e.timeStamp - gest.t0);
+      const late = recentVelocity(gest.samples);
+      const dismiss = !cancelled && y > 0 && late > SHEET_REVERSE_VELOCITY &&
+        (y > gest.h * SHEET_DISMISS_FRACTION || avg > SHEET_DISMISS_VELOCITY);
+      if (dismiss && document.activeElement && sheet.contains?.(document.activeElement)) {
+        document.activeElement.blur?.();
+      }
+      settle(dismiss, gest.h, late);
+    }
+    sheet.addEventListener("pointerup", (e) => release(e, false));
+    sheet.addEventListener("pointercancel", (e) => release(e, true));
+    // Touch pointers have implicit capture on the pressed child; ignore bubbled lostpointercapture from children.
+    sheet.addEventListener("lostpointercapture", (e) => { if (e.target === sheet) release(e, true); });
+
+    function settle(dismiss, h, v) {
+      const from = y, to = dismiss ? h : 0;
+      if (reducedMotion() || typeof sheet.animate !== "function") {
+        delete sheet.dataset.dragging;
+        if (dismiss) { sheet.close(); setTimeout(reset, 100); } else reset();
+        return;
+      }
+      const timing = dismiss
+        ? {
+            duration: Math.round(Math.min(280, Math.max(180, (2.25 * (to - from)) / Math.max(v, 0.01)))),
+            easing: "cubic-bezier(0.32, 0.72, 0, 1)",
+          }
+        : springEasing(to - from, v * 1000);
+      const opts = { ...timing, fill: "forwards" };
+      const move = sheet.animate([{ transform: `translateY(${from}px)` }, { transform: `translateY(${to}px)` }], opts);
+      let dim = null;
+      try { dim = sheet.animate([{ "--sheet-dim": dimAt(from, h) }, { "--sheet-dim": dimAt(to, h) }], opts); } catch { /* static backdrop */ }
+      settling = { move, dim };
+      move.finished.then(() => {
+        if (settling?.move !== move) return;
+        settling = null;
+        if (dismiss) sheet.close();
+        reset();
+        move.cancel();
+        dim?.cancel();
+      }, () => {});
+    }
+
+    sheet.addEventListener("click", (e) => {
+      if (e.timeStamp < swallowClickUntil) { e.stopImmediatePropagation(); e.preventDefault(); }
+    }, true);
+
+    sheet.addEventListener("close", () => {
+      g = null;
+      if (settling) { settling.move.cancel(); settling.dim?.cancel(); settling = null; }
+      reset();
+    });
+  }
+  for (const sheet of document.querySelectorAll("dialog.sheet")) attachSheetDrag(sheet);
 
   /* ---------- Titles: one shape for search hits, shelves and thrown links ---------- */
 
@@ -2064,7 +2460,7 @@
     poster.append(
       fallback === "title"
         ? element("span", "poster-title", title.title)
-        : element("span", "poster-initial", title.title.charAt(0).toUpperCase()),
+        : element("span", "poster-initial", ([...(title.title || "")][0] || "").toUpperCase()),
     );
     const url = artworkUrl(title.poster);
     if (url) {
@@ -3897,12 +4293,13 @@
     $("connection-retry").hidden = true;
     const grid = $("connection-grid");
     grid.replaceChildren();
-    if (swap && !reducedMotion()) {
-      // The switch is in place: no new sheet, just the content crossfading.
+    if (swap && !reducedMotion() && document.documentElement?.dataset?.input !== "key") {
+      // The switch is in place: composited WAAPI fade without forced layout reflow.
       const body = connectionSheet.querySelector(".sheet-body");
-      delete body.dataset.swap;
-      void body.offsetWidth;
-      body.dataset.swap = "true";
+      if (typeof body?.animate === "function") {
+        body.getAnimations?.().forEach((a) => a.cancel());
+        body.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 280, easing: "cubic-bezier(0.22, 1, 0.36, 1)" });
+      }
     }
     renderConnectionStrip();
     syncNoTv();
@@ -9476,12 +9873,18 @@
     const session = watch.session;
     const tracks = audioTracksSwitchable(session) ? audioTracksOf(session) : [];
     const active = activeAudioTrack(session);
+    const hasSelected = Boolean(active && tracks.includes(active));
     $("watch-audio-tracks-section").hidden = tracks.length === 0;
-    $("watch-audio-tracks").replaceChildren(...tracks.map((track) => watchOption({
-      label: audioTrackLabel(track),
-      checked: track === active,
-      onPick: () => chooseAudioTrack(track),
-    })));
+    const rows = tracks.map((track, index) => {
+      const row = watchOption({
+        label: audioTrackLabel(track),
+        checked: track === active,
+        onPick: () => chooseAudioTrack(track),
+      });
+      if (!hasSelected && index === 0) row.tabIndex = 0;
+      return row;
+    });
+    $("watch-audio-tracks").replaceChildren(...rows);
     const nightOk = Boolean(session?.night_mix_available);
     $("watch-night-section").hidden = !nightOk;
     const night = $("watch-night");
@@ -9544,22 +9947,34 @@
     return Boolean(stage) && (document.fullscreenElement === stage || document.webkitFullscreenElement === stage);
   }
 
-  /** Paused, mid-scrub or with a picker open, the controls stay up. */
+  /** Paused, mid-scrub, with a picker open, or with keyboard focus inside, the controls stay up. */
   function hudPinned() {
-    return watchVideo.paused !== false || watch.fsScrubbing || watchSheetOpen();
+    const overlay = $("watch-fs-overlay");
+    const active = document.activeElement;
+    const keyboardFocusInside = Boolean(
+      active
+      && overlay?.contains?.(active)
+      && (document.documentElement?.dataset?.input === "key" || active.matches?.(":focus-visible")),
+    );
+    return watchVideo.paused !== false || watch.fsScrubbing || watchSheetOpen() || keyboardFocusInside;
   }
 
-  function setHud(visible) {
+  function setHud(visible, { cause = "" } = {}) {
     const stage = $("watch-stage");
     const overlay = $("watch-fs-overlay");
+    stage.dataset.fsHudExit = !visible && cause === "timeout" ? "slow" : "";
     stage.dataset.fsHud = String(visible);
     setAttr(overlay, "aria-hidden", String(!visible));
     overlay.inert = !visible;
     if (!visible) {
       clearTimeout(watch.hudTimer);
       watch.hudTimer = 0;
-      // Hidden controls never keep focus; the stage itself takes it.
-      if (overlay.contains?.(document.activeElement)) document.activeElement?.blur?.();
+      // Hidden controls never keep focus; move focus to the stage so keyboard navigation isn't lost.
+      if (overlay.contains?.(document.activeElement)) {
+        if (stage.tabIndex < 0) stage.tabIndex = -1;
+        if (typeof stage.focus === "function") stage.focus({ preventScroll: true });
+        else document.activeElement?.blur?.();
+      }
     }
   }
 
@@ -9569,7 +9984,7 @@
     if ($("watch-stage").dataset.fsHud !== "true" || hudPinned()) return;
     watch.hudTimer = setTimeout(() => {
       watch.hudTimer = 0;
-      if (!hudPinned()) setHud(false);
+      if (!hudPinned()) setHud(false, { cause: "timeout" });
     }, FS_HUD_MS);
   }
 
@@ -9658,7 +10073,13 @@
 
   /** Every way a screen can leave full screen keeps the button honest and frees the rotation lock. */
   function onFullscreenChange() {
-    if (!isFullscreen()) unlockOrientation();
+    if (!isFullscreen()) {
+      unlockOrientation();
+      if (watch.fsScrubbing) {
+        watch.fsScrubbing = false;
+        renderWatchTimes();
+      }
+    }
     // In: the controls show for a moment, so the way out is visible. Out: they're gone.
     if (stageFullscreen()) showHud();
     else setHud(false);
@@ -9968,7 +10389,24 @@
   $("watch-fs-subs").addEventListener("click", (event) => { event?.stopPropagation?.(); openSubsSheet(); });
   $("watch-fs-audio").addEventListener("click", (event) => { event?.stopPropagation?.(); openAudioSheet(); });
   $("watch-night").addEventListener("click", (event) => { event?.stopPropagation?.(); toggleNightMix(); });
+  // Arrows move focus through audio and subtitle track lists; Enter/Space commits (WCAG 2.1.1).
+  radioKeys($("watch-subs-list"), { select: false });
+  radioKeys($("watch-audio-tracks"), { select: false });
+  // Keep fullscreen HUD pinned while keyboard focus stays inside the overlay.
+  const fsOverlay = $("watch-fs-overlay");
+  fsOverlay?.addEventListener("focusin", () => {
+    if (stageFullscreen()) clearTimeout(watch.hudTimer);
+  });
+  fsOverlay?.addEventListener("focusout", () => {
+    if (stageFullscreen()) setTimeout(() => scheduleHudHide(), 0);
+  });
   const fsScrub = $("watch-fs-scrub");
+  const cancelFsScrub = () => {
+    if (!watch.fsScrubbing) return;
+    watch.fsScrubbing = false;
+    renderWatchTimes();
+    scheduleHudHide();
+  };
   fsScrub.addEventListener("input", () => {
     watch.fsScrubbing = true;
     clearTimeout(watch.hudTimer);
@@ -9979,6 +10417,8 @@
     seekTitle(Number(fsScrub.value) || 0);
     scheduleHudHide();
   });
+  fsScrub.addEventListener("pointercancel", cancelFsScrub);
+  fsScrub.addEventListener("blur", cancelFsScrub);
   $("watch-fullscreen").addEventListener("click", () => toggleFullscreen());
   for (const type of ["fullscreenchange", "webkitfullscreenchange"]) document.addEventListener(type, onFullscreenChange);
   // iPhone Safari's native video player announces itself on the <video>, not the document.
@@ -9996,6 +10436,11 @@
   $("watch-open").addEventListener("click", openElsewhere);
   $("watch-open-more").addEventListener("click", openPlayerSheet);
   const watchScrub = $("watch-scrub");
+  const cancelWatchScrub = () => {
+    if (!watch.scrubbing) return;
+    watch.scrubbing = false;
+    renderWatchTimes();
+  };
   watchScrub.addEventListener("input", () => {
     watch.scrubbing = true;
     renderWatchTimes();
@@ -10004,6 +10449,8 @@
     watch.scrubbing = false;
     seekTitle(Number(watchScrub.value) || 0);
   });
+  watchScrub.addEventListener("pointercancel", cancelWatchScrub);
+  watchScrub.addEventListener("blur", cancelWatchScrub);
 
   watchVideo.addEventListener("loadedmetadata", () => {
     applySubs();

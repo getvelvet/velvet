@@ -3882,3 +3882,119 @@ test("Stage 1 review fixes: two seeks during in-flight /resume attach cleanly to
   remote.elementById("watch-stop").dispatch("click");
   await settle();
 });
+
+test("Stage 2 (#77): brand, motion, desktop theater stage, and PR #70 pull-to-refresh CSS locks", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+
+  // Brand lock: Obsidian + Champagne, zero oxblood or iris accents.
+  assert.match(css, /--canvas:\s*#0a0908;/i);
+  assert.match(css, /--accent:\s*#e9dabb;/i);
+  assert.match(css, /rgb\(233 218 187 \/ 0\.06\)/);
+  assert.ok(!/#48101a|#7b1e2e|#8f88e8/i.test(css), "no oxblood or iris regression in styles.css");
+  assert.ok(html.includes("wordmark-svg"), "wordmark-svg present in index.html");
+  assert.ok(html.includes('id="idle-browse"'), "idle-browse CTA present inside now-idle");
+
+  // Emil motion discipline: zero filter: brightness(), consolidated reduced-motion, keyboard-never-animates.
+  assert.ok(!/filter:\s*brightness\(/i.test(css), "no filter: brightness() hovers");
+  assert.equal((css.match(/@media\s*\(prefers-reduced-motion:\s*reduce\)/g) || []).length, 1, "single consolidated prefers-reduced-motion block");
+  assert.match(css, /html\[data-input="key"\]/, "keyboard-never-animates invariant present");
+
+  // Desktop Watch Here Cinema Instrument replaces the old 560px postage stamp.
+  assert.match(css, /\.app\[data-here="true"\]\s*\{\s*max-width:\s*clamp\(680px,/);
+  assert.match(css, /#watch-rotate\s*\{\s*display:\s*none;\s*\}/);
+
+  // PR #70 pull-to-refresh rules survive verbatim.
+  assert.match(css, /html\s*\{[^}]*overscroll-behavior-x:\s*none;\s*overscroll-behavior-y:\s*auto;/);
+  assert.match(css, /html:has\(\.app\[data-here="true"\]\)\s*\{\s*overscroll-behavior-y:\s*none;\s*\}/);
+});
+
+test("Stage 2 (#77): Escape honors open dialog over rotated player, / works in Browse, and Watch Here HUD responds to m", async () => {
+  const { remote, video } = await caught();
+  const { sandbox, documentDispatch } = remote;
+
+  // 1. Open dialog takes Escape priority over rotated player.
+  const roots = new Set();
+  const classList = { toggle: (name, on) => (on ? roots.add(name) : roots.delete(name)) };
+  sandbox.document.documentElement = { classList, dataset: {} };
+  sandbox.document.body = { classList };
+  remote.elementById("watch-rotate").dispatch("click");
+  assert.equal(remote.elementById("watch").dataset.rotate, "90");
+
+  sandbox.document.querySelector = (sel) => (sel === "dialog[open]" ? { open: true } : null);
+  let prevented = false;
+  documentDispatch("keydown", { key: "Escape", preventDefault() { prevented = true; } });
+  assert.equal(prevented, false, "Escape yields to open modal dialog");
+  assert.equal(remote.elementById("watch").dataset.rotate, "90", "rotation stays intact while dialog owns Escape");
+
+  // Closing the dialog restores Escape-to-upright.
+  sandbox.document.querySelector = () => null;
+  documentDispatch("keydown", { key: "Escape", preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(remote.elementById("watch").dataset.rotate, "0");
+
+  // 2. Fullscreen HUD reveals on keyboard `m`.
+  const stage = remote.elementById("watch-stage");
+  sandbox.document.fullscreenElement = stage;
+  stage.dataset.fsHud = "false";
+  video.paused = false;
+  let mPrevented = false;
+  documentDispatch("keydown", { key: "m", preventDefault() { mPrevented = true; } });
+  assert.equal(mPrevented, true, "m reveals fullscreen HUD");
+  assert.equal(stage.dataset.fsHud, "true");
+  sandbox.document.fullscreenElement = null;
+
+  // 3. Stop Watch Here, switch to Browse, and verify `/` opens Search.
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+  remote.api.setMode("browse");
+  assert.equal(remote.elementById("browse").hidden, false);
+  remote.elementById("search-input").select = () => {};
+  const searchSheet = remote.elementById("search-sheet");
+  searchSheet.showModal = () => { searchSheet.open = true; };
+  let slashPrevented = false;
+  documentDispatch("keydown", { key: "/", preventDefault() { slashPrevented = true; } });
+  assert.equal(slashPrevented, true, "/ shortcut opens search in Browse mode");
+  assert.equal(searchSheet.open, true);
+});
+
+test("Stage 2 (#77): Audio and Subtitles pickers support WCAG 2.2 arrow-key focus without auto-selecting", async () => {
+  let audioPostCount = 0;
+  const routes = pickerRoutes();
+  const baseAudio = routes["POST /api/v1/watch/s1/audio"];
+  routes["POST /api/v1/watch/s1/audio"] = (...args) => {
+    audioPostCount++;
+    return baseAudio ? baseAudio(...args) : [200, SESSION];
+  };
+  const { remote } = await catchPicker(routes);
+  try {
+    // Wire querySelectorAll on the mock radiogroup containers so radioKeys can traverse radios.
+    const tracks = remote.elementById("watch-audio-tracks");
+    tracks.querySelectorAll = () => tracks.children;
+    const subs = remote.elementById("watch-subs-list");
+    subs.querySelectorAll = () => subs.children;
+
+    // Open Audio picker and press ArrowDown: moves focus without mutating selection or posting.
+    remote.elementById("watch-audio").dispatch("click");
+    const items = tracks.children;
+    assert.ok(items.length >= 2, "audio picker renders tracks");
+    items[0].focus();
+    let arrowPrevented = false;
+    tracks.dispatch("keydown", { key: "ArrowDown", target: items[0], preventDefault() { arrowPrevented = true; } });
+    assert.equal(arrowPrevented, true);
+    assert.equal(remote.sandbox.document.activeElement, items[1], "ArrowDown moves focus to next track");
+    assert.equal(audioPostCount, 0, "arrow navigation does not auto-select or trigger /audio POST");
+
+    // Open Subtitles picker and verify ArrowDown moves focus from Off -> next option.
+    remote.elementById("watch-subs").dispatch("click");
+    assert.ok(subs.children.length >= 2, "subtitles picker renders options");
+    subs.children[0].focus();
+    let subPrevented = false;
+    subs.dispatch("keydown", { key: "ArrowDown", target: subs.children[0], preventDefault() { subPrevented = true; } });
+    assert.equal(subPrevented, true);
+    assert.equal(remote.sandbox.document.activeElement, subs.children[1], "ArrowDown moves focus in Subtitles picker");
+  } finally {
+    remote.elementById("watch-stop").dispatch("click");
+    await settle();
+  }
+});

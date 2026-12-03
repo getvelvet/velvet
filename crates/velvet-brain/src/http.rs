@@ -6125,4 +6125,41 @@ mod tests {
         assert!(strip.iter().all(|c| c.role != velvet_proto::ConnectionRole::SimilarTo));
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    #[test]
+    fn web_remote_brand_and_font_assets_hold_obsidian_champagne_locks() {
+        let web_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web-remote");
+        let css = std::fs::read_to_string(web_dir.join("styles.css")).expect("styles.css");
+        let html = std::fs::read_to_string(web_dir.join("index.html")).expect("index.html");
+
+        // Obsidian + Champagne palette, zero oxblood/iris regressions.
+        assert!(css.contains("--canvas: #0a0908;"), "obsidian canvas token missing");
+        assert!(css.contains("--accent: #e9dabb;"), "champagne accent token missing");
+        assert!(css.contains("rgb(233 218 187 / 0.06)"), "champagne hairline token missing");
+        let lower_css = css.to_ascii_lowercase();
+        for forbidden in ["#48101a", "#7b1e2e", "#8f88e8"] {
+            assert!(!lower_css.contains(forbidden), "forbidden legacy color {forbidden} in styles.css");
+        }
+        assert!(html.contains("wordmark-svg"), "wordmark-svg missing from index.html");
+
+        // PR #70 pull-to-refresh rules.
+        let flat_css = css.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat_css.contains("overscroll-behavior-x: none;"), "overscroll-behavior-x missing");
+        assert!(flat_css.contains("overscroll-behavior-y: auto;"), "pull-to-refresh auto rule missing");
+        assert!(
+            flat_css.contains(r#"html:has(.app[data-here="true"]) { overscroll-behavior-y: none; }"#),
+            "watch-here overscroll lock missing"
+        );
+
+        // Self-hosted font payload budgets.
+        let fonts_dir = web_dir.join("fonts");
+        let newsreader = std::fs::metadata(fonts_dir.join("newsreader-regular.woff2"))
+            .expect("newsreader-regular.woff2")
+            .len();
+        let inter = std::fs::metadata(fonts_dir.join("inter-variable.woff2"))
+            .expect("inter-variable.woff2")
+            .len();
+        assert!(newsreader > 0 && newsreader < 48 * 1024, "newsreader size {newsreader} exceeds 48KB");
+        assert!(inter > 0 && inter < 64 * 1024, "inter size {inter} exceeds 64KB");
+    }
 }
