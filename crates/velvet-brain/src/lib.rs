@@ -2519,7 +2519,8 @@ impl BrainState {
         Some(((xw.season, xw.episode), xw.remapped_from))
     }
 
-    /// Resolves cached `(imdb_id, tmdb_id)` for a `media_id` (checking `series:`/`anime:` aliases).
+    /// Resolves cached `(imdb_id, tmdb_id)` for a `media_id` (checking `series:`/`anime:` aliases
+    /// and Foundation 1 `work:`/`al:` confirmed aliases).
     pub(crate) async fn imdb_and_tmdb_for_media(
         &self,
         media_id: &str,
@@ -2538,15 +2539,246 @@ impl BrainState {
         // the item's own row may exist unhydrated while its `anime:`/`series:`
         // alias already carries the IMDb id scrapers need.
         let mut first_tmdb = None;
-        for id in lookup_ids {
-            if let Ok(Some(item)) = self.db.get_catalog_item(&id).await {
+        for id in &lookup_ids {
+            if let Ok(Some(item)) = self.db.get_catalog_item(id).await {
                 if let Some(imdb) = item.ids.imdb.filter(|s| !s.trim().is_empty()) {
                     return (Some(imdb), item.ids.tmdb.or(tmdb_from_id));
                 }
                 first_tmdb = first_tmdb.or(item.ids.tmdb);
             }
         }
+        // Native anime/work ids (`al:<id>`, `work:<id>`) store their TMDb/IMDb links on
+        // Foundation 1's `entity_aliases` rather than on `catalog_items["al:..."]`.
+        if let Some(work_id) = self.resolve_native_work_id(media_id).await {
+            if let Ok(Some(work)) = self.db.get_work(work_id).await
+                && work.domain == velvet_proto::works::WorkDomain::Wrestling
+                && !self.wrestling_enabled()
+            {
+                return (None, None);
+            }
+            let aliases = self
+                .db
+                .scrape_aliases_for_work(work_id)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let confirmed = || {
+                aliases
+                    .iter()
+                    .filter(|a| a.state == velvet_proto::works::AliasState::Confirmed)
+            };
+            let mut imdb_ids: Vec<&str> = confirmed()
+                .filter(|a| a.namespace == "imdb" && a.external_id.starts_with("tt"))
+                .map(|a| a.external_id.as_str())
+                .collect();
+            imdb_ids.sort_unstable();
+            imdb_ids.dedup();
+            let mut tmdb_ids: Vec<(u64, bool)> = confirmed()
+                .filter(|a| a.namespace == "tmdb")
+                .filter_map(|a| a.external_id.parse::<u64>().ok().map(|id| (id, a.entity_kind == "movie")))
+                .collect();
+            tmdb_ids.sort_unstable();
+            tmdb_ids.dedup();
+
+            let unique_tmdb = (tmdb_ids.len() == 1).then(|| tmdb_ids[0]);
+            let unique_imdb = (imdb_ids.len() == 1).then(|| imdb_ids[0].to_string());
+            let tmdb = unique_tmdb.map(|(id, _)| id).or(first_tmdb).or(tmdb_from_id);
+            if let Some(imdb) = unique_imdb {
+                return (Some(imdb), tmdb);
+            }
+            if let Some((tid, is_movie)) = unique_tmdb
+                && let Some(imdb) = self.catalog_imdb_for_tmdb(tid, is_movie).await
+            {
+                return (Some(imdb), Some(tid));
+            }
+            return (None, tmdb);
+        }
         (None, first_tmdb.or(tmdb_from_id))
+    }
+
+    async fn catalog_imdb_for_tmdb(&self, tid: u64, is_movie: bool) -> Option<String> {
+        let keys: Vec<String> = if is_movie {
+            vec![format!("movie:{tid}")]
+        } else {
+            vec![format!("anime:{tid}"), format!("series:{tid}")]
+        };
+        for key in keys {
+            if let Ok(Some(item)) = self.db.get_catalog_item(&key).await
+                && let Some(imdb) = item.ids.imdb.filter(|s| !s.trim().is_empty())
+            {
+                return Some(imdb);
+            }
+        }
+        None
+    }
+
+    async fn resolve_native_work_id(&self, media_id: &str) -> Option<i64> {
+        if let Some(work_id) = parse_work_id(media_id) {
+            return Some(work_id);
+        }
+        if let Some(anilist_id) = parse_anilist_id(media_id) {
+            return self
+                .db
+                .resolve_work_id("anilist", "anime", &anilist_id.to_string(), None)
+                .await
+                .ok()
+                .flatten();
+        }
+        None
+    }
+
+    /// Resolve subtitle lookup coordinates (`kind`, `imdb_id`, `tmdb_id`, `season`, `episode`)
+    /// for a watch session. For native works (`al:*`, `work:*`), resolves the work once and
+    /// chooses a coherent `(tmdb_id, span)` pair together so one show's ID can never be paired
+    /// with another show's episode span.
+    pub(crate) async fn subtitle_coordinates_for_media(
+        &self,
+        media_id: &str,
+        season: Option<u16>,
+        episode: Option<u16>,
+    ) -> (MediaKind, Option<String>, Option<u64>, Option<u16>, Option<u16>) {
+        if let Some(work_id) = self.resolve_native_work_id(media_id).await {
+            let work = self.db.get_work(work_id).await.ok().flatten();
+            if work
+                .as_ref()
+                .is_some_and(|w| w.domain == velvet_proto::works::WorkDomain::Wrestling)
+                && !self.wrestling_enabled()
+            {
+                return (MediaKind::Series, None, None, season, episode);
+            }
+            let aliases = self
+                .db
+                .scrape_aliases_for_work(work_id)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let confirmed: Vec<_> = aliases
+                .iter()
+                .filter(|a| a.state == velvet_proto::works::AliasState::Confirmed)
+                .collect();
+
+            let mut tmdb_movies: Vec<u64> = confirmed
+                .iter()
+                .filter(|a| a.namespace == "tmdb" && a.entity_kind == "movie")
+                .filter_map(|a| a.external_id.parse::<u64>().ok())
+                .collect();
+            tmdb_movies.sort_unstable();
+            tmdb_movies.dedup();
+
+            let tmdb_tv: Vec<(u64, Option<velvet_proto::works::AliasSpan>)> = confirmed
+                .iter()
+                .filter(|a| a.namespace == "tmdb" && a.entity_kind != "movie")
+                .filter_map(|a| a.external_id.parse::<u64>().ok().map(|id| (id, a.span)))
+                .collect();
+
+            let mut imdb_ids: Vec<&str> = confirmed
+                .iter()
+                .filter(|a| a.namespace == "imdb" && a.external_id.starts_with("tt"))
+                .map(|a| a.external_id.as_str())
+                .collect();
+            imdb_ids.sort_unstable();
+            imdb_ids.dedup();
+            let unique_imdb = (imdb_ids.len() == 1).then(|| imdb_ids[0].to_string());
+
+            let is_movie = work
+                .as_ref()
+                .is_some_and(|w| w.entity_kind == velvet_proto::works::EntityKind::Movie)
+                || (!tmdb_movies.is_empty() && tmdb_tv.is_empty());
+            if is_movie {
+                let tid = (tmdb_movies.len() == 1).then(|| tmdb_movies[0]);
+                let imdb = match tid {
+                    Some(t) => self.catalog_imdb_for_tmdb(t, true).await.or(unique_imdb),
+                    None => unique_imdb,
+                };
+                return (MediaKind::Movie, imdb, tid, None, None);
+            }
+
+            let kind = match work.as_ref().map(|w| w.domain) {
+                Some(velvet_proto::works::WorkDomain::Anime) => MediaKind::Anime,
+                Some(velvet_proto::works::WorkDomain::Movie) => MediaKind::Movie,
+                _ => MediaKind::Series,
+            };
+
+            let map_span = |span: velvet_proto::works::AliasSpan, ep: u16| -> Option<(Option<u16>, u16)> {
+                let work_start = span.work_ep_start.unwrap_or(1);
+                let offset = u32::from(ep).checked_sub(work_start)?;
+                let tmdb_ep = span.ep_start.unwrap_or(1).checked_add(offset)?;
+                if span.ep_end.is_some_and(|end| tmdb_ep > end) {
+                    return None;
+                }
+                let tmdb_ep = u16::try_from(tmdb_ep).ok()?;
+                Some((span.season, tmdb_ep))
+            };
+
+            // Pick a coherent `(tmdb_id, mapped_season, mapped_episode)` from the same alias.
+            let mut chosen_tmdb: Option<u64> = None;
+            let mut mapped_season = season;
+            let mut mapped_episode = episode;
+            if let Some(ep) = episode {
+                let covered: Vec<(u64, Option<u16>, u16)> = tmdb_tv
+                    .iter()
+                    .filter_map(|&(tid, span)| {
+                        let span = span?;
+                        let (s, e) = map_span(span, ep)?;
+                        Some((tid, s, e))
+                    })
+                    .collect();
+                if !covered.is_empty() {
+                    let first_tid = covered[0].0;
+                    if covered.iter().all(|c| c.0 == first_tid) {
+                        chosen_tmdb = Some(first_tid);
+                        if covered.len() == 1 {
+                            mapped_season = covered[0].1.or(mapped_season);
+                            mapped_episode = Some(covered[0].2);
+                        }
+                    }
+                } else {
+                    let mut unspanned_tids: Vec<u64> = tmdb_tv
+                        .iter()
+                        .filter(|(_, span)| span.is_none())
+                        .map(|&(tid, _)| tid)
+                        .collect();
+                    unspanned_tids.sort_unstable();
+                    unspanned_tids.dedup();
+                    if unspanned_tids.len() == 1 {
+                        chosen_tmdb = Some(unspanned_tids[0]);
+                    }
+                }
+            } else {
+                let mut tids: Vec<u64> = tmdb_tv.iter().map(|&(tid, _)| tid).collect();
+                tids.sort_unstable();
+                tids.dedup();
+                if tids.len() == 1 {
+                    chosen_tmdb = Some(tids[0]);
+                }
+            }
+
+            let mut distinct_tv_shows: Vec<u64> = tmdb_tv.iter().map(|&(tid, _)| tid).collect();
+            distinct_tv_shows.sort_unstable();
+            distinct_tv_shows.dedup();
+            let imdb = match chosen_tmdb {
+                Some(tid) => match self.catalog_imdb_for_tmdb(tid, false).await {
+                    Some(id) => Some(id),
+                    None if distinct_tv_shows.len() <= 1 => unique_imdb,
+                    None => None,
+                },
+                None if distinct_tv_shows.is_empty() => unique_imdb,
+                None => None,
+            };
+            return (kind, imdb, chosen_tmdb, mapped_season, mapped_episode);
+        }
+
+        let (imdb, tmdb) = self.imdb_and_tmdb_for_media(media_id).await;
+        let kind = if media_id.starts_with("movie:") {
+            MediaKind::Movie
+        } else if media_id.starts_with("anime:") || velvet_db::is_native_media_id(media_id) {
+            MediaKind::Anime
+        } else {
+            MediaKind::Series
+        };
+        (kind, imdb, tmdb, season, episode)
     }
 
     pub(crate) async fn original_language_for_media(&self, media_id: &str) -> Option<String> {
@@ -4554,6 +4786,205 @@ mod tests {
         assert!(
             subs_explicit[0].sync_id.is_none(),
             "confirmed explicit file_idx row with has_cues=Absent vetoes sync"
+        );
+
+        drop(brain);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn native_anime_media_ids_resolve_imdb_tmdb_and_span_for_subtitles() {
+        let dir = std::env::temp_dir().join(format!("velvet-native-subs-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("plugins")).unwrap();
+        let brain = Arc::new(
+            BrainState::new(
+                BrainConfig {
+                    data_dir: dir.clone(),
+                    plugins_dir: dir.join("plugins"),
+                    ..Default::default()
+                },
+                SecretConfig::default(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        // Chainsaw Man S1 (`al:127230`) stored in works + entity_aliases, while `catalog_items`
+        // holds an unhydrated `al:127230` row and the TMDb/IMDb ids on `anime:114410`.
+        let work_id = brain
+            .db
+            .create_work(&velvet_proto::works::WorkRecord::new(
+                velvet_proto::works::EntityKind::Cour,
+                velvet_proto::works::WorkDomain::Anime,
+                "Chainsaw Man",
+            ))
+            .await
+            .unwrap();
+        let mut al_alias = velvet_proto::works::EntityAlias::new(
+            "anilist",
+            "anime",
+            "127230",
+            work_id,
+        );
+        al_alias.state = velvet_proto::works::AliasState::Confirmed;
+        brain.db.upsert_alias(&al_alias).await.unwrap();
+
+        let mut tmdb_alias = velvet_proto::works::EntityAlias::new(
+            "tmdb",
+            "tv",
+            "114410",
+            work_id,
+        );
+        tmdb_alias.state = velvet_proto::works::AliasState::Confirmed;
+        tmdb_alias.span = Some(velvet_proto::works::AliasSpan {
+            season: Some(1),
+            ep_start: Some(1),
+            ep_end: Some(12),
+            work_ep_start: Some(1),
+        });
+        brain.db.upsert_alias(&tmdb_alias).await.unwrap();
+
+        // Unhydrated `al:127230` + hydrated `anime:114410` in catalog_items (matches production DB).
+        let unhydrated: MediaItem = serde_json::from_value(serde_json::json!({
+            "id": "al:127230",
+            "ids": {},
+            "kind": "anime",
+            "title": "Chainsaw Man",
+            "year": 2022,
+            "overview": "",
+            "genres": [],
+            "original_language": "ja",
+            "palette": velvet_proto::AdaptivePalette::default(),
+            "work_id": work_id,
+        }))
+        .unwrap();
+        let hydrated = MediaItem {
+            id: "anime:114410".into(),
+            ids: ExternalIds {
+                tmdb: Some(114410),
+                imdb: Some("tt13616990".into()),
+                trakt: None,
+            },
+            ..unhydrated.clone()
+        };
+        brain.db.upsert_catalog_items(&[unhydrated.clone(), hydrated]).await.unwrap();
+
+        assert_eq!(
+            brain.imdb_and_tmdb_for_media("al:127230").await,
+            (Some("tt13616990".into()), Some(114410))
+        );
+        assert_eq!(
+            brain.subtitle_coordinates_for_media("al:127230", Some(1), Some(10)).await,
+            (MediaKind::Anime, Some("tt13616990".into()), Some(114410), Some(1), Some(10))
+        );
+
+        // Cour 2 with a shifted TMDb span (`season=2, ep_start=13, work_ep_start=1`) maps
+        // work-relative episode 4 to TMDb S2 E16.
+        let cour2 = brain
+            .db
+            .create_work(&velvet_proto::works::WorkRecord::new(
+                velvet_proto::works::EntityKind::Cour,
+                velvet_proto::works::WorkDomain::Anime,
+                "Example Cour 2",
+            ))
+            .await
+            .unwrap();
+        let mut c2_al = velvet_proto::works::EntityAlias::new("anilist", "anime", "999002", cour2);
+        c2_al.state = velvet_proto::works::AliasState::Confirmed;
+        brain.db.upsert_alias(&c2_al).await.unwrap();
+        let mut c2_tmdb = velvet_proto::works::EntityAlias::new("tmdb", "tv", "114410", cour2);
+        c2_tmdb.state = velvet_proto::works::AliasState::Confirmed;
+        c2_tmdb.span = Some(velvet_proto::works::AliasSpan {
+            season: Some(2),
+            ep_start: Some(13),
+            ep_end: Some(24),
+            work_ep_start: Some(1),
+        });
+        brain.db.upsert_alias(&c2_tmdb).await.unwrap();
+        assert_eq!(
+            brain.subtitle_coordinates_for_media("al:999002", Some(1), Some(4)).await,
+            (MediaKind::Anime, Some("tt13616990".into()), Some(114410), Some(2), Some(16))
+        );
+
+        // Movie part on a native work resolves as Movie with no season/episode.
+        let film = brain
+            .db
+            .create_work(&velvet_proto::works::WorkRecord::new(
+                velvet_proto::works::EntityKind::Movie,
+                velvet_proto::works::WorkDomain::Anime,
+                "Chainsaw Man Movie",
+            ))
+            .await
+            .unwrap();
+        let mut film_imdb = velvet_proto::works::EntityAlias::new("imdb", "movie", "tt30472557", film);
+        film_imdb.state = velvet_proto::works::AliasState::Confirmed;
+        brain.db.upsert_alias(&film_imdb).await.unwrap();
+        assert_eq!(
+            brain.subtitle_coordinates_for_media(&format!("work:{film}"), None, None).await,
+            (MediaKind::Movie, Some("tt30472557".into()), None, None, None)
+        );
+
+        // Two distinct TMDb TV aliases on one work (show A covering 1..=12, show B covering 13..=24):
+        // unit 14 must resolve coherently to show B's TMDb & IMDb, never pairing show A's ID with show B's span.
+        let split = brain
+            .db
+            .create_work(&velvet_proto::works::WorkRecord::new(
+                velvet_proto::works::EntityKind::Series,
+                velvet_proto::works::WorkDomain::Anime,
+                "Split Franchise",
+            ))
+            .await
+            .unwrap();
+        let mut s_a = velvet_proto::works::EntityAlias::new("tmdb", "tv", "114410", split);
+        s_a.state = velvet_proto::works::AliasState::Confirmed;
+        s_a.span = Some(velvet_proto::works::AliasSpan {
+            season: Some(1),
+            ep_start: Some(1),
+            ep_end: Some(12),
+            work_ep_start: Some(1),
+        });
+        brain.db.upsert_alias(&s_a).await.unwrap();
+        let mut s_b = velvet_proto::works::EntityAlias::new("tmdb", "tv", "222222", split);
+        s_b.state = velvet_proto::works::AliasState::Confirmed;
+        s_b.span = Some(velvet_proto::works::AliasSpan {
+            season: Some(1),
+            ep_start: Some(1),
+            ep_end: Some(12),
+            work_ep_start: Some(13),
+        });
+        brain.db.upsert_alias(&s_b).await.unwrap();
+        let show_b = MediaItem {
+            id: "anime:222222".into(),
+            ids: ExternalIds {
+                tmdb: Some(222222),
+                imdb: Some("tt22222222".into()),
+                trakt: None,
+            },
+            ..unhydrated.clone()
+        };
+        brain.db.upsert_catalog_items(&[show_b]).await.unwrap();
+        assert_eq!(
+            brain.subtitle_coordinates_for_media(&format!("work:{split}"), Some(1), Some(14)).await,
+            (MediaKind::Anime, Some("tt22222222".into()), Some(222222), Some(1), Some(2))
+        );
+
+        // Wrestling Special with a TMDb movie alias respects the opt-in gate and resolves as Movie when on.
+        let ple = brain
+            .db
+            .create_work(&velvet_proto::works::WorkRecord::new(
+                velvet_proto::works::EntityKind::Special,
+                velvet_proto::works::WorkDomain::Wrestling,
+                "WrestleMania",
+            ))
+            .await
+            .unwrap();
+        let mut ple_tmdb = velvet_proto::works::EntityAlias::new("tmdb", "movie", "555555", ple);
+        ple_tmdb.state = velvet_proto::works::AliasState::Confirmed;
+        brain.db.upsert_alias(&ple_tmdb).await.unwrap();
+        assert_eq!(
+            brain.subtitle_coordinates_for_media(&format!("work:{ple}"), None, None).await,
+            (MediaKind::Series, None, None, None, None),
+            "wrestling subtitle lookup stays silent while wrestling is off"
         );
 
         drop(brain);

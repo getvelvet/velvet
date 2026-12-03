@@ -989,3 +989,45 @@ async fn a_night_mix_change_ignores_a_negative_position() {
     rig.service.shutdown().await;
     let _ = std::fs::remove_dir_all(&rig.data);
 }
+
+#[test]
+fn ahead_window_bounds_wait_in_seconds_not_segment_count() {
+    // Anime-style long GOPs (5–10 s each): 4 segments ahead is already 34 s.
+    let segments = hls::segments_from_keyframes(
+        &[0, 5_000, 10_000, 20_000, 28_000, 36_000, 44_000, 54_000, 64_000],
+        74_000,
+    )
+    .unwrap();
+    // Always covers already-written segments and the immediate next segment (even a 10 s GOP).
+    assert!(within_ahead_window(&segments, Some(2), 0, 2));
+    assert!(within_ahead_window(&segments, Some(2), 0, 3));
+    // Short hop within AHEAD_SECS (16 s) stays on the running generation (seg 4 ends at 36 s, frontier 20 s -> 16 s).
+    assert!(within_ahead_window(&segments, Some(2), 0, 4));
+    // Farther jump (> 16 s ahead, only 3 segments away!) triggers an immediate seeked respawn.
+    assert!(!within_ahead_window(&segments, Some(2), 0, 5));
+    // Before any segment is written, the starting segment is always covered.
+    assert!(within_ahead_window(&segments, None, 2, 2));
+    assert!(!within_ahead_window(&segments, None, 0, 4));
+}
+
+#[test]
+fn prune_vod_behind_removes_only_segments_older_than_keep_window_and_keeps_init() {
+    let dir = scratch("prune");
+    let segments = hls::segments_from_keyframes(
+        &[0, 20_000, 40_000, 60_000, 80_000, 100_000],
+        120_000,
+    )
+    .unwrap();
+    std::fs::write(dir.join("init.mp4"), b"init").unwrap();
+    for i in 0..segments.len() {
+        std::fs::write(dir.join(format!("{i}.m4s")), b"seg").unwrap();
+    }
+    // Viewer at seg/5 (starts at 100 s): cutoff = 40 s. seg/0 (0..20) is strictly < 40 s -> pruned;
+    // seg/1 (20..40) ends at 40 s (kept); seg/2..5 and init.mp4 stay intact.
+    prune_vod_behind(&segments, &dir, 5);
+    assert!(dir.join("init.mp4").exists(), "init.mp4 is never pruned");
+    assert!(!dir.join("0.m4s").exists(), "seg older than 60 s behind viewer is pruned");
+    assert!(dir.join("2.m4s").exists());
+    assert!(dir.join("5.m4s").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

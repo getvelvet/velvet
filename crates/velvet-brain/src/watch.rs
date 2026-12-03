@@ -68,8 +68,18 @@ const MAX_SESSIONS: usize = 16;
 const CANDIDATE_TTL: Duration = Duration::from_secs(15 * 60);
 const MAX_CANDIDATES: usize = 2048;
 const MAX_START_KEYS: usize = 128;
-/// Segments a running generation may lag behind a request before it is replaced.
-const AHEAD_SEGMENTS: usize = 12;
+/// Media seconds a running VOD generation may lag behind a requested segment before it is
+/// replaced with a freshly seeked child. At `-readrate 2`, 16 s of media finishes in ~8 s,
+/// staying comfortably inside `STARTUP_DEADLINE` even if upstream delivers 1.3×.
+const AHEAD_SECS: f64 = 16.0;
+/// Closed-loop lead cap for VOD remuxing: pause `ffmpeg` (`SIGSTOP`) when it gets more than
+/// this many media seconds ahead of the viewer's last requested segment, and resume below
+/// `RESUME_LEAD_SECS`. Keeps scratch disk and debrid bandwidth bounded on long 4K remuxes.
+const MAX_LEAD_SECS: f64 = 75.0;
+const RESUME_LEAD_SECS: f64 = 45.0;
+/// Prune finished VOD `.m4s` segments older than this behind the viewer's current segment
+/// (never pruning `init.mp4`). A rewind further back simply respawns a seeked generation.
+const KEEP_BEHIND_SECS: f64 = 60.0;
 const REAP_EVERY: Duration = Duration::from_secs(5);
 
 /// The relay dispatches by the origin the Brain resolved.
@@ -238,6 +248,11 @@ struct GenSlot {
     child: Option<Supervised>,
     dir: Option<PathBuf>,
     start_segment: usize,
+    /// Last VOD segment the viewer requested from this generation (drives closed-loop lead pacing).
+    last_requested_segment: Option<usize>,
+    /// Last observed `(highest_segment, at)` while unpaused, so a hung generation that wrote
+    /// one segment and then stalled forever is caught and replaced.
+    last_progress: Option<(Option<usize>, Instant)>,
     /// When this generation must have written media by: the deadline of the request that
     /// started it. A late spawn inherits what is left of that request's clock, never a
     /// fresh one of its own.
@@ -1287,6 +1302,10 @@ impl WatchService {
                     session.parked.store(!failed_event, Ordering::SeqCst);
                 }
                 let _ = tokio::fs::remove_dir_all(&session.dir).await;
+            } else if let Some(segments) = session.segments()
+                && let Ok(mut slot) = session.slot.try_lock()
+            {
+                pace_vod_generation(segments, &mut slot);
             }
         }
     }
@@ -1358,6 +1377,9 @@ impl WatchService {
                 if session.revision() != revision {
                     return Err(WatchError::NotFound);
                 }
+                if let Some(n) = segment {
+                    slot.last_requested_segment = Some(n);
+                }
                 if let Some(dir) = slot.dir.clone() {
                     let file = match segment {
                         Some(n) => dir.join(format!("{n}.m4s")),
@@ -1367,35 +1389,73 @@ impl WatchService {
                     // complete once the first media segment is.
                     let ready = regular_file(&file) && (segment.is_some() || highest_segment(&dir).is_some());
                     if ready {
+                        if let Some(n) = segment {
+                            prune_vod_behind(segments, &dir, n);
+                        }
+                        pace_vod_generation(segments, &mut slot);
                         return Ok(file);
                     }
                 }
+                // Resume a lead-paused child immediately when the viewer needs a segment that
+                // isn't on disk yet.
+                if let Some(child) = slot.child.as_mut()
+                    && child.is_paused()
+                {
+                    child.resume();
+                    let cur = slot.dir.as_deref().and_then(highest_segment);
+                    slot.last_progress = Some((cur, Instant::now()));
+                }
+                let highest = slot.dir.as_deref().and_then(highest_segment);
+                update_vod_progress(&mut slot, highest);
                 // If the request's clock is already spent, discard our own timed-out
                 // generation (or a stalled one) without starting a fresh respawn.
                 if Instant::now() >= deadline {
-                    if spawned_gen == Some(slot.generation) || self.stalled(&slot, Output::Media) {
+                    tracing::warn!(
+                        sid = %session.sid,
+                        generation = slot.generation,
+                        segment = ?segment,
+                        start_segment = slot.start_segment,
+                        highest = ?highest,
+                        "watch vod_file timed out waiting for segment"
+                    );
+                    if spawned_gen == Some(slot.generation)
+                        || self.stalled(&slot, Output::Media)
+                        || self.vod_progress_stalled(&slot)
+                    {
                         discard_generation(&mut slot).await;
                     }
                     return Err(WatchError::Timeout);
                 }
                 // A generation another request left behind (it gave up or was cancelled)
-                // that is past its own deadline without media is dead: it goes, and this
-                // request starts clean on its own clock.
-                if spawned_gen.is_none() && self.stalled(&slot, Output::Media) {
+                // that is past its own deadline without media (or stopped making progress)
+                // is dead: it goes, and this request starts clean on its own clock.
+                if spawned_gen.is_none()
+                    && (self.stalled(&slot, Output::Media) || self.vod_progress_stalled(&slot))
+                {
                     discard_generation(&mut slot).await;
                 }
-                let highest = slot.dir.as_deref().map(highest_segment).unwrap_or(None);
+                let highest = slot.dir.as_deref().and_then(highest_segment);
                 let alive = slot.child.as_mut().is_some_and(|c| !c.exited());
                 let covers = match segment {
                     None => slot.dir.is_some() && alive,
                     Some(n) => {
+                        // We already verified `n.m4s` is not on disk above. If `ffmpeg` has
+                        // already written past `n` (e.g. `n.m4s` was pruned behind the viewer),
+                        // this generation will never write `n.m4s` again — respawn cleanly.
                         alive
                             && n >= slot.start_segment
-                            && n <= highest.unwrap_or(slot.start_segment) + AHEAD_SEGMENTS
+                            && highest.is_none_or(|h| n > h)
+                            && within_ahead_window(segments, highest, slot.start_segment, n)
                     }
                 };
                 if !covers {
                     if let Some(mine) = spawned_gen {
+                        tracing::warn!(
+                            sid = %session.sid,
+                            generation = slot.generation,
+                            segment = ?segment,
+                            "watch vod generation exited before writing requested segment"
+                        );
                         // Only discard the generation this request started; a concurrent
                         // seek may have already replaced it with a newer generation.
                         if slot.generation == mine {
@@ -1407,6 +1467,12 @@ impl WatchService {
                     spawned_gen = Some(slot.generation);
                 }
                 if Instant::now() >= deadline {
+                    tracing::warn!(
+                        sid = %session.sid,
+                        generation = slot.generation,
+                        segment = ?segment,
+                        "watch vod_file timed out after respawn"
+                    );
                     // The request's time is spent. Discard our own generation if it is
                     // still the current one, or any generation past its own deadline with
                     // no media at all, without touching a newer replacement generation.
@@ -1552,6 +1618,19 @@ impl WatchService {
         slot.due.is_some_and(|due| Instant::now() >= due) && slot.dir.as_deref().is_some_and(|d| !output.written(d))
     }
 
+    /// An unpaused VOD generation that has produced no new segment for an entire startup
+    /// deadline while a viewer is waiting for a later segment.
+    fn vod_progress_stalled(&self, slot: &GenSlot) -> bool {
+        let Some(child) = slot.child.as_ref() else {
+            return false;
+        };
+        if child.is_paused() {
+            return false;
+        }
+        slot.last_progress
+            .is_some_and(|(_, at)| at.elapsed() >= self.startup_deadline())
+    }
+
     /// Replace the session's generation with one starting at segment `start`, due by the
     /// requesting call's `due`. The old loader is discarded: its child reaped and its
     /// directory removed. A request with no time left starts nothing.
@@ -1617,6 +1696,8 @@ impl WatchService {
         slot.child = Some(child);
         slot.dir = Some(scratch.disarm());
         slot.start_segment = start;
+        slot.last_requested_segment = Some(start);
+        slot.last_progress = Some((None, Instant::now()));
         slot.due = Some(due);
         Ok(())
     }
@@ -1636,6 +1717,98 @@ async fn lock_slot_until<'a>(
         return Err(WatchError::Timeout);
     };
     tokio::time::timeout(left, slot.lock()).await.map_err(|_| WatchError::Timeout)
+}
+
+/// Update the last-observed progress timestamp whenever `highest` advances.
+fn update_vod_progress(slot: &mut GenSlot, highest: Option<usize>) {
+    match slot.last_progress {
+        Some((prev, _)) if prev == highest => {}
+        _ => slot.last_progress = Some((highest, Instant::now())),
+    }
+}
+
+/// Closed-loop lead pacing: pause `ffmpeg` when it gets more than `MAX_LEAD_SECS` ahead of
+/// the viewer's last requested segment, and resume when the lead falls under `RESUME_LEAD_SECS`.
+fn pace_vod_generation(segments: &[hls::Segment], slot: &mut GenSlot) {
+    let Some(dir) = slot.dir.as_deref() else {
+        return;
+    };
+    let Some(child) = slot.child.as_mut() else {
+        return;
+    };
+    if child.exited() {
+        return;
+    }
+    let Some(highest) = highest_segment(dir) else {
+        return;
+    };
+    let Some(highest_seg) = segments.get(highest) else {
+        return;
+    };
+    let anchor = slot.last_requested_segment.unwrap_or(slot.start_segment);
+    let Some(anchor_seg) = segments.get(anchor) else {
+        return;
+    };
+    let lead = (highest_seg.start + highest_seg.duration) - (anchor_seg.start + anchor_seg.duration);
+    if lead > MAX_LEAD_SECS {
+        child.pause();
+    } else if lead < RESUME_LEAD_SECS && child.is_paused() {
+        child.resume();
+        slot.last_progress = Some((Some(highest), Instant::now()));
+    }
+}
+
+/// Delete finished VOD `.m4s` files strictly older than `KEEP_BEHIND_SECS` behind segment `at`,
+/// keeping `init.mp4` intact so scratch disk stays bounded on long movies.
+fn prune_vod_behind(segments: &[hls::Segment], dir: &Path, at: usize) {
+    let Some(cur) = segments.get(at) else {
+        return;
+    };
+    let cutoff = cur.start - KEEP_BEHIND_SECS;
+    if cutoff <= 0.0 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(n) = name.to_str().and_then(|s| s.strip_suffix(".m4s")).and_then(|s| s.parse::<usize>().ok()) else {
+            continue;
+        };
+        if n < at
+            && let Some(seg) = segments.get(n)
+            && seg.start + seg.duration < cutoff
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Does a running VOD generation starting at `start_segment` (currently finished through
+/// `highest`) reasonably cover `wanted` without needing a fresh seeked respawn?
+/// Always covers `<= highest`, the immediate next segment `highest + 1`, and the starting
+/// segment before the first file appears; farther jumps are bounded by [`AHEAD_SECS`].
+fn within_ahead_window(
+    segments: &[hls::Segment],
+    highest: Option<usize>,
+    start_segment: usize,
+    wanted: usize,
+) -> bool {
+    let Some(target) = segments.get(wanted) else {
+        return false;
+    };
+    let wanted_end = target.start + target.duration;
+    match highest {
+        Some(h) if wanted <= h + 1 => true,
+        Some(h) => segments
+            .get(h)
+            .is_some_and(|cur| wanted_end - (cur.start + cur.duration) <= AHEAD_SECS),
+        None if wanted == start_segment => true,
+        None => segments
+            .get(start_segment)
+            .is_some_and(|first| wanted_end - first.start <= AHEAD_SECS),
+    }
 }
 
 /// A real place in a title (seconds): finite and not negative.
@@ -1674,6 +1847,8 @@ async fn discard_generation(slot: &mut GenSlot) -> bool {
     let had = slot.child.is_some() || slot.dir.is_some();
     let mut scratch = ScratchGuard(slot.dir.take());
     slot.due = None;
+    slot.last_requested_segment = None;
+    slot.last_progress = None;
     if let Some(child) = slot.child.take() {
         child.terminate().await;
     }

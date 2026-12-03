@@ -746,6 +746,9 @@ button {
   overscroll-behavior: contain;
   padding: 4px 16px calc(env(safe-area-inset-bottom, 0px) + 20px);
 }
+/* Any scrollable flex-column sheet body (.title-body, .connection-body, .lights-out-form):
+   keep direct children from shrinking to 0px when overflow:hidden items meet a long list. */
+.sheet-body > * { flex-shrink: 0; }
 
 .search-form { padding: 0 16px; }
 #search-input {

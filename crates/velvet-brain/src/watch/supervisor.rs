@@ -104,9 +104,9 @@ pub fn remux_argv(args: &RemuxArgs) -> Vec<String> {
     let mut argv: Vec<String> = [
         "-hide_banner", "-nostdin", "-loglevel", "error",
         "-protocol_whitelist", "http,tcp",
-        "-rw_timeout", "5000000",
-        "-readrate", "1",
-        "-readrate_initial_burst", "24",
+        "-rw_timeout", "10000000",
+        "-readrate", "2",
+        "-readrate_initial_burst", "36",
     ]
     .iter()
     .map(|s| (*s).to_string())
@@ -182,6 +182,7 @@ pub struct Supervised {
     child: Child,
     _permit: OwnedSemaphorePermit,
     pub started: Instant,
+    paused: bool,
 }
 
 impl Supervised {
@@ -189,14 +190,53 @@ impl Supervised {
         self.child.id()
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.paused
+    }
+
     /// Exited already?
     pub fn exited(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(Some(_)))
     }
 
+    /// Pause a child running far ahead of the viewer (`SIGSTOP` on Unix) so scratch disk
+    /// stays bounded without discarding the generation.
+    pub fn pause(&mut self) {
+        if self.paused {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id()
+            && let Ok(pid) = i32::try_from(pid)
+        {
+            // SAFETY: plain `kill(2)` on our own unreaped child pid.
+            if unsafe { libc::kill(pid, libc::SIGSTOP) } == 0 {
+                self.paused = true;
+            }
+        }
+    }
+
+    /// Resume a paused child (`SIGCONT` on Unix).
+    pub fn resume(&mut self) {
+        if !self.paused {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id()
+            && let Ok(pid) = i32::try_from(pid)
+        {
+            // SAFETY: plain `kill(2)` on our own unreaped child pid.
+            unsafe {
+                libc::kill(pid, libc::SIGCONT);
+            }
+        }
+        self.paused = false;
+    }
+
     /// `SIGTERM`, [`TERM_GRACE`], `SIGKILL`, `wait` — always reaped. (Off Unix there is
     /// no `SIGTERM`: the child is killed and reaped straight away.)
     pub async fn terminate(mut self) {
+        self.resume();
         #[cfg(unix)]
         if let Some(pid) = self.child.id()
             && let Ok(pid) = i32::try_from(pid)
@@ -244,7 +284,7 @@ pub async fn spawn(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| SpawnError { busy: false })?;
-    Ok(Supervised { child, _permit: permit, started: Instant::now() })
+    Ok(Supervised { child, _permit: permit, started: Instant::now(), paused: false })
 }
 
 #[cfg(test)]
@@ -272,8 +312,8 @@ mod tests {
         let joined = argv.join(" ");
         for must in [
             "-protocol_whitelist http,tcp",
-            "-rw_timeout 5000000",
-            "-readrate 1 -readrate_initial_burst 24",
+            "-rw_timeout 10000000",
+            "-readrate 2 -readrate_initial_burst 36",
             "-noaccurate_seek -ss 6.250 -f matroska -i http://127.0.0.1:40000/src/abc?k=tok",
             "-map 0:v:0 -map 0:a:2",
             "-tag:v hvc1",

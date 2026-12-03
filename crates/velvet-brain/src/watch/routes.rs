@@ -892,6 +892,42 @@ async fn start_watch(
         .and_then(|p| p.facts.duration_ms)
         .map(|ms| ms as f64 / 1000.0);
     let audio_channels = chosen.facts.as_ref().and_then(|f| f.main_audio?.channels);
+    // Auto-prefer English subtitles on direct browser playback when the selected audio
+    // track is non-English (e.g., Japanese anime), falling back to the title's original
+    // language when the audio track is untagged. Keeps subs off by default for English audio.
+    let audio_lang = chosen
+        .facts
+        .as_ref()
+        .and_then(|facts| {
+            let main = facts.main_audio?;
+            facts
+                .audio_tracks
+                .iter()
+                .enumerate()
+                .find(|(ordinal, t)| t.stream_index.unwrap_or(*ordinal) == main.index)
+                .and_then(|(_, t)| t.lang.as_deref())
+                .and_then(crate::subtitles::normalize_lang_code)
+        });
+    let effective_audio_lang = match audio_lang {
+        Some(lang) => Some(lang),
+        None => match state.original_language_for_media(&wire_media_id).await {
+            Some(lang) => Some(lang),
+            None => match wire_work_id {
+                Some(wid) => state
+                    .db
+                    .get_work(wid)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|w| w.original_lang)
+                    .and_then(|l| crate::subtitles::normalize_lang_code(&l)),
+                None => None,
+            },
+        },
+    };
+    let preferred_subtitle_lang = effective_audio_lang
+        .filter(|lang| lang != "en")
+        .map(|_| "en".to_string());
     // Commit the debrid lease BEFORE publishing the session so eviction or shutdown can never miss it.
     let debrid_lease = chosen.reservation.map(|reservation| {
         let lease_id = reservation.commit(
@@ -923,7 +959,7 @@ async fn start_watch(
             from_name: None,
             from_playback_id: None,
             duration_secs,
-            preferred_subtitle_lang: None,
+            preferred_subtitle_lang,
             expected_lease,
         },
         owner_principal: principal.id.clone(),
@@ -1231,15 +1267,21 @@ impl Session {
         }
         let preferred = self.meta.preferred_subtitle_lang.as_deref();
         if self.source.local().is_some() {
-            let mut found = crate::playhead::session_subtitles(state, self).await;
-            sort_subtitles(&mut found, preferred);
-            *self.subtitles.lock().unwrap() = Some(found);
+            if let Some(mut found) = crate::playhead::session_subtitles(state, self).await {
+                sort_subtitles(&mut found, preferred);
+                *self.subtitles.lock().unwrap() = Some(found);
+            }
             return;
         }
-        let (mut found, preferred_tracks) = tokio::join!(
+        let (found, preferred_tracks) = tokio::join!(
             crate::playhead::session_subtitles(state, self),
             preferred_session_subtitles(state, self),
         );
+        // Never cache a transient provider error as an empty list permanently; leave the
+        // slot `None` so a follow-up `GET /api/v1/watch/{sid}` retries cleanly.
+        let Some(mut found) = found else {
+            return;
+        };
         found.extend(preferred_tracks);
         sort_subtitles(&mut found, preferred);
         *self.subtitles.lock().unwrap() = Some(found);
@@ -1346,23 +1388,18 @@ async fn preferred_session_subtitles(state: &Arc<BrainState>, session: &Session)
     let Some(lang) = meta.preferred_subtitle_lang.as_deref().filter(|lang| *lang != "en") else {
         return Vec::new();
     };
-    let (imdb_id, tmdb_id) = state.imdb_and_tmdb_for_media(&meta.media_id).await;
+    let (kind, imdb_id, tmdb_id, season, episode) = state
+        .subtitle_coordinates_for_media(&meta.media_id, meta.season, meta.episode)
+        .await;
     if imdb_id.is_none() && tmdb_id.is_none() {
         return Vec::new();
     }
-    let kind = if meta.media_id.starts_with("movie:") {
-        velvet_proto::MediaKind::Movie
-    } else if meta.media_id.starts_with("anime:") || velvet_db::is_native_media_id(&meta.media_id) {
-        velvet_proto::MediaKind::Anime
-    } else {
-        velvet_proto::MediaKind::Series
-    };
     let request = velvet_proto::SubtitleSearchRequest {
         kind,
         imdb_id,
         tmdb_id,
-        season: meta.season,
-        episode: meta.episode,
+        season,
+        episode,
         languages: vec![lang.into()],
         filename: session.source.filename.clone(),
         info_hash: session.source.info_hash.clone(),

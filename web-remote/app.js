@@ -83,7 +83,7 @@
   const UNDO_TOAST_MS = 6000;
   const WATCH_REPORT_MS = 10000;
   const WATCH_FORWARD_SECS = 30;
-  const WATCH_BEHIND_SECS = 30;
+  const WATCH_BEHIND_SECS = 20;
   const CATCH_PLAN_RETRY_MS = 30000;
   const WATCHED_PERCENT = 90; // mirrors the TV's WATCHED_PERCENT_TV
   const SLEEP_STEPS = ["off", 15, 30, 45, "episode"];
@@ -8490,6 +8490,9 @@
     let durationSet = false;
     let readyFired = false;
     let abortUpdate = null;
+    let forwardSecs = WATCH_FORWARD_SECS;
+    let pending = null; // { index, bytes }: keep refused segment bytes across QuotaExceededError
+    let quotaStalledAt = null;
 
     const ranges = () => (buffer ? buffer.buffered : video.buffered);
     function cursor() {
@@ -8511,6 +8514,24 @@
         if (r.start(i) < t + gap && r.end(i) > t) return r.end(i) - Math.max(t, r.start(i));
       }
       return 0;
+    }
+    /** If the playhead is stuck in a tiny open-GOP / audio-video boundary gap (<0.6 s), nudge across it. */
+    function bridgeSmallGap() {
+      if (pendingSeek() !== null || video.paused || video.seeking || !video.readyState) return false;
+      const t = Number(video.currentTime) || 0;
+      if (isBuffered(t)) return false;
+      const r = ranges();
+      for (let i = 0; i < r.length; i++) {
+        const start = r.start(i);
+        const end = r.end(i);
+        if (start > t && start - t <= 0.6 && end > start + 0.05) {
+          try {
+            video.currentTime = Math.min(start + 0.01, (start + end) / 2);
+            return true;
+          } catch { return false; }
+        }
+      }
+      return false;
     }
     function update(run) {
       return new Promise((resolve, reject) => {
@@ -8547,20 +8568,56 @@
         }
       });
     }
+    /**
+     * Keyframe-aligned eviction: MSE's coded-frame-removal deletes through to the next keyframe,
+     * so removing at an arbitrary `cursor - keep` can nuke a 10 s anime GOP under the playhead.
+     * Snap the eviction boundary strictly to a segment start before the playhead's current GOP.
+     */
     async function evict(keep = WATCH_BEHIND_SECS) {
       const r = ranges();
-      const end = cursor() - keep;
-      if (!r.length || end <= r.start(0) + 1) return;
+      if (!r.length) return false;
+      const t = cursor();
+      let end = t - keep;
+      const segments = playlist?.segments;
+      if (segments?.length) {
+        const curIdx = segmentIndexAt(segments, t);
+        const safeCeiling = curIdx > 0 ? segments[curIdx].start - 0.05 : 0;
+        if (safeCeiling <= r.start(0) + 0.5) return false;
+        let aligned = 0;
+        for (let i = 0; i < curIdx; i++) {
+          const segEnd = segments[i].start + segments[i].duration;
+          if (segEnd <= end) aligned = segEnd;
+          else break;
+        }
+        end = Math.min(aligned, safeCeiling);
+      }
+      if (end <= r.start(0) + 0.5) return false;
       await update(() => buffer.remove(0, end));
+      return true;
     }
-    async function append(bytes, current) {
+    async function append(bytes, current, { allowDefer = false } = {}) {
       try {
         await update(() => buffer.appendBuffer(bytes));
+        return true;
       } catch (err) {
         if (err?.name !== "QuotaExceededError") throw err;
-        if (!current()) return;
-        await evict(5);
-        if (current()) await update(() => buffer.appendBuffer(bytes));
+        if (!current()) return false;
+        // Shrink the session's forward budget on quota pressure and evict only complete played
+        // GOPs strictly before the playhead's segment.
+        const ahead = bufferedAhead();
+        if (ahead > 0) forwardSecs = Math.max(8, Math.min(forwardSecs, Math.floor(ahead * 0.7)));
+        const freed = await evict(0);
+        if (!current()) return false;
+        if (freed) {
+          try {
+            await update(() => buffer.appendBuffer(bytes));
+            return true;
+          } catch (err2) {
+            if (err2?.name !== "QuotaExceededError") throw err2;
+          }
+        }
+        if (allowDefer && bufferedAhead() > 2) return false;
+        throw err;
       }
     }
     async function fetchMedia(url, read) {
@@ -8607,6 +8664,8 @@
         if (queuedSeek !== null || next < 0) {
           next = segmentIndexAt(playlist.segments, queuedSeek ?? startAt);
           queuedSeek = null;
+          pending = null;
+          quotaStalledAt = null;
         }
         const applyDuration = () => {
           if (durationSet || mediaSource.readyState !== "open") return;
@@ -8634,21 +8693,61 @@
         applyDuration();
         onBuffered?.(ranges());
         const segments = playlist.segments;
-        while (next < segments.length && isBuffered(segments[next].start + segments[next].duration / 2)) next++;
-        if (next < segments.length && bufferedAhead() < WATCH_FORWARD_SECS) {
-          const bytes = await fetchMedia(segments[next].url, "arrayBuffer");
-          if (!current()) return;
-          await append(bytes, current);
-          if (!current()) return;
-          next++;
-          applyDuration();
-          onBuffered?.(ranges());
-          if (!readyFired && bufferedAhead() > 0) {
-            readyFired = true;
-            onReady?.();
+        // Self-heal if a tiny boundary gap opened or playback landed outside buffered media.
+        if (segments.length > 0 && pendingSeek() === null && !isBuffered(cursor())) {
+          if (!bridgeSmallGap()) {
+            const curIdx = segmentIndexAt(segments, cursor());
+            if (curIdx < next) {
+              next = curIdx;
+              pending = null;
+            }
           }
-          await evict();
-          again = 0;
+        }
+        while (next < segments.length && isBuffered(segments[next].start + segments[next].duration / 2)) {
+          if (pending && pending.index === next) pending = null;
+          next++;
+        }
+        const needMore = next < segments.length && (pending?.index === next || bufferedAhead() < forwardSecs);
+        if (needMore) {
+          // If the last append hit QuotaExceededError, wait for actual playback progress before
+          // retrying the SAME cached bytes — never re-downloading or suppressing the watchdog.
+          const playPos = Number(video.currentTime) || 0;
+          if (pending && pending.index === next && quotaStalledAt !== null && Math.abs(playPos - quotaStalledAt) < 1.0 && bufferedAhead() > 2) {
+            if (!readyFired && bufferedAhead() > 0) {
+              readyFired = true;
+              onReady?.();
+            }
+            again = 1000;
+          } else {
+            const bytes = pending && pending.index === next
+              ? pending.bytes
+              : await fetchMedia(segments[next].url, "arrayBuffer");
+            if (!current()) return;
+            const appended = await append(bytes, current, { allowDefer: true });
+            if (!current()) return;
+            if (!appended) {
+              pending = { index: next, bytes };
+              quotaStalledAt = Number(video.currentTime) || 0;
+              if (!readyFired && bufferedAhead() > 0) {
+                readyFired = true;
+                onReady?.();
+              }
+              again = 1000;
+            } else {
+              pending = null;
+              quotaStalledAt = null;
+              next++;
+              applyDuration();
+              onBuffered?.(ranges());
+              onActivity?.();
+              if (!readyFired && bufferedAhead() > 0) {
+                readyFired = true;
+                onReady?.();
+              }
+              await evict();
+              again = 0;
+            }
+          }
         } else {
           // Only declare readiness when playable media is actually buffered at the playhead
           // — never after init.mp4 alone on an empty Event playlist (#75).
@@ -8660,13 +8759,17 @@
             try { mediaSource.endOfStream(); } catch { /* already ended */ }
           }
         }
-        failures = 0;
+        if (!(pending && quotaStalledAt !== null)) failures = 0;
       } catch (err) {
         if (!current()) return;
         if (!vod && (err?.status === 404 || err?.status === 502)) {
           // The generation disappeared or ended without completing its playlist.
           stopped = true;
           onFatal?.(err);
+        } else if (vod && err?.status === 504) {
+          // Segment still being generated on the brain: retry calmly without burning fatal budget;
+          // the real stall watchdog still recovers if playback actually freezes.
+          again = 1000;
         } else if (err?.name !== "AbortError") {
           failures += 1;
           again = 1500;
@@ -8686,6 +8789,8 @@
       if (cleaned) return;
       cleaned = true;
       stopped = true;
+      pending = null;
+      quotaStalledAt = null;
       clearTimeout(timer);
       controller?.abort();
       abortUpdate?.();
@@ -8711,6 +8816,8 @@
     return {
       seeking(target) {
         queuedSeek = target;
+        pending = null;
+        quotaStalledAt = null;
         seekVersion += 1;
         failures = 0;
         controller?.abort();
@@ -8727,6 +8834,7 @@
 
   const WATCH_STALL_MS = 15000;
   const WATCH_STARTUP_STALL_MS = 28000;
+  const WATCH_RECOVERY_RESET_MS = 30000;
   let watchMedia = null;
 
   function watchActive() {
@@ -8914,6 +9022,11 @@
     if (Math.abs(at - media.lastTime) < 0.05) return;
     media.started = true;
     media.lastTime = at;
+    const now = Date.now();
+    if (!media.sustainedSince) media.sustainedSince = now;
+    else if (media.recoveryUsed && now - media.sustainedSince >= WATCH_RECOVERY_RESET_MS) {
+      media.recoveryUsed = false;
+    }
     clearTimeout(media.stallTimer);
     media.stallTimer = 0;
     armStallTimer(media);
@@ -8985,7 +9098,7 @@
     const media = watchMedia = {
       metadata: false, started: false, internalSeek: null, seekVersion: 0, frame: null,
       wantPlay: autoplay, autoplayPending: autoplay, playAttempt: 0, lastTime: mediaStart, stallTimer: 0,
-      resuming: null, recoveryUsed, failed: false,
+      sustainedSince: 0, resuming: null, recoveryUsed, failed: false,
     };
     clearTimeout(watch.holdTimer);
     setHold("Getting it ready…");
@@ -9003,7 +9116,7 @@
         eventDuration,
         wantsPlay: () => media.wantPlay,
         pendingSeek: () => watch.pendingSeek,
-        onBuffered: (r) => { touchStallTimer(media); applyPendingSeek(r); },
+        onBuffered: (r) => { applyPendingSeek(r); },
         onReady: () => {
           recordWatchDiag("ready");
           if (watchMedia === media && media.autoplayPending) tryPlay();
@@ -9843,6 +9956,18 @@
               merged.night_mix = item.change.night;
             }
             watch.session = merged;
+            // If the viewer hasn't manually picked subtitles and just switched audio language
+            // (e.g., Japanese -> English dub or vice versa), recalculate automatic captions.
+            if (Number.isInteger(item.change.audio_index) && !watch.subTouched && watch.session.subtitles?.length) {
+              const track = (watch.session.audio_tracks || []).find((t) => t.index === watch.session.audio_index);
+              const audioLang = langKey(track?.lang);
+              if (audioLang === "en") {
+                watch.subId = -1;
+              } else if (audioLang && audioLang !== "en") {
+                const pick = preferredSubtitle(watch.session.subtitles, watch.session.preferred_subtitle_lang || "en");
+                watch.subId = pick ? pick.id : -1;
+              }
+            }
             watch.mutResumeTarget = at;
             lastAttach = { at, recoveryUsed: lastAttach?.recoveryUsed ?? false };
             toast(item.describe(watch.session));
@@ -9950,11 +10075,16 @@
     $("watch-subs-list").replaceChildren(...rows);
   }
 
-  function openSubsSheet() {
-    if (!watch.session) return;
-    if (!watch.session.subtitles?.length) {
-      toast("No subtitles for this one yet");
-      return;
+  async function openSubsSheet() {
+    const session = watch.session;
+    if (!session) return;
+    if (!session.subtitles?.length) {
+      await refreshSessionInfo(session);
+      if (watch.session?.sid !== session.sid) return;
+      if (!watch.session.subtitles?.length) {
+        toast("No subtitles for this one yet");
+        return;
+      }
     }
     haptic();
     renderSubsSheet();

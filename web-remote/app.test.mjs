@@ -4088,3 +4088,146 @@ test("opt-in Wrestling: hidden with zero discovery calls while off, a fourth Bro
   await settle(20);
   assert.equal(discoveryCalls().length, 1, "no Wrestling discovery while off");
 });
+
+test("scrollable flex-column sheet bodies never shrink direct children to 0px when content overflows", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  assert.match(css, /\.sheet-body > \* \{\s*flex-shrink: 0;\s*\}/);
+});
+
+test("MSE feeder caches pending bytes on QuotaExceededError without re-fetching, never evicts the current GOP, and preserves stall watchdog", async (t) => {
+  const playlist = [
+    "#EXTM3U",
+    "#EXT-X-VERSION:7",
+    "#EXT-X-PLAYLIST-TYPE:VOD",
+    "#EXT-X-TARGETDURATION:10",
+    '#EXT-X-MAP:URI="init.mp4?c=cap&v=1"',
+    "#EXTINF:10.0,",
+    "seg/0.m4s?c=cap&v=1",
+    "#EXTINF:10.0,",
+    "seg/1.m4s?c=cap&v=1",
+    "#EXTINF:10.0,",
+    "seg/2.m4s?c=cap&v=1",
+    "#EXT-X-ENDLIST",
+  ].join("\n");
+
+  let seg1Fetches = 0;
+  let quotaActive = true;
+  let removedRanges = [];
+  let activities = 0;
+  let bufferedRanges = [[0, 10]];
+
+  const video = {
+    currentTime: 6,
+    paused: false,
+    seeking: false,
+    readyState: 4,
+    src: "",
+    get buffered() {
+      return {
+        length: bufferedRanges.length,
+        start: (i) => bufferedRanges[i][0],
+        end: (i) => bufferedRanges[i][1],
+      };
+    },
+  };
+
+  class FakeSourceBuffer extends EventTarget {
+    constructor() {
+      super();
+      this.mode = "segments";
+      this.updating = false;
+    }
+    get buffered() { return video.buffered; }
+    remove(start, end) {
+      removedRanges.push([start, end]);
+      this.updating = true;
+      queueMicrotask(() => {
+        this.updating = false;
+        this.dispatchEvent(new Event("updateend"));
+      });
+    }
+    appendBuffer(bytes) {
+      const label = new TextDecoder().decode(bytes);
+      if (label === "seg1" && quotaActive) {
+        const err = new Error("quota");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      if (label === "seg1") bufferedRanges = [[0, 20]];
+      if (label === "seg2") bufferedRanges = [[0, 30]];
+      this.updating = true;
+      queueMicrotask(() => {
+        this.updating = false;
+        this.dispatchEvent(new Event("updateend"));
+      });
+    }
+  }
+
+  class FakeMediaSource extends EventTarget {
+    constructor() {
+      super();
+      this.readyState = "open";
+      this.duration = NaN;
+      setTimeout(() => this.dispatchEvent(new Event("sourceopen")), 0);
+    }
+    addSourceBuffer() { return new FakeSourceBuffer(); }
+    endOfStream() { this.readyState = "ended"; }
+  }
+
+  const { remote } = watchRemote(
+    {
+      "GET /api/v1/watch/s1/index.m3u8": () => [200, playlist],
+      "GET /api/v1/watch/s1/init.mp4": () => [200, "init"],
+      "GET /api/v1/watch/s1/seg/0.m4s": () => [200, "seg0"],
+      "GET /api/v1/watch/s1/seg/1.m4s": () => {
+        seg1Fetches += 1;
+        return [200, "seg1"];
+      },
+      "GET /api/v1/watch/s1/seg/2.m4s": () => [200, "seg2"],
+    },
+    {
+      navigator: PIXEL,
+      globals: {
+        MediaSource: FakeMediaSource,
+        URL: Object.assign(URL, { createObjectURL: () => "blob:fake", revokeObjectURL: () => {} }),
+      },
+    },
+  );
+
+  const feeder = remote.api.createFeeder(video, {
+    src: "http://127.0.0.1:7420/api/v1/watch/s1/index.m3u8?c=cap&v=1",
+    mime: 'video/mp4; codecs="avc1.640028,mp4a.40.2"',
+    vod: true,
+    startAt: 0,
+    wantsPlay: () => true,
+    pendingSeek: () => null,
+    onBuffered: () => {},
+    onReady: () => {},
+    onActivity: () => { activities += 1; },
+    onFatal: () => { throw new Error("unexpected fatal"); },
+    onOutside: () => {},
+  });
+  t.after(() => feeder.destroy());
+
+  const tick = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+  await tick();
+  const activitiesAfterQuota = activities;
+  assert.equal(seg1Fetches, 1, "seg/1 fetched exactly once");
+  assert.equal(removedRanges.length, 0, "never evicts inside the playhead's active 10 s GOP (t=6 in seg/0)");
+
+  // Even if step is poked repeatedly while playhead is frozen at t=6, seg/1 is NOT re-fetched
+  // and onActivity (the stall watchdog) is NOT reset.
+  feeder.poke();
+  await tick();
+  assert.equal(seg1Fetches, 1, "cached pending bytes prevent duplicate network fetches");
+  assert.equal(activities, activitiesAfterQuota, "rejected quota retries never reset the stall watchdog");
+
+  // Once playback advances >= 1s and quota frees up, the cached seg/1 bytes append cleanly without re-fetching.
+  quotaActive = false;
+  video.currentTime = 7.5;
+  feeder.poke();
+  await tick();
+  assert.equal(seg1Fetches, 1, "appended seg/1 from cached bytes with zero re-downloads");
+  assert.ok(activities > activitiesAfterQuota, "real append signals activity");
+  feeder.destroy();
+});

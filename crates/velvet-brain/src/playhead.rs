@@ -558,32 +558,28 @@ pub(crate) async fn undo_catch(state: &Arc<BrainState>, session: &Arc<Session>) 
 }
 
 /// Subtitles for a session's title: one search, with Cue-Clock leases against the
-/// session's own server-owned source when it is Matroska.
-pub(crate) async fn session_subtitles(state: &Arc<BrainState>, session: &Session) -> Vec<velvet_proto::ExternalSubtitle> {
+/// session's own server-owned source when it is Matroska. Returns `None` on a transient
+/// provider error so the session does not cache an empty list permanently.
+pub(crate) async fn session_subtitles(state: &Arc<BrainState>, session: &Session) -> Option<Vec<velvet_proto::ExternalSubtitle>> {
     if let Some(source) = session.source.local() {
         let sidecars = state.db.local_sidecars(&source.file.file_id).await.unwrap_or_default();
         let langs = [session.meta.preferred_subtitle_lang.clone().unwrap_or_else(|| "en".into()), "en".into()];
-        return crate::local::stream::subtitles_for(&state.local.tickets, source, &sidecars, &langs);
+        return Some(crate::local::stream::subtitles_for(&state.local.tickets, source, &sidecars, &langs));
     }
     let meta = &session.meta;
-    let (imdb, tmdb) = state.imdb_and_tmdb_for_media(&meta.media_id).await;
+    let (kind, imdb, tmdb, season, episode) = state
+        .subtitle_coordinates_for_media(&meta.media_id, meta.season, meta.episode)
+        .await;
     if imdb.is_none() && tmdb.is_none() {
-        return Vec::new();
+        return Some(Vec::new());
     }
-    let kind = if meta.media_id.starts_with("movie:") {
-        velvet_proto::MediaKind::Movie
-    } else if meta.media_id.starts_with("anime:") || meta.media_id.starts_with("al:") || meta.media_id.starts_with("work:") {
-        velvet_proto::MediaKind::Anime
-    } else {
-        velvet_proto::MediaKind::Series
-    };
     let lang = "en".to_string();
     let request = velvet_proto::SubtitleSearchRequest {
         kind,
         imdb_id: imdb,
         tmdb_id: tmdb,
-        season: meta.season,
-        episode: meta.episode,
+        season,
+        episode,
         languages: vec![lang],
         filename: session.source.filename.clone(),
         info_hash: session.source.info_hash.clone(),
@@ -591,7 +587,7 @@ pub(crate) async fn session_subtitles(state: &Arc<BrainState>, session: &Session
     };
     let peer = session.sync_peer();
     let Ok(mut response) = state.search_subtitles_for_peer(request.clone(), peer).await else {
-        return Vec::new();
+        return None;
     };
     if let (Some(hash), Some(key)) = (session.source.info_hash.as_deref(), session.source.file_key)
         && session.source.demuxer() == "matroska"
@@ -605,7 +601,7 @@ pub(crate) async fn session_subtitles(state: &Arc<BrainState>, session: &Session
         );
         state.lease_subtitle_sync(&request, &mut response.subtitles, peer).await;
     }
-    response.subtitles
+    Some(response.subtitles)
 }
 
 /// A remembered audience never outlives its kind's rules: a phone's audience is sticky
