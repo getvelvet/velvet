@@ -1060,6 +1060,7 @@ pub const AppState = struct {
     curr_backdrop_key_len: usize = 0,
     prev_backdrop_seed: u32 = 0,
     curr_backdrop_seed: u32 = 0,
+    backdrop_section: types.Section = .movies,
 
     // Wall clock ("Ends at HH:MM")
     clock: clock.WallClock = .{},
@@ -1917,6 +1918,7 @@ pub const AppState = struct {
         self.feed_loading_secs = 0.0;
         self.pending_feed_key_len = 0;
         self.feed_failed = true;
+        self.syncBackdrop(false);
     }
 
     /// `velvet_proto::FeedPageResponse` — replaces (append=false) or extends (append=true) the active feed.
@@ -3789,6 +3791,33 @@ pub const AppState = struct {
         empty_sub: []const u8,
     };
 
+    /// True while the current browse surface is still waiting on its feed (as opposed to settled empty or failed).
+    pub fn browseWaiting(self: *const AppState) bool {
+        return self.feedPendingForCurrent() or
+            ((self.tabHasCategoryStrip(self.tab) or self.tab == .history) and self.activeRail() == null and !self.feed_failed);
+    }
+
+    pub fn continueEmptyHeadline(self: *const AppState) []const u8 {
+        return switch (self.section) {
+            .movies => "No movies in progress yet",
+            .tv_shows => "No shows in progress yet",
+            .anime => "No anime in progress yet",
+            .wrestling => "No wrestling in progress yet",
+            else => "Nothing in progress yet",
+        };
+    }
+
+    /// Formats the Continue Watching empty-state guidance from the current section's live tab labels,
+    /// so promoted tabs (Studios, Networks, This Season, This Week/Promotions/Shows/Events) stay exact.
+    pub fn continueEmptyHint(self: *const AppState, buf: []u8) []const u8 {
+        return std.fmt.bufPrint(buf, "Start something from {s}, {s}, {s} or {s}.", .{
+            self.tabLabel(.trending),
+            self.tabLabel(.popular),
+            self.tabLabel(.genres),
+            self.tabLabel(.lists),
+        }) catch "Start something from another tab.";
+    }
+
     pub fn browseCopy(self: *const AppState, tab: types.FilterTab) BrowseCopy {
         const fresh = "Fresh picks arrive from your Velvet Brain in a moment.";
         if (!self.tabHasCategoryStrip(tab)) {
@@ -3956,8 +3985,9 @@ pub const AppState = struct {
             }
         }
 
-        // Pass 2: legacy single "continue" rail
+        // Pass 2: legacy single "continue" rail (never pull Movies/generic items into Wrestling).
         if (want_landscape) {
+            if (self.section == .wrestling) return null;
             for (home.rails) |*r| {
                 if (std.mem.eql(u8, r.section, "continue") or std.mem.eql(u8, r.section, "all")) return r;
             }
@@ -8452,28 +8482,40 @@ pub const AppState = struct {
         self.grid_scroll_y.snap(self.gridScrollTarget());
     }
 
+    fn setBackdropKey(self: *AppState, next_key: []const u8, next_seed: u32, snap: bool) void {
+        if (std.mem.eql(u8, next_key, self.currBackdropKey()) and next_seed == self.curr_backdrop_seed) return;
+        @memcpy(self.prev_backdrop_key_buf[0..self.curr_backdrop_key_len], self.curr_backdrop_key_buf[0..self.curr_backdrop_key_len]);
+        self.prev_backdrop_key_len = self.curr_backdrop_key_len;
+        self.prev_backdrop_seed = self.curr_backdrop_seed;
+        const n = @min(next_key.len, self.curr_backdrop_key_buf.len);
+        @memcpy(self.curr_backdrop_key_buf[0..n], next_key[0..n]);
+        self.curr_backdrop_key_len = n;
+        self.curr_backdrop_seed = next_seed;
+        if (snap) {
+            self.prev_backdrop_key_len = 0;
+            self.prev_backdrop_seed = 0;
+            self.backdrop_crossfade.snap(1.0);
+        } else {
+            self.backdrop_crossfade.snap(0.0);
+            self.backdrop_crossfade.setTarget(1.0, self.reduced_motion);
+        }
+    }
+
     fn syncBackdrop(self: *AppState, snap: bool) void {
         if (self.heroItem()) |item| {
             if (snap) self.palette.snap(item.palette) else self.palette.setTarget(item.palette);
             const next_key = item.backdrop_path orelse item.landscape_path orelse item.poster_path orelse item.id;
             const next_seed = hashSeed(item.id);
-            if (!std.mem.eql(u8, next_key, self.currBackdropKey()) or next_seed != self.curr_backdrop_seed) {
-                @memcpy(self.prev_backdrop_key_buf[0..self.curr_backdrop_key_len], self.curr_backdrop_key_buf[0..self.curr_backdrop_key_len]);
-                self.prev_backdrop_key_len = self.curr_backdrop_key_len;
-                self.prev_backdrop_seed = self.curr_backdrop_seed;
-                const n = @min(next_key.len, self.curr_backdrop_key_buf.len);
-                @memcpy(self.curr_backdrop_key_buf[0..n], next_key[0..n]);
-                self.curr_backdrop_key_len = n;
-                self.curr_backdrop_seed = next_seed;
-                if (snap) {
-                    self.backdrop_crossfade.snap(1.0);
-                } else {
-                    self.backdrop_crossfade.snap(0.0);
-                    self.backdrop_crossfade.setTarget(1.0, self.reduced_motion);
-                }
-            }
+            self.setBackdropKey(next_key, next_seed, snap);
+            self.backdrop_section = self.section;
         } else {
             if (snap) self.palette.snap(types.AdaptivePalette.default) else self.palette.setTarget(types.AdaptivePalette.default);
+            // Hold art briefly while waiting for another tab inside the same section,
+            // but clear to the bare room on section change, feed failure, or settled empty state.
+            if (self.section != self.backdrop_section or !self.browseWaiting()) {
+                self.setBackdropKey("", 0, snap);
+                self.backdrop_section = self.section;
+            }
         }
     }
 
@@ -8505,6 +8547,10 @@ pub const AppState = struct {
         self.grid_scroll_y.step(dt, self.reduced_motion);
         self.settings_scroll_y.step(dt, self.reduced_motion);
         self.backdrop_crossfade.step(dt, self.reduced_motion);
+        if (self.backdrop_crossfade.value >= 0.999 and (self.prev_backdrop_key_len > 0 or self.prev_backdrop_seed != 0)) {
+            self.prev_backdrop_key_len = 0;
+            self.prev_backdrop_seed = 0;
+        }
         self.source_picker.scroll_y.step(dt, self.reduced_motion);
         self.source_picker.overlay_alpha.step(dt, self.reduced_motion);
         self.source_picker.cue_lamp.step(dt, self.reduced_motion);

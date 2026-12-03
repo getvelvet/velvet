@@ -112,12 +112,27 @@ pub struct WatchStartRequest {
     pub idempotency_key: Option<String>,
 }
 
+/// Browser device form factor reported in [`ScreenCaps`].
+/// Unknown values deserialize to [`ScreenForm::Unknown`] for forward compatibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScreenForm {
+    Phone,
+    Tablet,
+    Desktop,
+    #[serde(other)]
+    Unknown,
+}
+
 /// The catching screen, as its browser measured it (`POST /api/v1/plans`, `catch`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenCaps {
     /// `browser` for a phone or computer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_class: Option<crate::DeviceClass>,
+    /// `phone`, `tablet`, or `desktop`. Older clients omit this and behave as desktop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<ScreenForm>,
     /// Native HLS support reported by `<video>`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_hls: bool,

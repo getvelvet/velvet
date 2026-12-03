@@ -1031,3 +1031,94 @@ fn prune_vod_behind_removes_only_segments_older_than_keep_window_and_keeps_init(
     assert!(dir.join("5.m4s").exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn screen_form_bitrate_caps_and_phone_1080p_pinning() {
+    use velvet_proto::{DeviceProfile, ScreenCaps, ScreenForm};
+    assert_eq!(routes::screen_bitrate_cap(true, Some(ScreenForm::Phone)), 15);
+    assert_eq!(routes::screen_bitrate_cap(false, Some(ScreenForm::Phone)), 10);
+    assert_eq!(routes::screen_bitrate_cap(true, Some(ScreenForm::Tablet)), 25);
+    assert_eq!(routes::screen_bitrate_cap(false, Some(ScreenForm::Tablet)), 15);
+    assert_eq!(routes::screen_bitrate_cap(true, Some(ScreenForm::Desktop)), 40);
+    assert_eq!(routes::screen_bitrate_cap(false, Some(ScreenForm::Desktop)), 20);
+    assert_eq!(routes::screen_bitrate_cap(true, None), 40);
+    assert_eq!(routes::screen_bitrate_cap(true, Some(ScreenForm::Unknown)), 40);
+
+    // Forward-compat serde: unknown form factor deserializes without rejecting the request.
+    let parsed: ScreenCaps = serde_json::from_str(r#"{"form":"foldable","max_height":1440}"#).unwrap();
+    assert_eq!(parsed.form, Some(ScreenForm::Unknown));
+
+    // High-DPR phone (1440px short side) stays pinned to 1080p tier; desktop/tablet still gets 2160p.
+    let phone = ScreenCaps { form: Some(ScreenForm::Phone), max_height: Some(1440), ..Default::default() };
+    let dp_phone = DeviceProfile::for_screen(&phone, 15);
+    assert_eq!(dp_phone.max_height, 1080);
+    assert_eq!(dp_phone.max_bitrate_mbps, 15);
+
+    let desktop = ScreenCaps { form: Some(ScreenForm::Desktop), max_height: Some(1440), ..Default::default() };
+    assert_eq!(DeviceProfile::for_screen(&desktop, 40).max_height, 2160);
+}
+
+#[test]
+fn browser_shortlist_reserves_lightest_over_cap_fallback_and_excludes_hard_vetoes() {
+    use velvet_proto::{ScreenCaps, ScreenForm, StreamCandidate};
+    let screen = ScreenCaps { form: Some(ScreenForm::Phone), hevc: true, hevc_10: Some(true), ..Default::default() };
+    let cand = |id: &str, size_bytes: u64, score: i32, veto: u32| StreamCandidate {
+        id: id.into(),
+        provider: "torrentio".into(),
+        debrid_provider: Some("realdebrid".into()),
+        raw_title: format!("Show.1080p.WEB-DL.x264-{id}"),
+        filename: None,
+        info_hash: Some(id.into()),
+        file_idx: Some(0),
+        direct_url: None,
+        size_bytes,
+        seeders: 10,
+        cached: true,
+        parsed: velvet_proto::ParsedRelease {
+            resolution: 1080,
+            codec: "AVC".into(),
+            hdr: "SDR".into(),
+            dv_profile: None,
+            audio: "AAC".into(),
+            channels: "2.0".into(),
+            is_remux: false,
+            is_webdl: true,
+            is_cam: false,
+        },
+        score,
+        optical_badge: velvet_proto::OpticalAudioBadge::OpticalNative,
+        veto,
+        why: 0,
+        provenance: None,
+        veto_line: None,
+        release_group: None,
+        print: None,
+    };
+
+    // 3 in-budget candidates + 2 over-link cached prints: reserves slot 3 for the lightest over-link print.
+    let list = vec![
+        cand("ok1", 1_000_000_000, 90, 0),
+        cand("ok2", 1_200_000_000, 85, 0),
+        cand("ok3", 1_400_000_000, 80, 0),
+        cand("heavy_big", 6_000_000_000, i32::MIN, velvet_ranker::VETO_OVER_LINK),
+        cand("heavy_light", 3_000_000_000, i32::MIN, velvet_ranker::VETO_OVER_LINK),
+        cand("cam_bad", 500_000_000, i32::MIN, velvet_ranker::VETO_CAM),
+    ];
+    let picked = routes::browser_shortlist(&list, &screen);
+    let ids: Vec<&str> = picked.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, vec!["ok1", "ok2", "heavy_light"]);
+
+    // Sole over-link cached print still plays (never empty / NO_SOURCE), while CAM stays excluded.
+    let sole = vec![
+        cand("cam_bad", 500_000_000, i32::MIN, velvet_ranker::VETO_CAM),
+        cand("only_remux", 4_500_000_000, i32::MIN, velvet_ranker::VETO_OVER_LINK),
+    ];
+    let picked_sole = routes::browser_shortlist(&sole, &screen);
+    assert_eq!(picked_sole.len(), 1);
+    assert_eq!(picked_sole[0].id, "only_remux");
+
+    assert_eq!(
+        routes::replace_truth_lead("Same print · Stereo for headphones", "Sized for this phone"),
+        "Sized for this phone · Stereo for headphones"
+    );
+}

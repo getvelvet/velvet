@@ -31,6 +31,7 @@ pub mod hls;
 pub mod lanes;
 pub mod proxy;
 pub(crate) mod routes;
+pub mod subtitle_text;
 pub mod supervisor;
 #[cfg(test)]
 mod tests;
@@ -1189,7 +1190,9 @@ impl WatchService {
         // Stereo AAC-LC works in either browser playback mode, including after a
         // switch to a source codec that cannot be copied.
         plan.lane.lane = Lane::Remux { video, audio: AudioPlan::Aac { night }, playlist };
-        plan.lane.truth = if night { "Same print · Night mix".into() } else { "Same print · Stereo for headphones".into() };
+        let lead = plan.lane.truth.split(" · ").next().filter(|s| !s.is_empty()).unwrap_or("Same print");
+        let suffix = if night { "Night mix" } else { "Stereo for headphones" };
+        plan.lane.truth = format!("{lead} · {suffix}");
         if let Some(mime) = plan.lane.mime.as_mut()
             && let Some((video, _)) = mime.split_once(',')
         {

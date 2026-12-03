@@ -732,8 +732,11 @@ pub const GlesRenderer = struct {
             const bg = &elem.payload.ambient_backdrop;
             if (bg.mode == .monolith) return;
             self.activateTexture(0);
-            const curr = self.textures.getOrGenerateRef(bg.curr_key, bg.curr_seed, true, bg.focus_rgb, bg.ambient_rgb);
-            const prev = if (bg.prev_key.len > 0 or bg.prev_seed != 0)
+            const curr_bare = bg.curr_key.len == 0 and bg.curr_seed == 0;
+            const curr_focus = if (curr_bare) core.Rgb.fromU8(core.AdaptivePalette.default.focus_rgb) else bg.focus_rgb;
+            const curr_ambient = if (curr_bare) core.Rgb.fromU8(core.AdaptivePalette.default.ambient_rgb) else bg.ambient_rgb;
+            const curr = self.textures.getOrGenerateRef(bg.curr_key, bg.curr_seed, true, curr_focus, curr_ambient);
+            const prev = if (bg.crossfade < 1.0 and (bg.prev_key.len > 0 or bg.prev_seed != 0))
                 self.textures.getOrGenerateRef(bg.prev_key, bg.prev_seed, true, bg.focus_rgb, bg.ambient_rgb)
             else
                 curr;

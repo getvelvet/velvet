@@ -193,116 +193,11 @@ fn vtt_time(secs: f64) -> String {
     format!("{:02}:{:02}:{:02}.{:03}", ms / 3_600_000, (ms / 60_000) % 60, (ms / 1000) % 60, ms % 1000)
 }
 
-/// Convert a subtitle file to WebVTT. SubRip and WebVTT always; ASS/SSA dialogue lines
-/// with override tags stripped. `None` for image subtitles and anything unreadable.
+/// Convert a subtitle file to WebVTT. SubRip, WebVTT, and ASS/SSA dialogue lines
+/// are cleaned and sanitized for browser Watch Here output. `None` for image subtitles
+/// and anything unreadable.
 pub fn to_webvtt(raw: &[u8], mime: &str) -> Option<String> {
-    let text = String::from_utf8_lossy(raw.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(raw)).replace("\r\n", "\n").replace('\r', "\n");
-    let head = text.trim_start();
-    if head.starts_with("WEBVTT") {
-        return Some(text);
-    }
-    if mime.contains("ass") || mime.contains("ssa") || head.starts_with("[Script Info]") {
-        return ass_to_vtt(&text);
-    }
-    srt_to_vtt(&text)
-}
-
-fn srt_to_vtt(text: &str) -> Option<String> {
-    let mut out = String::from("WEBVTT\n\n");
-    let mut cues = 0;
-    for block in text.split("\n\n") {
-        let lines: Vec<&str> = block.lines().map(str::trim_end).filter(|l| !l.is_empty()).collect();
-        let Some(at) = lines.iter().position(|l| l.contains("-->")) else {
-            continue;
-        };
-        let timing = lines[at].replace(',', ".");
-        if !timing.contains("-->") {
-            continue;
-        }
-        out.push_str(&timing);
-        out.push('\n');
-        for line in &lines[at + 1..] {
-            out.push_str(&escape_cue(line));
-            out.push('\n');
-        }
-        out.push('\n');
-        cues += 1;
-    }
-    (cues > 0).then_some(out)
-}
-
-fn escape_cue(line: &str) -> String {
-    // Keep <i>/<b>/<u>; neutralise everything else that would parse as markup.
-    let mut s = line.replace('&', "&amp;");
-    for tag in ["i", "b", "u"] {
-        s = s.replace(&format!("<{tag}>"), &format!("\u{1}{tag}\u{2}")).replace(&format!("</{tag}>"), &format!("\u{1}/{tag}\u{2}"));
-    }
-    s = s.replace('<', "&lt;").replace('>', "&gt;");
-    s.replace('\u{1}', "<").replace('\u{2}', ">")
-}
-
-fn ass_time(raw: &str) -> Option<String> {
-    let (h, rest) = raw.trim().split_once(':')?;
-    let (m, rest) = rest.split_once(':')?;
-    let (s, cs) = rest.split_once('.')?;
-    let (h, m, s, cs): (u32, u32, u32, u32) = (h.parse().ok()?, m.parse().ok()?, s.parse().ok()?, cs.parse().ok()?);
-    Some(format!("{h:02}:{m:02}:{s:02}.{:03}", cs * 10))
-}
-
-fn ass_to_vtt(text: &str) -> Option<String> {
-    let mut format: Vec<String> = Vec::new();
-    let mut in_events = false;
-    let mut cues: Vec<(String, String, String)> = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_events = line.eq_ignore_ascii_case("[events]");
-            continue;
-        }
-        if !in_events {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("Format:") {
-            format = rest.split(',').map(|f| f.trim().to_ascii_lowercase()).collect();
-        } else if let Some(rest) = line.strip_prefix("Dialogue:") {
-            if format.is_empty() {
-                continue;
-            }
-            let fields: Vec<&str> = rest.splitn(format.len(), ',').collect();
-            let get = |name: &str| format.iter().position(|f| f == name).and_then(|i| fields.get(i)).map(|s| s.trim());
-            let (Some(start), Some(end), Some(body)) = (get("start").and_then(ass_time), get("end").and_then(ass_time), get("text")) else {
-                continue;
-            };
-            let mut clean = String::new();
-            let mut depth = 0;
-            for ch in body.chars() {
-                match ch {
-                    '{' => depth += 1,
-                    '}' if depth > 0 => depth -= 1,
-                    _ if depth == 0 => clean.push(ch),
-                    _ => {}
-                }
-            }
-            let clean = clean.replace("\\N", "\n").replace("\\n", "\n").replace("\\h", " ");
-            if !clean.trim().is_empty() {
-                cues.push((start, end, clean));
-            }
-        }
-    }
-    if cues.is_empty() {
-        return None;
-    }
-    cues.sort();
-    let mut out = String::from("WEBVTT\n\n");
-    for (start, end, body) in cues {
-        out.push_str(&format!("{start} --> {end}\n"));
-        for line in body.lines() {
-            out.push_str(&escape_cue(line.trim()));
-            out.push('\n');
-        }
-        out.push('\n');
-    }
-    Some(out)
+    super::subtitle_text::to_webvtt(raw, mime)
 }
 
 #[cfg(test)]
@@ -359,7 +254,7 @@ mod tests {
         assert!(vtt.contains("00:00:03.000 --> 00:00:04.000\nWorld\n"));
         let ass = "[Script Info]\nTitle: x\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:05.10,0:00:06.20,Default,,0,0,0,,{\\i1}Line one\\Nline, two\n";
         let vtt = to_webvtt(ass.as_bytes(), "text/x-ssa").unwrap();
-        assert!(vtt.contains("00:00:05.100 --> 00:00:06.200\nLine one\nline, two\n"), "{vtt}");
+        assert!(vtt.contains("00:00:05.100 --> 00:00:06.200\n<i>Line one</i>\n<i>line, two</i>\n"), "{vtt}");
         assert!(to_webvtt(b"\x00\x01binary", "image/pgs").is_none());
         let playlist = vtt_playlist(2, 5400.2, "?c=k");
         assert!(playlist.contains("#EXTINF:5401.000,\n2.vtt?c=k\n#EXT-X-ENDLIST"));

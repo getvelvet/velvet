@@ -253,3 +253,118 @@ test "toggling wrestling with the drawer open keeps the highlight on the same se
     try t.expectEqual(types.Section.movies, app.section);
     drain(&app);
 }
+
+test "continue empty copy adapts to live tab labels and clears stale backdrop on empty wrestling" {
+    const empty_wrestling_home =
+        \\{
+        \\  "rails": [
+        \\    { "id": "continue-movies", "section": "movies", "title": "Continue Watching", "card_style": "landscape", "items": [
+        \\      { "id": "movie:693134", "kind": "movie", "title": "Dune: Part Two", "backdrop_path": "/dune.jpg" }
+        \\    ]},
+        \\    { "id": "continue-wrestling", "section": "wrestling", "title": "Continue Watching", "card_style": "landscape", "items": [] }
+        \\  ]
+        \\}
+    ;
+    var app = state.AppState.init(t.allocator);
+    defer app.deinit();
+    try app.setHomeJson(empty_wrestling_home);
+    try app.setSettingsJson("{\"wrestling_enabled\":true}");
+    try app.setDiscoveryJson(DISCOVERY_JSON);
+
+    // Movies Continue Watching displays Dune backdrop.
+    try t.expectEqualStrings("/dune.jpg", app.currBackdropKey());
+    try t.expectEqualStrings("No movies in progress yet", app.continueEmptyHeadline());
+
+    var hint_buf: [160]u8 = undefined;
+    // Navigate into Wrestling (row 3): empty Continue Watching clears stale Dune art and names Wrestling tabs.
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try t.expectEqual(types.Section.wrestling, app.section);
+    try t.expectEqualStrings("No wrestling in progress yet", app.continueEmptyHeadline());
+    try t.expectEqualStrings(
+        "Start something from This Week, Promotions, Shows or Events.",
+        app.continueEmptyHint(&hint_buf),
+    );
+    try t.expectEqualStrings("", app.currBackdropKey());
+    try t.expectEqual(@as(u32, 0), app.curr_backdrop_seed);
+    try t.expectEqualStrings("/dune.jpg", app.prevBackdropKey());
+
+    // After crossfade settles, prev backdrop key is released so the renderer stops pinning it.
+    for (0..6) |_| app.update(0.1);
+    try t.expect(app.backdrop_crossfade.value >= 0.999);
+    try t.expectEqualStrings("", app.prevBackdropKey());
+    try t.expectEqual(@as(u32, 0), app.prev_backdrop_seed);
+
+    // Returning to Movies restores Dune backdrop.
+    app.onDpad(.left);
+    app.onDpad(.up);
+    app.onDpad(.up);
+    app.onDpad(.up);
+    app.onDpad(.select);
+    try t.expectEqual(types.Section.movies, app.section);
+    try t.expectEqualStrings("/dune.jpg", app.currBackdropKey());
+
+    // Reduced motion settles empty backdrop crossfade within 80ms.
+    app.reduced_motion = true;
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try t.expectEqualStrings("", app.currBackdropKey());
+    app.update(0.09);
+    try t.expect(app.backdrop_crossfade.value >= 0.999);
+    try t.expectEqualStrings("", app.prevBackdropKey());
+
+    // Without discovery, Wrestling falls back cleanly to plain tab labels.
+    try app.setDiscoveryJson("{\"categories\":[]}");
+    try t.expectEqualStrings(
+        "Start something from Trending, Popular, Genres or Lists.",
+        app.continueEmptyHint(&hint_buf),
+    );
+    drain(&app);
+}
+
+test "wrestling continue watching never falls back to legacy movies continue rail and feed failure clears art" {
+    const legacy_home =
+        \\{
+        \\  "rails": [
+        \\    { "id": "continue", "section": "continue", "title": "Continue Watching", "card_style": "landscape", "items": [
+        \\      { "id": "movie:693134", "kind": "movie", "title": "Dune: Part Two", "backdrop_path": "/dune.jpg" }
+        \\    ]}
+        \\  ]
+        \\}
+    ;
+    var app = state.AppState.init(t.allocator);
+    defer app.deinit();
+    try app.setHomeJson(legacy_home);
+    try app.setSettingsJson("{\"wrestling_enabled\":true}");
+    try t.expectEqualStrings("/dune.jpg", app.currBackdropKey());
+
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try t.expectEqual(types.Section.wrestling, app.section);
+    try t.expect(app.activeRail() == null);
+    try t.expectEqualStrings("", app.currBackdropKey());
+
+    // Returning to Movies, opening a pending tab, then failing the feed clears the backdrop.
+    app.onDpad(.left);
+    app.onDpad(.up);
+    app.onDpad(.up);
+    app.onDpad(.up);
+    app.onDpad(.select);
+    try t.expectEqualStrings("/dune.jpg", app.currBackdropKey());
+    app.onDpad(.back); // tabs
+    app.onDpad(.right); // Trending (pending feed)
+    app.onDpad(.right); // Popular
+    app.onDpad(.right); // Genres (category strip, awaiting feed)
+    app.onFeedFailed();
+    try t.expectEqualStrings("", app.currBackdropKey());
+    drain(&app);
+}

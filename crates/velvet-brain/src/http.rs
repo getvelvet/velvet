@@ -1082,9 +1082,11 @@ async fn resolve_stream(
     // A device-bound TV bearer always speaks for its own TV: a forged `device_id`
     // never reaches another TV's print ledger, caps or trace.
     request.device_id = requesting_device(access.as_deref(), request.device_id.as_deref());
-    let screen_bitrate = if request.device_id.is_none() && request.screen.is_some() {
+    let screen_bitrate = if request.device_id.is_none()
+        && let Some(screen) = request.screen.as_ref()
+    {
         let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
-        Some(if lan { 40 } else { 20 })
+        Some(crate::watch::routes::screen_bitrate_cap(lan, screen.form))
     } else {
         None
     };

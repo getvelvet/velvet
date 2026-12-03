@@ -977,3 +977,68 @@ async fn every_wrestling_route_is_private_and_history_is_spoiler_free() {
     assert!(!history.to_string().contains("champion"), "{history}");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn wrestling_identity_vetoes_unrelated_movies_and_wrong_years_on_ppvs() {
+    use velvet_ranker::IdentityTier;
+    let rr2026 = WrestlingTarget::new(
+        NaiveDate::from_ymd_opt(2026, 1, 31),
+        None,
+        "Royal Rumble 2026",
+    );
+    // Mis-indexed unrelated 2026 movies under the same IMDb ID must be vetoed as Ambiguous.
+    assert_eq!(
+        rr2026.identity(
+            "KillTonyMania 2026 1080p NF WEB-DL DD 5 1 H 264-playWEB",
+            Some("KillTonyMania 2026 1080p NF WEB-DL DD 5 1 H 264-playWEB.mkv"),
+        ),
+        Some(IdentityTier::Ambiguous)
+    );
+    assert_eq!(
+        rr2026.identity(
+            "Mike&Nick&Nick&Alice 2026 1080p DSNP WEB-DL",
+            Some("Mike&Nick&Nick&Alice 2026 1080p DSNP WEB-DL.mkv"),
+        ),
+        Some(IdentityTier::Ambiguous)
+    );
+    assert_eq!(
+        rr2026.identity("Сыроежки [2026 WEB-DL 1080p]", Some("Syroezhki_2026_WEB-DL 1080p.mkv")),
+        Some(IdentityTier::Ambiguous)
+    );
+    // Wrong-year Royal Rumble is rejected too.
+    assert_eq!(
+        rr2026.identity("WWE.Royal.Rumble.2024.1080p.WEB.h264-HEEL", None),
+        Some(IdentityTier::Ambiguous)
+    );
+    // Actual Royal Rumble 2026 releases (with or without WWE prefix) pass cleanly.
+    assert_eq!(
+        rr2026.identity(
+            "WWE.Royal.Rumble.2026.1080p.WEB.h264-HEEL.mp4",
+            Some("WWE.Royal.Rumble.2026.1080p.WEB.h264-HEEL.mp4"),
+        ),
+        None
+    );
+    assert_eq!(
+        rr2026.identity("Royal.Rumble.2026.1080P-Dual-Lat", Some("Royal.Rumble.2026.1080P-Dual-Lat.mkv")),
+        None
+    );
+    // Survivor Series: WarGames still accepts torrents that omit "WarGames", and WrestleMania matches "WrestleMania41".
+    let ss2025 = WrestlingTarget::new(
+        NaiveDate::from_ymd_opt(2025, 11, 29),
+        None,
+        "Survivor Series: WarGames 2025",
+    );
+    assert_eq!(
+        ss2025.identity("WWE.Survivor.Series.2025.1080p.WEB.h264-HEEL", None),
+        None
+    );
+    let wm41 = WrestlingTarget::new(
+        NaiveDate::from_ymd_opt(2025, 4, 19),
+        Some(1),
+        "WrestleMania 41 Night 1",
+    );
+    assert_eq!(
+        wm41.identity("WWE.WrestleMania41.Night.1.2025.04.19.1080p.WEB", None),
+        Some(IdentityTier::Exact)
+    );
+}

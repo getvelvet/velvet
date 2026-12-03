@@ -8375,8 +8375,10 @@
     if (can("video/mp4")) containers.push("mp4");
     if (can("video/webm")) containers.push("webm");
     if (nativeHls || mse) containers.push("hls_fmp4");
+    const form = formFactorOf();
     const caps = {
       device_class: "browser",
+      form: form === "computer" ? "desktop" : form,
       native_hls: nativeHls,
       mse,
       prefer_native_hls: nativeHls && apple && safari,

@@ -399,37 +399,91 @@ fn predict_browser_playable(candidate: &StreamCandidate, screen: &ScreenCaps) ->
     }
 }
 
+/// Target link bitrate (Mbps) for browser ranking & Watch Here auto-pick.
+/// Phones prefer compact ~9–13 Mbps encodes on LAN instead of 25–30 Mbps Blu-ray remuxes,
+/// while tablets stay generous and desktops/older clients keep the existing 40/20 Mbps caps.
+pub(crate) fn screen_bitrate_cap(lan: bool, form: Option<velvet_proto::ScreenForm>) -> u16 {
+    use velvet_proto::ScreenForm;
+    match (lan, form) {
+        (true, Some(ScreenForm::Phone)) => 15,
+        (false, Some(ScreenForm::Phone)) => 10,
+        (true, Some(ScreenForm::Tablet)) => 25,
+        (false, Some(ScreenForm::Tablet)) => 15,
+        (true, _) => 40,
+        (false, _) => 20,
+    }
+}
+
+/// Replace the leading phrase of a lane truth string ("Same print · Stereo for headphones")
+/// while preserving its audio/playback suffix.
+pub(super) fn replace_truth_lead(truth: &str, lead: &str) -> String {
+    match truth.split_once(" · ") {
+        Some((_, tail)) => format!("{lead} · {tail}"),
+        None => lead.to_string(),
+    }
+}
+
 /// Prioritize up to 3 cached candidates for browser auto-pick:
 /// 1. Unvetoed, positively scored, predicted browser-playable prints.
 /// 2. Unvetoed, positively scored prints.
-/// 3. Soft-vetoed (`VETO_OVER_RESOLUTION | VETO_OVER_LINK` only) cached prints.
+/// 3. Soft-vetoed (`VETO_OVER_RESOLUTION | VETO_OVER_LINK` only) cached prints, lightest first.
 /// 4. Compatibility-vetoed cached prints whose byte probe (`plan_lane`) can verify playability
 ///    or offer handoff — NEVER CAM, 3D SBS, ambiguous identity, wrong language/sub, broken
 ///    container/seekability, ordered chapters, or prior failed outcomes.
-fn browser_shortlist(candidates: &[StreamCandidate], screen: &ScreenCaps) -> Vec<StreamCandidate> {
+///
+/// When both unvetoed candidates and a predicted-playable over-cap fallback exist, reserves
+/// the 3rd probe slot for the lightest playable over-cap fallback so unplayable or decoy
+/// in-budget candidates can never crowd out a sole playable heavy print.
+pub(super) fn browser_shortlist(candidates: &[StreamCandidate], screen: &ScreenCaps) -> Vec<StreamCandidate> {
     const SOFT_BROWSER_VETOS: u32 = velvet_ranker::VETO_OVER_RESOLUTION | velvet_ranker::VETO_OVER_LINK;
     const PROBE_RESOLVABLE_VETOS: u32 = SOFT_BROWSER_VETOS
         | velvet_ranker::VETO_CODEC_UNSUPPORTED
         | velvet_ranker::VETO_HI10P_NO_HW_DECODE
         | velvet_ranker::VETO_DV_EL_UNSUPPORTED;
+
+    let mut soft_candidates: Vec<&StreamCandidate> = candidates
+        .iter()
+        .filter(|c| c.cached && c.veto != 0 && (c.veto & !SOFT_BROWSER_VETOS) == 0)
+        .collect();
+    // Order soft-vetoed over-cap prints lightest-first (unknown size last), preserving ranker order on ties.
+    soft_candidates.sort_by_key(|c| (
+        !predict_browser_playable(c, screen),
+        if c.size_bytes > 0 { c.size_bytes } else { u64::MAX },
+    ));
+    let reserved_soft = soft_candidates
+        .iter()
+        .copied()
+        .find(|c| predict_browser_playable(c, screen));
+    let primary_cap = if reserved_soft.is_some() { 2 } else { 3 };
+
     let mut picked = Vec::with_capacity(3);
     let mut seen = std::collections::HashSet::new();
-    let mut push = |cand: &StreamCandidate| {
-        if picked.len() < 3 && seen.insert(cand.id.clone()) {
+    let mut push_up_to = |cand: &StreamCandidate, cap: usize| {
+        if picked.len() < cap && seen.insert(cand.id.clone()) {
             picked.push(cand.clone());
         }
     };
     for c in candidates.iter().filter(|c| c.cached && c.veto == 0 && c.score > 0 && predict_browser_playable(c, screen)) {
-        push(c);
+        push_up_to(c, primary_cap);
     }
     for c in candidates.iter().filter(|c| c.cached && c.veto == 0 && c.score > 0) {
-        push(c);
+        push_up_to(c, primary_cap);
     }
-    for c in candidates.iter().filter(|c| c.cached && (c.veto & !SOFT_BROWSER_VETOS) == 0) {
-        push(c);
+    if let Some(fallback) = reserved_soft {
+        push_up_to(fallback, 3);
+    }
+    // Refill any remaining slots from unvetoed, then soft-vetoed (lightest first), then probe-resolvable.
+    for c in candidates.iter().filter(|c| c.cached && c.veto == 0 && c.score > 0 && predict_browser_playable(c, screen)) {
+        push_up_to(c, 3);
+    }
+    for c in candidates.iter().filter(|c| c.cached && c.veto == 0 && c.score > 0) {
+        push_up_to(c, 3);
+    }
+    for c in soft_candidates {
+        push_up_to(c, 3);
     }
     for c in candidates.iter().filter(|c| c.cached && (c.veto & !PROBE_RESOLVABLE_VETOS) == 0) {
-        push(c);
+        push_up_to(c, 3);
     }
     picked
 }
@@ -606,7 +660,7 @@ async fn start_watch(
         .unwrap_or(0.0);
 
     let loc = crate::plans::locality(&principal, &headers);
-    let screen_bitrate = if loc == Locality::Lan { 40 } else { 20 };
+    let screen_bitrate = screen_bitrate_cap(loc == Locality::Lan, request.screen.form);
     let env = Env {
         ffmpeg: state.watch.ffmpeg().await.is_some(),
         locality: loc,
@@ -643,8 +697,12 @@ async fn start_watch(
     // including addon tickets) OR browser-ranked shortlist (<= 3).
     enum CandidateChoice {
         Ticketed(String),
-        Resolved(Box<StreamCandidate>),
+        Resolved {
+            candidate: Box<StreamCandidate>,
+            over_cap: bool,
+        },
     }
+    let mut skipped_heavy_for_form = false;
     let choices: Vec<CandidateChoice> = if let Some(stream_id) = explicit_stream_id {
         let mut targets = vec![(wire_media_id.as_str(), wire_season, wire_episode)];
         if rewritten_part {
@@ -668,7 +726,10 @@ async fn start_watch(
         if velvet_plugins::PluginHost::is_playback_stream(&entry.candidate.id) {
             vec![CandidateChoice::Ticketed(entry.candidate.id)]
         } else {
-            vec![CandidateChoice::Resolved(Box::new(entry.candidate))]
+            vec![CandidateChoice::Resolved {
+                candidate: Box::new(entry.candidate),
+                over_cap: false,
+            }]
         }
     } else {
         // When a franchise coordinate was rewritten to a concrete spine part, never carry
@@ -719,13 +780,24 @@ async fn start_watch(
                 return crate::http::api_error(StatusCode::BAD_GATEWAY, err).into_response();
             }
         };
+        skipped_heavy_for_form = matches!(
+            request.screen.form,
+            Some(velvet_proto::ScreenForm::Phone | velvet_proto::ScreenForm::Tablet)
+        ) && resolved
+            .candidates
+            .iter()
+            .any(|c| c.cached && (c.veto & velvet_ranker::VETO_OVER_LINK) != 0);
         browser_shortlist(&resolved.candidates, &request.screen)
             .into_iter()
             .map(|c| {
+                let over_cap = (c.veto & velvet_ranker::VETO_OVER_LINK) != 0;
                 if velvet_plugins::PluginHost::is_playback_stream(&c.id) {
                     CandidateChoice::Ticketed(c.id)
                 } else {
-                    CandidateChoice::Resolved(Box::new(c))
+                    CandidateChoice::Resolved {
+                        candidate: Box::new(c),
+                        over_cap,
+                    }
                 }
             })
             .collect()
@@ -753,6 +825,7 @@ async fn start_watch(
         facts: Option<lanes::SourceFacts>,
         plan: LanePlan,
         reservation: Option<crate::debrid_play::Reservation>,
+        over_cap: bool,
     }
 
     let mut winner: Option<PlannedCandidate> = None;
@@ -762,8 +835,8 @@ async fn start_watch(
     for choice in &choices {
         // Always resolve through `resolve_candidate_for_watch` so file selection (`file_key`)
         // and Brain's LAN egress route reservation (`debrid_routes`) are enforced consistently.
-        let resolved = match choice {
-            CandidateChoice::Ticketed(id) => {
+        let (resolved, over_cap) = match choice {
+            CandidateChoice::Ticketed(id) => (
                 crate::http::resolve_candidate_for_watch(
                     &state,
                     None,
@@ -772,9 +845,10 @@ async fn start_watch(
                     wire_season,
                     wire_episode,
                 )
-                .await
-            }
-            CandidateChoice::Resolved(cand) => {
+                .await,
+                false,
+            ),
+            CandidateChoice::Resolved { candidate: cand, over_cap } => (
                 crate::http::resolve_candidate_for_watch(
                     &state,
                     Some(cand),
@@ -783,8 +857,9 @@ async fn start_watch(
                     wire_season,
                     wire_episode,
                 )
-                .await
-            }
+                .await,
+                *over_cap,
+            ),
         };
         let (source, reservation) = match resolved {
             Ok(out) => {
@@ -853,6 +928,7 @@ async fn start_watch(
             facts,
             plan,
             reservation,
+            over_cap,
         };
         if is_browser_playable {
             winner = Some(candidate_plan);
@@ -863,7 +939,7 @@ async fn start_watch(
         }
     }
 
-    let Some(chosen) = winner.or(fallback_handoff) else {
+    let Some(mut chosen) = winner.or(fallback_handoff) else {
         if let Some(err) = last_error {
             return err.into_response();
         }
@@ -875,6 +951,18 @@ async fn start_watch(
         )
         .into_response();
     };
+    if explicit_stream_id.is_none() && matches!(chosen.plan.lane, Lane::Direct { .. } | Lane::Remux { .. }) {
+        if chosen.over_cap {
+            chosen.plan.truth = replace_truth_lead(&chosen.plan.truth, "Heavy print");
+        } else if skipped_heavy_for_form {
+            let lead = match request.screen.form {
+                Some(velvet_proto::ScreenForm::Phone) => "Sized for this phone",
+                Some(velvet_proto::ScreenForm::Tablet) => "Sized for this tablet",
+                _ => "Same print",
+            };
+            chosen.plan.truth = replace_truth_lead(&chosen.plan.truth, lead);
+        }
+    }
 
     let playback_id = uuid::Uuid::new_v4().simple().to_string();
     let source = match &chosen.facts {

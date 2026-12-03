@@ -898,7 +898,7 @@ pub const VelvetUi = struct {
         const item = app.focusedItem() orelse {
             openAbs(PAD_X, HERO_Y + 60, 900, 200, 10, clay.CLAY_TOP_TO_BOTTOM, 14);
             // Distinct pending / failed / empty states (an empty genre or history is not "still loading").
-            const waiting = app.feedPendingForCurrent() or ((app.tabHasCategoryStrip(app.tab) or app.tab == .history) and app.activeRail() == null and !app.feed_failed);
+            const waiting = app.browseWaiting();
             const empty_history_msg: []const u8 = switch (app.section) {
                 .movies => "No movies watched yet",
                 .tv_shows => "No shows watched yet",
@@ -909,10 +909,13 @@ pub const VelvetUi = struct {
             const ends_before_empty = !waiting and !app.feed_failed and app.tonightLens() == .ends_before;
             const msg: []const u8 = if (app.tab == .history)
                 (if (waiting) "Gathering history…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else empty_history_msg)
+            else if (app.tab == .continue_watching)
+                (if (waiting) "Gathering titles…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else app.continueEmptyHeadline())
             else if (ends_before_empty)
                 app.lightsOutEmptyLabel()
             else
                 (if (waiting) "Gathering titles…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else "Nothing here yet");
+            var continue_hint_buf: [160]u8 = undefined;
             const sub: []const u8 = if (app.tab == .history)
                 (if (waiting)
                     "Checking what you’ve watched on your Velvet Brain."
@@ -920,6 +923,13 @@ pub const VelvetUi = struct {
                     "Press Down to try again."
                 else
                     "Everything you play lands here, newest first.")
+            else if (app.tab == .continue_watching)
+                (if (waiting)
+                    app.browseCopy(app.tab).waiting_sub
+                else if (app.feed_failed)
+                    "Press Down to try again."
+                else
+                    self.fmt("{s}", .{app.continueEmptyHint(&continue_hint_buf)}))
             else if (waiting)
                 app.browseCopy(app.tab).waiting_sub
             else if (app.feed_failed)
@@ -929,7 +939,7 @@ pub const VelvetUi = struct {
             else
                 app.browseCopy(app.tab).empty_sub;
             text(msg, theme.FONT_SERIF, 56, theme.COLOR_INK, 66);
-            text(sub, theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, theme.COLOR_STONE, 34);
+            textWrap(sub, theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, theme.COLOR_STONE, 34);
             close();
             return;
         };
@@ -1171,10 +1181,7 @@ pub const VelvetUi = struct {
     fn buildLandscapeWall(self: *VelvetUi, app: *const core.AppState, items: []const core.MediaItem) void {
         const count = items.len;
         if (count == 0) {
-            openAbs(PAD_X, GRID_TOP_PLAIN + 20, CONTENT_W, 200, 10, clay.CLAY_TOP_TO_BOTTOM, 12);
-            text(self.fmt("No {s} in progress yet", .{app.section.label()}), theme.FONT_SERIF, 44, theme.COLOR_INK, 54);
-            text("Switch to Trending, Popular, Genres or Lists to start something new.", theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, theme.COLOR_STONE, 34);
-            close();
+            // The hero slot already presents the single section-aware Continue Watching empty state.
             return;
         }
         const cols: usize = 3;

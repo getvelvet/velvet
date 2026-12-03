@@ -635,6 +635,50 @@ pub struct WrestlingTarget {
     pub title_tokens: Vec<String>,
 }
 
+const WRESTLING_IGNORED_TITLE_TOKENS: &[&str] = &[
+    "wwe", "wwf", "aew", "tna", "njpw", "roh", "wcw", "ecw", "pro", "wrestling",
+    "night", "one", "two", "part", "the", "of", "a", "an", "and", "or",
+];
+
+/// Significant event/show identity tokens (dropping promotion prefixes, night markers,
+/// stopwords, 4-digit years, and edition numerals like `39`/`41`/`xl` that torrents
+/// often swap between Roman and Arabic or omit).
+fn core_wrestling_tokens(title_tokens: &[String]) -> Vec<&str> {
+    title_tokens
+        .iter()
+        .map(String::as_str)
+        .filter(|t| {
+            !WRESTLING_IGNORED_TITLE_TOKENS.contains(t)
+                && !t.bytes().all(|b| b.is_ascii_digit())
+                && !matches!(*t, "xl" | "xli" | "xlii" | "xliii" | "xxxix")
+        })
+        .collect()
+}
+
+fn token_matches_core(have: &str, core: &str) -> bool {
+    if have == core {
+        return true;
+    }
+    // Match joined edition suffixes like `wrestlemania41` against `wrestlemania`.
+    core.len() >= 5
+        && have.starts_with(core)
+        && have[core.len()..].bytes().all(|b| b.is_ascii_digit())
+}
+
+fn release_matches_wrestling_title(parts: &[&str], title_tokens: &[String]) -> bool {
+    let core = core_wrestling_tokens(title_tokens);
+    if core.is_empty() {
+        return true;
+    }
+    let have: Vec<String> = parts.iter().flat_map(|part| tokens_of(part)).collect();
+    let missing = core
+        .iter()
+        .filter(|c| !have.iter().any(|h| token_matches_core(h, c)))
+        .count();
+    let allowed_missing = if core.len() >= 3 { 1 } else { 0 };
+    missing <= allowed_missing
+}
+
 impl WrestlingTarget {
     pub fn new(air_date: Option<NaiveDate>, night: Option<u8>, title: &str) -> Self {
         Self { air_date, night, title_tokens: tokens_of(title) }
@@ -647,6 +691,8 @@ impl WrestlingTarget {
     /// **separately**, and each one can veto on its own: a matching label
     /// never masks a filename that names another night or another date.
     ///
+    /// * unrelated non-matching title (e.g. a mis-indexed movie under the same
+    ///   IMDb id like `KillTonyMania 2026` on `Royal Rumble 2026`) → `Ambiguous`;
     /// * shoulder programming in either → `Ambiguous` (never autoplayed,
     ///   still pickable in Choose Source);
     /// * another night in either (or a label and a filename that disagree on
@@ -664,6 +710,9 @@ impl WrestlingTarget {
         let parts: Vec<&str> = std::iter::once(label)
             .chain(filename.filter(|f| !f.trim().is_empty()))
             .collect();
+        if !release_matches_wrestling_title(&parts, &self.title_tokens) {
+            return Some(IdentityTier::Ambiguous);
+        }
         if parts.iter().any(|part| is_wrestling_trap(part, &self.title_tokens)) {
             return Some(IdentityTier::Ambiguous);
         }
@@ -680,6 +729,23 @@ impl WrestlingTarget {
             return (night_required && !night_named && dates.is_empty()).then_some(IdentityTier::Ambiguous);
         };
         if dates.is_empty() {
+            // If the release names a 4-digit year without a full calendar date, reject a different
+            // year (allowing ±1 only for Dec 31 / Jan 1 UTC rollover).
+            let years: Vec<i32> = parts
+                .iter()
+                .flat_map(|part| tokens_of(part))
+                .filter(|t| t.len() == 4)
+                .filter_map(|t| t.parse::<i32>().ok())
+                .filter(|y| (1980..=2099).contains(y))
+                .collect();
+            let year_tol = if (air.month() == 1 && air.day() == 1) || (air.month() == 12 && air.day() == 31) {
+                1
+            } else {
+                0
+            };
+            if !years.is_empty() && !years.iter().any(|y| (*y - air.year()).abs() <= year_tol) {
+                return Some(IdentityTier::Ambiguous);
+            }
             return (night_required && !night_named).then_some(IdentityTier::Ambiguous);
         }
         let tolerance = if night_required && !night_named { 0 } else { 1 };

@@ -4231,3 +4231,18 @@ test("MSE feeder caches pending bytes on QuotaExceededError without re-fetching,
   assert.ok(activities > activitiesAfterQuota, "real append signals activity");
   feeder.destroy();
 });
+
+test("screenCaps reports device form factor for phone, tablet, and desktop browsers", () => {
+  const phone = loadRemoteHelpers({ navigator: PIXEL });
+  assert.equal(phone.api.screenCaps().form, "phone");
+
+  const ipad = loadRemoteHelpers({
+    navigator: { userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15", maxTouchPoints: 5 },
+  });
+  assert.equal(ipad.api.screenCaps().form, "tablet");
+
+  const desktop = loadRemoteHelpers({
+    navigator: { userAgent: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36", maxTouchPoints: 0 },
+  });
+  assert.equal(desktop.api.screenCaps().form, "desktop");
+});

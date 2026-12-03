@@ -2236,6 +2236,20 @@ impl BrainState {
             })
             .collect();
         velvet_ranker::rank_candidates_v2(&mut candidates, &DeviceCaps::from(device), &room, &signals);
+        // On LAN phone resolves, clarify over-link vetoes so Choose Source doesn't blame
+        // the home network ("Too heavy for this connection") when the cap is phone-sized.
+        if request.device_id.is_none()
+            && request.screen.as_ref().and_then(|s| s.form) == Some(velvet_proto::ScreenForm::Phone)
+            && device.max_bitrate_mbps >= 15
+        {
+            for c in &mut candidates {
+                if c.veto == velvet_ranker::VETO_OVER_LINK
+                    && c.veto_line.as_deref() == Some("Too heavy for this connection")
+                {
+                    c.veto_line = Some("Heavier than this phone needs".into());
+                }
+            }
+        }
         candidates
     }
 

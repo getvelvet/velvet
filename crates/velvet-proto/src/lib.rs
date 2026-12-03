@@ -571,9 +571,13 @@ impl DeviceProfile {
         let av1 = screen.av1 || screen.av1_10.unwrap_or(false);
         let hevc_10 = screen.hevc_10.unwrap_or(screen.hevc);
         let av1_10 = screen.av1_10.unwrap_or(screen.av1);
-        let max_height = match screen.max_height {
-            Some(h) if h >= 1440 => 2160,
-            _ => 1080,
+        let max_height = if screen.form == Some(ScreenForm::Phone) {
+            1080
+        } else {
+            match screen.max_height {
+                Some(h) if h >= 1440 => 2160,
+                _ => 1080,
+            }
         };
         let max_width = if max_height >= 2160 { 3840 } else { 1920 };
         Self {
