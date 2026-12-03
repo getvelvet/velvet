@@ -64,9 +64,17 @@ pub const SmoothFloat = struct {
     value: f32 = 0.0,
     target: f32 = 0.0,
     duration_secs: f32 = 0.22,
+    settle_epsilon: f32 = 0.0008,
 
     pub fn init(initial: f32, duration_secs: f32) SmoothFloat {
         return .{ .value = initial, .target = initial, .duration_secs = duration_secs };
+    }
+
+    pub fn initPixels(initial: f32, duration_secs: f32) SmoothFloat {
+        var result = init(initial, duration_secs);
+        // Avoid spending frames on a subpixel tail, or rounding to the same float on deep lists.
+        result.settle_epsilon = 0.15;
+        return result;
     }
 
     pub fn snap(self: *SmoothFloat, v: f32) void {
@@ -103,7 +111,7 @@ pub const SmoothFloat = struct {
         // Exponential decay reaching ~98% in `dur` seconds: k = 4 / dur
         const alpha = 1.0 - @exp(-4.0 * clamped_dt / dur);
         self.value += (self.target - self.value) * alpha;
-        if (@abs(self.target - self.value) < 0.0008) {
+        if (@abs(self.target - self.value) < self.settle_epsilon) {
             self.value = self.target;
         }
     }

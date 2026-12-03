@@ -429,10 +429,38 @@ pub async fn import_anilist_lens(
         .0
 }
 
+/// Start one hydration query, reporting rate limits before any dependent
+/// fan-out can try to reserve more slots.
+async fn anilist_hydration_page(
+    state: &BrainState,
+    anilist_id: u64,
+    op: velvet_plugins::EvidenceOp,
+    background: bool,
+) -> Option<velvet_plugins::EvidencePage> {
+    if !acquire_anilist_slot_for(state, background) {
+        return None;
+    }
+    let (res, _) = state
+        .plugins
+        .evidence("anilist", &op, &velvet_plugins::EvidencePageRequest::default())
+        .await;
+    match res {
+        Ok(page) => Some(page),
+        Err(velvet_plugins::EvidenceFailure::RateLimited { retry_after }) => {
+            note_anilist_rate_limit(state, retry_after);
+            None
+        }
+        Err(err) => {
+            tracing::debug!(anilist_id, ?op, error = %err, "anilist hydration query failed");
+            None
+        }
+    }
+}
+
 /// Hydrate one AniList work + its immediate anime relation targets + studio/staff
 /// credits into Foundation 1 (`works`, `entity_edges`, `work_tags`, `work_schedule`).
 pub async fn hydrate_anilist_work(state: &BrainState, anilist_id: u64) -> Option<i64> {
-    hydrate_anilist_work_for(state, anilist_id, false).await
+    hydrate_anilist_work_inner(state, anilist_id, false, None).await
 }
 
 /// Same as [`hydrate_anilist_work`], using the background AniList rate-limit
@@ -442,6 +470,15 @@ pub async fn hydrate_anilist_work_for(
     state: &BrainState,
     anilist_id: u64,
     background: bool,
+) -> Option<i64> {
+    hydrate_anilist_work_inner(state, anilist_id, background, None).await
+}
+
+async fn hydrate_anilist_work_inner(
+    state: &BrainState,
+    anilist_id: u64,
+    background: bool,
+    lookup_ready: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Option<i64> {
     if anilist_id == 0 {
         return None;
@@ -489,179 +526,45 @@ pub async fn hydrate_anilist_work_for(
         ..Default::default()
     };
 
-    let mut lookup_ok = false;
-    let mut rels_ok = false;
-    let mut creds_ok = false;
-
-    // 1. Lookup the work itself (includes overview, tags, schedule).
-    if acquire_anilist_slot_for(state, background) {
-        let op = velvet_plugins::EvidenceOp::Lookup {
-            ids: ids.clone(),
-            kind: Some(MediaKind::Anime),
-        };
-        let (res, _) = state
-            .plugins
-            .evidence("anilist", &op, &velvet_plugins::EvidencePageRequest::default())
-            .await;
-        match res {
-            Ok(page) => {
-                if !page.works.is_empty() {
-                    lookup_ok = crate::lenses::import_evidence_page(
-                        state,
-                        "anilist",
-                        &page.works,
-                        &page.credits,
-                        &page.relations,
-                    )
-                    .await
-                    .is_ok();
-                }
-            }
-            Err(velvet_plugins::EvidenceFailure::RateLimited { retry_after }) => {
-                note_anilist_rate_limit(state, retry_after);
-            }
-            Err(err) => {
-                tracing::debug!(anilist_id, error = %err, "anilist work lookup failed");
-            }
-        }
+    let kind = Some(MediaKind::Anime);
+    let request = |op| anilist_hydration_page(state, anilist_id, op, background);
+    let (lookup, relations, credits) = tokio::join!(
+        request(velvet_plugins::EvidenceOp::Lookup { ids: ids.clone(), kind }),
+        request(velvet_plugins::EvidenceOp::Relations { ids: ids.clone(), kind }),
+        request(velvet_plugins::EvidenceOp::Credits { ids, kind }),
+    );
+    // Import the primary work before the relation endpoints or credits.
+    let lookup_ok = if let Some(page) = lookup.filter(|page| !page.works.is_empty()) {
+        crate::lenses::import_evidence_page(state, "anilist", &page.works, &page.credits, &page.relations)
+            .await
+            .is_ok()
+    } else {
+        false
+    };
+    // When fetching sequel/side-work endpoints, the refreshed primary titles
+    // are already available. Skip read-ahead on a known prequel: it can change
+    // which titles the reverse crosswalk should search for.
+    if lookup_ok
+        && let Some(page) = &relations
+        && !page.relations.is_empty()
+        && page.relations.iter().all(|rel| rel.kind != velvet_proto::lenses::RelationKind::Prequel)
+        && let Some(ready) = lookup_ready
+    {
+        let _ = ready.send(());
     }
-
-    // 2. Fetch relations, batch-hydrate missing target works via `ids:...`,
-    //    then replay relations so `franchise_spine` has both endpoints!
-    if acquire_anilist_slot_for(state, background) {
-        let op = velvet_plugins::EvidenceOp::Relations {
-            ids: ids.clone(),
-            kind: Some(MediaKind::Anime),
-        };
-        let (res, _) = state
-            .plugins
-            .evidence("anilist", &op, &velvet_plugins::EvidencePageRequest::default())
-            .await;
-        match res {
-            Ok(rel_page) => {
-                let mut targets_ok = true;
-                if !rel_page.relations.is_empty() {
-                    let mut missing: Vec<u64> = Vec::new();
-                    for rel in &rel_page.relations {
-                        if rel.target.primary.namespace == "anilist"
-                            && let Ok(tid) = rel.target.primary.id.parse::<u64>()
-                            && tid > 0
-                            && tid != anilist_id
-                            && !missing.contains(&tid)
-                        {
-                            let known = matches!(
-                                state
-                                    .db
-                                    .resolve_work("anilist", "anime", &tid.to_string(), None)
-                                    .await,
-                                Ok(Resolution::Resolved(_))
-                            );
-                            if !known {
-                                missing.push(tid);
-                            }
-                        }
-                    }
-                    missing.sort_unstable();
-                    missing.truncate(10);
-                    for chunk in missing.chunks(5) {
-                        if !acquire_anilist_slot_for(state, background) {
-                            targets_ok = false;
-                            break;
-                        }
-                        let id_list: Vec<String> = chunk.iter().map(u64::to_string).collect();
-                        let lens = format!("ids:{}", id_list.join(":"));
-                        let hop = velvet_plugins::EvidenceOp::ReadLens { lens };
-                        let (hres, _) = state
-                            .plugins
-                            .evidence(
-                                "anilist",
-                                &hop,
-                                &velvet_plugins::EvidencePageRequest::default(),
-                            )
-                            .await;
-                        match hres {
-                            Ok(hpage) => {
-                                if crate::lenses::import_evidence_page(
-                                    state,
-                                    "anilist",
-                                    &hpage.works,
-                                    &hpage.credits,
-                                    &[],
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    targets_ok = false;
-                                }
-                            }
-                            Err(velvet_plugins::EvidenceFailure::RateLimited { retry_after }) => {
-                                note_anilist_rate_limit(state, retry_after);
-                                targets_ok = false;
-                                break;
-                            }
-                            Err(_) => {
-                                targets_ok = false;
-                            }
-                        }
-                    }
-                    if crate::lenses::import_evidence_page(
-                        state,
-                        "anilist",
-                        &[],
-                        &[],
-                        &rel_page.relations,
-                    )
-                    .await
-                    .is_err()
-                    {
-                        targets_ok = false;
-                    }
-                }
-                rels_ok = targets_ok;
-            }
-            Err(velvet_plugins::EvidenceFailure::RateLimited { retry_after }) => {
-                note_anilist_rate_limit(state, retry_after);
-            }
-            Err(err) => {
-                tracing::debug!(anilist_id, error = %err, "anilist relations failed");
-            }
-        }
-    }
-
-    // 3. Fetch studio + staff credits (populates `produced_by` for Studios tab).
-    if acquire_anilist_slot_for(state, background) {
-        let op = velvet_plugins::EvidenceOp::Credits {
-            ids,
-            kind: Some(MediaKind::Anime),
-        };
-        let (res, _) = state
-            .plugins
-            .evidence("anilist", &op, &velvet_plugins::EvidencePageRequest::default())
-            .await;
-        match res {
-            Ok(cred_page) => {
-                creds_ok = if cred_page.credits.is_empty() {
-                    true
-                } else {
-                    crate::lenses::import_evidence_page(
-                        state,
-                        "anilist",
-                        &[],
-                        &cred_page.credits,
-                        &[],
-                    )
-                    .await
-                    .is_ok()
-                };
-            }
-            Err(velvet_plugins::EvidenceFailure::RateLimited { retry_after }) => {
-                note_anilist_rate_limit(state, retry_after);
-            }
-            Err(err) => {
-                tracing::debug!(anilist_id, error = %err, "anilist credits failed");
-            }
-        }
-    }
+    let rels_ok = if let Some(page) = relations {
+        hydrate_anilist_relations(state, anilist_id, page, background).await
+    } else {
+        false
+    };
+    let creds_ok = if let Some(page) = credits {
+        page.credits.is_empty()
+            || crate::lenses::import_evidence_page(state, "anilist", &[], &page.credits, &[])
+                .await
+                .is_ok()
+    } else {
+        false
+    };
 
     // Only stamp fresh hydration when all three stages completed cleanly.
     if lookup_ok && rels_ok && creds_ok {
@@ -676,6 +579,56 @@ pub async fn hydrate_anilist_work_for(
         Ok(Resolution::Resolved(r)) => Some(r.work_id),
         _ => existing,
     }
+}
+
+/// Batch missing relation endpoints before importing the edges. At most two
+/// batches of five are requested, each with its own AniList rate-limit slot.
+async fn hydrate_anilist_relations(
+    state: &BrainState,
+    anilist_id: u64,
+    page: velvet_plugins::EvidencePage,
+    background: bool,
+) -> bool {
+    if page.relations.is_empty() {
+        return true;
+    }
+    let mut missing = Vec::new();
+    for rel in &page.relations {
+        if rel.target.primary.namespace == "anilist"
+            && let Ok(tid) = rel.target.primary.id.parse::<u64>()
+            && tid != 0
+            && tid != anilist_id
+            && !missing.contains(&tid)
+            && !matches!(
+                state.db.resolve_work("anilist", "anime", &tid.to_string(), None).await,
+                Ok(Resolution::Resolved(_))
+            )
+        {
+            missing.push(tid);
+        }
+    }
+    missing.sort_unstable();
+    missing.truncate(10);
+    let targets = futures::future::join_all(missing.chunks(5).map(|chunk| {
+        let ids: Vec<_> = chunk.iter().map(u64::to_string).collect();
+        let lens = format!("ids:{}", ids.join(":"));
+        anilist_hydration_page(state, anilist_id, velvet_plugins::EvidenceOp::ReadLens { lens }, background)
+    }))
+    .await;
+    let mut targets_ok = true;
+    for target in targets {
+        targets_ok &= if let Some(target) = target {
+            crate::lenses::import_evidence_page(state, "anilist", &target.works, &target.credits, &[])
+                .await
+                .is_ok()
+        } else {
+            false
+        };
+    }
+    let edges_ok = crate::lenses::import_evidence_page(state, "anilist", &[], &[], &page.relations)
+        .await
+        .is_ok();
+    targets_ok && edges_ok
 }
 
 /// Build the dynamic Anime discovery catalog (`GET /api/v1/anime/discovery`).
@@ -1790,6 +1743,36 @@ pub async fn fetch_work_detail(
     state: &Arc<BrainState>,
     work_id: i64,
 ) -> Result<WorkDetailResponse> {
+    let (candidate, matched) = tokio::sync::oneshot::channel();
+    let (season_tx, first_season) = tokio::sync::oneshot::channel();
+    let (art_tx, art) = tokio::sync::oneshot::channel();
+    let mut warm = std::pin::pin!(async {
+        let Ok(tmdb) = matched.await else { return };
+        tokio::join!(
+            async {
+                let detail = crate::series::load_season_detail(state, tmdb, 1).await;
+                let _ = season_tx.send((tmdb, detail));
+            },
+            async {
+                let art = crate::anime_enrich::tmdb_art(state, tmdb).await;
+                let _ = art_tx.send((tmdb, art));
+            },
+        );
+    });
+    let mut detail = std::pin::pin!(fetch_work_detail_inner(state, work_id, candidate, first_season, art));
+    tokio::select! {
+        result = &mut detail => result,
+        () = &mut warm => detail.await,
+    }
+}
+
+async fn fetch_work_detail_inner(
+    state: &Arc<BrainState>,
+    work_id: i64,
+    candidate: tokio::sync::oneshot::Sender<u64>,
+    first_season: tokio::sync::oneshot::Receiver<crate::anime_enrich::PrefetchedSeason>,
+    early_art: tokio::sync::oneshot::Receiver<(u64, Option<crate::anime_enrich::TmdbArt>)>,
+) -> Result<WorkDetailResponse> {
     let work = state
         .db
         .get_work(work_id)
@@ -1801,16 +1784,36 @@ pub async fn fetch_work_detail(
         .find(|a| a.namespace == "anilist" && a.state == AliasState::Confirmed)
         .and_then(|a| a.external_id.parse::<u64>().ok());
 
-    // Best-effort lazy relation/credit hydration if this AniList work hasn't been hydrated yet.
-    if let Some(al_id) = anilist_id {
-        let _ = hydrate_anilist_work(state, al_id).await;
-    }
-    // AniList-discovered works learn their TMDb show on first open (16:9 art,
-    // clearlogo, titled poster, episode stills), bounded so detail stays fast.
-    let _ = tokio::time::timeout(
-        REVERSE_LINK_BUDGET,
-        crate::anime_crosswalk::link_anilist_work_to_tmdb(state, work_id),
-    )
+    // Hydrate the spine lazily. Once Lookup has imported the primary titles,
+    // start the read-only part of the reverse crosswalk while relation targets
+    // are being fetched. Only link after the full spine is available.
+    let (lookup_ready, lookup) = tokio::sync::oneshot::channel();
+    let mut preparing = Box::pin(async {
+        lookup.await.ok()?;
+        crate::anime_crosswalk::prepare_reverse_search(state, work_id).await
+    });
+    let mut hydrating = std::pin::pin!(async {
+        if let Some(al_id) = anilist_id {
+            let _ = hydrate_anilist_work_inner(state, al_id, false, Some(lookup_ready)).await;
+        }
+    });
+    let early_search = tokio::select! {
+        result = &mut preparing => {
+            hydrating.await;
+            Some(result)
+        }
+        _ = &mut hydrating => None,
+    };
+    // Move `preparing` into the timed block so a timeout drops it (and any
+    // held `SingleFlightGuard`) immediately rather than lingering until the end
+    // of `fetch_work_detail`.
+    let _ = tokio::time::timeout(REVERSE_LINK_BUDGET, async move {
+        let prepared = match early_search {
+            Some(result) => result,
+            None => preparing.await,
+        };
+        crate::anime_crosswalk::finish_reverse_link(state, work_id, prepared, Some(candidate)).await
+    })
     .await;
 
     let work = state
@@ -2052,7 +2055,25 @@ pub async fn fetch_work_detail(
         1,
         100,
     );
-    crate::anime_enrich::enrich_units(state, &active_work, &mut units).await;
+    // The hero's art and the active cour's episode data are independent.
+    let art = async {
+        let tmdb = match tmdb_id {
+            Some(t) => t,
+            None => crate::anime_crosswalk::tmdb_link_for_work(state, work_id).await?.0,
+        };
+        if let Ok((show, art)) = early_art.await
+            && show == tmdb
+        {
+            return art;
+        }
+        crate::anime_enrich::tmdb_art(state, tmdb).await
+    };
+    let ((), art) = tokio::join!(
+        crate::anime_enrich::enrich_units_with_first_season(state, &active_work, &mut units, async {
+            first_season.await.ok()
+        }),
+        art,
+    );
 
     let active_pin = state
         .db
@@ -2127,14 +2148,7 @@ pub async fn fetch_work_detail(
         run: None,
         print_ready: None,
     };
-    // Detail open: hydrate linked TMDb art (16:9 backdrop, clearlogo, titled poster).
-    let art_tmdb = match tmdb_id {
-        Some(t) => Some(t),
-        None => crate::anime_crosswalk::tmdb_link_for_work(state, work_id).await.map(|(t, _)| t),
-    };
-    if let Some(tmdb) = art_tmdb
-        && let Some(art) = crate::anime_enrich::tmdb_art(state, tmdb).await
-    {
+    if let Some(art) = art {
         crate::anime_enrich::apply_tmdb_art(&mut raw_item, &art);
     }
     let item = state

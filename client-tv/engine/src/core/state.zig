@@ -145,7 +145,7 @@ pub const PlaybackRailState = struct {
     slide: motion.Tween = motion.Tween.init(0.24, 0.18),
     tab: types.PlaybackRailTab = .subtitles,
     selected_idx: usize = 0,
-    scroll_y: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.20),
+    scroll_y: motion.SmoothFloat = motion.SmoothFloat.initPixels(0.0, 0.20),
     other_langs_expanded: bool = false,
     /// Chapters list variant (header "Chapters", no tabs). Stays set through the slide-out so the
     /// closing panel keeps drawing chapters; the track rail clears it on open.
@@ -264,7 +264,7 @@ pub const SourcePickerState = struct {
     loading: bool = false,
     load_failed: bool = false,
     selected_idx: usize = 0,
-    scroll_y: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.20),
+    scroll_y: motion.SmoothFloat = motion.SmoothFloat.initPixels(0.0, 0.20),
     overlay_alpha: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.22),
     media_id_buf: [96]u8 = undefined,
     media_id_len: usize = 0,
@@ -628,7 +628,7 @@ pub const EpisodeTrayState = struct {
     tween: motion.Tween = motion.Tween.init(0.24, 0.18),
     season_idx: usize = 0,
     episode_idx: usize = 0,
-    scroll_x: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.18),
+    scroll_x: motion.SmoothFloat = motion.SmoothFloat.initPixels(0.0, 0.18),
     card_anims: [MAX_TRAY_ANIM]CardAnim = [_]CardAnim{.{}} ** MAX_TRAY_ANIM,
     loading_season: ?u16 = null,
     loading_secs: f32 = 0.0,
@@ -896,7 +896,7 @@ pub const WallState = struct {
     /// Back trail: the film to refocus by id once the answer lands.
     restore_focus: IdBuf = .{},
     user_moved: bool = false,
-    scroll_y: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.24),
+    scroll_y: motion.SmoothFloat = motion.SmoothFloat.initPixels(0.0, 0.24),
 
     pub fn items(self: *const WallState) []const types.MediaItem {
         if (self.data) |*d| return d.items;
@@ -1026,7 +1026,7 @@ pub const AppState = struct {
     episode_expand: [MAX_EPISODE_ANIM]motion.SmoothFloat = [_]motion.SmoothFloat{motion.SmoothFloat.init(0.0, 0.22)} ** MAX_EPISODE_ANIM,
     /// Absolute episode row owning each expansion slot (slots are idx % 64; untagged rows read as collapsed).
     episode_expand_tag: [MAX_EPISODE_ANIM]usize = [_]usize{std.math.maxInt(usize)} ** MAX_EPISODE_ANIM,
-    episode_scroll_y: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.22),
+    episode_scroll_y: motion.SmoothFloat = motion.SmoothFloat.initPixels(0.0, 0.22),
     /// Row / inline `Mark watched` chip / season header `Mark season watched` chip.
     series_ep_focus: types.SeriesEpisodeFocus = .row,
     /// A series-scope mark is out: the shell's re-sync keeps the viewer's episode focus.
@@ -1043,7 +1043,7 @@ pub const AppState = struct {
     settings_tab: types.SettingsTab = .audio,
     settings_idx: usize = 0,
     settings_option_idx: usize = 0,
-    settings_scroll_y: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.20),
+    settings_scroll_y: motion.SmoothFloat = motion.SmoothFloat.initPixels(0.0, 0.20),
     settings_reset_armed: bool = false,
 
     // Motion & physics
@@ -1051,7 +1051,7 @@ pub const AppState = struct {
     elapsed_secs: f32 = 0.0,
     card_anims: [MAX_CARD_ANIM]CardAnim = [_]CardAnim{.{}} ** MAX_CARD_ANIM,
     palette: motion.AnimatedPalette = motion.AnimatedPalette.init(types.AdaptivePalette.default),
-    grid_scroll_y: motion.SmoothFloat = motion.SmoothFloat.init(0.0, 0.24),
+    grid_scroll_y: motion.SmoothFloat = motion.SmoothFloat.initPixels(0.0, 0.24),
     backdrop_crossfade: motion.SmoothFloat = motion.SmoothFloat.init(1.0, 0.28),
     prev_backdrop_key_buf: [160]u8 = undefined,
     prev_backdrop_key_len: usize = 0,
@@ -8393,12 +8393,16 @@ pub const AppState = struct {
     }
 
     pub fn update(self: *AppState, dt_raw: f32) void {
-        const dt = std.math.clamp(dt_raw, 0.0, 0.1);
-        // Wall-clock deadlines (countdowns, House Lights) count a hitched or low-rate frame's
-        // real elapsed time; animation steps keep the 0.1 s clamp.
+        self.updateWithMotionCap(dt_raw, 0.1);
+    }
+
+    pub fn updateWithMotionCap(self: *AppState, dt_raw: f32, max_motion_dt: f32) void {
+        const dt = std.math.clamp(dt_raw, 0.0, max_motion_dt);
+        // Wall-clock deadlines (countdowns, House Lights, living-room clock) count a hitched
+        // or low-rate frame's real elapsed time; animation steps keep `max_motion_dt`.
         const dt_wall = std.math.clamp(dt_raw, 0.0, 1.0);
-        self.elapsed_secs += dt;
-        self.clock.advance(dt);
+        self.elapsed_secs += dt_wall;
+        self.clock.advance(dt_wall);
 
         for (&self.card_anims) |*ca| {
             ca.scale.step(dt, self.reduced_motion);
@@ -8433,7 +8437,7 @@ pub const AppState = struct {
         self.resume_prompt.overlay_alpha.step(dt, self.reduced_motion);
         self.resume_prompt.lamp_frac.step(dt, self.reduced_motion);
         if (self.resume_prompt.open and self.resume_prompt.resolving) {
-            self.resume_prompt.resolving_secs += dt;
+            self.resume_prompt.resolving_secs += dt_wall;
             if (self.resume_prompt.resolving_secs >= REQUEST_TIMEOUT_SECS) {
                 self.closeResumePromptInternal(false, false);
             }
@@ -8515,7 +8519,7 @@ pub const AppState = struct {
 
         // Request deadlines: dropped network replies never deadlock paging, seasons, pairing or the trailer stage.
         if (self.episode_tray.loading_season != null) {
-            self.episode_tray.loading_secs += dt;
+            self.episode_tray.loading_secs += dt_wall;
             if (self.episode_tray.loading_secs >= REQUEST_TIMEOUT_SECS) {
                 self.episode_tray.loading_season = null;
                 self.episode_tray.loading_secs = 0.0;
@@ -8525,15 +8529,15 @@ pub const AppState = struct {
             }
         }
         if (self.feed_loading) {
-            self.feed_loading_secs += dt;
+            self.feed_loading_secs += dt_wall;
             if (self.feed_loading_secs >= REQUEST_TIMEOUT_SECS) self.onFeedFailed();
         }
         if (self.series.loading) {
-            self.series.loading_secs += dt;
+            self.series.loading_secs += dt_wall;
             if (self.series.loading_secs >= REQUEST_TIMEOUT_SECS) self.onSeriesFailed();
         }
         if (self.pairing.loading) {
-            self.pairing.loading_secs += dt;
+            self.pairing.loading_secs += dt_wall;
             if (self.pairing.loading_secs >= REQUEST_TIMEOUT_SECS) {
                 self.pairing.loading = false;
                 self.pairing.loading_secs = 0.0;
@@ -8541,7 +8545,7 @@ pub const AppState = struct {
             }
         }
         if (self.trailer_active and !self.trailer_surface_ready) {
-            self.trailer_wait_secs += dt;
+            self.trailer_wait_secs += dt_wall;
             if (self.trailer_wait_secs >= REQUEST_TIMEOUT_SECS) {
                 self.trailer_active = false;
                 self.trailer_wait_secs = 0.0;
@@ -8576,7 +8580,7 @@ pub const AppState = struct {
         {
             if (self.focusedItem()) |item| {
                 if (item.hasTrailer()) {
-                    self.trailer_dwell_secs += dt;
+                    self.trailer_dwell_secs += dt_wall;
                     if (self.trailer_dwell_secs >= TRAILER_DWELL_THRESHOLD_SECS) {
                         self.trailer_requested_for_focus = true;
                         self.emitPlayTrailer(item, true, false);
@@ -8764,20 +8768,26 @@ pub const AppState = struct {
         return self.wall.swapping or !self.wall.content.isSettled() or !self.wall.scroll_y.isSettled();
     }
 
-    /// Steady states that only need a slow cadence: the paused 25 s House Lights arm timer and
-    /// the lit plate's pixel drift (at most ~0.4 px/s). The shell renders these at ~4 Hz instead
-    /// of 60, so a paused film costs almost nothing.
+    /// Slow visual changes and deadlines can tick at ~4 Hz once transitions settle.
     pub fn wantsLowRateFrames(self: *const AppState) bool {
-        return self.house_veil.on or self.houseLightsEligible();
+        if (self.osdAutoHideRunning()) return false;
+        return self.house_veil.on or self.houseLightsEligible() or self.trailer_dwelling or
+            (self.trailer_active and !self.trailer_surface_ready) or
+            self.feed_loading or self.series.loading or self.pairing.loading or
+            self.episode_tray.loading_season != null or (self.resume_prompt.open and self.resume_prompt.resolving) or
+            (!self.playback.active and !self.post_episode.active and self.screen_mode == .browse and
+                self.section == .search and !self.reduced_motion and
+                ((self.focus_zone == .search_keyboard and !self.drawerOpen()) or self.searchQuery().len > 0));
+    }
+
+    fn osdAutoHideRunning(self: *const AppState) bool {
+        return self.playback.active and !self.playback_rail.open and !self.episode_tray.open and
+            !self.playback.paused and self.playback.osd_timer > 0.0;
     }
 
     pub fn needsNextFrame(self: *const AppState) bool {
-        if (self.feed_loading or self.series.loading or self.pairing.loading or
-            self.episode_tray.loading_season != null or
-            self.detail_history_state == .removing or self.detail_history_state == .restoring or
-            (self.trailer_active and !self.trailer_surface_ready) or self.trailer_dwelling or
-            self.osd_resume_pending or self.playback_stop_pending or
-            (self.resume_prompt.open and self.resume_prompt.resolving)) return true;
+        if (self.detail_history_state == .removing or self.detail_history_state == .restoring or
+            self.osd_resume_pending or self.playback_stop_pending) return true;
 
         if (self.wave2aNeedsFrame()) return true;
         if (self.wave3aNeedsFrame()) return true;
@@ -8801,14 +8811,16 @@ pub const AppState = struct {
             return self.playback.skip_active or self.playback.skip_linger_secs > 0.0 or
                 self.playback.scrub_detent_secs > 0.0 or
                 self.playback.seek_settle_secs > 0.0 or
-                (!self.playback_rail.open and !self.episode_tray.open and !self.playback.paused and self.playback.osd_timer > 0.0) or
+                self.osdAutoHideRunning() or
                 (!self.osd_alpha.isSettled() and (self.osd_alpha.value > OVERLAY_VISIBLE_EPS or self.osd_alpha.target > OVERLAY_VISIBLE_EPS)) or
                 !self.playback_rail.slide.isSettled() or
                 !self.playback_rail.scroll_y.isSettled() or
-                (self.episode_tray.open or self.episode_tray.tween.progress > OVERLAY_VISIBLE_EPS) or
-                (self.up_next_tween.open or self.up_next_tween.progress > OVERLAY_VISIBLE_EPS) or
-                (self.seg_pill_tween.open or self.seg_pill_tween.progress > OVERLAY_VISIBLE_EPS) or
-                (self.seg_undo_tween.open or self.seg_undo_tween.progress > OVERLAY_VISIBLE_EPS) or
+                (self.up_next_tween.open and self.focus_zone == .playback_up_next and
+                    (self.up_next_visible_secs < UP_NEXT_OK_GUARD_SECS or
+                        (self.up_next_countdown_active and !self.playback.paused))) or
+                (self.seg_pill_tween.open and self.focus_zone == .playback_skip_segment and
+                    !self.seg_undo_active and (!self.playback.paused or self.seg_pill_visible_secs < UP_NEXT_OK_GUARD_SECS)) or
+                self.seg_undo_active or
                 self.seg_press_flash_secs > 0.0 or
                 self.seg_back_retire_guard_secs > 0.0;
         }
@@ -8827,8 +8839,7 @@ pub const AppState = struct {
         for (&self.episode_expand) |*expand| {
             if (!expand.isSettled()) return true;
         }
-        return self.screen_mode == .browse and self.section == .search and !self.reduced_motion and
-            ((self.focus_zone == .search_keyboard and !self.drawerOpen()) or self.searchQuery().len > 0);
+        return false;
     }
 
     // =============================================================================

@@ -40,7 +40,7 @@ use velvet_proto::works::{AliasSpan, AliasState, EntityAlias, EntityKind, TitleK
 use velvet_proto::{MediaKind, WatchProgress};
 
 use crate::BrainState;
-use crate::anime::SingleFlight;
+use crate::anime::{SingleFlight, SingleFlightGuard};
 
 /// Provenance of TMDb aliases written by this crosswalk.
 pub(crate) const CROSSWALK_PROVENANCE: &str = "crosswalk";
@@ -447,21 +447,22 @@ pub(crate) fn decide(scores: &HashMap<u64, i32>, executed: bool, retryable: bool
 
 /// TMDb `/search/tv` for an AniList franchise root (English, then Romaji).
 async fn search_tmdb_for(state: &BrainState, titles: &[String], year: Option<u16>) -> XwalkSearch {
-    let queries: Vec<&String> = titles.iter().take(2).collect();
-    if queries.is_empty() {
-        return XwalkSearch::Retryable;
-    }
-    let mut scores: HashMap<u64, i32> = HashMap::new();
-    let mut executed = false;
-    let mut retryable = false;
-    for query in queries {
-        let res = state
+    let results = futures::future::join_all(titles.iter().take(2).map(|query| async move {
+        state
             .tmdb_get_text(
                 "/search/tv",
                 &[("query", query.as_str()), ("include_adult", "false"), ("language", "en-US")],
             )
-            .await;
-        match res.ok().and_then(|raw| serde_json::from_str::<TmdbTvSearch>(&raw).ok()) {
+            .await
+            .ok()
+            .and_then(|raw| serde_json::from_str::<TmdbTvSearch>(&raw).ok())
+    }))
+    .await;
+    let mut scores: HashMap<u64, i32> = HashMap::new();
+    let mut executed = false;
+    let mut retryable = false;
+    for result in results {
+        match result {
             Some(found) => {
                 executed = true;
                 for hit in &found.results {
@@ -719,64 +720,151 @@ pub(crate) async fn link_tmdb_show(state: &BrainState, tmdb_id: u64, background:
 /// cour's English / Romaji titles. Needs a TMDb key; `None` when TMDb has no
 /// strict match, and always `None` for a non-episodic work (a standalone film,
 /// OVA or special never links to a TMDb TV show). A TMDb show already linked
-/// to another franchise is never re-pointed. An existing link whose spans are
-/// stale, whole-show only, or missing for this cour is re-reconciled.
+/// to another franchise is never re-pointed.
 pub(crate) async fn link_anilist_work_to_tmdb(state: &BrainState, work_id: i64) -> Option<u64> {
+    finish_reverse_link(state, work_id, None, None).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ReverseRoot {
+    work: i64,
+    anilist: u64,
+}
+
+enum ReverseTarget {
+    Linked(u64, Option<AliasSpan>),
+    Earlier(u64, i64),
+    Search(ReverseRoot),
+}
+
+async fn reverse_target(state: &BrainState, work_id: i64) -> Option<ReverseTarget> {
     if !work_is_episodic(state, work_id).await {
         return None;
     }
     if let Some((tmdb, span)) = tmdb_link_for_work(state, work_id).await {
-        if state.has_secret("tmdb") {
-            let root = match linked_root(state, tmdb).await {
-                Some(root) => Some(root),
-                None => franchise_root_cour(state, work_id).await,
-            };
-            if let Some(root) = root {
-                refresh_links_if_stale(state, tmdb, root, span.is_none()).await;
-            }
-        }
-        return Some(tmdb);
+        return Some(ReverseTarget::Linked(tmdb, span));
     }
     if !state.has_secret("tmdb") {
         return None;
     }
-    let root = franchise_root_cour(state, work_id).await?;
+    let spine = state.db.franchise_spine(work_id).await.ok()?;
+    let root = spine.entries.iter().find(|e| is_episodic(e.work.entity_kind))?.work.work_id;
     // Walk backward from the requested cour so a spine `A -> B -> C` where A
     // and B have distinct TMDb shows refreshes B's show for unspanned C.
-    if let Ok(spine) = state.db.franchise_spine(work_id).await
-        && let Some(pos) = spine.entries.iter().position(|e| e.work.work_id == work_id)
-    {
+    if let Some(pos) = spine.entries.iter().position(|e| e.work.work_id == work_id) {
         for prev in spine.entries[..pos].iter().rev() {
             if !is_episodic(prev.work.entity_kind) {
                 continue;
             }
             if let Some((tmdb, _)) = tmdb_link_for_work(state, prev.work.work_id).await {
                 let show_root = linked_root(state, tmdb).await.unwrap_or(prev.work.work_id);
-                refresh_links_if_stale(state, tmdb, show_root, true).await;
-                return Some(tmdb);
+                return Some(ReverseTarget::Earlier(tmdb, show_root));
             }
         }
     }
-    let anilist_root = anilist_id_of(state, root).await?;
-    let key = anilist_key(anilist_root);
-    let _guard = match crate::anime::enter_single_flight(state, &key) {
-        SingleFlight::Leader(guard) => guard,
-        SingleFlight::Follower(waiter) => {
-            wait_for_leader(waiter).await;
-            return tmdb_link_for_work(state, work_id).await.map(|(t, _)| t);
+    Some(ReverseTarget::Search(ReverseRoot { work: root, anilist: anilist_id_of(state, root).await? }))
+}
+
+#[derive(PartialEq, Eq)]
+struct ReverseQuery {
+    titles: Vec<String>,
+    year: Option<u16>,
+}
+
+impl ReverseQuery {
+    async fn load(state: &BrainState, root: i64) -> Option<Self> {
+        let work = state.db.get_work(root).await.ok().flatten()?;
+        Some(Self { titles: search_titles(state, root).await, year: work.year })
+    }
+
+    async fn search(&self, state: &BrainState) -> XwalkSearch {
+        search_tmdb_for(state, &self.titles, self.year).await
+    }
+}
+
+/// A read-ahead result, not a link decision. Retain the normal single-flight
+/// ownership until the hydrated spine can confirm the root and query.
+pub(crate) struct PreparedReverseSearch {
+    root: ReverseRoot,
+    guard: SingleFlightGuard,
+    query: ReverseQuery,
+    result: XwalkSearch,
+}
+
+pub(crate) async fn prepare_reverse_search(state: &BrainState, work_id: i64) -> Option<PreparedReverseSearch> {
+    let ReverseTarget::Search(root) = reverse_target(state, work_id).await? else { return None };
+    let key = anilist_key(root.anilist);
+    let SingleFlight::Leader(guard) = crate::anime::enter_single_flight(state, &key) else { return None };
+    if cached_decision(state, &key).await.is_some() {
+        return None;
+    }
+    let query = ReverseQuery::load(state, root.work).await?;
+    let result = query.search(state).await;
+    Some(PreparedReverseSearch { root, guard, query, result })
+}
+
+pub(crate) async fn finish_reverse_link(
+    state: &BrainState,
+    work_id: i64,
+    prepared: Option<PreparedReverseSearch>,
+    detail_candidate: Option<tokio::sync::oneshot::Sender<u64>>,
+) -> Option<u64> {
+    let root = match reverse_target(state, work_id).await? {
+        ReverseTarget::Linked(tmdb, span) => {
+            drop(prepared);
+            if state.has_secret("tmdb") {
+                let root = match linked_root(state, tmdb).await {
+                    Some(root) => Some(root),
+                    None => franchise_root_cour(state, work_id).await,
+                };
+                if let Some(root) = root {
+                    refresh_links_if_stale(state, tmdb, root, span.is_none()).await;
+                }
+            }
+            return Some(tmdb);
         }
+        ReverseTarget::Earlier(tmdb, root) => {
+            drop(prepared);
+            refresh_links_if_stale(state, tmdb, root, true).await;
+            return Some(tmdb);
+        }
+        ReverseTarget::Search(root) => root,
     };
+    let anilist_root = root.anilist;
+    let key = anilist_key(anilist_root);
+    let (_guard, preliminary) = match prepared.filter(|p| p.root == root) {
+        Some(PreparedReverseSearch { guard, query, result, .. }) => (guard, Some((query, result))),
+        None => match crate::anime::enter_single_flight(state, &key) {
+            SingleFlight::Leader(guard) => (guard, None),
+            SingleFlight::Follower(waiter) => {
+                wait_for_leader(waiter).await;
+                return tmdb_link_for_work(state, work_id).await.map(|(t, _)| t);
+            }
+        },
+    };
+    let root = root.work;
     let outcome = match cached_decision(state, &key).await {
         Some(None) => return None,
         Some(Some(tmdb)) => XwalkSearch::Found(tmdb),
         None => {
-            let work = state.db.get_work(root).await.ok().flatten()?;
-            let titles = search_titles(state, root).await;
-            search_tmdb_for(state, &titles, work.year).await
+            let query = ReverseQuery::load(state, root).await?;
+            match preliminary {
+                Some((previous, result)) if previous == query => result,
+                _ => query.search(state).await,
+            }
         }
     };
     match outcome {
         XwalkSearch::Found(tmdb) => {
+            // A root detail can start fetching art and the likely first
+            // season while the show summary (needed to lay spans) is in
+            // flight. These results do not create or authorize a link.
+            if let Some(ready) = detail_candidate
+                && root == work_id
+                && foreign_link(state, tmdb, root).await.is_none()
+            {
+                let _ = ready.send(tmdb);
+            }
             let show = tmdb_show_lite(state, tmdb).await;
             // Serialized with the forward direction and refreshes; the
             // conflict check runs inside the lock so two directions can never

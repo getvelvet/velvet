@@ -22,7 +22,7 @@ const TMDB_TTL_LIVE_SECS: u64 = 12 * 3600;
 /// TTL for ended shows and seasons that finished airing long ago.
 const TMDB_TTL_SETTLED_SECS: u64 = 30 * 24 * 3600;
 /// Concurrent episode-still downloads when a season is opened cold.
-const STILL_CONCURRENCY: usize = 8;
+const STILL_CONCURRENCY: usize = 16;
 /// Episodes whose stills are cached before a season response is returned.
 /// The rest get their content-addressed URL immediately (fetched through on
 /// first request) and are prewarmed in the background, so a 1,500-episode
@@ -599,20 +599,56 @@ pub async fn fetch_series_detail(
         return Err(anyhow!("TMDb API key is required for series seasons"));
     }
 
-    // 1. Hydrate show metadata (with IMDb ID, clearlogo, trailer) if needed
-    let mut item = load_or_fetch_show_item(state, tmdb_id).await?;
+    // Season choice depends on playback recency, not hydrated metadata. Use
+    // local progress to start the likely season in the same wave as the show.
+    let raw_progress = state.db.series_watch_progress(tmdb_id).await?;
+    let mut all_progress: Vec<_> = build_progress_map(&raw_progress).into_values().collect();
+    let last_season = all_progress
+        .iter()
+        .filter(|p| p.season.is_some_and(|s| s > 0))
+        .max_by_key(|p| (p.last_played, p.season))
+        .and_then(|p| p.season);
+    let predicted = last_season.unwrap_or(1);
+    let predicted_progress = || all_progress.iter().filter(|p| p.season == Some(predicted));
+    let predicted_next = predicted.checked_add(1).filter(|_| {
+        predicted_progress().any(|p| p.watched)
+            && !predicted_progress().any(|p| !p.watched && p.percent > 1.0 && p.percent < 95.0)
+    });
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> AbortOnDrop<T> {
+        async fn join(mut self) -> Result<T, tokio::task::JoinError> {
+            (&mut self.0).await
+        }
+    }
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
 
-    // 2. Fetch TMDb show summary (seasons list), cached in brain_kv
-    let show_raw = fetch_tmdb_cached(
-        state,
-        &format!("tmdb:tv:{tmdb_id}"),
-        &format!("/tv/{tmdb_id}"),
-        &[("language", "en-US")],
-        show_ttl_secs,
-    )
-    .await?;
+    // Start speculative season reads concurrently without letting an unused or
+    // nonexistent prediction delay the show metadata or valid response.
+    let spec_active = AbortOnDrop(tokio::spawn({
+        let state = state.clone();
+        async move { load_season_detail(&state, tmdb_id, predicted).await }
+    }));
+    let spec_next = predicted_next.map(|season| {
+        let state = state.clone();
+        (
+            season,
+            AbortOnDrop(tokio::spawn(async move {
+                load_season_detail(&state, tmdb_id, season).await
+            })),
+        )
+    });
+
+    let (item, show_raw) = tokio::join!(
+        load_or_fetch_show_item(state, tmdb_id),
+        tmdb_show_raw(state, tmdb_id),
+    );
+    let mut item = item?;
     let show: TmdbShowSummary =
-        serde_json::from_str(&show_raw).context("failed to parse TMDb show seasons JSON")?;
+        serde_json::from_str(&show_raw?).context("failed to parse TMDb show seasons JSON")?;
     if item.original_language.is_none()
         && let Some(lang) = show
             .original_language
@@ -627,13 +663,12 @@ pub async fn fetch_series_detail(
         let _ = state.db.upsert_catalog_item(&lang_patch).await;
     }
 
-    // 3. Load all per-episode progress rows (anime finishes at 88%) and
-    //    deduplicate across `series:<id>` / `anime:<id>` aliases once so
-    //    season counts, active season, episodes, and Next Up agree.
-    let raw_progress = series_progress(state, tmdb_id, Some(item.kind)).await?;
-    let all_progress: Vec<WatchProgress> = build_progress_map(&raw_progress).into_values().collect();
+    // Apply the anime completion threshold once the real kind is known.
+    for row in &mut all_progress {
+        normalize_watched(row, Some(item.kind));
+    }
 
-    // 4. Build SeasonSummary list (prefer seasons >= 1 first, put Specials/Season 0 last if present)
+    // Regular seasons first, Specials/Season 0 last.
     let mut raw_seasons: Vec<TmdbSeasonEntry> = show
         .seasons
         .into_iter()
@@ -647,12 +682,15 @@ pub async fn fetch_series_detail(
         }
     });
 
-    // Season posters download concurrently (long-running anime list dozens).
-    let fallback_poster = item.poster_path.clone();
-    let poster_sources: Vec<Option<String>> =
-        raw_seasons.iter().map(|s| s.poster_path.clone()).collect();
-    let season_posters: Vec<Option<String>> = futures::stream::iter(poster_sources.into_iter().map(|source| {
-        let fallback = fallback_poster.clone();
+    // Validate the prediction against the show, falling back to the first
+    // regular season (or Specials if it is the only season).
+    let active_season = last_season
+        .filter(|s| raw_seasons.iter().any(|x| x.season_number as u16 == *s))
+        .or_else(|| raw_seasons.first().map(|s| s.season_number as u16))
+        .unwrap_or(1);
+    let poster_sources = raw_seasons.iter().map(|s| s.poster_path.clone()).collect::<Vec<_>>();
+    let season_posters = futures::stream::iter(poster_sources.into_iter().map(|source| {
+        let fallback = item.poster_path.clone();
         async move {
             match source.as_deref() {
                 Some(p) if !p.is_empty() => {
@@ -666,8 +704,27 @@ pub async fn fetch_series_detail(
         }
     }))
     .buffered(STILL_CONCURRENCY)
-    .collect()
-    .await;
+    .collect::<Vec<_>>();
+    let mut spec_active = Some(spec_active);
+    if active_season != predicted {
+        // Drop immediately to abort an unneeded speculative fetch.
+        drop(spec_active.take());
+    }
+    let active_episodes = async {
+        let detail = if let Some(handle) = spec_active.take() {
+            match handle.join().await {
+                Ok(res) => res?,
+                Err(_) => load_season_detail(state, tmdb_id, active_season).await?,
+            }
+        } else {
+            load_season_detail(state, tmdb_id, active_season).await?
+        };
+        Ok::<_, anyhow::Error>(
+            season_episodes_with_progress(state, tmdb_id, active_season, &all_progress, detail).await,
+        )
+    };
+    let (season_posters, season_resp) = tokio::join!(season_posters, active_episodes);
+    let season_resp = season_resp?;
 
     let mut seasons = Vec::with_capacity(raw_seasons.len());
     for (s, poster_path) in raw_seasons.into_iter().zip(season_posters) {
@@ -702,32 +759,23 @@ pub async fn fetch_series_detail(
         });
     }
 
-    // 5. Pick active season: most recently played season (in-progress or watched), else Season 1
-    let active_season = all_progress
-        .iter()
-        .filter(|p| p.season.is_some_and(|s| s > 0))
-        .max_by_key(|p| p.last_played)
-        .and_then(|p| p.season)
-        .filter(|s| seasons.iter().any(|x| x.season_number == *s))
-        .or_else(|| {
-            seasons
-                .iter()
-                .find(|s| s.season_number >= 1)
-                .or_else(|| seasons.first())
-                .map(|s| s.season_number)
-        })
-        .unwrap_or(1);
-
-    // 6. Load episodes for the active season (reusing already-loaded progress)
-    let season_resp =
-        load_season_episodes_with_progress(state, tmdb_id, active_season, &all_progress).await?;
-    // When the active season is finished, Next Up moves to S(n+1): load its
-    // real episode titles (cached JSON only, no still downloads).
+    // A speculative next season is only used if the actual episode list
+    // confirms that Next Up should advance into it; otherwise dropping
+    // `spec_next` aborts the in-flight request immediately.
     let next_season_episodes = match next_season_needed(&season_resp.episodes, &all_progress, &seasons) {
-        Some(next) => load_season_detail(state, tmdb_id, next)
-            .await
-            .map(|detail| bare_episodes(detail, next, &all_progress))
-            .unwrap_or_default(),
+        Some(next) => {
+            let detail = match spec_next {
+                Some((season, handle)) if season == next => match handle.join().await {
+                    Ok(res) => res,
+                    Err(_) => load_season_detail(state, tmdb_id, next).await,
+                },
+                other => {
+                    drop(other);
+                    load_season_detail(state, tmdb_id, next).await
+                }
+            };
+            detail.map(|detail| bare_episodes(detail, next, &all_progress)).unwrap_or_default()
+        }
         None => Vec::new(),
     };
     ensure_air_ledger_from_cache(state, tmdb_id, active_season).await;
@@ -768,6 +816,16 @@ async fn load_season_episodes_with_progress(
     all_progress: &[WatchProgress],
 ) -> Result<SeasonEpisodesResponse> {
     let detail = load_season_detail(state, tmdb_id, season).await?;
+    Ok(season_episodes_with_progress(state, tmdb_id, season, all_progress, detail).await)
+}
+
+async fn season_episodes_with_progress(
+    state: &Arc<BrainState>,
+    tmdb_id: u64,
+    season: u16,
+    all_progress: &[WatchProgress],
+    detail: TmdbSeasonDetail,
+) -> SeasonEpisodesResponse {
     let mut progress_map = build_progress_map(all_progress);
 
     // Cache stills for an eager window (bounded concurrency) around where
@@ -836,7 +894,7 @@ async fn load_season_episodes_with_progress(
     )
     .await;
 
-    Ok(SeasonEpisodesResponse {
+    SeasonEpisodesResponse {
         media_id: format!("series:{tmdb_id}"),
         tmdb_id,
         season,
@@ -845,7 +903,7 @@ async fn load_season_episodes_with_progress(
             .filter(|n| !n.trim().is_empty())
             .unwrap_or_else(|| format!("Season {season}")),
         episodes,
-    })
+    }
 }
 
 fn build_progress_map(all_progress: &[WatchProgress]) -> HashMap<(u16, u16), WatchProgress> {

@@ -39,23 +39,60 @@ fn withDither(comptime body: []const u8) []const u8 {
     return head ++ DITHER_GLSL ++ body;
 }
 
-/// 1. SDF Rounded Rectangle + Vertical Gradient + Inset Border + Soft Optical Focus Halo + Optional Fill Bar
-pub const SDF_RECT_FRAG_SRC = withDither(
-    \\in highp vec2 vUv;
-    \\in highp vec2 vLocalPx;
+const SDF_VARYINGS =
+    \\VARYING highp vec2 vLocalPx;
+    \\flat VARYING highp vec4 vGeometry;
+    \\flat VARYING highp vec4 vRadii;
+    \\flat VARYING mediump vec4 vColorTop;
+    \\flat VARYING mediump vec4 vColorBottom;
+    \\flat VARYING mediump vec4 vBorderColor;
+    \\flat VARYING mediump vec4 vGlow;
+    \\flat VARYING highp vec2 vParams;
+    \\flat VARYING mediump vec4 vFillAccent;
     \\
-    \\uniform highp vec2 uBoxSize;     // inner box width, height (excluding glow margin)
-    \\uniform highp float uGlowMargin; // extra pixels around box for soft outer halo
-    \\uniform vec4 uColorTop;
-    \\uniform vec4 uColorBottom;
-    \\uniform vec4 uBorderColor;
-    \\uniform highp float uBorderWidth;
-    \\uniform vec3 uGlowColor;
-    \\uniform float uGlowStrength;
-    \\uniform highp float uGlowSpread;
-    \\uniform highp vec4 uRadii;       // tl, tr, br, bl
-    \\uniform float uFillFrac;   // 0..1 optional horizontal progress fill inside pill
-    \\uniform vec4 uFillAccent;
+;
+
+pub const SDF_RECT_VERT_SRC = "#version 300 es\nprecision highp float;\n#define VARYING out\n" ++ SDF_VARYINGS ++
+    \\layout(location=0) in vec4 aRect;
+    \\layout(location=1) in vec4 aGeometry;  // box size, glow margin, border width
+    \\layout(location=2) in vec4 aRadii;     // tl, tr, br, bl
+    \\layout(location=3) in vec4 aColorTop;
+    \\layout(location=4) in vec4 aColorBottom;
+    \\layout(location=5) in vec4 aBorderColor;
+    \\layout(location=6) in vec4 aGlow;     // rgb, strength
+    \\layout(location=7) in vec2 aParams;   // glow spread, fill fraction
+    \\layout(location=8) in vec4 aFillAccent;
+    \\uniform vec2 uVirtualRes;
+    \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
+    \\void main() {
+    \\    vLocalPx = CORNER[gl_VertexID] * aRect.zw;
+    \\    vec2 px = aRect.xy + vLocalPx;
+    \\    gl_Position = vec4((px.x / uVirtualRes.x) * 2.0 - 1.0, 1.0 - (px.y / uVirtualRes.y) * 2.0, 0.0, 1.0);
+    \\    vGeometry = aGeometry;
+    \\    vRadii = aRadii;
+    \\    vColorTop = aColorTop;
+    \\    vColorBottom = aColorBottom;
+    \\    vBorderColor = aBorderColor;
+    \\    vGlow = aGlow;
+    \\    vParams = aParams;
+    \\    vFillAccent = aFillAccent;
+    \\}
+;
+
+/// 1. Instanced SDF rectangle with gradients, inset borders, optical halo and fill bar.
+pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS ++
+    \\#define uBoxSize vGeometry.xy
+    \\#define uGlowMargin vGeometry.z
+    \\#define uBorderWidth vGeometry.w
+    \\#define uColorTop vColorTop
+    \\#define uColorBottom vColorBottom
+    \\#define uBorderColor vBorderColor
+    \\#define uGlowColor vGlow.rgb
+    \\#define uGlowStrength vGlow.a
+    \\#define uGlowSpread vParams.x
+    \\#define uRadii vRadii
+    \\#define uFillFrac vParams.y
+    \\#define uFillAccent vFillAccent
     \\
     \\out vec4 fragColor;
     \\
@@ -115,9 +152,8 @@ pub const SDF_RECT_FRAG_SRC = withDither(
     \\}
 );
 
-/// 2A. Offscreen 9-tap separable Gaussian blur + crossfade pass (240x135 FBO).
-/// Every pass samples at (u, 1 - v): FBO rows are bottom-up, so this keeps the "v = 0 is the image top"
-/// convention of uploaded art on every pass (the old odd pass count left the blur upside down).
+/// 2A. Offscreen 9-tap separable Gaussian blur (240x135 FBO). The first tap set downsamples.
+/// Every pass reads and writes the same UV orientation: (u, 1 - v) maps to the FBO's storage rows.
 /// Taps are accumulated in linear light (square on read, sqrt on write) so blurs never darken.
 pub const BLUR_FRAG_SRC =
     \\#version 300 es
@@ -126,8 +162,6 @@ pub const BLUR_FRAG_SRC =
     \\in highp vec2 vUv;
     \\
     \\uniform sampler2D uTex0;
-    \\uniform sampler2D uTex1;
-    \\uniform float uCrossfade; // >= 0: blend uTex0 -> uTex1 (pass 0); < 0: pure blur uTex0
     \\uniform highp vec2 uDirection;  // (stepX, 0) or (0, stepY) in uv units
     \\
     \\out vec4 fragColor;
@@ -136,12 +170,6 @@ pub const BLUR_FRAG_SRC =
     \\
     \\void main() {
     \\    highp vec2 uv = vec2(vUv.x, 1.0 - vUv.y);
-    \\    if (uCrossfade >= 0.0) {
-    \\        vec3 a = lin(texture(uTex0, uv).rgb);
-    \\        vec3 b = lin(texture(uTex1, uv).rgb);
-    \\        fragColor = vec4(sqrt(mix(a, b, clamp(uCrossfade, 0.0, 1.0))), 1.0);
-    \\        return;
-    \\    }
     \\    vec3 acc = lin(texture(uTex0, uv).rgb) * 0.2270270270;
     \\    acc += lin(texture(uTex0, uv + uDirection * 1.3846153846).rgb) * 0.3162162162;
     \\    acc += lin(texture(uTex0, uv - uDirection * 1.3846153846).rgb) * 0.3162162162;
@@ -151,14 +179,27 @@ pub const BLUR_FRAG_SRC =
     \\}
 ;
 
+// Endpoint blurs are stored in display space; blend their luminance in linear light.
+const MIX_BLUR_GLSL =
+    \\uniform sampler2D uBlurTex0;
+    \\uniform sampler2D uBlurTex1;
+    \\vec3 sampleBlur(highp vec2 uv, float t) {
+    \\    if (t <= 0.0) return texture(uBlurTex0, uv).rgb;
+    \\    if (t >= 1.0) return texture(uBlurTex1, uv).rgb;
+    \\    vec3 a = texture(uBlurTex0, uv).rgb;
+    \\    vec3 b = texture(uBlurTex1, uv).rgb;
+    \\    return sqrt(mix(a * a, b * b, t));
+    \\}
+    \\
+;
+
 /// 2B. Ambient Backdrop Composite — Projection Room warm obsidian (#0A0908) with
 /// mode 0: full-bleed hero art (right/top) on clean obsidian ground behind the title column,
 /// mode 1: calm obsidian with a whisper of blurred art, mode 2: editorial umber left column.
 /// The item's ambient palette lifts the floor by at most ~8% (desaturated), the mineral floor stays dominant.
-pub const BACKDROP_COMP_FRAG_SRC = withDither(
+pub const BACKDROP_COMP_FRAG_SRC = withDither(MIX_BLUR_GLSL ++
     \\in highp vec2 vUv;
     \\
-    \\uniform sampler2D uBlurTex;
     \\uniform sampler2D uSharpTex0;
     \\uniform sampler2D uSharpTex1;
     \\uniform float uCrossfade;
@@ -182,7 +223,7 @@ pub const BACKDROP_COMP_FRAG_SRC = withDither(
     \\        fragColor = vec4(dither8(col), 1.0);
     \\        return;
     \\    }
-    \\    vec3 blurred = texture(uBlurTex, vUv).rgb;
+    \\    vec3 blurred = sampleBlur(vUv, uCrossfade);
     \\    // Ambient tint: heavily damped + desaturated toward warm grey, capped at ~8% lift over the floor.
     \\    float ambL = dot(uAmbientRgb, vec3(0.2126, 0.7152, 0.0722));
     \\    vec3 amb = mix(vec3(ambL), uAmbientRgb, 0.45) * vec3(1.0, 0.96, 0.90);
@@ -227,25 +268,64 @@ pub const BACKDROP_COMP_FRAG_SRC = withDither(
     \\}
 );
 
-/// 3. Textured Rounded Media Card — luminance dimming, crisp 2px champagne focus ring (4px gap),
-/// warm lamp bloom tinted toward the title's palette, optional Continue Watching scrim + inset progress pill.
-pub const MEDIA_CARD_FRAG_SRC = withDither(
-    \\in highp vec2 vUv;
-    \\in highp vec2 vLocalPx;
+pub const CARD_TEXTURE_UNITS = 8;
+
+const CARD_VARYINGS =
+    \\VARYING highp vec2 vLocalPx;
+    \\flat VARYING highp vec4 vGeometry;
+    \\flat VARYING mediump vec4 vLight;
+    \\flat VARYING mediump vec3 vAccent;
+    \\flat VARYING highp vec4 vDecor;
+    \\flat VARYING mediump int vTexture;
     \\
-    \\uniform sampler2D uTex;
-    \\uniform highp vec2 uBoxSize;
-    \\uniform highp float uGlowMargin;
-    \\uniform highp float uRadius;
-    \\uniform float uLuminance;   // 0.80 unfocused -> 1.0 focused
-    \\uniform float uHalo;        // 0..1 focus ring + bloom
-    \\uniform float uBreath;
-    \\uniform float uBottomScrim; // 0 posters, ~0.78 landscape overlays
-    \\uniform float uProgress;    // < 0 none
-    \\uniform float uHairline;
-    \\uniform vec3 uFocusRgb;     // item palette (bloom tint only)
-    \\uniform highp float uBarInset;    // progress pill side inset (px)
-    \\uniform float uAlpha;       // 0..1 unified overlay opacity (body, rim, bar, ring, bloom)
+;
+
+const MEDIA_CARD_VERT_SRC = "#version 300 es\nprecision highp float;\n#define VARYING out\n" ++ CARD_VARYINGS ++
+    \\layout(location=0) in vec4 aRect;
+    \\layout(location=1) in vec4 aGeometry; // size, margin, radius
+    \\layout(location=2) in vec4 aLight;    // luminance, halo, breath, scrim
+    \\layout(location=3) in vec3 aAccent;
+    \\layout(location=4) in vec4 aDecor;    // progress, hairline, inset, alpha
+    \\layout(location=5) in float aTexture;
+    \\uniform vec2 uVirtualRes;
+    \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
+    \\void main() {
+    \\    vLocalPx = CORNER[gl_VertexID] * aRect.zw;
+    \\    vec2 px = aRect.xy + vLocalPx;
+    \\    gl_Position = vec4((px.x / uVirtualRes.x) * 2.0 - 1.0, 1.0 - (px.y / uVirtualRes.y) * 2.0, 0.0, 1.0);
+    \\    vGeometry = aGeometry;
+    \\    vLight = aLight;
+    \\    vAccent = aAccent;
+    \\    vDecor = aDecor;
+    \\    vTexture = int(aTexture);
+    \\}
+;
+
+// GLES 3.0 requires constant sampler indices. A flat, per-card selector keeps each card's native
+// texture and mip chain (no atlas resampling or padded array layers).
+const CARD_SAMPLE = blk: {
+    var src: []const u8 = std.fmt.comptimePrint("uniform sampler2D uCards[{d}];\n", .{CARD_TEXTURE_UNITS});
+    src = src ++ "vec3 sampleCard(highp vec2 uv, highp vec2 dx, highp vec2 dy) {\n switch (vTexture) {\n";
+    for (0..CARD_TEXTURE_UNITS) |i| {
+        src = src ++ std.fmt.comptimePrint("case {d}: return textureGrad(uCards[{d}], uv, dx, dy).rgb;\n", .{ i, i });
+    }
+    break :blk src ++ "default: return vec3(0.0); }\nreturn vec3(0.0);\n}\n";
+};
+
+/// 3. Instanced textured media card with luminance, palette halo and optional progress pill.
+pub const MEDIA_CARD_FRAG_SRC = withDither("#define VARYING in\n" ++ CARD_VARYINGS ++ CARD_SAMPLE ++
+    \\#define uBoxSize vGeometry.xy
+    \\#define uGlowMargin vGeometry.z
+    \\#define uRadius vGeometry.w
+    \\#define uLuminance vLight.x
+    \\#define uHalo vLight.y
+    \\#define uBreath vLight.z
+    \\#define uBottomScrim vLight.w
+    \\#define uProgress vDecor.x
+    \\#define uHairline vDecor.y
+    \\#define uBarInset vDecor.z
+    \\#define uAlpha vDecor.w
+    \\#define uFocusRgb vAccent
     \\
     \\out vec4 fragColor;
     \\
@@ -273,7 +353,7 @@ pub const MEDIA_CARD_FRAG_SRC = withDither(
     \\    highp vec2 dy = dFdy(cardUv) * 0.70710678;
     \\    vec3 rgb = vec3(0.0);
     \\    if (cardMask > 0.001) {
-    \\        rgb = textureGrad(uTex, cardUv, dx, dy).rgb * uLuminance;
+    \\        rgb = sampleCard(cardUv, dx, dy) * uLuminance;
     \\    }
     \\
     \\    if (uBottomScrim > 0.001) {
@@ -795,11 +875,11 @@ pub const CLEARLOGO_FRAG_SRC =
 ;
 
 /// 11. Smoked-espresso glass panel: samples the cached backdrop blur behind it, tinted toward espresso.
-pub const GLASS_FRAG_SRC = withDither(
+pub const GLASS_FRAG_SRC = withDither(MIX_BLUR_GLSL ++
     \\in highp vec2 vUv;
     \\in highp vec2 vLocalPx;
     \\
-    \\uniform sampler2D uBlurTex;
+    \\uniform float uBlurFade;
     \\uniform highp vec4 uRect;
     \\uniform highp vec2 uVirtualRes;
     \\uniform vec4 uTint;  // rgb + mix amount toward tint
@@ -809,7 +889,7 @@ pub const GLASS_FRAG_SRC = withDither(
     \\
     \\void main() {
     \\    highp vec2 screenUv = (uRect.xy + vLocalPx) / uVirtualRes;
-    \\    vec3 behind = texture(uBlurTex, screenUv).rgb;
+    \\    vec3 behind = sampleBlur(screenUv, uBlurFade);
     \\    vec3 col = mix(behind, uTint.rgb, uTint.a);
     \\    // Faint top sheen so the glass reads as a material, not a slab
     \\    col += vec3(0.020, 0.017, 0.013) * (1.0 - smoothstep(0.0, 0.35, vUv.y));
@@ -1007,6 +1087,14 @@ pub const ProgramCache = struct {
 
     pub fn linkText(self: *ProgramCache, frag_src: []const u8) !gl.GLuint {
         return self.link(TEXT_VERT_SRC, frag_src, false);
+    }
+
+    pub fn linkSdfRect(self: *ProgramCache) !gl.GLuint {
+        return self.link(SDF_RECT_VERT_SRC, SDF_RECT_FRAG_SRC, false);
+    }
+
+    pub fn linkCard(self: *ProgramCache) !gl.GLuint {
+        return self.link(MEDIA_CARD_VERT_SRC, MEDIA_CARD_FRAG_SRC, false);
     }
 
     fn link(self: *ProgramCache, vert_src: []const u8, frag_src: []const u8, is_quad: bool) !gl.GLuint {

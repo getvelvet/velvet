@@ -130,6 +130,11 @@ impl SearchCache {
         self.reader.get()?.as_ref()?.position()
     }
 
+    pub(crate) fn stamp(&self) -> Option<crate::CommittedRevision> {
+        self.init_reader();
+        self.position().map(crate::CommittedRevision)
+    }
+
     #[cfg(all(test, unix))]
     pub(super) fn has_wal_snapshot(&self) -> bool {
         read(&self.published)
@@ -158,9 +163,7 @@ impl VelvetDb {
         // Wait for in-process writers to finish publishing their memory caches
         // too. A WAL-only read could see the commit before that publication.
         let _conn = self.lock_conn().await?;
-        let cache = &self.cache.search;
-        cache.init_reader();
-        Ok(cache.position().map(crate::CommittedRevision))
+        Ok(self.cache.search.stamp())
     }
 
     pub(super) async fn title_index(&self) -> Result<Arc<TitleIndex>> {
@@ -407,6 +410,8 @@ pub(crate) struct TitleIndex {
     revision: i64,
     /// Dense IDs are already in word-tier ranking order.
     works: Vec<Work>,
+    by_id: HashMap<i64, u32>,
+    pub(super) spine: Option<super::spine::SpineGraph>,
     words: Tokens,
     whole_titles: Tokens,
     /// Ordinal of (sort title, work ID); avoids random reads of sort strings
@@ -490,7 +495,10 @@ impl TitleIndex {
             sort_ord[doc] = rank as u32;
         }
         let recall = RecallIndex::load(conn, &by_id, |doc| &works[doc as usize].record).await?;
+        let spine = super::spine::SpineGraph::load(conn).await?;
         Ok(Self {
+            by_id,
+            spine,
             revision,
             words: Tokens::word_index(words, works.len()),
             works,
@@ -498,6 +506,10 @@ impl TitleIndex {
             sort_ord,
             recall,
         })
+    }
+
+    pub(super) fn work(&self, id: i64) -> Option<&WorkRecord> {
+        self.by_id.get(&id).map(|&doc| &self.works[doc as usize].record)
     }
 
     pub(super) fn recall(&self, query: &str, norm: &str, limit: usize) -> RecallHits {

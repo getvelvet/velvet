@@ -158,6 +158,7 @@ struct DbCache {
     works: RwLock<works::WorkIndex>,
     /// Lazy, versioned view of the committed title and recall corpus.
     search: works::search::SearchCache,
+    lenses: lenses::LensViewCache,
     /// Set while a COMMIT is in flight until its cache publish ran. Still set
     /// when the next holder takes the connection lock means the holder was
     /// cancelled mid-commit: the caches are reloaded from disk.

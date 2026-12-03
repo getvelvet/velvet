@@ -1,6 +1,8 @@
 //! Streaming decode for interleaved YCbCr JPEG artwork. Unsupported metadata,
 //! sampling, and recoverable errors go to the general decoder.
 
+use std::{borrow::Cow, cell::RefCell, collections::VecDeque, rc::Rc};
+
 use image::{DynamicImage, imageops::FilterType};
 
 use crate::{
@@ -18,7 +20,7 @@ const ZIGZAG: [usize; 64] = [
 const LOOK: u32 = 10;
 
 // The packed entry holds length in the low five bits. Ordinary symbols
-// contain (run, magnitude category) above that. If a whole nonzero AC
+// contain (run, magnitude category) above that. If a whole nonzero
 // coefficient fits, bit 5 is set and the signed value and run are in the
 // upper bits, so the common case needs only one lookup and one shift.
 struct Huffman {
@@ -57,7 +59,7 @@ impl Huffman {
                     let suffix = LOOK - len;
                     let entries =
                         &mut table.fast[(code << suffix) as usize..((code + 1) << suffix) as usize];
-                    if ac && size != 0 && size <= suffix {
+                    if size != 0 && size <= suffix {
                         for (magnitude, entries) in
                             entries.chunks_exact_mut(1 << (suffix - size)).enumerate()
                         {
@@ -90,6 +92,16 @@ impl Huffman {
             code <<= 1;
         }
         Some((table, rest))
+    }
+
+    #[inline]
+    fn read_dc(&self, bits: &mut Bits<'_>) -> Option<i32> {
+        let entry = self.read(bits)?;
+        if entry & 32 != 0 {
+            Some(entry >> 10)
+        } else {
+            bits.signed((entry >> 6) as u32)
+        }
     }
 
     #[inline]
@@ -315,7 +327,7 @@ impl<'a> Scan<'a> {
                         component.table = usize::from(q);
                     }
                 }
-                0xdb => {
+                0xdb if !part.is_empty() => {
                     while let Some((&id, rest)) = part.split_first() {
                         let (q, tail) = rest.split_first_chunk::<64>()?;
                         if q.contains(&0) {
@@ -325,7 +337,7 @@ impl<'a> Scan<'a> {
                         part = tail;
                     }
                 }
-                0xc4 => {
+                0xc4 if !part.is_empty() => {
                     while let Some((&id, rest)) = part.split_first() {
                         let (tables, ac) = match id >> 4 {
                             0 => (&mut scan.dc, false),
@@ -348,6 +360,11 @@ impl<'a> Scan<'a> {
                     for (c, id) in scan.components.iter_mut().zip([t0, t1, t2]) {
                         c.dc = usize::from(id >> 4);
                         c.ac = usize::from(id & 15);
+                        // ITU T.81 Table B.3 restricts baseline (SOF0) scans to
+                        // Huffman table selectors 0..=1.
+                        if c.dc > 1 || c.ac > 1 {
+                            return None;
+                        }
                         scan.quant.get(c.table)?.as_ref()?;
                         scan.dc.get(c.dc)?.as_ref()?;
                         scan.ac.get(c.ac)?.as_ref()?;
@@ -357,6 +374,44 @@ impl<'a> Scan<'a> {
                 _ => return None,
             }
         }
+    }
+
+    fn read_dc_blocks<const SAMPLE: bool>(&self, mut emit: impl FnMut(usize, [u8; 6])) -> Option<()> {
+        if self.progressive {
+            return None;
+        }
+        let (sx, sy) = self.sampling;
+        let cols = (self.size.0 as usize).div_ceil(8 * sx);
+        let rows = (self.size.1 as usize).div_ceil(8 * sy);
+        let mut bits = Bits { data: self.data, n: 0, word: 0 };
+        let mut restart = Restart::new(self.restart);
+        let mut pred = [0; 3];
+        let tables = self.components.map(|c| {
+            (
+                self.dc[c.dc].as_ref().unwrap(),
+                self.ac[c.ac].as_ref().unwrap(),
+                self.quant[c.table].as_ref().unwrap(),
+            )
+        });
+        let skip = tables.map(|(dc, ac, q)| AcSkip::for_table(dc, ac, q));
+        for mcu in 0..cols * rows {
+            if restart.begin(&mut bits)? {
+                pred = [0; 3];
+            }
+            let mut samples = [0; 6];
+            let (y, chroma) = samples.split_at_mut(sx * sy);
+            for sample in y {
+                *sample = read_dc_block::<SAMPLE>(tables[0], &skip[0].skip, &mut bits, &mut pred[0])?;
+            }
+            for (i, sample) in chroma[..2].iter_mut().enumerate() {
+                *sample = read_dc_block::<SAMPLE>(
+                    tables[i + 1], &skip[i + 1].skip, &mut bits, &mut pred[i + 1],
+                )?;
+            }
+            emit(mcu, samples);
+        }
+        bits.marker(0xd9)?;
+        bits.data.is_empty().then_some(())
     }
 
     fn reduction(&self, (w, h): (u32, u32)) -> u32 {
@@ -798,6 +853,195 @@ type Tables<'a> = (&'a Huffman, &'a Huffman, &'a [u8; 64]);
 type Idct = unsafe fn(&[i16; 64], &mut [u8; 64]);
 type Color = unsafe fn(&mut [u8], &[u8], &[u8], &[u8]);
 
+// Several small coefficients often fit in one peek. Prevalidate their
+// amplitudes against the largest quantizer so the common path moves only
+// the bit cursor and the zigzag position. Large coefficients use the exact
+// per-position validation below.
+const SKIP_LOOK: u32 = 14;
+const START_LOOK: u32 = 13;
+struct AcSkip {
+    next: Box<[u16; 1 << SKIP_LOOK]>,
+    start: Box<[i32; 1 << START_LOOK]>,
+}
+
+struct SkipPlan {
+    short_codes: [[i32; 1 << LOOK]; 2],
+    limit: i32,
+    skip: AcSkip,
+}
+
+impl AcSkip {
+    fn for_table(dc: &Huffman, ac: &Huffman, quant: &[u8; 64]) -> Rc<SkipPlan> {
+        thread_local! {
+            static PLANS: RefCell<VecDeque<Rc<SkipPlan>>> = const { RefCell::new(VecDeque::new()) };
+        }
+        let max_quant = i32::from(*quant[1..].iter().max().unwrap());
+        let limit = 1024 / max_quant;
+        // Round down so nearby quantizers can share a plan. Large values
+        // still take the exact path and use the original quantizer.
+        let limit = 1 << (31 - limit.leading_zeros());
+        PLANS.with_borrow_mut(|plans| {
+            let pos = plans.iter().position(|p| {
+                p.limit == limit && p.short_codes[0] == dc.fast && p.short_codes[1] == ac.fast
+            });
+            let plan = if let Some(pos) = pos {
+                plans.remove(pos).unwrap()
+            } else {
+                if plans.len() == 8 {
+                    plans.pop_back();
+                }
+                Rc::new(SkipPlan {
+                    short_codes: [dc.fast, ac.fast],
+                    limit,
+                    skip: Self::new(dc, ac, limit),
+                })
+            };
+            plans.push_front(Rc::clone(&plan));
+            plan
+        })
+    }
+
+    fn new(dc: &Huffman, ac: &Huffman, limit: i32) -> Self {
+        let mut next = Box::new([0; 1 << SKIP_LOOK]);
+        for (prefix, packed) in next.iter_mut().enumerate() {
+            *packed = Self::pack_ac::<SKIP_LOOK>(ac, limit, prefix, 0);
+        }
+        let mut start = Box::new([0; 1 << START_LOOK]);
+        for (prefix, packed) in start.iter_mut().enumerate() {
+            let entry = dc.fast[prefix >> (START_LOOK - LOOK)];
+            let mut n = entry as u32 & 31;
+            if n == 0 {
+                continue;
+            }
+            let delta = if entry & 32 != 0 {
+                entry >> 10
+            } else {
+                let size = (entry >> 6) as u32;
+                n += size;
+                if n > START_LOOK {
+                    continue;
+                }
+                extend((prefix >> (START_LOOK - n)) as u32 & ((1 << size) - 1), size)
+            };
+            *packed = (delta << 11) | i32::from(Self::pack_ac::<START_LOOK>(ac, limit, prefix, n));
+        }
+        Self { next, start }
+    }
+
+    fn pack_ac<const WIDTH: u32>(ac: &Huffman, limit: i32, prefix: usize, mut n: u32) -> u16 {
+        let mut advance = 0;
+        let mut eob = 0;
+        while n < WIDTH {
+            let code = (prefix << n >> (WIDTH - LOOK)) & ((1 << LOOK) - 1);
+            let entry = ac.fast[code];
+            let mut len = entry as u32 & 31;
+            if len == 0 || n + len > WIDTH {
+                break;
+            }
+            if entry >> 5 == 0 {
+                if advance < 63 {
+                    n += len;
+                    eob = 16;
+                }
+                break;
+            }
+            let symbol = entry as u32 >> 6;
+            let (run, value) = if entry & 32 != 0 {
+                (symbol & 15, entry >> 10)
+            } else {
+                let size = symbol & 15;
+                len += size;
+                if size == 0 || n + len > WIDTH {
+                    break;
+                }
+                let magnitude = (prefix >> (WIDTH - n - len)) as u32;
+                (symbol >> 4, extend(magnitude & ((1 << size) - 1), size))
+            };
+            let next = advance + run + 1;
+            if next > 63 || value.abs() > limit {
+                break;
+            }
+            advance = next;
+            n += len;
+        }
+        (advance << 5 | eob | n) as u16
+    }
+}
+
+// Parse every entropy symbol without a coefficient buffer or inverse
+// transform. A marker search cannot detect a truncated MCU before EOI.
+#[inline(always)]
+fn read_dc_block<const SAMPLE: bool>(
+    (dc, ac, quant): Tables<'_>,
+    skip: &AcSkip,
+    bits: &mut Bits<'_>,
+    pred: &mut i32,
+) -> Option<u8> {
+    if bits.n < START_LOOK {
+        bits.refill();
+    }
+    let entry = skip.start[bits.peek(START_LOOK) as usize];
+    let len = entry as u32 & 15;
+    let mut pos = 1;
+    let started = len != 0 && len <= bits.n;
+    let delta = if started {
+        bits.drop(len);
+        pos += ((entry >> 5) & 63) as usize;
+        entry >> 11
+    } else {
+        dc.read_dc(bits)?
+    };
+    // Keep the predictor in dequantized units. Scaling the delta doesn't
+    // depend on the previous block's predictor.
+    let base = *pred + delta * i32::from(quant[0]);
+    if !(-1024..=1024).contains(&base) {
+        return None;
+    }
+    *pred = base;
+    let sample = if SAMPLE { (128 + ((base + 4) >> 3)).clamp(0, 255) as u8 } else { 0 };
+    if started && entry & 16 != 0 {
+        return Some(sample);
+    }
+    while pos < 64 {
+        if bits.n < SKIP_LOOK {
+            bits.refill();
+        }
+        let entry = u32::from(skip.next[bits.peek(SKIP_LOOK) as usize]);
+        let len = entry & 15;
+        let end = (pos << 1) + (entry >> 4) as usize;
+        if end <= 128 && len != 0 && len <= bits.n {
+            bits.drop(len);
+            if end & 1 != 0 {
+                break;
+            }
+            pos = end >> 1;
+            continue;
+        }
+        pos = read_ac_skip_slow(ac, quant, bits, pos)?;
+    }
+    Some(sample)
+}
+
+#[cold]
+fn read_ac_skip_slow(ac: &Huffman, quant: &[u8; 64], bits: &mut Bits<'_>, pos: usize) -> Option<usize> {
+    let entry = ac.read(bits)?;
+    let (run, value) = if entry & 32 != 0 {
+        (((entry >> 6) & 15) as usize, entry >> 10)
+    } else {
+        let sym = entry >> 6;
+        if sym == 0 {
+            return Some(64);
+        }
+        if sym == 0xf0 {
+            return (pos + 16 <= 64).then_some(pos + 16);
+        }
+        ((sym >> 4) as usize, bits.signed((sym & 15) as u32)?)
+    };
+    let pos = pos + run;
+    let value = value * i32::from(*quant.get(pos)?);
+    (-1024..=1024).contains(&value).then_some(pos + 1)
+}
+
 fn decode_block(
     (dc_table, ac, quant): Tables<'_>,
     bits: &mut Bits<'_>,
@@ -806,8 +1050,7 @@ fn decode_block(
     idct: Idct,
     mask: u64,
 ) -> Option<()> {
-    let category = (dc_table.read(bits)? >> 6) as u32;
-    *dc += bits.signed(category)?;
+    *dc += dc_table.read_dc(bits)?;
     let mut coeff = [0; 64];
     let base = *dc * i32::from(quant[0]);
     if !(-1024..=1024).contains(&base) {
@@ -925,6 +1168,78 @@ mod scaled;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
+pub(crate) fn passthrough(bytes: &[u8], variant: ArtworkVariant) -> Option<Cow<'_, [u8]>> {
+    // Keep the opaque cache compact, even for very high quality uploads.
+    if !variant.is_opaque() || bytes.len() > 400 * 1024 || !bytes.ends_with(&[0xff, 0xd9]) {
+        return None;
+    }
+    let scan = Scan::parse(bytes)?;
+    if scan.size != variant.target_size() {
+        return None;
+    }
+    scan.read_dc_blocks::<false>(|_, _| {})?;
+
+    // Keep only coding segments and plain JFIF (no embedded thumbnail).
+    // The validated scan bytes are retained unchanged through EOI.
+    let mut output = None;
+    let mut offset = 2;
+    let mut keep_from = 0;
+    loop {
+        let (id, rest) = marker(&bytes[offset..])?;
+        if id == 0xda {
+            break;
+        }
+        let len = usize::from(u16::from_be_bytes(*rest.first_chunk::<2>()?));
+        let next = bytes.len() - rest.len() + len;
+        if matches!(id, 0xe0..=0xef | 0xfe)
+            && !(id == 0xe0 && len == 16 && rest[2..].starts_with(b"JFIF\0") && rest[14..16] == [0, 0])
+        {
+            output.get_or_insert_with(|| Vec::with_capacity(bytes.len()))
+                .extend_from_slice(&bytes[keep_from..offset]);
+            keep_from = next;
+        }
+        offset = next;
+    }
+    Some(if let Some(mut output) = output {
+        output.extend_from_slice(&bytes[keep_from..]);
+        Cow::Owned(output)
+    } else {
+        Cow::Borrowed(bytes)
+    })
+}
+
+pub(crate) fn dc_thumbnail(bytes: &[u8]) -> Option<image::RgbImage> {
+    if !bytes.ends_with(&[0xff, 0xd9]) {
+        return None;
+    }
+    let scan = Scan::parse(bytes)?;
+    // Retain the original pixel histogram when the DC thumbnail would
+    // undersample it by a factor of two or more on each axis.
+    if crate::palette_step(scan.size.0, scan.size.1) <= 4 {
+        return None;
+    }
+    dc_thumbnail_rust(&scan)
+}
+
+fn dc_thumbnail_rust(scan: &Scan<'_>) -> Option<image::RgbImage> {
+    let (w, h) = (scan.size.0.div_ceil(8), scan.size.1.div_ceil(8));
+    let (sx, sy) = scan.sampling;
+    let (width, height) = (w as usize, h as usize);
+    let cols = width.div_ceil(sx);
+    let mut pixels = vec![0; width * height * 3];
+    let dst = pixels.as_chunks_mut::<3>().0;
+    scan.read_dc_blocks::<true>(|mcu, samples| {
+        let (x, y) = (mcu % cols * sx, mcu / cols * sy);
+        let (cb, cr) = (samples[sx * sy], samples[sx * sy + 1]);
+        for dy in 0..sy.min(height - y) {
+            for dx in 0..sx.min(width - x) {
+                dst[(y + dy) * width + x + dx] = rgb(samples[dy * sx + dx], cb, cr);
+            }
+        }
+    })?;
+    image::RgbImage::from_raw(w, h, pixels)
+}
+
 pub(crate) fn pre_size(bytes: &[u8], variant: ArtworkVariant) -> Option<DynamicImage> {
     if !variant.is_opaque() || !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         return None;
@@ -992,6 +1307,62 @@ pub(crate) fn pre_size(bytes: &[u8], variant: ArtworkVariant) -> Option<DynamicI
     );
     scan.decode(reduction, |row| stream.push(row))?;
     Some(DynamicImage::ImageRgb8(stream.finish()))
+}
+
+#[test]
+fn passthrough_strips_metadata_and_rejects_ineligible_jpegs() {
+    let variant = ArtworkVariant::Poster;
+    let (w, h) = variant.target_size();
+    let rgb = RgbImage::from_fn(w, h, |x, y| image::Rgb([x as u8, y as u8, (x ^ y) as u8]));
+    for jpg in [
+        crate::jpeg_encode::encode(&rgb, 84).unwrap(),
+        crate::jpeg_encode::encode_subsampled(&rgb, 84).unwrap(),
+    ] {
+        // Big-endian TIFF with one orientation entry. Include a fake EOI
+        // inside an APP2 segment to exercise length-based metadata handling.
+        let mut source = jpg[..2].to_vec();
+        source.extend_from_slice(b"\xff\xe1\x00\x22Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x01\0\0\0\0\0\0");
+        source.extend_from_slice(b"\xff\xe2\x00\x05\xff\xd9x\xff\xfe\x00\x05tag");
+        source.extend_from_slice(&jpg[2..]);
+        assert_eq!(passthrough(&source, variant).unwrap().as_ref(), jpg);
+        source[31] = 6;
+        assert!(passthrough(&source, variant).is_none());
+        assert!(passthrough(&jpg, ArtworkVariant::Backdrop).is_none());
+        assert!(passthrough(&jpg, ArtworkVariant::Clearlogo).is_none());
+
+        let scan = Scan::parse(&jpg).unwrap();
+        let mut truncated = jpg[..jpg.len() - scan.data.len() / 2].to_vec();
+        truncated.extend_from_slice(&[0xff, 0xd9]);
+        assert!(passthrough(&truncated, variant).is_none());
+        assert!(passthrough(&jpg[..jpg.len() - 2], variant).is_none());
+        assert_eq!(dc_thumbnail_rust(&scan).unwrap().dimensions(), (38, 57));
+    }
+}
+
+#[test]
+fn dc_decode_checks_restart_sequence_and_padding() {
+    let mut jpg = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+    jpg.extend([1; 64]); // quantization table
+    jpg.extend([0xff, 0xc0, 0, 17, 8, 0, 9, 0, 17, 3, 1, 0x22, 0, 2, 0x11, 0, 3, 0x11, 0]);
+    jpg.extend([0xff, 0xc4, 0, 38]);
+    for id in [0, 0x10] {
+        jpg.extend([id, 1]);
+        jpg.extend([0; 16]); // sole DC category or AC symbol is 0 with code 0
+    }
+    jpg.extend([0xff, 0xdd, 0, 4, 0, 1]); // restart after each MCU
+    jpg.extend([0xff, 0xda, 0, 12, 3, 1, 0, 2, 0, 3, 0, 0, 63, 0]);
+    let entropy = jpg.len();
+    // Each MCU: six blocks, two bits per block, four set padding bits.
+    jpg.extend([0, 0x0f, 0xff, 0xd0, 0, 0x0f, 0xff, 0xd9]);
+    let dc = dc_thumbnail_rust(&Scan::parse(&jpg).unwrap()).unwrap();
+    assert_eq!(dc.dimensions(), (3, 2));
+    assert!(dc.pixels().all(|&p| p == image::Rgb([128; 3])));
+
+    jpg[entropy + 3] = 0xd1;
+    assert!(dc_thumbnail_rust(&Scan::parse(&jpg).unwrap()).is_none());
+    jpg[entropy + 3] = 0xd0;
+    jpg[entropy + 1] = 0x0e;
+    assert!(dc_thumbnail_rust(&Scan::parse(&jpg).unwrap()).is_none());
 }
 
 #[test]

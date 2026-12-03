@@ -18,10 +18,11 @@
 //!   draw (`クレヨンしんちゃん`) take the linked work's English/Romaji title or
 //!   a Latin TMDb alternative title.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use chrono::Utc;
+use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use velvet_artwork::ArtworkVariant;
 use velvet_proto::anime::WorkUnitItem;
@@ -263,6 +264,17 @@ fn apply_tmdb_episode_fields(unit: &mut WorkUnitItem, ep: &crate::series::TmdbEp
 /// Stills are brain artwork paths (fetched through on first request and
 /// prewarmed in the background), exactly like TMDb series episodes.
 pub(crate) async fn enrich_units(state: &Arc<BrainState>, work: &WorkRecord, units: &mut [WorkUnitItem]) {
+    enrich_units_with_first_season(state, work, units, std::future::ready(None)).await;
+}
+
+pub(crate) type PrefetchedSeason = (u64, anyhow::Result<crate::series::TmdbSeasonDetail>);
+
+pub(crate) async fn enrich_units_with_first_season(
+    state: &Arc<BrainState>,
+    work: &WorkRecord,
+    units: &mut [WorkUnitItem],
+    first_season: impl Future<Output = Option<PrefetchedSeason>>,
+) {
     if units.is_empty() {
         return;
     }
@@ -276,10 +288,25 @@ pub(crate) async fn enrich_units(state: &Arc<BrainState>, work: &WorkRecord, uni
             .iter()
             .map(|u| crate::anime_crosswalk::unit_tmdb_coords_any(&spans, u.unit))
             .collect();
-        let seasons: HashSet<u16> = coords.iter().flatten().map(|(s, _)| *s).collect();
+        let seasons: BTreeSet<u16> = coords.iter().flatten().map(|(s, _)| *s).collect();
+        let mut first_season = Some(first_season);
+        let details = futures::stream::iter(seasons.into_iter().map(|season| {
+            let prefetched = if season == 1 { first_season.take() } else { None };
+            async move {
+                if let Some(prefetched) = prefetched
+                    && let Some((show, result)) = prefetched.await
+                    && show == tmdb_id
+                {
+                    return (season, result);
+                }
+                (season, crate::series::load_season_detail(state, tmdb_id, season).await)
+            }
+        }))
+        .buffered(8);
+        futures::pin_mut!(details);
         let mut episodes: HashMap<(u16, u32), crate::series::TmdbEpisodeEntry> = HashMap::new();
-        for season in seasons {
-            match crate::series::load_season_detail(state, tmdb_id, season).await {
+        while let Some((season, detail)) = details.next().await {
+            match detail {
                 Ok(detail) => {
                     for ep in detail.episodes {
                         let s = ep.season_number.unwrap_or(season);

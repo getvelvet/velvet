@@ -957,6 +957,44 @@ async fn keyset_walks_equal_the_full_ordered_result_for_every_sort_and_plan() {
 }
 
 #[tokio::test]
+async fn committed_lens_view_matches_sql_pages_and_driver_accounting() {
+    let (sql, path) = open("covering-view").await;
+    seed(&sql, &fixture(13, 180)).await;
+    let indexed = VelvetDb::open(&path).await.unwrap();
+    assert!(indexed.committed_revision().await.unwrap().is_some());
+    let queries = [
+        "person_id=p2&sort=title_asc", "studio_id=s1&sort=year_asc",
+        "season_year=2026&sort=runtime_asc", "airing_status=releasing&sort=updated",
+        "tags_all=mecha&tags_any=gore&sort=relevance&exclude_spoilers=false",
+        "tags_any=romance&tags_none=magic&sort=year_desc",
+        "sort=next_airing", "sort=year_asc", "sort=year_desc", "sort=runtime_asc",
+        "sort=updated", "sort=title_asc", "domain=anime&formats=cour&tags_none=space&sort=year_asc",
+    ];
+    for query in queries {
+        let mut p = params(&format!("{query}&limit=4"));
+        let limits = if query.contains("tags_none=space") {
+            Limits { visit_budget: 12, driver_cap: 0 }
+        } else {
+            Limits::default()
+        };
+        for _ in 0..3 {
+            let (want, mut want_stats) = sql.discover_with_stats(&p, now(), limits).await.unwrap();
+            let (got, mut got_stats) = indexed.discover_with_stats(&p, now(), limits).await.unwrap();
+            assert_eq!(got_stats.statements, 0, "{query}");
+            got_stats.statements = 0;
+            want_stats.statements = 0;
+            assert_eq!(got_stats, want_stats, "{query}");
+            assert_eq!(got, want, "{query}");
+            if !got.has_more { break; }
+            p.cursor = got.next_cursor;
+        }
+    }
+    drop(indexed);
+    drop(sql);
+    cleanup(&path);
+}
+
+#[tokio::test]
 async fn null_phase_boundaries_hold_at_exactly_limit_rows() {
     let (db, path) = open("nulls").await;
     let mut f = Fixture::default();

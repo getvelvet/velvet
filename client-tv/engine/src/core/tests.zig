@@ -6751,3 +6751,15 @@ test "spine scores parse and only appear when two entries can be compared" {
     detail.seasons[1].rating = null;
     try std.testing.expect(!types.showSpineRatings(detail.seasons, detail.work_native));
 }
+
+test "updateWithMotionCap prevents first-frame jump after 4 Hz idle while keeping wall time exact" {
+    const allocator = std.testing.allocator;
+    var app = state.AppState.init(allocator);
+    defer app.deinit();
+    app.grid_scroll_y.snap(0.0);
+    app.grid_scroll_y.setTarget(100.0, false);
+    app.updateWithMotionCap(0.25, 1.0 / 60.0);
+    // Wall clock advances the full 0.25 s, while motion stays on a single 1/60 s step (~24%, not ~81%).
+    try std.testing.expectApproxEqAbs(@as(f32, 0.25), app.elapsed_secs, 0.0001);
+    try std.testing.expect(app.grid_scroll_y.value > 5.0 and app.grid_scroll_y.value < 35.0);
+}

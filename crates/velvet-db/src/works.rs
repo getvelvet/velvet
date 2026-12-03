@@ -32,6 +32,7 @@
 mod api;
 mod graph;
 pub(crate) mod search;
+mod spine;
 pub mod playheads;
 mod recall_index;
 #[cfg(test)]

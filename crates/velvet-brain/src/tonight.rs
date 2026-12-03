@@ -39,6 +39,8 @@ const FITS_PREFIX: &str = "tonight:fits:movies:";
 const PAGE_TTL_SECS: u64 = 6 * 3600;
 const DISCOVER_TTL_SECS: u64 = 12 * 3600;
 const MAX_PAGES: u32 = 5;
+/// A TMDb discover page contains at most 20 candidates.
+const CANDIDATE_CONCURRENCY: usize = 20;
 const PAGE_CACHE_VERSION: &str = "tonight:v1";
 /// One-Weekend Miniseries bounds.
 const MINI_MIN_EPISODES: u32 = 2;
@@ -272,7 +274,7 @@ async fn total_runtime(state: &BrainState, g: &TvGraph) -> Result<Option<u32>, T
     let mut known = 0u32;
     let mut known_count = 0u32;
     let mut count = 0u32;
-    for s in 1..=seasons {
+    let details = futures::future::try_join_all((1..=seasons).map(|s| async move {
         let body = fetch_tmdb_cached(
             state,
             &format!("tmdb:tonight:season:{}:{s}", g.id),
@@ -282,7 +284,10 @@ async fn total_runtime(state: &BrainState, g: &TvGraph) -> Result<Option<u32>, T
         )
         .await
         .map_err(|_| Transient)?;
-        let season: SeasonPayload = serde_json::from_str(&body).map_err(|_| Transient)?;
+        serde_json::from_str::<SeasonPayload>(&body).map_err(|_| Transient)
+    }))
+    .await?;
+    for season in details {
         for ep in season.episodes {
             count += 1;
             if let Some(r) = ep.runtime.filter(|r| *r > 0) {
@@ -348,7 +353,7 @@ async fn build_page(state: &Arc<BrainState>, lens: TonightLens, page: u32) -> Re
                 let g = fetch_movie_graph(state, r.id).await.ok_or(Transient)?;
                 Ok(movie_row(&g, budget))
             }))
-            .buffered(6)
+            .buffered(CANDIDATE_CONCURRENCY)
             .collect()
             .await
         }
@@ -367,7 +372,7 @@ async fn build_page(state: &Arc<BrainState>, lens: TonightLens, page: u32) -> Re
                         Ok(miniseries_row(&g, total))
                     }),
             )
-            .buffered(4)
+            .buffered(CANDIDATE_CONCURRENCY)
             .collect()
             .await
         }

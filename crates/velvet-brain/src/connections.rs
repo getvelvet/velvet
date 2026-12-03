@@ -1609,8 +1609,21 @@ async fn provider_wall(
             (c.parts, Some(collection_display_name(&c.name)))
         }
         "company" | "network" => {
-            let mut rows = company_page(state, kind, tmdb, 1).await?.results;
-            if let Some(more) = company_page(state, kind, tmdb, 2).await {
+            let p1 = company_page(state, kind, tmdb, 1);
+            let p2 = company_page(state, kind, tmdb, 2);
+            tokio::pin!(p1);
+            tokio::pin!(p2);
+            // Run both pages concurrently, but return immediately if page 1
+            // fails rather than waiting for page 2 to time out.
+            let (first, more) = tokio::select! {
+                first = &mut p1 => match first {
+                    Some(first) => (first, p2.await),
+                    None => return None,
+                },
+                more = &mut p2 => (p1.await?, more),
+            };
+            let mut rows = first.results;
+            if let Some(more) = more {
                 rows.extend(more.results);
             }
             (rows, None)

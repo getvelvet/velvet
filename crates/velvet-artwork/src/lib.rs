@@ -746,17 +746,17 @@ pub fn cache_image_bytes(
         .ok_or_else(|| anyhow!("artwork cache path has no parent: {}", path.display()))?;
     std::fs::create_dir_all(parent)
         .with_context(|| format!("failed to create artwork cache directory {}", parent.display()))?;
-    let resized = decode_and_pre_size(bytes, variant)?;
-    let encoded = encode_artwork(&resized, variant)?;
-    write_atomic(&path, &encoded)?;
-    remember_cached(&path, (resized.width(), resized.height()));
-    Ok(CachedArtwork {
-        variant,
-        sha256: hash,
-        path,
-        width: resized.width(),
-        height: resized.height(),
-    })
+    let (width, height) = if let Some(jpeg) = jpeg_stream::passthrough(bytes, variant) {
+        write_atomic(&path, &jpeg)?;
+        variant.target_size()
+    } else {
+        let resized = decode_and_pre_size(bytes, variant)?;
+        let encoded = encode_artwork(&resized, variant)?;
+        write_atomic(&path, &encoded)?;
+        (resized.width(), resized.height())
+    };
+    remember_cached(&path, (width, height));
+    Ok(CachedArtwork { variant, sha256: hash, path, width, height })
 }
 
 /// Fast O(1) integrity + header-dimension probe for a cached artwork file
@@ -1150,7 +1150,11 @@ fn paint_demo_image(
 }
 
 pub fn extract_adaptive_palette_from_path(path: &Path) -> Result<AdaptivePalette> {
-    let img = open_cached(path)
+    let bytes = std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    if let Some(rgb) = jpeg_stream::dc_thumbnail(&bytes) {
+        return Ok(palette_from_pixels(rgb.width(), rgb.height(), rgb.as_raw().as_chunks::<3>().0));
+    }
+    let img = decode_limited(&bytes)
         .with_context(|| format!("failed to decode cached artwork {}", path.display()))?;
     Ok(extract_adaptive_palette(&img))
 }
@@ -1166,13 +1170,44 @@ pub fn extract_adaptive_palette(img: &DynamicImage) -> AdaptivePalette {
     }
 }
 
+fn palette_step(width: u32, height: u32) -> u32 {
+    let sample_count = u64::from(width) * u64::from(height);
+    ((sample_count / 12_000).max(1) as f64).sqrt().ceil() as u32
+}
+
+const VIBRANCE_SIZE: usize = 256 * 257 / 2;
+
+fn vibrance_table() -> &'static [f32; VIBRANCE_SIZE] {
+    static TABLE: OnceLock<Box<[f32; VIBRANCE_SIZE]>> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut table = Box::new([0.0; VIBRANCE_SIZE]);
+        let mut weights = table.iter_mut();
+        for hi in 0..=255u8 {
+            for lo in 0..=hi {
+                let max = f32::from(hi) / 255.0;
+                let min = f32::from(lo) / 255.0;
+                let l = (max + min) / 2.0;
+                let s = if hi == lo {
+                    0.0
+                } else if l > 0.5 {
+                    (max - min) / (2.0 - max - min)
+                } else {
+                    (max - min) / (max + min)
+                };
+                *weights.next().unwrap() = (0.12 + s).powi(2) * (1.0 - (l - 0.52).abs() * 0.72).max(0.16);
+            }
+        }
+        table
+    })
+}
+
 fn palette_from_pixels<const C: usize>(width: u32, height: u32, pixels: &[[u8; C]]) -> AdaptivePalette {
     if width == 0 || height == 0 {
         return AdaptivePalette::default();
     }
 
-    let sample_count = width as u64 * height as u64;
-    let step = ((sample_count / 12_000).max(1) as f64).sqrt().ceil() as u32;
+    let step = palette_step(width, height);
+    let weights = vibrance_table();
     // Dense lookup, sparse accumulators: zero denotes an untouched bin.
     let mut slots = [0u16; 4096];
     let mut buckets = Vec::<Bucket>::new();
@@ -1182,17 +1217,9 @@ fn palette_from_pixels<const C: usize>(width: u32, height: u32, pixels: &[[u8; C
                 continue;
             }
             let (r, g, b) = (px[0], px[1], px[2]);
-            let max = f32::from(r.max(g).max(b)) / 255.0;
-            let min = f32::from(r.min(g).min(b)) / 255.0;
-            let l = (max + min) / 2.0;
-            let s = if max == min {
-                0.0
-            } else if l > 0.5 {
-                (max - min) / (2.0 - max - min)
-            } else {
-                (max - min) / (max + min)
-            };
-            let vibrance = (0.12 + s).powi(2) * (1.0 - (l - 0.52).abs() * 0.72).max(0.16);
+            let hi = usize::from(r.max(g).max(b));
+            let lo = usize::from(r.min(g).min(b));
+            let vibrance = weights[hi * (hi + 1) / 2 + lo];
             let key = (usize::from(r >> 4) << 8) | (usize::from(g >> 4) << 4) | usize::from(b >> 4);
             let slot = &mut slots[key];
             if *slot == 0 {
@@ -1248,7 +1275,10 @@ fn palette_from_pixels<const C: usize>(width: u32, height: u32, pixels: &[[u8; C
     let ambient_rgb = hsl_to_rgb(hue, ambient_saturation, 0.095);
     let white_contrast = contrast_ratio([242, 239, 234], focus_rgb);
     let black_contrast = contrast_ratio([18, 16, 14], focus_rgb);
-    let on_focus_rgb = if white_contrast >= black_contrast {
+    let on_focus_rgb = if white_contrast.max(black_contrast) < 4.5 {
+        // The two tinted text colors leave a narrow WCAG contrast gap.
+        if relative_luminance(focus_rgb) >= 0.179 { [0; 3] } else { [255; 3] }
+    } else if white_contrast >= black_contrast {
         [242, 239, 234]
     } else {
         [18, 16, 14]

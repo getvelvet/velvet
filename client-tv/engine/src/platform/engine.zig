@@ -11,6 +11,7 @@ pub const VelvetEngine = struct {
     renderer: *render_mod.GlesRenderer,
     ui: *ui_mod.VelvetUi,
     transparent_idle: bool = false,
+    was_low_rate: bool = false,
     frame_status: i32 = 0,
     perf: if (is_android) FrameTelemetry else void = if (is_android) .{} else {},
 
@@ -52,6 +53,7 @@ pub const VelvetEngine = struct {
         old.deinitEx(false);
         self.renderer = next;
         self.transparent_idle = false;
+        self.was_low_rate = false;
         self.frame_status = 0;
     }
 
@@ -73,7 +75,11 @@ pub const VelvetEngine = struct {
 
     pub fn frame(self: *VelvetEngine, dt_seconds: f32) void {
         var timer: ?std.time.Timer = if (is_android and !self.transparent_idle) std.time.Timer.start() catch null else null;
-        self.state.update(dt_seconds);
+        // When waking out of a 4 Hz low-rate idle tick, the shell preserves wall time since the
+        // previous tick (up to ~0.25 s). Keep animation springs on a normal 1/60 s first step so
+        // focus/scroll never visibly jumps on input, while wall-clock timers still see real time.
+        const max_motion_dt: f32 = if (self.was_low_rate) 1.0 / 60.0 else 0.1;
+        self.state.updateWithMotionCap(dt_seconds, max_motion_dt);
         const update_ns = if (timer) |*t| t.lap() else 0;
         if (self.state.transparentPlayback()) {
             // GLSurfaceView always calls eglSwapBuffers() after onDrawFrame(), so every
@@ -91,11 +97,13 @@ pub const VelvetEngine = struct {
             }
         }
         self.forwardArtRequests();
-        self.frame_status = if (self.state.needsNextFrame() or (!self.transparent_idle and self.renderer.animated_halo)) 1 else 0;
+        self.frame_status = if (self.state.needsNextFrame()) 1 else 0;
         if (self.state.commands.items.len != 0) self.frame_status |= 2;
         if (self.transparent_idle) self.frame_status |= 4;
         // Bit 8: no full-rate work, but a slow (~4 Hz) wall-clock tick is wanted.
-        if (self.frame_status & 1 == 0 and self.state.wantsLowRateFrames()) self.frame_status |= 8;
+        if (self.frame_status & 1 == 0 and
+            (self.state.wantsLowRateFrames() or (!self.transparent_idle and self.renderer.animated_halo))) self.frame_status |= 8;
+        self.was_low_rate = (self.frame_status & 1 == 0) and (self.frame_status & 8 != 0);
     }
 
     fn forwardArtRequests(self: *VelvetEngine) void {

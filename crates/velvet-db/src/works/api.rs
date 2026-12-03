@@ -1279,6 +1279,11 @@ impl VelvetDb {
     /// See [`order_spine`]: chain edges are respected, ordinals then years
     /// then ids break ties, and cycles are condensed deterministically.
     pub async fn franchise_spine(&self, work_id: i64) -> Result<FranchiseSpine> {
+        if let Ok(index) = self.title_index().await
+            && let Some(graph) = &index.spine
+        {
+            return Ok(graph.spine(&index, work_id));
+        }
         let conn = self.lock_conn().await?;
         franchise_spine_conn(&conn, work_id).await
     }

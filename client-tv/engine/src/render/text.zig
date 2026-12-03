@@ -383,7 +383,7 @@ pub fn embeddedAtlasBlob() []const u8 {
     return @embedFile("baked_atlas");
 }
 
-pub const ColoredVertex = extern struct { pos: [2]f32, uv: [2]f32, color: [4]f32 };
+pub const ColoredVertex = extern struct { pos: [2]f32, uv: [2]f32, color: [4]u8 };
 
 pub const TextAtlas = struct {
     allocator: std.mem.Allocator,
@@ -630,7 +630,9 @@ pub const TextAtlas = struct {
         letter_spacing: u16,
         color: [4]f32,
     ) void {
-        self.appendGlyphs(verts, text, x, y, box_h, font_id, font_size, letter_spacing, color);
+        var rgba: [4]u8 = undefined;
+        for (&rgba, color) |*byte, channel| byte.* = @intFromFloat(@round(std.math.clamp(channel, 0.0, 1.0) * 255.0));
+        self.appendGlyphs(verts, text, x, y, box_h, font_id, font_size, letter_spacing, rgba);
     }
 
     fn appendGlyphs(
@@ -643,7 +645,7 @@ pub const TextAtlas = struct {
         font_id: u16,
         font_size: u16,
         letter_spacing: u16,
-        color: [4]f32,
+        color: [4]u8,
     ) void {
         const picked = self.pickFace(font_id, font_size);
         const face = picked.face;
@@ -656,7 +658,7 @@ pub const TextAtlas = struct {
         var pen_x = @round(x);
 
         const colored = @TypeOf(verts.*) == std.ArrayList(ColoredVertex);
-        const per_glyph = if (colored) 6 else 24;
+        const per_glyph = if (colored) 4 else 24;
         const table = &self.kern[picked.kern_font];
         var row = &no_kern_row;
         const reserved = if (std.math.mul(usize, text.len, per_glyph)) |capacity| blk: {
@@ -684,7 +686,8 @@ pub const TextAtlas = struct {
                     .{ gx0, gy1, g.u0, g.v1 },
                 };
                 if (!reserved) verts.ensureUnusedCapacity(per_glyph) catch return;
-                inline for (.{ 0, 1, 2, 0, 2, 3 }) |corner| {
+                const indices = if (colored) .{ 0, 1, 2, 3 } else .{ 0, 1, 2, 0, 2, 3 };
+                inline for (indices) |corner| {
                     const v = corners[corner];
                     if (colored) {
                         verts.appendAssumeCapacity(.{ .pos = .{ v[0], v[1] }, .uv = .{ v[2], v[3] }, .color = color });

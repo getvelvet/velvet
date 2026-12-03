@@ -34,6 +34,7 @@
 
 mod cursor;
 mod import;
+mod view;
 #[cfg(test)]
 mod tests;
 
@@ -51,6 +52,7 @@ use velvet_proto::{EntityKind, WorkDomain, WorkStatus};
 
 use crate::VelvetDb;
 use cursor::CursorPayload;
+pub(crate) use view::LensViewCache;
 
 /// Rows per walk chunk.
 const CHUNK_ROWS: i64 = 64;
@@ -771,11 +773,15 @@ struct Stream {
     first_lim: i64,
 }
 
-/// The walk's shared state for one request.
+enum WalkSource<'a, 'c> {
+    Sql { residual: Residual, stmts: &'a mut Stmts<'c> },
+    View { view: &'a view::LensView, query: &'a LensQuery, path: Path },
+}
+
+/// Both backends use the same seek, chunk accounting and merge state.
 struct Walk<'a, 'c> {
     sort: LensSort,
-    residual: &'a Residual,
-    stmts: &'a mut Stmts<'c>,
+    source: WalkSource<'a, 'c>,
     budget: i64,
 }
 
@@ -805,33 +811,38 @@ impl Walk<'_, '_> {
             self.budget -= lim;
             stats.walk_debited += lim as u64;
             stream.started = true;
-            let mut params = self.residual.params.clone();
-            if let Some((domain, kind)) = stream.partition {
-                params.push(TursoValue::Text(domain.as_str().into()));
-                params.push(TursoValue::Text(kind.as_str().into()));
-            }
-            params.push(TursoValue::Integer(lim));
-            match &stream.state {
-                StreamState::Open | StreamState::Done => {}
-                StreamState::From { key } | StreamState::Range { key } => params.push(key.to_value()),
-                StreamState::Tail { key, id, .. } => {
-                    params.push(key.to_value());
-                    params.push(TursoValue::Integer(*id));
+            let mut rows = match &mut self.source {
+                WalkSource::View { view, query, path } => view.fetch_walk(query, *path, self.sort, stream, lim),
+                WalkSource::Sql { residual, stmts } => {
+                    let mut params = residual.params.clone();
+                    if let Some((domain, kind)) = stream.partition {
+                        params.push(TursoValue::Text(domain.as_str().into()));
+                        params.push(TursoValue::Text(kind.as_str().into()));
+                    }
+                    params.push(TursoValue::Integer(lim));
+                    match &stream.state {
+                        StreamState::Open | StreamState::Done => {}
+                        StreamState::From { key } | StreamState::Range { key } => params.push(key.to_value()),
+                        StreamState::Tail { key, id, .. } => {
+                            params.push(key.to_value());
+                            params.push(TursoValue::Integer(*id));
+                        }
+                        StreamState::Null { id } => params.push(TursoValue::Integer(*id)),
+                    }
+                    let sql = walk_sql(self.sort, bound, residual);
+                    let raw = stmts.rows(&sql, residual.is_trivial(), params, stats).await?;
+                    let mut rows = Vec::with_capacity(raw.len());
+                    for mut values in raw {
+                        let ok = int_of(&values[2])? != 0;
+                        let id = int_of(&values[1])?;
+                        let key = Key::from_value(std::mem::replace(&mut values[0], TursoValue::Null))?;
+                        rows.push(Row { key, id, ok });
+                    }
+                    rows
                 }
-                StreamState::Null { id } => params.push(TursoValue::Integer(*id)),
-            }
-            let sql = walk_sql(self.sort, bound, self.residual);
-            let fixed = self.residual.is_trivial();
-            let raw = self.stmts.rows(&sql, fixed, params, stats).await?;
-            let got = raw.len() as i64;
+            };
+            let got = rows.len() as i64;
             stats.walk_fetched += got as u64;
-            let mut rows = Vec::with_capacity(raw.len());
-            for mut values in raw {
-                let ok = int_of(&values[2])? != 0;
-                let id = int_of(&values[1])?;
-                let key = Key::from_value(std::mem::replace(&mut values[0], TursoValue::Null))?;
-                rows.push(Row { key, id, ok });
-            }
             let saturated = got == lim;
             let null_start = if self.sort.tie_desc() { i64::MAX } else { i64::MIN };
             let after_range = if stream.partition.is_some() && self.sort.nullable() {
@@ -907,6 +918,7 @@ async fn run_walk(
     budget: i64,
     stmts: &mut Stmts<'_>,
     stats: &mut LensStats,
+    view: Option<&view::LensView>,
 ) -> Result<PlanOutput> {
     let limit = q.limit as usize;
     let first_lim = (q.limit as i64 + 1).min(CHUNK_ROWS);
@@ -952,7 +964,10 @@ async fn run_walk(
     } else {
         "schedule".into()
     };
-    let residual = build_residual(q, path);
+    let source = match view {
+        Some(view) => WalkSource::View { view, query: q, path },
+        None => WalkSource::Sql { residual: build_residual(q, path), stmts },
+    };
     let mut streams: Vec<Stream> = partitions
         .into_iter()
         .map(|partition| Stream {
@@ -963,12 +978,7 @@ async fn run_walk(
             first_lim,
         })
         .collect();
-    let mut walk = Walk {
-        sort,
-        residual: &residual,
-        stmts,
-        budget,
-    };
+    let mut walk = Walk { sort, source, budget };
     let mut out = Vec::with_capacity(limit);
     let mut last: Option<Position> = start.cloned();
     let mut budget_hit = false;
@@ -1545,12 +1555,17 @@ impl VelvetDb {
             }
         };
 
+        let view = self.cache.lenses.get(&conn, &self.cache.search).await;
         // Plan: next_airing always walks the schedule index; otherwise the
         // first driver whose bounded set fits, else a walk.
         let mut driver: Option<(DriverKind, Vec<i64>)> = None;
         if requested != LensSort::NextAiring {
             for kind in drivers(q) {
-                if let Some(ids) = probe_driver(q, kind, limits.driver_cap, &mut stmts, &mut stats).await? {
+                let ids = match &view {
+                    Some(view) => view.probe(q, kind, limits.driver_cap, &mut stats),
+                    None => probe_driver(q, kind, limits.driver_cap, &mut stmts, &mut stats).await?,
+                };
+                if let Some(ids) = ids {
                     driver = Some((kind, ids));
                     break;
                 }
@@ -1574,15 +1589,21 @@ impl VelvetDb {
         let out = match driver {
             Some((kind, ids)) => {
                 stats.plan = format!("driver:{}", kind.name());
-                let rows = materialize(q, kind, effective, &ids, &mut stmts, &mut stats).await?;
+                let rows = match &view {
+                    Some(view) => view.materialize(q, kind, effective, &ids, &mut stats),
+                    None => materialize(q, kind, effective, &ids, &mut stmts, &mut stats).await?,
+                };
                 run_driver(q, effective, position, rows)
             }
             None => {
-                run_walk(q, effective, position, limits.visit_budget, &mut stmts, &mut stats).await?
+                run_walk(q, effective, position, limits.visit_budget, &mut stmts, &mut stats, view.as_deref()).await?
             }
         };
         let ids: Vec<i64> = out.rows.iter().map(|r| r.id).collect();
-        let items = hydrate(q, &ids, &mut stmts, &mut stats).await?;
+        let items = match &view {
+            Some(view) => view.hydrate(q, &ids, &mut stats),
+            None => hydrate(q, &ids, &mut stmts, &mut stats).await?,
+        };
         let next_cursor = match &out.resume {
             Some(at) if out.has_more => {
                 let k = match key {
