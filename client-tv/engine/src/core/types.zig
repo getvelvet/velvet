@@ -714,6 +714,7 @@ pub const SettingsRowId = enum {
     // Subtitles
     sub_default,
     sub_lang,
+    sub_translate_foreign,
     sub_style,
     sub_opacity,
     sub_color,
@@ -723,6 +724,7 @@ pub const SettingsRowId = enum {
     sub_speaker_sfx,
     // Remote & Brain
     phone_pairing,
+    brain_address,
     reconnect_brain,
     refresh_library,
     // System
@@ -750,7 +752,7 @@ pub const SettingsRowId = enum {
             .sub_style => "APPEARANCE",
             .sub_stream_styling => "SEMANTICS",
             .phone_pairing => "COMPANION",
-            .reconnect_brain => "VELVET BRAIN",
+            .brain_address => "VELVET BRAIN",
             .device_codecs => "THIS TV",
             .clear_cache => "MAINTENANCE",
             else => null,
@@ -783,6 +785,7 @@ pub const SettingsRowId = enum {
             .sub_color => 3,
             .sub_size => 3,
             .sub_position => 3,
+            .sub_translate_foreign => 2,
             .sub_stream_styling => 2,
             else => 0,
         };
@@ -790,7 +793,7 @@ pub const SettingsRowId = enum {
 
     pub fn isAction(self: SettingsRowId) bool {
         return switch (self) {
-            .phone_pairing, .reconnect_brain, .refresh_library, .clear_cache, .reset_settings => true,
+            .phone_pairing, .brain_address, .reconnect_brain, .refresh_library, .clear_cache, .reset_settings => true,
             else => false,
         };
     }
@@ -2057,6 +2060,26 @@ pub const SubtitlePosition = enum {
 };
 
 /// Live device & Brain telemetry hydrated from the Android shell via `nativeSetSettingsJson`.
+/// How the Android shell came by its Brain address (`brain_source` in the settings JSON).
+/// Display-only: tells the viewer whether discovery is automatic or the address was set by hand.
+pub const BrainSourceKind = enum {
+    default,
+    discovered,
+    explicit,
+
+    /// `"intent"` is the Android shell's persisted wire for an explicit (ADB / typed) address.
+    pub fn fromWire(s: []const u8) ?BrainSourceKind {
+        if (std.mem.eql(u8, s, "explicit") or std.mem.eql(u8, s, "intent")) return .explicit;
+        if (std.mem.eql(u8, s, "discovered")) return .discovered;
+        if (std.mem.eql(u8, s, "default")) return .default;
+        return null;
+    }
+
+    pub fn isManual(self: BrainSourceKind) bool {
+        return self == .explicit;
+    }
+};
+
 pub const RuntimeInfo = struct {
     brain_url_buf: [160]u8 = undefined,
     brain_url_len: usize = 0,
@@ -2065,6 +2088,7 @@ pub const RuntimeInfo = struct {
     brain_status_known: bool = false,
     brain_reachable: bool = false,
     brain_socket_open: bool = false,
+    brain_source: BrainSourceKind = .default,
 
     device_name_buf: [96]u8 = undefined,
     device_name_len: usize = 0,

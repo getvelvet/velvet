@@ -13,6 +13,7 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.ProtocolException
 import java.net.Proxy
+import java.net.UnknownHostException
 import java.util.concurrent.TimeUnit
 
 // Limits on what the network is allowed to do to this TV (no Android types).
@@ -181,36 +182,54 @@ object PlaybackHttp {
     /**
      * Calls guarded against [brainUrl]'s current value. [resolver] and [isPublic] are seams for
      * tests, which can't serve a real public address.
+     *
+     * [manualBrain] is asked about each brain URL read: true when that address was typed by
+     * hand on the TV. The brain's host then resolves through a [ManualBrainDns] (via
+     * [manualResolver]) instead of skipping the DNS check, so sidecar and chapter requests to
+     * it obey the same loopback / cleartext-public policy as the Brain client itself.
      */
     fun callFactory(
         brainUrl: () -> String,
         base: OkHttpClient = baseClient(),
         resolver: Dns = Dns.SYSTEM,
         isPublic: (InetAddress) -> Boolean = PublicIp::isPublic,
+        manualBrain: (String) -> Boolean = { false },
+        manualResolver: (String) -> List<InetAddress> = ManualBrainDns.SYSTEM_RESOLVER,
     ): Call.Factory = object : Call.Factory {
-        // One client per brain origin, so a call's hop checks and its DNS exemption always
-        // agree on which origin is the brain, even if the brain changes mid-call.
-        @Volatile private var current: Pair<HttpOrigin?, OkHttpClient>? = null
+        // One client per brain origin (and policy), so a call's hop checks and its DNS
+        // exemption always agree on which origin is the brain, even if the brain changes mid-call.
+        @Volatile private var current: Pair<Pair<HttpOrigin?, Boolean>, OkHttpClient>? = null
 
         override fun newCall(request: Request): Call {
-            val brain = HttpOrigin.parse(brainUrl())
-            val client = current?.takeIf { it.first == brain }?.second
-                ?: client(brain, base, resolver, isPublic).also { current = brain to it }
+            val url = brainUrl()
+            val brain = HttpOrigin.parse(url)
+            val key = brain to (brain != null && manualBrain(url))
+            val client = current?.takeIf { it.first == key }?.second
+                ?: client(brain, key.second, base, resolver, isPublic, manualResolver).also { current = key to it }
             return client.newCall(request)
         }
     }
 
     private fun client(
         brain: HttpOrigin?,
+        manual: Boolean,
         base: OkHttpClient,
         resolver: Dns,
         isPublic: (InetAddress) -> Boolean,
+        manualResolver: (String) -> List<InetAddress>,
     ): OkHttpClient = base.newBuilder()
-        // A proxy would resolve names itself, out of PublicOnlyDns's reach.
+        // A proxy would resolve names itself, out of PublicOnlyDns's (and ManualBrainDns's) reach.
         .proxy(Proxy.NO_PROXY)
         .followRedirects(false)
         .followSslRedirects(false)
-        .dns(PublicOnlyDns(resolver, exemptHost = brain?.host, isPublic))
+        .dns(
+            PublicOnlyDns(
+                resolver,
+                exemptHost = brain?.host,
+                isPublic,
+                exemptDns = if (manual && brain != null) ManualBrainDns(brain.scheme, brain.host, manualResolver) else null,
+            ),
+        )
         .apply { interceptors().add(0, GuardedRedirects(brain)) }
         .build()
 }
@@ -222,16 +241,18 @@ object PlaybackHttp {
  * literals; [GuardedRedirects] checks those itself.
  *
  * [exemptHost] is the brain's host. [GuardedRedirects] only lets that name through at the
- * brain's exact origin.
+ * brain's exact origin. When the brain was typed by hand, [exemptDns] (a [ManualBrainDns])
+ * answers for it instead, so the manual address policy still applies.
  */
 internal class PublicOnlyDns(
     private val resolver: Dns,
     private val exemptHost: String?,
     private val isPublic: (InetAddress) -> Boolean = PublicIp::isPublic,
+    private val exemptDns: Dns? = null,
 ) : Dns {
     override fun lookup(hostname: String): List<InetAddress> {
+        if (hostname == exemptHost) return (exemptDns ?: resolver).lookup(hostname)
         val addresses = resolver.lookup(hostname)
-        if (hostname == exemptHost) return addresses
         if (!addresses.all(isPublic)) throw BlockedDestinationException("$hostname resolves to a non-public address")
         return addresses
     }
@@ -295,5 +316,64 @@ internal class GuardedRedirects(
 
     private companion object {
         val REDIRECT_CODES = setOf(300, 301, 302, 303, 307, 308)
+    }
+}
+
+/**
+ * Enforces [ManualBrainUrl]'s address policy when OkHttp connects, for a Brain address typed
+ * by hand on the TV. OkHttp connects only to the addresses this returns and asks right before
+ * opening a socket, so a hostname can't pass the dialog's check and then rebind to this TV, an
+ * unusable address, or (over cleartext `http://`) a public host. OkHttp never asks a [Dns]
+ * about an IP literal; [ManualBrainUrl.parse] has already vetted those, and they can't rebind.
+ *
+ * [host] scopes the policy to the Brain's own name when the client also reaches other hosts
+ * (artwork CDNs and the like go through [Dns.SYSTEM]); null applies it to every lookup, as
+ * the dialog's probe does. Failures are [Rejected], whose message is viewer-facing and never
+ * carries the typed name.
+ */
+class ManualBrainDns(
+    private val scheme: String,
+    private val host: String? = null,
+    private val resolver: (String) -> List<InetAddress> = SYSTEM_RESOLVER,
+) : Dns {
+    class Rejected(val reason: ManualBrainUrl.Reason) : UnknownHostException(reason.message)
+
+    /** True when [hostname] (a URL or URI host; IPv6 may be bracketed) is under this policy. */
+    fun covers(hostname: String): Boolean =
+        host == null || canonical(hostname.removePrefix("[").removeSuffix("]")) == canonical(host)
+
+    override fun lookup(hostname: String): List<InetAddress> {
+        if (!covers(hostname)) return Dns.SYSTEM.lookup(hostname)
+        val addresses = try {
+            resolver(hostname)
+        } catch (_: Exception) {
+            throw Rejected(ManualBrainUrl.Reason.UNRESOLVED)
+        }
+        ManualBrainUrl.checkAddresses(scheme, addresses)?.let { throw Rejected(it) }
+        return addresses
+    }
+
+    companion object {
+        val SYSTEM_RESOLVER: (String) -> List<InetAddress> = { InetAddress.getAllByName(it).toList() }
+
+        /** Scoped to [url]'s host and scheme; null when [url] isn't an http(s) address. */
+        fun forBrain(url: String, resolver: (String) -> List<InetAddress> = SYSTEM_RESOLVER): ManualBrainDns? {
+            val parsed = url.toHttpUrlOrNull() ?: return null
+            return ManualBrainDns(parsed.scheme, parsed.host, resolver)
+        }
+
+        /** The [Rejected] somewhere in an OkHttp failure (it may arrive wrapped or suppressed). */
+        fun rejectionIn(error: Throwable?): Rejected? {
+            var e = error
+            var depth = 0
+            while (e != null && depth++ < 8) {
+                if (e is Rejected) return e
+                e.suppressed.firstNotNullOfOrNull { rejectionIn(it) }?.let { return it }
+                e = e.cause
+            }
+            return null
+        }
+
+        private fun canonical(name: String) = name.trimEnd('.').lowercase(java.util.Locale.ROOT)
     }
 }

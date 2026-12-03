@@ -969,6 +969,7 @@ pub const SettingsPatch = struct {
     sub_position: ?types.SubtitlePosition = null,
     sub_stream_styling: ?types.StreamStyling = null,
     sub_speaker_sfx: ?bool = null,
+    sub_translate_foreign: ?bool = null,
 
     has_runtime: bool = false,
     runtime: types.RuntimeInfo = .{},
@@ -1048,11 +1049,15 @@ pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) 
     if (getStr(o, "sub_position")) |s| patch.sub_position = types.SubtitlePosition.fromWire(s);
     if (getStr(o, "sub_stream_styling")) |s| patch.sub_stream_styling = types.StreamStyling.fromWire(s);
     patch.sub_speaker_sfx = getBoolOpt(o, "sub_speaker_sfx");
+    patch.sub_translate_foreign = getBoolOpt(o, "translate_foreign");
 
-    if (o.get("brain_url") != null or o.get("brain_reachable") != null or o.get("device_model") != null or o.get("app_version") != null) {
+    if (o.get("brain_url") != null or o.get("brain_reachable") != null or o.get("brain_source") != null or o.get("device_model") != null or o.get("app_version") != null) {
         patch.has_runtime = true;
         if (o.get("brain_url") != null) patch.runtime.setBrainUrl(getStrRaw(o, "brain_url"));
         if (o.get("brain_error") != null) patch.runtime.setBrainError(getStrRaw(o, "brain_error"));
+        if (getStr(o, "brain_source")) |s| {
+            if (types.BrainSourceKind.fromWire(s)) |k| patch.runtime.brain_source = k;
+        }
         if (getBoolOpt(o, "brain_reachable")) |b| {
             patch.runtime.brain_reachable = b;
             patch.runtime.brain_status_known = true;

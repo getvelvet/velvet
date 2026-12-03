@@ -3,6 +3,8 @@ package dev.bread.velvet
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.Inet6Address
+import java.net.InetAddress
 import java.time.Instant
 import java.time.format.DateTimeParseException
 import java.time.temporal.ChronoUnit
@@ -188,7 +190,23 @@ sealed interface EngineCommand {
         val position: CaptionPosition = CaptionPosition.DEFAULT,
         val speakerSfxStyling: Boolean = true,
         val color: CaptionColor = CaptionColor.WHITE,
-    ) : EngineCommand
+        /** Missing on older engines, which always layered translations: Auto. */
+        val translateForeign: Boolean = true,
+    ) : EngineCommand {
+        fun toCaptionSettings() = CaptionSettings(
+            style = style,
+            color = color,
+            size = size,
+            streamStyling = streamStyling,
+            reducedMotion = reducedMotion,
+            defaultMode = defaultMode,
+            language = language,
+            opacity = opacity,
+            position = position,
+            speakerSfxStyling = speakerSfxStyling,
+            translateForeign = translateForeign,
+        )
+    }
     data class SetPlaybackSettings(
         val audioOutput: AudioOutputSetting,
         val volumeLeveling: Boolean = false,
@@ -232,6 +250,9 @@ sealed interface EngineCommand {
     ) : EngineCommand
     data class SetNavSound(val sound: NavSound) : EngineCommand
     data object ReconnectBrain : EngineCommand
+
+    /** Settings › Remote & Brain › Brain address: open the manual address dialog. */
+    data object EditBrainUrl : EngineCommand
     data object RefreshHome : EngineCommand
     data object ClearCache : EngineCommand
     data object ResetSettings : EngineCommand
@@ -444,6 +465,7 @@ sealed interface EngineCommand {
                     position = CaptionPosition.fromWire(o.str("position")) ?: CaptionPosition.DEFAULT,
                     speakerSfxStyling = o.optBoolean("speaker_sfx", true),
                     color = CaptionColor.fromWire(o.str("color")) ?: CaptionColor.WHITE,
+                    translateForeign = o.optBoolean("translate_foreign", true),
                 )
                 "set_playback_settings" -> SetPlaybackSettings(
                     audioOutput = AudioOutputSetting.fromWire(o.str("audio_output")) ?: AudioOutputSetting.AUTO,
@@ -494,6 +516,7 @@ sealed interface EngineCommand {
                     sound = NavSound.fromWire(o.str("sound")) ?: NavSound.DEFAULT,
                 )
                 "reconnect_brain" -> ReconnectBrain
+                "edit_brain_url" -> EditBrainUrl
                 "refresh_home" -> RefreshHome
                 "clear_cache" -> ClearCache
                 "reset_settings" -> ResetSettings
@@ -709,13 +732,48 @@ data class HouseholdPrefsReply(val lightsOutMins: Int?, val rev: Long, val isDef
 }
 
 object BrainUrls {
-    /** Accepts "host:port" or a full http(s) URL; returns it without a trailing slash. */
+    /** The Brain's own listen port, assumed when a bare host comes without one. */
+    const val DEFAULT_PORT = 7420
+
+    /**
+     * Accepts "host", "host:port" or a full http(s) URL; returns it without a trailing slash,
+     * query or fragment. A bare host without a scheme or port gets `http://` and `:7420`; an
+     * explicit port, or a scheme's standard port, is kept. Rejects embedded whitespace,
+     * control characters and backslashes, any scheme but http(s), and user info
+     * (`user:pass@host`) so the address the TV shows is the one it actually talks to.
+     */
     fun normalize(raw: String?): String? {
         val trimmed = raw?.trim().orEmpty()
-        if (trimmed.isEmpty()) return null
-        val withScheme = if ("://" in trimmed) trimmed else "http://$trimmed"
+        if (trimmed.isEmpty() || hasUnsafeChars(trimmed)) return null
+        val parts = split(trimmed) ?: return null
+        if (parts.authority.isEmpty() || '@' in parts.authority) return null
+        val withScheme = if (parts.hasScheme) trimmed else "http://$trimmed"
         val url = withScheme.toHttpUrlOrNull() ?: return null
-        return url.newBuilder().query(null).fragment(null).build().toString().trimEnd('/')
+        if (url.username.isNotEmpty() || url.password.isNotEmpty()) return null
+        val builder = url.newBuilder().query(null).fragment(null)
+        if (!parts.hasScheme && !parts.explicitPort) builder.port(DEFAULT_PORT)
+        return builder.build().toString().trimEnd('/')
+    }
+
+    internal data class Parts(val hasScheme: Boolean, val scheme: String, val authority: String, val explicitPort: Boolean)
+
+    internal fun hasUnsafeChars(s: String): Boolean = s.any { it.isWhitespace() || it.isISOControl() || it == '\\' }
+
+    /** The scheme (lower case, `http` when absent) and raw authority; null for a non-http(s) scheme. */
+    internal fun split(s: String): Parts? {
+        val schemeEnd = s.indexOf("://")
+        val hasScheme = schemeEnd >= 0
+        val scheme = if (hasScheme) s.substring(0, schemeEnd).lowercase(Locale.ROOT) else "http"
+        if (scheme != "http" && scheme != "https") return null
+        val rest = if (hasScheme) s.substring(schemeEnd + 3) else s
+        val authority = rest.substringBefore('/').substringBefore('?').substringBefore('#')
+        val hostPort = authority.substringAfterLast('@')
+        val explicitPort = if (hostPort.startsWith('[')) {
+            hostPort.substringAfter(']', "").startsWith(':')
+        } else {
+            ':' in hostPort
+        }
+        return Parts(hasScheme, scheme, authority, explicitPort)
     }
 
     /** Joins a brain-relative path onto the base; absolute http(s) URLs pass through. */
@@ -728,6 +786,97 @@ object BrainUrls {
     /** The player only ever opens http(s), whatever the brain or engine hands over. */
     fun isHttp(url: String): Boolean =
         url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
+}
+
+/**
+ * A Brain address typed by hand on the TV (Settings › Remote & Brain › Brain address). Stricter
+ * than [BrainUrls.normalize], which also serves ADB provisioning and the debug loopback default:
+ * it must fit the engine's display buffer, name a reachable LAN host (never this TV, an
+ * unspecified, multicast or link-local address), and use `https://` for public addresses.
+ * Pure: hostnames are checked against their resolved addresses with [checkResolved], which the
+ * caller runs off the main thread. Raw input is never logged.
+ */
+object ManualBrainUrl {
+    const val MAX_CHARS = 128
+
+    enum class Reason(val message: String) {
+        EMPTY("Enter your Brain’s address, like 192.168.1.50 or brain.local."),
+        TOO_LONG("That address is too long."),
+        BAD_CHARS("Remove spaces and special characters from the address."),
+        BAD_SCHEME("Use an address that starts with http:// or https://."),
+        USERINFO("Leave out user names and passwords."),
+        MALFORMED("That doesn’t look like an address."),
+        LOOPBACK("That address points at this TV. Use your Brain’s network address."),
+        UNREACHABLE_KIND("That address can’t reach a Velvet Brain."),
+        LINK_LOCAL("Use your Brain’s network address, not a link-local one."),
+        BAD_PATH("That address has a path Velvet can’t use."),
+        CLEARTEXT_PUBLIC("Public addresses need https://."),
+        UNRESOLVED("Couldn’t find that address on your network."),
+    }
+
+    sealed interface Result {
+        /** [needsResolve]: a hostname, so what it resolves to is vetted at connect time ([ManualBrainDns]). */
+        data class Ok(val url: String, val needsResolve: Boolean) : Result
+
+        data class Invalid(val reason: Reason) : Result
+    }
+
+    private val IPV4_LITERAL = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
+
+    fun parse(raw: String?): Result {
+        val s = raw?.trim().orEmpty()
+        if (s.isEmpty() || s.equals("http://", ignoreCase = true) || s.equals("https://", ignoreCase = true)) {
+            return Result.Invalid(Reason.EMPTY)
+        }
+        if (s.length > MAX_CHARS) return Result.Invalid(Reason.TOO_LONG)
+        if (BrainUrls.hasUnsafeChars(s)) return Result.Invalid(Reason.BAD_CHARS)
+        val parts = BrainUrls.split(s) ?: return Result.Invalid(Reason.BAD_SCHEME)
+        if ('@' in parts.authority) return Result.Invalid(Reason.USERINFO)
+        if ('%' in parts.authority) {
+            return Result.Invalid(if (parts.authority.startsWith('[')) Reason.LINK_LOCAL else Reason.MALFORMED)
+        }
+        val normalized = BrainUrls.normalize(s) ?: return Result.Invalid(Reason.MALFORMED)
+        if (normalized.length > MAX_CHARS) return Result.Invalid(Reason.TOO_LONG)
+        val url = normalized.toHttpUrlOrNull() ?: return Result.Invalid(Reason.MALFORMED)
+        val path = url.encodedPath
+        if (path != "/" && DiscoveredBrains.safePath(path) != path.trimEnd('/')) return Result.Invalid(Reason.BAD_PATH)
+
+        val host = url.host.trimEnd('.')
+        if (host.isEmpty()) return Result.Invalid(Reason.MALFORMED)
+        if (host == "localhost" || host.endsWith(".localhost")) return Result.Invalid(Reason.LOOPBACK)
+        val literal = ':' in host || IPV4_LITERAL.matches(host)
+        if (!literal) return Result.Ok(normalized, needsResolve = true)
+        // A literal parses without any DNS lookup.
+        val address = runCatching { InetAddress.getByName(host) }.getOrNull() ?: return Result.Invalid(Reason.MALFORMED)
+        checkAddress(url.scheme, address)?.let { return Result.Invalid(it) }
+        return Result.Ok(normalized, needsResolve = false)
+    }
+
+    /**
+     * Vets what a hostname from [parse] resolved to: none of them may be this TV or an
+     * unusable kind of address, and cleartext `http://` may not reach a public one.
+     */
+    fun checkResolved(url: String, addresses: List<InetAddress>): Reason? {
+        val parsed = url.toHttpUrlOrNull() ?: return Reason.MALFORMED
+        return checkAddresses(parsed.scheme, addresses)
+    }
+
+    /** [checkResolved] for a known [scheme]; [ManualBrainDns] runs it at socket-connect time. */
+    fun checkAddresses(scheme: String, addresses: List<InetAddress>): Reason? {
+        if (addresses.isEmpty()) return Reason.UNRESOLVED
+        for (address in addresses) checkAddress(scheme, address)?.let { return it }
+        return null
+    }
+
+    private fun checkAddress(scheme: String, address: InetAddress): Reason? = when {
+        address.isLoopbackAddress -> Reason.LOOPBACK
+        address.isAnyLocalAddress || address.isMulticastAddress -> Reason.UNREACHABLE_KIND
+        address is Inet6Address && address.isLinkLocalAddress -> Reason.LINK_LOCAL
+        // 240.0.0.0/4 (reserved) and 255.255.255.255 (broadcast).
+        address.address.size == 4 && (address.address[0].toInt() and 0xff) >= 240 -> Reason.UNREACHABLE_KIND
+        scheme == "http" && PublicIp.isPublic(address) -> Reason.CLEARTEXT_PUBLIC
+        else -> null
+    }
 }
 
 /** "movie:474350" -> (movie, 474350); "al:154587" / "work:42" -> (anime, null). */

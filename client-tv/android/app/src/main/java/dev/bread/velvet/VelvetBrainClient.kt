@@ -7,6 +7,7 @@ import android.util.Log
 import okhttp3.Cache
 import okhttp3.Call
 import okhttp3.Callback
+import okhttp3.Dns
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
@@ -21,6 +22,11 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
+import java.net.InetAddress
+import java.net.Proxy
+import java.net.ProxySelector
+import java.net.SocketAddress
+import java.net.URI
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -164,11 +170,44 @@ class VelvetBrainClient(
     private val main = Handler(Looper.getMainLooper())
     private val disk = Executors.newSingleThreadExecutor()
 
+    /**
+     * Every client below resolves through this. While the Brain in use was typed by hand on
+     * the TV it holds a [ManualBrainDns] scoped to that Brain's host (see [start]), so the
+     * manual address policy is enforced when each socket connects, not only when it was saved.
+     */
+    private class BrainDns : Dns {
+        @Volatile var guard: ManualBrainDns? = null
+
+        override fun lookup(hostname: String): List<InetAddress> = (guard ?: Dns.SYSTEM).lookup(hostname)
+    }
+
+    private val brainDns = BrainDns()
+
+    /**
+     * A system HTTP or SOCKS proxy resolves names itself, out of [ManualBrainDns]'s reach. So
+     * while [BrainDns.guard] is set, every request to the hand-typed Brain's host goes direct
+     * ([Proxy.NO_PROXY]); other hosts (artwork CDNs) keep the system's proxy choice.
+     */
+    private class BrainProxySelector(private val dns: BrainDns) : ProxySelector() {
+        override fun select(uri: URI?): List<Proxy> {
+            val host = uri?.host
+            if (host != null && dns.guard?.covers(host) == true) return listOf(Proxy.NO_PROXY)
+            return getDefault()?.select(uri) ?: listOf(Proxy.NO_PROXY)
+        }
+
+        override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) {
+            getDefault()?.connectFailed(uri, sa, ioe)
+        }
+    }
+
     /** API + artwork client: cached, with timeouts suited to a LAN brain. */
     val http: OkHttpClient = OkHttpClient.Builder()
         .cache(Cache(File(cacheDir, "brain-http"), 96L * 1024 * 1024))
         .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(20, TimeUnit.SECONDS)
+        .dns(brainDns)
+        .proxySelector(BrainProxySelector(brainDns))
+        .let(httpCustomizer)
         .build()
 
     /** Private API calls stay on the verified Brain and keep credentials out of the HTTP cache. */
@@ -199,7 +238,12 @@ class VelvetBrainClient(
 
     var baseUrl: String = ""
         private set
-    private var epoch = 0
+
+    /**
+     * Bumped by [stop] (and so by every [start]). Volatile and bumped under [trustLock], so a
+     * trust write that checks it under the same lock can never land for a superseded session.
+     */
+    @Volatile private var epoch = 0
     private var running = false
     private var socket: WebSocket? = null
     private var socketOpen = false
@@ -216,7 +260,22 @@ class VelvetBrainClient(
     private var verified = false
     private var bearer: String? = null
     private var enrollment: BrainIdentity.Proof? = null
-    private var allowRepin = false
+
+    /** Read on the disk thread under [trustLock] when a different key would replace the pin. */
+    @Volatile private var allowRepin = false
+
+    /**
+     * The key the TV's address dialog verified for a hand-typed Brain ([start]'s `manualPin`).
+     * While nothing is pinned yet, only that key may be pinned, so the live session cannot
+     * trust a different Brain than the one the dialog checked. Read under [trustLock].
+     */
+    @Volatile private var manualPin: String? = null
+
+    /** Serializes every pin read-compare-write against [stop], [start] and [revokeRepin]. */
+    private val trustLock = Any()
+
+    /** A trust write for a session [stop] has already superseded; it is dropped, never written. */
+    private class SupersededSession : IOException("Superseded Brain session")
 
     private data class Trust(val fingerprint: String, val token: String?)
 
@@ -237,12 +296,31 @@ class VelvetBrainClient(
      * any other key is refused. [allowRepin] is the one exception: an operator deliberately
      * retargeted the TV over ADB ([ProvisioningReceiver]), so the next Brain to prove its
      * identity replaces the pin (and any bearer bound to the old one). It lasts until a Brain
-     * verifies; discovery and launch extras never set it.
+     * verifies; discovery, launch extras and the TV's own address dialog never set it.
+     *
+     * [manualGuard] is set when [brainUrl] was typed by hand on the TV: every connection to its
+     * host then re-checks [ManualBrainUrl]'s address policy as the socket opens, and goes
+     * direct, never through a system proxy ([BrainProxySelector]). [manualPin] is the
+     * fingerprint the address dialog verified ([checkManualCandidate]); on a TV with no pin
+     * yet, a Brain proving any other key is refused instead of pinned.
      */
-    fun start(brainUrl: String, allowRepin: Boolean = false) {
+    fun start(
+        brainUrl: String,
+        allowRepin: Boolean = false,
+        manualGuard: ManualBrainDns? = null,
+        manualPin: String? = null,
+    ) {
         stop()
         baseUrl = brainUrl
-        this.allowRepin = allowRepin
+        synchronized(trustLock) {
+            this.allowRepin = allowRepin
+            this.manualPin = manualPin
+        }
+        if (brainDns.guard !== manualGuard) {
+            brainDns.guard = manualGuard
+            // Idle connections were opened under the previous policy; none may be reused.
+            http.connectionPool.evictAll()
+        }
         running = true
         homeRetry = Backoff()
         socketRetry = Backoff()
@@ -255,7 +333,8 @@ class VelvetBrainClient(
     /** Stops listening. In-flight POSTs (the final progress report) still complete. */
     fun stop() {
         running = false
-        epoch++
+        // Waits out a trust write already in progress; any later one sees the new epoch.
+        synchronized(trustLock) { epoch++ }
         main.removeCallbacks(retryHome)
         main.removeCallbacks(retrySocket)
         socket?.close(1000, "bye")
@@ -271,6 +350,15 @@ class VelvetBrainClient(
     fun shutdown() {
         stop()
         disk.shutdown()
+    }
+
+    /**
+     * Withdraws a pending ADB repin ([start]'s `allowRepin`) without reconnecting. The TV's own
+     * Brain address dialog calls this, so a hand-entered or discovered Brain can never inherit
+     * the release an operator granted to a different, provisioned address.
+     */
+    fun revokeRepin() {
+        synchronized(trustLock) { allowRepin = false }
     }
 
     private fun verifyIdentity(done: (Result<BrainIdentity.Proof>) -> Unit) {
@@ -289,22 +377,29 @@ class VelvetBrainClient(
         verifyIdentity { result ->
             result.onFailure { sessionFailed(it) }.onSuccess { proof ->
                 val expected = epoch
-                val repin = allowRepin
                 disk.execute {
                     val trust = runCatching {
-                        val saved = readTrust()
-                        val kept = when {
-                            saved == null -> null
-                            saved.fingerprint == proof.fingerprint -> saved
-                            repin -> null // operator retargeted this TV; the old pin and bearer go
-                            else -> throw IllegalArgumentException(
-                                "Brain identity changed. Check the configured Brain address.",
-                            )
+                        synchronized(trustLock) {
+                            ensureCurrent(expected)
+                            val saved = readTrust()
+                            val kept = when {
+                                saved == null -> {
+                                    // The dialog verified one key; nothing else may become the pin.
+                                    val required = manualPin
+                                    if (required != null && required != proof.fingerprint) {
+                                        throw IllegalArgumentException(IDENTITY_CHANGED)
+                                    }
+                                    null
+                                }
+                                saved.fingerprint == proof.fingerprint -> saved
+                                allowRepin -> null // operator retargeted this TV; the old pin and bearer go
+                                else -> throw IllegalArgumentException(IDENTITY_CHANGED)
+                            }
+                            if (kept == null && !proof.requireAuth) {
+                                storeTrust(Trust(proof.fingerprint, null), expected)
+                            }
+                            kept
                         }
-                        if (kept == null && !proof.requireAuth) {
-                            writeTrust(Trust(proof.fingerprint, null))
-                        }
-                        kept
                     }
                     main.post {
                         if (expected != epoch) return@post
@@ -327,7 +422,7 @@ class VelvetBrainClient(
                 bearer = token
                 verified = true
                 enrollment = null
-                allowRepin = false
+                revokeRepin()
                 reachable = true
                 lastError = null
                 publishStatus()
@@ -386,7 +481,7 @@ class VelvetBrainClient(
                 }
                 val expected = epoch
                 disk.execute {
-                    val saved = runCatching { writeTrust(Trust(proof.fingerprint, token)) }
+                    val saved = runCatching { storeTrust(Trust(proof.fingerprint, token), expected) }
                     main.post {
                         if (expected != epoch) return@post
                         done(saved)
@@ -406,6 +501,29 @@ class VelvetBrainClient(
         }
         val json = JSONObject(bytes.toString(Charsets.UTF_8))
         return Trust(json.getString("fingerprint"), json.optString("token").ifEmpty { null })
+    }
+
+    private fun ensureCurrent(expected: Int) {
+        if (expected != epoch) throw SupersededSession()
+    }
+
+    /**
+     * The only way a fingerprint reaches disk. Under [trustLock] it re-checks that [expected]
+     * is still the live session (so a connection [stop] superseded can never pin its Brain)
+     * and that a different key replaces the pin only while an ADB repin is still granted. A
+     * first pin for a hand-typed Brain must be the key its address dialog verified.
+     */
+    private fun storeTrust(trust: Trust, expected: Int) = synchronized(trustLock) {
+        ensureCurrent(expected)
+        val saved = readTrust()
+        if (saved != null && saved.fingerprint != trust.fingerprint && !allowRepin) {
+            throw IllegalArgumentException(IDENTITY_CHANGED)
+        }
+        val required = manualPin
+        if (saved == null && required != null && required != trust.fingerprint) {
+            throw IllegalArgumentException(IDENTITY_CHANGED)
+        }
+        writeTrust(trust)
     }
 
     private fun writeTrust(trust: Trust) {
@@ -1234,6 +1352,96 @@ class VelvetBrainClient(
         })
     }
 
+    /** What [checkManualCandidate] concluded; every message is viewer-facing and URL-free. */
+    sealed interface ManualCandidate {
+        data class Accepted(val brainId: String, val fingerprint: String) : ManualCandidate
+
+        data class Rejected(val message: String) : ManualCandidate
+    }
+
+    enum class CandidateProblem(val message: String) {
+        UNREACHABLE("Couldn’t reach a Velvet Brain at that address."),
+        NOT_A_BRAIN("That address answered, but it isn’t a Velvet Brain."),
+        NO_PROOF("That address didn’t prove it’s a Velvet Brain."),
+        DIFFERENT_BRAIN(
+            "That’s a different Velvet Brain from the one this TV trusts, so the current address was kept.",
+        ),
+        TRUST_UNREADABLE("Couldn’t check the Brain this TV trusts. Try again."),
+    }
+
+    /**
+     * Vets a Brain address typed by hand before anything is saved. Blocking: call it off the
+     * main thread. Every connection resolves through a [ManualBrainDns] (so the typed host is
+     * policed at connect time, with no DNS-rebinding gap) and follows no redirects. It asks
+     * `GET /health` for a Brain, then checks that Brain's signed P-256 identity against what
+     * this TV already trusts: a pinned key (and a remembered [trustedBrainId]) must match, or
+     * the candidate is refused and the working address stays. A TV that trusts nothing yet
+     * accepts any Brain that proves an identity; the caller saves the [ManualCandidate.Accepted]
+     * fingerprint with the address and passes it to [start] as `manualPin`, so only that key
+     * can be pinned. The probe never uses a system proxy ([manualProbeClient]). Sits outside
+     * [epoch] and never touches this client's session or status.
+     */
+    fun checkManualCandidate(
+        base: String,
+        trustedBrainId: String?,
+        resolver: (String) -> List<InetAddress> = ManualBrainDns.SYSTEM_RESOLVER,
+    ): ManualCandidate {
+        fun rejected(problem: CandidateProblem) = ManualCandidate.Rejected(problem.message)
+        fun failed(e: Throwable, problem: CandidateProblem) =
+            ManualBrainDns.rejectionIn(e)?.let { ManualCandidate.Rejected(it.reason.message) } ?: rejected(problem)
+
+        val parsed = base.toHttpUrlOrNull() ?: return ManualCandidate.Rejected(ManualBrainUrl.Reason.MALFORMED.message)
+        val healthUrl = BrainUrls.resolve(base, "/health")?.takeIf { BrainUrls.isHttp(it) }
+        val challengeUrl = BrainUrls.resolve(base, "/api/v1/identity/challenge")?.takeIf { BrainUrls.isHttp(it) }
+        if (healthUrl == null || challengeUrl == null) {
+            return ManualCandidate.Rejected(ManualBrainUrl.Reason.MALFORMED.message)
+        }
+        val client = manualProbeClient(parsed.scheme, resolver)
+
+        val health = try {
+            client.newCall(Request.Builder().url(healthUrl).build()).execute().use {
+                val body = it.body?.takeIf { _ -> it.isSuccessful }?.let { b -> BoundedBody.text(b, MAX_HEALTH_BYTES) }
+                HealthReplies.parse(it.isSuccessful, body)
+            }
+        } catch (e: IOException) {
+            return failed(e, CandidateProblem.UNREACHABLE)
+        } ?: return rejected(CandidateProblem.UNREACHABLE)
+        val brainId = health.brainId ?: return rejected(CandidateProblem.NOT_A_BRAIN)
+        if (trustedBrainId != null && trustedBrainId != brainId) return rejected(CandidateProblem.DIFFERENT_BRAIN)
+
+        val nonce = BrainIdentity.nonce()
+        val body = JSONObject().put("nonce", BrainIdentity.encodeHex(nonce)).toString().toRequestBody(JSON)
+        val proof = try {
+            client.newCall(Request.Builder().url(challengeUrl).post(body).build()).execute().use {
+                if (!it.isSuccessful) return rejected(CandidateProblem.NO_PROOF)
+                val text = it.body?.let { b -> BoundedBody.text(b, MAX_PROOF_BYTES) } ?: return rejected(CandidateProblem.NO_PROOF)
+                BrainIdentity.verify(nonce, JSONObject(text))
+            }
+        } catch (e: IOException) {
+            return failed(e, CandidateProblem.UNREACHABLE)
+        } catch (_: Exception) {
+            return rejected(CandidateProblem.NO_PROOF) // malformed JSON or a bad signature
+        }
+
+        val pinned = try {
+            synchronized(trustLock) { readTrust() }?.fingerprint
+        } catch (_: Exception) {
+            return rejected(CandidateProblem.TRUST_UNREADABLE)
+        }
+        if (pinned != null && pinned != proof.fingerprint) return rejected(CandidateProblem.DIFFERENT_BRAIN)
+        return ManualCandidate.Accepted(brainId, proof.fingerprint)
+    }
+
+    /**
+     * The address dialog's probe: every lookup through [ManualBrainDns], and no system HTTP or
+     * SOCKS proxy, which would resolve the typed name itself and skip the policy.
+     */
+    internal fun manualProbeClient(scheme: String, resolver: (String) -> List<InetAddress>): OkHttpClient =
+        probeClient.newBuilder()
+            .proxy(Proxy.NO_PROXY)
+            .dns(ManualBrainDns(scheme, null, resolver))
+            .build()
+
     // ---- /ws/remote ---------------------------------------------------------------------
 
     /** Sends a `RemoteEvent`; dropped silently while disconnected. */
@@ -1305,9 +1513,14 @@ class VelvetBrainClient(
         listener.onStatus(Status(reachable, socketOpen, lastError))
     }
 
-    private companion object {
-        const val TAG = "VelvetBrain"
-        const val MAX_HEALTH_BYTES = 64L * 1024
-        val JSON = "application/json; charset=utf-8".toMediaType()
+    companion object {
+        private const val TAG = "VelvetBrain"
+        private const val MAX_HEALTH_BYTES = 64L * 1024
+        private const val MAX_PROOF_BYTES = 16L * 1024
+        private const val IDENTITY_CHANGED = "Brain identity changed. Check the configured Brain address."
+        private val JSON = "application/json; charset=utf-8".toMediaType()
+
+        /** Applied to the base client before it is built. Tests route sockets through it. */
+        internal var httpCustomizer: (OkHttpClient.Builder) -> OkHttpClient.Builder = { it }
     }
 }

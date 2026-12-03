@@ -193,10 +193,15 @@ internal object Provisioning {
                 .remove(MainActivity.PREF_BRAIN_SOURCE)
                 .remove(MainActivity.PREF_BRAIN_NAME)
                 .remove(MainActivity.PREF_BRAIN_ID)
+                .remove(MainActivity.PREF_BRAIN_MANUAL)
+                .remove(MainActivity.PREF_BRAIN_MANUAL_PIN)
+            // Not typed on the TV (it may be `adb reverse` loopback): no manual address policy.
             is Setting.To -> editor.putString(MainActivity.PREF_BRAIN_URL, brain.value)
                 .putString(MainActivity.PREF_BRAIN_SOURCE, BrainSource.EXPLICIT.wire)
                 .remove(MainActivity.PREF_BRAIN_NAME)
                 .remove(MainActivity.PREF_BRAIN_ID)
+                .remove(MainActivity.PREF_BRAIN_MANUAL)
+                .remove(MainActivity.PREF_BRAIN_MANUAL_PIN)
         }
         when (val audio = request.audioOutput) {
             null -> Unit

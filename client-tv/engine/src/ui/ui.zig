@@ -1561,6 +1561,22 @@ pub const VelvetUi = struct {
         return if (app.home != null) "Ready" else "Connecting…";
     }
 
+    /// Headline value for the Brain address row; the raw URL stays in the inspector spec rows.
+    fn settingsBrainSourceLabel(app: *const core.AppState) []const u8 {
+        return if (app.runtime.brain_source.isManual()) "Set by hand" else "Automatic";
+    }
+
+    fn translateForeignLabel(on: bool) []const u8 {
+        return if (on) "Auto" else "Off";
+    }
+
+    fn translateForeignDescription(on: bool) []const u8 {
+        return if (on)
+            "When subtitles are on, Velvet adds translations for foreign-language lines and signs."
+        else
+            "Shows only the subtitle track you choose.";
+    }
+
     fn settingsBrainDotColor(app: *const core.AppState) clay.Clay_Color {
         if (app.runtime.brain_status_known) {
             if (app.runtime.brain_reachable and app.runtime.brain_socket_open) return theme.COLOR_ONLINE;
@@ -1590,6 +1606,7 @@ pub const VelvetUi = struct {
             .lights_out => "Lights out",
             .sub_default => "Default subtitles",
             .sub_lang => "Preferred language",
+            .sub_translate_foreign => "Translate foreign dialogue",
             .sub_style => "Subtitle style",
             .sub_opacity => "Plate opacity",
             .sub_color => "Text color",
@@ -1598,6 +1615,7 @@ pub const VelvetUi = struct {
             .sub_stream_styling => "Stream styling",
             .sub_speaker_sfx => "Speaker & SFX styling",
             .phone_pairing => "Phone Remote & pairing",
+            .brain_address => "Brain address",
             .reconnect_brain => "Reconnect to Brain",
             .refresh_library => "Refresh library",
             .clear_cache => "Clear local cache",
@@ -1637,6 +1655,7 @@ pub const VelvetUi = struct {
             .chapters => if (app.chapters_enabled) "On" else "Off",
             .sub_default => app.subtitle_default.label(),
             .sub_lang => app.subtitle_lang.label(),
+            .sub_translate_foreign => translateForeignLabel(app.sub_translate_foreign),
             .sub_style => app.subtitle_style.label(),
             .sub_opacity => app.subtitle_opacity.label(),
             .sub_color => app.subtitle_color.label(),
@@ -1644,6 +1663,7 @@ pub const VelvetUi = struct {
             .sub_position => app.subtitle_position.label(),
             .sub_stream_styling => app.stream_styling.label(),
             .phone_pairing => "Open pairing",
+            .brain_address => settingsBrainSourceLabel(app),
             .reconnect_brain => settingsBrainStatusLabel(app),
             .refresh_library => "Refresh",
             .clear_cache => "Clear",
@@ -1862,6 +1882,7 @@ pub const VelvetUi = struct {
         } else {
             const ok_hint: []const u8 = switch (focused_row) {
                 .phone_pairing => "Open pairing",
+                .brain_address => "Edit address",
                 .reconnect_brain => "Reconnect",
                 .refresh_library => "Refresh",
                 .clear_cache => "Clear cache",
@@ -2592,6 +2613,7 @@ pub const VelvetUi = struct {
         const desc: []const u8 = switch (focused_row) {
             .sub_default => app.subtitle_default.description(),
             .sub_lang => "Preferred subtitle language auto-selected when a title begins.",
+            .sub_translate_foreign => translateForeignDescription(app.sub_translate_foreign),
             .sub_style => app.subtitle_style.description(),
             .sub_opacity => app.subtitle_opacity.description(),
             .sub_color => app.subtitle_color.description(),
@@ -2628,6 +2650,13 @@ pub const VelvetUi = struct {
                 const opts = [_]core.types.SubtitleLanguagePref{ .device_default, .en, .ja, .es, .fr };
                 for (opts, 0..) |opt, oi| {
                     self.settingsOptionItem(opt.label(), "", app.subtitle_lang == opt, opts_focused and app.settings_option_idx == oi, null, 38.0);
+                }
+            },
+            .sub_translate_foreign => {
+                const opts = [_]bool{ true, false };
+                for (opts, 0..) |opt, oi| {
+                    const detail: []const u8 = if (opt) "Translations for foreign lines & signs" else "Only your chosen track";
+                    self.settingsOptionItem(translateForeignLabel(opt), detail, app.sub_translate_foreign == opt, opts_focused and app.settings_option_idx == oi, null, 44.0);
                 }
             },
             .sub_style => {
@@ -2770,13 +2799,19 @@ pub const VelvetUi = struct {
             settingsInspectorFooter("No app install needed · Works on iPhone & Android · Press OK for full-screen pairing.");
         } else {
             const live = app.runtime.brain_status_known and app.runtime.brain_reachable and app.runtime.brain_socket_open;
-            const desc = if (focused_row == .reconnect_brain)
-                "Reconnects this TV to your Velvet Brain, refreshing its catalog link, remote connection, and device profile."
-            else
-                "Clears cached library snapshots and pulls fresh recommendations and discovery categories from your Brain.";
+            const manual = app.runtime.brain_source.isManual();
+            const desc: []const u8 = switch (focused_row) {
+                .brain_address => if (manual)
+                    "This TV uses an address you set by hand. Press OK to change it or return to automatic discovery."
+                else
+                    "This TV finds your Velvet Brain on the local network. Press OK to enter an address by hand.",
+                .reconnect_brain => "Reconnects this TV to your Velvet Brain, refreshing its catalog link, remote connection, and device profile.",
+                else => "Clears cached library snapshots and pulls fresh recommendations and discovery categories from your Brain.",
+            };
             settingsInspectorHeader(if (live) "CONNECTED" else "BRAIN LINK", brain_name, desc, false);
 
             self.settingsSpecRow("Brain address", if (app.runtime.brainUrl().len > 0) app.runtime.brainUrl() else "Default local Brain", false, null);
+            self.settingsSpecRow("Found by", if (manual) "Set by hand" else if (app.runtime.brain_source == .discovered) "Automatic · local network" else "Automatic", false, null);
             const http_dot = if (!app.runtime.brain_status_known) theme.COLOR_WARN else if (app.runtime.brain_reachable) theme.COLOR_ONLINE else theme.COLOR_ERROR;
             self.settingsSpecRow(
                 "Library catalog",
@@ -2798,7 +2833,7 @@ pub const VelvetUi = struct {
                 text(err_fit.s, theme.FONT_REGULAR, err_fit.size, theme.COLOR_ERROR, 26);
                 close();
             }
-            settingsInspectorFooter("Change the Brain address from the host tool with velvet-brain tv sideload.");
+            settingsInspectorFooter("Set the address by hand from Brain address, or with velvet-brain tv sideload on the host.");
         }
         close();
     }

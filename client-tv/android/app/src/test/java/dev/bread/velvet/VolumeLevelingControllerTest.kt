@@ -5,6 +5,7 @@ package dev.bread.velvet
 import android.media.MediaFormat
 import android.view.SurfaceView
 import androidx.media3.common.C
+import androidx.media3.common.text.Cue
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -503,6 +504,78 @@ class VolumeLevelingControllerTest {
         TrackGroup(id, Format.Builder().setId(id).setLanguage("en").setSampleMimeType(MimeTypes.APPLICATION_SUBRIP).build())
 
     // Drive the controller and its real views without depending on a network source or Android codecs.
+    @Test
+    fun translateForeignOffClearsTheVisibleCompanionCueWhilePausedAndKeepsThePrimary() {
+        val playback = PlaybackFixture()
+        playback.load()
+        playback.playWhenReady = false // paused: no further cue events will arrive
+        // The full track only says "[speaking Japanese]"; the companion fills in the translation.
+        val primary = Cue.Builder().setText("[speaking Japanese]").build()
+        val companion = Cue.Builder().setText("I told you already.").build()
+        playback.paint(DualCueSnapshot(listOf(primary), listOf(companion), null, null, 1_000_000L))
+        assertEquals(listOf("I told you already."), playback.visibleCueTexts())
+
+        playback.controller.setForcedOverlayEnabled(false)
+        assertEquals(listOf("[speaking Japanese]"), playback.visibleCueTexts())
+        assertFalse(playback.playWhenReady)
+
+        playback.controller.setForcedOverlayEnabled(true)
+        assertEquals(listOf("I told you already."), playback.visibleCueTexts())
+    }
+
+    @Test
+    fun translateForeignToggleReattachesTheBrainSidecarAtTheSamePositionAndPlayState() {
+        val playback = PlaybackFixture()
+        playback.load()
+        val brainSub = TrackCatalog.ExternalTrack(
+            id = "os-1", provider = "opensubtitles", language = "en", languageName = "English",
+            label = "English", format = "srt", mimeType = MimeTypes.APPLICATION_SUBRIP,
+            url = "$BRAIN_URL/api/v1/subtitles/file/os-1", hearingImpaired = false, forced = false,
+        )
+        playback.setExternal(listOf(brainSub), activeId = "ext:os-1")
+        playback.positionMs = 42_000L
+        playback.playWhenReady = true
+        val preparesBefore = playback.prepares
+
+        playback.controller.setForcedOverlayEnabled(false)
+        assertEquals(preparesBefore + 1, playback.prepares)
+        assertEquals(42_000L, playback.positionMs)
+        assertTrue(playback.playWhenReady)
+        val offUri = playback.item!!.localConfiguration!!.subtitleConfigurations.single().uri.toString()
+        assertFalse(offUri, "companion=auto" in offUri)
+
+        playback.controller.setForcedOverlayEnabled(true)
+        assertEquals(preparesBefore + 2, playback.prepares)
+        val onUri = playback.item!!.localConfiguration!!.subtitleConfigurations.single().uri.toString()
+        assertTrue(onUri, "companion=auto" in onUri)
+    }
+
+    @Test
+    fun translateForeignToggleLeavesEveryTrackButASelectedBrainFileAlone() {
+        val playback = PlaybackFixture()
+        playback.load()
+        fun track(id: String, url: String, forced: Boolean = false) = TrackCatalog.ExternalTrack(
+            id = id, provider = "opensubtitles", language = "en", languageName = "English",
+            label = "English", format = "srt", mimeType = MimeTypes.APPLICATION_SUBRIP,
+            url = url, hearingImpaired = false, forced = forced,
+        )
+        val unselectedBrainFile = track("os-1", "$BRAIN_URL/api/v1/subtitles/file/os-1")
+        val online = track("web-2", "https://subs.example/web-2.srt")
+        val forcedBrainFile = track("os-3", "$BRAIN_URL/api/v1/subtitles/file/os-3", forced = true)
+        val all = listOf(unselectedBrainFile, online, forcedBrainFile)
+        val preparesBefore = playback.prepares
+
+        // A plain online file is showing: an unselected Brain file is never a reason to rebuffer.
+        playback.setExternal(all, activeId = "ext:web-2")
+        playback.controller.setForcedOverlayEnabled(false)
+        playback.controller.setForcedOverlayEnabled(true)
+        // A forced Brain file never carries the merge.
+        playback.setExternal(all, activeId = "ext:os-3")
+        playback.controller.setForcedOverlayEnabled(false)
+        playback.controller.setForcedOverlayEnabled(true)
+        assertEquals("no re-prepare for tracks the switch can't change", preparesBefore, playback.prepares)
+    }
+
     private class PlaybackFixture {
         var item: MediaItem? = null
         var positionMs = 0L
@@ -599,6 +672,26 @@ class VolumeLevelingControllerTest {
         }
 
         val videoVisible: Boolean get() = field("videoVisible").getBoolean(controller)
+
+        /** Paints a cue snapshot the way the main-thread bridge callback does. */
+        fun paint(snapshot: DualCueSnapshot) {
+            VelvetPlaybackController::class.java.getDeclaredMethod("handleDualCueSnapshot", DualCueSnapshot::class.java)
+                .apply { isAccessible = true }
+                .invoke(controller, snapshot)
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        fun visibleCueTexts(): List<String> {
+            val view = field("subtitles").get(controller) as VelvetSubtitleView
+            val raw = VelvetSubtitleView::class.java.getDeclaredField("rawCues").apply { isAccessible = true }
+                .get(view) as List<Cue>
+            return raw.mapNotNull { it.text?.toString() }
+        }
+
+        fun setExternal(tracks: List<TrackCatalog.ExternalTrack>, activeId: String) {
+            field("externalSubtitles").set(controller, tracks)
+            field("activeExternalSubtitleId").set(controller, activeId)
+        }
 
         private fun field(name: String) =
             VelvetPlaybackController::class.java.getDeclaredField(name).apply { isAccessible = true }

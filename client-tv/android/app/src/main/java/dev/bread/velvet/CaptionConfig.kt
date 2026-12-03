@@ -136,6 +136,8 @@ data class CaptionSettings(
     val opacity: CaptionOpacity = CaptionOpacity.DEFAULT,
     val position: CaptionPosition = CaptionPosition.DEFAULT,
     val speakerSfxStyling: Boolean = true,
+    /** Translate foreign dialogue: Auto layers Forced/companion translations over the chosen track. */
+    val translateForeign: Boolean = true,
 )
 
 /**

@@ -768,3 +768,142 @@ test "Mark watched: history-action payload parses the mark verdict fields" {
     try t.expectEqual(@as(?u16, 1), p.season);
     try t.expectEqual(@as(?u16, 4), p.episode);
 }
+
+// =============================================================================
+// Stage 3A: Translate foreign dialogue (Subtitles) + Brain address (Remote & Brain)
+// =============================================================================
+
+test "Translate foreign dialogue: fully expanded Subtitles is 10 rows, fits the buffer and the list without scrolling" {
+    var app = state.AppState.init(t.allocator);
+    defer app.deinit();
+    app.settings_tab = .subtitles;
+    app.subtitle_default = .on;
+    app.subtitle_style = .glass; // reveals Plate opacity
+    app.stream_styling = .velvet; // reveals Speaker & SFX
+    var buf: [state.SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
+    const rows = app.settingsRows(&buf);
+    try t.expectEqual(@as(usize, 10), rows.len);
+    try t.expect(rows.len <= state.SETTINGS_MAX_ROWS);
+    try t.expectEqual(types.SettingsRowId.sub_lang, rows[1]);
+    try t.expectEqual(types.SettingsRowId.sub_translate_foreign, rows[2]);
+    try t.expectEqual(types.SettingsRowId.sub_speaker_sfx, rows[rows.len - 1]);
+    // A two-option choice row under TRACK DEFAULTS, not an On/Off toggle and never tucked.
+    const row = types.SettingsRowId.sub_translate_foreign;
+    try t.expectEqual(@as(usize, 2), row.optionCount());
+    try t.expect(row.isChoice());
+    try t.expect(!row.isToggle());
+    try t.expect(!row.isTucked());
+    try t.expect(row.groupHeader() == null);
+    try t.expect(app.settingsContentHeight() <= state.SETTINGS_LIST_HEIGHT);
+
+    // Focusing the last row keeps the scroll window at rest (the content fits the list).
+    app.settings_idx = rows.len - 1;
+    try t.expectEqual(types.SettingsRowId.sub_speaker_sfx, app.focusedSettingsRow());
+    try approx(0.0, app.settings_scroll_y.target);
+
+    // Subtitles Off tucks Preferred language but keeps Translate foreign dialogue reachable.
+    app.subtitle_default = .off;
+    const off_rows = app.settingsRows(&buf);
+    try t.expectEqual(@as(usize, 9), off_rows.len);
+    try t.expectEqual(types.SettingsRowId.sub_translate_foreign, off_rows[1]);
+}
+
+test "Translate foreign dialogue: OK toggles, Column 3 selects, patch hydrates and Reset restores Auto" {
+    var app = state.AppState.init(t.allocator);
+    defer app.deinit();
+    try t.expect(app.sub_translate_foreign);
+    try t.expectEqual(@as(usize, 0), app.settingsActiveOptionIndex(.sub_translate_foreign));
+
+    app.activateSettingsRow(.sub_translate_foreign, false);
+    try t.expect(!app.sub_translate_foreign);
+    try t.expectEqual(@as(usize, 1), app.settingsActiveOptionIndex(.sub_translate_foreign));
+    try expectCmd(&app, "\"translate_foreign\":false");
+
+    app.selectSettingsOption(.sub_translate_foreign, 0);
+    try t.expect(app.sub_translate_foreign);
+    try expectCmd(&app, "\"translate_foreign\":true");
+    // Re-selecting the active option emits nothing.
+    app.selectSettingsOption(.sub_translate_foreign, 0);
+    try t.expectEqual(@as(?[:0]u8, null), app.popCommand());
+
+    // The longest wire values still fit the 512-byte command buffer with the new key.
+    app.subtitle_style = .high_contrast;
+    app.subtitle_lang = .device_default;
+    app.subtitle_default = .forced_only;
+    app.stream_styling = .as_authored;
+    app.reduced_motion = true;
+    app.selectSettingsOption(.sub_translate_foreign, 1);
+    const cmd = app.popCommand().?;
+    defer t.allocator.free(cmd);
+    try t.expect(std.mem.indexOf(u8, cmd, "\"cmd\":\"set_subtitle_settings\"") != null);
+    try t.expect(std.mem.endsWith(u8, cmd, "\"speaker_sfx\":true,\"translate_foreign\":false}"));
+
+    const off = try json_parse.parseSettingsPatch(t.allocator, "{\"translate_foreign\":false}");
+    try t.expectEqual(@as(?bool, false), off.sub_translate_foreign);
+    const absent = try json_parse.parseSettingsPatch(t.allocator, "{\"sub_speaker_sfx\":false}");
+    try t.expectEqual(@as(?bool, null), absent.sub_translate_foreign);
+    const junk = try json_parse.parseSettingsPatch(t.allocator, "{\"translate_foreign\":\"off\"}");
+    try t.expectEqual(@as(?bool, null), junk.sub_translate_foreign);
+
+    try app.setSettingsJson("{\"translate_foreign\":true}");
+    try t.expect(app.sub_translate_foreign);
+    try app.setSettingsJson("{\"translate_foreign\":false}");
+    try t.expect(!app.sub_translate_foreign);
+    drain(&app);
+    app.resetAllSettings();
+    try t.expect(app.sub_translate_foreign);
+    try expectCmd(&app, "\"translate_foreign\":true");
+}
+
+test "Brain address: sits under VELVET BRAIN before Reconnect and emits edit_brain_url only as an action" {
+    var app = state.AppState.init(t.allocator);
+    defer app.deinit();
+    app.settings_tab = .remote;
+    var buf: [state.SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
+    const rows = app.settingsRows(&buf);
+    try t.expectEqual(@as(usize, 4), rows.len);
+    try t.expectEqual(types.SettingsRowId.phone_pairing, rows[0]);
+    try t.expectEqual(types.SettingsRowId.brain_address, rows[1]);
+    try t.expectEqual(types.SettingsRowId.reconnect_brain, rows[2]);
+    try t.expectEqualStrings("VELVET BRAIN", types.SettingsRowId.brain_address.groupHeader().?);
+    try t.expect(types.SettingsRowId.reconnect_brain.groupHeader() == null);
+    try t.expect(types.SettingsRowId.brain_address.isAction());
+    try t.expect(!types.SettingsRowId.brain_address.isChoice());
+
+    app.activateSettingsRow(.brain_address, false);
+    try t.expectEqual(@as(?[:0]u8, null), app.popCommand());
+    app.activateSettingsRow(.brain_address, true);
+    const cmd = app.popCommand().?;
+    defer t.allocator.free(cmd);
+    try t.expectEqualStrings("{\"cmd\":\"edit_brain_url\"}", cmd);
+
+    // Reset never touches the Brain address: no edit/switch command, and runtime source persists.
+    try app.setSettingsJson("{\"brain_url\":\"http://192.168.1.50:7420\",\"brain_source\":\"explicit\"}");
+    drain(&app);
+    app.resetAllSettings();
+    try expectNoCmd(&app, "edit_brain_url");
+    try t.expectEqual(types.BrainSourceKind.explicit, app.runtime.brain_source);
+}
+
+test "Brain address: brain_source runtime display state parses explicit, intent, discovered and default" {
+    const explicit = try json_parse.parseSettingsPatch(t.allocator, "{\"brain_source\":\"explicit\"}");
+    try t.expect(explicit.has_runtime);
+    try t.expectEqual(types.BrainSourceKind.explicit, explicit.runtime.brain_source);
+    const intent = try json_parse.parseSettingsPatch(t.allocator, "{\"brain_url\":\"http://a:7420\",\"brain_source\":\"intent\"}");
+    try t.expectEqual(types.BrainSourceKind.explicit, intent.runtime.brain_source);
+    const discovered = try json_parse.parseSettingsPatch(t.allocator, "{\"brain_url\":\"http://a:7420\",\"brain_source\":\"discovered\"}");
+    try t.expectEqual(types.BrainSourceKind.discovered, discovered.runtime.brain_source);
+    const unknown = try json_parse.parseSettingsPatch(t.allocator, "{\"brain_url\":\"http://a:7420\",\"brain_source\":\"martian\"}");
+    try t.expectEqual(types.BrainSourceKind.default, unknown.runtime.brain_source);
+    const missing = try json_parse.parseSettingsPatch(t.allocator, "{\"brain_url\":\"http://a:7420\"}");
+    try t.expectEqual(types.BrainSourceKind.default, missing.runtime.brain_source);
+    try t.expect(types.BrainSourceKind.explicit.isManual());
+    try t.expect(!types.BrainSourceKind.discovered.isManual());
+
+    var app = state.AppState.init(t.allocator);
+    defer app.deinit();
+    try app.setSettingsJson("{\"brain_url\":\"http://192.168.1.50:7420\",\"brain_source\":\"explicit\",\"brain_reachable\":false}");
+    try t.expect(app.runtime.brain_source.isManual());
+    try app.setSettingsJson("{\"brain_url\":\"http://192.168.1.60:7420\",\"brain_source\":\"discovered\"}");
+    try t.expectEqual(types.BrainSourceKind.discovered, app.runtime.brain_source);
+}

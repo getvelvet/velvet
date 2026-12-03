@@ -1434,7 +1434,11 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
     try std.testing.expectEqual(@as(usize, 0), app.settings_idx);
 
-    // Reconnect to Brain & Refresh library emit dedicated commands.
+    // Brain address opens the shell's address dialog; Reconnect & Refresh emit dedicated commands.
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.brain_address, app.focusedSettingsRow());
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"edit_brain_url\"}");
     app.onDpad(.down);
     app.onDpad(.select);
     try expectCmd(&app, "{\"cmd\":\"reconnect_brain\"}");
@@ -1588,39 +1592,41 @@ test "Settings subtitle controls cycle all options, tuck child rows dynamically,
     try std.testing.expectEqual(types.SettingsTab.subtitles, app.settings_tab);
     drainCmds(&app);
 
-    // With defaults (On + Minimal + White + Velvet), 8 rows are visible (sub_opacity tucked under Glass).
+    // With defaults (On + Minimal + White + Velvet), 9 rows are visible (sub_opacity tucked under Glass).
     var rbuf: [state.SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
-    try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len);
+    try std.testing.expectEqual(@as(usize, 9), app.settingsRows(&rbuf).len);
 
     // Row 0: Default subtitles on -> forced_only -> off (tucks Preferred language!) -> on
     try std.testing.expectEqual(types.SettingsRowId.sub_default, app.focusedSettingsRow());
     app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleDefaultMode.forced_only, app.subtitle_default);
-    try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len);
+    try std.testing.expectEqual(@as(usize, 9), app.settingsRows(&rbuf).len);
     try expectCmd(&app, "\"default_mode\":\"forced_only\"");
 
     app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleDefaultMode.off, app.subtitle_default);
-    try std.testing.expectEqual(@as(usize, 7), app.settingsRows(&rbuf).len); // sub_lang tucked!
+    try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len); // sub_lang tucked!
     try expectCmd(&app, "\"default_mode\":\"off\"");
 
     app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleDefaultMode.on, app.subtitle_default);
-    try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len);
+    try std.testing.expectEqual(@as(usize, 9), app.settingsRows(&rbuf).len);
     drainCmds(&app);
 
-    // Row 2: Subtitle style minimal -> glass (reveals Plate opacity -> 9 rows!) -> cinema -> high_contrast -> minimal -> glass
+    // Row 3: Subtitle style minimal -> glass (reveals Plate opacity -> 10 rows!) -> cinema -> high_contrast -> minimal -> glass
     app.onDpad(.down); // sub_lang
+    app.onDpad(.down); // sub_translate_foreign
+    try std.testing.expectEqual(types.SettingsRowId.sub_translate_foreign, app.focusedSettingsRow());
     app.onDpad(.down); // sub_style
     try std.testing.expectEqual(types.SettingsRowId.sub_style, app.focusedSettingsRow());
     app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleStyle.glass, app.subtitle_style);
-    try std.testing.expectEqual(@as(usize, 9), app.settingsRows(&rbuf).len); // sub_opacity shown!
+    try std.testing.expectEqual(@as(usize, 10), app.settingsRows(&rbuf).len); // sub_opacity shown!
     try expectCmd(&app, "\"style\":\"glass\"");
 
     app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleStyle.cinema, app.subtitle_style);
-    try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len); // sub_opacity tucked!
+    try std.testing.expectEqual(@as(usize, 9), app.settingsRows(&rbuf).len); // sub_opacity tucked!
     try expectCmd(&app, "\"style\":\"cinema\"");
 
     app.onDpad(.right); // enter Column 3 option ladder on Subtitle style
@@ -1637,7 +1643,7 @@ test "Settings subtitle controls cycle all options, tuck child rows dynamically,
 
     app.onDpad(.select);
     try std.testing.expectEqual(types.SubtitleStyle.glass, app.subtitle_style);
-    try std.testing.expectEqual(@as(usize, 9), app.settingsRows(&rbuf).len);
+    try std.testing.expectEqual(@as(usize, 10), app.settingsRows(&rbuf).len);
     drainCmds(&app);
 
     // Row 3 (tucked): Plate opacity; Row 4: Text color; Row 5: Subtitle size; Row 6: Vertical position
@@ -1671,7 +1677,7 @@ test "Settings subtitle controls cycle all options, tuck child rows dynamically,
     try std.testing.expectEqual(types.SettingsRowId.sub_stream_styling, app.focusedSettingsRow());
     app.onDpad(.select);
     try std.testing.expectEqual(types.StreamStyling.as_authored, app.stream_styling);
-    try std.testing.expectEqual(@as(usize, 8), app.settingsRows(&rbuf).len); // sub_speaker_sfx tucked!
+    try std.testing.expectEqual(@as(usize, 9), app.settingsRows(&rbuf).len); // sub_speaker_sfx tucked!
     try expectCmd(&app, "\"stream_styling\":\"as_authored\"");
 
     // Left steps from rows to Category Rail; second Left opens the Velvet Drawer

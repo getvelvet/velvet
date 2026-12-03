@@ -64,6 +64,9 @@ class VelvetPlaybackController(
     private val videoFrame: AspectRatioFrameLayout,
     private val subtitles: VelvetSubtitleView,
     private val listener: Listener,
+    /** True when a brain URL was typed by hand on the TV; see [PlaybackHttp.callFactory]. */
+    private val manualBrain: (String) -> Boolean = { false },
+    private val manualResolver: (String) -> List<java.net.InetAddress> = ManualBrainDns.SYSTEM_RESOLVER,
 ) {
     enum class Mode { IDLE, TRAILER, MEDIA }
 
@@ -216,6 +219,15 @@ class VelvetPlaybackController(
     private var lastPublishedPrimaryStream: SampleStream? = null
     private var stalePrimaryStreamGate: SampleStream? = null
     private var lastCompanionStreamActive: Boolean = false
+
+    /**
+     * [forcedOverlayEnabled] when the sidecars were last attached: a Brain file's URL carries
+     * `?companion=auto` only if it was on. Null before any attach.
+     */
+    private var sidecarsAttachedWithOverlay: Boolean? = null
+
+    /** Latest cue snapshot painted (main thread), so a toggle can repaint while paused. */
+    private var lastDualSnapshot: DualCueSnapshot? = null
     private val cueBridge = DualTextCueBridge(mainHandler, ::handleDualCueSnapshot)
 
     /**
@@ -257,7 +269,7 @@ class VelvetPlaybackController(
     // Every request the player sends (the stream, HLS playlists and segments, each redirect
     // hop) goes through PlaybackHttp, which checks the destination and every address its name
     // resolves to. Only the brain's exact origin may be local.
-    private val streamingHttp = OkHttpDataSource.Factory(PlaybackHttp.callFactory(brainUrl))
+    private val streamingHttp = OkHttpDataSource.Factory(PlaybackHttp.callFactory(brainUrl, manualBrain = manualBrain, manualResolver = manualResolver))
         .setUserAgent(Util.getUserAgent(context, "Velvet"))
 
     private val playerListener = object : Player.Listener {
@@ -703,7 +715,13 @@ class VelvetPlaybackController(
         }
         if (id.startsWith("ext:")) {
             manualSubtitleOverride = true
-            val needsRetryAttach = failedExternalSubtitleIds.remove(id)
+            // A Brain file attached before the last Translate toggle still has the old merge.
+            val staleMerge = sidecarNeedsReattach(
+                active = externalSubtitles.firstOrNull { "ext:${it.id}" == id },
+                attachedWithOverlay = sidecarsAttachedWithOverlay,
+                overlayEnabled = forcedOverlayEnabled,
+            )
+            val needsRetryAttach = failedExternalSubtitleIds.remove(id) or staleMerge
             externalLoadErrorMessage = ""
             if (!needsRetryAttach && applyTrackSelectionById(p.currentTracks, id)) {
                 pendingSelectSubtitleId = null
@@ -1048,19 +1066,10 @@ class VelvetPlaybackController(
     private fun attachExternalSubtitles(activateId: String) {
         val p = player?.takeIf { mode == Mode.MEDIA } ?: return
         val url = currentMediaUrl ?: return
+        sidecarsAttachedWithOverlay = forcedOverlayEnabled
         val configs = externalSubtitles.mapNotNull { ext ->
-            val hasOnlineForced = forcedOverlayEnabled && !ext.forced &&
-                externalSubtitles.any { other ->
-                    other.id != ext.id && other.forced &&
-                        CompanionPolicy.languagesCompatible(ext.language, other.language)
-                }
-            val companionAuto = forcedOverlayEnabled && !ext.forced &&
-                ext.url.contains("/api/v1/subtitles/file/")
-            if (hasOnlineForced) {
-                brainMergedExternalIds += "ext:${ext.id}"
-            } else {
-                brainMergedExternalIds -= "ext:${ext.id}"
-            }
+            val companionAuto = forcedOverlayEnabled && sidecarUrlFollowsOverlay(ext)
+            markBrainMerged(ext)
             // Cue-Clock copy unless the viewer chose original timing; the URL is never logged.
             val sidecar = SubtitleSync.sidecarUrl(ext.url, ext.syncId, originalSubtitleTiming, companionAuto)
             val allowed = allowedUrl(sidecar) ?: return@mapNotNull null
@@ -1381,11 +1390,19 @@ class VelvetPlaybackController(
 
     private fun resetSubtitlesForTrackSwitch() {
         stalePrimaryStreamGate = lastPublishedPrimaryStream
+        lastDualSnapshot = null
         overlayMerger.reset()
         subtitles.resetTrack()
     }
 
-    /** Enables or disables automatic Forced + Full subtitle companion overlay. */
+    /**
+     * Settings › Translate foreign dialogue. Enables or disables the automatic Forced + Full
+     * companion overlay. Turning it off clears a visible companion cue at once (even while
+     * paused) and keeps the primary cue. Only when the sidecar actually showing is a Brain
+     * file is it re-attached, so its `?companion=auto` merge follows the change now; any other
+     * track (embedded captions, a plain online file, a forced track) keeps playing untouched,
+     * and an unselected Brain file picks up the change when it is next chosen.
+     */
     fun setForcedOverlayEnabled(enabled: Boolean) {
         if (forcedOverlayEnabled == enabled) return
         forcedOverlayEnabled = enabled
@@ -1393,18 +1410,50 @@ class VelvetPlaybackController(
         if (!enabled) {
             overlayMerger.reset()
         }
+        // Repaint from the last snapshot: the companion lines drop (or return) without
+        // waiting for the next cue event, which never comes while paused.
+        lastDualSnapshot?.let { handleDualCueSnapshot(it) }
+        // The companion selector reads this set; it never needs a re-prepare.
+        externalSubtitles.forEach(::markBrainMerged)
         if (mode == Mode.MEDIA && !isHoldingMediaForFallback) {
+            val activeId = activeExternalSubtitleId
+            if (activeId != null && activeSidecarFollowsOverlay(activeId)) {
+                // Preserves position, play/pause and the manual audio override.
+                attachExternalSubtitles(activeId)
+            }
             listener.onTracksUpdated(currentTrackCatalog())
             listener.onPlaybackChanged()
         }
     }
 
+    /**
+     * True only when the sidecar now attached and selected ([activeId]) was loaded with the
+     * other overlay setting, so its URL must change. Unselected tracks are never considered:
+     * re-preparing for them would only rebuffer and clear the captions on screen.
+     */
+    private fun activeSidecarFollowsOverlay(activeId: String): Boolean = sidecarNeedsReattach(
+        active = externalSubtitles.firstOrNull { "ext:${it.id}" == activeId },
+        attachedWithOverlay = sidecarsAttachedWithOverlay,
+        overlayEnabled = forcedOverlayEnabled,
+    )
+
+    /** Full tracks with a compatible online forced companion count as merged while Translate is on. */
+    private fun markBrainMerged(ext: TrackCatalog.ExternalTrack) {
+        val merged = forcedOverlayEnabled && !ext.forced &&
+            externalSubtitles.any { other ->
+                other.id != ext.id && other.forced && CompanionPolicy.languagesCompatible(ext.language, other.language)
+            }
+        if (merged) brainMergedExternalIds += "ext:${ext.id}" else brainMergedExternalIds -= "ext:${ext.id}"
+    }
+
     private fun handleDualCueSnapshot(snapshot: DualCueSnapshot) {
         // Never paint captions over boxed trailers or fullscreen browse dwell trailers.
         if (mode != Mode.MEDIA || isHoldingMediaForFallback || stageBox != null) {
+            lastDualSnapshot = null
             subtitles.setCues(emptyList())
             return
         }
+        lastDualSnapshot = snapshot
         val gated = stalePrimaryStreamGate
         if (gated != null) {
             if (snapshot.primaryStream === gated && snapshot.primaryCues.isNotEmpty()) {
@@ -1738,6 +1787,7 @@ class VelvetPlaybackController(
         activeExternalSubtitleId = null
         failedExternalSubtitleIds.clear()
         brainMergedExternalIds.clear()
+        sidecarsAttachedWithOverlay = null
         lastPublishedPrimaryStream = null
         stalePrimaryStreamGate = null
         lastCompanionStreamActive = false
@@ -1834,6 +1884,21 @@ class VelvetPlaybackController(
     }
 
     internal companion object {
+        /** A full (non-forced) Brain subtitle file: its sidecar URL asks for `?companion=auto`. */
+        fun sidecarUrlFollowsOverlay(ext: TrackCatalog.ExternalTrack): Boolean =
+            !ext.forced && ext.url.contains("/api/v1/subtitles/file/")
+
+        /**
+         * Settings › Translate foreign dialogue toggled: re-attach only when the selected sidecar
+         * ([active], null for embedded captions or none) is a Brain file whose URL was built with
+         * the other setting. Nothing else is worth a rebuffer.
+         */
+        fun sidecarNeedsReattach(
+            active: TrackCatalog.ExternalTrack?,
+            attachedWithOverlay: Boolean?,
+            overlayEnabled: Boolean,
+        ): Boolean = active != null && sidecarUrlFollowsOverlay(active) && attachedWithOverlay != overlayEnabled
+
         /** Fill zooms only a fullscreen feature; trailers and boxed stages always show the whole frame. */
         internal fun videoFillEffective(fill: Boolean, boxed: Boolean, mode: Mode): Boolean =
             fill && !boxed && mode == Mode.MEDIA

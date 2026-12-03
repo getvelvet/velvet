@@ -76,7 +76,8 @@ pub const SETTINGS_ROW_H: f32 = 62.0;
 pub const SETTINGS_SUBROW_H: f32 = 52.0;
 pub const SETTINGS_ROW_GAP: f32 = 4.0;
 pub const SETTINGS_LIST_HEIGHT: f32 = 808.0;
-pub const SETTINGS_MAX_ROWS: usize = 9;
+/// Fully expanded `.subtitles` is 10 rows (every tucked child visible); 12 leaves headroom.
+pub const SETTINGS_MAX_ROWS: usize = 12;
 pub const RAIL_STYLE_MAX_ROWS: usize = 7;
 
 pub const RAIL_W: f32 = 600.0;
@@ -1177,6 +1178,9 @@ pub const AppState = struct {
     subtitle_position: types.SubtitlePosition = .default,
     stream_styling: types.StreamStyling = .velvet,
     speaker_sfx_styling: bool = true,
+    /// Translate foreign dialogue: Auto (true) layers Forced/companion translations over the
+    /// chosen subtitle track; Off shows only the chosen track.
+    sub_translate_foreign: bool = true,
     runtime: types.RuntimeInfo = .{},
     last_caption_safe_state: u8 = 0,
     last_caption_safe_bottom: i32 = 980,
@@ -1265,6 +1269,7 @@ pub const AppState = struct {
         if (patch.sub_position) |v| self.subtitle_position = v;
         if (patch.sub_stream_styling) |v| self.stream_styling = v;
         if (patch.sub_speaker_sfx) |v| self.speaker_sfx_styling = v;
+        if (patch.sub_translate_foreign) |v| self.sub_translate_foreign = v;
 
         if (patch.has_runtime) {
             const prev_resolved = self.runtime.resolved_audio_output;
@@ -1322,10 +1327,10 @@ pub const AppState = struct {
     }
 
     fn emitSubtitleSettings(self: *AppState) void {
-        var buf: [420]u8 = undefined;
+        var buf: [512]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"cmd\":\"set_subtitle_settings\",\"style\":\"{s}\",\"color\":\"{s}\",\"size\":\"{s}\",\"stream_styling\":\"{s}\",\"reduced_motion\":{s},\"default_mode\":\"{s}\",\"lang\":\"{s}\",\"opacity\":\"{s}\",\"position\":\"{s}\",\"speaker_sfx\":{s}}}",
+            "{{\"cmd\":\"set_subtitle_settings\",\"style\":\"{s}\",\"color\":\"{s}\",\"size\":\"{s}\",\"stream_styling\":\"{s}\",\"reduced_motion\":{s},\"default_mode\":\"{s}\",\"lang\":\"{s}\",\"opacity\":\"{s}\",\"position\":\"{s}\",\"speaker_sfx\":{s},\"translate_foreign\":{s}}}",
             .{
                 self.subtitle_style.wire(),
                 self.subtitle_color.wire(),
@@ -1337,6 +1342,7 @@ pub const AppState = struct {
                 self.subtitle_opacity.wire(),
                 self.subtitle_position.wire(),
                 if (self.speaker_sfx_styling) "true" else "false",
+                if (self.sub_translate_foreign) "true" else "false",
             },
         ) catch return;
         self.pushCommand(msg);
@@ -4762,6 +4768,10 @@ pub const AppState = struct {
                     buf[n] = .sub_lang;
                     n += 1;
                 }
+                // Never tucked: Auto also covers Forced-only / Off defaults the moment the
+                // viewer turns subtitles on from the playback bar.
+                buf[n] = .sub_translate_foreign;
+                n += 1;
                 buf[n] = .sub_style;
                 n += 1;
                 if (self.subtitle_style == .glass) {
@@ -4783,6 +4793,8 @@ pub const AppState = struct {
             },
             .remote => {
                 buf[n] = .phone_pairing;
+                n += 1;
+                buf[n] = .brain_address;
                 n += 1;
                 buf[n] = .reconnect_brain;
                 n += 1;
@@ -4886,6 +4898,7 @@ pub const AppState = struct {
                 .default => 1,
                 .raised => 2,
             },
+            .sub_translate_foreign => if (self.sub_translate_foreign) 0 else 1,
             .sub_stream_styling => switch (self.stream_styling) {
                 .velvet => 0,
                 .as_authored => 1,
@@ -4947,6 +4960,12 @@ pub const AppState = struct {
                 const next = opts[@min(idx, opts.len - 1)];
                 if (next == self.subtitle_lang) return;
                 self.subtitle_lang = next;
+                self.emitSubtitleSettings();
+            },
+            .sub_translate_foreign => {
+                const next = idx == 0;
+                if (next == self.sub_translate_foreign) return;
+                self.sub_translate_foreign = next;
                 self.emitSubtitleSettings();
             },
             .sub_style => {
@@ -5174,6 +5193,10 @@ pub const AppState = struct {
                 self.subtitle_lang = self.subtitle_lang.next();
                 self.emitSubtitleSettings();
             },
+            .sub_translate_foreign => {
+                self.sub_translate_foreign = !self.sub_translate_foreign;
+                self.emitSubtitleSettings();
+            },
             .sub_style => {
                 self.subtitle_style = self.subtitle_style.next();
                 self.clampSettingsIdx();
@@ -5206,6 +5229,9 @@ pub const AppState = struct {
                 self.emitSubtitleSettings();
             },
             .phone_pairing => if (allow_actions) self.openPairingModal(),
+            // The Android shell owns the address dialog (validation, `/health` probe, prefs);
+            // it stays reachable offline so a wrong address can always be corrected.
+            .brain_address => if (allow_actions) self.pushCommand("{\"cmd\":\"edit_brain_url\"}"),
             .reconnect_brain => if (allow_actions) self.pushCommand("{\"cmd\":\"reconnect_brain\"}"),
             .refresh_library => if (allow_actions) self.pushCommand("{\"cmd\":\"refresh_home\"}"),
             .clear_cache => if (allow_actions) self.pushCommand("{\"cmd\":\"clear_cache\"}"),
@@ -5244,6 +5270,7 @@ pub const AppState = struct {
         self.subtitle_position = .default;
         self.stream_styling = .velvet;
         self.speaker_sfx_styling = true;
+        self.sub_translate_foreign = true;
         self.pushCommand("{\"cmd\":\"reset_settings\"}");
         self.emitPlaybackSettings();
         self.emitSubtitleSettings();

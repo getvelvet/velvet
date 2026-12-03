@@ -30,6 +30,7 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.TextView
@@ -39,6 +40,7 @@ import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.net.InetAddress
 import java.time.LocalDate
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -62,6 +64,13 @@ class MainActivity :
     private lateinit var profile: VelvetDeviceProfile
     private lateinit var brain: VelvetBrainClient
     private var enrollmentDialog: AlertDialog? = null
+    private var brainUrlDialog: AlertDialog? = null
+
+    /** Bumped on every manual-address submit, auto reset and dismiss; orphans stale lookups/probes. */
+    private var brainUrlEpoch = 0
+    private val brainUrlExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "velvet-brain-url").apply { isDaemon = true }
+    }
     private lateinit var artwork: ArtworkLoader
     private lateinit var playback: VelvetPlaybackController
     private lateinit var root: FrameLayout
@@ -338,6 +347,8 @@ class MainActivity :
                 .readTimeout(5, TimeUnit.SECONDS)
                 .callTimeout(5, TimeUnit.SECONDS)
                 .build(),
+            manualBrain = ::isManualBrain,
+            manualResolver = { brainHostResolver(it) },
         )
     }
 
@@ -480,6 +491,8 @@ class MainActivity :
         skipSegmentsMode = playbackPrefs.skipSegments
         playback = VelvetPlaybackController(
             this, { brainUrl }, profile.audioOutput, videoSurface, videoFrame, subtitles, this,
+            manualBrain = ::isManualBrain,
+            manualResolver = { brainHostResolver(it) },
         ).also {
             it.updateTrackPreferences(
                 audioOutput = profile.audioOutput,
@@ -488,6 +501,8 @@ class MainActivity :
                 subtitleDefaultMode = captionPrefs.defaultMode,
                 subtitleLang = captionPrefs.language,
             )
+            // Before any title starts, so a saved Off survives restarts.
+            it.setForcedOverlayEnabled(captionPrefs.translateForeign)
         }
         navSounds = SoundPoolNavSoundPlayer(this)
 
@@ -541,6 +556,7 @@ class MainActivity :
         started = false
         restoreDisplayMode()
         enrollmentDialog?.dismiss()
+        brainUrlDialog?.dismiss()
         preferences().unregisterOnSharedPreferenceChangeListener(provisionListener)
         stopBrainDiscovery() // never scan, or hold the multicast lock, from the background
         // The renderer may have opened the Cue before its overlay state reached the main thread.
@@ -570,6 +586,7 @@ class MainActivity :
         artwork.shutdown()
         brain.shutdown()
         chapterExecutor.shutdownNow()
+        brainUrlExecutor.shutdownNow()
         super.onDestroy()
     }
 
@@ -605,6 +622,7 @@ class MainActivity :
             position = CaptionPosition.fromWire(prefs.getString(PREF_SUB_POSITION, null))
                 ?: CaptionPosition.DEFAULT,
             speakerSfxStyling = prefs.getBoolean(PREF_SUB_SPEAKER_SFX, true),
+            translateForeign = prefs.getBoolean(PREF_SUB_TRANSLATE_FOREIGN, true),
         )
     }
 
@@ -622,6 +640,7 @@ class MainActivity :
             .putString(PREF_SUB_OPACITY, settings.opacity.wire)
             .putString(PREF_SUB_POSITION, settings.position.wire)
             .putBoolean(PREF_SUB_SPEAKER_SFX, settings.speakerSfxStyling)
+            .putBoolean(PREF_SUB_TRANSLATE_FOREIGN, settings.translateForeign)
             .apply()
     }
 
@@ -808,7 +827,9 @@ class MainActivity :
             .put("sub_position", sub.position.wire)
             .put("sub_stream_styling", sub.streamStyling.wire)
             .put("sub_speaker_sfx", sub.speakerSfxStyling)
+            .put("translate_foreign", sub.translateForeign)
             .put("brain_url", brainUrl)
+            .put("brain_source", brainSourceDisplayWire(brainSource))
             .apply {
                 if (status != null) {
                     put("brain_reachable", status.reachable)
@@ -1130,6 +1151,18 @@ class MainActivity :
         }
     }
 
+    /**
+     * True when [url] is the Brain address the TV's own dialog saved, so the player's HTTP
+     * stack ([PlaybackHttp]) holds it to the manual address policy too. Read from prefs (safe
+     * off the main thread) so player and chapter threads see the same answer [connect] used.
+     */
+    private fun isManualBrain(url: String): Boolean {
+        val prefs = preferences()
+        return prefs.getBoolean(PREF_BRAIN_MANUAL, false) &&
+            prefs.getString(PREF_BRAIN_URL, null) == url &&
+            BrainSource.of(url, prefs.getString(PREF_BRAIN_SOURCE, null)) == BrainSource.EXPLICIT
+    }
+
     private fun connect() {
         // brain.start() bumps the client epoch and drops prior callbacks (including postProgress
         // onFinally), so clear any gated history actions before reconnecting.
@@ -1143,7 +1176,21 @@ class MainActivity :
         brainReachable = false
         brainFailed = false
         lookingNoticeShown = false
-        brain.start(brainUrl, allowRepin = preferences().getBoolean(PREF_BRAIN_REPIN, false))
+        val prefs = preferences()
+        val manualGuard = if (brainSource == BrainSource.EXPLICIT && prefs.getBoolean(PREF_BRAIN_MANUAL, false)) {
+            ManualBrainDns.forBrain(brainUrl, brainHostResolver)
+        } else {
+            null
+        }
+        // The key the address dialog verified, saved with the address: the only one this
+        // session may pin if the TV trusts nothing yet.
+        val manualPin = if (manualGuard != null) prefs.getString(PREF_BRAIN_MANUAL_PIN, null) else null
+        brain.start(
+            brainUrl,
+            allowRepin = prefs.getBoolean(PREF_BRAIN_REPIN, false),
+            manualGuard = manualGuard,
+            manualPin = manualPin,
+        )
         // Discovery waits for onBrainVerified(): the API is closed until the P-256 identity checks out.
         // A TV that was never pointed anywhere starts looking at once; the brain it is
         // trying may still answer first, and then the scan just stops.
@@ -1238,6 +1285,7 @@ class MainActivity :
 
     private fun switchBrain(next: String, notice: String? = "Brain: $next") {
         enrollmentDialog?.dismiss()
+        brainUrlDialog?.dismiss()
         stopEverything()
         brainUrl = next
         // Nothing from the old brain may survive into the new one.
@@ -1381,6 +1429,8 @@ class MainActivity :
             .putString(PREF_BRAIN_URL, found.url)
             .putString(PREF_BRAIN_SOURCE, BrainSource.DISCOVERED.wire)
             .putString(PREF_BRAIN_NAME, found.name)
+            .remove(PREF_BRAIN_MANUAL)
+            .remove(PREF_BRAIN_MANUAL_PIN)
         if (found.id != null) editor.putString(PREF_BRAIN_ID, found.id) else editor.remove(PREF_BRAIN_ID)
         editor.apply()
         brainSource = BrainSource.DISCOVERED
@@ -1842,24 +1892,14 @@ class MainActivity :
             }
             is EngineCommand.LoadArt -> artwork.request(ArtRequest(command.key, ArtVariant.fromPath(command.key)))
             is EngineCommand.SetSubtitleSettings -> {
-                val updated = CaptionSettings(
-                    style = command.style,
-                    color = command.color,
-                    size = command.size,
-                    streamStyling = command.streamStyling,
-                    reducedMotion = command.reducedMotion,
-                    defaultMode = command.defaultMode,
-                    language = command.language,
-                    opacity = command.opacity,
-                    position = command.position,
-                    speakerSfxStyling = command.speakerSfxStyling,
-                )
+                val updated = command.toCaptionSettings()
                 saveCaptionSettings(updated)
                 subtitles.setSettings(updated)
                 playback.updateTrackPreferences(
                     subtitleDefaultMode = updated.defaultMode,
                     subtitleLang = updated.language,
                 )
+                playback.setForcedOverlayEnabled(updated.translateForeign)
                 syncSettingsToEngine()
             }
             is EngineCommand.SetPlaybackSettings -> applyPlaybackSettings(
@@ -1901,6 +1941,7 @@ class MainActivity :
                 showNotice("Reconnecting to Velvet Brain…")
                 connect()
             }
+            EngineCommand.EditBrainUrl -> openBrainUrlDialog()
             EngineCommand.RefreshHome -> {
                 responses.clear()
                 discoveryLoaded = false
@@ -1992,6 +2033,8 @@ class MainActivity :
             subtitleDefaultMode = defaultCaptions.defaultMode,
             subtitleLang = defaultCaptions.language,
         )
+        playback.setForcedOverlayEnabled(defaultCaptions.translateForeign)
+        // The Brain address is not a preference: a reset keeps a manual address and its source.
         applyPlaybackSettings(defaultPlayback)
         showNotice("Settings restored to defaults")
     }
@@ -2080,6 +2123,196 @@ class MainActivity :
         }
         // Every verified (re)connect revalidates; loadDiscovery() applies only a changed catalog.
         loadDiscovery()
+    }
+
+    // ---- Manual Brain address (Settings › Remote & Brain › Brain address) ----------------
+
+    /**
+     * Native address dialog. Reachable offline, disconnected or on a cold start, so a wrong
+     * address can always be corrected from the TV. Connect validates ([ManualBrainUrl]),
+     * vets a hostname's addresses off the main thread, and checks `GET /health` names a
+     * Velvet Brain before anything is saved; failures stay inline without closing the dialog.
+     * Raw input is never logged.
+     */
+    private fun openBrainUrlDialog() {
+        if (brainUrlDialog != null) return
+        if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+            showNotice("Stop playback to change the Brain address")
+            return
+        }
+        val prefs = preferences()
+        val saved = prefs.getString(PREF_BRAIN_URL, null)
+        val manual = BrainSource.of(saved, prefs.getString(PREF_BRAIN_SOURCE, null)) == BrainSource.EXPLICIT
+        // Empty when nothing was set by hand: a typed bare host then gets http:// and :7420.
+        val prefill = saved?.takeIf { manual && it.length <= ManualBrainUrl.MAX_CHARS }.orEmpty()
+        val input = EditText(this).apply {
+            hint = BRAIN_URL_HINT
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or
+                InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_DONE
+            filters = arrayOf(InputFilter.LengthFilter(ManualBrainUrl.MAX_CHARS))
+            setText(prefill)
+            setSelection(text.length)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("Brain address")
+            .setMessage(
+                if (manual) {
+                    "This TV uses an address you set by hand. Enter a new one, or go back to finding your Brain automatically."
+                } else {
+                    "Enter your Velvet Brain’s address. Velvet checks it answers before switching."
+                },
+            )
+            .setView(input)
+            .setPositiveButton("Connect", null)
+            .setNeutralButton("Use automatic discovery", null)
+            .setNegativeButton("Cancel", null)
+            .create()
+        dialog.setOnDismissListener {
+            if (brainUrlDialog === dialog) brainUrlDialog = null
+            brainUrlEpoch++ // orphan any lookup or probe still in flight
+            hideSystemBars()
+        }
+        dialog.setOnShowListener {
+            val connect = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            val automatic = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+            connect.setOnClickListener { submitBrainUrl(dialog, input, connect, automatic) }
+            automatic.setOnClickListener {
+                if (playback.mode == VelvetPlaybackController.Mode.MEDIA) {
+                    input.error = "Stop playback to change the Brain address"
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                useAutomaticBrainDiscovery()
+            }
+            input.setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_DONE && connect.isEnabled) {
+                    connect.performClick()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        brainUrlDialog = dialog
+        dialog.show()
+    }
+
+    /**
+     * Connect: validates the text, then (off the main thread) has [VelvetBrainClient.checkManualCandidate]
+     * resolve it through [ManualBrainDns], ask `/health`, and check the candidate's signed
+     * identity against the Brain this TV already trusts. Only an accepted candidate is saved;
+     * any refusal stays inline with the dialog open and the working address untouched. The
+     * field and buttons are locked while it runs, so what is shown is what was submitted.
+     */
+    private fun submitBrainUrl(dialog: AlertDialog, input: EditText, connect: View, automatic: View) {
+        val parsed = when (val result = ManualBrainUrl.parse(input.text?.toString())) {
+            is ManualBrainUrl.Result.Invalid -> {
+                input.error = result.reason.message
+                return
+            }
+            is ManualBrainUrl.Result.Ok -> result
+        }
+        val epoch = ++brainUrlEpoch
+        setBrainUrlDialogBusy(input, connect, automatic, busy = true)
+        input.error = null
+        val trustedBrainId = preferences().getString(PREF_BRAIN_ID, null)
+        val client = brain
+        val resolver = brainHostResolver
+        brainUrlExecutor.execute {
+            val verdict = client.checkManualCandidate(parsed.url, trustedBrainId, resolver)
+            main.post {
+                if (epoch != brainUrlEpoch || !dialog.isShowing) return@post
+                val error = when {
+                    verdict is VelvetBrainClient.ManualCandidate.Rejected -> verdict.message
+                    playback.mode == VelvetPlaybackController.Mode.MEDIA -> "Stop playback to change the Brain address"
+                    else -> null
+                }
+                if (error != null) {
+                    VelvetStateLog.emit("brain_address_refused")
+                    setBrainUrlDialogBusy(input, connect, automatic, busy = false)
+                    input.error = error
+                    return@post
+                }
+                val accepted = verdict as VelvetBrainClient.ManualCandidate.Accepted
+                dialog.dismiss()
+                adoptManualBrain(parsed.url, accepted.brainId, accepted.fingerprint)
+            }
+        }
+    }
+
+    private fun setBrainUrlDialogBusy(input: EditText, connect: View, automatic: View, busy: Boolean) {
+        input.isEnabled = !busy
+        connect.isEnabled = !busy
+        automatic.isEnabled = !busy
+    }
+
+    /**
+     * Saves a verified manual address. The saved name survives only when the same Brain
+     * answered. The verified [fingerprint] and [healthBrainId] are saved in the same edit as
+     * the address, so the session [connect] starts is held to exactly the Brain the dialog
+     * checked: on a TV that trusts nothing yet, no other key can be pinned on (re)connect.
+     * A pending ADB repin ([PREF_BRAIN_REPIN]) belongs to the provisioned address only, so it
+     * is withdrawn here, in the prefs and in the running client: a Brain with a new identity
+     * still goes through the fingerprint and enrollment checks.
+     */
+    private fun adoptManualBrain(url: String, healthBrainId: String, fingerprint: String) {
+        val prefs = preferences()
+        val sameBrain = prefs.getString(PREF_BRAIN_ID, null) == healthBrainId
+        val editor = prefs.edit()
+            .putString(PREF_BRAIN_URL, url)
+            .putString(PREF_BRAIN_SOURCE, BrainSource.EXPLICIT.wire)
+            .putBoolean(PREF_BRAIN_MANUAL, true)
+            .putString(PREF_BRAIN_MANUAL_PIN, fingerprint)
+            .putString(PREF_BRAIN_ID, healthBrainId)
+            .remove(PREF_BRAIN_REPIN)
+        if (!sameBrain) editor.remove(PREF_BRAIN_NAME)
+        editor.apply()
+        brain.revokeRepin()
+        brainSource = BrainSource.EXPLICIT
+        brainId = healthBrainId
+        if (!sameBrain) brainName = null
+        stopBrainDiscovery() // an explicit brain always wins over discovery
+        VelvetStateLog.emit("brain_set_by_hand", "same_brain" to sameBrain)
+        if (url == brainUrl) {
+            syncSettingsToEngine() // "Set by hand" now, same address
+            showNotice("Reconnecting to Velvet Brain…")
+            if (started) connect()
+        } else {
+            switchBrain(url, notice = "Connecting to your Velvet Brain…")
+        }
+    }
+
+    /**
+     * Forgets a manual (or discovered) address and goes back to finding the Brain on the LAN.
+     * Like Connect, it withdraws any pending ADB repin: a discovered Brain never inherits it.
+     */
+    private fun useAutomaticBrainDiscovery() {
+        brainUrlEpoch++
+        preferences().edit()
+            .remove(PREF_BRAIN_URL)
+            .remove(PREF_BRAIN_SOURCE)
+            .remove(PREF_BRAIN_NAME)
+            .remove(PREF_BRAIN_ID)
+            .remove(PREF_BRAIN_MANUAL)
+            .remove(PREF_BRAIN_MANUAL_PIN)
+            .remove(PREF_BRAIN_REPIN)
+            .apply()
+        brain.revokeRepin()
+        VelvetStateLog.emit("brain_set_automatic")
+        val choice = readBrainChoice() // the build default, as BrainSource.DEFAULT
+        brainSource = choice.source
+        brainName = null
+        brainId = null
+        val looking = "Looking for a Velvet Brain on your network…"
+        if (choice.url != brainUrl) {
+            switchBrain(choice.url, notice = looking) // connect() starts discovery for DEFAULT
+        } else {
+            syncSettingsToEngine() // "Automatic" now, same address
+            startBrainDiscovery()
+            showNotice(looking)
+        }
     }
 
     override fun onEnrollmentRequired(fingerprint: String) {
@@ -5214,6 +5447,19 @@ class MainActivity :
         /** Set by an ADB-provisioned `brain_url`: the next verified Brain may replace the identity pin. */
         internal const val PREF_BRAIN_REPIN = "brain_repin"
 
+        /**
+         * Set only when the TV's own address dialog saved the Brain URL: connections to it then
+         * enforce [ManualBrainUrl]'s address policy at connect time ([ManualBrainDns]). ADB
+         * provisioning and debug extras clear it, since they may point at `adb reverse` loopback.
+         */
+        internal const val PREF_BRAIN_MANUAL = "brain_manual_entry"
+
+        /**
+         * The P-256 fingerprint the address dialog verified for [PREF_BRAIN_MANUAL]'s address,
+         * saved in the same edit. Until a Brain is pinned, only this key may become the pin.
+         */
+        internal const val PREF_BRAIN_MANUAL_PIN = "brain_manual_fingerprint"
+
         /** Bumped by every [ProvisioningReceiver] commit, so a running activity knows to re-read. */
         internal const val PREF_PROVISION_SEQ = "provision_seq"
 
@@ -5229,6 +5475,19 @@ class MainActivity :
 
         /** The unconfigured brain URL. Tests point it somewhere that is certainly closed. */
         internal var defaultBrainUrl: () -> String = { BuildConfig.DEFAULT_BRAIN_URL }
+
+        /** Resolves a typed Brain hostname, at connect time via [ManualBrainDns]. Tests swap in a fake. */
+        internal var brainHostResolver: (String) -> List<InetAddress> = ManualBrainDns.SYSTEM_RESOLVER
+
+        /** The address field's hint: a bare LAN address, which gets `http://` and `:7420`. */
+        internal const val BRAIN_URL_HINT = "192.168.1.10:7420"
+
+        /** `brain_source` for the engine's display state: `explicit`, `discovered` or `default`. */
+        internal fun brainSourceDisplayWire(source: BrainSource): String = when (source) {
+            BrainSource.EXPLICIT -> "explicit"
+            BrainSource.DISCOVERED -> "discovered"
+            BrainSource.DEFAULT -> "default"
+        }
 
         private const val TAG = "VelvetMain"
         private const val BOOT_TAG = "VelvetBoot"
@@ -5247,6 +5506,7 @@ class MainActivity :
         private const val PREF_SUB_POSITION = "sub_position"
         private const val PREF_SUB_STREAM_STYLING = "sub_stream_styling"
         private const val PREF_SUB_SPEAKER_SFX = "sub_speaker_sfx"
+        internal const val PREF_SUB_TRANSLATE_FOREIGN = "sub_translate_foreign"
         private const val PREF_REDUCED_MOTION = "reduced_motion"
         private const val PREF_SKIP_SEGMENTS = "skip_segments"
         private const val PREF_MATCH_FRAME_RATE = "match_frame_rate"

@@ -323,6 +323,59 @@ class PlaybackNetworkGuardTest {
         assertBlocked("http://localhost:${lan.port}/x")
     }
 
+    /**
+     * A Brain typed by hand on the TV: its host no longer skips the DNS check, it resolves
+     * through [ManualBrainDns], so sidecars and chapters obey the dialog's policy at connect time.
+     */
+    @Test
+    fun aManualBrainIsHeldToTheManualAddressPolicy() {
+        val lanAddress = ip("10.77.0.3")
+        var answer = listOf(lanAddress)
+        var manual = true
+        val manualCalls = PlaybackHttp.callFactory(
+            brainUrl = { brainUrl },
+            base = PlaybackHttp.baseClient().newBuilder()
+                // No idle connections, so every request resolves (and is policed) again.
+                .connectionPool(okhttp3.ConnectionPool(0, 1, java.util.concurrent.TimeUnit.MILLISECONDS))
+                .socketFactory(RemapSocketFactory(mapOf((lanAddress to brain.port) to InetSocketAddress(loopback, brain.port))))
+                .eventListener(object : EventListener() {
+                    override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) {
+                        connects += inetSocketAddress
+                        assertEquals("never through a proxy", Proxy.NO_PROXY, proxy)
+                    }
+                })
+                .build(),
+            resolver = resolver,
+            isPublic = { it == cdnAddress || PublicIp.isPublic(it) },
+            manualBrain = { it == brainUrl && manual },
+            manualResolver = { answer },
+        )
+        fun get(url: String) = manualCalls.newCall(Request.Builder().url(url).build()).execute().use { it.body!!.string() }
+        fun refusal(url: String): ManualBrainUrl.Reason? {
+            connects.clear()
+            val before = brain.server.requestCount
+            val error = assertThrows(UnknownHostException::class.java) { get(url) }
+            assertEquals("$url reached the Brain", before, brain.server.requestCount)
+            assertTrue("$url connected to $connects", connects.isEmpty())
+            return ManualBrainDns.rejectionIn(error)?.reason
+        }
+        val trailer = "$brainUrl/api/v1/trailer/movie/1.mp4"
+
+        // A LAN answer passes the policy and plays.
+        assertEquals("trailer", get(trailer))
+        assertFalse("the plain resolver no longer answers for the Brain", "brain.tailnet.example" in lookups)
+
+        // The same name rebinding to this TV, or to a public host over cleartext, is refused.
+        answer = listOf(loopback)
+        assertEquals(ManualBrainUrl.Reason.LOOPBACK, refusal("$brainUrl/api/v1/trailer/movie/2.mp4"))
+        answer = listOf(ip("8.8.8.8"))
+        assertEquals(ManualBrainUrl.Reason.CLEARTEXT_PUBLIC, refusal("$brainUrl/api/v1/trailer/movie/3.mp4"))
+
+        // Control: the same loopback Brain, not set by hand, keeps its exact-origin exemption.
+        manual = false
+        assertEquals("trailer", get(trailer))
+    }
+
     // ---- Media3 ---------------------------------------------------------------------------
 
     /** What VelvetPlaybackController builds: Media3 must surface refusals as playback errors. */
