@@ -38,7 +38,7 @@ test("copied brand assets are byte-identical to their masters", () => {
 });
 
 test("sync-assets.sh --check reports the checked-in assets as current", () => {
-  const result = spawnSync("bash", [join(site, "scripts/sync-assets.sh"), "--check"], { encoding: "utf8" });
+  const result = spawnSync("bash", ["scripts/sync-assets.sh", "--check"], { cwd: site, encoding: "utf8" });
   assert.equal(result.status, 0, result.stdout + result.stderr);
 });
 

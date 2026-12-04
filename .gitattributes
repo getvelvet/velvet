@@ -1,0 +1,22 @@
+# Keep consistent LF line endings across Linux, macOS, and Windows checkouts.
+* text=auto eol=lf
+*.ps1 text eol=lf
+*.sh text eol=lf
+*.rs text eol=lf
+*.c text eol=lf
+*.h text eol=lf
+*.ts text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.wit text eol=lf
+*.zig text eol=lf
+*.mbt text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf

@@ -8,7 +8,7 @@ description: Install, configure, verify, and repair Velvet (self-hosted velvet-b
 You are setting up **Velvet** for a user: a headless brain (`velvet-brain`) that runs on an always-on
 machine on their network, plus a TV app that finds the brain automatically. You're done when:
 
-1. `velvet-brain` runs as a background service (systemd, launchd, or Docker) and survives reboots.
+1. `velvet-brain` runs as a background service (systemd, launchd, Task Scheduler, or Docker) and survives reboots.
 2. `doctor` reports at least **one catalog** and **one debrid** provider with status `ok`.
 3. At least one TV shows up in the device list.
 4. A test resolve returns ranked, playable candidates.
@@ -64,7 +64,7 @@ Also:
   the user explicitly wants a development setup.
 - **Run `velvet …` on the brain host** (or through `docker compose exec`), as the same user as the
   brain. Every time the brain starts it writes a new random admin token to `<data_dir>/admin.token`
-  (mode `0600`). The CLI and `velvet-brain mcp` read it automatically when they target the local
+  (mode `0600`, or on Windows readable only by your account). The CLI and `velvet-brain mcp` read it automatically when they target the local
   brain; `setup-url`, `doctor`, diagnostics, and `/api/v1/admin/reload` need it. Coming from loopback
   alone doesn't grant admin access, and proxied requests never do. From another machine the user
   exports `VELVET_ADMIN_TOKEN` (or, on a `require_auth` brain, a paired `VELVET_BEARER_TOKEN`) and
@@ -83,6 +83,14 @@ command -v docker && docker info --format '{{.ServerVersion}}' 2>/dev/null
 command -v velvet-brain && velvet-brain doctor --json 2>/dev/null | head -c 400
 ```
 
+On Windows, in PowerShell:
+
+```powershell
+$env:PROCESSOR_ARCHITECTURE                     # AMD64 = x64
+Get-Command velvet-brain -ErrorAction SilentlyContinue
+velvet-brain doctor --json 2>$null
+```
+
 If `velvet-brain` is already installed and healthy, skip to Step 3 (it's an upgrade or repair).
 
 Pick **one** install path:
@@ -92,7 +100,8 @@ Pick **one** install path:
 | Linux x86_64 / arm64 with Docker running | **Docker Compose** (host networking) | Isolated, one-command upgrades, mDNS works |
 | Linux x86_64 / arm64 without Docker | **Prebuilt binary** + systemd user service | Small, no daemon |
 | macOS (Apple silicon or Intel, macOS 11+) | **Prebuilt binary** + launchd | Docker Desktop can't pass mDNS to the LAN, so TVs wouldn't auto-discover |
-| Windows | Docker Desktop with `ports: ["7420:7420"]`, or the Linux binary inside WSL2 | No native build; provision TVs over ADB with `velvet-brain tv sideload <tv-ip> --brain-url ...` |
+| Windows 10 / 11 x64 | **Prebuilt binary** + Task Scheduler | Native `velvet-brain.exe`, zero admin rights, mDNS & local libraries work |
+| Windows on ARM | Docker Desktop with `ports: ["7420:7420"]` | No prebuilt ARM64 Windows binary yet |
 | 32-bit ARM | Build from source (ask first) | No prebuilt binary |
 
 ### 1a. Prebuilt binary (Linux / macOS)
@@ -153,13 +162,26 @@ docker compose ps                         # wait for "healthy"
 
 The container scaffolds `config/velvet.toml` + `config/secrets.toml` (mode `0600`) on first start.
 
+### 1c. Prebuilt binary (Windows 10 / 11 x64)
+
+```powershell
+irm https://getvelvet.tv/install.ps1 | iex
+```
+
+The script verifies the download's SHA-256 and checks archive entries before unpacking, installs
+`velvet-brain.exe` (and windowless `velvet-brainw.exe`) into `%LOCALAPPDATA%\Velvet\bin`, installs
+bundled provider plugins into `%LOCALAPPDATA%\Velvet\plugins`, and adds the bin folder to the user
+`PATH`. It never asks for administrator rights. If it reports `ffmpeg` is missing, ask first and
+run `winget install Gyan.FFmpeg` (phone and browser playback needs it).
+
 ### Command prefix and data directory for the rest of this playbook
 
 Below, `velvet …` and `<data_dir>` mean:
 
 | Install | `velvet …` | `<data_dir>` (holds `admin.token`, `first-run-setup.url`) |
 | --- | --- | --- |
-| Binary | `velvet-brain … --config ~/.config/velvet/velvet.toml` | `~/.local/share/velvet/data` |
+| Binary (Linux / macOS) | `velvet-brain … --config ~/.config/velvet/velvet.toml` | `~/.local/share/velvet/data` |
+| Binary (Windows) | `velvet-brain …` (defaults to `%APPDATA%\Velvet\velvet.toml`) | `%LOCALAPPDATA%\Velvet\data` |
 | Docker | `docker compose exec velvet velvet …` (run from the compose directory) | `/data` in the container, `./data` on the host |
 
 ---
@@ -187,6 +209,18 @@ On a brand-new install the brain writes a one-time setup link (valid 30 minutes)
 it and deletes the file automatically once setup completes. You don't need it: `velvet setup-url
 --json` (Step 3) always mints a fresh link.
 
+### Binary (Windows)
+
+```powershell
+velvet-brain init --json
+velvet-brain service install --print-only     # show the user the Task Scheduler XML before registering
+velvet-brain service install --json           # Task Scheduler task \Velvet\VelvetBrain, zero admin rights
+velvet-brain service status --json
+```
+
+The task starts `velvet-brainw.exe` (no console window) each time the user signs in and keeps it
+running while the screen is locked. Logs live at `%LOCALAPPDATA%\Velvet\logs\velvet-brain.log`.
+
 ### Docker
 
 Already running from Step 1b. `init` ran automatically; re-run it any time with
@@ -198,7 +232,9 @@ Already running from Step 1b. `init` ran automatically; re-run it any time with
 curl -fsS http://127.0.0.1:7420/health
 ```
 
-If it fails: Linux `journalctl --user -u velvet-brain -n 50`; macOS `tail -n 50 ~/Library/Logs/velvet/brain.log` (or `velvet-brain service status`); Docker `docker compose logs --tail 50 velvet`.
+Windows PowerShell: `curl.exe -fsS http://127.0.0.1:7420/health` (in PowerShell, `curl` is an alias for `Invoke-WebRequest`).
+
+If it fails: Linux `journalctl --user -u velvet-brain -n 50`; macOS `tail -n 50 ~/Library/Logs/velvet/brain.log` (or `velvet-brain service status`); Windows `velvet-brain service status --json` and `%LOCALAPPDATA%\Velvet\logs\velvet-brain.log`; Docker `docker compose logs --tail 50 velvet`.
 
 ---
 
@@ -367,6 +403,14 @@ curl -fsS -X POST http://127.0.0.1:7420/api/v1/devices/<device_id>/profile \
   -H 'content-type: application/json' -d '{"audio_output":"optical_spdif"}'
 ```
 
+On Windows PowerShell:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:7420/api/v1/devices/<device_id>/profile `
+  -Headers @{ 'X-Velvet-Admin-Token' = (Get-Content -Raw "$env:LOCALAPPDATA\Velvet\data\admin.token").Trim() } `
+  -ContentType 'application/json' -Body '{"audio_output":"optical_spdif"}'
+```
+
 ---
 
 ## Step 6 — End-to-end verification
@@ -395,7 +439,8 @@ configured (names and status only), TVs connected, audio profiles, and how to op
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| TV/phone can't reach the brain | Host firewall | `sudo ufw allow 7420/tcp && sudo ufw allow 5353/udp` (or `firewall-cmd --add-port=7420/tcp --add-service=mdns --permanent && firewall-cmd --reload`). macOS: allow `velvet-brain` in System Settings → Network → Firewall |
+| TV/phone can't reach the brain | Host firewall | `sudo ufw allow 7420/tcp && sudo ufw allow 5353/udp` (or `firewall-cmd --add-port=7420/tcp --add-service=mdns --permanent && firewall-cmd --reload`). macOS: allow `velvet-brain` in System Settings → Network → Firewall. Windows: `velvet-brain doctor --json` reports `firewall` and prints the Private-profile `New-NetFirewallRule` commands for TCP 7420 and UDP 5353 (requires administrator PowerShell; ask first) |
+| Windows: `doctor` shows a VPN/WSL/Hyper-V `lan_url` | Multiple network adapters | `velvet-brain config set brain.lan_url http://<pc-lan-ip>:7420 --json`, then `velvet-brain service restart` |
 | TV never auto-discovers, but the URL works | mDNS blocked: guest Wi-Fi, AP/client isolation, mesh or VLAN split, Docker Desktop, or macOS Local Network privacy | Put TV and brain on the same main SSID/VLAN, use host networking (Linux Docker), allow `velvet-brain` under macOS System Settings → Privacy & Security → Local Network, or set the brain URL once on the TV (Step 4) |
 | macOS: Watch Here unavailable when running as a service | `ffmpeg` missing or installed after the service started | `brew install ffmpeg && velvet-brain service restart` (verify with `velvet-brain doctor --json`) |
 | macOS: Local library offline with `permission_denied` / `Operation not permitted` | macOS TCC blocked access to `~/Desktop`, `~/Documents`, `~/Downloads`, or `/Volumes/*` | Grant `velvet-brain` access in System Settings → Privacy & Security → Files & Folders (or Full Disk Access for external drives), then run `velvet-brain service restart` |
@@ -403,17 +448,17 @@ configured (names and status only), TVs connected, audio profiles, and how to op
 | macOS: `service install` fails over SSH with `no_gui_session` | No logged-in GUI session (`gui/<uid>`) | The plist is installed and loads at next GUI login; for headless Macs, enable automatic login (or run `velvet-brain serve` in a session) |
 | Video plays, **no audio** on an optical soundbar | DD+/TrueHD over S/PDIF | Set the device to `optical_spdif` (Step 5) |
 | Remote access away from home | Not exposed beyond the LAN (good) | Install Tailscale on the brain host, `velvet config set brain.tailscale_url http://<host>.<tailnet>.ts.net:7420 --json`, and open `/remote` over the tailnet. With `brain.require_auth` on, each Android/Fire TV enrolls once with the eight-digit code in `<data_dir>/tv-pairing-code` on the Brain host (confirm the fingerprint the TV shows against the Brain startup log); phones pair with the regular pairing code. Rely on Tailscale ACLs and never port-forward 7420 to the internet |
-| `doctor` shows `plugins: []` | `brain.plugins_dir` points at the wrong place | Binary: `~/.local/share/velvet/plugins`. Docker: built in at `/usr/share/velvet/plugins` |
+| `doctor` shows `plugins: []` | `brain.plugins_dir` points at the wrong place | Binary: `~/.local/share/velvet/plugins` (Linux/macOS) or `%LOCALAPPDATA%\Velvet\plugins` (Windows). Docker: built in at `/usr/share/velvet/plugins` |
 | Slot `invalid` after paste | Wrong or revoked key | Fresh `setup-url`; ask the user to re-copy from the provider's account page |
-| `setup-url`, `doctor`, or MCP fails with `401` / `SETUP_TOKEN_REQUIRED` | No admin token: CLI run as a different user or on another machine, `admin.token` not mode `0600`, or the brain restarted since `VELVET_ADMIN_TOKEN` was exported | Run `velvet …` on the brain host as the brain's user (Docker: `docker compose exec`). Remotely, the user re-exports `VELVET_ADMIN_TOKEN` from the new `<data_dir>/admin.token`, or uses a paired `VELVET_BEARER_TOKEN` |
+| `setup-url`, `doctor`, or MCP fails with `401` / `SETUP_TOKEN_REQUIRED` | No admin token: CLI run as a different user or on another machine, `admin.token` not private, or the brain restarted since `VELVET_ADMIN_TOKEN` was exported | Run `velvet …` on the brain host as the brain's user (Docker: `docker compose exec`). Remotely, the user re-exports `VELVET_ADMIN_TOKEN` from the new `<data_dir>/admin.token`, or uses a paired `VELVET_BEARER_TOKEN` |
 | Setup page asks for a token after opening an old link | Link used `?setup_token=…`, which is no longer accepted | Run `velvet setup-url --json` and send the fresh `#setup?token=…` link |
 | `tv sideload … --brain-url` returns `provision_failed` | TV rejected the URL, or the app is too old to have the provisioning receiver | Check the URL is `http(s)://<brain-lan-ip>:7420`, install the latest APK, and retry the `am broadcast` from Step 4 |
 | Slot `unreachable` | Provider outage or DNS/egress blocked | Retry later; check `curl -I https://api.themoviedb.org` from the host |
 | Device code expired | User took longer than `expires_in_secs` | Re-run `velvet auth <provider> --json` |
 | Container exits with code 73 | `./config` or `./data` not writable by the container user | `sudo chown -R $(id -u):$(id -g) config data`, then `VELVET_UID=$(id -u) VELVET_GID=$(id -g) docker compose up -d` |
-| `address already in use` on 7420 | Another brain or app holds the port | `ss -ltnp \| grep 7420` (Linux) / `lsof -i :7420` (macOS); stop the duplicate |
+| `address already in use` on 7420 | Another brain or app holds the port | `ss -ltnp \| grep 7420` (Linux) / `lsof -i :7420` (macOS) / `Get-NetTCPConnection -LocalPort 7420` (Windows); stop the duplicate |
 | APK install fails "signatures do not match" | Earlier build signed with a different key | Uninstall Velvet on the TV first, then install again (watch history lives on the brain, so nothing is lost) |
 
-**Upgrades:** Docker `docker compose pull && docker compose up -d`. Binary: repeat Step 1a, then
-run `velvet-brain service restart` (works on both systemd and launchd).
+**Upgrades:** Docker `docker compose pull && docker compose up -d`. Binary: repeat Step 1a (or Step 1c on Windows), then
+run `velvet-brain service restart` (works on systemd, launchd, and Windows Task Scheduler).
 Config and data are untouched by upgrades. Finish with `velvet doctor --json`.

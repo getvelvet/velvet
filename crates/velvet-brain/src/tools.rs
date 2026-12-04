@@ -37,8 +37,26 @@ fn use_system_fallbacks(path_env: Option<&OsStr>) -> bool {
     match path_env {
         None => true,
         Some(raw) if raw.is_empty() => true,
-        Some(raw) => std::env::split_paths(raw)
-            .any(|dir| dir == Path::new("/usr/bin") || dir == Path::new("/bin")),
+        Some(raw) => {
+            #[cfg(windows)]
+            {
+                let sys_root = std::env::var_os("SystemRoot")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+                let sys32 = sys_root.join("System32");
+                std::env::split_paths(raw).any(|dir| {
+                    dir.to_string_lossy()
+                        .eq_ignore_ascii_case(&sys32.to_string_lossy())
+                        || dir == Path::new("/usr/bin")
+                        || dir == Path::new("/bin")
+                })
+            }
+            #[cfg(not(windows))]
+            {
+                std::env::split_paths(raw)
+                    .any(|dir| dir == Path::new("/usr/bin") || dir == Path::new("/bin"))
+            }
+        }
     }
 }
 
@@ -73,6 +91,34 @@ pub fn find_executable(
     )
 }
 
+fn candidate_in_dir(dir: &Path, name: &OsStr) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let exact = dir.join(name);
+        if is_executable_file(&exact) {
+            return Some(exact);
+        }
+        let has_exe = exact
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+        if !has_exe {
+            let mut with_exe = name.to_os_string();
+            with_exe.push(".exe");
+            let exe_path = dir.join(with_exe);
+            if is_executable_file(&exe_path) {
+                return Some(exe_path);
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        let candidate = dir.join(name);
+        is_executable_file(&candidate).then_some(candidate)
+    }
+}
+
 fn search_dirs(
     name: &OsStr,
     path_env: Option<&OsStr>,
@@ -84,27 +130,24 @@ fn search_dirs(
             if !dir.is_absolute() {
                 continue;
             }
-            let candidate = dir.join(name);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
+            if let Some(found) = candidate_in_dir(&dir, name) {
+                return Some(found);
             }
         }
     }
     if include_fallbacks {
         #[cfg(target_os = "macos")]
         for dir in MACOS_FALLBACK_DIRS {
-            let candidate = Path::new(dir).join(name);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
+            if let Some(found) = candidate_in_dir(Path::new(dir), name) {
+                return Some(found);
             }
         }
         for dir in extra_dirs {
             if !dir.is_absolute() {
                 continue;
             }
-            let candidate = dir.join(name);
-            if is_executable_file(&candidate) {
-                return Some(candidate);
+            if let Some(found) = candidate_in_dir(dir, name) {
+                return Some(found);
             }
         }
     }
@@ -132,12 +175,19 @@ pub fn find_adb() -> Option<PathBuf> {
     {
         extra.push(home.join("Library/Android/sdk/platform-tools"));
     }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        && local.is_absolute()
+    {
+        extra.push(local.join("Android").join("Sdk").join("platform-tools"));
+    }
     find_executable("adb", Some("VELVET_ADB"), &extra)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::fs;
 
     #[cfg(unix)]
@@ -169,9 +219,8 @@ mod tests {
     fn system_fallback_respects_isolated_test_path_vs_launchd_path() {
         assert!(use_system_fallbacks(None));
         assert!(use_system_fallbacks(Some(OsStr::new(""))));
-        assert!(use_system_fallbacks(Some(OsStr::new(
-            "/usr/bin:/bin:/usr/sbin:/sbin"
-        ))));
+        let sys_path = std::env::join_paths(["/usr/bin", "/bin", "/usr/sbin", "/sbin"]).unwrap();
+        assert!(use_system_fallbacks(Some(&sys_path)));
         assert!(!use_system_fallbacks(Some(OsStr::new(
             "/var/folders/test/sandbox"
         ))));

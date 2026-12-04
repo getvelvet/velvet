@@ -1,8 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -13,7 +12,7 @@ use velvet_db::local::{FileRevision, LocalFile, LocalFileUpdate, LocalLibrary, L
 use super::{LocalLibraryConfig, RootIssue, fs_safe, matcher, probe};
 use crate::preflight::{ProbeReport, facts_row};
 
-type DirectoryRevision = (i64, i64, i64, i64, i64, i64);
+type DirectoryRevision = (i64, i64, i64, i64);
 type DirectoryCache = HashMap<PathBuf, (DirectoryRevision, Vec<OsString>)>;
 #[derive(Default)]
 pub struct LibraryCache {
@@ -36,6 +35,7 @@ struct Walk<'a> {
     previous: &'a HashMap<(String, String), LocalFile>,
     fast: LibraryCache,
     scanned: LibraryCache,
+    cache_directories: bool,
     directories: HashSet<(i64, i64)>,
     incomplete: HashSet<PathBuf>,
     case_sensitive: bool,
@@ -50,16 +50,8 @@ struct Siblings {
     videos: Vec<Seen>,
 }
 
-fn directory_revision(meta: &fs::Metadata) -> DirectoryRevision {
-    let (dev, ino) = fs_safe::identity(meta);
-    (
-        dev,
-        ino,
-        meta.mtime(),
-        meta.mtime_nsec(),
-        meta.ctime(),
-        meta.ctime_nsec(),
-    )
+fn directory_revision(dir: &File) -> io::Result<DirectoryRevision> {
+    Ok(fs_safe::stat(dir)?.dir_revision())
 }
 
 fn skip_dir(name: &str) -> bool {
@@ -110,7 +102,7 @@ fn ignored_video(path: &Path, rev: FileRevision) -> bool {
 
 fn make_sidecar(path: &Path, rev: FileRevision, format: String, flags: &str) -> LocalSidecar {
     let mut sidecar = LocalSidecar {
-        rel_path: path.to_str().unwrap_or_default().into(),
+        rel_path: fs_safe::db_rel_path(path).unwrap_or_default(),
         format,
         lang: None,
         forced: false,
@@ -135,16 +127,18 @@ fn make_sidecar(path: &Path, rev: FileRevision, format: String, flags: &str) -> 
 
 impl Walk<'_> {
     fn visit(&mut self, dir: &File, relative: &Path, depth: usize) -> io::Result<()> {
-        let before = directory_revision(&dir.metadata()?);
+        let before = directory_revision(dir)?;
         if depth > 128 || !self.directories.insert((before.0, before.1)) {
             return Err(io::Error::other(
                 "library contains a cyclic or too-deep directory",
             ));
         }
-        let names = match (!self.network_fs)
-            .then(|| self.fast.directories.remove(relative))
-            .flatten()
-        {
+        let cached = if self.cache_directories && !self.network_fs {
+            self.fast.directories.remove(relative)
+        } else {
+            None
+        };
+        let names = match cached {
             Some((stamp, names)) if stamp == before => names,
             _ => {
                 let mut names = Vec::new();
@@ -218,12 +212,12 @@ impl Walk<'_> {
                 .sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
         }
         self.seen.extend(videos);
-        if directory_revision(&dir.metadata()?) != before {
+        if directory_revision(dir)? != before {
             self.skip(
                 relative,
                 &io::Error::other("directory changed during library scan"),
             );
-        } else if complete {
+        } else if complete && self.cache_directories {
             self.scanned
                 .directories
                 .insert(relative.to_path_buf(), (before, names));
@@ -250,15 +244,15 @@ impl Walk<'_> {
             Err(error) if error.kind() == ErrorKind::Unsupported => return Ok(()),
             Err(error) => return Err(error),
         };
-        let meta = pin.metadata()?;
-        if meta.is_dir() && !skip_dir(name_str) {
+        let st = fs_safe::stat(&pin)?;
+        if st.kind == fs_safe::EntryKind::Dir && !skip_dir(name_str) {
             let child = fs_safe::open_dir(dir, name)?;
-            if fs_safe::identity(&child.metadata()?) != fs_safe::identity(&meta) {
+            if fs_safe::stat(&child)?.identity() != st.identity() {
                 return Err(io::Error::other("directory changed during library scan"));
             }
             self.visit(&child, path, depth + 1)?;
-        } else if meta.is_file() {
-            let rev = fs_safe::revision(&meta);
+        } else if st.kind == fs_safe::EntryKind::File {
+            let rev = st.revision();
             let ext = suffix(path);
             if subtitle_format(&ext) {
                 if (1..=fs_safe::MAX_SIDECAR).contains(&rev.size_bytes) {
@@ -294,7 +288,9 @@ impl Walk<'_> {
         path: &Path,
         rev: FileRevision,
     ) -> io::Result<Option<Seen>> {
-        let rel = path.to_str().expect("walk requires UTF-8").to_owned();
+        let Some(rel) = fs_safe::db_rel_path(path) else {
+            return Ok(None);
+        };
         let old = self
             .previous
             .get(&(self.library_id.to_owned(), rel.clone()))
@@ -308,7 +304,7 @@ impl Walk<'_> {
             }
             let file = fs_safe::read_regular(pin)?;
             let report = probe::probe(&file, rev.size_bytes as u64)?;
-            if fs_safe::revision(&file.metadata()?) != rev {
+            if fs_safe::stat(&file)?.revision() != rev {
                 return Err(io::Error::other("file changed during library scan"));
             }
             let Some(report) = report else {
@@ -365,10 +361,16 @@ struct RootScan {
 }
 
 pub(crate) fn classify_root_error(cfg: &LocalLibraryConfig, error: &io::Error) -> RootIssue {
-    let raw = error.raw_os_error();
-    let is_eperm = raw == Some(libc::EPERM);
-    let is_eacces = raw == Some(libc::EACCES) || error.kind() == ErrorKind::PermissionDenied;
-    if is_eperm || is_eacces {
+    #[cfg(unix)]
+    let permission_denied = {
+        let raw = error.raw_os_error();
+        raw == Some(libc::EPERM)
+            || raw == Some(libc::EACCES)
+            || error.kind() == ErrorKind::PermissionDenied
+    };
+    #[cfg(not(unix))]
+    let permission_denied = error.kind() == ErrorKind::PermissionDenied;
+    if permission_denied {
         #[cfg(target_os = "macos")]
         let hint = Some(
             "Grant velvet-brain access in System Settings → Privacy & Security → Files & Folders (or Full Disk Access for external drives), then restart the service."
@@ -425,24 +427,25 @@ fn inspect_root(
     roots: &HashSet<(i64, i64)>,
     populated: bool,
 ) -> io::Result<RootStamp> {
-    let (root, marker) = fs_safe::open_root(cfg)?;
-    let stamp = fs_safe::identity(&root.metadata()?);
+    let saved_marker = library
+        .sentinel_stamp
+        .as_deref()
+        .filter(|saved| saved.rsplit_once(':').map(|(name, _)| name) == cfg.sentinel.as_deref());
+    let (root, marker) = fs_safe::open_root(cfg, library.root, saved_marker)?;
+    let stamp = fs_safe::stat(&root)?.identity();
     if roots.contains(&stamp) {
         return Err(io::Error::other("duplicate local library root inode"));
     }
     walk.case_sensitive = fs_safe::is_case_sensitive(&root);
     walk.network_fs = fs_safe::is_network_fs(&root);
     let stable_inodes = fs_safe::stable_inodes(&root);
-    let saved_marker = library
-        .sentinel_stamp
-        .as_deref()
-        .filter(|saved| saved.rsplit_once(':').map(|(name, _)| name) == cfg.sentinel.as_deref());
     let empty_to_content = saved_marker.is_some_and(|s| s.ends_with(':'))
         && marker.as_deref().is_some_and(|m| !m.ends_with(':'))
         && library.root.is_none_or(|old| old == stamp);
     if saved_marker.is_some() && marker.as_deref() != saved_marker && !empty_to_content {
         return Err(io::Error::other("library sentinel changed"));
     }
+    walk.cache_directories = !walk.network_fs && fs_safe::dir_cache_reliable(&root);
 
     walk.visit(&root, Path::new(""), 0)?;
     if !walk.video_entries && walk.incomplete.is_empty() && (populated || cfg.removable) {
@@ -501,6 +504,7 @@ fn scan_root(
         previous,
         fast,
         scanned: LibraryCache::default(),
+        cache_directories: true,
         directories: HashSet::new(),
         incomplete: HashSet::new(),
         case_sensitive: true,
@@ -843,6 +847,8 @@ fn same_hash(old: &LocalFile, seen: &Seen) -> bool {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
+    use std::fs;
+
     use super::*;
     use crate::local::tests::{config, state};
     use crate::preflight::mp4;
@@ -861,7 +867,8 @@ mod tests {
 
         // Model readdir returning the filename just before the file disappeared.
         let mut cached = brain.local.scan.lock().await;
-        let stamp = directory_revision(&fs::metadata(&cfg.path).unwrap());
+        let root_file = File::open(&cfg.path).unwrap();
+        let stamp = directory_revision(&root_file).unwrap();
         cached.get_mut(&cfg.id).unwrap().directories.insert(
             PathBuf::new(),
             (stamp, vec!["Vanished.mp4".into(), "Sibling.mp4".into()]),

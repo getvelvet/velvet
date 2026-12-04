@@ -113,7 +113,9 @@ test("GET /install.sh serves a shell script with the documented headers", async 
   assert.ok(!script.includes("sudo "));
 });
 
-test("the served /install.sh passes bash -n", async () => {
+const unixOnly = process.platform === "win32" ? "POSIX shell installer tests run on Unix" : false;
+
+test("the served /install.sh passes bash -n", { skip: unixOnly }, async () => {
   const script = await (await createApp().request("/install.sh")).text();
   const result = spawnSync("bash", ["-n"], { input: script, encoding: "utf8" });
   assert.equal(result.status, 0, result.stderr);
@@ -160,7 +162,7 @@ async function runInstaller(fx: ReturnType<typeof fixture>) {
   });
 }
 
-test("install.sh installs the brain, symlink, and plugins when the checksum matches", async () => {
+test("install.sh installs the brain, symlink, and plugins when the checksum matches", { skip: unixOnly }, async () => {
   const fx = fixture();
   try {
     const result = await runInstaller(fx);
@@ -181,7 +183,7 @@ test("install.sh installs the brain, symlink, and plugins when the checksum matc
   }
 });
 
-test("install.sh refuses to unpack on a checksum mismatch or a missing checksum entry", async () => {
+test("install.sh refuses to unpack on a checksum mismatch or a missing checksum entry", { skip: unixOnly }, async () => {
   for (const tamper of ["mismatch", "missing", "altered-tarball"] as const) {
     const fx = fixture();
     try {
@@ -200,7 +202,7 @@ test("install.sh refuses to unpack on a checksum mismatch or a missing checksum 
   }
 });
 
-test("install.sh stops on a platform without a prebuilt binary", async () => {
+test("install.sh stops on a platform without a prebuilt binary", { skip: unixOnly }, async () => {
   const fx = fixture("FreeBSD amd64");
   try {
     const result = await runInstaller(fx);
@@ -208,6 +210,204 @@ test("install.sh stops on a platform without a prebuilt binary", async () => {
     assert.match(result.stderr, /no prebuilt binary for FreeBSD amd64/);
   } finally {
     rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+// ---- Windows PowerShell installer (/install.ps1) ---------------------------------------------
+
+test("GET /install.ps1 serves a PowerShell script with the documented headers and security invariants", async () => {
+  const app = createApp();
+  const response = await app.request("/install.ps1");
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("Content-Type"), "text/plain; charset=utf-8");
+  assert.equal(response.headers.get("Cache-Control"), "public, max-age=300");
+  assert.equal(response.headers.get("X-Content-Type-Options"), "nosniff");
+  const script = await response.text();
+  assert.ok(script.startsWith("# Velvet brain installer for Windows.\n"));
+  assert.match(script, /^[\x0A\x20-\x7E]*$/, "ASCII only so Windows PowerShell 5.1 cannot mis-decode it");
+  assert.ok(script.includes("https://github.com/0xBreadguy/velvet/releases/latest/download"));
+  assert.ok(script.includes("x86_64-pc-windows-msvc"));
+  assert.ok(script.includes("Invoke-WebRequest -Uri $source -OutFile $dest -UseBasicParsing"));
+  assert.ok(script.includes("Tls12"));
+  assert.ok(script.indexOf("Get-FileHash") < script.indexOf("ZipFile]::OpenRead"), "SHA-256 verified before reading zip");
+  assert.ok(script.indexOf("ZipFile]::OpenRead") < script.indexOf("Expand-Archive"), "Zip Slip preflight runs before Expand-Archive");
+  assert.ok(
+    script.indexOf("Expand-Archive") < script.indexOf("New-Item -ItemType Directory -Force"),
+    "no install directory is created before verification",
+  );
+  for (const step of ["velvet-brain init", "velvet-brain service install", "velvet-brain doctor", "velvet-brain setup-url"]) {
+    assert.ok(script.includes(step), `missing next step: ${step}`);
+  }
+  assert.ok(script.includes("winget install Gyan.FFmpeg"));
+  for (const banned of ["RunAs", "setx", "SKIP_VERIFY", "Set-ExecutionPolicy"]) {
+    assert.ok(!script.includes(banned), `script must not contain ${banned}`);
+  }
+  assert.ok(!/^\s*exit\b/m.test(script), "exit would close the terminal under irm ... | iex");
+  assert.equal((await app.request("/install.ps1", { method: "HEAD" })).status, 200);
+  assert.equal((await app.request("/install.ps1", { method: "POST" })).status, 405);
+});
+
+const psCandidates = process.env.VELVET_PS_ENGINE ? [process.env.VELVET_PS_ENGINE] : ["pwsh", "powershell"];
+const psEngine = psCandidates.find((bin) => spawnSync(bin, ["-NoProfile", "-Command", "exit 0"]).status === 0);
+const psSkip = psEngine ? false : "no PowerShell engine (pwsh/powershell) available on this host";
+
+test("the served /install.ps1 parses with zero PowerShell syntax errors", { skip: psSkip }, async () => {
+  const root = mkdtempSync(join(tmpdir(), "velvet-ps1-parse-"));
+  try {
+    const scriptPath = join(root, "install.ps1");
+    writeFileSync(scriptPath, await (await createApp().request("/install.ps1")).text(), "utf8");
+    const cmd = [
+      "$errs = $null",
+      "[void][System.Management.Automation.Language.Parser]::ParseFile($env:VELVET_SCRIPT, [ref]$null, [ref]$errs)",
+      "if ($errs.Count -gt 0) { $errs | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }",
+    ].join("; ");
+    const result = spawnSync(psEngine!, ["-NoProfile", "-NonInteractive", "-Command", cmd], {
+      encoding: "utf8",
+      env: { ...process.env, VELVET_SCRIPT: scriptPath },
+    });
+    assert.equal(result.status, 0, result.stderr);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function psFixture(engine: string) {
+  const root = mkdtempSync(join(tmpdir(), "velvet-ps1-fx-"));
+  const release = join(root, "release");
+  const localAppData = join(root, "local");
+  const appData = join(root, "roaming");
+  const tmp = join(root, "tmp");
+  const pkgName = "velvet-brain-x86_64-pc-windows-msvc";
+  const stage = join(release, pkgName);
+  mkdirSync(join(stage, "plugins"), { recursive: true });
+  mkdirSync(localAppData, { recursive: true });
+  mkdirSync(appData, { recursive: true });
+  mkdirSync(tmp, { recursive: true });
+  writeFileSync(join(stage, "velvet-brain.exe"), "fake-pe-brain");
+  writeFileSync(join(stage, "velvet-brainw.exe"), "fake-pe-brainw");
+  writeFileSync(join(stage, "plugins", "tmdb.component.wasm"), "wasm");
+  writeFileSync(join(stage, "velvet.example.toml"), "[brain]\n");
+  const zipPath = join(release, `${pkgName}.zip`);
+  const zipRes = spawnSync(
+    engine,
+    ["-NoProfile", "-NonInteractive", "-Command", "Compress-Archive -Path $env:SRC -DestinationPath $env:DST -Force"],
+    { encoding: "utf8", env: { ...process.env, SRC: stage, DST: zipPath } },
+  );
+  assert.equal(zipRes.status, 0, zipRes.stderr);
+  rmSync(stage, { recursive: true, force: true });
+  const writeSums = (hash: string) =>
+    writeFileSync(join(release, "SHA256SUMS.txt"), `${"0".repeat(64)}  velvet-tv.apk\n${hash}  ${pkgName}.zip\n`);
+  writeSums(sha256(zipPath));
+  return { root, release, localAppData, appData, tmp, zipPath, writeSums, pkgName };
+}
+
+test("install.ps1 installs verified Windows binaries and refuses tampered downloads", { skip: psSkip }, async () => {
+  const engine = psEngine!;
+  const script = await (await createApp().request("/install.ps1")).text();
+
+  // Save/restore HKCU\Environment\Path (existence, raw value, and RegistryValueKind) on Windows.
+  const readUserPath = (): { exists: boolean; value: string; kind: string } | null => {
+    if (process.platform !== "win32") return null;
+    const res = spawnSync(
+      engine,
+      [
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "$k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment',$false); try { $v=$k.GetValue('Path',$null,[Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); if ($null -eq $v) { '{\"exists\":false,\"value\":\"\",\"kind\":\"ExpandString\"}' } else { @{exists=$true;value=[string]$v;kind=$k.GetValueKind('Path').ToString()} | ConvertTo-Json -Compress } } finally { $k.Close() }",
+      ],
+      { encoding: "utf8" },
+    );
+    return res.status === 0 ? (JSON.parse(res.stdout.trim()) as { exists: boolean; value: string; kind: string }) : null;
+  };
+  const savedUserPath = readUserPath();
+
+  const runPs = (fx: ReturnType<typeof psFixture>, arch = "AMD64") => {
+    const scriptPath = join(fx.root, "install.ps1");
+    writeFileSync(scriptPath, script, "utf8");
+    const overrides: Record<string, string | undefined> = {
+      OS: "Windows_NT",
+      PROCESSOR_ARCHITECTURE: arch,
+      PROCESSOR_ARCHITEW6432: undefined,
+      LOCALAPPDATA: fx.localAppData,
+      APPDATA: fx.appData,
+      TEMP: fx.tmp,
+      TMP: fx.tmp,
+      TMPDIR: fx.tmp,
+      VELVET_RELEASE_BASE: pathToFileURL(fx.release).href,
+    };
+    const overrideKeys = new Set(Object.keys(overrides).map((k) => k.toUpperCase()));
+    const env: Record<string, string> = {};
+    for (const [k, v] of Object.entries(process.env)) {
+      if (v !== undefined && !overrideKeys.has(k.toUpperCase())) env[k] = v;
+    }
+    for (const [k, v] of Object.entries(overrides)) {
+      if (v !== undefined) env[k] = v;
+    }
+    return spawnSync(engine, ["-NoProfile", "-NonInteractive", "-File", scriptPath], {
+      encoding: "utf8",
+      env,
+    });
+  };
+
+  try {
+    // 1. Happy path
+    const okFx = psFixture(engine);
+    try {
+      const res = runPs(okFx);
+      assert.equal(res.status, 0, res.stderr + res.stdout);
+      assert.ok(existsSync(join(okFx.localAppData, "Velvet", "bin", "velvet-brain.exe")));
+      assert.ok(existsSync(join(okFx.localAppData, "Velvet", "bin", "velvet-brainw.exe")));
+      assert.ok(existsSync(join(okFx.localAppData, "Velvet", "bin", "velvet.exe")));
+      assert.ok(existsSync(join(okFx.localAppData, "Velvet", "plugins", "tmdb.component.wasm")));
+      assert.ok(existsSync(join(okFx.localAppData, "Velvet", "velvet.example.toml")));
+      assert.match(res.stdout, /checksum verified/);
+      assert.deepEqual(readdirSync(okFx.tmp), [], "temp download directory removed on exit");
+    } finally {
+      rmSync(okFx.root, { recursive: true, force: true });
+    }
+
+    // 2. Tamper cases: mismatch, missing entry, altered zip
+    for (const tamper of ["mismatch", "missing", "altered-zip"] as const) {
+      const badFx = psFixture(engine);
+      try {
+        if (tamper === "mismatch") badFx.writeSums("f".repeat(64));
+        if (tamper === "missing") writeFileSync(join(badFx.release, "SHA256SUMS.txt"), `${"0".repeat(64)}  velvet-tv.apk\n`);
+        if (tamper === "altered-zip") writeFileSync(badFx.zipPath, Buffer.concat([readFileSync(badFx.zipPath), Buffer.from("x")]));
+        const res = runPs(badFx);
+        assert.notEqual(res.status, 0, `${tamper} must fail`);
+        assert.match(res.stderr + res.stdout, /Nothing was installed/);
+        assert.ok(!existsSync(join(badFx.localAppData, "Velvet")), `${tamper}: nothing may be installed`);
+        assert.deepEqual(readdirSync(badFx.tmp), [], `${tamper}: temp dir cleaned up`);
+      } finally {
+        rmSync(badFx.root, { recursive: true, force: true });
+      }
+    }
+
+    // 3. Unsupported architecture (ARM64)
+    const armFx = psFixture(engine);
+    try {
+      const res = runPs(armFx, "ARM64");
+      assert.notEqual(res.status, 0);
+      assert.match(res.stderr + res.stdout, /no prebuilt binary for Windows ARM64/);
+    } finally {
+      rmSync(armFx.root, { recursive: true, force: true });
+    }
+  } finally {
+    if (process.platform === "win32" && savedUserPath !== null) {
+      spawnSync(
+        engine,
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          savedUserPath.exists
+            ? "$k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment',$true); try { $k.SetValue('Path',$env:VELVET_RESTORE_PATH,[Enum]::Parse([Microsoft.Win32.RegistryValueKind],$env:VELVET_RESTORE_KIND)) } finally { $k.Close() }"
+            : "$k=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment',$true); try { $k.DeleteValue('Path',$false) } finally { $k.Close() }",
+        ],
+        { env: { ...process.env, VELVET_RESTORE_PATH: savedUserPath.value, VELVET_RESTORE_KIND: savedUserPath.kind } },
+      );
+    }
   }
 });
 

@@ -1,8 +1,8 @@
 use std::fs::File;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::time::Instant;
 
+use super::fs_safe;
 use crate::preflight::{
     HEAD_WINDOW, MAX_NEED, ProbeReport, mkv,
     model::{Container, ContainerFacts, CuesState, SparseBytes, Step},
@@ -10,9 +10,7 @@ use crate::preflight::{
 };
 
 pub fn read_at(file: &File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
-    let mut bytes = vec![0; len];
-    file.read_exact_at(&mut bytes, offset)?;
-    Ok(bytes)
+    fs_safe::read_exact_at(file, offset, len)
 }
 
 pub fn probe(file: &File, size: u64) -> io::Result<Option<ProbeReport>> {

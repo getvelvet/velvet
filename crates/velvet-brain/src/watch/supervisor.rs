@@ -13,10 +13,11 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::preflight::model::Container;
+use crate::process;
 
 use super::lanes::{AudioPlan, PlaylistKind, VideoCopy};
 
@@ -37,7 +38,7 @@ pub async fn probe_ffmpeg() -> Option<FfmpegInfo> {
     let path = crate::tools::find_ffmpeg()?;
     let output = tokio::time::timeout(
         Duration::from_secs(3),
-        Command::new(&path)
+        process::tokio_command(&path)
             .arg("-hide_banner")
             .arg("-version")
             .stdin(Stdio::null())
@@ -200,11 +201,9 @@ impl Supervised {
     /// Pause a child running far ahead of the viewer (`SIGSTOP` on Unix) so scratch disk
     /// stays bounded without discarding the generation.
     pub fn pause(&mut self) {
-        if self.paused {
-            return;
-        }
         #[cfg(unix)]
-        if let Some(pid) = self.child.id()
+        if !self.paused
+            && let Some(pid) = self.child.id()
             && let Ok(pid) = i32::try_from(pid)
         {
             // SAFETY: plain `kill(2)` on our own unreaped child pid.
@@ -272,7 +271,7 @@ pub async fn spawn(
         .await
         .map_err(|_| SpawnError { busy: true })?
         .map_err(|_| SpawnError { busy: false })?;
-    let child = Command::new(&info.path)
+    let child = process::tokio_command(&info.path)
         .args(argv)
         .current_dir(cwd)
         .stdin(Stdio::null())

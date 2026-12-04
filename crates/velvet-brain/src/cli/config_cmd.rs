@@ -145,8 +145,8 @@ pub(super) fn get(cli: &CliOptions, key: Option<Key>) -> Result<Output> {
 
 pub(super) fn set(cli: &CliOptions, key: Key, value: toml_edit::Value) -> Result<Output> {
     let path = config_path(cli);
-    let _lock = config::lock_for_update(path)?;
-    let mut document = match fs::read_to_string(path) {
+    let _lock = config::lock_for_update(&path)?;
+    let mut document = match fs::read_to_string(&path) {
         Ok(text) => text
             .parse::<toml_edit::DocumentMut>()
             .map_err(|_| anyhow!("invalid velvet.toml. Fix its TOML syntax before editing"))?,
@@ -154,7 +154,7 @@ pub(super) fn set(cli: &CliOptions, key: Key, value: toml_edit::Value) -> Result
         Err(err) => return Err(err).context("could not read velvet.toml"),
     };
     config::set_config_value(&mut document, key.section, key.name, value.clone())?;
-    config::write_brain_config_atomic(path, &document)?;
+    config::write_brain_config_atomic(&path, &document)?;
     let value = match value {
         toml_edit::Value::Boolean(value) => json!(value.value()),
         toml_edit::Value::Integer(value) => json!(value.value()),

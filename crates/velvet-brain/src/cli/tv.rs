@@ -9,7 +9,6 @@ use anyhow::{Context, Result, bail};
 use mdns_sd::{ServiceDaemon, ServiceEvent};
 use serde::Serialize;
 use serde_json::json;
-use tokio::process::Command;
 use url::Url;
 
 use super::Output;
@@ -352,7 +351,7 @@ fn contains(output: &std::process::Output, needle: &str) -> bool {
 async fn adb(args: &[&str], seconds: u64) -> std::io::Result<std::process::Output> {
     let bin = crate::tools::find_adb()
         .ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, "adb not found"))?;
-    let mut cmd = Command::new(bin);
+    let mut cmd = crate::process::tokio_command(bin);
     cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
     tokio::time::timeout(Duration::from_secs(seconds), cmd.output())
         .await

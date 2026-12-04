@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
@@ -29,17 +29,8 @@ impl BrainIdentity {
                 let key = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng)
                     .map_err(|_| anyhow!("could not generate brain identity key"))?;
                 // Publish a complete, private key atomically. A concurrent starter may win.
-                let mut tmp = tempfile::NamedTempFile::new_in(data_dir)?;
-                tmp.write_all(key.as_ref())?;
-                tmp.as_file().sync_all()?;
-                match tmp.persist_noclobber(&path) {
-                    Ok(_) => {
-                        #[cfg(unix)]
-                        File::open(data_dir)?.sync_all()?;
-                    }
-                    Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(err) => return Err(err.error).context("could not persist brain identity"),
-                }
+                let _ = crate::config::write_atomic(&path, key.as_ref(), true)
+                    .context("could not persist brain identity")?;
             }
             Err(err) => return Err(err).context("could not open brain identity"),
         }
@@ -76,14 +67,9 @@ impl BrainIdentity {
 pub(crate) fn load_tv_pair_code(data_dir: &Path) -> Result<String> {
     let path = data_dir.join("tv-pairing-code");
     if !path.try_exists()? {
-        let mut tmp = tempfile::NamedTempFile::new_in(data_dir)?;
-        writeln!(tmp, "{}", crate::generate_tv_pair_code())?;
-        tmp.as_file().sync_all()?;
-        match tmp.persist_noclobber(&path) {
-            Ok(_) => {}
-            Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err.error).context("could not persist TV pairing code"),
-        }
+        let code = format!("{}\n", crate::generate_tv_pair_code());
+        let _ = crate::config::write_atomic(&path, code.as_bytes(), true)
+            .context("could not persist TV pairing code")?;
     }
     let file = File::open(&path).context("could not open TV pairing code")?;
     check_private(&file)?;
@@ -98,24 +84,16 @@ pub(crate) fn load_tv_pair_code(data_dir: &Path) -> Result<String> {
 }
 
 pub(crate) fn replace_tv_pair_code(data_dir: &Path, code: &str) -> Result<()> {
-    let mut tmp = tempfile::NamedTempFile::new_in(data_dir)?;
-    writeln!(tmp, "{code}")?;
-    tmp.as_file().sync_all()?;
-    tmp.persist(data_dir.join("tv-pairing-code"))?;
-    #[cfg(unix)]
-    File::open(data_dir)?.sync_all()?;
+    let body = format!("{code}\n");
+    crate::config::write_atomic(&data_dir.join("tv-pairing-code"), body.as_bytes(), false)?;
     Ok(())
 }
 
 fn check_private(file: &File) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        anyhow::ensure!(
-            file.metadata()?.permissions().mode() & 0o777 == 0o600,
-            "brain identity and TV pairing files must have mode 0600"
-        );
-    }
+    anyhow::ensure!(
+        crate::fs_acl::is_private_handle(file)?,
+        "brain identity and TV pairing files must have private permissions"
+    );
     Ok(())
 }
 

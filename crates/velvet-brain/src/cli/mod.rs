@@ -111,8 +111,8 @@ struct Spec {
 const SPECS: &[Spec] = &[
     Spec {
         name: "serve",
-        usage: "serve [--bind ADDR] [--data-dir PATH] [--plugins-dir PATH] [--no-web-remote]",
-        options: &["--bind", "--data-dir", "--plugins-dir"],
+        usage: "serve [--bind ADDR] [--data-dir PATH] [--plugins-dir PATH] [--log-file PATH] [--no-web-remote]",
+        options: &["--bind", "--data-dir", "--plugins-dir", "--log-file"],
         flags: &["--no-web-remote"],
     },
     Spec {
@@ -159,9 +159,9 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "service",
-        usage: "service install [--systemd|--launchd] [--print-only]\n       velvet-brain service status|restart|uninstall [--systemd|--launchd]",
+        usage: "service install [--systemd|--launchd|--schtasks] [--print-only]\n       velvet-brain service status|restart|uninstall [--systemd|--launchd|--schtasks]",
         options: &[],
-        flags: &["--systemd", "--launchd", "--print-only"],
+        flags: &["--systemd", "--launchd", "--schtasks", "--print-only"],
     },
     Spec {
         name: "tv",
@@ -278,6 +278,7 @@ impl Invocation {
                     bind_addr: options.remove("--bind"),
                     data_dir: options.remove("--data-dir").map(PathBuf::from),
                     plugins_dir: options.remove("--plugins-dir").map(PathBuf::from),
+                    log_file: options.remove("--log-file").map(PathBuf::from),
                     no_web_remote: options.contains_key("--no-web-remote"),
                 }),
                 ("init", []) => Command::Init,
@@ -345,15 +346,18 @@ impl Invocation {
                 }
                 ("setup-url", []) => Command::SetupUrl(take_url(&mut options, "--brain")?),
                 ("service", [sub @ ("install" | "status" | "restart" | "uninstall")]) => {
-                    let kind = match (
-                        options.contains_key("--systemd"),
-                        options.contains_key("--launchd"),
-                    ) {
-                        (true, true) => bail!("choose only one of --systemd or --launchd"),
-                        (true, false) => Some(service::Kind::Systemd),
-                        (false, true) => Some(service::Kind::Launchd),
-                        _ => None,
-                    };
+                    let chosen: Vec<service::Kind> = [
+                        ("--systemd", service::Kind::Systemd),
+                        ("--launchd", service::Kind::Launchd),
+                        ("--schtasks", service::Kind::Schtasks),
+                    ]
+                    .into_iter()
+                    .filter(|(flag, _)| options.contains_key(flag))
+                    .map(|(_, kind)| kind)
+                    .collect();
+                    if chosen.len() > 1 {
+                        bail!("choose only one of --systemd, --launchd, or --schtasks");
+                    }
                     let print_only = options.contains_key("--print-only");
                     if print_only && *sub != "install" {
                         bail!("--print-only is only valid with `service install`");
@@ -365,7 +369,10 @@ impl Invocation {
                         "uninstall" => service::ServiceAction::Uninstall,
                         _ => unreachable!(),
                     };
-                    Command::Service { action, kind }
+                    Command::Service {
+                        action,
+                        kind: chosen.first().copied(),
+                    }
                 }
                 ("tv", ["discover"]) if options.is_empty() => Command::TvDiscover,
                 ("tv", ["sideload", host]) => Command::TvSideload {
@@ -577,10 +584,10 @@ pub fn print_error(json: bool, usage: bool, error: &anyhow::Error) {
     }
 }
 
-fn config_path(cli: &CliOptions) -> &Path {
+fn config_path(cli: &CliOptions) -> PathBuf {
     cli.config_path
-        .as_deref()
-        .unwrap_or_else(|| Path::new("velvet.toml"))
+        .clone()
+        .unwrap_or_else(crate::config::default_config_path)
 }
 
 fn absolute(path: &Path) -> Result<PathBuf> {
@@ -672,12 +679,8 @@ fn local_admin_token(base: &Url, config: Option<&BrainConfig>) -> Option<String>
     if !meta.is_file() || meta.len() != 64 {
         return None;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if meta.permissions().mode() & 0o7777 != 0o600 {
-            return None;
-        }
+    if !crate::fs_acl::is_private_handle(&file).ok()? {
+        return None;
     }
     let mut token = String::new();
     file.take(65).read_to_string(&mut token).ok()?;
@@ -814,6 +817,13 @@ mod tests {
             Command::Service {
                 action: service::ServiceAction::Install { print_only: false },
                 kind: None,
+            }
+        ));
+        assert!(matches!(
+            parse_command(&["service", "status", "--schtasks"]),
+            Command::Service {
+                action: service::ServiceAction::Status,
+                kind: Some(service::Kind::Schtasks),
             }
         ));
         assert!(matches!(

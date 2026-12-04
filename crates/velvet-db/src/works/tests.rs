@@ -3727,7 +3727,7 @@ async fn search_snapshot_tracks_commits_across_handles_and_ignores_rollbacks() {
         );
     }
     let before = b.search_works("dune", None, 8).await.unwrap();
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     assert!(b.cache.search.has_wal_snapshot());
     {
         let conn = a.lock_conn().await.unwrap();

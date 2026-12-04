@@ -5,13 +5,15 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use serde_json::json;
-use tokio::process::Command;
 
 use super::{Output, absolute, config_path};
 use crate::config::{self, CliOptions};
+use crate::process;
 
 const UNIT: &str = "velvet-brain.service";
 const LABEL: &str = "dev.bread.velvet.brain";
+pub(crate) const SCHTASKS_NAME: &str = r"\Velvet\VelvetBrain";
+const SCHED_S_TASK_RUNNING: i64 = 0x41301; // 267009
 const LAUNCHD_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -19,6 +21,7 @@ const LAUNCHD_PATH: &str = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/
 pub enum Kind {
     Systemd,
     Launchd,
+    Schtasks,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +38,10 @@ pub(super) struct ServiceStatus {
     pub installed: bool,
     pub running: bool,
     pub pid: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_result: Option<i64>,
     pub path: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_path: Option<PathBuf>,
@@ -43,11 +50,12 @@ pub(super) struct ServiceStatus {
 }
 
 impl Kind {
-    fn detect() -> Result<Self> {
+    pub(crate) fn detect() -> Result<Self> {
         match std::env::consts::OS {
             "linux" => Ok(Self::Systemd),
             "macos" => Ok(Self::Launchd),
-            _ => bail!("choose --systemd or --launchd for this platform"),
+            "windows" => Ok(Self::Schtasks),
+            _ => bail!("choose --systemd, --launchd, or --schtasks for this platform"),
         }
     }
 
@@ -59,19 +67,22 @@ impl Kind {
     }
 
     fn path(self) -> Result<PathBuf> {
-        let home = Self::home_dir()?;
-        Ok(match self {
+        match self {
             Self::Systemd => {
+                let home = Self::home_dir()?;
                 let root = std::env::var_os("XDG_CONFIG_HOME")
                     .map(PathBuf::from)
                     .filter(|path| path.is_absolute())
                     .unwrap_or_else(|| home.join(".config"));
-                root.join("systemd/user").join(UNIT)
+                Ok(root.join("systemd/user").join(UNIT))
             }
-            Self::Launchd => home
+            Self::Launchd => Ok(Self::home_dir()?
                 .join("Library/LaunchAgents")
-                .join(format!("{LABEL}.plist")),
-        })
+                .join(format!("{LABEL}.plist"))),
+            Self::Schtasks => Ok(schtasks_local_root()?
+                .join("service")
+                .join("VelvetBrain.xml")),
+        }
     }
 
     fn log_path(self) -> Result<Option<PathBuf>> {
@@ -80,8 +91,70 @@ impl Kind {
             Self::Launchd => Ok(Some(
                 Self::home_dir()?.join("Library/Logs/velvet/brain.log"),
             )),
+            Self::Schtasks => Ok(Some(
+                schtasks_local_root()?
+                    .join("logs")
+                    .join("velvet-brain.log"),
+            )),
         }
     }
+}
+
+fn schtasks_local_root() -> Result<PathBuf> {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Ok(local.join("Velvet"));
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Ok(profile.join("AppData").join("Local").join("Velvet"));
+    }
+    // Allow `--schtasks --print-only` rendering on Unix hosts in tests/CI.
+    #[cfg(not(windows))]
+    if let Some(home) = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    {
+        return Ok(home.join("AppData").join("Local").join("Velvet"));
+    }
+    bail!("LOCALAPPDATA or USERPROFILE must be an absolute path")
+}
+
+fn schtasks_user(print_only: bool) -> Result<String> {
+    #[cfg(windows)]
+    if !print_only
+        && let Ok(sid) = crate::fs_acl::current_user_sid()
+    {
+        return Ok(sid);
+    }
+    let user = std::env::var("USERNAME")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let domain = std::env::var("USERDOMAIN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    match (domain, user) {
+        (Some(d), Some(u)) => Ok(format!("{d}\\{u}")),
+        (None, Some(u)) => Ok(u),
+        _ if print_only => Ok(r"DOMAIN\user".into()),
+        _ => bail!("USERNAME must be set to register a Windows Task Scheduler job"),
+    }
+}
+
+fn schtasks_executable(current: &Path) -> (PathBuf, bool) {
+    if let Some(parent) = current.parent() {
+        let windowless = parent.join("velvet-brainw.exe");
+        if windowless.is_file() {
+            return (windowless, true);
+        }
+    }
+    (current.to_path_buf(), false)
 }
 
 fn current_uid() -> Option<u32> {
@@ -124,9 +197,14 @@ pub(super) async fn install(
     let kind = kind.map_or_else(Kind::detect, Ok)?;
     let path = kind.path()?;
     let log_path = kind.log_path()?;
-    let executable = std::env::current_exe()?;
+    let current_exe = std::env::current_exe()?;
+    let (executable, windowless) = if matches!(kind, Kind::Schtasks) {
+        schtasks_executable(&current_exe)
+    } else {
+        (current_exe, false)
+    };
     let working_dir = std::env::current_dir()?;
-    let config_path = absolute(config_path(cli))?;
+    let config_path = absolute(&config_path(cli))?;
     let extra_ffmpeg = if matches!(kind, Kind::Launchd) {
         crate::tools::find_ffmpeg().filter(|p| {
             !p.starts_with("/opt/homebrew/bin/")
@@ -137,6 +215,11 @@ pub(super) async fn install(
     } else {
         None
     };
+    let user = if matches!(kind, Kind::Schtasks) {
+        Some(schtasks_user(print_only)?)
+    } else {
+        None
+    };
     let content = render(
         kind,
         &executable,
@@ -144,6 +227,7 @@ pub(super) async fn install(
         &config_path,
         log_path.as_deref(),
         extra_ffmpeg.as_deref(),
+        user.as_deref(),
     )?;
     let target = launchd_target();
     let label = format!("{target}/{LABEL}");
@@ -159,7 +243,22 @@ pub(super) async fn install(
             vec!["launchctl", "enable", &label],
             vec!["launchctl", "bootstrap", &target, file_arg],
         ],
+        Kind::Schtasks => vec![
+            vec!["schtasks", "/Query", "/TN", SCHTASKS_NAME],
+            vec!["schtasks", "/End", "/TN", SCHTASKS_NAME],
+            vec![
+                "schtasks",
+                "/Create",
+                "/TN",
+                SCHTASKS_NAME,
+                "/XML",
+                file_arg,
+                "/F",
+            ],
+            vec!["schtasks", "/Run", "/TN", SCHTASKS_NAME],
+        ],
     };
+
     if print_only {
         let plan = commands
             .iter()
@@ -171,10 +270,10 @@ pub(super) async fn install(
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let condition = if matches!(kind, Kind::Launchd) {
-            "\nRun bootout only if launchctl print succeeds."
-        } else {
-            ""
+        let condition = match kind {
+            Kind::Launchd => "\nRun bootout only if launchctl print succeeds.",
+            Kind::Schtasks => "\nRun /End only if /Query succeeds.",
+            Kind::Systemd => "",
         };
         let log_note = log_path
             .as_deref()
@@ -185,11 +284,20 @@ pub(super) async fn install(
             content.trim_end(),
             path.display()
         );
-        return Ok(Output::new(json!({
-            "manager": kind, "path": path, "log_path": log_path, "content": content,
-            "commands": commands, "print_only": true, "installed": false, "started": false,
-        }))?
-        .human(human));
+        let mut payload = json!({
+            "manager": kind,
+            "path": path,
+            "log_path": log_path,
+            "content": content,
+            "commands": commands,
+            "print_only": true,
+            "installed": false,
+            "started": false,
+        });
+        if matches!(kind, Kind::Schtasks) && !windowless {
+            payload["windowless"] = json!(false);
+        }
+        return Ok(Output::new(payload)?.human(human));
     }
 
     #[cfg(unix)]
@@ -212,7 +320,12 @@ pub(super) async fn install(
 
     // Concurrent invocations for the same service must not unload each other's agent.
     let _lock = config::lock_for_update(&path)?;
-    config::write_atomic(&path, content.as_bytes(), false)?;
+    let disk_bytes = if matches!(kind, Kind::Schtasks) {
+        encode_utf16le_bom(&content)
+    } else {
+        content.as_bytes().to_vec()
+    };
+    config::write_atomic(&path, &disk_bytes, false)?;
 
     let mut actions = Vec::new();
     let mut ok = true;
@@ -321,6 +434,33 @@ pub(super) async fn install(
                 }
             }
         }
+        Kind::Schtasks => {
+            let probe = execute(&["schtasks", "/Query", "/TN", SCHTASKS_NAME]).await;
+            let existed = probe.exit_code == Some(0);
+            actions.push(probe);
+            if existed {
+                let end = execute(&["schtasks", "/End", "/TN", SCHTASKS_NAME]).await;
+                actions.push(end);
+                wait_for_schtasks_stop().await;
+            }
+            let create = execute(&[
+                "schtasks",
+                "/Create",
+                "/TN",
+                SCHTASKS_NAME,
+                "/XML",
+                file_arg,
+                "/F",
+            ])
+            .await;
+            ok = create.exit_code == Some(0);
+            actions.push(create);
+            if ok {
+                let run = execute(&["schtasks", "/Run", "/TN", SCHTASKS_NAME]).await;
+                ok = run.exit_code == Some(0);
+                actions.push(run);
+            }
+        }
     }
 
     let human = if ok {
@@ -346,12 +486,21 @@ pub(super) async fn install(
         )
     };
 
-    Ok(Output::new(json!({
-        "manager": kind, "path": path, "log_path": log_path, "installed": true, "started": ok,
-        "print_only": false, "code": code, "actions": actions,
-    }))?
-    .human(human)
-    .failed(!ok))
+    let mut payload = json!({
+        "manager": kind,
+        "path": path,
+        "log_path": log_path,
+        "installed": true,
+        "started": ok,
+        "print_only": false,
+        "code": code,
+        "actions": actions,
+    });
+    if matches!(kind, Kind::Schtasks) && !windowless {
+        payload["windowless"] = json!(false);
+    }
+
+    Ok(Output::new(payload)?.human(human).failed(!ok))
 }
 
 async fn wait_for_launchd_unload(label: &str) {
@@ -362,6 +511,59 @@ async fn wait_for_launchd_unload(label: &str) {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+async fn wait_for_schtasks_stop() {
+    // Wait up to 10 s for the task to leave the running state (`IgnoreNew` drops `/Run` otherwise).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while tokio::time::Instant::now() < deadline {
+        let (_, _, running, _) = query_schtasks().await;
+        if running != Some(true) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+async fn query_schtasks() -> (bool, Option<bool>, Option<bool>, Option<i64>) {
+    let xml_out = match tokio::time::timeout(
+        Duration::from_secs(10),
+        process::tokio_command("schtasks")
+            .args(["/Query", "/TN", SCHTASKS_NAME, "/XML"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    {
+        Ok(Ok(out)) if out.status.success() => out.stdout,
+        _ => return (false, None, Some(false), None),
+    };
+    let enabled = parse_task_xml_enabled(&decode_task_xml(&xml_out));
+
+    let csv_out = tokio::time::timeout(
+        Duration::from_secs(10),
+        process::tokio_command("schtasks")
+            .args(["/Query", "/TN", SCHTASKS_NAME, "/FO", "CSV", "/NH", "/V"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .filter(|out| out.status.success());
+
+    let last_result = csv_out.and_then(|out| {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let first_line = text.lines().find(|l| !l.trim().is_empty())?;
+        let fields = parse_csv_fields(first_line);
+        // Field index 6 in `schtasks /Query /FO CSV /NH /V` is numeric `Last Result`
+        // (locale-independent; 267009 / 0x41301 == SCHED_S_TASK_RUNNING).
+        fields.get(6)?.trim().parse::<i64>().ok()
+    });
+    let running = last_result.map(|code| code == SCHED_S_TASK_RUNNING);
+    (true, Some(enabled), running, last_result)
 }
 
 pub(super) async fn status(kind: Option<Kind>) -> Result<Output> {
@@ -394,13 +596,17 @@ pub(super) async fn status(kind: Option<Kind>) -> Result<Output> {
 pub(super) async fn restart(kind: Option<Kind>) -> Result<Output> {
     let kind = kind.map_or_else(Kind::detect, Ok)?;
     let path = kind.path()?;
-    if !path.is_file() {
+    if !matches!(kind, Kind::Schtasks) && !path.is_file() {
         bail!(
             "service is not installed at {}; run `velvet-brain service install` first",
             path.display()
         );
     }
-    let _lock = config::lock_for_update(&path)?;
+    let _lock = if path.is_file() {
+        Some(config::lock_for_update(&path)?)
+    } else {
+        None
+    };
     let mut actions = Vec::new();
     let ok = match kind {
         Kind::Systemd => {
@@ -425,6 +631,23 @@ pub(super) async fn restart(kind: Option<Kind>) -> Result<Output> {
             actions.push(action);
             ok
         }
+        Kind::Schtasks => {
+            let query = execute(&["schtasks", "/Query", "/TN", SCHTASKS_NAME]).await;
+            let exists = query.exit_code == Some(0);
+            actions.push(query);
+            if !exists {
+                bail!(
+                    "service {SCHTASKS_NAME} is not installed; run `velvet-brain service install` first"
+                );
+            }
+            let end = execute(&["schtasks", "/End", "/TN", SCHTASKS_NAME]).await;
+            actions.push(end);
+            wait_for_schtasks_stop().await;
+            let run = execute(&["schtasks", "/Run", "/TN", SCHTASKS_NAME]).await;
+            let ok = run.exit_code == Some(0);
+            actions.push(run);
+            ok
+        }
     };
     let human = if ok {
         format!("Restarted Velvet Brain service ({:?}).", kind)
@@ -438,6 +661,14 @@ pub(super) async fn restart(kind: Option<Kind>) -> Result<Output> {
     .failed(!ok))
 }
 
+fn remove_lock_if_exists(path: &Path) {
+    if let Some(name) = path.file_name() {
+        let mut lock_name = name.to_os_string();
+        lock_name.push(".lock");
+        let _ = fs::remove_file(path.with_file_name(lock_name));
+    }
+}
+
 pub(super) async fn uninstall(kind: Option<Kind>) -> Result<Output> {
     let kind = kind.map_or_else(Kind::detect, Ok)?;
     let path = kind.path()?;
@@ -449,6 +680,7 @@ pub(super) async fn uninstall(kind: Option<Kind>) -> Result<Output> {
     };
     let mut actions = Vec::new();
     let mut stopped_ok = true;
+    let mut task_removed = false;
     match kind {
         Kind::Systemd => {
             if existed {
@@ -471,6 +703,19 @@ pub(super) async fn uninstall(kind: Option<Kind>) -> Result<Output> {
                 }
             }
         }
+        Kind::Schtasks => {
+            let query = execute(&["schtasks", "/Query", "/TN", SCHTASKS_NAME]).await;
+            let exists = query.exit_code == Some(0);
+            actions.push(query);
+            if exists {
+                let end = execute(&["schtasks", "/End", "/TN", SCHTASKS_NAME]).await;
+                actions.push(end);
+                let del = execute(&["schtasks", "/Delete", "/TN", SCHTASKS_NAME, "/F"]).await;
+                stopped_ok = del.exit_code == Some(0);
+                task_removed = stopped_ok;
+                actions.push(del);
+            }
+        }
     }
     if !stopped_ok {
         let human = format!(
@@ -484,13 +729,16 @@ pub(super) async fn uninstall(kind: Option<Kind>) -> Result<Output> {
         .human(human)
         .failed(true));
     }
-    let removed = match fs::remove_file(&path) {
+    let file_removed = match fs::remove_file(&path) {
         Ok(()) => true,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
         Err(err) => {
             return Err(err).with_context(|| format!("failed to remove {}", path.display()));
         }
     };
+    drop(_lock);
+    remove_lock_if_exists(&path);
+    let removed = file_removed || task_removed;
     if matches!(kind, Kind::Systemd) && removed {
         actions.push(execute(&["systemctl", "--user", "daemon-reload"]).await);
     }
@@ -531,6 +779,8 @@ async fn inspect_service(kind: Kind) -> Result<ServiceStatus> {
                         installed,
                         running,
                         pid,
+                        enabled: None,
+                        last_result: None,
                         path,
                         log_path,
                         detail: (!running)
@@ -542,6 +792,8 @@ async fn inspect_service(kind: Kind) -> Result<ServiceStatus> {
                     installed,
                     running: false,
                     pid: None,
+                    enabled: None,
+                    last_result: None,
                     path,
                     log_path,
                     detail: installed.then(|| "plist installed, not loaded in launchd".into()),
@@ -551,6 +803,8 @@ async fn inspect_service(kind: Kind) -> Result<ServiceStatus> {
                     installed,
                     running: false,
                     pid: None,
+                    enabled: None,
+                    last_result: None,
                     path,
                     log_path,
                     detail: Some(format!("could not query launchctl: {err}")),
@@ -587,9 +841,33 @@ async fn inspect_service(kind: Kind) -> Result<ServiceStatus> {
                 installed,
                 running,
                 pid,
+                enabled: None,
+                last_result: None,
                 path,
                 log_path,
                 detail: None,
+            })
+        }
+        Kind::Schtasks => {
+            let (registered, enabled, running, last_result) = query_schtasks().await;
+            let is_running = running == Some(true);
+            let detail = if !registered && installed {
+                Some("task XML exists on disk, not registered in Task Scheduler".into())
+            } else if registered && enabled == Some(false) {
+                Some("task is registered in Task Scheduler but disabled".into())
+            } else {
+                None
+            };
+            Ok(ServiceStatus {
+                manager: kind,
+                installed: registered,
+                running: is_running,
+                pid: None,
+                enabled,
+                last_result,
+                path,
+                log_path,
+                detail,
             })
         }
     }
@@ -622,7 +900,7 @@ struct Action {
 }
 
 async fn run_output(argv: &[&str]) -> std::io::Result<std::process::Output> {
-    let mut command = Command::new(argv[0]);
+    let mut command = process::tokio_command(argv[0]);
     command
         .args(&argv[1..])
         .kill_on_drop(true)
@@ -669,6 +947,103 @@ fn escape_xml(text: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+/// Quote a single Windows CreateProcess / CommandLineToArgvW argument.
+fn quote_windows_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
+fn encode_utf16le_bom(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+    bytes.extend_from_slice(&[0xFF, 0xFE]);
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+fn decode_task_xml(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+fn parse_task_xml_enabled(xml: &str) -> bool {
+    let settings = xml
+        .split_once("<Settings>")
+        .and_then(|(_, rest)| rest.split_once("</Settings>"))
+        .map(|(inner, _)| inner)
+        .unwrap_or(xml);
+    !settings
+        .to_ascii_lowercase()
+        .contains("<enabled>false</enabled>")
+}
+
+fn parse_csv_fields(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' if in_quotes => {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            }
+            '"' if cur.is_empty() => in_quotes = true,
+            ',' if !in_quotes => {
+                fields.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+fn checked_path(p: &Path) -> Result<&str> {
+    p.to_str()
+        .filter(|s| !s.chars().any(char::is_control))
+        .context("service paths must be UTF-8 and contain no control characters")
+}
+
 fn render(
     kind: Kind,
     executable: &Path,
@@ -676,12 +1051,10 @@ fn render(
     config: &Path,
     log_path: Option<&Path>,
     extra_ffmpeg: Option<&Path>,
+    user: Option<&str>,
 ) -> Result<String> {
     let path = |p: &Path| -> Result<String> {
-        let text = p
-            .to_str()
-            .filter(|s| !s.chars().any(char::is_control))
-            .context("service paths must be UTF-8 and contain no control characters")?;
+        let text = checked_path(p)?;
         Ok(match kind {
             Kind::Systemd => format!(
                 "\"{}\"",
@@ -689,7 +1062,7 @@ fn render(
                     .replace('"', "\\\"")
                     .replace('%', "%%")
             ),
-            Kind::Launchd => escape_xml(text),
+            Kind::Launchd | Kind::Schtasks => escape_xml(text),
         })
     };
     let executable = path(executable)?;
@@ -697,18 +1070,17 @@ fn render(
         // WorkingDirectory takes a literal path, unlike the ExecStart argv parser.
         // A final /. keeps trailing spaces or a backslash inside the path.
         Kind::Systemd => {
-            let dir = working_dir
-                .to_str()
-                .filter(|s| !s.chars().any(char::is_control))
-                .context("working directory must be UTF-8 and contain no control characters")?;
+            let dir = checked_path(working_dir)?;
             format!("{}/.", dir.replace('%', "%%"))
         }
-        Kind::Launchd => path(working_dir)?,
+        Kind::Launchd | Kind::Schtasks => path(working_dir)?,
     };
-    let config = path(config)?;
+    let config_raw = checked_path(config)?;
+    let config_escaped = path(config)?;
+
     Ok(match kind {
         Kind::Systemd => format!(
-            "[Unit]\nDescription=Velvet Brain\n\n[Service]\nExecStart=:{executable} serve --config {config}\nWorkingDirectory={directory}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
+            "[Unit]\nDescription=Velvet Brain\n\n[Service]\nExecStart=:{executable} serve --config {config_escaped}\nWorkingDirectory={directory}\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
         ),
         Kind::Launchd => {
             let mut env_entries = format!(
@@ -736,7 +1108,7 @@ fn render(
   <key>Label</key><string>{LABEL}</string>
   <key>ProgramArguments</key><array>
     <string>{executable}</string><string>serve</string>
-    <string>--config</string><string>{config}</string>
+    <string>--config</string><string>{config_escaped}</string>
   </array>
   <key>WorkingDirectory</key><string>{directory}</string>
   <key>EnvironmentVariables</key><dict>
@@ -748,6 +1120,74 @@ fn render(
   <key>ProcessType</key><string>Interactive</string>
   <key>SoftResourceLimits</key><dict><key>NumberOfFiles</key><integer>8192</integer></dict>
 </dict></plist>
+"#
+            )
+        }
+        Kind::Schtasks => {
+            let user_raw = user
+                .filter(|s| !s.chars().any(char::is_control))
+                .context("Windows task user must not contain control characters")?;
+            let user_xml = escape_xml(user_raw);
+            let quoted_config = escape_xml(&quote_windows_arg(config_raw));
+            let arguments = if let Some(log) = log_path {
+                let log_raw = checked_path(log)?;
+                let quoted_log = escape_xml(&quote_windows_arg(log_raw));
+                format!("serve --config {quoted_config} --log-file {quoted_log}")
+            } else {
+                format!("serve --config {quoted_config}")
+            };
+            format!(
+                r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Velvet Brain. Installed by velvet-brain service install.</Description>
+    <URI>{SCHTASKS_NAME}</URI>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user_xml}</UserId>
+      <Delay>PT10S</Delay>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user_xml}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>4</Priority>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{executable}</Command>
+      <Arguments>{arguments}</Arguments>
+      <WorkingDirectory>{directory}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
 "#
             )
         }
@@ -770,6 +1210,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn renders_valid_escaped_schtasks_xml_and_utf16le_bom() {
+        let xml = render(
+            Kind::Schtasks,
+            Path::new(r"C:\Users\me\AppData\Local\Velvet\bin\velvet-brainw.exe"),
+            Path::new(r"C:\Users\me"),
+            Path::new(r"C:\Users\me\AppData\Roaming\Velvet\config & unusual % name.toml"),
+            Some(Path::new(r"C:\Users\me\AppData\Local\Velvet\logs\velvet-brain.log")),
+            None,
+            Some(r"PC\alice"),
+        )
+        .unwrap();
+        assert!(xml.contains("<URI>\\Velvet\\VelvetBrain</URI>"));
+        assert!(xml.contains("<UserId>PC\\alice</UserId>"));
+        assert!(xml.contains("<LogonType>InteractiveToken</LogonType>"));
+        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"));
+        assert!(xml.contains("serve --config &quot;C:\\Users\\me\\AppData\\Roaming\\Velvet\\config &amp; unusual % name.toml&quot;"));
+        assert!(xml.contains("--log-file &quot;C:\\Users\\me\\AppData\\Local\\Velvet\\logs\\velvet-brain.log&quot;"));
+        assert!(parse_task_xml_enabled(&xml));
+
+        let encoded = encode_utf16le_bom(&xml);
+        assert_eq!(&encoded[..2], &[0xFF, 0xFE]);
+        assert_eq!(decode_task_xml(&encoded), xml);
+    }
+
+    #[test]
+    fn windows_arg_quoting_handles_trailing_backslashes_and_quotes() {
+        assert_eq!(quote_windows_arg(r"C:\Dir\"), r#""C:\Dir\\""#);
+        assert_eq!(quote_windows_arg(r#"a"b"#), r#""a\"b""#);
+    }
+
+    #[test]
+    fn parses_schtasks_csv_last_result_independent_of_locale() {
+        let row = r#""PC","\Velvet\VelvetBrain","N/A","Läuft","Logon","N/A","267009","User""#;
+        let fields = parse_csv_fields(row);
+        assert_eq!(fields[6].parse::<i64>().unwrap(), SCHED_S_TASK_RUNNING);
+    }
+
+    #[test]
+    fn detects_disabled_settings_in_task_xml() {
+        let disabled = "<Task><Settings><Enabled>false</Enabled></Settings></Task>";
+        assert!(!parse_task_xml_enabled(disabled));
+    }
+
+    #[test]
     fn parses_launchctl_print_running_state_and_pid() {
         let sample = "gui/501/dev.bread.velvet.brain = {\n\tstate = running\n\tpid = 4812\n}\n";
         assert_eq!(parse_launchctl_print(sample), (true, Some(4812)));
@@ -786,6 +1270,7 @@ mod tests {
             Path::new("/Users/user/.config/velvet/config & 'quotes'.toml"),
             Some(Path::new("/Users/user/Library/Logs/velvet/brain.log")),
             Some(Path::new("/opt/local/bin/ffmpeg")),
+            None,
         )
         .unwrap();
         assert!(plist.contains("/opt/homebrew/bin:/usr/local/bin"));
@@ -810,6 +1295,7 @@ mod tests {
             Path::new("/Users/user/My \"Quoted\" & <Special> Dir"),
             Path::new("/Users/user/.config/velvet/velvet & 'test'.toml"),
             Some(Path::new("/Users/user/Library/Logs/velvet/brain.log")),
+            None,
             None,
         )
         .unwrap();

@@ -118,8 +118,10 @@ pub(super) async fn list(cli: &CliOptions, probe: bool) -> Result<Output> {
 }
 
 /// Restores terminal echo when dropped.
+#[cfg(unix)]
 struct EchoOff(bool);
 
+#[cfg(unix)]
 impl EchoOff {
     fn new() -> Self {
         let off = std::process::Command::new("stty")
@@ -132,6 +134,7 @@ impl EchoOff {
     }
 }
 
+#[cfg(unix)]
 impl Drop for EchoOff {
     fn drop(&mut self) {
         if self.0 {
@@ -141,6 +144,58 @@ impl Drop for EchoOff {
                 .stderr(std::process::Stdio::null())
                 .status();
         }
+    }
+}
+
+/// Restores Windows console input echo when dropped.
+#[cfg(windows)]
+struct EchoOff(Option<(windows_sys::Win32::Foundation::HANDLE, u32)>);
+
+#[cfg(windows)]
+impl EchoOff {
+    fn new() -> Self {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Console::{
+            ENABLE_ECHO_INPUT, GetConsoleMode, GetStdHandle, STD_INPUT_HANDLE, SetConsoleMode,
+        };
+
+        // SAFETY: queries and updates the current process's stdin console mode.
+        unsafe {
+            let handle = GetStdHandle(STD_INPUT_HANDLE);
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Self(None);
+            }
+            let mut mode = 0u32;
+            if GetConsoleMode(handle, &mut mode) == 0 {
+                return Self(None);
+            }
+            if SetConsoleMode(handle, mode & !ENABLE_ECHO_INPUT) == 0 {
+                return Self(None);
+            }
+            Self(Some((handle, mode)))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        if let Some((handle, original_mode)) = self.0 {
+            // SAFETY: restores the console mode captured in `EchoOff::new`.
+            unsafe {
+                windows_sys::Win32::System::Console::SetConsoleMode(handle, original_mode);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+struct EchoOff;
+
+#[cfg(not(any(unix, windows)))]
+impl EchoOff {
+    fn new() -> Self {
+        Self
     }
 }
 

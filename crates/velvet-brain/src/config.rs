@@ -135,7 +135,49 @@ pub struct CliOptions {
     pub bind_addr: Option<String>,
     pub data_dir: Option<PathBuf>,
     pub plugins_dir: Option<PathBuf>,
+    pub log_file: Option<PathBuf>,
     pub no_web_remote: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UserDirs {
+    pub config: PathBuf,
+    pub local: PathBuf,
+}
+
+/// Per-user Windows locations (`%APPDATA%\Velvet` and `%LOCALAPPDATA%\Velvet`),
+/// falling back to `%USERPROFILE%\AppData\{Roaming,Local}\Velvet`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn windows_user_dirs() -> Option<UserDirs> {
+    let abs = |name: &str| {
+        std::env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    let profile = abs("USERPROFILE");
+    let roaming =
+        abs("APPDATA").or_else(|| profile.as_ref().map(|p| p.join("AppData").join("Roaming")))?;
+    let local =
+        abs("LOCALAPPDATA").or_else(|| profile.as_ref().map(|p| p.join("AppData").join("Local")))?;
+    Some(UserDirs {
+        config: roaming.join("Velvet"),
+        local: local.join("Velvet"),
+    })
+}
+
+/// Default config path when `--config` is omitted.
+///
+/// Uses `./velvet.toml` when present in the working directory (source checkouts),
+/// and on Windows falls back to `%APPDATA%\Velvet\velvet.toml` for per-user installs.
+pub fn default_config_path() -> PathBuf {
+    let cwd = PathBuf::from("velvet.toml");
+    #[cfg(windows)]
+    if !cwd.exists()
+        && let Some(dirs) = windows_user_dirs()
+    {
+        return dirs.config.join("velvet.toml");
+    }
+    cwd
 }
 
 pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions> {
@@ -153,9 +195,12 @@ pub fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliOptions> {
             "--plugins-dir" => {
                 out.plugins_dir = Some(PathBuf::from(required_value(&mut args, "--plugins-dir")?))
             }
+            "--log-file" => {
+                out.log_file = Some(PathBuf::from(required_value(&mut args, "--log-file")?))
+            }
             "--no-web-remote" => out.no_web_remote = true,
             "--help" | "-h" => bail!(
-                "usage: velvet-brain [--config PATH] [--bind ADDR] [--data-dir PATH] [--plugins-dir PATH] [--no-web-remote]"
+                "usage: velvet-brain [--config PATH] [--bind ADDR] [--data-dir PATH] [--plugins-dir PATH] [--log-file PATH] [--no-web-remote]"
             ),
             other if other.starts_with("--") => bail!("unknown velvet-brain flag {other}"),
             other => bail!("unexpected positional argument {other}"),
@@ -179,9 +224,23 @@ pub(crate) fn load_brain(cli: &CliOptions) -> Result<BrainConfig> {
     let config_path = cli
         .config_path
         .clone()
-        .unwrap_or_else(|| PathBuf::from("velvet.toml"));
+        .unwrap_or_else(default_config_path);
     let explicit_config = cli.config_path.is_some();
     let mut brain = BrainConfig::default();
+    #[cfg(windows)]
+    if let Some(dirs) = windows_user_dirs() {
+        let default_user_cfg = dirs.config.join("velvet.toml");
+        let resolved_cfg = std::path::absolute(&config_path).unwrap_or_else(|_| config_path.clone());
+        let same_path = resolved_cfg
+            .to_str()
+            .zip(default_user_cfg.to_str())
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+        if same_path {
+            brain.data_dir = dirs.local.join("data");
+            brain.plugins_dir = dirs.local.join("plugins");
+            brain.secrets_path = dirs.config.join("secrets.toml");
+        }
+    }
 
     if config_path.exists() {
         let text = std::fs::read_to_string(&config_path)
@@ -378,6 +437,19 @@ pub(crate) fn scaffold_config(path: &Path, secrets_path: Option<&Path>) -> Resul
         return Ok(false);
     }
     let mut document = DEFAULT_CONFIG.parse::<toml_edit::DocumentMut>()?;
+    #[cfg(windows)]
+    if let Some(dirs) = windows_user_dirs()
+        && path == dirs.config.join("velvet.toml")
+    {
+        let data_dir = dirs.local.join("data");
+        let plugins_dir = dirs.local.join("plugins");
+        if let Some(s) = data_dir.to_str() {
+            set_config_value(&mut document, "brain", "data_dir", s)?;
+        }
+        if let Some(s) = plugins_dir.to_str() {
+            set_config_value(&mut document, "brain", "plugins_dir", s)?;
+        }
+    }
     if let Some(secrets_path) = secrets_path {
         let path = secrets_path
             .to_str()
@@ -397,21 +469,7 @@ pub(crate) fn scaffold_secrets(path: &Path) -> Result<bool> {
     if !info.is_file() {
         bail!("secrets path must be a regular file");
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if info.permissions().mode() & 0o7777 != 0o600 {
-            // Change permissions on the opened file, after checking we opened
-            // the same file that was stat'ed.
-            use std::os::unix::fs::MetadataExt;
-            let file = fs::File::open(path)?;
-            let opened = file.metadata()?;
-            if opened.ino() != info.ino() || opened.dev() != info.dev() {
-                bail!("secrets file changed while correcting permissions");
-            }
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-    }
+    crate::fs_acl::make_private_file(path)?;
     Ok(created)
 }
 
@@ -473,20 +531,8 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], if_missing: bool) -> Resul
     let parent = parent_dir(path);
     fs::create_dir_all(parent)?;
     let temp = parent.join(format!(".velvet-{}.tmp", uuid::Uuid::new_v4()));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(&temp)?;
+    let mut file = crate::fs_acl::create_private_new(&temp)?;
     let result = (|| -> std::io::Result<bool> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -498,7 +544,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], if_missing: bool) -> Resul
                 Err(err) => return Err(err),
             }
         } else {
-            fs::rename(&temp, path)?;
+            crate::fs_acl::rename_replacing(&temp, path)?;
         }
         #[cfg(unix)]
         if let Err(err) = fs::File::open(parent).and_then(|dir| dir.sync_all()) {
@@ -905,30 +951,18 @@ fn apply_addon_env(secrets: &mut SecretConfig, vars: impl IntoIterator<Item = (S
     }
 }
 
-/// Warn about and repair group/world-readable secret files (`secrets.toml`)
-/// to mode 0600. No-op off Unix.
+/// Warn about and repair overly permissive secret files (`secrets.toml`) to
+/// private permissions (mode `0600` on Unix, owner-only protected DACL on Windows).
 pub fn ensure_private_file(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(path) {
-            let mode = meta.permissions().mode();
-            if mode & 0o077 != 0 {
-                tracing::warn!(
-                    path = %path.display(),
-                    mode = format!("{:o}", mode & 0o777),
-                    "secret file is group/world accessible; repairing to 0600"
-                );
-                if let Err(err) =
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                {
-                    tracing::warn!(path = %path.display(), error = %err, "failed to repair secret file permissions");
-                }
-            }
+    if let Ok(false) = crate::fs_acl::is_private_file(path) {
+        tracing::warn!(
+            path = %path.display(),
+            "secret file has overly permissive permissions; repairing"
+        );
+        if let Err(err) = crate::fs_acl::make_private_file(path) {
+            tracing::warn!(path = %path.display(), error = %err, "failed to repair secret file permissions");
         }
     }
-    #[cfg(not(unix))]
-    let _ = path;
 }
 
 #[cfg(test)]
@@ -1056,7 +1090,7 @@ mod tests {
 [brain]
 name = "Test Brain"
 bind_addr = "127.0.0.1:17420"
-data_dir = "{}"
+data_dir = '{}'
 plugins_dir = "./plugins-test"
 enable_web_remote = true
 lan_url = "http://example.test:17420"
@@ -1066,7 +1100,7 @@ warm_interval_mins = 12
 prewarm_artwork = false
 
 [secrets]
-path = "{}"
+path = '{}'
 "#,
                 dir.join("data").display(),
                 secrets_path.display()

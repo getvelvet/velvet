@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# Statically link the MSVC CRT so velvet-brain.exe runs on fresh Windows 10/11
+# machines without requiring the Visual C++ Redistributable package.
+rustflags = ["-C", "target-feature=+crt-static"]

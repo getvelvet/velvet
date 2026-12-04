@@ -57,7 +57,40 @@ pub(crate) fn file_id(path: &str) -> Option<(u64, u64)> {
         let meta = std::fs::metadata(path).ok()?;
         meta.is_file().then(|| (meta.dev(), meta.ino()))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+            GetFileInformationByHandle, GetFileType,
+        };
+
+        let file = std::fs::OpenOptions::new()
+            .read(false)
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .open(path)
+            .ok()?;
+        let handle = file.as_raw_handle() as HANDLE;
+        // SAFETY: `handle` is an open Win32 file handle owned by `file`.
+        if unsafe { GetFileType(handle) } != FILE_TYPE_DISK {
+            return None;
+        }
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is valid writable storage for `BY_HANDLE_FILE_INFORMATION`.
+        if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+            return None;
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+            return None;
+        }
+        let ino = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+        Some((u64::from(info.dwVolumeSerialNumber), ino))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = path;
         None
@@ -135,7 +168,7 @@ impl SearchCache {
         self.position().map(crate::CommittedRevision)
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, any(unix, windows)))]
     pub(super) fn has_wal_snapshot(&self) -> bool {
         read(&self.published)
             .as_ref()

@@ -3678,6 +3678,7 @@ dependencies = [
  "velvet-plugins",
  "velvet-proto",
  "velvet-ranker",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3696,6 +3697,7 @@ dependencies = [
  "turso",
  "uuid",
  "velvet-proto",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

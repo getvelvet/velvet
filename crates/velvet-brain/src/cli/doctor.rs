@@ -1,4 +1,3 @@
-use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -28,6 +27,16 @@ struct ToolCheck {
     path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum FirewallStatus {
+    Allowed,
+    Blocked,
+    NoRule,
+    Unknown,
 }
 
 #[derive(Serialize)]
@@ -74,6 +83,10 @@ struct Doctor {
     config_ok: bool,
     secrets_path: PathBuf,
     secrets_permissions_ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admin_token_permissions_ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    firewall: Option<FirewallStatus>,
     scraper_plugin_installed: bool,
     debrid_plugin_installed: bool,
     custom_addon_configured: bool,
@@ -115,20 +128,20 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         steps.push("Run velvet-brain init to scaffold the local config and secrets files.".into());
     }
 
-    let (permissions_ok, files_ok) = match fs::symlink_metadata(&config.secrets_path) {
-        Ok(meta) if meta.is_file() => {
-            #[cfg(unix)]
-            let private = {
-                use std::os::unix::fs::PermissionsExt;
-                meta.permissions().mode() & 0o7777 == 0o600
-            };
-            #[cfg(not(unix))]
-            let private = true;
+    let (permissions_ok, files_ok) = match crate::fs_acl::is_private_file(&config.secrets_path) {
+        Ok(private) => {
             if !private {
-                steps.push(format!(
-                    "Set {} to mode 0600.",
-                    config.secrets_path.display()
-                ));
+                if cfg!(windows) {
+                    steps.push(format!(
+                        "Restrict {} to your Windows account: run velvet-brain init.",
+                        config.secrets_path.display()
+                    ));
+                } else {
+                    steps.push(format!(
+                        "Set {} to mode 0600.",
+                        config.secrets_path.display()
+                    ));
+                }
             }
             (private, private)
         }
@@ -140,6 +153,27 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
             ));
             (false, false)
         }
+    };
+
+    let admin_token_path = config.data_dir.join(config::ADMIN_TOKEN_FILE);
+    let admin_token_permissions_ok = match crate::fs_acl::is_private_file(&admin_token_path) {
+        Ok(private) => {
+            if !private {
+                steps.push(format!(
+                    "Restrict {} to your account and restart Velvet.",
+                    admin_token_path.display()
+                ));
+            }
+            Some(private)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(_) => Some(false),
+    };
+
+    let firewall = if !external_brain {
+        check_windows_firewall(&config, &mut steps).await
+    } else {
+        None
     };
 
     let client = BrainClient::new(
@@ -280,10 +314,12 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
     Output::new(Doctor {
         diagnostics,
         brain_reachable,
-        config_path: path.to_owned(),
+        config_path: path,
         config_ok,
         secrets_path: config.secrets_path,
         secrets_permissions_ok: permissions_ok,
+        admin_token_permissions_ok,
+        firewall,
         scraper_plugin_installed,
         debrid_plugin_installed,
         custom_addon_configured,
@@ -331,7 +367,12 @@ async fn inspect_host(
             "Install ffmpeg for browser/phone Watch Here remuxing (`brew install ffmpeg`), then run `velvet-brain service restart`."
                 .into(),
         );
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        steps.push(
+            "Install ffmpeg for browser/phone Watch Here remuxing (`winget install Gyan.FFmpeg`), then run `velvet-brain service restart`."
+                .into(),
+        );
+        #[cfg(not(any(target_os = "macos", windows)))]
         steps.push(
             "Install ffmpeg for browser/phone Watch Here remuxing, then restart velvet-brain."
                 .into(),
@@ -652,4 +693,176 @@ async fn offline(
         },
         secrets_ok,
     ))
+}
+
+#[cfg(windows)]
+async fn check_windows_firewall(
+    config: &BrainConfig,
+    steps: &mut Vec<String>,
+) -> Option<FirewallStatus> {
+    let port = local_url(config).port_or_known_default().unwrap_or(7420);
+    let mut apps = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(s) = exe.to_str() {
+            apps.push(s.to_owned());
+        }
+        if let Some(parent) = exe.parent() {
+            let win = parent.join("velvet-brainw.exe");
+            if let Some(s) = win.to_str() {
+                apps.push(s.to_owned());
+            }
+        }
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(4),
+        crate::process::tokio_command("reg")
+            .args([
+                "query",
+                r"HKLM\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()
+    .and_then(|r| r.ok())
+    .filter(|out| out.status.success());
+
+    let status = match output {
+        Some(out) => classify_firewall_rules(&String::from_utf8_lossy(&out.stdout), port, &apps),
+        None => FirewallStatus::Unknown,
+    };
+    match status {
+        FirewallStatus::Blocked => {
+            let app_hint = apps.first().map(String::as_str).unwrap_or("velvet-brain.exe");
+            steps.insert(
+                0,
+                format!(
+                    "Windows Firewall is blocking Velvet on Private networks. In an administrator PowerShell: Get-NetFirewallApplicationFilter -Program \"{app_hint}\" | Get-NetFirewallRule | Where-Object {{ $_.Direction -eq 'Inbound' -and $_.Action -eq 'Block' }} | Remove-NetFirewallRule, then add inbound Private allow rules for TCP {port} and UDP 5353."
+                ),
+            );
+        }
+        FirewallStatus::NoRule => {
+            steps.push(format!(
+                "Let TVs and phones reach Velvet on your LAN. In an administrator PowerShell: New-NetFirewallRule -DisplayName \"Velvet Brain\" -Direction Inbound -Protocol TCP -LocalPort {port} -Action Allow -Profile Private; New-NetFirewallRule -DisplayName \"Velvet Brain mDNS\" -Direction Inbound -Protocol UDP -LocalPort 5353 -Action Allow -Profile Private. Ensure your network profile is Private in Windows settings."
+            ));
+        }
+        FirewallStatus::Allowed | FirewallStatus::Unknown => {}
+    }
+    Some(status)
+}
+
+#[cfg(not(windows))]
+async fn check_windows_firewall(
+    _config: &BrainConfig,
+    _steps: &mut Vec<String>,
+) -> Option<FirewallStatus> {
+    None
+}
+
+/// Parse non-localized `Key=Value|` firewall rules from `reg query ...\FirewallRules`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn classify_firewall_rules(reg_output: &str, port: u16, apps: &[String]) -> FirewallStatus {
+    let port_str = port.to_string();
+    let apps_lc: Vec<String> = apps.iter().map(|a| a.to_ascii_lowercase()).collect();
+    let mut saw_private_allow = false;
+    let mut saw_private_block = false;
+
+    for line in reg_output.lines() {
+        let Some(rule_start) = line.find("v2.") else {
+            continue;
+        };
+        let rule = &line[rule_start..];
+        let mut active = false;
+        let mut inbound = false;
+        let mut action = "";
+        let mut protocol = "";
+        let mut lport = "";
+        let mut app = "";
+        let mut profiles: Vec<&str> = Vec::new();
+
+        for part in rule.split('|') {
+            let Some((k, v)) = part.split_once('=') else {
+                continue;
+            };
+            match k {
+                "Active" => active = v.eq_ignore_ascii_case("TRUE"),
+                "Dir" => inbound = v.eq_ignore_ascii_case("In"),
+                "Action" => action = v,
+                "Protocol" => protocol = v,
+                "LPort" => lport = v,
+                "App" => app = v,
+                "Profile" => profiles.push(v),
+                _ => {}
+            }
+        }
+        if !active || !inbound {
+            continue;
+        }
+        // Empty Profile list means all profiles (Domain, Private, Public).
+        let applies_to_private = profiles.is_empty()
+            || profiles
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case("Private") || p.eq_ignore_ascii_case("Any"));
+        if !applies_to_private {
+            continue;
+        }
+        let matches_app = !app.is_empty()
+            && apps_lc
+                .iter()
+                .any(|candidate| app.eq_ignore_ascii_case(candidate));
+        let matches_tcp_port = protocol == "6" && lport == port_str;
+        if action.eq_ignore_ascii_case("Block") && (matches_app || matches_tcp_port) {
+            saw_private_block = true;
+        }
+        if action.eq_ignore_ascii_case("Allow") && (matches_app || matches_tcp_port) {
+            saw_private_allow = true;
+        }
+    }
+
+    if saw_private_block {
+        FirewallStatus::Blocked
+    } else if saw_private_allow {
+        FirewallStatus::Allowed
+    } else {
+        FirewallStatus::NoRule
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn firewall_rule_classifier_detects_block_allow_and_no_rule() {
+        let apps = vec![r"C:\Users\me\AppData\Local\Velvet\bin\velvet-brain.exe".into()];
+        let blocked = r"    {1}    REG_SZ    v2.31|Action=Block|Active=TRUE|Dir=In|Profile=Private|App=C:\Users\me\AppData\Local\Velvet\bin\velvet-brain.exe|Name=Velvet|";
+        assert_eq!(
+            classify_firewall_rules(blocked, 7420, &apps),
+            FirewallStatus::Blocked
+        );
+
+        // Windows' first-run prompt commonly creates Allow on Private + Block on Public.
+        let private_allow_public_block = concat!(
+            r"    {1}    REG_SZ    v2.31|Action=Block|Active=TRUE|Dir=In|Profile=Public|App=C:\Users\me\AppData\Local\Velvet\bin\velvet-brain.exe|",
+            "\n",
+            r"    {2}    REG_SZ    v2.31|Action=Allow|Active=TRUE|Dir=In|Profile=Private|App=C:\Users\me\AppData\Local\Velvet\bin\velvet-brain.exe|"
+        );
+        assert_eq!(
+            classify_firewall_rules(private_allow_public_block, 7420, &apps),
+            FirewallStatus::Allowed
+        );
+
+        let allowed_port = r"    {2}    REG_SZ    v2.31|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Private|LPort=7420|Name=Velvet Brain|";
+        assert_eq!(
+            classify_firewall_rules(allowed_port, 7420, &apps),
+            FirewallStatus::Allowed
+        );
+
+        let inactive = r"    {3}    REG_SZ    v2.31|Action=Allow|Active=FALSE|Dir=In|Protocol=6|LPort=7420|";
+        assert_eq!(
+            classify_firewall_rules(inactive, 7420, &apps),
+            FirewallStatus::NoRule
+        );
+    }
 }

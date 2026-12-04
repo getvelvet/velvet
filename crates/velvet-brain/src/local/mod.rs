@@ -1,5 +1,9 @@
 //! Host-configured local inventory and revision-pinned playback.
 
+#[cfg(unix)]
+mod fs_safe;
+#[cfg(windows)]
+#[path = "fs_safe_windows.rs"]
 mod fs_safe;
 #[cfg(target_os = "macos")]
 mod fs_safe_darwin;
@@ -7,6 +11,7 @@ mod matcher;
 mod probe;
 mod scanner;
 pub(crate) mod stream;
+mod windows_policy;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
@@ -73,6 +78,7 @@ fn enabled() -> bool {
     true
 }
 
+#[cfg(not(windows))]
 fn overlap(a: &Path, b: &Path) -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -88,13 +94,18 @@ pub(crate) fn validate_libraries(
     libraries: &[LocalLibraryConfig],
     protected: &[PathBuf],
 ) -> Result<()> {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(not(windows))]
+    let home = std::env::home_dir();
+    #[cfg(not(windows))]
     let canonical_home = home.as_ref().and_then(|p| std::fs::canonicalize(p).ok());
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     let system = [
         "/root", "/boot", "/etc", "/proc", "/sys", "/dev", "/usr", "/bin", "/sbin", "/lib",
         "/lib32", "/lib64", "/var",
     ];
+    #[cfg(windows)]
+    let win_env = windows_policy::WindowsEnvRoots::from_env();
+
     let mut ids = HashSet::new();
     let mut roots: Vec<PathBuf> = Vec::new();
     for cfg in libraries {
@@ -120,29 +131,62 @@ pub(crate) fn validate_libraries(
         );
         let path: PathBuf = path.components().collect();
         #[cfg(target_os = "macos")]
-        let is_protected = fs_safe_darwin::is_protected_root(
-            &path,
-            home.as_deref(),
-            canonical_home.as_deref(),
-            protected,
-        );
-        #[cfg(not(target_os = "macos"))]
-        let is_protected = path == Path::new("/")
-            || home.as_ref() == Some(&path)
-            || canonical_home.as_ref() == Some(&path)
-            || system.iter().any(|p| path.starts_with(p))
-            || (path.starts_with("/run") && !path.starts_with("/run/media"))
-            || path.components().any(|part| {
-                matches!(part, Component::Normal(name) if
-                    matches!(name.to_str(), Some(".ssh" | ".gnupg" | ".config")))
-            })
-            || protected.iter().any(|p| overlap(p, &path));
-        ensure!(!is_protected, "protected root for local library {}", cfg.id);
-        ensure!(
-            !roots.iter().any(|p| overlap(p, &path)),
-            "overlapping root for local library {}",
-            cfg.id
-        );
+        {
+            let is_protected = fs_safe_darwin::is_protected_root(
+                &path,
+                home.as_deref(),
+                canonical_home.as_deref(),
+                protected,
+            );
+            ensure!(!is_protected, "protected root for local library {}", cfg.id);
+            ensure!(
+                !roots.iter().any(|p| overlap(p, &path)),
+                "overlapping root for local library {}",
+                cfg.id
+            );
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            let is_protected = path == Path::new("/")
+                || home.as_ref() == Some(&path)
+                || canonical_home.as_ref() == Some(&path)
+                || system.iter().any(|p| path.starts_with(p))
+                || (path.starts_with("/run") && !path.starts_with("/run/media"))
+                || path.components().any(|part| {
+                    matches!(part, Component::Normal(name) if
+                        matches!(name.to_str(), Some(".ssh" | ".gnupg" | ".config")))
+                })
+                || protected.iter().any(|p| overlap(p, &path));
+            ensure!(!is_protected, "protected root for local library {}", cfg.id);
+            ensure!(
+                !roots.iter().any(|p| overlap(p, &path)),
+                "overlapping root for local library {}",
+                cfg.id
+            );
+        }
+        #[cfg(windows)]
+        {
+            let raw = path
+                .to_str()
+                .ok_or_else(|| anyhow::anyhow!("invalid UTF-8 root for local library {}", cfg.id))?;
+            windows_policy::parse_windows_root(raw)
+                .map_err(|reason| anyhow::anyhow!("invalid root for local library {}: {reason}", cfg.id))?;
+            ensure!(
+                !windows_policy::is_protected_windows_path(raw, &win_env)
+                    && !windows_policy::overlaps_any_protected(raw, protected),
+                "protected root for local library {}",
+                cfg.id
+            );
+            ensure!(
+                !roots.iter().any(|existing| {
+                    existing
+                        .to_str()
+                        .is_some_and(|e| windows_policy::windows_paths_overlap(e, raw))
+                }),
+                "overlapping root for local library {}",
+                cfg.id
+            );
+        }
         if let Some(sentinel) = &cfg.sentinel {
             let path = Path::new(sentinel);
             ensure!(
@@ -152,10 +196,16 @@ pub(crate) fn validate_libraries(
                 "sentinel must be a single filename in local library {}",
                 cfg.id
             );
+            #[cfg(windows)]
+            ensure!(
+                windows_policy::is_valid_windows_component(sentinel),
+                "sentinel contains an invalid Windows filename in local library {}",
+                cfg.id
+            );
         }
         ensure!(
             fs_safe::SUPPORTED || !cfg.enabled,
-            "enabled local libraries require Linux or macOS"
+            "enabled local libraries require Linux, macOS, or Windows"
         );
         roots.push(path);
     }
@@ -163,7 +213,7 @@ pub(crate) fn validate_libraries(
 }
 
 pub(crate) fn probe_root_access(cfg: &LocalLibraryConfig) -> std::result::Result<(), RootIssue> {
-    fs_safe::open_root(cfg)
+    fs_safe::open_root(cfg, None, None)
         .map(|_| ())
         .map_err(|error| scanner::classify_root_error(cfg, &error))
 }
@@ -433,3 +483,5 @@ impl BrainState {
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
+#[cfg(all(test, windows))]
+mod tests_windows;

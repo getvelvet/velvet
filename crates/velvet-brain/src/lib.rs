@@ -8,13 +8,16 @@ pub mod demo;
 mod debrid_play;
 mod embed;
 pub(crate) mod episode_map;
+pub(crate) mod fs_acl;
 mod pins;
 pub(crate) mod plans;
 pub(crate) mod playhead;
+pub(crate) mod process;
 mod segments;
 pub mod household;
 pub mod http;
 mod identity;
+pub(crate) mod lan;
 pub mod lenses;
 pub mod mdns;
 mod local;
@@ -38,7 +41,7 @@ mod watched;
 pub mod wrestling;
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -3811,21 +3814,21 @@ pub fn detect_sleep_wake_gap(wall_delta_secs: f64, mono_delta_secs: f64) -> bool
 }
 
 pub fn infer_lan_url(bind_addr: &str) -> String {
-    let port = bind_addr
-        .rsplit_once(':')
-        .and_then(|(_, port)| port.parse::<u16>().ok())
-        .unwrap_or(7420);
-    let host = if bind_addr.starts_with("0.0.0.0") || bind_addr.starts_with("[::]") {
-        let route_ip = UdpSocket::bind("0.0.0.0:0")
-            .and_then(|socket| {
-                socket.connect("192.0.2.1:80")?;
-                socket.local_addr()
-            })
-            .map(|addr| addr.ip())
-            .ok();
-        #[cfg(target_os = "macos")]
-        {
-            let mcast_ip = UdpSocket::bind("0.0.0.0:0")
+    #[cfg(target_os = "macos")]
+    {
+        let port = bind_addr
+            .rsplit_once(':')
+            .and_then(|(_, port)| port.parse::<u16>().ok())
+            .unwrap_or(7420);
+        let host = if bind_addr.starts_with("0.0.0.0") || bind_addr.starts_with("[::]") {
+            let route_ip = std::net::UdpSocket::bind("0.0.0.0:0")
+                .and_then(|socket| {
+                    socket.connect("192.0.2.1:80")?;
+                    socket.local_addr()
+                })
+                .map(|addr| addr.ip())
+                .ok();
+            let mcast_ip = std::net::UdpSocket::bind("0.0.0.0:0")
                 .and_then(|socket| {
                     socket.connect("224.0.0.251:5353")?;
                     socket.local_addr()
@@ -3844,23 +3847,21 @@ pub fn infer_lan_url(bind_addr: &str) -> String {
             pick_lan_ip(&ifaces, preferred)
                 .map(|ip| ip.to_string())
                 .unwrap_or_else(|| "127.0.0.1".into())
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            route_ip
-                .map(|ip| ip.to_string())
+        } else {
+            bind_addr
+                .rsplit_once(':')
+                .map(|(host, _)| host.trim_matches(['[', ']']).to_string())
                 .unwrap_or_else(|| "127.0.0.1".into())
+        };
+        if host.contains(':') {
+            format!("http://[{host}]:{port}")
+        } else {
+            format!("http://{host}:{port}")
         }
-    } else {
-        bind_addr
-            .rsplit_once(':')
-            .map(|(host, _)| host.trim_matches(['[', ']']).to_string())
-            .unwrap_or_else(|| "127.0.0.1".into())
-    };
-    if host.contains(':') {
-        format!("http://[{host}]:{port}")
-    } else {
-        format!("http://{host}:{port}")
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        lan::infer_lan_url(bind_addr)
     }
 }
 

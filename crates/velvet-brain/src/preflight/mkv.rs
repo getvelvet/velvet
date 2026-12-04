@@ -1454,7 +1454,7 @@ fn text(b: &[u8]) -> Option<String> {
 // Tests
 // ---------------------------------------------------------------------------------------
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) use tests::local_fixture;
 
 #[cfg(test)]
@@ -1465,7 +1465,7 @@ mod tests {
 
     // ----- EBML writer -----------------------------------------------------------------
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub(crate) fn local_fixture(cues: bool) -> Vec<u8> {
         let mut children = vec![info(90_000.0), tracks(&[aac(1)]), el(ID_CLUSTER, &vec![0; 1 << 20])];
         if cues {

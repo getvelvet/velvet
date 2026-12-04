@@ -5,7 +5,10 @@ use std::ffi::{CString, OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io::{self, ErrorKind, Read};
 use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+use std::os::unix::{
+    ffi::OsStrExt,
+    fs::{FileExt, MetadataExt},
+};
 use std::path::{Component, Path, PathBuf};
 use velvet_db::local::FileRevision;
 
@@ -17,6 +20,42 @@ pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 pub const MIN_VIDEO: i64 = 1024 * 1024;
 pub const MAX_SIDECAR: i64 = 16 * 1024 * 1024;
 pub(super) const DIR: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    Dir,
+    File,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stat {
+    pub kind: EntryKind,
+    pub dev: i64,
+    pub ino: i64,
+    pub size_bytes: i64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+}
+
+impl Stat {
+    pub fn identity(&self) -> (i64, i64) {
+        (self.dev, self.ino)
+    }
+
+    pub fn revision(&self) -> FileRevision {
+        FileRevision {
+            dev: self.dev,
+            ino: self.ino,
+            size_bytes: self.size_bytes,
+            mtime_ns: self.mtime_ns,
+        }
+    }
+
+    pub fn dir_revision(&self) -> (i64, i64, i64, i64) {
+        (self.dev, self.ino, self.mtime_ns, self.ctime_ns)
+    }
+}
 
 pub fn identity(meta: &Metadata) -> (i64, i64) {
     (meta.dev() as i64, meta.ino() as i64)
@@ -33,6 +72,46 @@ pub fn revision(meta: &Metadata) -> FileRevision {
             .saturating_mul(1_000_000_000)
             .saturating_add(meta.mtime_nsec()),
     }
+}
+
+pub fn stat(file: &File) -> io::Result<Stat> {
+    let meta = file.metadata()?;
+    let (dev, ino) = identity(&meta);
+    let kind = if meta.is_dir() {
+        EntryKind::Dir
+    } else if meta.is_file() {
+        EntryKind::File
+    } else {
+        EntryKind::Other
+    };
+    Ok(Stat {
+        kind,
+        dev,
+        ino,
+        size_bytes: i64::try_from(meta.len()).unwrap_or(i64::MAX),
+        mtime_ns: meta
+            .mtime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.mtime_nsec()),
+        ctime_ns: meta
+            .ctime()
+            .saturating_mul(1_000_000_000)
+            .saturating_add(meta.ctime_nsec()),
+    })
+}
+
+pub fn dir_cache_reliable(root: &File) -> bool {
+    !is_network_fs(root)
+}
+
+pub fn read_exact_at(file: &File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; len];
+    file.read_exact_at(&mut bytes, offset)?;
+    Ok(bytes)
+}
+
+pub fn db_rel_path(path: &Path) -> Option<String> {
+    path.to_str().map(str::to_owned)
 }
 
 pub(super) fn openat(dir: &File, name: &OsStr, flags: i32) -> io::Result<File> {
@@ -69,7 +148,11 @@ pub fn open_absolute_dir(path: &Path) -> io::Result<File> {
     darwin::open_absolute_dir(path)
 }
 
-pub fn open_root(cfg: &LocalLibraryConfig) -> io::Result<(File, Option<String>)> {
+pub fn open_root(
+    cfg: &LocalLibraryConfig,
+    _saved: Option<(i64, i64)>,
+    _saved_sentinel: Option<&str>,
+) -> io::Result<(File, Option<String>)> {
     let root = open_absolute_dir(&cfg.path)?;
     #[cfg(target_os = "macos")]
     if cfg.removable {
@@ -105,7 +188,7 @@ pub fn verify_root(
     expected: (i64, i64),
     sentinel: Option<&str>,
 ) -> io::Result<File> {
-    let (root, stamp) = open_root(cfg)?;
+    let (root, stamp) = open_root(cfg, Some(expected), sentinel)?;
     if identity(&root.metadata()?) != expected {
         return Err(io::Error::other("library root identity changed"));
     }

@@ -2,7 +2,14 @@
 #
 # While this repository is private, CI triggers ONLY on manual workflow_dispatch
 # to avoid exhausting private-repo GitHub Actions minutes. Run `./scripts/verify.sh`
-# locally instead (`--tier1`, `--tier2`, `--perf`).
+# locally for fast iteration (`--tier1`, `--tier2`, `--cross`, `--perf`).
+#
+# Dispatch modes:
+#   tier=tier1, lane=default  -> Fast Linux lanes (contracts+site, rust+wasm, zig, android).
+#                                Skips 2x Windows and 10x macOS runners unless requested.
+#   tier=tier2, lane=default  -> Full pre-merge/release sweep across all 6 lanes (incl. Windows & macOS).
+#   lane=windows|macos|...    -> Run a single lane independently (e.g. `-f lane=windows`).
+#   tier=perf                 -> Linux release-mode performance benchmark gates.
 #
 # When Velvet becomes public, uncomment `push` and `pull_request` below to make
 # `ci-gate` a required branch-protection check on `master`:
@@ -29,12 +36,25 @@ on:
           - tier1
           - tier2
           - perf
+      lane:
+        description: "Lane selection ('default' = Linux on tier1, all 6 on tier2; or pick one lane)"
+        type: choice
+        default: default
+        options:
+          - default
+          - all
+          - contracts
+          - rust
+          - windows
+          - macos
+          - zig
+          - android
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}-${{ inputs.tier || 'pr' }}
+  group: ci-${{ github.ref }}-${{ inputs.tier || 'tier1' }}-${{ inputs.lane || 'default' }}
   cancel-in-progress: true
 
 env:
@@ -54,7 +74,8 @@ env:
 
 jobs:
   contracts-and-web:
-    name: Contracts, Hygiene, Scripts & Web Remote
+    name: Contracts, Hygiene, Scripts & Site
+    if: (inputs.lane || 'default') == 'default' || (inputs.lane || 'default') == 'all' || (inputs.lane || 'default') == 'contracts'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -75,24 +96,41 @@ jobs:
           if [[ -f web-remote/app.test.mjs ]]; then
             node --test web-remote/app.test.mjs
           fi
+      - name: Site typecheck and tests
+        working-directory: site
+        run: |
+          set -euo pipefail
+          npm ci --prefer-offline --no-audit --no-fund
+          npm run typecheck
+          npm test
 
   rust:
-    name: Rust (${{ inputs.tier || 'tier1' }})
+    name: Rust Linux (${{ inputs.tier || 'tier1' }})
+    if: (inputs.lane || 'default') == 'default' || (inputs.lane || 'default') == 'all' || (inputs.lane || 'default') == 'rust'
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_NET_RETRY: "10"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt, clippy
+      - name: Check Rust formatting (Tier 2)
+        if: (inputs.tier || 'tier1') == 'tier2'
+        run: cargo fmt --all -- --check
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ci-rust-${{ inputs.tier || 'tier1' }}
-      - name: Clippy
+          key: ${{ (inputs.tier || 'tier1') == 'perf' && 'ci-rust-perf' || 'ci-rust-debug' }}
+          cache-on-failure: true
+      - name: Clippy (full workspace)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Install pinned MoonBit component toolchain
-        if: inputs.tier != 'perf'
+        if: (inputs.tier || 'tier1') != 'perf'
         run: |
           set -euo pipefail
           fetch() {
@@ -118,14 +156,14 @@ jobs:
           moon -C "$moon_home/lib/core" bundle --warn-list -a --target wasm-gc --quiet
           printf '%s\n' "$bin" "$moon_home/bin" >> "$GITHUB_PATH"
       - name: Build core components and run strict workspace tests
-        if: inputs.tier != 'perf'
+        if: (inputs.tier || 'tier1') != 'perf'
         env:
           VELVET_REQUIRE_PLUGINS: "1"
         run: |
           ./plugins/build.sh
           cargo test --workspace --locked
       - name: Test the companion provider pack (Tier 2)
-        if: inputs.tier == 'tier2'
+        if: (inputs.tier || 'tier1') == 'tier2'
         env:
           VELVET_REQUIRE_PLUGINS: "1"
           VELVET_REQUIRE_PROVIDER_PACK: "1"
@@ -135,42 +173,96 @@ jobs:
           cargo test -p velvet-plugins --locked
           cargo test -p velvet-brain --tests --locked
       - name: Release performance benchmarks
-        if: inputs.tier == 'perf'
+        if: (inputs.tier || 'tier1') == 'perf'
         env:
           VELVET_SKIP_PLUGINS: "1"
           VELVET_PERF_GATES: "1"
         run: cargo test --release --workspace --locked -- --nocapture
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
+
+  windows:
+    name: Windows MSVC (${{ inputs.tier || 'tier1' }})
+    if: (inputs.tier || 'tier1') != 'perf' && ((inputs.lane || 'default') == 'windows' || (inputs.lane || 'default') == 'all' || ((inputs.lane || 'default') == 'default' && (inputs.tier || 'tier1') == 'tier2'))
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_NET_RETRY: "10"
+      VELVET_SKIP_PLUGINS: "1"
+    steps:
+      - name: Disable Git CRLF conversion
+        shell: bash
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: PowerShell 7 and Windows PowerShell 5.1 installer tests
+        shell: bash
+        working-directory: site
+        run: |
+          set -euo pipefail
+          command -v pwsh >/dev/null || { echo "::error::pwsh missing on windows-latest"; exit 1; }
+          command -v powershell >/dev/null || { echo "::error::Windows PowerShell 5.1 missing on windows-latest"; exit 1; }
+          npm ci --prefer-offline --no-audit --no-fund
+          VELVET_PS_ENGINE=pwsh node --test test/routes.test.ts test/assets.test.ts
+          VELVET_PS_ENGINE=powershell node --test test/routes.test.ts
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-pc-windows-msvc
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ci-windows-msvc-debug
+          cache-on-failure: true
+      - name: Clippy (Windows MSVC crates)
+        shell: bash
+        run: cargo clippy --locked -p velvet-brain -p velvet-ranker -p velvet-db --all-targets -- -D warnings
+      - name: Native Windows tests (Win32 ACLs, NTFS NtCreateFile, CLI, MSVC Goose ranker, SQLite)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p velvet-brain -p velvet-ranker -p velvet-db -- --test-threads=4
+          if [[ ! -f target/debug/velvet-brainw.exe ]]; then
+            cargo build --locked -p velvet-brain --bin velvet-brainw
+          fi
+          test -f target/debug/velvet-brain.exe
+          test -f target/debug/velvet-brainw.exe
 
   rust-macos:
     name: Rust macOS (${{ inputs.tier || 'tier1' }})
-    if: inputs.tier != 'perf'
+    if: (inputs.tier || 'tier1') != 'perf' && ((inputs.lane || 'default') == 'macos' || (inputs.lane || 'default') == 'all' || ((inputs.lane || 'default') == 'default' && (inputs.tier || 'tier1') == 'tier2'))
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_NET_RETRY: "10"
+      VELVET_SKIP_PLUGINS: "1"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          targets: x86_64-apple-darwin
+          targets: ${{ (inputs.tier || 'tier1') == 'tier2' && 'x86_64-apple-darwin' || '' }}
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ci-rust-macos
+          key: ci-macos-arm64-debug
+          cache-on-failure: true
       - name: Clippy (aarch64-apple-darwin)
         run: cargo clippy --locked -p velvet-brain --all-targets -- -D warnings
-      - name: Clippy (x86_64-apple-darwin)
+      - name: Clippy (x86_64-apple-darwin, Tier 2)
+        if: (inputs.tier || 'tier1') == 'tier2'
         run: cargo clippy --locked -p velvet-brain --all-targets --target x86_64-apple-darwin -- -D warnings
-      - name: Native macOS tests (APFS local libraries, launchd plist lint, mDNS, tools)
-        env:
-          VELVET_SKIP_PLUGINS: "1"
-        run: cargo test --locked -p velvet-brain -p velvet-db -p velvet-ranker -p velvet-artwork -p velvet-proto
+      - name: Native macOS tests (APFS local libraries, launchd plutil, mDNS, tools, arm64 artwork)
+        run: cargo test --locked -p velvet-brain -p velvet-artwork -- --test-threads=4
 
   zig:
     name: Zig TV Engine (${{ inputs.tier || 'tier1' }})
+    if: (inputs.tier || 'tier1') != 'perf' && ((inputs.lane || 'default') == 'default' || (inputs.lane || 'default') == 'all' || (inputs.lane || 'default') == 'zig')
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Install Zig ${{ env.ZIG_VERSION }} (SHA-256 verified)
@@ -184,22 +276,24 @@ jobs:
           mkdir -p "$zig_home"
           tar -xJf "$archive" --no-same-owner --strip-components=1 -C "$zig_home"
           echo "$zig_home" >> "$GITHUB_PATH"
-      - name: Run Zig unit tests (GL-free)
+      - name: Install GLES/EGL headers for host tests and simulator
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libegl-dev libgles-dev
+      - name: Run Zig unit tests
         working-directory: client-tv/engine
         run: zig build test --summary all
       - name: Compile headless EGL simulator (Tier 2)
         if: (inputs.tier || 'tier1') == 'tier2'
         working-directory: client-tv/engine
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libegl-dev libgles-dev
-          zig build
+        run: zig build
 
   android:
     name: Android TV (${{ inputs.tier || 'tier1' }})
+    if: (inputs.tier || 'tier1') != 'perf' && ((inputs.lane || 'default') == 'default' || (inputs.lane || 'default') == 'all' || (inputs.lane || 'default') == 'android')
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
@@ -210,6 +304,11 @@ jobs:
         with:
           packages: "platforms;android-35 build-tools;${{ env.ANDROID_BUILD_TOOLS }}"
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
+      - name: Install ffmpeg for CompanionExoPlayerPlaybackTest fixtures
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
       - name: Run Kotlin unit tests
         working-directory: client-tv/android
         run: ./gradlew --no-daemon testDebugUnitTest
@@ -220,16 +319,73 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [contracts-and-web, rust, rust-macos, zig, android]
+    needs: [contracts-and-web, rust, rust-macos, windows, zig, android]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    env:
+      TIER: ${{ inputs.tier || 'tier1' }}
+      LANE: ${{ inputs.lane || 'default' }}
+      RES_CONTRACTS: ${{ needs.contracts-and-web.result }}
+      RES_RUST: ${{ needs.rust.result }}
+      RES_WINDOWS: ${{ needs.windows.result }}
+      RES_MACOS: ${{ needs.rust-macos.result }}
+      RES_ZIG: ${{ needs.zig.result }}
+      RES_ANDROID: ${{ needs.android.result }}
     steps:
-      - name: Verify all required jobs succeeded
+      - name: Verify every selected lane succeeded
         run: |
-          for r in "${{ needs.contracts-and-web.result }}" "${{ needs.rust.result }}" "${{ needs.rust-macos.result }}" "${{ needs.zig.result }}" "${{ needs.android.result }}"; do
-            if [[ "$r" != "success" && "$r" != "skipped" ]]; then
-              echo "::error::A CI lane failed or was cancelled ($r)"
-              exit 1
+          set -euo pipefail
+          check_lane() {
+            local name="$1" expected="$2" actual="$3"
+            echo "  $name: expected=$expected actual=$actual"
+            if [[ "$expected" == "required" ]]; then
+              if [[ "$actual" != "success" ]]; then
+                echo "::error::Required CI lane '$name' did not succeed ($actual)"
+                exit 1
+              fi
+            else
+              if [[ "$actual" != "skipped" && "$actual" != "success" ]]; then
+                echo "::error::CI lane '$name' failed or was cancelled ($actual)"
+                exit 1
+              fi
             fi
-          done
+          }
+          need_contracts="skip"; need_rust="skip"; need_windows="skip"
+          need_macos="skip"; need_zig="skip"; need_android="skip"
+          case "$LANE" in
+            default)
+              need_contracts="required"
+              need_rust="required"
+              if [[ "$TIER" != "perf" ]]; then
+                need_zig="required"
+                need_android="required"
+              fi
+              if [[ "$TIER" == "tier2" ]]; then
+                need_windows="required"
+                need_macos="required"
+              fi
+              ;;
+            all)
+              need_contracts="required"
+              need_rust="required"
+              if [[ "$TIER" != "perf" ]]; then
+                need_windows="required"
+                need_macos="required"
+                need_zig="required"
+                need_android="required"
+              fi
+              ;;
+            contracts) need_contracts="required" ;;
+            rust)      need_rust="required" ;;
+            windows)   [[ "$TIER" != "perf" ]] && need_windows="required" ;;
+            macos)     [[ "$TIER" != "perf" ]] && need_macos="required" ;;
+            zig)       [[ "$TIER" != "perf" ]] && need_zig="required" ;;
+            android)   [[ "$TIER" != "perf" ]] && need_android="required" ;;
+          esac
+          check_lane "contracts-and-web" "$need_contracts" "$RES_CONTRACTS"
+          check_lane "rust"              "$need_rust"      "$RES_RUST"
+          check_lane "windows"           "$need_windows"   "$RES_WINDOWS"
+          check_lane "rust-macos"        "$need_macos"     "$RES_MACOS"
+          check_lane "zig"               "$need_zig"       "$RES_ZIG"
+          check_lane "android"           "$need_android"   "$RES_ANDROID"

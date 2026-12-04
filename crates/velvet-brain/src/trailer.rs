@@ -303,7 +303,7 @@ async fn resolve_with_yt_dlp(youtube_key: &str) -> Result<TrailerResponse> {
         return Err(anyhow!("invalid YouTube key"));
     }
     let watch_url = format!("https://www.youtube.com/watch?v={youtube_key}");
-    let command = tokio::process::Command::new("yt-dlp")
+    let command = crate::process::tokio_command("yt-dlp")
         .args(["--no-playlist", "--no-warnings", "-j", "--", &watch_url])
         .kill_on_drop(true)
         .output();

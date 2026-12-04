@@ -28,6 +28,10 @@ fn main() -> std::process::ExitCode {
 
     let json = invocation.json;
     let serving = matches!(invocation.command, cli::Command::Serve(_));
+    let log_file_path = match &invocation.command {
+        cli::Command::Serve(options) => options.log_file.clone(),
+        _ => None,
+    };
     let log_to_stderr = json || !serving;
     let filter = if serving {
         tracing_subscriber::EnvFilter::try_from_default_env()
@@ -36,16 +40,33 @@ fn main() -> std::process::ExitCode {
         // Keep dependency-level protocol traces off for commands that handle secrets.
         "off,velvet_brain=info,velvet_plugins=warn".into()
     };
-    tracing_subscriber::fmt()
-        .with_writer(move || -> Box<dyn std::io::Write> {
-            if log_to_stderr {
-                Box::new(std::io::stderr())
-            } else {
-                Box::new(std::io::stdout())
+    if let Some(log_path) = log_file_path {
+        match open_log_file(&log_path) {
+            Ok(file) => {
+                let file = std::sync::Mutex::new(file);
+                tracing_subscriber::fmt()
+                    .with_ansi(false)
+                    .with_writer(file)
+                    .with_env_filter(filter)
+                    .init();
             }
-        })
-        .with_env_filter(filter)
-        .init();
+            Err(err) => {
+                cli::print_error(json, false, &err);
+                return 1.into();
+            }
+        }
+    } else {
+        tracing_subscriber::fmt()
+            .with_writer(move || -> Box<dyn std::io::Write> {
+                if log_to_stderr {
+                    Box::new(std::io::stderr())
+                } else {
+                    Box::new(std::io::stdout())
+                }
+            })
+            .with_env_filter(filter)
+            .init();
+    }
 
     let mut runtime = if serving {
         tokio::runtime::Builder::new_multi_thread()
@@ -71,6 +92,26 @@ fn main() -> std::process::ExitCode {
             1.into()
         }
     }
+}
+
+fn open_log_file(path: &std::path::Path) -> Result<std::fs::File> {
+    const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.len() > MAX_LOG_BYTES
+    {
+        let mut rotated = path.as_os_str().to_os_string();
+        rotated.push(".1");
+        let _ = std::fs::rename(path, rotated);
+    }
+    Ok(std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?)
 }
 
 async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {

@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::IpAddr;
 
 use anyhow::{Result, bail};
 use serde_json::json;
@@ -7,7 +7,7 @@ use super::{Output, absolute, config_path};
 use crate::config::{self, BrainConfig, CliOptions};
 
 pub(super) fn run(cli: &CliOptions) -> Result<Output> {
-    let path = absolute(config_path(cli))?;
+    let path = absolute(&config_path(cli))?;
     let adjacent = path.with_file_name("secrets.toml");
     if adjacent == path {
         bail!("config path must differ from secrets.toml");
@@ -86,35 +86,22 @@ pub(super) fn advertise_urls(config: &BrainConfig) -> (String, Option<String>) {
     let tailscale_url = config.tailscale_url.clone().or_else(|| {
         interfaces
             .iter()
-            .filter(|interface| tailscale_ip(interface.ip(), &interface.name))
+            .filter(|interface| crate::lan::is_tailscale_ip(interface.ip(), &interface.name))
             .map(|interface| interface.ip())
             .min()
             .map(|ip| ip_url(ip, port))
     });
     let lan_url = config.lan_url.clone().unwrap_or_else(|| {
         let inferred = crate::infer_lan_url(&config.bind_addr);
+        #[cfg(target_os = "macos")]
         if inferred == format!("http://127.0.0.1:{port}")
             && (config.bind_addr.starts_with("0.0.0.0:") || config.bind_addr.starts_with("[::]:"))
         {
-            #[cfg(target_os = "macos")]
-            {
-                let pairs: Vec<(String, IpAddr)> = interfaces
-                    .iter()
-                    .map(|interface| (interface.name.clone(), interface.ip()))
-                    .collect();
-                return crate::pick_lan_ip(&pairs, None).map_or(inferred, |ip| ip_url(ip, port));
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                return interfaces
-                    .iter()
-                    .map(|interface| interface.ip())
-                    .filter(
-                        |ip| matches!(ip, IpAddr::V4(ip) if ip.is_private() || ip.is_link_local()),
-                    )
-                    .min()
-                    .map_or(inferred, |ip| ip_url(ip, port));
-            }
+            let pairs: Vec<(String, IpAddr)> = interfaces
+                .iter()
+                .map(|interface| (interface.name.clone(), interface.ip()))
+                .collect();
+            return crate::pick_lan_ip(&pairs, None).map_or(inferred, |ip| ip_url(ip, port));
         }
         inferred
     });
@@ -125,29 +112,32 @@ fn ip_url(ip: IpAddr, port: u16) -> String {
     format!("http://{}", std::net::SocketAddr::new(ip, port))
 }
 
-fn tailscale_ip(ip: IpAddr, interface: &str) -> bool {
-    let v6 = |ip: std::net::Ipv6Addr| ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0];
-    match ip {
-        IpAddr::V4(ip) => {
-            let cgnat = u32::from(ip) >> 22 == u32::from(Ipv4Addr::new(100, 64, 0, 0)) >> 22;
-            cgnat
-                && (interface.starts_with("tailscale")
-                    || (cfg!(target_os = "macos") && interface.starts_with("utun")))
-        }
-        IpAddr::V6(ip) => v6(ip),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn only_recognizes_tailscale_addresses_on_the_expected_interfaces() {
-        assert!(tailscale_ip("100.64.10.1".parse().unwrap(), "tailscale0"));
-        assert!(!tailscale_ip("100.64.10.1".parse().unwrap(), "eth0"));
-        assert!(!tailscale_ip("192.168.10.1".parse().unwrap(), "tailscale0"));
-        assert!(tailscale_ip("fd7a:115c:a1e0::1".parse().unwrap(), "utun4"));
+        assert!(crate::lan::is_tailscale_ip(
+            "100.64.10.1".parse().unwrap(),
+            "tailscale0"
+        ));
+        assert!(crate::lan::is_tailscale_ip(
+            "100.64.10.1".parse().unwrap(),
+            "Tailscale"
+        ));
+        assert!(!crate::lan::is_tailscale_ip(
+            "100.64.10.1".parse().unwrap(),
+            "eth0"
+        ));
+        assert!(!crate::lan::is_tailscale_ip(
+            "192.168.10.1".parse().unwrap(),
+            "tailscale0"
+        ));
+        assert!(crate::lan::is_tailscale_ip(
+            "fd7a:115c:a1e0::1".parse().unwrap(),
+            "utun4"
+        ));
         assert_eq!(
             ip_url("fd7a:115c:a1e0::1".parse().unwrap(), 7420),
             "http://[fd7a:115c:a1e0::1]:7420"

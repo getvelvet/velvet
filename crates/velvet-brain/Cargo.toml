@@ -13,7 +13,6 @@ futures.workspace = true
 getrandom = "0.4"
 hex = "0.4"
 if-addrs = "0.15"
-libc = "0.2"
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
 regex = "1"
 reqwest.workspace = true
@@ -40,8 +39,26 @@ velvet-plugins = { path = "../velvet-plugins" }
 velvet-proto = { path = "../velvet-proto" }
 velvet-ranker = { path = "../velvet-ranker" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+] }
 
 [build-dependencies]
 flate2 = "1"

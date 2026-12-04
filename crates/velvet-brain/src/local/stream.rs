@@ -43,7 +43,7 @@ impl LocalSource {
             .map_err(|_| StatusCode::GONE)?;
         let file = fs_safe::open_regular_anchored(&root, Path::new(&self.file.rel_path))
             .map_err(|_| StatusCode::GONE)?;
-        if file.metadata().map(|m| fs_safe::revision(&m)).ok() != Some(self.file.revision) {
+        if fs_safe::stat(&file).map(|s| s.revision()).ok() != Some(self.file.revision) {
             return Err(StatusCode::CONFLICT);
         }
         fs_safe::verify_root(&self.cfg, self.root, self.sentinel_stamp.as_deref())
@@ -63,7 +63,7 @@ impl LocalSource {
         tokio::task::spawn_blocking(move || {
             let file = source.open().ok()?;
             let report = probe::probe(&file, source.file.revision.size_bytes as u64).ok()??;
-            (fs_safe::revision(&file.metadata().ok()?) == source.file.revision).then_some(report)
+            (fs_safe::stat(&file).ok()?.revision() == source.file.revision).then_some(report)
         })
         .await
         .ok()
@@ -82,7 +82,7 @@ impl LocalSource {
             }
             let to_read = (len as u64).min(total - offset) as usize;
             let bytes = probe::read_at(&file, offset, to_read)?;
-            if file.metadata().map(|m| fs_safe::revision(&m)).ok() != Some(source.file.revision) {
+            if fs_safe::stat(&file).map(|s| s.revision()).ok() != Some(source.file.revision) {
                 return Err(anyhow!("local file changed during read"));
             }
             Ok(bytes)
@@ -108,7 +108,7 @@ impl LocalSource {
             for _ in 0..16 {
                 let needs = match crate::preflight::cues::read_cues(&sparse) {
                     crate::preflight::cues::CueStep::Done(index) => {
-                        return (file.metadata().map(|m| fs_safe::revision(&m)).ok()
+                        return (fs_safe::stat(&file).map(|s| s.revision()).ok()
                             == Some(source.file.revision))
                         .then_some(index);
                     }
@@ -142,9 +142,8 @@ impl LocalSource {
             .map_err(|_| StatusCode::GONE)?;
         let file = fs_safe::open_regular_anchored(&root, Path::new(&sidecar.rel_path))
             .map_err(|_| StatusCode::GONE)?;
-        let revision = file
-            .metadata()
-            .map(|m| fs_safe::revision(&m))
+        let revision = fs_safe::stat(&file)
+            .map(|s| s.revision())
             .map_err(|_| StatusCode::GONE)?;
         if revision.size_bytes != sidecar.size_bytes
             || revision.mtime_ns != sidecar.mtime_ns
@@ -154,7 +153,7 @@ impl LocalSource {
         }
         let bytes =
             probe::read_at(&file, 0, revision.size_bytes as usize).map_err(|_| StatusCode::GONE)?;
-        if file.metadata().map(|m| fs_safe::revision(&m)).ok() != Some(revision) {
+        if fs_safe::stat(&file).map(|s| s.revision()).ok() != Some(revision) {
             return Err(StatusCode::CONFLICT);
         }
         self.open()?;
@@ -274,7 +273,7 @@ impl Tickets {
         now
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     pub(super) fn advance_clock(&self, duration: Duration) {
         self.clock_offset_secs
             .fetch_add(duration.as_secs(), std::sync::atomic::Ordering::Relaxed);
@@ -637,7 +636,7 @@ pub(crate) async fn relay(
     let opened = tokio::task::spawn_blocking(move || {
         let file = source.open()?;
         let head = probe::read_at(&file, 0, 384).map_err(|_| StatusCode::GONE)?;
-        if file.metadata().map(|m| fs_safe::revision(&m)).ok() != Some(revision) {
+        if fs_safe::stat(&file).map(|s| s.revision()).ok() != Some(revision) {
             return Err(StatusCode::CONFLICT);
         }
         let mime = match sniff(&head) {
@@ -667,14 +666,14 @@ pub(crate) async fn relay(
                 let reader = file.clone();
                 let count = (end - at).min(CHUNK) as usize;
                 let read = tokio::task::spawn_blocking(move || {
-                    if fs_safe::revision(&reader.metadata()?) != revision {
+                    if fs_safe::stat(&reader)?.revision() != revision {
                         return Err(io::Error::new(
                             ErrorKind::InvalidData,
                             "local file revision changed",
                         ));
                     }
                     let bytes = probe::read_at(&reader, at, count)?;
-                    if fs_safe::revision(&reader.metadata()?) != revision {
+                    if fs_safe::stat(&reader)?.revision() != revision {
                         return Err(io::Error::new(
                             ErrorKind::InvalidData,
                             "local file revision changed",

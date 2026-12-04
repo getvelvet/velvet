@@ -21,6 +21,8 @@ impl Scratch {
         let dir = std::env::temp_dir().join(format!("velvet-cli-{}", Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
         // On macOS, /var is a symlink to /private/var; canonicalize so dir matches child `current_dir()`.
+        // Avoid `canonicalize` on Windows where it adds a `\\?\` verbatim prefix.
+        #[cfg(unix)]
         let dir = fs::canonicalize(&dir).unwrap_or(dir);
         Self(dir)
     }
@@ -40,6 +42,11 @@ impl Scratch {
             .args(args)
             .current_dir(&self.0)
             .env("HOME", &self.0)
+            .env("USERPROFILE", &self.0)
+            .env("APPDATA", self.path("AppData").join("Roaming"))
+            .env("LOCALAPPDATA", self.path("AppData").join("Local"))
+            .env("USERDOMAIN", "TESTPC")
+            .env("USERNAME", "tester")
             .env("XDG_CONFIG_HOME", self.path(".config"))
             .env("RUST_LOG", "error")
             .env("TOKIO_WORKER_THREADS", "2")
@@ -209,10 +216,10 @@ async fn init_scaffolds_once_concurrently_and_repairs_only_permissions() {
     let two = parsed(&two, 0);
     assert_ne!(one["created_config"], two["created_config"]);
     assert_ne!(one["created_secrets"], two["created_secrets"]);
-    let secrets = dir.path("nested/config/secrets.toml");
+    let secrets = std::path::absolute(dir.path("nested").join("config").join("secrets.toml")).unwrap();
     assert_eq!(one["secrets_path"], json!(secrets));
     assert_eq!(fs::metadata(&secrets).unwrap().len(), 0);
-    let config = dir.path("nested/config/velvet.toml");
+    let config = dir.path("nested").join("config").join("velvet.toml");
     let original = fs::read_to_string(&config).unwrap();
     assert!(original.contains("Velvet Brain"));
     assert!(one["lan_url"].as_str().unwrap().starts_with("http://"));
@@ -540,6 +547,7 @@ async fn service_print_only_renders_both_platforms_without_writing_files() {
     for (flag, manager, directive) in [
         ("--systemd", "systemd", "config & unusual %% name.toml"),
         ("--launchd", "launchd", "config &amp; unusual % name.toml"),
+        ("--schtasks", "schtasks", "config &amp; unusual % name.toml&quot;"),
     ] {
         let output = dir
             .run(&[

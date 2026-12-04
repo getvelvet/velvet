@@ -1,5 +1,11 @@
 #include <stddef.h>
 
+#if defined(__GNUC__) || defined(__clang__)
+#define VELVET_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define VELVET_UNLIKELY(x) (x)
+#endif
+
 /* Bind the stack-only Goose functions directly. The standard Goose export
    wrappers keep global entry state and require calls on the init thread. */
 #define gs_abort velvet_goose_bounds_abort
@@ -140,7 +146,7 @@ void velvet_kernel_score_v2(const struct velvet_release *parsed, const struct ve
                             const struct velvet_caps *c, const struct velvet_room *r,
                             const struct velvet_signals *s, uint64_t size_bytes, uint32_t seeders,
                             struct velvet_score_v2 *out) {
-    if (__builtin_expect((t->flags & 1u) != 0, 0)) {
+    if (VELVET_UNLIKELY((t->flags & 1u) != 0)) {
         velvet_kernel_score_v2_verified(parsed, t, c, r, s, size_bytes, seeders, out);
         return;
     }

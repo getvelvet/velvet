@@ -2639,7 +2639,126 @@ fn read_anchored(path: &Path) -> std::io::Result<Vec<u8>> {
     Ok(body)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn read_anchored(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{ErrorKind, Read};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{
+        FILE_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+        NtCreateFile,
+    };
+    use windows_sys::Win32::Foundation::{
+        HANDLE, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_GENERIC_READ, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK,
+        GetFileInformationByHandle, GetFileType, OPEN_EXISTING, SYNCHRONIZE,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    let (root, [session, generation, name]) = scratch_components(path)?;
+    let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    let root_wide: Vec<u16> = root.as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: NUL-terminated wide path; `FILE_FLAG_OPEN_REPARSE_POINT` refuses symlinks/junctions.
+    let root_h = unsafe {
+        CreateFileW(
+            root_wide.as_ptr(),
+            FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            share,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            std::ptr::null_mut(),
+        )
+    };
+    if root_h == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut dir = unsafe { std::fs::File::from_raw_handle(root_h as _) };
+
+    let nt_rel = |parent: &std::fs::File, comp: &std::ffi::OsStr, access: u32, opts: u32| -> std::io::Result<std::fs::File> {
+        let mut wide: Vec<u16> = comp.encode_wide().collect();
+        let byte_len = u16::try_from(wide.len().saturating_mul(2))
+            .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "name too long"))?;
+        let unicode = UNICODE_STRING {
+            Length: byte_len,
+            MaximumLength: byte_len,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let oa = OBJECT_ATTRIBUTES {
+            Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent.as_raw_handle() as HANDLE,
+            ObjectName: &unicode,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            SecurityDescriptor: std::ptr::null(),
+            SecurityQualityOfService: std::ptr::null(),
+        };
+        let mut iosb: IO_STATUS_BLOCK = unsafe { std::mem::zeroed() };
+        let mut handle: HANDLE = std::ptr::null_mut();
+        let status = unsafe {
+            NtCreateFile(
+                &mut handle,
+                access,
+                &oa,
+                &mut iosb,
+                std::ptr::null(),
+                0,
+                share,
+                FILE_OPEN,
+                opts | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+                std::ptr::null(),
+                0,
+            )
+        };
+        if status < 0 {
+            let win32 = unsafe { RtlNtStatusToDosError(status) };
+            return Err(std::io::Error::from_raw_os_error(win32 as i32));
+        }
+        Ok(unsafe { std::fs::File::from_raw_handle(handle as _) })
+    };
+
+    for comp in [session, generation] {
+        dir = nt_rel(
+            &dir,
+            comp,
+            FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+            FILE_DIRECTORY_FILE,
+        )?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(dir.as_raw_handle() as HANDLE, &mut info) } == 0
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+        {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "not a scratch directory",
+            ));
+        }
+    }
+
+    let mut file = nt_rel(&dir, name, FILE_GENERIC_READ | SYNCHRONIZE, 0)?;
+    let fh = file.as_raw_handle() as HANDLE;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileType(fh) } != FILE_TYPE_DISK
+        || unsafe { GetFileInformationByHandle(fh, &mut info) } == 0
+        || (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0
+    {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular scratch file",
+        ));
+    }
+    let mut body = Vec::new();
+    file.read_to_end(&mut body)?;
+    Ok(body)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn read_anchored(path: &Path) -> std::io::Result<Vec<u8>> {
     let (root, [session, generation, _]) = scratch_components(path)?;
     let linked = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.file_type().is_symlink()).unwrap_or(true);

@@ -13,6 +13,7 @@
 #   velvet-brain-aarch64-unknown-linux-gnu.tar.gz
 #   velvet-brain-aarch64-apple-darwin.tar.gz
 #   velvet-brain-x86_64-apple-darwin.tar.gz
+#   velvet-brain-x86_64-pc-windows-msvc.zip
 #   velvet-plugins.tar.gz          core catalog and metadata components
 #   velvet-tv.apk                  multi-ABI (armeabi-v7a + arm64-v8a) Android TV / Fire TV
 #   THIRD_PARTY_NOTICES.md         third-party attributions and licenses (also inside the APK)
@@ -250,6 +251,10 @@ jobs:
             runner: macos-15-intel
             container: ""
             docker_arch: ""
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+            container: ""
+            docker_arch: ""
     defaults:
       run:
         shell: bash
@@ -258,11 +263,15 @@ jobs:
       VERSION: ${{ needs.meta.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
+      - name: Disable Git CRLF conversion (Windows)
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ needs.meta.outputs.ref }}
 
-      - name: Install Rust ${{ env.RUST_VERSION }} (macOS)
+      - name: Install Rust ${{ env.RUST_VERSION }} (macOS / Windows)
         if: matrix.container == ''
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
@@ -288,7 +297,11 @@ jobs:
       - name: Build
         run: |
           set -euo pipefail
-          cargo build --release --locked -p velvet-brain --target "$TARGET"
+          if [[ "$TARGET" == *windows* ]]; then
+            cargo build --release --locked -p velvet-brain --bins --target "$TARGET"
+          else
+            cargo build --release --locked -p velvet-brain --bin velvet-brain --target "$TARGET"
+          fi
           if [[ "$TARGET" == *-apple-darwin ]]; then
             # Apple's linker ad-hoc signs arm64 automatically, but not x86_64; sign both
             # explicitly before smoke testing and packaging so codesign --verify always passes.
@@ -304,7 +317,9 @@ jobs:
       - name: Smoke test (boot + /health)
         run: |
           set -euo pipefail
-          bin="target/$TARGET/release/velvet-brain"
+          ext=""
+          [[ "$TARGET" == *windows* ]] && ext=".exe"
+          bin="target/$TARGET/release/velvet-brain$ext"
           run_cmd=("$bin")
           if [[ "$TARGET" == "x86_64-apple-darwin" && "$(uname -m)" == "arm64" ]]; then
             if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
@@ -321,6 +336,8 @@ jobs:
           fi
           data="$(mktemp -d)"
           log="$(mktemp)"
+          py="python3"
+          if ! "$py" --version >/dev/null 2>&1; then py="python"; fi
           # Unset VELVET_* so nothing from the runner leaks in; flags-only form = serve.
           while read -r v; do unset "$v"; done < <(compgen -v | grep '^VELVET_' || true)
           "${run_cmd[@]}" --bind 127.0.0.1:17420 --data-dir "$data" --plugins-dir dist/plugins \
@@ -338,7 +355,7 @@ jobs:
             exit 1
           fi
           cat "$data/health.json"; echo
-          python3 - "$data/health.json" $SHIPPED_PLUGINS <<'PY'
+          "$py" - "$data/health.json" $SHIPPED_PLUGINS <<'PY'
           import json, sys
           health = json.load(open(sys.argv[1]))
           expected = sorted(sys.argv[2:])
@@ -348,7 +365,12 @@ jobs:
           assert loaded == expected, f"expected plugins {expected}, got {loaded}"
           PY
           curl -fsS http://127.0.0.1:17420/remote | grep -q '<html'
-          kill "$pid"
+          if [[ "$TARGET" == *windows* && -r "/proc/$pid/winpid" ]]; then
+            winpid="$(cat "/proc/$pid/winpid")"
+            taskkill //F //T //PID "$winpid" >/dev/null 2>&1 || true
+          else
+            kill "$pid" 2>/dev/null || true
+          fi
           wait "$pid" 2>/dev/null || true
 
       - name: Package
@@ -358,33 +380,54 @@ jobs:
           sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
           name="velvet-brain-$TARGET"
           stage="dist/pkg/$name"
-          mkdir -p "$stage/plugins"
-          cp "target/$TARGET/release/velvet-brain" "$stage/velvet-brain"
-          chmod 0755 "$stage/velvet-brain"
-          if [[ "$TARGET" == *-apple-darwin ]]; then
-            expected_arch="${TARGET%%-*}"
-            [[ "$expected_arch" == "aarch64" ]] && expected_arch="arm64"
-            actual_arch="$(lipo -archs "$stage/velvet-brain")"
-            [[ "$actual_arch" == "$expected_arch" ]] \
-              || { echo "::error::expected Mach-O arch $expected_arch, got $actual_arch"; exit 1; }
-            codesign --verify --strict "$stage/velvet-brain"
+          mkdir -p "$stage/plugins" dist/release
+          if [[ "$TARGET" == *windows* ]]; then
+            cp "target/$TARGET/release/velvet-brain.exe" "$stage/velvet-brain.exe"
+            cp "target/$TARGET/release/velvet-brainw.exe" "$stage/velvet-brainw.exe"
+          else
+            cp "target/$TARGET/release/velvet-brain" "$stage/velvet-brain"
+            chmod 0755 "$stage/velvet-brain"
+            if [[ "$TARGET" == *-apple-darwin ]]; then
+              expected_arch="${TARGET%%-*}"
+              [[ "$expected_arch" == "aarch64" ]] && expected_arch="arm64"
+              actual_arch="$(lipo -archs "$stage/velvet-brain")"
+              [[ "$actual_arch" == "$expected_arch" ]] \
+                || { echo "::error::expected Mach-O arch $expected_arch, got $actual_arch"; exit 1; }
+              codesign --verify --strict "$stage/velvet-brain"
+            fi
+            ln -s velvet-brain "$stage/velvet"
           fi
-          ln -s velvet-brain "$stage/velvet"
           cp dist/plugins/*.component.wasm "$stage/plugins/"
           cp docs/velvet.example.toml README.md LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE "$stage/"
-          echo "$VERSION" > "$stage/VERSION"
+          printf '%s\n' "$VERSION" > "$stage/VERSION"
           (cd "$stage" && find . -type f | LC_ALL=C sort | sed 's|^\./||' \
             | while read -r f; do sha256 "$f"; done > ../SHA256SUMS.tmp)
           mv "dist/pkg/SHA256SUMS.tmp" "$stage/SHA256SUMS.txt"
           cat "$stage/SHA256SUMS.txt"
-          mkdir -p dist/release
-          tar -C dist/pkg -czf "dist/release/$name.tar.gz" "$name"
+          if [[ "$TARGET" == *windows* ]]; then
+            py="python3"
+            if ! "$py" --version >/dev/null 2>&1; then py="python"; fi
+            "$py" - "dist/pkg" "$name" "dist/release/$name.zip" <<'PY'
+          import pathlib, sys, zipfile
+          pkg_root = pathlib.Path(sys.argv[1])
+          name = sys.argv[2]
+          out_zip = pathlib.Path(sys.argv[3])
+          files = sorted(p for p in (pkg_root / name).rglob("*") if p.is_file())
+          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for f in files:
+                  zf.write(f, f.relative_to(pkg_root).as_posix())
+          PY
+          else
+            tar -C dist/pkg -czf "dist/release/$name.tar.gz" "$name"
+          fi
           ls -l dist/release
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: release-${{ matrix.target }}
-          path: dist/release/*.tar.gz
+          path: |
+            dist/release/*.tar.gz
+            dist/release/*.zip
           if-no-files-found: error
           retention-days: 7
 
@@ -869,6 +912,7 @@ jobs:
           - **Linux arm64 (Pi 4/5, ARM servers):** [velvet-brain-aarch64-unknown-linux-gnu.tar.gz]($dl/velvet-brain-aarch64-unknown-linux-gnu.tar.gz)
           - **macOS Apple silicon:** [velvet-brain-aarch64-apple-darwin.tar.gz]($dl/velvet-brain-aarch64-apple-darwin.tar.gz)
           - **macOS Intel:** [velvet-brain-x86_64-apple-darwin.tar.gz]($dl/velvet-brain-x86_64-apple-darwin.tar.gz)
+          - **Windows 10/11 x64:** [velvet-brain-x86_64-pc-windows-msvc.zip]($dl/velvet-brain-x86_64-pc-windows-msvc.zip) (or PowerShell: \`irm https://getvelvet.tv/install.ps1 | iex\`)
           - **Android TV / Fire TV:** [velvet-tv.apk]($dl/velvet-tv.apk) (armeabi-v7a + arm64-v8a). $apk_note
             On Fire TV, the Downloader app can fetch \`$repo/releases/latest/download/velvet-tv.apk\` directly.
 
@@ -893,6 +937,7 @@ jobs:
             dist/velvet-brain-aarch64-unknown-linux-gnu.tar.gz
             dist/velvet-brain-aarch64-apple-darwin.tar.gz
             dist/velvet-brain-x86_64-apple-darwin.tar.gz
+            dist/velvet-brain-x86_64-pc-windows-msvc.zip
             dist/velvet-plugins.tar.gz
             dist/velvet-tv.apk
             dist/THIRD_PARTY_NOTICES.md

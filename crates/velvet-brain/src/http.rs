@@ -3002,13 +3002,22 @@ async fn read_remote_disk_asset(
     let root = state.remote_root()?;
     let file = tokio::fs::canonicalize(root.join(safe)).await.ok()?;
     // Keep startup credentials private if the configured asset root overlaps
-    // the data directory, including aliases through in-root symlinks.
+    // the data directory, including aliases through in-root symlinks and
+    // Windows case-insensitive aliases.
     if !file.starts_with(&root)
         || file
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| {
-                matches!(name, crate::config::ADMIN_TOKEN_FILE | crate::setup::FIRST_RUN_LINK)
+                let lower = name.to_ascii_lowercase();
+                matches!(
+                    lower.as_str(),
+                    crate::config::ADMIN_TOKEN_FILE
+                        | crate::setup::FIRST_RUN_LINK
+                        | "secrets.toml"
+                        | "brain-identity.pk8"
+                        | "tv-pairing-code"
+                )
             })
     {
         return None;
@@ -3212,7 +3221,8 @@ pub async fn serve_until(
     served
 }
 
-/// `SIGINT` / `SIGTERM`: stop accepting, finish in-flight requests, reap children.
+/// `SIGINT` / `SIGTERM` (Unix) or Ctrl-C / Ctrl-Break / Close / Shutdown / Logoff (Windows):
+/// stop accepting, finish in-flight requests, reap children.
 pub async fn shutdown_signal() {
     let ctrl_c = async {
         let _ = tokio::signal::ctrl_c().await;
@@ -3226,7 +3236,28 @@ pub async fn shutdown_signal() {
             Err(_) => std::future::pending::<()>().await,
         }
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let terminate = async {
+        async fn wait_opt<F: std::future::Future>(fut: Option<F>) {
+            match fut {
+                Some(f) => {
+                    f.await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        }
+        let mut ctrl_break = tokio::signal::windows::ctrl_break().ok();
+        let mut ctrl_close = tokio::signal::windows::ctrl_close().ok();
+        let mut ctrl_shutdown = tokio::signal::windows::ctrl_shutdown().ok();
+        let mut ctrl_logoff = tokio::signal::windows::ctrl_logoff().ok();
+        tokio::select! {
+            () = wait_opt(ctrl_break.as_mut().map(|s| s.recv())) => {},
+            () = wait_opt(ctrl_close.as_mut().map(|s| s.recv())) => {},
+            () = wait_opt(ctrl_shutdown.as_mut().map(|s| s.recv())) => {},
+            () = wait_opt(ctrl_logoff.as_mut().map(|s| s.recv())) => {},
+        }
+    };
+    #[cfg(not(any(unix, windows)))]
     let terminate = std::future::pending::<()>();
     tokio::select! {
         () = ctrl_c => {},

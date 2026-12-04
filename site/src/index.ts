@@ -5,6 +5,7 @@ import { handleClaPage, handleOAuthCallback, handleOAuthStart, handleSign, handl
 import { featureCounts, type FeatureCounts } from "./db.ts";
 import { repoOf, repoUrl, siteOrigin, type Deps, type Env } from "./env.ts";
 import { htmlResponse, jsonResponse, methodNotAllowed } from "./http.ts";
+import { installPs1 } from "./install-ps1.ts";
 import { installScript } from "./install-sh.ts";
 import { renderMessagePage } from "./pages/cla.ts";
 import { renderHome } from "./pages/home.ts";
@@ -80,6 +81,18 @@ export async function handleRequest(request: Request, env: Env, deps: Deps = def
           new Response(installScript(repoOf(env)), {
             headers: {
               "Content-Type": "text/x-shellscript; charset=utf-8",
+              "Cache-Control": "public, max-age=300",
+              "X-Content-Type-Options": "nosniff",
+            },
+          }),
+      );
+    case "/install.ps1":
+      return route(
+        "GET",
+        () =>
+          new Response(installPs1(repoOf(env)), {
+            headers: {
+              "Content-Type": "text/plain; charset=utf-8",
               "Cache-Control": "public, max-age=300",
               "X-Content-Type-Options": "nosniff",
             },

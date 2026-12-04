@@ -2,11 +2,13 @@
 # Local tiered verification runner for Velvet.
 #
 # Usage:
-#   ./scripts/verify.sh --tier1   Fast per-change/PR checks (pure JVM, GL-free Zig,
-#                                 fast Rust, JS unit tests, contract/pin checks)
+#   ./scripts/verify.sh --tier1   Fast per-change/PR checks (contracts, site, Clippy,
+#                                 fast Rust, GL-free Zig, pure-JVM Android)
 #   ./scripts/verify.sh --tier2   Full pre-merge verification (includes MoonBit
 #                                 plugin build + strict Wasm host tests, CLI/MCP,
 #                                 full Android Robolectric, Android ABI + nm -D)
+#   ./scripts/verify.sh --cross   Cross-target Clippy for Windows & macOS locally
+#                                 (requires rustup targets + zig cc)
 #   ./scripts/verify.sh --provider-pack  Build and test the companion providers
 #   ./scripts/verify.sh --perf    Release-mode performance benchmark assertions
 set -euo pipefail
@@ -41,10 +43,19 @@ if [ -n "${JAVA_HOME:-}" ]; then
   export PATH="$JAVA_HOME/bin:$PATH"
 fi
 
+check_rust_version() {
+  local pinned local_ver
+  pinned="$(sed -n 's/^[[:space:]]*RUST_VERSION:[[:space:]]*"\([^"]*\)".*/\1/p' "$ROOT/.github/workflows/ci.yml" | head -n1)"
+  local_ver="$(rustc --version 2>/dev/null | awk '{print $2}')"
+  if [[ -n "$pinned" && -n "$local_ver" && "$local_ver" != "$pinned"* ]]; then
+    echo "warn: local rustc is $local_ver (CI pins $pinned)" >&2
+  fi
+}
+
 TIER="${1:---tier1}"
 
 run_contracts_and_web() {
-  echo "==> [contracts] Hygiene, shell syntax, web-remote JS, and cross-layer contracts"
+  echo "==> [contracts] Hygiene, shell syntax, web-remote JS, site, and cross-layer contracts"
   for script in plugins/{build,build-component}.sh \
                 scripts/{build-all,deploy-linux,sideload-tv,verify,check-hygiene}.sh; do
     bash -n "$ROOT/$script"
@@ -63,8 +74,18 @@ run_contracts_and_web() {
     if [[ -f "$ROOT/web-remote/app.test.mjs" ]]; then
       node --test "$ROOT/web-remote/app.test.mjs"
     fi
+    if [[ -d "$ROOT/site" ]]; then
+      (
+        cd "$ROOT/site"
+        if [[ ! -d node_modules || package-lock.json -nt node_modules ]]; then
+          npm ci --prefer-offline --no-audit --no-fund
+        fi
+        npm run typecheck
+        npm test
+      )
+    fi
   else
-    echo "warn: node not found; skipping web-remote JS tests" >&2
+    echo "warn: node not found; skipping web-remote and site tests" >&2
   fi
 }
 
@@ -73,13 +94,60 @@ run_zig_tests() {
   (cd "$ROOT/client-tv/engine" && zig build test --summary all)
 }
 
+run_cross_clippy() {
+  if ! command -v rustup >/dev/null 2>&1; then
+    echo "error: --cross requires rustup with cross-target stdlibs installed." >&2
+    echo "  Install targets: rustup target add x86_64-pc-windows-gnu aarch64-apple-darwin" >&2
+    return 1
+  fi
+  local installed xcc="$ROOT/target/xcc"
+  installed="$(rustup target list --installed)"
+  mkdir -p "$xcc"
+  if command -v zig >/dev/null 2>&1; then
+    printf '#!/bin/sh\nexec zig cc -target x86_64-windows-gnu "$@"\n' > "$xcc/win-cc"
+    printf '#!/bin/sh\nexec zig cc -target aarch64-macos-none "$@"\n' > "$xcc/mac-arm-cc"
+    chmod +x "$xcc/win-cc" "$xcc/mac-arm-cc"
+  fi
+  local ran=0
+  if grep -qx "x86_64-pc-windows-gnu" <<<"$installed"; then
+    echo "==> [cross] Clippy for x86_64-pc-windows-gnu"
+    (
+      cd "$ROOT"
+      [[ -x "$xcc/win-cc" ]] && export CC_x86_64_pc_windows_gnu="$xcc/win-cc"
+      cargo clippy --locked --target x86_64-pc-windows-gnu \
+        -p velvet-brain -p velvet-db -p velvet-mcp -p velvet-plugins --all-targets -- -D warnings
+    )
+    ran=1
+  else
+    echo "warn: x86_64-pc-windows-gnu target not installed (rustup target add x86_64-pc-windows-gnu)" >&2
+  fi
+  if grep -qx "aarch64-apple-darwin" <<<"$installed"; then
+    echo "==> [cross] Clippy for aarch64-apple-darwin"
+    (
+      cd "$ROOT"
+      [[ -x "$xcc/mac-arm-cc" ]] && export CC_aarch64_apple_darwin="$xcc/mac-arm-cc"
+      cargo clippy --locked --target aarch64-apple-darwin \
+        -p velvet-brain --all-targets -- -D warnings
+    )
+    ran=1
+  else
+    echo "warn: aarch64-apple-darwin target not installed (rustup target add aarch64-apple-darwin)" >&2
+  fi
+  if [[ "$ran" == 0 ]]; then
+    echo "error: no cross targets installed; run rustup target add x86_64-pc-windows-gnu aarch64-apple-darwin" >&2
+    return 1
+  fi
+}
+
 run_tier1() {
   local t0
   t0="$(date +%s)"
+  check_rust_version
   run_contracts_and_web
 
-  echo "==> [rust] Fast workspace unit tests (skipping compiled Wasm components)"
-  (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 cargo test --workspace --lib)
+  echo "==> [rust] Workspace Clippy + fast unit tests (skipping compiled Wasm components)"
+  (cd "$ROOT" && cargo clippy --workspace --all-targets --locked -- -D warnings)
+  (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 cargo test --workspace --locked --lib)
 
   run_zig_tests
 
@@ -115,12 +183,14 @@ run_tier1() {
 run_tier2() {
   local t0
   t0="$(date +%s)"
+  check_rust_version
 
   echo "==> [plugins] Building core MoonBit components + test fixtures"
   (cd "$ROOT" && ./plugins/build.sh)
 
-  echo "==> [rust] Full workspace tests (strict Wasm plugins + CLI + MCP)"
-  (cd "$ROOT" && VELVET_REQUIRE_PLUGINS=1 cargo test --workspace)
+  echo "==> [rust] Full workspace Clippy + strict tests (Wasm plugins + CLI + MCP)"
+  (cd "$ROOT" && cargo clippy --workspace --all-targets --locked -- -D warnings)
+  (cd "$ROOT" && VELVET_REQUIRE_PLUGINS=1 cargo test --workspace --locked)
 
   run_zig_tests
 
@@ -143,25 +213,26 @@ run_provider_pack() (
   ./provider-pack/build.sh
   ./provider-pack/package.sh
   export VELVET_REQUIRE_PLUGINS=1 VELVET_REQUIRE_PROVIDER_PACK=1
-  cargo test -p velvet-plugins
-  cargo test -p velvet-brain --tests
+  cargo test --locked -p velvet-plugins
+  cargo test --locked -p velvet-brain --tests
 )
 
 run_perf() {
   echo "==> [perf] Release-mode latency gates"
-  (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 VELVET_PERF_GATES=1 cargo test --release --workspace -- --nocapture)
+  (cd "$ROOT" && VELVET_SKIP_PLUGINS=1 VELVET_PERF_GATES=1 cargo test --release --workspace --locked -- --nocapture)
 }
 
 case "$TIER" in
   --tier1) run_tier1 ;;
   --tier2) run_tier2 ;;
+  --cross) run_cross_clippy ;;
   --provider-pack) run_provider_pack ;;
   --perf)  run_perf ;;
   -h|--help)
-    sed -n '2,12p' "$0"
+    sed -n '2,14p' "$0"
     ;;
   *)
-    echo "Unknown option: $TIER (expected --tier1, --tier2, --provider-pack, or --perf)" >&2
+    echo "Unknown option: $TIER (expected --tier1, --tier2, --cross, --provider-pack, or --perf)" >&2
     exit 2
     ;;
 esac
