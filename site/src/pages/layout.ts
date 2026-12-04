@@ -1,7 +1,7 @@
 import { html, type Markup } from "./html.ts";
 
 /** Bump when site.css or site.js changes so browsers pick up the new file. */
-const ASSET_VERSION = "4";
+const ASSET_VERSION = "5";
 
 export interface LayoutOptions {
   title: string;

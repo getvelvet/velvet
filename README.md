@@ -48,7 +48,7 @@ Velvet is deliberately narrow. Here's what it runs on, what it does and doesn't 
 
 ### What Velvet is (and isn't)
 
-- **Debrid streaming + optional local library folders.** Streams come from installed [scraper plugins](provider-pack/README.md), [your own Stremio addons](docs/PLUGINS.md#custom-stremio-addons) (AIOStreams, MediaFusion, self-hosted Comet or Torrentio, including LAN hosts), and optional local video folders mounted on a Linux brain host (`[[local_libraries]]` in `velvet.toml`). Torrent results resolve through Real-Debrid (device-code sign-in or API key), Premiumize, or TorBox (cached torrents only; tried first away from home, with fallback if a source fails — override IP policy per provider under `[debrid.<provider-id>]` with `ip_policy = "single_ip" | "multi_ip" | "conservative"`). Debrid-mode addons play through the account configured in the addon, including AllDebrid.
+- **Debrid streaming + optional local library folders.** Streams come from installed [scraper plugins](provider-pack/README.md), [your own Stremio addons](docs/PLUGINS.md#custom-stremio-addons) (AIOStreams, MediaFusion, self-hosted Comet or Torrentio, including LAN hosts), and optional local video folders mounted on Linux, macOS, or Windows (`[[local_libraries]]` in `velvet.toml`). Torrent results resolve through Real-Debrid (device-code sign-in or API key), Premiumize, or TorBox (cached torrents only; tried first away from home, with fallback if a source fails — override IP policy per provider under `[debrid.<provider-id>]` with `ip_policy = "single_ip" | "multi_ip" | "conservative"`). Debrid-mode addons play through the account configured in the addon, including AllDebrid.
 - **Zero video transcoding.** TVs direct-play from Debrid CDNs or local folders untouched. **Watch Here** on a phone or laptop remuxes or relays with `-c:v copy` (never re-encoding video) and can downmix surround audio to stereo AAC or Night Mix for browsers. No Plex, Jellyfin, Radarr, Sonarr, or Usenet integration.
 - **Native anime & opt-in wrestling.** AniList-backed anime browsing with sub/dub preference, absolute-episode remapping, and Japanese / Signs & Songs subtitle matching; optional wrestling shelf in settings.
 - **Third-party requests on your behalf:** TMDb, AniList, and Trakt for metadata, the scrapers/addons you enable, your debrid service, and OpenSubtitles for online subtitles (title IDs, episode numbers, and release filenames — never your keys).
@@ -68,13 +68,13 @@ Unit tests cover the wire format and boot path, not real hardware playback. Deco
 TVs discover the brain over mDNS, which requires LAN multicast (guest Wi-Fi, AP isolation, and VLAN splits block it).
 
 - **Linux Docker (including NAS):** `docker-compose.yml` uses `network_mode: host`, so mDNS discovery works out of the box (keep host networking enabled in Synology Container Manager).
-- **Docker Desktop (macOS/Windows) or bridge networking:** Multicast won't leave the VM. On Apple silicon Macs, prefer the prebuilt native binary. Otherwise, switch to the commented `ports:` mapping in `docker-compose.yml`, set `VELVET_LAN_URL` (for example `http://<brain-lan-ip>:7420`), and point each TV at the brain once over ADB:
+- **Docker Desktop (macOS/Windows) or bridge networking:** Multicast won't leave the VM, so prefer the native prebuilt binary on macOS and Windows. If you run Docker Desktop anyway, switch to the commented `ports:` mapping in `docker-compose.yml`, set `VELVET_LAN_URL` (for example `http://<brain-lan-ip>:7420`), and point each TV at the brain once over ADB:
 
   ```bash
   velvet-brain tv sideload <tv-ip> --apk ./velvet-tv.apk --brain-url http://<brain-lan-ip>:7420
   ```
 
-  Run that from a machine with both `adb` and `velvet-brain` (Linux or Apple silicon Mac; the Docker image doesn't bundle `adb`). On Windows, send the [provisioning broadcast](client-tv/android/README.md#provisioning) with `adb` directly.
+  Run that from a machine with both `adb` and `velvet-brain` (Linux, macOS, or Windows; the Docker image doesn't bundle `adb`).
 
 ### Roadmap
 
@@ -85,7 +85,7 @@ What's next, with no dates attached:
 
 ## Getting started
 
-You need one always-on machine for the brain (a Linux box, Raspberry Pi 4/5, Docker-capable NAS, or Mac) and the TVs you watch on. The brain does the heavy lifting; the TV app finds it on your LAN automatically.
+You need one always-on machine for the brain (Linux, Raspberry Pi 4/5, Docker-capable NAS, macOS, or Windows 10/11) and the TVs you watch on. The brain does the heavy lifting; the TV app finds it on your LAN automatically.
 
 ### Install with an AI agent
 
@@ -113,14 +113,26 @@ Config lives in `./config`, and the database and artwork cache live in `./data`.
 
 ### Prebuilt binary
 
-Download the tarball for your platform from [Releases](https://github.com/0xBreadguy/velvet/releases/latest) (Linux `x86_64`, Linux `arm64` glibc 2.36+, or macOS Apple silicon). Each archive bundles `velvet-brain`, the three core plugins, `velvet.example.toml`, and `SHA256SUMS.txt`. To add the Wasm scraper and debrid plugins, run `velvet-brain plugin install velvet-provider-pack.tar.gz` ([provider pack docs](provider-pack/README.md)). See the [setup skill's binary step](skills/velvet-setup/SKILL.md#1a-prebuilt-binary-linux--macos) for copy-paste install + checksum commands.
+Install with checksum verification via the hosted installer scripts or download directly from [Releases](https://github.com/0xBreadguy/velvet/releases/latest) (Linux `x86_64` / `arm64` glibc 2.36+, macOS Apple silicon & Intel, Windows 10/11 `x64`):
 
 ```bash
-cfg=~/.config/velvet/velvet.toml
-velvet-brain init --config "$cfg"                                         # scaffolds velvet.toml + secrets.toml (0600)
+# Linux & macOS
+curl -fsSL https://getvelvet.tv/install.sh | bash
+```
+
+```powershell
+# Windows 10/11 (PowerShell)
+irm https://getvelvet.tv/install.ps1 | iex
+```
+
+Each archive bundles `velvet-brain` (plus windowless `velvet-brainw.exe` on Windows), the three core plugins, `velvet.example.toml`, and `SHA256SUMS.txt`. To add the Wasm scraper and debrid plugins, run `velvet-brain plugin install velvet-provider-pack.tar.gz` ([provider pack docs](provider-pack/README.md)).
+
+```bash
+cfg=~/.config/velvet/velvet.toml                                          # default on Windows: %APPDATA%\Velvet\velvet.toml
+velvet-brain init --config "$cfg"                                         # scaffolds velvet.toml + private secrets.toml
 velvet-brain config set brain.plugins_dir "$HOME/.local/share/velvet/plugins" --config "$cfg"
 velvet-brain config set brain.data_dir "$HOME/.local/share/velvet/data" --config "$cfg"
-velvet-brain service install --config "$cfg"                              # systemd on Linux, launchd on macOS
+velvet-brain service install --config "$cfg"                              # systemd on Linux, launchd on macOS, Task Scheduler on Windows
 ```
 
 ### Then, by hand

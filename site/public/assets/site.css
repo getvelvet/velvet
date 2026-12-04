@@ -1447,6 +1447,11 @@ input[type="email"]:focus-visible {
   font-size: 11px;
 }
 
+.binary-label {
+  margin: 22px 0 -8px;
+  color: var(--pewter);
+}
+
 .gallery-plates {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

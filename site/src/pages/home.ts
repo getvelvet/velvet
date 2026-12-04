@@ -30,7 +30,7 @@ const SHIPPED_V1: { label: string; detail: string }[] = [
   { label: "Phone Watch Here & Night mix", detail: "Same print in Safari or Chrome at /remote, with a switchable dialogue mix." },
   { label: "Embedded MKV subtitles", detail: "Read directly from the file’s Cues index — zero ffmpeg demux, Signs & Songs auto-picked." },
   { label: "LG webOS preview (Path A2)", detail: "Shared Zig core compiled to Wasm32 driving a 60 fps retained DOM shell + Starfish direct play." },
-  { label: "Local library folders", detail: "MKV and MP4 drives on your Linux brain beside debrid sources, with local sidecars." },
+  { label: "Local library folders", detail: "MKV and MP4 drives on Linux, macOS, and Windows beside debrid sources, with local sidecars." },
   { label: "Native anime & opt-in wrestling", detail: "AniList franchise spine and SeaDex ranking; spoiler-free wrestling when enabled." },
   { label: "Projection Glass captions", detail: "Minimal, Glass, Cinema, and High Contrast caption styles rendered at living-room scale." },
 ];
@@ -143,7 +143,7 @@ export function renderHome(model: HomeModel): string {
       <div class="fact">
         <p class="caps fact-label">Brain</p>
         <h3>Always-on Rust Brain</h3>
-        <p>A headless service on a machine you already leave running. It keeps catalogs warm, byte-probes candidate prints for every TV’s real codec and audio path, and syncs watch state across the house.</p>
+        <p>A headless service on Linux, macOS, or Windows (systemd, launchd, or Task Scheduler). It keeps catalogs warm, byte-probes candidate prints for every TV’s real codec and audio path, and syncs watch state across the house.</p>
       </div>
       <div class="fact">
         <p class="caps fact-label">Screens</p>
@@ -226,7 +226,7 @@ export function renderHome(model: HomeModel): string {
     <ul class="programme-list">
       <li class="programme-row">
         <h3>Your own drives</h3>
-        <p>Point your Linux brain at local MKV and MP4 folders and play them right beside debrid sources, complete with local sidecar subtitles and shared watch progress.</p>
+        <p>Point your Linux, macOS, or Windows brain at local MKV and MP4 folders and play them right beside debrid sources, complete with local sidecar subtitles and shared watch progress.</p>
       </li>
       <li class="programme-row">
         <h3>Anime, natively</h3>
@@ -263,7 +263,7 @@ export function renderHome(model: HomeModel): string {
 
       <div class="panel" role="tabpanel" id="install-docker" aria-labelledby="tab-docker" tabindex="0">
         <h3 class="panel-title">Docker</h3>
-        <p>For Linux with Docker running. Host networking lets every TV find the brain over mDNS.</p>
+        <p>For Linux with Docker running — host networking lets every TV find the brain over mDNS. On macOS or Windows, the native Binary tab avoids Docker Desktop’s bridge networking.</p>
         ${command(
           "cmd-docker",
           "Start the brain with Docker Compose",
@@ -276,9 +276,12 @@ export function renderHome(model: HomeModel): string {
 
       <div class="panel" role="tabpanel" id="install-binary" aria-labelledby="tab-binary" tabindex="0">
         <h3 class="panel-title">Binary</h3>
-        <p>For Linux on x86_64 or arm64, and macOS on Apple silicon.</p>
-        ${command("cmd-binary", "Install the prebuilt brain", `curl -fsSL ${model.origin}/install.sh | bash`)}
-        <p class="panel-note">The script downloads the release and <code>SHA256SUMS.txt</code> from GitHub, and stops before unpacking unless the SHA-256 checksum matches. <a href="/install.sh">Read it first</a>. It ends by printing the three commands that start the service. <a class="nowrap" href="#install-tv" data-tab-target="install-tv">Next: add a screen →</a></p>
+        <p>Native builds for Linux (x86_64 and arm64), macOS (Apple silicon and Intel), and Windows 10/11 (x64) — with background service install via systemd, launchd, or Task Scheduler.</p>
+        <p class="caps binary-label">Linux &amp; macOS</p>
+        ${command("cmd-binary", "Install the prebuilt brain on Linux or macOS", `curl -fsSL ${model.origin}/install.sh | bash`)}
+        <p class="caps binary-label">Windows 10 / 11 (PowerShell)</p>
+        ${command("cmd-binary-win", "Install the prebuilt brain on Windows", `irm ${model.origin}/install.ps1 | iex`)}
+        <p class="panel-note">Both scripts download the release and <code>SHA256SUMS.txt</code> from GitHub and refuse to unpack unless the SHA-256 checksum matches. Read <a href="/install.sh">install.sh</a> or <a href="/install.ps1">install.ps1</a> first. <a class="nowrap" href="#install-tv" data-tab-target="install-tv">Next: add a screen →</a></p>
       </div>
 
       <div class="panel" role="tabpanel" id="install-tv" aria-labelledby="tab-tv" tabindex="0">

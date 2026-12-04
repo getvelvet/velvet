@@ -45,6 +45,9 @@ test("GET / V1 Preview renders hardware-truth proof, phone Watch Here, LG webOS 
   assert.ok(html.includes("Optical native") && html.includes("Heavy for optical") && html.includes("Audio unverified"));
   assert.ok(html.includes("Night mix") && html.includes("Subtitles from the MKV itself"));
   assert.ok(html.includes("scripts/sideload-webos.sh --tv &lt;tv-ip&gt;"));
+  assert.ok(html.includes("irm https://getvelvet.tv/install.ps1 | iex"));
+  assert.ok(html.includes('href="/install.ps1"'));
+  assert.ok(html.includes("Linux, macOS, and Windows"));
   assert.ok(html.includes("Shipped in V1 Preview"));
 });
 
