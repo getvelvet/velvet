@@ -558,6 +558,51 @@ pub const TextAtlas = struct {
         return @as(f32, @floatFromInt(units)) * picked.face.unit_scale * picked.scale;
     }
 
+    pub const LineMeasure = struct {
+        picked: Picked,
+        table: *const [KERN_N * KERN_N]i16,
+        spacing: f32,
+        row: *const [KERN_N]i16 = &no_kern_row,
+        advance: f32 = 0,
+        truncated: bool = false,
+
+        /// Append bytes ending on a glyph boundary. Keep the unrounded pen and
+        /// previous kerning row, including when crossing spaces between words.
+        pub fn extend(line: *LineMeasure, bytes: []const u8) void {
+            const face = line.picked.face;
+            const scale = line.picked.scale;
+            var pen = line.advance;
+            var row = line.row;
+            var i: usize = 0;
+            var last: usize = 0;
+            while (i < bytes.len) {
+                last = i;
+                const gi = nextGlyph(bytes, &i);
+                if (kernClass(gi)) |class| {
+                    const units = row[class];
+                    if (units != 0) pen += @as(f32, @floatFromInt(units)) * face.unit_scale * scale;
+                    row = line.table[class * KERN_N ..][0..KERN_N];
+                } else row = &no_kern_row;
+                pen += face.glyphs[gi].xadvance * scale + line.spacing;
+            }
+            line.advance = pen;
+            line.row = row;
+            if (bytes.len != 0) {
+                const seq_len = std.unicode.utf8ByteSequenceLength(bytes[last]) catch 1;
+                line.truncated = seq_len > bytes.len - last;
+            }
+        }
+
+        pub fn width(line: LineMeasure) f32 {
+            return @ceil(@max(line.advance, 0.0));
+        }
+    };
+
+    pub fn lineMeasure(self: *const TextAtlas, font_id: u16, font_size: u16, letter_spacing: u16) LineMeasure {
+        const picked = self.pickFace(font_id, font_size);
+        return .{ .picked = picked, .table = &self.kern[picked.kern_font], .spacing = @as(f32, @floatFromInt(letter_spacing)) + picked.tracking };
+    }
+
     pub fn measureText(
         self: *const TextAtlas,
         text: []const u8,
@@ -565,29 +610,11 @@ pub const TextAtlas = struct {
         font_size: u16,
         letter_spacing: u16,
     ) clay.Clay_Dimensions {
-        const picked = self.pickFace(font_id, font_size);
-        const face = picked.face;
-        const scale = picked.scale;
-        const ls: f32 = @as(f32, @floatFromInt(letter_spacing)) + picked.tracking;
-
-        var width: f32 = 0.0;
-        var i: usize = 0;
-        const table = &self.kern[picked.kern_font];
-        var row = &no_kern_row;
-        while (i < text.len) {
-            const gi = nextGlyph(text, &i);
-            if (kernClass(gi)) |class| {
-                const units = row[class];
-                if (units != 0) width += @as(f32, @floatFromInt(units)) * face.unit_scale * scale;
-                row = table[class * KERN_N ..][0..KERN_N];
-            } else row = &no_kern_row;
-            width += face.glyphs[gi].xadvance * scale + ls;
-        }
-        const height = (face.ascent - face.descent) * scale;
-        return .{
-            .width = @ceil(@max(width, 0.0)),
-            .height = @ceil(@max(height, @as(f32, @floatFromInt(font_size)))),
-        };
+        var line = self.lineMeasure(font_id, font_size, letter_spacing);
+        line.extend(text);
+        const face = line.picked.face;
+        const height = (face.ascent - face.descent) * line.picked.scale;
+        return .{ .width = line.width(), .height = @ceil(@max(height, @as(f32, @floatFromInt(font_size)))) };
     }
 
     /// Callback adapter compatible with `ui.MeasureTextFn`.

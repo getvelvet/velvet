@@ -152,6 +152,10 @@ class VelvetEngineView(
          */
         fun onEngineRecreated()
 
+        fun onCompressedArtSupportChanged(supported: Boolean) = Unit
+
+        fun onCompressedUploadFailed(key: String, permanent: Boolean) = Unit
+
         fun onEngineFailed(reason: String)
     }
 
@@ -420,6 +424,8 @@ class VelvetEngineView(
                 byteCount = art.byteCount,
                 variant = art.variant.ordinal,
                 priority = priority,
+                glFormat = art.glFormat,
+                levels = art.levels,
                 onRelease = { art.release() },
             ),
         )
@@ -477,8 +483,11 @@ class VelvetEngineView(
             val startNanos = System.nanoTime()
             VelvetNativeBridge.nativeSetShaderCacheDir(File(context.cacheDir, "velvet-shaders").absolutePath)
             VelvetNativeBridge.nativeInit(width, height)
+            val compressedFormats = VelvetNativeBridge.compressedArtFormats()
+            val etc2Supported = (compressedFormats and Etc2Art.COMPRESSED_FORMAT_BIT_ETC2_RGB8) != 0
             val ms = (System.nanoTime() - startNanos) / 1_000_000
-            Log.i(TAG, "nativeInit ${width}x${height} took ${ms}ms")
+            Log.i(TAG, "nativeInit ${width}x${height} took ${ms}ms (etc2=$etc2Supported)")
+            main.post { listener.onCompressedArtSupportChanged(etc2Supported) }
             initialised = true
             freshContext = false
             transparentIdle = false
@@ -614,13 +623,24 @@ class VelvetEngineView(
     private fun uploadWithinBudget() {
         var uploaded = 0
         var count = 0
-        while (true) {
+        while (count < MAX_UPLOADS_PER_FRAME) {
             val remaining = UPLOAD_BYTES_PER_FRAME - uploaded
             val t = textures.pollWithinBudget(remaining, forceOne = count == 0) ?: return
+            var compressedStatus = 0
             try {
-                VelvetNativeBridge.uploadTexture(t.key, t.buffer, t.byteCount, t.width, t.height, t.variant)
+                if (t.glFormat != 0) {
+                    compressedStatus = VelvetNativeBridge.uploadTextureCompressed(
+                        t.key, t.buffer, t.byteCount, t.width, t.height, t.glFormat, t.levels,
+                    )
+                } else {
+                    VelvetNativeBridge.uploadTexture(t.key, t.buffer, t.byteCount, t.width, t.height, t.variant)
+                }
             } finally {
                 t.release()
+            }
+            if (compressedStatus != 0) {
+                val permanent = compressedStatus == 1
+                main.post { listener.onCompressedUploadFailed(t.key, permanent) }
             }
             uploaded += t.byteCount
             count++
@@ -648,6 +668,8 @@ class VelvetEngineView(
         private const val UI_HEIGHT = 1080
         /** Cap per-frame upload budget at 4 MiB (always allowing at least 1 texture) for smooth Mali pacing. */
         const val UPLOAD_BYTES_PER_FRAME = 4 * 1024 * 1024
+        /** Cap per-frame upload count so 8x-smaller ETC2 textures never burst-upload dozens in one frame. */
+        const val MAX_UPLOADS_PER_FRAME = 8
         private const val MAX_COMMANDS_PER_FRAME = 16
     }
 }

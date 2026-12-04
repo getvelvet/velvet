@@ -482,3 +482,45 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeUploadTextureDirect
     defer release_key(env, key, chars);
     return @intFromBool(eng.tryUploadTextureRgba(std.mem.span(chars), width, height, bytes[0..expected]));
 }
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeCompressedArtFormats(
+    _: [*c]jni.JNIEnv,
+    _: jni.jclass,
+) callconv(.C) jni.jint {
+    const eng = engine.getGlobal() orelse return 0;
+    return eng.compressedArtFormats();
+}
+
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeUploadTextureCompressed(
+    env: [*c]jni.JNIEnv,
+    _: jni.jclass,
+    key: jni.jstring,
+    data: jni.jobject,
+    byte_count: jni.jint,
+    width: jni.jint,
+    height: jni.jint,
+    gl_format: jni.jint,
+    levels: jni.jint,
+) callconv(.C) jni.jint {
+    const eng = engine.getGlobal() orelse return 2;
+    if (env == null or key == null or data == null or byte_count <= 0) return 2;
+    const expected = @import("../render/textures.zig").etc2ByteCount(width, height, levels) orelse return 2;
+    if (@as(usize, @intCast(byte_count)) != expected) return 2;
+    const fns = env.*.*;
+    const capacity = fns.GetDirectBufferCapacity orelse return 2;
+    const address = fns.GetDirectBufferAddress orelse return 2;
+    if (capacity(env, data) < @as(jni.jlong, @intCast(expected))) return 2;
+    const bytes: [*]const u8 = @ptrCast(address(env, data) orelse return 2);
+    const get_key = fns.GetStringUTFChars orelse return 2;
+    const release_key = fns.ReleaseStringUTFChars orelse return 2;
+    const chars = get_key(env, key, null) orelse return 2;
+    defer release_key(env, key, chars);
+    return eng.tryUploadTextureCompressed(
+        std.mem.span(chars),
+        width,
+        height,
+        gl_format,
+        levels,
+        bytes[0..expected],
+    );
+}

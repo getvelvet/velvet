@@ -94,7 +94,6 @@ pub const MediaCard = struct {
     focus_rgb: core.Rgb, // placeholder-art tint only (never used for chrome)
     ambient_rgb: core.Rgb,
     corner_radius: f32,
-    elapsed_secs: f32,
     reduced_motion: bool,
     bottom_scrim: f32, // 0 = none (posters), ~0.85 for Continue Watching overlays
     progress: f32, // <0 = none, else 0..1 slim champagne bar along the bottom edge
@@ -149,7 +148,7 @@ pub const ScrubBar = struct {
     alpha: f32,
     thin: bool, // 3px trailer scrub (no thumb)
     /// Normalized [start, end] spans (0..1) where the full scrub track thins to a 2px centreline.
-    skip_spans: [core.types.MAX_SKIP_SEGMENTS][2]f32 = .{ .{ 0.0, 0.0 } } ** core.types.MAX_SKIP_SEGMENTS,
+    skip_spans: [core.types.MAX_SKIP_SEGMENTS][2]f32 = .{.{ 0.0, 0.0 }} ** core.types.MAX_SKIP_SEGMENTS,
     /// Normalized chapter tick positions (0.02..0.98, 0 = unused) rendered as Fore-Edge notches.
     ticks: [core.types.MAX_CHAPTER_TICKS]f32 = .{0.0} ** core.types.MAX_CHAPTER_TICKS,
     /// Chapter Snap: the magnetized chapter's normalized start (0 = none), a taller Champagne

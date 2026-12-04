@@ -2138,6 +2138,17 @@ class MainActivity :
         searchResults?.let { requestSearchArt(it.second) }
     }
 
+    override fun onCompressedArtSupportChanged(supported: Boolean) {
+        artwork.compressedArt = supported
+    }
+
+    override fun onCompressedUploadFailed(key: String, permanent: Boolean) {
+        if (permanent) artwork.disableCompressedArtPermanently()
+        artwork.forget(key)
+        // Re-request immediately so the tile doesn't wait for the engine's 6s/90s retry window.
+        artwork.request(ArtRequest(key, ArtVariant.fromPath(key)))
+    }
+
     override fun onEngineFailed(reason: String) {
         val view = engineView ?: return
         engineView = null

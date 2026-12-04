@@ -9,6 +9,12 @@ pub const MAX_TEXTURES: usize = 160;
 pub const MAX_VRAM_BYTES: usize = 48 * 1024 * 1024;
 /// Max texture edge accepted from the host (GLES 3.0 guarantees 2048; TV GPUs report 4096+).
 pub const MAX_TEXTURE_EDGE: i32 = 4096;
+/// Compressed artwork container constants (verified against `etc2.rs` and `Etc2Art.kt`).
+pub const ETC2_MAGIC: [4]u8 = .{ 'V', 'E', 'T', '2' };
+pub const ETC2_CONTAINER_VERSION: u8 = 1;
+pub const ETC2_HEADER_BYTES: usize = 16;
+pub const GL_COMPRESSED_RGB8_ETC2: i32 = 0x9274;
+pub const COMPRESSED_FORMAT_BIT_ETC2_RGB8: i32 = 1;
 /// A visible art miss that has not been satisfied re-requests after this many frames (~6 s at 60 fps).
 pub const RETRY_FRAMES: u64 = 360;
 const PENDING_QUEUE_CAP: usize = 32;
@@ -50,6 +56,65 @@ pub fn rgbaByteCount(width: i32, height: i32) ?usize {
     if (width <= 0 or height <= 0 or width > MAX_TEXTURE_EDGE or height > MAX_TEXTURE_EDGE) return null;
     const px = std.math.mul(usize, @intCast(width), @intCast(height)) catch return null;
     return std.math.mul(usize, px, 4) catch null;
+}
+
+/// Exact number of mip levels in a full chain down to 1x1.
+pub fn maxMipLevels(width: usize, height: usize) usize {
+    if (width == 0 or height == 0) return 0;
+    const max_dim: u32 = @intCast(@max(width, height));
+    return 32 - @clz(max_dim);
+}
+
+/// Overflow-safe byte count for one ETC2 RGB8 mip level (8 bytes per 4x4 block).
+pub fn etc2LevelBytes(width: usize, height: usize) ?usize {
+    if (width == 0 or height == 0 or width > MAX_TEXTURE_EDGE or height > MAX_TEXTURE_EDGE) return null;
+    const bx = (width + 3) / 4;
+    const by = (height + 3) / 4;
+    const blocks = std.math.mul(usize, bx, by) catch return null;
+    return std.math.mul(usize, blocks, 8) catch return null;
+}
+
+/// Overflow-safe total byte count for `levels` concatenated ETC2 RGB8 mip levels starting at `width x height`.
+pub fn etc2ByteCount(width: i32, height: i32, levels: i32) ?usize {
+    if (width <= 0 or height <= 0 or width > MAX_TEXTURE_EDGE or height > MAX_TEXTURE_EDGE) return null;
+    const uw: usize = @intCast(width);
+    const uh: usize = @intCast(height);
+    const max_l = maxMipLevels(uw, uh);
+    if (levels <= 0 or @as(usize, @intCast(levels)) > max_l) return null;
+    var total: usize = 0;
+    var w = uw;
+    var h = uh;
+    for (0..@intCast(levels)) |_| {
+        const lvl = etc2LevelBytes(w, h) orelse return null;
+        total = std.math.add(usize, total, lvl) catch return null;
+        w = @max(1, w / 2);
+        h = @max(1, h / 2);
+    }
+    return total;
+}
+
+/// Probes the active GLES3 context for hardware-supported compressed artwork formats.
+pub fn queryCompressedArtFormats() i32 {
+    var count: gl.GLint = 0;
+    gl.glGetIntegerv(gl.GL_NUM_COMPRESSED_TEXTURE_FORMATS, &count);
+    if (count <= 0) return 0;
+    const n: usize = @min(@as(usize, @intCast(count)), 128);
+    var formats: [128]gl.GLint = undefined;
+    if (@as(usize, @intCast(count)) <= formats.len) {
+        gl.glGetIntegerv(gl.GL_COMPRESSED_TEXTURE_FORMATS, &formats);
+        for (formats[0..n]) |fmt| {
+            if (fmt == GL_COMPRESSED_RGB8_ETC2) return COMPRESSED_FORMAT_BIT_ETC2_RGB8;
+        }
+        return 0;
+    }
+    // Drivers advertising >128 formats: allocate dynamically on C allocator.
+    const alloc = std.heap.c_allocator.alloc(gl.GLint, @intCast(count)) catch return 0;
+    defer std.heap.c_allocator.free(alloc);
+    gl.glGetIntegerv(gl.GL_COMPRESSED_TEXTURE_FORMATS, alloc.ptr);
+    for (alloc) |fmt| {
+        if (fmt == GL_COMPRESSED_RGB8_ETC2) return COMPRESSED_FORMAT_BIT_ETC2_RGB8;
+    }
+    return 0;
 }
 
 pub const LogoAnalysis = struct {
@@ -140,6 +205,10 @@ pub const TextureCache = struct {
     revision_counter: u32 = 1,
     total_vram_bytes: usize = 0,
     texture_count: usize = 0,
+    /// True when the latest render frame drew at least one still-missing artwork key.
+    has_unloaded_art: bool = false,
+    /// True once the first compressed upload in this GL context passed `glGetError()`.
+    compressed_gl_verified: bool = false,
 
     pub fn init(allocator: std.mem.Allocator) TextureCache {
         return .{
@@ -172,6 +241,7 @@ pub const TextureCache = struct {
 
     pub fn nextFrame(self: *TextureCache) void {
         self.frame_counter += 1;
+        self.has_unloaded_art = false;
     }
 
     fn nextRevision(self: *TextureCache) u32 {
@@ -268,6 +338,82 @@ pub const TextureCache = struct {
         }
     }
 
+    /// Uploads a pre-compressed ETC2 RGB8 texture (level 0 first, concatenated mip chain).
+    /// Clearlogos require alpha and must stay on `uploadRgba`.
+    pub fn uploadCompressed(
+        self: *TextureCache,
+        key: []const u8,
+        width: i32,
+        height: i32,
+        gl_format: i32,
+        levels: i32,
+        data: []const u8,
+    ) !void {
+        if (key.len == 0) return error.EmptyTextureKey;
+        if (isClearlogoKey(key)) return error.ClearlogoRequiresRgba;
+        if (gl_format != GL_COMPRESSED_RGB8_ETC2) return error.UnsupportedCompressedFormat;
+        const expected = etc2ByteCount(width, height, levels) orelse return error.InvalidTextureSize;
+        if (data.len != expected) return error.TextureDataSizeMismatch;
+
+        const incoming_vram = expected;
+        if (incoming_vram > MAX_VRAM_BYTES) return error.TextureBudgetExceeded;
+
+        const existing = self.entries.getPtr(key);
+        const extra_vram = incoming_vram -| if (existing) |e| e.vram_bytes else 0;
+        const extra_slot: usize = if (existing != null and existing.?.tex_id != 0) 0 else 1;
+        if (!self.evictForBudget(key, extra_slot, extra_vram)) return error.TextureBudgetExceeded;
+
+        var owned_key: ?[]u8 = null;
+        if (existing == null) {
+            owned_key = try self.allocator.dupe(u8, key);
+            errdefer self.allocator.free(owned_key.?);
+            try self.entries.ensureUnusedCapacity(1);
+        }
+
+        errdefer if (owned_key) |k| self.allocator.free(k);
+        const created_tid = existing == null or existing.?.tex_id == 0;
+        var tid: gl.GLuint = if (existing) |e| e.tex_id else 0;
+        if (tid == 0) gl.glGenTextures(1, &tid);
+        if (tid == 0) return error.GlTextureCreateFailed;
+
+        // Clear any pre-existing error once before the first compressed upload in
+        // this context so a driver rejection surfaces cleanly and falls back to RGBA.
+        if (!self.compressed_gl_verified) {
+            while (gl.glGetError() != gl.GL_NO_ERROR) {}
+        }
+        uploadCompressedLevels(tid, @intCast(width), @intCast(height), @intCast(gl_format), @intCast(levels), data);
+        if (!self.compressed_gl_verified) {
+            if (gl.glGetError() != gl.GL_NO_ERROR) {
+                if (created_tid) gl.glDeleteTextures(1, &tid);
+                return error.GlCompressedUploadFailed;
+            }
+            self.compressed_gl_verified = true;
+        }
+
+        const rev = self.nextRevision();
+        const entry: *CachedTexture = if (existing) |e| e else blk: {
+            self.entries.putAssumeCapacity(owned_key.?, .{
+                .key = owned_key.?,
+                .tex_id = tid,
+                .width = 0,
+                .height = 0,
+                .vram_bytes = 0,
+                .last_used_frame = self.frame_counter - 1,
+                .is_uploaded = true,
+            });
+            break :blk self.entries.getPtr(owned_key.?).?;
+        };
+        self.total_vram_bytes = self.total_vram_bytes -| entry.vram_bytes + incoming_vram;
+        self.texture_count += extra_slot;
+        entry.tex_id = tid;
+        entry.width = width;
+        entry.height = height;
+        entry.vram_bytes = incoming_vram;
+        entry.is_uploaded = true;
+        entry.revision = rev;
+        entry.request_frame = 0;
+    }
+
     fn alreadyQueued(self: *const TextureCache, key: []const u8) bool {
         for (self.pending_loads.items) |k| {
             if (std.mem.eql(u8, k, key)) return true;
@@ -291,6 +437,7 @@ pub const TextureCache = struct {
     /// Re-requests a visible, still-missing artwork after a backoff (or immediately if never enqueued).
     fn maybeRetry(self: *TextureCache, entry: *CachedTexture) void {
         if (entry.is_uploaded) return;
+        self.has_unloaded_art = true;
         if (entry.request_frame != 0 and self.frame_counter -% entry.request_frame < RETRY_FRAMES) return;
         if (self.requestLoad(entry.key)) entry.request_frame = self.frame_counter;
     }
@@ -412,7 +559,7 @@ pub const TextureCache = struct {
                 // Never evict something drawn this frame (keeps a stationary wall resident).
                 if (kv.value_ptr.tex_id == 0 or kv.value_ptr.last_used_frame >= self.frame_counter or
                     std.mem.eql(u8, kv.key_ptr.*, keep)) continue;
-                const heavy = vram_pressure and kv.value_ptr.vram_bytes >= 2 * 1024 * 1024;
+                const heavy = vram_pressure and (isBackdropKey(kv.key_ptr.*) or kv.value_ptr.vram_bytes >= 2 * 1024 * 1024);
                 const better = if (best_key == null)
                     true
                 else if (heavy != best_is_heavy)
@@ -451,12 +598,56 @@ fn uploadSubImage(tid: gl.GLuint, ptr: [*]const u8, row_len: usize, x0: usize, y
     gl.glPixelStorei(gl.GL_UNPACK_SKIP_PIXELS, 0);
     gl.glPixelStorei(gl.GL_UNPACK_SKIP_ROWS, 0);
     gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_BASE_LEVEL, 0);
     if (mipmaps) {
+        const max_level: gl.GLint = @intCast(maxMipLevels(w, h) -| 1);
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, max_level);
         gl.glGenerateMipmap(gl.GL_TEXTURE_2D);
         gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR_MIPMAP_LINEAR);
     } else {
+        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, 0);
         gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR);
     }
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
+}
+
+fn uploadCompressedLevels(
+    tid: gl.GLuint,
+    width: usize,
+    height: usize,
+    gl_format: gl.GLenum,
+    levels: usize,
+    data: []const u8,
+) void {
+    gl.glBindTexture(gl.GL_TEXTURE_2D, tid);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_BASE_LEVEL, 0);
+    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, @intCast(levels - 1));
+    var w = width;
+    var h = height;
+    var offset: usize = 0;
+    for (0..levels) |level| {
+        const level_bytes = etc2LevelBytes(w, h) orelse unreachable;
+        gl.glCompressedTexImage2D(
+            gl.GL_TEXTURE_2D,
+            @intCast(level),
+            gl_format,
+            @intCast(w),
+            @intCast(h),
+            0,
+            @intCast(level_bytes),
+            data.ptr + offset,
+        );
+        offset += level_bytes;
+        w = @max(1, w / 2);
+        h = @max(1, h / 2);
+    }
+    gl.glTexParameteri(
+        gl.GL_TEXTURE_2D,
+        gl.GL_TEXTURE_MIN_FILTER,
+        if (levels > 1) gl.GL_LINEAR_MIPMAP_LINEAR else gl.GL_LINEAR,
+    );
     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);
     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
@@ -509,4 +700,14 @@ fn generateFastCinemaGradient(
             out[off + 3] = 255;
         }
     }
+}
+
+test "etc2ByteCount matches VET2 container sizes and rejects invalid bounds" {
+    try std.testing.expectEqual(@as(?usize, 90_912), etc2ByteCount(300, 450, 9));
+    try std.testing.expectEqual(@as(?usize, 153_960), etc2ByteCount(640, 360, 10));
+    try std.testing.expectEqual(@as(?usize, 460_800), etc2ByteCount(1280, 720, 1));
+    try std.testing.expectEqual(@as(?usize, null), etc2ByteCount(0, 450, 1));
+    try std.testing.expectEqual(@as(?usize, null), etc2ByteCount(300, 450, 0));
+    try std.testing.expectEqual(@as(?usize, null), etc2ByteCount(300, 450, 10));
+    try std.testing.expectEqual(@as(?usize, null), etc2ByteCount(MAX_TEXTURE_EDGE + 1, 64, 1));
 }

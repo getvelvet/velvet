@@ -267,67 +267,66 @@ impl SubtitleService {
             });
         }
 
-        let hashed_hit = match hashed {
-            Some((hash, size)) => {
-                let url = build_hashed_search_url(
-                    &self.opensubtitles_base,
-                    stremio_type,
-                    &resource_id,
-                    hash,
-                    size,
-                    normalized_filename.as_deref(),
-                );
-                match self
-                    .fetch_and_rank(&url, &resource_id, &wanted, normalized_filename.as_deref(), hint)
-                    .await
-                {
-                    Ok(hit) if !hit.0.is_empty() => Some(hit),
-                    Ok(_) => None,
-                    Err(err) => {
-                        tracing::debug!(resource_id = %resource_id, error = %err, "hash-scoped subtitle query failed");
-                        None
-                    }
-                }
-            }
-            None => None,
-        };
-        let (ranked, registrations, companions) = if let Some(hit) = hashed_hit {
-            hit
-        } else if let Some(ref fname) = normalized_filename {
-            let scoped_url = build_search_url(
+        let filename = normalized_filename.as_deref();
+        let hash_url = hashed.map(|(hash, size)| {
+            build_hashed_search_url(
                 &self.opensubtitles_base,
                 stremio_type,
                 &resource_id,
-                Some(fname),
-            );
-            match self
-                .fetch_and_rank(&scoped_url, &resource_id, &wanted, Some(fname), hint)
-                .await
-            {
-                Ok(hit) if !hit.0.is_empty() => hit,
-                Ok(_) => {
-                    let bare_url =
-                        build_search_url(&self.opensubtitles_base, stremio_type, &resource_id, None);
-                    self.fetch_and_rank(&bare_url, &resource_id, &wanted, Some(fname), hint)
-                        .await?
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        resource_id = %resource_id,
-                        error = %err,
-                        "filename-scoped subtitle query failed; falling back to bare query"
-                    );
-                    let bare_url =
-                        build_search_url(&self.opensubtitles_base, stremio_type, &resource_id, None);
-                    self.fetch_and_rank(&bare_url, &resource_id, &wanted, Some(fname), hint)
-                        .await?
+                hash,
+                size,
+                filename,
+            )
+        });
+        let filename_url = filename.map(|name| {
+            build_search_url(&self.opensubtitles_base, stremio_type, &resource_id, Some(name))
+        });
+        let fetch = |url| self.fetch_search(url, &resource_id);
+        // Rank in priority order, not arrival order. An unused hedge must never
+        // register tokens, a slow filename hedge must never delay a usable hash
+        // hit, and a tier with only filtered entries is still a miss.
+        let rank = |raw| self.rank_and_register(raw, &wanted, filename, hint);
+        let try_rank = |scope: &str, result: Result<Vec<StremioSubtitleEntry>>| match result.map(rank) {
+            Ok(hit) => (!hit.0.is_empty()).then_some(hit),
+            Err(err) => {
+                tracing::debug!(%resource_id, scope, error = %err, "scoped subtitle query failed");
+                None
+            }
+        };
+        let scoped_hit = match (hash_url.as_deref(), filename_url.as_deref()) {
+            (Some(hash), Some(name)) => {
+                let mut hash_fut = std::pin::pin!(fetch(hash));
+                let mut name_fut = std::pin::pin!(fetch(name));
+                tokio::select! {
+                    biased;
+                    hash_res = &mut hash_fut => {
+                        if let Some(hit) = try_rank("hash", hash_res) {
+                            // Drop the in-flight filename hedge immediately on a usable hash hit.
+                            Some(hit)
+                        } else {
+                            try_rank("filename", name_fut.await)
+                        }
+                    }
+                    name_res = &mut name_fut => {
+                        // Hold filename raw entries until the higher-priority hash query finishes.
+                        if let Some(hit) = try_rank("hash", hash_fut.await) {
+                            Some(hit)
+                        } else {
+                            try_rank("filename", name_res)
+                        }
+                    }
                 }
             }
+            (Some(hash), None) => try_rank("hash", fetch(hash).await),
+            (None, Some(name)) => try_rank("filename", fetch(name).await),
+            (None, None) => None,
+        };
+        let (ranked, registrations, companions) = if let Some(hit) = scoped_hit {
+            hit
         } else {
             let bare_url =
                 build_search_url(&self.opensubtitles_base, stremio_type, &resource_id, None);
-            self.fetch_and_rank(&bare_url, &resource_id, &wanted, None, hint)
-                .await?
+            rank(self.fetch_search(&bare_url, &resource_id).await?)
         };
 
         {
@@ -352,18 +351,7 @@ impl SubtitleService {
         })
     }
 
-    async fn fetch_and_rank(
-        &self,
-        url: &str,
-        resource_id: &str,
-        wanted: &[String],
-        filename: Option<&str>,
-        hint: &VideoHint,
-    ) -> Result<(
-        Vec<ExternalSubtitle>,
-        Vec<(String, RegisteredSubtitle)>,
-        Vec<(String, Vec<CompanionCandidate>)>,
-    )> {
+    async fn fetch_search(&self, url: &str, resource_id: &str) -> Result<Vec<StremioSubtitleEntry>> {
         let mut resp = self
             .http
             .get(url)
@@ -397,8 +385,7 @@ impl SubtitleService {
 
         let parsed: StremioSubtitlesEnvelope = serde_json::from_slice(&body)
             .context("invalid subtitle search JSON")?;
-        let raw_subs = parsed.subtitles.unwrap_or_default();
-        Ok(self.rank_and_register(raw_subs, wanted, filename, hint))
+        Ok(parsed.subtitles.unwrap_or_default())
     }
 
     /// Fetch, normalize to UTF-8, and serve a previously registered subtitle file.

@@ -30,6 +30,7 @@ object VelvetNativeBridge {
     @Volatile private var remoteSkipSegmentSupported = true
     @Volatile private var playbackInfoSupported = true
     @Volatile private var videoGeometrySupported = true
+    @Volatile private var compressedArtSupported = true
 
     /** Null when the library loaded; otherwise why the shell is running its fallback canvas. */
     val loadError: String? = try {
@@ -87,6 +88,45 @@ object VelvetNativeBridge {
         }
         val bytes = bufferToByteArray(rgba, byteCount)
         nativeUploadTextureRgba(key, width, height, bytes)
+    }
+
+    /** Returns the active GL context's supported compressed artwork bitmask, or 0 if unsupported/unexported. */
+    fun compressedArtFormats(): Int {
+        if (!compressedArtSupported) return 0
+        return try {
+            nativeCompressedArtFormats()
+        } catch (_: UnsatisfiedLinkError) {
+            compressedArtSupported = false
+            Log.d(TAG, "nativeCompressedArtFormats not exported by this lib$LIBRARY.so")
+            0
+        }
+    }
+
+    /**
+     * Zero-copy direct-buffer compressed texture upload (ETC2 mip chain).
+     * Returns `0` on success, `1` on permanent format/GL rejection or missing export,
+     * or `2` on transient/budget failure.
+     */
+    fun uploadTextureCompressed(
+        key: String,
+        data: ByteBuffer,
+        byteCount: Int,
+        width: Int,
+        height: Int,
+        glFormat: Int,
+        levels: Int,
+    ): Int {
+        if (!compressedArtSupported) return 1
+        if (!data.isDirect || byteCount <= 0 || byteCount > data.capacity()) return 2
+        return try {
+            data.position(0)
+            data.limit(byteCount)
+            nativeUploadTextureCompressed(key, data, byteCount, width, height, glFormat, levels)
+        } catch (_: UnsatisfiedLinkError) {
+            compressedArtSupported = false
+            Log.d(TAG, "nativeUploadTextureCompressed not exported by this lib$LIBRARY.so")
+            1
+        }
     }
 
     /** Optional background pre-inflation of the embedded glyph atlas; safe before [nativeInit]. */
@@ -287,6 +327,20 @@ object VelvetNativeBridge {
         height: Int,
         variant: Int,
     ): Boolean
+
+    /** Bitmask of compressed artwork formats supported by the active GL context (bit 0 = ETC2 RGB8). */
+    external fun nativeCompressedArtFormats(): Int
+
+    /** Zero-copy direct ByteBuffer compressed texture upload (0 = ok, 1 = format/GL rejected, 2 = transient). */
+    external fun nativeUploadTextureCompressed(
+        key: String,
+        data: ByteBuffer,
+        byteCount: Int,
+        width: Int,
+        height: Int,
+        glFormat: Int,
+        levels: Int,
+    ): Int
 
     external fun nativeDestroy()
 }

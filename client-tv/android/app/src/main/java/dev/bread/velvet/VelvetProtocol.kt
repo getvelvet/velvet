@@ -797,6 +797,39 @@ object BrainUrls {
     /** The player only ever opens http(s), whatever the brain or engine hands over. */
     fun isHttp(url: String): Boolean =
         url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
+
+    /** True when [baseUrl] points to a local LAN/loopback Brain (not Tailscale CGNAT/IPv6 or WAN). */
+    fun isLanUrl(baseUrl: String): Boolean {
+        val rawHost = baseUrl.toHttpUrlOrNull()?.host?.trimEnd('.')?.lowercase() ?: return false
+        val host = rawHost.removePrefix("[").removeSuffix("]")
+        if (host == "localhost" || host == "::1" || host.endsWith(".local") ||
+            host.endsWith(".lan") || host.endsWith(".home.arpa") || host.endsWith(".internal")
+        ) return true
+        if (host.endsWith(".ts.net")) return false
+        if (':' in host) {
+            // IPv6 literal: loopback handled above; allow link-local (fe80::/10) and ULA (fc00::/7)
+            // except Tailscale's fd7a:115c:a1e0::/48 range. Public IPv6 is WAN.
+            if (host.startsWith("fd7a:115c:a1e0:")) return false
+            val firstGroup = host.substringBefore(':').toIntOrNull(16) ?: return false
+            val isLinkLocal = (firstGroup and 0xFFC0) == 0xFE80
+            val isUla = (firstGroup and 0xFE00) == 0xFC00
+            return isLinkLocal || isUla
+        }
+        val parts = host.split('.')
+        if (parts.size == 4) {
+            val a = parts[0].toIntOrNull()
+            val b = parts[1].toIntOrNull()
+            val c = parts[2].toIntOrNull()
+            val d = parts[3].toIntOrNull()
+            if (a != null && b != null && c != null && d != null &&
+                a in 0..255 && b in 0..255 && c in 0..255 && d in 0..255
+            ) {
+                return a == 127 || a == 10 || (a == 192 && b == 168) ||
+                    (a == 172 && b in 16..31) || (a == 169 && b == 254)
+            }
+        }
+        return '.' !in host
+    }
 }
 
 /**

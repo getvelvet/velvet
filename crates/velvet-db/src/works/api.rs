@@ -619,6 +619,44 @@ impl VelvetDb {
         aliases_for_external_conn(&conn, namespace, entity_kind, external_id).await
     }
 
+    /// Batch equivalent of `aliases_for_external`, grouped by normalized ID
+    /// with each group in alias-id order.
+    pub async fn aliases_for_externals(
+        &self,
+        namespace: &str,
+        entity_kind: &str,
+        external_ids: &[&str],
+    ) -> Result<HashMap<String, Vec<EntityAlias>>> {
+        let mut out: HashMap<String, Vec<EntityAlias>> = HashMap::new();
+        if external_ids.is_empty() {
+            return Ok(out);
+        }
+        let mut ids: Vec<_> = external_ids
+            .iter()
+            .map(|id| normalize_external_id(namespace, id))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let conn = self.lock_conn().await?;
+        for chunk in ids.chunks(IN_CHUNK) {
+            let mut params = vec![text(namespace), text(entity_kind)];
+            params.extend(chunk.iter().map(|id| text(id.as_str())));
+            let sql = format!(
+                "SELECT {ALIAS_COLS} FROM entity_aliases \
+                 WHERE namespace = ?1 AND entity_kind = ?2 AND external_id {} \
+                 ORDER BY external_id, alias_id",
+                padded_in(3, chunk.len(), &mut params)
+            );
+            let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
+            while let Some(row) = rows.next().await? {
+                if let Some(alias) = decode_alias(&row)? {
+                    out.entry(alias.external_id.clone()).or_default().push(alias);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Resolve an external id to a canonical work. See [`choose_alias`] for
     /// the ranking; ambiguity is reported, never guessed.
     pub async fn resolve_work(
@@ -2837,17 +2875,21 @@ async fn work_domain(conn: &Connection, work_id: i64) -> Result<Option<WorkDomai
     }
 }
 
+fn normalize_external_id(namespace: &str, external_id: &str) -> String {
+    if namespace == "imdb" {
+        external_id.trim().to_ascii_lowercase()
+    } else {
+        external_id.trim().to_string()
+    }
+}
+
 async fn aliases_for_external_conn(
     conn: &Connection,
     namespace: &str,
     entity_kind: &str,
     external_id: &str,
 ) -> Result<Vec<EntityAlias>> {
-    let external_id = if namespace == "imdb" {
-        external_id.trim().to_ascii_lowercase()
-    } else {
-        external_id.trim().to_string()
-    };
+    let external_id = normalize_external_id(namespace, external_id);
     let mut rows = conn
         .prepare_cached(&format!(
             "SELECT {ALIAS_COLS} FROM entity_aliases WHERE namespace = ?1 AND entity_kind = ?2 AND external_id = ?3 \

@@ -263,6 +263,7 @@ impl Prober {
             .filter(|&size| partial_ok && size >= OS_HASH_MIN_SIZE)
             .map(|size| size - HEAD_WINDOW);
         let mut saved_tail: Option<(u64, Vec<u8>)> = None;
+        let mut failed_offsets: Vec<u64> = Vec::new();
         let settle = |sparse: &SparseBytes, why: &str| {
             partial(sparse).ok_or_else(|| anyhow!("{why}"))
         };
@@ -276,11 +277,7 @@ impl Prober {
                 Step::Done(facts) => (Some(facts), Vec::new()),
                 Step::Fail(reason) => bail!("container parse failed: {reason}"),
                 _ if !partial_ok => break settle(&sparse, "server ignores Range")?,
-                Step::Need { offset, len } => {
-                    // MKV has already sized its requests, including header-only reads.
-                    let len = if container == Container::Mp4 { len.max(MIN_NEED) } else { len };
-                    (None, vec![(offset, len)])
-                }
+                Step::Need { offset, len } => (None, vec![(offset, len)]),
                 Step::NeedMany(needs) => (None, needs),
             };
             let mut clamped_needs = Vec::with_capacity(needs.len());
@@ -288,6 +285,8 @@ impl Prober {
                 if total.is_some_and(|size| offset >= size) {
                     bail!("parser asked past the end of the file");
                 }
+                // MKV has already sized its windows, including header-only reads.
+                let len = if container == Container::Mp4 { len.max(MIN_NEED) } else { len };
                 let len = total.map_or(len, |size| len.min(size - offset)).min(MAX_NEED);
                 if len != 0 {
                     clamped_needs.push((offset, len));
@@ -312,6 +311,9 @@ impl Prober {
                 None
             };
             for (offset, len) in merged_needs {
+                if failed_offsets.contains(&offset) {
+                    continue;
+                }
                 let len = tail_at.map_or(len, |end| len.min(end.saturating_sub(offset)));
                 if len != 0 && !batch.reserve(offset, len.min(MAX_NEED)) {
                     break;
@@ -329,6 +331,7 @@ impl Prober {
             windows += batch.ranges.len();
             let replies = self.fetch_batch(url, headers, &batch, deadline).await;
             let mut fetch_error = None;
+            let mut inserted_parser = false;
             for ((offset, _), reply) in batch.ranges.into_iter().zip(replies) {
                 if Some(offset) == tail_at {
                     // A short or stale hash read is optional, not parser evidence.
@@ -339,22 +342,29 @@ impl Prober {
                         saved_tail = Some((offset, reply.bytes.clone()));
                         if ready.is_none() {
                             sparse.insert(offset, reply.bytes);
+                            inserted_parser = true;
                         }
                     }
                 } else {
                     match reply {
                         Ok(reply) if reply.consistent_with(total, &mut validator) => {
                             sparse.insert(offset, reply.bytes);
+                            inserted_parser = true;
                         }
                         Ok(_) => bail!("stream changed between range requests"),
-                        Err(err) => fetch_error = Some(err),
+                        Err(err) => {
+                            failed_offsets.push(offset);
+                            fetch_error = Some(err);
+                        }
                     }
                 }
             }
             if let Some(facts) = ready {
                 break facts;
             }
-            if let Some(err) = fetch_error {
+            if let Some(err) = fetch_error
+                && !inserted_parser
+            {
                 break settle(&sparse, &format!("{err:#}"))?;
             }
         };

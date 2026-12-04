@@ -16,23 +16,28 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
-/** Tightly packed straight-alpha RGBA8, top row first, backed by a direct [ByteBuffer]. */
+/** Tightly packed RGBA8 or pre-compressed ETC2 artwork backed by a direct [ByteBuffer]. */
 class DecodedArt(
     val width: Int,
     val height: Int,
     val buffer: ByteBuffer,
     val byteCount: Int = buffer.remaining(),
     val variant: ArtVariant = ArtVariant.BACKDROP,
+    val glFormat: Int = 0,
+    val levels: Int = 1,
     private val onRelease: ((ByteBuffer) -> Unit)? = null,
 ) {
     private val released = AtomicBoolean(false)
+
+    val isCompressed: Boolean
+        get() = glFormat != 0
 
     constructor(
         width: Int,
         height: Int,
         rgba: ByteArray,
         variant: ArtVariant = ArtVariant.BACKDROP,
-    ) : this(width, height, ByteBuffer.wrap(rgba), rgba.size, variant, null)
+    ) : this(width, height, ByteBuffer.wrap(rgba), rgba.size, variant, 0, 1, null)
 
     /** Copies out a heap ByteArray for unit tests and legacy fallback upload. */
     val rgba: ByteArray
@@ -141,6 +146,19 @@ class ArtworkLoader(
     @Volatile private var base = ""
     @Volatile private var generation = 0
     @Volatile private var screenGeneration = 0
+    @Volatile private var compressedArtCapable = false
+    @Volatile private var compressedArtDisabledByFailure = false
+
+    var compressedArt: Boolean
+        get() = compressedArtCapable && !compressedArtDisabledByFailure
+        set(value) {
+            compressedArtCapable = value
+        }
+
+    /** Permanently disables compressed artwork for this process after a driver/format rejection. */
+    fun disableCompressedArtPermanently() {
+        compressedArtDisabledByFailure = true
+    }
 
     internal val isIdle: Boolean
         get() = queue.isEmpty() && workers.activeCount == 0
@@ -283,7 +301,13 @@ class ArtworkLoader(
                 failures.block(key)
                 return
             }
-            val encoded = http.newCall(Request.Builder().url(url).build()).execute().use { response ->
+            val requestEtc2 = compressedArt &&
+                ticket.request.variant != ArtVariant.CLEARLOGO &&
+                key.startsWith("/api/v1/artwork/") &&
+                '?' !in key &&
+                BrainUrls.isLanUrl(base)
+            val requestUrl = if (requestEtc2) "$url?fmt=etc2" else url
+            val encoded = http.newCall(Request.Builder().url(requestUrl).build()).execute().use { response ->
                 if (!response.isSuccessful) {
                     // "Busy, come back later" says nothing about the image.
                     if (response.code != 429 && response.code != 503) failures.record(key)
@@ -291,7 +315,11 @@ class ArtworkLoader(
                 }
                 BoundedBody.bytes(response.body ?: throw IOException("empty body"), BoundedBody.MAX_ARTWORK_BYTES)
             }
-            val art = decodeFn(encoded, ticket.request.variant)
+            val art = if (Etc2Art.isVet2(encoded)) {
+                if (requestEtc2) Etc2Art.parseInto(encoded, ticket.request.variant, bufferPool) else null
+            } else {
+                decodeFn(encoded, ticket.request.variant)
+            }
             if (art == null) {
                 failures.record(key)
                 throw IOException("undecodable image")
@@ -301,7 +329,14 @@ class ArtworkLoader(
                 art.release()
                 return
             }
-            if (ticket.budgeted) prefetchedBytes.addAndGet(art.byteCount.toLong())
+            if (ticket.budgeted) {
+                val budgetBytes = if (art.isCompressed) {
+                    art.width.toLong() * art.height.toLong() * 4L
+                } else {
+                    art.byteCount.toLong()
+                }
+                prefetchedBytes.addAndGet(budgetBytes)
+            }
             sink(key, art, ticket.priority)
         } catch (e: ResponseTooLargeException) {
             failures.block(key) // it will not get smaller

@@ -572,14 +572,20 @@ async fn apply_crosswalk_ratings(
 /// `work_id` was cached earlier (catalog row, stored rail) before that
 /// bookmark existed. Clears such a `work_id` back to `None`.
 pub(crate) async fn clear_uncovered_legacy_work_ids(state: &BrainState, items: &mut [MediaItem]) {
-    for item in items.iter_mut() {
-        if item.work_id.is_none() || item.kind == MediaKind::Movie || !is_anime_card(item) {
-            continue;
-        }
-        if let Some(tmdb) = velvet_db::parse_tmdb_media_id(&item.id)
-            && !crate::anime_crosswalk::legacy_progress_covered(state, tmdb).await
-        {
-            item.work_id = None;
+    let candidates: Vec<(usize, u64)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.work_id.is_some() && item.kind != MediaKind::Movie && is_anime_card(item))
+        .filter_map(|(idx, item)| velvet_db::parse_tmdb_media_id(&item.id).map(|tmdb| (idx, tmdb)))
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let tmdb_ids: Vec<u64> = candidates.iter().map(|&(_, id)| id).collect();
+    let uncovered = crate::anime_crosswalk::uncovered_legacy_tmdb_ids(state, &tmdb_ids).await;
+    for (idx, tmdb) in candidates {
+        if uncovered.contains(&tmdb) {
+            items[idx].work_id = None;
         }
     }
 }
@@ -598,15 +604,33 @@ pub(crate) async fn dedupe_anime_identities(state: &BrainState, items: &mut Vec<
     if native.is_empty() {
         return;
     }
-    let mut drop: HashSet<usize> = HashSet::new();
-    for (li, legacy) in items.iter().enumerate() {
-        if legacy.kind == MediaKind::Movie {
-            continue;
+    let legacy_entries: Vec<(usize, String)> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.kind != MediaKind::Movie)
+        .filter_map(|(li, item)| velvet_db::parse_tmdb_media_id(&item.id).map(|tmdb| (li, tmdb.to_string())))
+        .collect();
+    if legacy_entries.is_empty() {
+        return;
+    }
+    let id_refs: Vec<&str> = legacy_entries.iter().map(|(_, s)| s.as_str()).collect();
+    let aliases_by_id = match state.db.aliases_for_externals("tmdb", "tv", &id_refs).await {
+        Ok(map) => map,
+        Err(_) => {
+            let mut map = HashMap::with_capacity(legacy_entries.len());
+            for (_, key) in &legacy_entries {
+                if !map.contains_key(key)
+                    && let Ok(rows) = state.db.aliases_for_external("tmdb", "tv", key).await
+                {
+                    map.insert(key.clone(), rows);
+                }
+            }
+            map
         }
-        let Some(tmdb) = velvet_db::parse_tmdb_media_id(&legacy.id) else { continue };
-        let Ok(aliases) = state.db.aliases_for_external("tmdb", "tv", &tmdb.to_string()).await else {
-            continue;
-        };
+    };
+    let mut drop: HashSet<usize> = HashSet::new();
+    for (li, key) in legacy_entries {
+        let Some(aliases) = aliases_by_id.get(&key) else { continue };
         let linked: HashSet<i64> = aliases
             .iter()
             .filter(|a| a.provenance == crate::anime_crosswalk::CROSSWALK_PROVENANCE && a.state == AliasState::Confirmed)

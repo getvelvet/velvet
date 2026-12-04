@@ -100,6 +100,8 @@ class PendingTexture(
     val variant: Int = ArtVariant.fromPath(key).ordinal,
     /** On screen now or about to be: uploaded first, and the last kind to be dropped. */
     priority: Boolean,
+    val glFormat: Int = 0,
+    val levels: Int = 1,
     private val onRelease: (() -> Unit)? = null,
 ) {
     @Volatile

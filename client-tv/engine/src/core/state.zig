@@ -8907,16 +8907,29 @@ pub const AppState = struct {
         return self.wall.swapping or !self.wall.content.isSettled() or !self.wall.scroll_y.isSettled();
     }
 
-    /// Slow visual changes and deadlines can tick at ~4 Hz once transitions settle.
-    pub fn wantsLowRateFrames(self: *const AppState) bool {
-        if (self.osdAutoHideRunning()) return false;
+    /// Wall-clock work other than the search caret, whose visible phase can
+    /// be keyed separately when retaining a settled presentation.
+    pub fn hasLowRateDeadlines(self: *const AppState) bool {
         return self.house_veil.on or self.houseLightsEligible() or self.trailer_dwelling or
             (self.trailer_active and !self.trailer_surface_ready) or
             self.feed_loading or self.series.loading or self.pairing.loading or
-            self.episode_tray.loading_season != null or (self.resume_prompt.open and self.resume_prompt.resolving) or
+            self.episode_tray.loading_season != null or (self.resume_prompt.open and self.resume_prompt.resolving);
+    }
+
+    pub fn showsSearchCaret(self: *const AppState) bool {
+        return (self.focus_zone == .search_keyboard and !self.drawerOpen()) or self.searchQuery().len > 0;
+    }
+
+    pub fn searchCaretLit(self: *const AppState) bool {
+        return self.showsSearchCaret() and (self.reduced_motion or @mod(self.elapsed_secs, 1.06) < 0.62);
+    }
+
+    /// Slow visual changes and deadlines can tick at ~4 Hz once transitions settle.
+    pub fn wantsLowRateFrames(self: *const AppState) bool {
+        if (self.osdAutoHideRunning()) return false;
+        return self.hasLowRateDeadlines() or
             (!self.playback.active and !self.post_episode.active and self.screen_mode == .browse and
-                self.section == .search and !self.reduced_motion and
-                ((self.focus_zone == .search_keyboard and !self.drawerOpen()) or self.searchQuery().len > 0));
+                self.section == .search and !self.reduced_motion and self.showsSearchCaret());
     }
 
     fn osdAutoHideRunning(self: *const AppState) bool {

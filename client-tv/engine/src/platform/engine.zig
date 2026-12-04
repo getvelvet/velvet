@@ -13,6 +13,8 @@ pub const VelvetEngine = struct {
     transparent_idle: bool = false,
     was_low_rate: bool = false,
     frame_status: i32 = 0,
+    retained: ?StableFrame = null,
+    retained_replays: u32 = 0,
     perf: if (is_android) FrameTelemetry else void = if (is_android) .{} else {},
 
     pub fn init(allocator: std.mem.Allocator, width: i32, height: i32) !*VelvetEngine {
@@ -30,6 +32,47 @@ pub const VelvetEngine = struct {
     }
 
     const Gfx = struct { renderer: *render_mod.GlesRenderer, ui: *ui_mod.VelvetUi };
+
+    /// Only settled, non-playback screens without pending deadlines may retain
+    /// frame-arena data and GPU geometry. Key the remaining time-driven visuals.
+    const StableFrame = struct {
+        section: core.Section,
+        screen: core.types.ScreenMode,
+        caret_lit: bool,
+        hour: u8,
+        minute: u8,
+        year: i32,
+        month: u8,
+        day: u8,
+        wday: u8,
+        utc_offset_secs: i32,
+
+        fn capture(state: *const core.AppState, moving: bool, ticking: bool) ?StableFrame {
+            if (moving or (ticking and state.hasLowRateDeadlines()) or state.playback.active or
+                state.post_episode.active or state.post_episode.tween.progress > core.state.OVERLAY_VISIBLE_EPS or
+                state.trailer_active or state.trailer_surface_ready) return null;
+            const clock = &state.clock;
+            return .{
+                .section = state.section,
+                .screen = state.screen_mode,
+                .caret_lit = state.screen_mode == .browse and state.section == .search and state.searchCaretLit(),
+                .hour = clock.hour,
+                .minute = clock.minute,
+                .year = clock.year,
+                .month = clock.month,
+                .day = clock.day,
+                .wday = clock.wday,
+                .utc_offset_secs = clock.utc_offset_secs,
+            };
+        }
+    };
+
+    /// All external writers of visual state must invalidate before touching it,
+    /// including before replacing data borrowed by the retained render list.
+    pub fn mutableState(self: *VelvetEngine) *core.AppState {
+        self.retained = null;
+        return &self.state;
+    }
 
     fn createGfx(allocator: std.mem.Allocator, width: i32, height: i32) !Gfx {
         var timer: ?std.time.Timer = std.time.Timer.start() catch null;
@@ -52,6 +95,7 @@ pub const VelvetEngine = struct {
         old.owns_atlas = false;
         old.deinitEx(false);
         self.renderer = next;
+        self.retained = null;
         self.transparent_idle = false;
         self.was_low_rate = false;
         self.frame_status = 0;
@@ -70,6 +114,7 @@ pub const VelvetEngine = struct {
 
     pub fn resize(self: *VelvetEngine, width: i32, height: i32) void {
         self.renderer.resize(width, height);
+        self.retained = null;
         self.transparent_idle = false;
     }
 
@@ -80,29 +125,44 @@ pub const VelvetEngine = struct {
         // focus/scroll never visibly jumps on input, while wall-clock timers still see real time.
         const max_motion_dt: f32 = if (self.was_low_rate) 1.0 / 60.0 else 0.1;
         self.state.updateWithMotionCap(dt_seconds, max_motion_dt);
+        const moving = self.state.needsNextFrame();
+        const ticking = !moving and self.state.wantsLowRateFrames();
+        const next = StableFrame.capture(&self.state, moving, ticking);
         const update_ns = if (timer) |*t| t.lap() else 0;
         if (self.state.transparentPlayback()) {
             // GLSurfaceView always calls eglSwapBuffers() after onDrawFrame(), so every
             // back buffer swapped while transparent must be cleared to (0, 0, 0, 0) or
             // stale triple-buffered overlay frames (tray / Up Next / OSD) will reappear.
             self.renderer.clear(true);
+            self.retained = null;
             self.transparent_idle = true;
         } else {
             self.transparent_idle = false;
-            const cmds = self.ui.layout(&self.state);
+            // When a settled screen has permanently missing art (e.g. a 404 clearlogo),
+            // still replay retained frames between periodic retry windows (~6 s at 4 Hz).
+            const retry_due = self.renderer.textures.has_unloaded_art and self.retained_replays >= 24;
+            const replay = next != null and !retry_due and std.meta.eql(next, self.retained);
+            const cmds = if (replay) null else self.ui.layout(&self.state);
             const layout_ns = if (timer) |*t| t.lap() else 0;
-            self.renderer.render(cmds, self.state.playback.active or self.state.trailer_surface_ready);
+            if (cmds) |list| {
+                self.retained_replays = 0;
+                self.renderer.render(list, self.state.playback.active or self.state.trailer_surface_ready, self.state.elapsed_secs);
+            } else {
+                self.retained_replays +|= 1;
+                self.renderer.replayStable(self.state.elapsed_secs);
+            }
+            self.retained = next;
             if (is_android) {
                 if (timer) |*t| self.perf.record(dt_seconds, update_ns, layout_ns, t.read(), self.renderer);
             }
         }
         self.forwardArtRequests();
-        self.frame_status = if (self.state.needsNextFrame()) 1 else 0;
+        self.frame_status = if (moving) 1 else 0;
         if (self.state.commands.items.len != 0) self.frame_status |= 2;
         if (self.transparent_idle) self.frame_status |= 4;
         // Bit 8: no full-rate work, but a slow (~4 Hz) wall-clock tick is wanted.
         if (self.frame_status & 1 == 0 and
-            (self.state.wantsLowRateFrames() or (!self.transparent_idle and self.renderer.animated_halo))) self.frame_status |= 8;
+            (ticking or (!self.transparent_idle and self.renderer.animated_halo))) self.frame_status |= 8;
         self.was_low_rate = (self.frame_status & 1 == 0) and (self.frame_status & 8 != 0);
     }
 
@@ -125,55 +185,55 @@ pub const VelvetEngine = struct {
 
     pub fn onDpadRepeat(self: *VelvetEngine, action_code: i32, is_repeat: bool) void {
         if (core.DpadAction.fromCode(action_code)) |action| {
-            self.state.onDpadRepeat(action, is_repeat);
+            self.mutableState().onDpadRepeat(action, is_repeat);
             self.frame_status |= 1;
         }
     }
 
     pub fn onSeekInput(self: *VelvetEngine, direction: i32, is_repeat: bool) void {
         if (direction == 0) return;
-        self.state.onSeekInput(if (direction < 0) -1 else 1, is_repeat);
+        self.mutableState().onSeekInput(if (direction < 0) -1 else 1, is_repeat);
         self.frame_status |= 1;
     }
 
     pub fn setHomeJson(self: *VelvetEngine, json: []const u8) void {
-        self.state.setHomeJson(json) catch |err| {
+        self.mutableState().setHomeJson(json) catch |err| {
             std.log.warn("Velvet setHomeJson failed: {}", .{err});
         };
     }
 
     pub fn setStreamsJson(self: *VelvetEngine, json: []const u8) void {
-        self.state.setStreamsJson(json) catch |err| {
+        self.mutableState().setStreamsJson(json) catch |err| {
             std.log.warn("Velvet setStreamsJson failed: {}", .{err});
         };
     }
 
     pub fn setFeedJson(self: *VelvetEngine, json: []const u8, append: bool) void {
-        self.state.setFeedJson(json, append) catch |err| {
+        self.mutableState().setFeedJson(json, append) catch |err| {
             std.log.warn("Velvet setFeedJson failed: {}", .{err});
         };
     }
 
     pub fn setDiscoveryJson(self: *VelvetEngine, json: []const u8) void {
-        self.state.setDiscoveryJson(json) catch |err| {
+        self.mutableState().setDiscoveryJson(json) catch |err| {
             std.log.warn("Velvet setDiscoveryJson failed: {}", .{err});
         };
     }
 
     pub fn setSeriesJson(self: *VelvetEngine, json: []const u8) void {
-        self.state.setSeriesJson(json) catch |err| {
+        self.mutableState().setSeriesJson(json) catch |err| {
             std.log.warn("Velvet setSeriesJson failed: {}", .{err});
         };
     }
 
     pub fn setPairingJson(self: *VelvetEngine, json: []const u8) void {
-        self.state.setPairingJson(json) catch |err| {
+        self.mutableState().setPairingJson(json) catch |err| {
             std.log.warn("Velvet setPairingJson failed: {}", .{err});
         };
     }
 
     pub fn setResumePromptJson(self: *VelvetEngine, json: []const u8) void {
-        self.state.setResumePromptJson(json) catch |err| {
+        self.mutableState().setResumePromptJson(json) catch |err| {
             std.log.warn("Velvet setResumePromptJson failed: {}", .{err});
             return;
         };
@@ -181,7 +241,7 @@ pub const VelvetEngine = struct {
     }
 
     pub fn setPlaybackQueueJson(self: *VelvetEngine, json: []const u8) void {
-        self.state.setPlaybackQueueJson(json) catch |err| {
+        self.mutableState().setPlaybackQueueJson(json) catch |err| {
             std.log.warn("Velvet setPlaybackQueueJson failed: {}", .{err});
             return;
         };
@@ -197,7 +257,7 @@ pub const VelvetEngine = struct {
         title: []const u8,
         badge: []const u8,
     ) void {
-        self.state.setPlaybackState(playing, paused, pos_secs, dur_secs, title, badge);
+        self.mutableState().setPlaybackState(playing, paused, pos_secs, dur_secs, title, badge);
     }
 
     pub fn setSubtitleSettings(
@@ -206,16 +266,16 @@ pub const VelvetEngine = struct {
         size: []const u8,
         stream_styling: []const u8,
     ) void {
-        self.state.setSubtitleSettings(style, size, stream_styling);
+        self.mutableState().setSubtitleSettings(style, size, stream_styling);
     }
 
     pub fn setNavSound(self: *VelvetEngine, sound: []const u8) void {
-        self.state.setNavSound(sound);
+        self.mutableState().setNavSound(sound);
         self.frame_status |= 1;
     }
 
     pub fn setSettingsJson(self: *VelvetEngine, json: []const u8) void {
-        self.state.setSettingsJson(json) catch |err| {
+        self.mutableState().setSettingsJson(json) catch |err| {
             std.log.warn("Velvet setSettingsJson failed: {}", .{err});
             return;
         };
@@ -223,7 +283,7 @@ pub const VelvetEngine = struct {
     }
 
     pub fn setPlaybackTracksJson(self: *VelvetEngine, json: []const u8) void {
-        self.state.setPlaybackTracksJson(json) catch |err| {
+        self.mutableState().setPlaybackTracksJson(json) catch |err| {
             std.log.warn("Velvet setPlaybackTracksJson failed: {}", .{err});
             return;
         };
@@ -232,7 +292,7 @@ pub const VelvetEngine = struct {
 
     /// Chapters + the playing file's Print (movies and episodes). Replaced wholesale on every call.
     pub fn setPlaybackInfoJson(self: *VelvetEngine, json: []const u8) void {
-        self.state.setPlaybackInfoJson(json) catch |err| {
+        self.mutableState().setPlaybackInfoJson(json) catch |err| {
             std.log.warn("Velvet setPlaybackInfoJson failed: {}", .{err});
             return;
         };
@@ -249,13 +309,13 @@ pub const VelvetEngine = struct {
     }
 
     pub fn remoteSkipSegment(self: *VelvetEngine, playback_id: []const u8, offer_id: []const u8) bool {
-        const handled = self.state.triggerRemoteSkipSegment(playback_id, offer_id);
+        const handled = self.mutableState().triggerRemoteSkipSegment(playback_id, offer_id);
         if (handled) self.frame_status |= 1;
         return handled;
     }
 
     pub fn setHistoryActionJson(self: *VelvetEngine, json: []const u8) void {
-        self.state.setHistoryActionJson(json) catch |err| {
+        self.mutableState().setHistoryActionJson(json) catch |err| {
             std.log.warn("Velvet setHistoryActionJson failed: {}", .{err});
             return;
         };
@@ -264,7 +324,7 @@ pub const VelvetEngine = struct {
 
     /// `{media_id, connections}` for the open Detail's Connection Strip.
     pub fn setConnectionsJson(self: *VelvetEngine, json: []const u8) void {
-        self.state.setConnectionsJson(json) catch |err| {
+        self.mutableState().setConnectionsJson(json) catch |err| {
             std.log.warn("Velvet setConnectionsJson failed: {}", .{err});
             return;
         };
@@ -273,7 +333,7 @@ pub const VelvetEngine = struct {
 
     /// One Connection Wall answer (`velvet_proto::ConnectionWall`).
     pub fn setConnectionWallJson(self: *VelvetEngine, json: []const u8) void {
-        self.state.setConnectionWallJson(json) catch |err| {
+        self.mutableState().setConnectionWallJson(json) catch |err| {
             std.log.warn("Velvet setConnectionWallJson failed: {}", .{err});
             return;
         };
@@ -293,11 +353,41 @@ pub const VelvetEngine = struct {
     }
 
     pub fn tryUploadTextureRgba(self: *VelvetEngine, key: []const u8, width: i32, height: i32, rgba: []const u8) bool {
+        // Even a failed upload may have evicted an older texture first.
+        self.retained = null;
         self.renderer.uploadTextureRgba(key, width, height, rgba) catch |err| {
             std.log.warn("Velvet uploadTextureRgba failed: {}", .{err});
             return false;
         };
         return true;
+    }
+
+    /// Returns `0` on success, `1` on permanent format/GL rejection (caller should
+    /// disable compressed artwork for the session), or `2` on transient/budget failure.
+    pub fn tryUploadTextureCompressed(
+        self: *VelvetEngine,
+        key: []const u8,
+        width: i32,
+        height: i32,
+        gl_format: i32,
+        levels: i32,
+        data: []const u8,
+    ) i32 {
+        self.retained = null;
+        self.renderer.uploadTextureCompressed(key, width, height, gl_format, levels, data) catch |err| {
+            std.log.warn("Velvet uploadTextureCompressed failed: {}", .{err});
+            return switch (err) {
+                error.UnsupportedCompressedFormat,
+                error.GlCompressedUploadFailed,
+                => 1,
+                else => 2,
+            };
+        };
+        return 0;
+    }
+
+    pub fn compressedArtFormats(self: *const VelvetEngine) i32 {
+        return self.renderer.compressedArtFormats();
     }
 };
 

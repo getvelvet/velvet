@@ -455,8 +455,11 @@ pub async fn resolve_episode(
     let Some(imdb) = imdb_id.map(str::trim).filter(|id| is_valid_imdb_id(id)) else {
         return MappedEpisode::unchanged(tmdb_season, tmdb_episode, fallback_abs);
     };
-    let tmdb_ctx = load_tmdb_context(state, tmdb_id, tmdb_season, tmdb_episode, false).await;
-    let Some(cinemeta) = fetch_cinemeta_from(state, CINEMETA_BASE_URL, imdb).await else {
+    let (tmdb_ctx, cinemeta) = tokio::join!(
+        load_tmdb_context(state, tmdb_id, tmdb_season, tmdb_episode, false),
+        fetch_cinemeta_from(state, CINEMETA_BASE_URL, imdb),
+    );
+    let Some(cinemeta) = cinemeta else {
         return MappedEpisode::unchanged(
             tmdb_season,
             tmdb_episode,

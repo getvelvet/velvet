@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{
-    ConnectInfo, Path as AxumPath, Query, Request, State, WebSocketUpgrade as WsUpgrade,
+    ConnectInfo, Path as AxumPath, Query, RawQuery, Request, State, WebSocketUpgrade as WsUpgrade,
 };
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -28,6 +28,10 @@ use tower_http::compression::predicate::{DefaultPredicate, NotForContentType, Pr
 use tower_http::compression::{CompressionLayer, CompressionLevel};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
+use velvet_artwork::etc2::{
+    ETC2_CONTENT_TYPE, container_from_artwork_bytes, etc2_cache_path, parse_container_header,
+    publish_etc2_sibling_if_unchanged,
+};
 use velvet_artwork::{
     ArtworkVariant, artwork_cache_path, ensure_valid_hash_filename, is_legacy_bytes,
     sniff_content_type, upgrade_legacy_bytes,
@@ -1820,30 +1824,44 @@ async fn play_stream_inner(
         }
         _ => Vec::new(),
     };
-    let mapped = match (request.media_id.as_deref(), req_season, req_episode) {
-        // Native `al:` / `work:` episodes follow `native_plan` instead.
-        _ if is_native_media => None,
-        // Found by the TMDb-numbered retry: its files follow TMDb's numbering.
-        (Some(media_id), Some(s), Some(e)) if state.preflight.is_tmdb_numbered(media_id, s, e, &info_hash) => None,
-        (Some(media_id), Some(s), Some(e)) if !media_id.starts_with("movie:") => {
-            let (imdb, tmdb) = state.imdb_and_tmdb_for_media(media_id).await;
-            Some(crate::episode_map::resolve_episode(&state, imdb.as_deref(), tmdb, s, e).await)
+    let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
+    let origin = crate::debrid_play::RouteOrigin::from_peer(lan, peer);
+    let mapped_fut = async {
+        match (request.media_id.as_deref(), req_season, req_episode) {
+            // Native `al:` / `work:` episodes follow `native_plan` instead.
+            _ if is_native_media => None,
+            // Found by the TMDb-numbered retry: its files follow TMDb's numbering.
+            (Some(media_id), Some(s), Some(e)) if state.preflight.is_tmdb_numbered(media_id, s, e, &info_hash) => None,
+            (Some(media_id), Some(s), Some(e)) if !media_id.starts_with("movie:") => {
+                let (imdb, tmdb) = state.imdb_and_tmdb_for_media(media_id).await;
+                Some(crate::episode_map::resolve_episode(&state, imdb.as_deref(), tmdb, s, e).await)
+            }
+            _ => None,
         }
-        _ => None,
     };
+    let had_explicit_provider = explicit_provider.is_some();
+    let providers_fut = async {
+        match explicit_provider {
+            Some(provider) => vec![provider],
+            None => crate::debrid_play::provider_order(
+                &state, &info_hash, candidate.as_ref().and_then(|item| item.debrid_provider.as_deref()), lan,
+            ).await,
+        }
+    };
+    let (mapped, mut providers) = tokio::join!(mapped_fut, providers_fut);
+    if !had_explicit_provider && providers.is_empty() && mapped.is_some() {
+        providers = crate::debrid_play::provider_order(
+            &state,
+            &info_hash,
+            candidate.as_ref().and_then(|item| item.debrid_provider.as_deref()),
+            lan,
+        )
+        .await;
+    }
     let (play_season, play_episode) = match (mapped, native_plan.first()) {
         (Some(m), _) => (Some(m.season), Some(m.episode)),
         (None, Some(&first)) => first,
         (None, None) => (req_season, req_episode),
-    };
-
-    let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
-    let origin = crate::debrid_play::RouteOrigin::from_peer(lan, peer);
-    let providers = match explicit_provider {
-        Some(provider) => vec![provider],
-        None => crate::debrid_play::provider_order(
-            &state, &info_hash, candidate.as_ref().and_then(|item| item.debrid_provider.as_deref()), lan,
-        ).await,
     };
     let play = DebridPlay {
         providers, hash: &info_hash, file_idx, origin,
@@ -2581,12 +2599,28 @@ async fn register_device(
 async fn artwork(
     State(state): State<Arc<BrainState>>,
     AxumPath((variant, filename)): AxumPath<(String, String)>,
+    RawQuery(raw_query): RawQuery,
 ) -> Result<Response, ApiError> {
     let variant = ArtworkVariant::parse(&variant)
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "unknown artwork variant"))?;
     let hash = ensure_valid_hash_filename(&filename)
         .map_err(|err| api_error(StatusCode::BAD_REQUEST, err))?;
     let path = artwork_cache_path(&state.config.data_dir, variant, hash);
+    let want_etc2 = raw_query.as_deref() == Some("fmt=etc2") && variant.is_opaque();
+    let etc2_path = want_etc2.then(|| etc2_cache_path(&path));
+
+    if let Some(ref etc2_path) = etc2_path
+        && let Ok(etc2_bytes) = tokio::fs::read(etc2_path).await
+        && parse_container_header(&etc2_bytes).is_some()
+    {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, ETC2_CONTENT_TYPE)
+            .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+            .body(Body::from(etc2_bytes))
+            .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err));
+    }
+
     // Read first (one async open), sniff in memory: no blocking stat/probe.
     let mut bytes = match tokio::fs::read(&path).await {
         Ok(bytes) => bytes,
@@ -2610,6 +2644,56 @@ async fn artwork(
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
     }
+
+    if let Some(etc2_path) = etc2_path {
+        if let Ok(permit) = state.etc2_semaphore.clone().acquire_owned().await {
+            if let Ok(etc2_bytes) = tokio::fs::read(&etc2_path).await
+                && parse_container_header(&etc2_bytes).is_some()
+            {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, ETC2_CONTENT_TYPE)
+                    .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
+                    .body(Body::from(etc2_bytes))
+                    .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err));
+            }
+            let src_bytes = bytes.clone();
+            let src_path = path.clone();
+            let encoded = tokio::task::spawn_blocking(move || {
+                // Keep the semaphore permit inside the blocking job so HTTP
+                // cancellation cannot release it while encoding is still running.
+                let _permit = permit;
+                let container = container_from_artwork_bytes(&src_bytes, variant)?;
+                let published =
+                    publish_etc2_sibling_if_unchanged(&src_path, &src_bytes, &container)
+                        .unwrap_or(false);
+                Ok::<(Vec<u8>, bool), anyhow::Error>((container, published))
+            })
+            .await;
+            if let Ok(Ok((etc2_bytes, published))) = encoded {
+                let cache_control = if published {
+                    "public, max-age=31536000, immutable"
+                } else {
+                    "no-store"
+                };
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, ETC2_CONTENT_TYPE)
+                    .header(header::CACHE_CONTROL, cache_control)
+                    .body(Body::from(etc2_bytes))
+                    .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err));
+            }
+        }
+        // Transient ETC2 encode failure: fall back to JPEG without pinning it
+        // under the `?fmt=etc2` URL for a year.
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, sniff_content_type(&bytes))
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from(bytes))
+            .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err));
+    }
+
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, sniff_content_type(&bytes))
@@ -4619,9 +4703,57 @@ mod tests {
         assert!(browser_artwork.headers().get(header::VARY).is_none());
         let artwork_bytes = artwork_response.bytes().await.unwrap();
         assert_eq!(&artwork_bytes[..2], &[0xFF, 0xD8]);
+
+        // Malformed/unknown query strings stay 200 JPEG (never 400).
+        let weird_query = client
+            .get(format!("{base}{poster}?garbage=%%"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(weird_query.status(), StatusCode::OK);
+        assert_eq!(weird_query.headers()[header::CONTENT_TYPE], "image/jpeg");
+
+        // Opt-in `?fmt=etc2` serves a validated VET2 container with immutable caching and no Vary.
+        let etc2_resp = client
+            .get(format!("{base}{poster}?fmt=etc2"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(etc2_resp.status(), StatusCode::OK);
+        assert_eq!(
+            etc2_resp.headers()[header::CONTENT_TYPE],
+            "application/vnd.velvet.etc2"
+        );
+        assert_eq!(
+            etc2_resp.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        assert!(etc2_resp.headers().get(header::VARY).is_none());
+        let etc2_bytes = etc2_resp.bytes().await.unwrap();
+        let hdr = parse_container_header(&etc2_bytes).expect("valid VET2 container");
+        assert_eq!((hdr.width, hdr.height, hdr.levels), (300, 450, 9));
+        // Sibling cache hit returns identical bytes.
+        let etc2_hit = client
+            .get(format!("{base}{poster}?fmt=etc2"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(etc2_hit.status(), StatusCode::OK);
+        assert_eq!(etc2_hit.bytes().await.unwrap(), etc2_bytes);
+
         if let Some(logo) = movies["items"][0]["clearlogo_path"].as_str() {
             let logo_response = client.get(format!("{base}{logo}")).send().await.unwrap();
             assert_eq!(logo_response.headers()[header::CONTENT_TYPE], "image/webp");
+            let logo_etc2 = client
+                .get(format!("{base}{logo}?fmt=etc2"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                logo_etc2.headers()[header::CONTENT_TYPE],
+                "image/webp",
+                "clearlogos require alpha and never transcode to ETC2"
+            );
         }
 
         let cached = TrailerResponse {

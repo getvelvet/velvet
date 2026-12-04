@@ -1,3 +1,3 @@
 pub const c = @cImport({
-    @cInclude("GLES3/gl3.h");
+    @cInclude("GLES3/gl31.h");
 });

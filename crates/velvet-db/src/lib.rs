@@ -1172,12 +1172,21 @@ impl VelvetDb {
 
     /// Fetch existing catalog items by id, skipping individually malformed payloads.
     pub async fn get_catalog_items(&self, ids: &[&str]) -> Result<HashMap<String, MediaItem>> {
+        self.get_catalog_items_with_invalid(ids).await.map(|(items, _)| items)
+    }
+
+    /// Batch lookup for callers that must distinguish a missing row from an unreadable one.
+    pub async fn get_catalog_items_with_invalid(
+        &self,
+        ids: &[&str],
+    ) -> Result<(HashMap<String, MediaItem>, HashSet<String>)> {
         let mut unique = ids.to_vec();
         unique.sort_unstable();
         unique.dedup();
         let mut out = HashMap::with_capacity(unique.len());
+        let mut invalid = HashSet::new();
         if unique.is_empty() {
-            return Ok(out);
+            return Ok((out, invalid));
         }
         let conn = self.lock_conn().await?;
         for chunk in unique.chunks(500) {
@@ -1193,10 +1202,12 @@ impl VelvetDb {
                     && let Ok(item) = serde_json::from_str(&payload)
                 {
                     out.insert(id, item);
+                } else {
+                    invalid.insert(id);
                 }
             }
         }
-        Ok(out)
+        Ok((out, invalid))
     }
 
     pub async fn search_catalog(

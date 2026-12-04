@@ -388,8 +388,8 @@ fn buildShelfFeedJson(allocator: std.mem.Allocator, feed: []const u8, title: []c
 /// posters, served as the current Genres feed so it lands on screen.
 fn buildTextlessPosterFeedJson(allocator: std.mem.Allocator, feed: []const u8) ![]u8 {
     const titles = [_][]const u8{
-        "Frieren: Beyond Journey's End", "The Apothecary Diaries", "Dandadan",        "Dungeon Meshi",
-        "Kaiju No. 8",                   "Blue Lock",              "Solo Leveling",   "Spy x Family",
+        "Frieren: Beyond Journey's End", "The Apothecary Diaries", "Dandadan",         "Dungeon Meshi",
+        "Kaiju No. 8",                   "Blue Lock",              "Solo Leveling",    "Spy x Family",
         "Mushoku Tensei",                "Oshi no Ko",             "Bocchi the Rock!", "Vinland Saga",
     };
     var list = std.ArrayList(u8).init(allocator);
@@ -826,7 +826,7 @@ fn wave3aShots(sim: *Sim, allocator: std.mem.Allocator, eng: *engine_mod.VelvetE
     eng.setDiscoveryJson(W3A_DISCOVERY_JSON);
     sim.dpad(.home);
     sim.settle(10);
-    eng.state.list_idx = 0;
+    eng.mutableState().list_idx = 0;
     sim.dpad(.up); // tabs
     for (0..4) |_| sim.dpad(.right); // Lists
     sim.settle(10);
@@ -907,11 +907,12 @@ const Sim = struct {
     }
 
     fn checkSettingsFrameStatus(self: *Sim) !void {
-        self.eng.state.deinit();
-        self.eng.state = core.AppState.init(self.allocator);
-        self.eng.state.section = .settings;
-        self.eng.state.settings_tab = .system;
-        self.eng.state.focus_zone = .content_grid;
+        const state = self.eng.mutableState();
+        state.deinit();
+        state.* = core.AppState.init(self.allocator);
+        state.section = .settings;
+        state.settings_tab = .system;
+        state.focus_zone = .content_grid;
         self.settle(1);
         if (self.eng.frame_status & 1 != 0) return error.SettingsDidNotIdle;
 
@@ -940,7 +941,7 @@ const Sim = struct {
 
         // The current rows fit at 1080p. Seed an offset to exercise animated scrolling
         // back to the top on a focus change, and drive frames solely through the status bit.
-        self.eng.state.settings_scroll_y.snap(32.0);
+        self.eng.mutableState().settings_scroll_y.snap(32.0);
         self.dpad(.down);
         self.settle(1);
         if (self.eng.state.settings_scroll_y.isSettled() or self.eng.frame_status & 1 == 0)
@@ -964,7 +965,7 @@ const Sim = struct {
             try writer.print("{{\"id\":\"stream-{d}\",\"provider\":\"torrentio\",\"raw_title\":\"4K Dolby Vision example source\",\"direct_url\":\"velvet-stream:{d}\",\"cached\":true}}", .{ i, i });
         }
         try writer.writeAll("]}");
-        try self.eng.state.setStreamsJson(candidates.items);
+        try self.eng.mutableState().setStreamsJson(candidates.items);
         self.settle(30);
         for (0..35) |_| {
             self.dpad(.down);
@@ -975,10 +976,11 @@ const Sim = struct {
         if (self.peak_elements >= 768) return error.ClayHeadroomTooSmall;
         std.debug.print("[velvet-sim] Clay peak: {d}/1536 elements across captures and 36-source scroll\n", .{self.peak_elements});
 
-        self.eng.state.deinit();
-        self.eng.state = core.AppState.init(self.allocator);
-        self.eng.state.section = .settings;
-        self.eng.state.reduced_motion = true;
+        const state = self.eng.mutableState();
+        state.deinit();
+        state.* = core.AppState.init(self.allocator);
+        state.section = .settings;
+        state.reduced_motion = true;
         self.eng.setPlaybackState(true, false, 1, 100, "Stress test", "4K");
         self.settle(1);
         if (self.eng.frame_status & 1 == 0) return error.MissingOsdTimerStatus;

@@ -283,18 +283,19 @@ const CARD_VARYINGS =
 const MEDIA_CARD_VERT_SRC = "#version 300 es\nprecision highp float;\n#define VARYING out\n" ++ CARD_VARYINGS ++
     \\layout(location=0) in vec4 aRect;
     \\layout(location=1) in vec4 aGeometry; // size, margin, radius
-    \\layout(location=2) in vec4 aLight;    // luminance, halo, breath, scrim
+    \\layout(location=2) in vec4 aLight;    // luminance, halo, breathing enabled, scrim
     \\layout(location=3) in vec3 aAccent;
     \\layout(location=4) in vec4 aDecor;    // progress, hairline, inset, alpha
     \\layout(location=5) in float aTexture;
     \\uniform vec2 uVirtualRes;
+    \\uniform float uHaloBreath;
     \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
     \\void main() {
     \\    vLocalPx = CORNER[gl_VertexID] * aRect.zw;
     \\    vec2 px = aRect.xy + vLocalPx;
     \\    gl_Position = vec4((px.x / uVirtualRes.x) * 2.0 - 1.0, 1.0 - (px.y / uVirtualRes.y) * 2.0, 0.0, 1.0);
     \\    vGeometry = aGeometry;
-    \\    vLight = aLight;
+    \\    vLight = vec4(aLight.xy, aLight.z != 0.0 ? uHaloBreath : 1.0, aLight.w);
     \\    vAccent = aAccent;
     \\    vDecor = aDecor;
     \\    vTexture = int(aTexture);

@@ -1089,7 +1089,6 @@ pub const VelvetUi = struct {
             .focus_rgb = core.Rgb.fromU8(item.palette.focus_rgb),
             .ambient_rgb = core.Rgb.fromU8(item.palette.ambient_rgb),
             .corner_radius = 10.0,
-            .elapsed_secs = app.elapsed_secs,
             .reduced_motion = app.reduced_motion,
             .bottom_scrim = scrim_amt,
             .progress = progress,
@@ -1363,7 +1362,6 @@ pub const VelvetUi = struct {
             .clip = .{ .horizontal = true, .vertical = true },
         });
         self.icon(.search, 22, theme.N_PEWTER);
-        const caret_on = app.reduced_motion or @mod(app.elapsed_secs, 1.06) < 0.62;
         open(.{ .layout = .{
             .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(36) },
             .childGap = 3,
@@ -1371,8 +1369,8 @@ pub const VelvetUi = struct {
             .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
         } });
         if (q.len > 0) text(q, theme.FONT_REGULAR, theme.SIZE_NAV, theme.COLOR_INK, 36);
-        if (kb_focused or q.len > 0) {
-            open(.{ .layout = .{ .sizing = fixed(2, 32) }, .backgroundColor = if (caret_on) theme.COLOR_INK else theme.COLOR_TRANSPARENT });
+        if (app.showsSearchCaret()) {
+            open(.{ .layout = .{ .sizing = fixed(2, 32) }, .backgroundColor = if (app.searchCaretLit()) theme.COLOR_INK else theme.COLOR_TRANSPARENT });
             close();
         }
         if (q.len == 0) text("Search movies, shows, anime…", theme.FONT_REGULAR, theme.SIZE_BUTTON, theme.COLOR_PEWTER, 34);
@@ -2545,7 +2543,6 @@ pub const VelvetUi = struct {
                 .focus_rgb = core.Rgb.fromU8(.{ 122, 125, 130 }),
                 .ambient_rgb = core.Rgb.fromU8(.{ 18, 19, 21 }),
                 .corner_radius = 10.0,
-                .elapsed_secs = app.elapsed_secs,
                 .reduced_motion = true,
                 .bottom_scrim = switch (app.subtitle_style) {
                     .cinema => 0.56,
@@ -3265,7 +3262,6 @@ pub const VelvetUi = struct {
                 .focus_rgb = core.Rgb.fromU8(item.palette.focus_rgb),
                 .ambient_rgb = core.Rgb.fromU8(item.palette.ambient_rgb),
                 .corner_radius = 5.0,
-                .elapsed_secs = app.elapsed_secs,
                 .reduced_motion = app.reduced_motion,
                 .bottom_scrim = if (app.trailer_active) 0.55 else 0.0,
                 .progress = -1.0,
@@ -3948,7 +3944,6 @@ pub const VelvetUi = struct {
             .focus_rgb = core.Rgb.fromU8(tint.focus_rgb),
             .ambient_rgb = core.Rgb.fromU8(tint.ambient_rgb),
             .corner_radius = 10.0,
-            .elapsed_secs = app.elapsed_secs,
             .reduced_motion = app.reduced_motion,
             .bottom_scrim = 0.0,
             .progress = prog,
@@ -5026,7 +5021,6 @@ pub const VelvetUi = struct {
                 .focus_rgb = core.Rgb.fromU8(.{ 233, 218, 187 }),
                 .ambient_rgb = app.palette.ambient.current,
                 .corner_radius = 12.0,
-                .elapsed_secs = app.elapsed_secs,
                 .reduced_motion = app.reduced_motion,
                 .bottom_scrim = 0.0,
                 .progress = -1.0,
@@ -5431,7 +5425,6 @@ pub const VelvetUi = struct {
                     .focus_rgb = core.Rgb.fromU8(.{ 233, 218, 187 }),
                     .ambient_rgb = app.palette.ambient.current,
                     .corner_radius = 12.0,
-                    .elapsed_secs = app.elapsed_secs,
                     .reduced_motion = app.reduced_motion,
                     .bottom_scrim = if (prog_frac >= 0.0) 0.25 else 0.0,
                     .progress = prog_frac,
@@ -5649,7 +5642,6 @@ pub const VelvetUi = struct {
                 .focus_rgb = core.Rgb.fromU8(.{ 233, 218, 187 }),
                 .ambient_rgb = app.palette.ambient.current,
                 .corner_radius = 14.0,
-                .elapsed_secs = app.elapsed_secs,
                 .reduced_motion = app.reduced_motion,
                 .bottom_scrim = 0.10,
                 .progress = -1.0,

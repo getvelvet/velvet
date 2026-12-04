@@ -105,7 +105,7 @@ pub enum Step {
         offset: u64,
         len: u64,
     },
-    /// Independent windows, in priority order. Lengths must not be widened.
+    /// Independent windows. The driver may widen MP4 needs, but not MKV needs.
     NeedMany(Vec<Window>),
     /// Not this container, or bytes the parser refuses to trust.
     Fail(&'static str),

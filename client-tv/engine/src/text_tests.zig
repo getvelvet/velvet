@@ -1,6 +1,11 @@
 const std = @import("std");
 const text = @import("render/text.zig");
+const textures = @import("render/textures.zig");
 const core_types = @import("core/types.zig");
+
+test {
+    _ = textures;
+}
 
 fn atlas() !*text.TextAtlas {
     return text.TextAtlas.initEx(std.testing.allocator, false);

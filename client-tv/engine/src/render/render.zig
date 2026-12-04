@@ -239,9 +239,11 @@ pub const GlesRenderer = struct {
     scissor_enabled: bool = false,
     scissor_rect: ?[4]i32 = null,
     main_fbo: gl.GLuint = 0,
+    separate_vertex_bindings: bool = false,
     draws: usize = 0,
     text_draws: usize = 0,
     animated_halo: bool = false,
+    loc_card_breath: gl.GLint = -1,
 
     // Revision-keyed endpoint blur cache and one ping-pong scratch surface.
     blur_fbo: [BLUR_SLOTS + 1]gl.GLuint = .{0} ** (BLUR_SLOTS + 1),
@@ -363,8 +365,13 @@ pub const GlesRenderer = struct {
             gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[slot]);
             self.setTextWindow(slot, 0);
         }
-        initInstanceVao(SdfInstance, &self.rect_vao);
-        initInstanceVao(CardInstance, &self.card_vao);
+        var gl_major: gl.GLint = 0;
+        var gl_minor: gl.GLint = 0;
+        gl.glGetIntegerv(gl.GL_MAJOR_VERSION, &gl_major);
+        gl.glGetIntegerv(gl.GL_MINOR_VERSION, &gl_minor);
+        self.separate_vertex_bindings = gl_major > 3 or (gl_major == 3 and gl_minor >= 1);
+        initInstanceVao(SdfInstance, &self.rect_vao, self.separate_vertex_bindings);
+        initInstanceVao(CardInstance, &self.card_vao, self.separate_vertex_bindings);
         gl.glBindVertexArray(0);
 
         // The shell leaves its render target bound before initializing the engine.
@@ -456,6 +463,22 @@ pub const GlesRenderer = struct {
         try self.textures.uploadRgba(key, width, height, rgba);
     }
 
+    pub fn uploadTextureCompressed(
+        self: *GlesRenderer,
+        key: []const u8,
+        width: i32,
+        height: i32,
+        gl_format: i32,
+        levels: i32,
+        data: []const u8,
+    ) !void {
+        try self.textures.uploadCompressed(key, width, height, gl_format, levels, data);
+    }
+
+    pub fn compressedArtFormats(_: *const GlesRenderer) i32 {
+        return textures_mod.queryCompressedArtFormats();
+    }
+
     fn useProgram(self: *GlesRenderer, program: gl.GLuint) void {
         if (self.bound_program == program) return;
         gl.glUseProgram(program);
@@ -519,7 +542,7 @@ pub const GlesRenderer = struct {
     }
 
     /// Build glyph geometry and the submission list together, then replay in paint order.
-    pub fn render(self: *GlesRenderer, cmds: clay.Clay_RenderCommandArray, transparent_clear: bool) void {
+    pub fn render(self: *GlesRenderer, cmds: clay.Clay_RenderCommandArray, transparent_clear: bool, elapsed_secs: f32) void {
         self.frame_ring_idx = (self.frame_ring_idx + 1) % FRAME_RING_SLOTS;
         self.text_verts.clearRetainingCapacity();
         self.text_bounds.clearRetainingCapacity();
@@ -534,9 +557,9 @@ pub const GlesRenderer = struct {
         self.pending_clip = null;
         self.visible_bounds = .{ .x0 = 0, .y0 = 0, .x1 = theme.VIRTUAL_WIDTH, .y1 = theme.VIRTUAL_HEIGHT };
         self.textures.nextFrame();
-        const len: usize = if (cmds.length > 0) @intCast(cmds.length) else 0;
-        var arr = cmds;
-        self.prepareBackdrop(&arr, len);
+        const len: usize = @intCast(@max(0, @min(cmds.length, cmds.capacity)));
+        const list: []const clay.Clay_RenderCommand = if (cmds.internalArray != null) cmds.internalArray[0..len] else &.{};
+        self.prepareBackdrop(list);
         self.clear(transparent_clear);
         self.setBlend(true);
         // Balanced scissor stack: Clay now always pairs START/END; depth beyond the stack is counted
@@ -545,10 +568,7 @@ pub const GlesRenderer = struct {
         var scissor_depth: usize = 0;
         var scissor_excess: usize = 0;
 
-        for (0..len) |i| {
-            const cmd_ptr = clay.Clay_RenderCommandArray_Get(&arr, @intCast(i));
-            if (cmd_ptr == null) continue;
-            const cmd = cmd_ptr.*;
+        for (list) |*cmd| {
             const bb = cmd.boundingBox;
 
             switch (cmd.commandType) {
@@ -631,7 +651,18 @@ pub const GlesRenderer = struct {
             }
         }
         self.flushBatches();
-        self.submitFrame();
+        self.submitFrame(true, elapsed_secs);
+        self.setScissor(false);
+    }
+
+    /// The engine guarantees that layout storage, texture names and viewport
+    /// still match. Draw every back buffer, but reuse the paint list and VBO.
+    pub fn replayStable(self: *GlesRenderer, elapsed_secs: f32) void {
+        const halo = self.animated_halo;
+        self.clear(false);
+        self.animated_halo = halo;
+        self.setBlend(true);
+        self.submitFrame(false, elapsed_secs);
         self.setScissor(false);
     }
 
@@ -721,12 +752,11 @@ pub const GlesRenderer = struct {
 
     // Velvet UI emits one room backdrop, at the bottom of the paint list. Complete its
     // offscreen passes before clearing the main target to avoid a tile store/reload on Mali.
-    fn prepareBackdrop(self: *GlesRenderer, arr: *clay.Clay_RenderCommandArray, len: usize) void {
+    fn prepareBackdrop(self: *GlesRenderer, list: []const clay.Clay_RenderCommand) void {
         self.prepared_backdrop = null;
-        for (0..len) |i| {
-            const cmd = clay.Clay_RenderCommandArray_Get(arr, @intCast(i)) orelse continue;
-            if (cmd.*.commandType != clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) continue;
-            const raw = cmd.*.renderData.custom.customData orelse continue;
+        for (list) |*cmd| {
+            if (cmd.commandType != clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) continue;
+            const raw = cmd.renderData.custom.customData orelse continue;
             const elem: *const custom.CustomElement = @ptrCast(@alignCast(raw));
             if (elem.kind != .ambient_backdrop) continue;
             const bg = &elem.payload.ambient_backdrop;
@@ -845,12 +875,11 @@ pub const GlesRenderer = struct {
         if (breathing) self.animated_halo = true;
         const tex = self.textures.getOrGenerateRef(card.art_key, card.seed, card.is_landscape, card.focus_rgb, card.ambient_rgb);
         const show_title = !tex.is_uploaded and card.fallback_title_size > 0 and card.fallback_title.len > 0;
-        const breath: f32 = if (breathing) 0.94 + 0.06 * @sin(card.elapsed_secs * 2.0) else 1.0;
         const scrim = if (show_title and !card.slate) @max(card.bottom_scrim, 0.62) else card.bottom_scrim;
         self.card_instances.append(.{
             .rect = rect,
             .geometry = .{ sw, sh, glow_margin, card.corner_radius },
-            .light = .{ card.luminance, card.halo, breath, scrim },
+            .light = .{ card.luminance, card.halo, if (breathing) 1.0 else 0.0, scrim },
             .accent = .{ card.focus_rgb.r, card.focus_rgb.g, card.focus_rgb.b },
             .decor = .{ card.progress, if (card.hairline) 1.0 else 0.0, card.bar_inset, card.alpha },
             .texture = .{@floatFromInt(self.queueCardTexture(bounds, tex.tex_id))},
@@ -1068,6 +1097,8 @@ pub const GlesRenderer = struct {
         var widest: f32 = 0.0;
         var line_begin: usize = 0;
         var line_end: usize = 0;
+        const empty_line = self.text_atlas.lineMeasure(font_id, size, 0);
+        var line = empty_line;
         var it: usize = 0;
         while (it < str.len) {
             while (it < str.len and str[it] == ' ') it += 1;
@@ -1078,10 +1109,15 @@ pub const GlesRenderer = struct {
             if (line_end == line_begin) {
                 line_begin = ws;
                 line_end = we;
+                line.extend(str[ws..we]);
                 continue;
             }
-            const cand_w = self.text_atlas.measureText(str[line_begin..we], font_id, size, 0).width;
-            if (cand_w <= max_w) {
+            // Extending a truncated UTF-8 suffix could change how the decoder
+            // consumes malformed bytes. Re-evaluate only that exceptional case.
+            var candidate = if (line.truncated) empty_line else line;
+            candidate.extend(str[if (line.truncated) line_begin else line_end..we]);
+            if (candidate.width() <= max_w) {
+                line = candidate;
                 line_end = we;
             } else {
                 if (n >= out.len) {
@@ -1089,10 +1125,12 @@ pub const GlesRenderer = struct {
                     break;
                 }
                 out[n] = str[line_begin..line_end];
-                widest = @max(widest, self.text_atlas.measureText(out[n], font_id, size, 0).width);
+                widest = @max(widest, line.width());
                 n += 1;
                 line_begin = ws;
                 line_end = we;
+                line = empty_line;
+                line.extend(str[ws..we]);
             }
         }
         if (!overflow and line_end > line_begin) {
@@ -1100,7 +1138,7 @@ pub const GlesRenderer = struct {
                 overflow = true;
             } else {
                 out[n] = str[line_begin..line_end];
-                widest = @max(widest, self.text_atlas.measureText(out[n], font_id, size, 0).width);
+                widest = @max(widest, line.width());
                 n += 1;
             }
         }
@@ -1247,8 +1285,13 @@ pub const GlesRenderer = struct {
         self.useProgram(program);
         self.bindVao(vao);
         const stride = @sizeOf(Instance);
-        inline for (@typeInfo(Instance).@"struct".fields, 0..) |field, attr| {
-            gl.glVertexAttribPointer(attr, @typeInfo(field.type).array.len, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(byte_base + span.first * stride + @offsetOf(Instance, field.name)));
+        const offset = byte_base + span.first * stride;
+        if (self.separate_vertex_bindings) {
+            gl.glBindVertexBuffer(0, self.frame_vbos[self.frame_ring_idx], @intCast(offset), stride);
+        } else {
+            inline for (@typeInfo(Instance).@"struct".fields, 0..) |field, attr| {
+                gl.glVertexAttribPointer(attr, @typeInfo(field.type).array.len, gl.GL_FLOAT, gl.GL_FALSE, stride, @ptrFromInt(offset + @offsetOf(Instance, field.name)));
+            }
         }
         gl.glDrawArraysInstanced(gl.GL_TRIANGLES, 0, 6, @intCast(span.end - span.first));
         self.draws += 1;
@@ -1533,7 +1576,7 @@ pub const GlesRenderer = struct {
         self.text_extent = null;
     }
 
-    fn submitFrame(self: *GlesRenderer) void {
+    fn submitFrame(self: *GlesRenderer, upload: bool, elapsed_secs: f32) void {
         const slot = self.frame_ring_idx;
         const text_bytes = std.mem.sliceAsBytes(self.text_verts.items);
         const rect_bytes = std.mem.sliceAsBytes(self.rect_instances.items);
@@ -1541,8 +1584,8 @@ pub const GlesRenderer = struct {
         const rect_base = text_bytes.len;
         const card_base = rect_base + rect_bytes.len;
         const byte_count = card_base + card_bytes.len;
-        if (byte_count != 0) {
-            gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[slot]);
+        if (byte_count != 0) gl.glBindBuffer(gl.GL_ARRAY_BUFFER, self.frame_vbos[slot]);
+        if (upload and byte_count != 0) {
             const cap = &self.frame_vbo_caps[slot];
             if (byte_count > cap.*) cap.* = std.math.ceilPowerOfTwo(usize, byte_count) catch byte_count;
             // Orphan once before mapping, so an in-flight draw can never read overwritten data.
@@ -1565,11 +1608,19 @@ pub const GlesRenderer = struct {
                 if (card_bytes.len != 0) gl.glBufferSubData(gl.GL_ARRAY_BUFFER, @intCast(card_base), @intCast(card_bytes.len), card_bytes.ptr);
             }
         }
+        var update_breath = self.animated_halo;
         for (self.draw_list.items) |op| switch (op) {
             .text => |s| self.submitText(s.first, s.end),
             .rects => |s| self.submitInstances(SdfInstance, self.prog_sdf_rect, self.rect_vao, rect_base, s),
             .clip => |r| self.setClip(r),
-            .cards => |c| self.submitCards(c, card_base),
+            .cards => |c| {
+                if (update_breath) {
+                    update_breath = false;
+                    self.useProgram(self.prog_card);
+                    setLoc1f(self.loc_card_breath, 0.94 + 0.06 * @sin(elapsed_secs * 2.0));
+                }
+                self.submitCards(c, card_base);
+            },
             .logo => |l| self.drawLogo(l),
             .custom => |c| self.drawCustom(c.box, c.elem),
         };
@@ -1603,6 +1654,7 @@ pub const GlesRenderer = struct {
     }
 
     fn cacheUniformLocations(self: *GlesRenderer) void {
+        self.loc_card_breath = gl.glGetUniformLocation(self.prog_card, "uHaloBreath");
         self.loc_blur = resolveLocs(BlurLocs, self.prog_blur);
         self.loc_backdrop = resolveLocs(BackdropLocs, self.prog_backdrop);
         self.loc_logo = resolveLocs(LogoLocs, self.prog_logo);
@@ -1649,13 +1701,17 @@ pub const GlesRenderer = struct {
     }
 };
 
-fn initInstanceVao(comptime Instance: type, vao: *gl.GLuint) void {
+fn initInstanceVao(comptime Instance: type, vao: *gl.GLuint, separate_bindings: bool) void {
     gl.glGenVertexArrays(1, vao);
     gl.glBindVertexArray(vao.*);
-    for (0..@typeInfo(Instance).@"struct".fields.len) |attr| {
-        gl.glEnableVertexAttribArray(@intCast(attr));
-        gl.glVertexAttribDivisor(@intCast(attr), 1);
+    inline for (@typeInfo(Instance).@"struct".fields, 0..) |field, attr| {
+        gl.glEnableVertexAttribArray(attr);
+        if (separate_bindings) {
+            gl.glVertexAttribFormat(attr, @typeInfo(field.type).array.len, gl.GL_FLOAT, gl.GL_FALSE, @offsetOf(Instance, field.name));
+            gl.glVertexAttribBinding(attr, 0);
+        } else gl.glVertexAttribDivisor(attr, 1);
     }
+    if (separate_bindings) gl.glVertexBindingDivisor(0, 1);
 }
 
 fn bindBlurTarget(fbo: gl.GLuint) void {

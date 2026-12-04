@@ -14,7 +14,7 @@ use super::codec::{self, Bits, Colour, DoviConfig, HdrEvidence, VideoConfig};
 use super::mkv::{names_commentary, names_forced, names_sdh};
 use super::model::{
     AudioCodec, AudioTrack, Container, ContainerFacts, CuesState, SparseBytes, Step, SubCodec,
-    SubTrack, VideoCodec,
+    SubTrack, VideoCodec, Window,
 };
 
 const FIRST_WINDOW: u64 = 64 * 1024;
@@ -54,11 +54,11 @@ pub fn parse_mp4(bytes: &SparseBytes) -> Step {
     match analyze(bytes) {
         Analysis::Fail(why) => Step::Fail(why),
         Analysis::Early(offset, len) => Step::Need { offset, len },
-        Analysis::Facts {
-            need: Some((offset, len)),
-            ..
-        } => Step::Need { offset, len },
-        Analysis::Facts { facts, need: None } => Step::Done(facts),
+        Analysis::Facts { facts, needs } => match needs.as_slice() {
+            [] => Step::Done(facts),
+            &[(offset, len)] => Step::Need { offset, len },
+            _ => Step::NeedMany(needs),
+        },
     }
 }
 
@@ -77,7 +77,7 @@ enum Analysis {
     Early(u64, u64),
     Facts {
         facts: ContainerFacts,
-        need: Option<(u64, u64)>,
+        needs: Vec<Window>,
     },
 }
 
@@ -123,14 +123,14 @@ fn analyze(bytes: &SparseBytes) -> Analysis {
         };
     };
 
-    let mut need = None;
     let moov_size = moov_hdr
         .size
         .or_else(|| bytes.total_size.map(|t| t.saturating_sub(moov_pos)));
     let moov_end = moov_size.map_or(u64::MAX, |s| moov_pos.saturating_add(s));
-    if let Some(size) = moov_size.filter(|s| *s <= MOOV_WHOLE_MAX) {
-        want(&mut need, need_window(bytes, moov_pos, size));
-    }
+    let whole_moov = moov_size
+        .filter(|s| *s <= MOOV_WHOLE_MAX)
+        .and_then(|size| need_window(bytes, moov_pos, size));
+    let mut needs: Vec<Window> = whole_moov.into_iter().collect();
 
     let mut movie = Movie::default();
     let mut every_trak_read = true;
@@ -149,10 +149,9 @@ fn analyze(bytes: &SparseBytes) -> Analysis {
         let h = match read_box(avail) {
             Hdr::Ok(h) => h,
             Hdr::Short => {
-                want(
-                    &mut need,
-                    need_window(bytes, at, TRAK_WINDOW.min(moov_end - at)),
-                );
+                if whole_moov.is_none() {
+                    needs.extend(need_window(bytes, at, TRAK_WINDOW.min(moov_end - at)));
+                }
                 break;
             }
             Hdr::Bad => break,
@@ -175,8 +174,8 @@ fn analyze(bytes: &SparseBytes) -> Analysis {
                     movie.traks.push(trak);
                 } else {
                     every_trak_read = false;
-                    if !complete {
-                        want(&mut need, trak_need(bytes, at, size));
+                    if !complete && whole_moov.is_none() {
+                        needs.extend(trak_need(bytes, at, size));
                     }
                 }
             }
@@ -188,13 +187,7 @@ fn analyze(bytes: &SparseBytes) -> Analysis {
         return Analysis::Fail("mp4 without tracks");
     }
     let facts = build_facts(&movie, bytes.total_size, walked_all && every_trak_read);
-    Analysis::Facts { facts, need }
-}
-
-fn want(need: &mut Option<(u64, u64)>, candidate: Option<(u64, u64)>) {
-    if need.is_none() {
-        *need = candidate;
-    }
+    Analysis::Facts { facts, needs }
 }
 
 fn need_window(bytes: &SparseBytes, at: u64, len: u64) -> Option<(u64, u64)> {
@@ -1813,6 +1806,70 @@ mod tests {
             b.insert(0, m);
             let _ = parse_mp4(&b);
             let _ = parse_mp4_partial(&b);
+        }
+    }
+
+    #[test]
+    fn large_moov_batches_incomplete_trak_and_co_known_sibling_in_need_many() {
+        let video = container(
+            b"trak",
+            &[
+                tkhd(1, true, 1920, 1080),
+                bx(b"udta", &vec![0u8; 70 * 1024]),
+                container(
+                    b"mdia",
+                    &[
+                        mdhd(24000, 24000 * 600, "eng"),
+                        hdlr(b"vide", "Video"),
+                        container(
+                            b"minf",
+                            &[container(
+                                b"stbl",
+                                &[stsd(&[visual(b"hvc1", 1920, 1080, &[])]), bx(b"stsz", &vec![0u8; 460 * 1024])],
+                            )],
+                        ),
+                    ],
+                ),
+            ],
+        );
+        let audio_trak = container(
+            b"trak",
+            &[
+                tkhd(2, true, 0, 0),
+                container(
+                    b"mdia",
+                    &[
+                        mdhd(48000, 48000 * 600, "eng"),
+                        hdlr(b"soun", "Audio"),
+                        container(b"minf", &[container(b"stbl", &[stsd(&[audio(b"mp4a", 2, &[])])])]),
+                    ],
+                ),
+            ],
+        );
+        let moov = container(b"moov", &[mvhd(1000, 600_000), video, audio_trak]);
+        assert!(moov.len() as u64 > MOOV_WHOLE_MAX);
+        let file = [ftyp(), moov, bx(b"mdat", &[0u8; 64])].concat();
+
+        let mut sparse = SparseBytes::new(Some(file.len() as u64));
+        sparse.insert(0, file[..FIRST_WINDOW as usize].to_vec());
+        match parse_mp4(&sparse) {
+            Step::NeedMany(needs) => {
+                assert_eq!(needs.len(), 2, "incomplete trak + co-known sibling should batch: {needs:?}");
+                for (off, len) in needs {
+                    let s = off as usize;
+                    let e = (off + len).min(file.len() as u64) as usize;
+                    sparse.insert(off, file[s..e].to_vec());
+                }
+            }
+            other => panic!("expected Step::NeedMany with 2 co-known windows, got {other:?}"),
+        }
+        match parse_mp4(&sparse) {
+            Step::Done(facts) => {
+                assert!(facts.tracks_complete);
+                assert_eq!(facts.vcodec, Some(VideoCodec::Hevc));
+                assert_eq!(facts.audio_tracks.len(), 1);
+            }
+            other => panic!("expected Step::Done after one batched round, got {other:?}"),
         }
     }
 }

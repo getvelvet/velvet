@@ -141,6 +141,8 @@ pub struct BrainState {
     /// Watch Here sessions, server-owned sources and the remux supervisor
     /// (Wave 3B, `docs/HANDOFF.md`).
     pub watch: Arc<watch::WatchService>,
+    /// Limits concurrent lazy ETC2 transcode jobs on the blocking pool.
+    pub(crate) etc2_semaphore: Arc<tokio::sync::Semaphore>,
     /// Wave 3A: which (TV, film) pairs last resolved to a verified cached
     /// 2160p print ("4K ready" on Tonight reason lines and walls).
     pub prints: connections::PrintLedger,
@@ -423,6 +425,7 @@ impl BrainState {
             preflight: Arc::new(preflight::PreflightService::new()?),
             subsync: Arc::new(subsync::SubSyncService::new()),
             watch,
+            etc2_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
 
@@ -1052,11 +1055,20 @@ impl BrainState {
                 .take(CW_INLINE_HYDRATE)
                 .collect();
             cacheable &= bare.is_empty();
-            for idx in bare {
+            let hydrated = futures::future::join_all(bare.into_iter().map(|idx| {
                 let id = rail.items[idx].id.clone();
-                if let Ok(Some(mut fresh)) =
-                    tokio::time::timeout(CW_INLINE_HYDRATE_BUDGET, anime::hydrate_native_media_item(self, &id)).await
-                {
+                async move {
+                    let res = tokio::time::timeout(
+                        CW_INLINE_HYDRATE_BUDGET,
+                        anime::hydrate_native_media_item(self, &id),
+                    )
+                    .await;
+                    (idx, res)
+                }
+            }))
+            .await;
+            for (idx, res) in hydrated {
+                if let Ok(Some(mut fresh)) = res {
                     let card = &rail.items[idx];
                     fresh.progress = card.progress.clone();
                     fresh.up_next = card.up_next.clone();
@@ -1335,14 +1347,28 @@ impl BrainState {
                 item
             })
             .collect();
+        let ids: Vec<_> = deferred.iter().map(|item| item.id.as_str()).collect();
         let mut fresh = Vec::new();
-        for item in &mut deferred {
-            match self.db.get_catalog_item(&item.id).await {
-                Ok(Some(stored)) => {
-                    *item = velvet_db::merge_catalog_item(stored, item.clone());
+        match self.db.get_catalog_items_with_invalid(&ids).await {
+            Ok((stored, invalid)) => {
+                for item in &mut deferred {
+                    // Every duplicate merges against the same stored copy.
+                    if let Some(previous) = stored.get(&item.id) {
+                        *item = velvet_db::merge_catalog_item(previous.clone(), item.clone());
+                    } else if !invalid.contains(&item.id) {
+                        fresh.push(item.clone());
+                    }
                 }
-                Ok(None) => fresh.push(item.clone()),
-                Err(_) => {}
+            }
+            Err(_) => {
+                // A failed batch says nothing about which individual IDs are readable.
+                for item in &mut deferred {
+                    match self.db.get_catalog_item(&item.id).await {
+                        Ok(Some(stored)) => *item = velvet_db::merge_catalog_item(stored, item.clone()),
+                        Ok(None) => fresh.push(item.clone()),
+                        Err(_) => {}
+                    }
+                }
             }
         }
         let _ = self.db.upsert_catalog_items_observed(&series::dedupe_by_id(fresh), observed_at).await;
@@ -2102,19 +2128,25 @@ impl BrainState {
             .collect();
         let (facts, outcomes) = if unique.is_empty() {
             Default::default()
-        } else {
+        } else if device.model.is_empty() {
             let facts = self.db.release_facts(&unique).await.unwrap_or_else(|err| {
                 tracing::warn!(error = %err, "release facts lookup failed; ranking from names");
                 HashMap::new()
             });
-            let outcomes = if device.model.is_empty() {
+            (facts, HashMap::new())
+        } else {
+            let (facts_res, outcomes_res) = tokio::join!(
+                self.db.release_facts(&unique),
+                self.db.release_outcomes(&device.model, &unique),
+            );
+            let facts = facts_res.unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "release facts lookup failed; ranking from names");
                 HashMap::new()
-            } else {
-                self.db.release_outcomes(&device.model, &unique).await.unwrap_or_else(|err| {
-                    tracing::warn!(error = %err, "release outcome lookup failed");
-                    HashMap::new()
-                })
-            };
+            });
+            let outcomes = outcomes_res.unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "release outcome lookup failed");
+                HashMap::new()
+            });
             (facts, outcomes)
         };
 

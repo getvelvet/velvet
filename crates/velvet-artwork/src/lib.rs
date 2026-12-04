@@ -15,6 +15,7 @@ use velvet_proto::AdaptivePalette;
 use velvet_proto::net::is_public_ip;
 
 mod ambient;
+pub mod etc2;
 mod jpeg_encode;
 mod jpeg_stream;
 #[cfg(target_arch = "x86_64")]
@@ -551,7 +552,7 @@ pub fn upgrade_legacy_bytes(
     }
     let img = decode_limited(bytes)?;
     let encoded = encode_jpeg(&img, OPAQUE_JPEG_QUALITY)?;
-    write_atomic(path, &encoded)?;
+    write_artwork_source_atomic(path, &encoded)?;
     let dims = (img.width(), img.height());
     remember_cached(path, dims);
     Ok(Some((dims, encoded)))
@@ -747,12 +748,12 @@ pub fn cache_image_bytes(
     std::fs::create_dir_all(parent)
         .with_context(|| format!("failed to create artwork cache directory {}", parent.display()))?;
     let (width, height) = if let Some(jpeg) = jpeg_stream::passthrough(bytes, variant) {
-        write_atomic(&path, &jpeg)?;
+        write_artwork_source_atomic(&path, &jpeg)?;
         variant.target_size()
     } else {
         let resized = decode_and_pre_size(bytes, variant)?;
         let encoded = encode_artwork(&resized, variant)?;
-        write_atomic(&path, &encoded)?;
+        write_artwork_source_atomic(&path, &encoded)?;
         (resized.width(), resized.height())
     };
     remember_cached(&path, (width, height));
@@ -796,7 +797,7 @@ pub fn cache_image(
         .with_context(|| format!("failed to create artwork cache directory {}", parent.display()))?;
     let resized = pre_size(img, variant);
     let encoded = encode_artwork(&resized, variant)?;
-    write_atomic(&path, &encoded)?;
+    write_artwork_source_atomic(&path, &encoded)?;
     remember_cached(&path, (resized.width(), resized.height()));
     Ok(CachedArtwork {
         variant,
@@ -817,9 +818,26 @@ impl Drop for TempFileGuard {
     }
 }
 
+pub(crate) fn artwork_path_lock(path: &Path) -> std::sync::MutexGuard<'static, ()> {
+    static LOCKS: OnceLock<[Mutex<()>; 32]> = OnceLock::new();
+    let shards = LOCKS.get_or_init(|| std::array::from_fn(|_| Mutex::new(())));
+    let idx = (memo_key(path) as usize) & 31;
+    shards[idx].lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Atomically replaces a cached source artwork file and invalidates any `.etc2`
+/// sibling under the shared per-path guard so an in-flight ETC2 encode cannot
+/// publish stale output after the source changed.
+fn write_artwork_source_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let _guard = artwork_path_lock(path);
+    write_atomic(path, bytes)?;
+    etc2::invalidate_etc2_sibling(path);
+    Ok(())
+}
+
 /// Write via a unique hidden temp file + rename so concurrent readers never see
 /// a partial image.
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -827,7 +845,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .parent()
         .ok_or_else(|| anyhow!("artwork cache path has no parent: {}", path.display()))?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".tmp-{}-{seq}.webp", std::process::id()));
+    let tmp = parent.join(format!(".tmp-{}-{seq}.tmp", std::process::id()));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -862,6 +880,22 @@ pub fn decode_limited(bytes: &[u8]) -> Result<DynamicImage> {
         .context("failed to sniff source artwork format")?;
     reader.limits(limits);
     reader.decode().context("failed to decode source artwork")
+}
+
+/// Fast RGB8 decode for lazy ETC2 sibling generation (TurboJPEG on Linux GNU,
+/// falling back to the bounded Rust decoder).
+pub(crate) fn decode_rgb8_for_etc2(bytes: &[u8]) -> Result<RgbImage> {
+    #[cfg(all(target_os = "linux", target_env = "gnu", not(target_feature = "crt-static")))]
+    if bytes.starts_with(&[0xFF, 0xD8])
+        && let Ok(reader) =
+            image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()
+        && let Ok((w, h)) = reader.into_dimensions()
+        && let Some(raw) = turbojpeg::decode_rgb(bytes, (w, h), 1)
+        && let Some(rgb) = RgbImage::from_raw(w, h, raw)
+    {
+        return Ok(rgb);
+    }
+    Ok(decode_limited(bytes)?.into_rgb8())
 }
 
 /// HTTP client for artwork prewarming: public-IP-only DNS answers (no
@@ -1061,7 +1095,7 @@ fn write_one_demo(
         variant == ArtworkVariant::Clearlogo,
     );
     let encoded = encode_artwork(&img, variant)?;
-    write_atomic(&path, &encoded)?;
+    write_artwork_source_atomic(&path, &encoded)?;
     Ok(hash)
 }
 

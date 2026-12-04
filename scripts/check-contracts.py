@@ -388,6 +388,57 @@ def check_plugin_distribution() -> None:
     print("  [ok] Core build, Docker, and release ship the same three plugins")
 
 
+def check_art_container_parity() -> None:
+    rs_etc2 = (ROOT / "crates/velvet-artwork/src/etc2.rs").read_text(encoding="utf-8")
+    rs_art_lib = (ROOT / "crates/velvet-artwork/src/lib.rs").read_text(encoding="utf-8")
+    zig_tex = (ROOT / "client-tv/engine/src/render/textures.zig").read_text(encoding="utf-8")
+    kt_etc2 = (ROOT / "client-tv/android/app/src/main/java/dev/bread/velvet/Etc2Art.kt").read_text(encoding="utf-8")
+
+    def eq(name: str, values: dict[str, str]) -> None:
+        if len(set(values.values())) != 1:
+            raise AssertionError(f"VET2 container parity drift for {name}: {values}")
+
+    zig_magic_chars = re.search(
+        r"pub\s+const\s+ETC2_MAGIC\s*:\s*\[4\]u8\s*=\s*\.\{\s*'([^']+)'\s*,\s*'([^']+)'\s*,\s*'([^']+)'\s*,\s*'([^']+)'\s*\}",
+        zig_tex,
+    )
+    assert zig_magic_chars, "ETC2_MAGIC not found in textures.zig"
+    eq("ETC2_MAGIC", {
+        "etc2.rs": extract_one(rs_etc2, r'pub\s+const\s+ETC2_MAGIC:\s*\[u8;\s*4\]\s*=\s*\*b"([^"]+)"', "etc2.rs ETC2_MAGIC"),
+        "textures.zig": "".join(zig_magic_chars.groups()),
+        "Etc2Art.kt": extract_one(kt_etc2, r'const\s+val\s+ETC2_MAGIC\s*=\s*"([^"]+)"', "Etc2Art.kt ETC2_MAGIC"),
+    })
+    eq("ETC2_CONTAINER_VERSION", {
+        "etc2.rs": extract_one(rs_etc2, r"pub\s+const\s+ETC2_CONTAINER_VERSION:\s*u8\s*=\s*(\d+)", "etc2.rs version"),
+        "textures.zig": extract_one(zig_tex, r"pub\s+const\s+ETC2_CONTAINER_VERSION:\s*u8\s*=\s*(\d+)", "textures.zig version"),
+        "Etc2Art.kt": extract_one(kt_etc2, r"const\s+val\s+ETC2_CONTAINER_VERSION\s*=\s*(\d+)", "Etc2Art.kt version"),
+    })
+    eq("ETC2_FORMAT_RGB8_ETC2", {
+        "etc2.rs": extract_one(rs_etc2, r"pub\s+const\s+ETC2_FORMAT_RGB8_ETC2:\s*u8\s*=\s*(\d+)", "etc2.rs format id"),
+        "Etc2Art.kt": extract_one(kt_etc2, r"const\s+val\s+ETC2_FORMAT_RGB8_ETC2\s*=\s*(\d+)", "Etc2Art.kt format id"),
+    })
+    eq("ETC2_HEADER_BYTES", {
+        "etc2.rs": extract_one(rs_etc2, r"pub\s+const\s+ETC2_HEADER_BYTES:\s*usize\s*=\s*(\d+)", "etc2.rs header bytes"),
+        "textures.zig": extract_one(zig_tex, r"pub\s+const\s+ETC2_HEADER_BYTES:\s*usize\s*=\s*(\d+)", "textures.zig header bytes"),
+        "Etc2Art.kt": extract_one(kt_etc2, r"const\s+val\s+ETC2_HEADER_BYTES\s*=\s*(\d+)", "Etc2Art.kt header bytes"),
+    })
+    eq("GL_COMPRESSED_RGB8_ETC2", {
+        "etc2.rs": extract_one(rs_etc2, r"pub\s+const\s+GL_COMPRESSED_RGB8_ETC2:\s*u32\s*=\s*(0x[0-9a-fA-F]+)", "etc2.rs gl format").lower(),
+        "textures.zig": extract_one(zig_tex, r"pub\s+const\s+GL_COMPRESSED_RGB8_ETC2:\s*i32\s*=\s*(0x[0-9a-fA-F]+)", "textures.zig gl format").lower(),
+        "Etc2Art.kt": extract_one(kt_etc2, r"const\s+val\s+GL_COMPRESSED_RGB8_ETC2\s*=\s*(0x[0-9a-fA-F]+)", "Etc2Art.kt gl format").lower(),
+    })
+    eq("COMPRESSED_FORMAT_BIT_ETC2_RGB8", {
+        "textures.zig": extract_one(zig_tex, r"pub\s+const\s+COMPRESSED_FORMAT_BIT_ETC2_RGB8:\s*i32\s*=\s*(\d+)", "textures.zig format bit"),
+        "Etc2Art.kt": extract_one(kt_etc2, r"const\s+val\s+COMPRESSED_FORMAT_BIT_ETC2_RGB8\s*=\s*(\d+)", "Etc2Art.kt format bit"),
+    })
+    eq("MAX_TEXTURE_EDGE", {
+        "lib.rs": extract_one(rs_art_lib, r"pub\s+const\s+MAX_ARTWORK_DIMENSION:\s*u32\s*=\s*(\d+)", "lib.rs MAX_ARTWORK_DIMENSION"),
+        "textures.zig": extract_one(zig_tex, r"pub\s+const\s+MAX_TEXTURE_EDGE:\s*i32\s*=\s*(\d+)", "textures.zig MAX_TEXTURE_EDGE"),
+        "Etc2Art.kt": extract_one(kt_etc2, r"const\s+val\s+MAX_TEXTURE_EDGE\s*=\s*(\d+)", "Etc2Art.kt MAX_TEXTURE_EDGE"),
+    })
+    print("  [ok] VET2 art container parity: magic, version, format, header, bitmask, edge limit, and GL_COMPRESSED_RGB8_ETC2 match Rust <-> Zig <-> Kotlin")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--so", action="append", default=[], help="Built libvelvet_engine.so to verify with nm -D")
@@ -395,6 +446,7 @@ def main() -> int:
     check_jni_parity([pathlib.Path(p) for p in args.so])
     check_enum_parity()
     check_caption_enum_parity()
+    check_art_container_parity()
     check_toolchain_pins()
     check_plugin_distribution()
     check_web_font_budgets()

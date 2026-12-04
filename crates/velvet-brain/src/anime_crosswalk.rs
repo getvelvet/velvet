@@ -1022,21 +1022,56 @@ async fn newest_legacy_row(state: &BrainState, tmdb_id: u64) -> Option<(u16, u16
     row.season.zip(row.episode)
 }
 
-/// True when the spine can represent the show's newest legacy progress row (or
-/// there is none). A row no crosswalk span covers must keep the legacy TMDb
-/// view, or that bookmark would silently disappear.
-pub(crate) async fn legacy_progress_covered(state: &BrainState, tmdb_id: u64) -> bool {
-    let Some((season, episode)) = newest_legacy_row(state, tmdb_id).await else {
-        return true;
+/// Returns the subset of `tmdb_ids` whose newest legacy watch-progress row is not
+/// covered by any confirmed crosswalk span (so those cards keep the legacy TMDb view).
+pub(crate) async fn uncovered_legacy_tmdb_ids(
+    state: &BrainState,
+    tmdb_ids: &[u64],
+) -> HashSet<u64> {
+    if tmdb_ids.is_empty() {
+        return HashSet::new();
+    }
+    let mut unique: Vec<u64> = tmdb_ids.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    let mut with_progress: Vec<(u64, (u16, u16))> = Vec::new();
+    for tmdb_id in unique {
+        if let Some(ep) = newest_legacy_row(state, tmdb_id).await {
+            with_progress.push((tmdb_id, ep));
+        }
+    }
+    if with_progress.is_empty() {
+        return HashSet::new();
+    }
+    let id_strings: Vec<String> = with_progress.iter().map(|(id, _)| id.to_string()).collect();
+    let id_refs: Vec<&str> = id_strings.iter().map(String::as_str).collect();
+    let aliases_by_id = match state.db.aliases_for_externals("tmdb", "tv", &id_refs).await {
+        Ok(map) => map,
+        Err(_) => {
+            // Fall back to per-ID lookups so one unreadable alias row never
+            // degrades unrelated anime cards.
+            let mut map = HashMap::with_capacity(id_strings.len());
+            for key in &id_strings {
+                if let Ok(rows) = state.db.aliases_for_external("tmdb", "tv", key).await {
+                    map.insert(key.clone(), rows);
+                }
+            }
+            map
+        }
     };
-    state
-        .db
-        .aliases_for_external("tmdb", "tv", &tmdb_id.to_string())
-        .await
-        .unwrap_or_default()
-        .iter()
-        .filter(|a| a.provenance == CROSSWALK_PROVENANCE && a.state == AliasState::Confirmed)
-        .any(|a| span_unit(a.span.as_ref(), season, episode).is_some())
+    with_progress
+        .into_iter()
+        .zip(id_strings.iter())
+        .filter_map(|((tmdb_id, (season, episode)), key)| {
+            let covered = aliases_by_id
+                .get(key)
+                .into_iter()
+                .flatten()
+                .filter(|a| a.provenance == CROSSWALK_PROVENANCE && a.state == AliasState::Confirmed)
+                .any(|a| span_unit(a.span.as_ref(), season, episode).is_some());
+            (!covered).then_some(tmdb_id)
+        })
+        .collect()
 }
 
 /// Resolve a TMDb anime show onto its spine, landing on the cour that holds
