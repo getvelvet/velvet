@@ -25,6 +25,8 @@ data/
 cache/
 
 # Local design / agent scratch
+.claude/worktrees/
+.claude/settings.local.json
 
 # OS / Editor
 .DS_Store

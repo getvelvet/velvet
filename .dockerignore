@@ -21,6 +21,8 @@ cache/
 # --- VCS, CI, editor, agent scratch ------------------------------------------
 .git
 .github
+.claude
+AGENTS.md
 .vscode
 .idea
 **/.DS_Store

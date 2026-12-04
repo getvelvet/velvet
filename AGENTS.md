@@ -1,0 +1,75 @@
+# AGENTS.md
+
+Contributor guide for coding agents working in `0xBreadguy/velvet`.
+
+> Looking to install, configure, or troubleshoot a user's Velvet setup instead of developing the repo? Use [skills/velvet-setup/SKILL.md](skills/velvet-setup/SKILL.md) and [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md).
+
+## Repository map
+
+| Path | Role |
+| --- | --- |
+| `crates/velvet-brain` | Headless Rust server (`axum`, LAN/mDNS discovery, playback proxy & LAN ignition, local libraries, web remote host, CLI) |
+| `crates/velvet-db` | Embedded Turso (`turso`) database, watch history, pins, and schema migrations |
+| `crates/velvet-plugins` | Wasmtime WASI Preview 2 / Component Model plugin host |
+| `crates/velvet-ranker` | Goose-compiled stream ranker (C11 via `cc`) |
+| `crates/velvet-artwork`, `crates/velvet-mcp` | Artwork cache/encoding (`VET2`/`ETC2`) and MCP server |
+| `crates/velvet-proto`, `wit/` | Wire types and WIT v2 plugin interface contracts (**MIT-licensed**) |
+| `plugins/` | Built-in MoonBit Wasm catalog/metadata plugins (TMDb, Trakt, MDBList) |
+| `provider-pack/` | Optional companion stream/debrid provider components |
+| `client-tv/engine` | Zig (`0.14.1`) TV UI/layout/GL/Wasm core + desktop `velvet-sim` |
+| `client-tv/android` | Kotlin Android TV / Fire TV shell (Zero-GMS, Media3 ExoPlayer, JNI bridge) |
+| `client-tv/webos` | LG webOS TV shell (`wasm32` Zig core + retained-DOM shell) |
+| `web-remote/` | Phone web remote and setup UI served by `velvet-brain` |
+| `site/` | `getvelvet.tv` Cloudflare Worker site and installers (`/install.sh`, `/install.ps1`) |
+| `skills/velvet-setup/` | End-user setup and troubleshooting skill |
+
+## Runtime & security gotchas
+
+- **Live `velvet.db` locking:** `velvet.db` uses embedded Turso with an exclusive whole-file lock while `velvet-brain` is running: don't query the live file directly with `sqlite3` (even `?mode=ro` + `.timeout` fails, and `?immutable=1` skips `-wal`); use the brain HTTP/MCP API, or copy `velvet.db` and `velvet.db-wal` to a temp dir for ad-hoc inspection.
+- **Golden Secret Rule:** Never read, print, commit, or pass credentials (`secrets.toml`, `admin.token`, custom addon URLs, API keys, `.jks`/`.keystore`). Inspect health via `velvet-brain doctor --json` and route user credentials through `velvet-brain auth <provider> --json` or `velvet-brain setup-url --json`.
+
+## Invariants
+
+- **License boundary:** Core repository code is `AGPL-3.0-only` ([LICENSE](LICENSE)); `crates/velvet-proto` and `wit/` are `MIT` ([docs/legal/LICENSE-MIT](docs/legal/LICENSE-MIT)). Do not pull AGPL code into MIT crates.
+- **Zero-GMS Android:** `client-tv/android` must never add Google Play Services or Firebase dependencies; it targets Fire TV and de-Googled Android TV as first-class devices.
+- **Native OS parity:** `velvet-brain` ships natively on Linux, macOS (`aarch64`/`x86_64`), and Windows (`x86_64-pc-windows-msvc`). Keep local library filesystem safety, service integration (`systemd` / `launchd` / Task Scheduler), and file-permission handling cross-platform.
+- **Cross-layer contracts & pins:** Any change to Kotlin/Zig JNI bindings, shared wire enums, Goose ranker sources, discovery catalogs, web-remote font budgets, or toolchain pins (`RUST_VERSION`, `ZIG_VERSION`, MoonBit, `wasm-tools`, `wit-bindgen`, Android NDK in [.github/workflows/ci.yml](.github/workflows/ci.yml)) must pass `python3 scripts/check-contracts.py`.
+- **Brand & TV aesthetic:** Follow the Parted Curtain visual language (`#060608` obsidian ground, `#B81D2E` velvet crimson, `#E0C38C` warm brass, Instrument Serif + Inter; never purple/neon). See [docs/BRAND-LANGUAGE.md](docs/BRAND-LANGUAGE.md).
+- **Repo hygiene:** Never commit local scratch directories, personal home paths, personal hostnames, secrets, or database files; `bash scripts/check-hygiene.sh` enforces this.
+
+## Verification
+
+Run checks unpiped and check exit codes directly:
+
+```bash
+# Fast per-change / PR sweep (contracts, hygiene, web-remote, site, Clippy, Rust, Zig, pure-JVM Android)
+./scripts/verify.sh --tier1
+
+# Full pre-merge sweep (adds MoonBit Wasm plugins, CLI/MCP, Robolectric, Android ABI nm -D)
+./scripts/verify.sh --tier2
+
+# Optional cross-target Clippy (Windows/macOS) or release perf gates
+./scripts/verify.sh --cross
+./scripts/verify.sh --perf
+```
+
+Targeted checks for faster iteration:
+
+```bash
+bash scripts/check-hygiene.sh
+python3 scripts/check-contracts.py
+VELVET_SKIP_PLUGINS=1 cargo test --workspace
+(cd client-tv/engine && zig build test)
+(cd client-tv/engine && zig build wasm)
+(cd site && npm run typecheck && npm test)
+```
+
+While the repository is private, [.github/workflows/ci.yml](.github/workflows/ci.yml) runs via manual `workflow_dispatch` (`tier=tier1|tier2|perf`, `lane=default|all|contracts|rust|windows|macos|zig|android`).
+
+## Further reading
+
+- [.github/CONTRIBUTING.md](.github/CONTRIBUTING.md) — development environment setup, PR guidelines, and CLA
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — system architecture and crate boundaries
+- [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md) — CLI, MCP, and HTTP setup/diagnostics contract
+- [docs/MULTI-OS-CLIENTS.md](docs/MULTI-OS-CLIENTS.md) — Android TV, Fire TV, and LG webOS client architecture
+- [docs/BRAND-LANGUAGE.md](docs/BRAND-LANGUAGE.md) — Parted Curtain visual design system
