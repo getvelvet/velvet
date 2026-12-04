@@ -14,7 +14,6 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
-authors = ["BREAD <0xBreadguy>"]
 
 [workspace.dependencies]
 anyhow = "1"

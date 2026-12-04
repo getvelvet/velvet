@@ -148,6 +148,16 @@ PATH_HINT
     echo "  velvet-brain service restart"
   fi
 
+  if ! command -v ffmpeg >/dev/null 2>&1 && [ ! -x /opt/homebrew/bin/ffmpeg ] && [ ! -x /usr/local/bin/ffmpeg ]; then
+    echo
+    echo "velvet: ffmpeg was not found (optional: only needed for Watch Here on a phone or browser; TV direct-play works without it)."
+    if [ "$os" = "Darwin" ]; then
+      echo "  brew install ffmpeg"
+    else
+      echo "  Install with your package manager (for example: apt install ffmpeg or pacman -S ffmpeg)."
+    fi
+  fi
+
   cat <<'NEXT'
 
 Next steps:

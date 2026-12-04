@@ -133,7 +133,7 @@ fn service(config: &BrainConfig, addr: SocketAddr, id: &str) -> mdns_sd::Result<
     let properties = [
         ("id", stable_id),
         ("name", display_name),
-        ("version", env!("CARGO_PKG_VERSION")),
+        ("version", env!("VELVET_VERSION")),
         ("auth", auth),
         ("path", "/"),
     ];
@@ -176,7 +176,7 @@ mod tests {
         assert_eq!(info.get_property_val_str("name"), Some("Velvet Upstairs"));
         assert_eq!(
             info.get_property_val_str("version"),
-            Some(env!("CARGO_PKG_VERSION"))
+            Some(env!("VELVET_VERSION"))
         );
         assert_eq!(info.get_property_val_str("auth"), Some("true"));
         assert_eq!(info.get_property_val_str("path"), Some("/"));

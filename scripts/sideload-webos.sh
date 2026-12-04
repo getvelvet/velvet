@@ -17,6 +17,7 @@ NO_LAUNCH=0
 BUILD_WASM=0
 USE_ROOT=0
 DEBUG_PKG=0
+VERSION_OVERRIDE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -24,13 +25,14 @@ while [[ $# -gt 0 ]]; do
     --user) SSH_USER="$2"; shift 2 ;;
     --port) SSH_PORT="$2"; shift 2 ;;
     --key) SSH_KEY="$2"; shift 2 ;;
+    --version) VERSION_OVERRIDE="$2"; shift 2 ;;
     --pack-only) PACK_ONLY=1; shift ;;
     --no-launch) NO_LAUNCH=1; shift ;;
     --build) BUILD_WASM=1; shift ;;
     --root) USE_ROOT=1; shift ;;
     --debug) DEBUG_PKG=1; shift ;;
     -h|--help)
-      echo "Usage: $0 --tv IP [--user USER] [--port PORT] [--key KEY_PATH] [--root] [--build] [--debug] [--pack-only] [--no-launch]"
+      echo "Usage: $0 --tv IP [--user USER] [--port PORT] [--key KEY_PATH] [--version X.Y.Z] [--root] [--build] [--debug] [--pack-only] [--no-launch]"
       exit 0
       ;;
     *) echo "Unknown arg: $1" >&2; exit 2 ;;
@@ -57,22 +59,24 @@ fi
 mkdir -p "$OUT_DIR"
 
 # 1. Pack .ipk cleanly from an explicit allowlist, rejecting symlinks and unsafe IDs.
-PACK_META="$(python3 - "$APP_DIR" "$OUT_DIR" "$DEBUG_PKG" <<'PYEOF'
+PACK_META="$(python3 - "$APP_DIR" "$OUT_DIR" "$DEBUG_PKG" "$VERSION_OVERRIDE" <<'PYEOF'
 import io, json, os, re, sys, tarfile, time
 from pathlib import Path
 
 app_dir = Path(sys.argv[1]).resolve()
 out_dir = Path(sys.argv[2]).resolve()
 debug_pkg = sys.argv[3] == "1"
+version_override = sys.argv[4].strip()
 
 appinfo = json.loads((app_dir / "appinfo.json").read_text(encoding="utf-8"))
 app_id = str(appinfo["id"])
-version = str(appinfo["version"])
+version = version_override if version_override else str(appinfo["version"])
+appinfo["version"] = version
 
 if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{2,64}", app_id):
     raise SystemExit(f"Refusing invalid app_id: {app_id!r}")
-if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+([a-z0-9.-]*)", version):
-    raise SystemExit(f"Refusing invalid version: {version!r}")
+if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+    raise SystemExit(f"Refusing invalid webOS version (must be MAJOR.MINOR.PATCH): {version!r}")
 
 appinfo["inspectable"] = bool(debug_pkg)
 

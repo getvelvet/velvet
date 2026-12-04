@@ -343,7 +343,7 @@ impl BrainState {
             .timeout(Duration::from_secs(6))
             .connect_timeout(Duration::from_secs(3))
             .tcp_nodelay(true)
-            .user_agent(concat!("velvet-brain/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("velvet-brain/", env!("VELVET_VERSION")))
             .build()
             .context("failed to build HTTP client")?;
         let artwork_http = public_artwork_client()?;

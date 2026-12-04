@@ -6,6 +6,14 @@ use std::path::{Path, PathBuf};
 use flate2::{Compression, write::GzEncoder};
 
 fn main() -> std::io::Result<()> {
+    println!("cargo:rerun-if-env-changed=VELVET_BUILD_VERSION");
+    let version = std::env::var("VELVET_BUILD_VERSION")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    println!("cargo:rustc-env=VELVET_VERSION={version}");
+
     println!("cargo:rerun-if-changed=../../web-remote");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web-remote");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());

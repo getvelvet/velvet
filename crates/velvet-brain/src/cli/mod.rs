@@ -493,7 +493,7 @@ impl Invocation {
                 .map(|_| 0);
             }
             Command::Version => {
-                let version = env!("CARGO_PKG_VERSION");
+                let version = env!("VELVET_VERSION");
                 return print(
                     json,
                     json!({"version": version}),

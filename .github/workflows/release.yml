@@ -91,6 +91,8 @@ jobs:
       ref: ${{ steps.meta.outputs.ref }}
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      version_code: ${{ steps.meta.outputs.version_code }}
+      webos_version: ${{ steps.meta.outputs.webos_version }}
       publish: ${{ steps.meta.outputs.publish }}
       publish_image: ${{ steps.meta.outputs.publish_image }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
@@ -118,13 +120,21 @@ jobs:
           fi
 
           if [[ -n "$tag" ]]; then
-            [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]] \
+            [[ "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)([-.+][0-9A-Za-z.-]+)?$ ]] \
               || { echo "::error::tag '$tag' is not vMAJOR.MINOR.PATCH[-pre]"; exit 1; }
+            major="${BASH_REMATCH[1]}"
+            minor="${BASH_REMATCH[2]}"
+            patch="${BASH_REMATCH[3]}"
             ref="refs/tags/$tag"
             version="${tag#v}"
+            version_code=$(( 10#$major * 10000 + 10#$minor * 100 + 10#$patch ))
+            (( version_code < 1 )) && version_code=1
+            webos_version="${major}.${minor}.${patch}"
           else
             ref="$GITHUB_SHA"
             version="0.0.0-dev.${GITHUB_SHA::7}"
+            version_code=1
+            webos_version="0.2.0"
           fi
           prerelease=false
           [[ "$version" == *-* ]] && prerelease=true
@@ -136,6 +146,8 @@ jobs:
             echo "ref=$ref"
             echo "tag=$tag"
             echo "version=$version"
+            echo "version_code=$version_code"
+            echo "webos_version=$webos_version"
             echo "publish=$publish"
             echo "publish_image=$publish_image"
             echo "prerelease=$prerelease"
@@ -261,6 +273,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.meta.outputs.version }}
+      VELVET_BUILD_VERSION: ${{ needs.meta.outputs.version }}
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - name: Disable Git CRLF conversion (Windows)
@@ -510,7 +523,23 @@ jobs:
       - name: Gradle assembleRelease
         shell: bash
         working-directory: client-tv/android
-        run: ./gradlew --no-daemon assembleRelease
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          VERSION_CODE: ${{ needs.meta.outputs.version_code }}
+        run: ./gradlew --no-daemon assembleRelease -PvelvetVersionName="$VERSION" -PvelvetVersionCode="$VERSION_CODE"
+
+      - name: Package LG webOS .ipk (Path A2 Wasm32)
+        shell: bash
+        env:
+          WEBOS_VERSION: ${{ needs.meta.outputs.webos_version }}
+        run: |
+          set -euo pipefail
+          bash scripts/sideload-webos.sh --build --pack-only --version "$WEBOS_VERSION"
+          mkdir -p dist/release
+          ipk="client-tv/webos/dist/dev.bread.velvet_${WEBOS_VERSION}_all.ipk"
+          test -s "$ipk" || { echo "::error::missing packed LG webOS .ipk: $ipk"; exit 1; }
+          cp "$ipk" dist/release/velvet-webos.ipk
+          ls -lh dist/release/velvet-webos.ipk
 
       - name: Align + sign
         id: sign
@@ -576,6 +605,7 @@ jobs:
           name: release-apk
           path: |
             dist/release/velvet-tv.apk
+            dist/release/velvet-webos.ipk
             dist/release/THIRD_PARTY_NOTICES.md
           if-no-files-found: error
           retention-days: 7
@@ -915,6 +945,7 @@ jobs:
           - **Windows 10/11 x64:** [velvet-brain-x86_64-pc-windows-msvc.zip]($dl/velvet-brain-x86_64-pc-windows-msvc.zip) (or PowerShell: \`irm https://getvelvet.tv/install.ps1 | iex\`)
           - **Android TV / Fire TV:** [velvet-tv.apk]($dl/velvet-tv.apk) (armeabi-v7a + arm64-v8a). $apk_note
             On Fire TV, the Downloader app can fetch \`$repo/releases/latest/download/velvet-tv.apk\` directly.
+          - **LG webOS (Preview):** [velvet-webos.ipk]($dl/velvet-webos.ipk) (webOS 6+, Wasm32 Path A2). Install over Developer Mode or rooted SSH with \`scripts/sideload-webos.sh\`.
 
           Core packages ship TMDb, Trakt, and AniList. For scraper and debrid plugins, see the [companion provider pack]($repo/blob/$TAG/provider-pack/README.md).
 
@@ -940,5 +971,6 @@ jobs:
             dist/velvet-brain-x86_64-pc-windows-msvc.zip
             dist/velvet-plugins.tar.gz
             dist/velvet-tv.apk
+            dist/velvet-webos.ipk
             dist/THIRD_PARTY_NOTICES.md
             dist/SHA256SUMS.txt

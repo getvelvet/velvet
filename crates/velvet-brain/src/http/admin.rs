@@ -192,7 +192,7 @@ async fn index() -> Json<serde_json::Value> {
         ("GET", "/remote/{path}", "Web remote asset"),
     ];
     Json(json!({
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": env!("VELVET_VERSION"),
         "api_version": "v1",
         "capabilities": ["diagnostics", "provider_probes", "secret_hot_reload", "setup_tokens",
             "device_code_auth", "device_profiles", "device_telemetry", "embedded_remote", "mdns",
@@ -493,7 +493,7 @@ async fn diagnostics(
     });
     let pairing = state.pairing_info();
     Ok(Json(DiagnosticsReport {
-        version: env!("CARGO_PKG_VERSION").into(),
+        version: env!("VELVET_VERSION").into(),
         brain_name: state.config.name.clone(),
         uptime_secs: state.started.elapsed().as_secs(),
         lan_url: pairing.lan_url,

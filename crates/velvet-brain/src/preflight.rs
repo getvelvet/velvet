@@ -181,7 +181,7 @@ impl Prober {
     /// identity encoding (Range offsets must map 1:1 to file bytes).
     pub fn new() -> Result<Self> {
         let http = velvet_artwork::public_client_builder()
-            .user_agent(concat!("velvet-preflight/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("velvet-preflight/", env!("VELVET_VERSION")))
             // Stream URLs carry debrid tokens: never hand one to a redirect target as a
             // Referer, and never route through an environment proxy that would bypass the
             // public-IP resolver.

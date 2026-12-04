@@ -675,7 +675,7 @@ async fn offline(
     let (lan_url, tailscale_url) = advertise_urls(config);
     Ok((
         DiagnosticsReport {
-            version: env!("CARGO_PKG_VERSION").into(),
+            version: env!("VELVET_VERSION").into(),
             brain_name: config.name.clone(),
             uptime_secs: 0,
             lan_url,

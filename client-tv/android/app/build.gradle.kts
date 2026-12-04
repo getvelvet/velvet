@@ -8,6 +8,10 @@ plugins {
 // (ProvisioningReceiver over ADB; debug builds also take `--es brain_url` on launch).
 val defaultBrainUrl: String =
     (project.findProperty("velvetBrainUrl") as String?) ?: "http://127.0.0.1:7420"
+val appVersionName: String =
+    (project.findProperty("velvetVersionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.1.0"
+val appVersionCode: Int =
+    (project.findProperty("velvetVersionCode") as String?)?.toIntOrNull()?.coerceAtLeast(1) ?: 1
 
 // Stage the repository license notices into APK assets without duplicating them under client-tv/android/.
 // LICENSE is AGPL-3.0-only (the app); docs/legal/LICENSE-MIT covers the velvet-proto wire protocol and wit/ plugin ABI.
@@ -51,8 +55,8 @@ android {
         applicationId = "dev.bread.velvet"
         minSdk = 28
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
         buildConfigField("String", "DEFAULT_BRAIN_URL", "\"$defaultBrainUrl\"")
         ndk {
             // Fire TV AFTDCT31 is 32-bit only; sabrina runs either.

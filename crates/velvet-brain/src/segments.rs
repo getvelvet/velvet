@@ -104,7 +104,7 @@ impl SegmentService {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(UPSTREAM_TIMEOUT)
             .connect_timeout(Duration::from_secs(1))
-            .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("Velvet/", env!("VELVET_VERSION")))
             .build()?;
         Ok(Self {
             client,

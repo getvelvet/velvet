@@ -14,7 +14,7 @@ pub(crate) fn client() -> reqwest::Result<Client> {
         .timeout(PROVIDER_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .user_agent(concat!("velvet-brain/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("velvet-brain/", env!("VELVET_VERSION")))
         .build()
 }
 

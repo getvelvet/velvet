@@ -171,7 +171,7 @@ pub struct Upstream {
 impl Upstream {
     pub fn new() -> anyhow::Result<Self> {
         let public = velvet_artwork::public_client_builder()
-            .user_agent(concat!("velvet-watch/", env!("CARGO_PKG_VERSION")))
+            .user_agent(concat!("velvet-watch/", env!("VELVET_VERSION")))
             .referer(false)
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))

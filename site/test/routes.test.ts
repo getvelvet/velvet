@@ -113,6 +113,7 @@ test("GET /install.sh serves a shell script with the documented headers", async 
   assert.ok(script.includes(`echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bash_profile`));
   assert.ok(script.includes(`echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc`));
   assert.ok(script.indexOf("sha256sum -c -") < script.indexOf("tar xzf"), "the checksum is verified before unpacking");
+  assert.ok(script.includes("brew install ffmpeg") && script.includes("TV direct-play works without it"));
   assert.ok(!script.includes("sudo "));
 });
 
