@@ -871,7 +871,10 @@ async fn empty_library_adopts_new_root_when_media_mounts() {
 
     // First scan sees the empty mountpoint before the share/disk is mounted.
     let brain = state(&dir, cfg.clone(), false).await;
-    assert_eq!(brain.db.local_libraries().await.unwrap()[0].status, "online");
+    assert_eq!(
+        brain.db.local_libraries().await.unwrap()[0].status,
+        "online"
+    );
     assert!(brain.db.local_inventory().await.unwrap().is_empty());
 
     // Swap in a different directory (new st_ino) containing media, simulating the mount arriving.
@@ -882,6 +885,223 @@ async fn empty_library_adopts_new_root_when_media_mounts() {
     fs::rename(&mounted, &cfg.path).unwrap();
 
     brain.scan_local_libraries().await.unwrap();
-    assert_eq!(brain.db.local_libraries().await.unwrap()[0].status, "online");
+    assert_eq!(
+        brain.db.local_libraries().await.unwrap()[0].status,
+        "online"
+    );
     assert_eq!(brain.db.local_inventory().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn scan_skips_macos_junk_and_appledouble_resource_forks() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+
+    // Real valid video fixture alongside AppleDouble clones that also carry valid container bytes.
+    let valid = mp4::local_fixture();
+    fs::write(cfg.path.join("Real Movie (2024).mp4"), &valid).unwrap();
+    fs::write(
+        cfg.path.join("Real Movie (2024).en.srt"),
+        "1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+    )
+    .unwrap();
+    fs::write(cfg.path.join("._Real Movie (2024).mp4"), &valid).unwrap();
+    fs::write(
+        cfg.path.join("._Real Movie (2024).en.srt"),
+        "1\n00:00:01,000 --> 00:00:02,000\nJunk\n",
+    )
+    .unwrap();
+    fs::write(cfg.path.join(".DS_Store"), b"Bud1").unwrap();
+    fs::write(cfg.path.join("Icon\r"), b"icon").unwrap();
+
+    for junk_dir in [
+        ".Trashes/501",
+        ".Spotlight-V100",
+        ".fseventsd",
+        ".TemporaryItems",
+    ] {
+        let path = cfg.path.join(junk_dir);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("Deleted Movie (2024).mp4"), &valid).unwrap();
+    }
+
+    let brain = state(&dir, cfg, false).await;
+    let inventory = brain.db.local_inventory().await.unwrap();
+    assert_eq!(
+        inventory.len(),
+        1,
+        "only the real movie must be indexed: {inventory:?}"
+    );
+    assert_eq!(inventory[0].rel_path, "Real Movie (2024).mp4");
+    let sidecars = brain
+        .db
+        .local_sidecars(&inventory[0].file_id)
+        .await
+        .unwrap();
+    assert_eq!(sidecars.len(), 1);
+    assert_eq!(sidecars[0].rel_path, "Real Movie (2024).en.srt");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_protected_roots_reject_system_paths_case_aliases_and_special_namespaces() {
+    let temp = tempfile::tempdir().unwrap();
+    let cfg = config(&temp);
+    let mut bad = cfg.clone();
+    for path in [
+        "/System",
+        "/system/Library/Movies",
+        "/SYSTEM/Volumes/Data/Users/media",
+        "/Library",
+        "/library/Application Support/Media",
+        "/Applications",
+        "/applications/Media",
+        "/private",
+        "/private/etc",
+        "/private/var/db",
+        "/private/tmp/movies",
+        "/tmp/movies",
+        "/VAR/folders/x",
+        "/TMP/movies",
+        "/ETC/movies",
+        "/Volumes",
+        "/volumes",
+        "/Users",
+        "/users",
+        "/cores/movies",
+        "/opt/homebrew/movies",
+        "/.vol/16777220/2",
+        "/.nofollow/Users/media",
+        "/.resolve/Users/media",
+        "/Volumes/Backup/Backups.backupdb/Mac",
+        "/Volumes/Backup/.timemachine/snap",
+    ] {
+        bad.path = path.into();
+        assert!(
+            validate_libraries(&[bad.clone()], &[]).is_err(),
+            "expected rejection for {path}"
+        );
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        bad.path = home.join("Library").join("Keychains");
+        assert!(validate_libraries(&[bad.clone()], &[]).is_err());
+        bad.path = home.join("library").join("Mobile Documents");
+        assert!(validate_libraries(&[bad.clone()], &[]).is_err());
+    }
+
+    // Real mounted external volumes under /Volumes/<Disk> are allowed.
+    let mut external = cfg.clone();
+    external.path = "/Volumes/MediaDrive/Movies".into();
+    assert!(validate_libraries(&[external], &[]).is_ok());
+
+    // Case-alias overlapping roots are rejected on macOS.
+    let mut other = cfg.clone();
+    other.id = "other".into();
+    other.path = temp.path().join("LIBRARY").join("sub");
+    assert!(validate_libraries(&[cfg, other], &[]).is_err());
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_nfd_nfc_and_case_mismatched_sidecars_attach_and_stream_on_apfs() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+
+    // NFD video filename + NFC sidecar filename (common across HFS+/APFS/SMB tools).
+    let nfd_video = "Ame\u{0301}lie (2001).mp4";
+    let nfc_sub = "Am\u{00e9}lie (2001).en.srt";
+    fs::write(cfg.path.join(nfd_video), mp4::local_fixture()).unwrap();
+    fs::write(
+        cfg.path.join(nfc_sub),
+        "1\n00:00:01,000 --> 00:00:03,000\nBonjour\n",
+    )
+    .unwrap();
+
+    // Also test case-mismatched sidecar on case-insensitive APFS.
+    fs::write(cfg.path.join("Heat (1995).mp4"), mp4::local_fixture()).unwrap();
+    fs::write(
+        cfg.path.join("heat (1995).en.srt"),
+        "1\n00:00:01,000 --> 00:00:03,000\nAction\n",
+    )
+    .unwrap();
+
+    let brain = state(&dir, cfg.clone(), false).await;
+    let inventory = brain.db.local_inventory().await.unwrap();
+    assert_eq!(inventory.len(), 2);
+
+    let amelie = inventory
+        .iter()
+        .find(|f| f.title.contains("Am\u{00e9}lie"))
+        .expect("NFC-normalized title for Amélie");
+    let amelie_subs = brain.db.local_sidecars(&amelie.file_id).await.unwrap();
+    assert_eq!(
+        amelie_subs.len(),
+        1,
+        "NFC sidecar should attach to NFD video"
+    );
+    assert_eq!(amelie_subs[0].lang.as_deref(), Some("en"));
+
+    let root_fd = fs_safe::open_absolute_dir(&cfg.path).unwrap();
+    if !fs_safe::is_case_sensitive(&root_fd) {
+        let heat = inventory
+            .iter()
+            .find(|f| f.rel_path == "Heat (1995).mp4")
+            .expect("Heat indexed");
+        let heat_subs = brain.db.local_sidecars(&heat.file_id).await.unwrap();
+        assert_eq!(
+            heat_subs.len(),
+            1,
+            "case-mismatched sidecar should attach on case-insensitive APFS"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn macos_scanner_ignores_fifo_and_socket_without_blocking() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(&dir);
+    fs::create_dir(&cfg.path).unwrap();
+    fs::write(cfg.path.join(".mounted"), "").unwrap();
+    fs::write(cfg.path.join("Clean.mp4"), mp4::local_fixture()).unwrap();
+
+    let fifo =
+        std::ffi::CString::new(cfg.path.join("trap.mkv").as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: NUL-terminated path lives across mkfifo.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let _sock = std::os::unix::net::UnixListener::bind(cfg.path.join("trap.mp4")).unwrap();
+
+    let brain = tokio::time::timeout(std::time::Duration::from_secs(5), state(&dir, cfg, false))
+        .await
+        .expect("scan must not hang on FIFO or socket");
+    let inventory = brain.db.local_inventory().await.unwrap();
+    assert_eq!(inventory.len(), 1);
+    assert_eq!(inventory[0].rel_path, "Clean.mp4");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_permission_denied_classification_includes_privacy_hint() {
+    let cfg = LocalLibraryConfig {
+        id: "docs".into(),
+        name: "Documents Movies".into(),
+        path: PathBuf::from("/Volumes/MediaDrive/Movies"),
+        kind: LocalLibraryKind::Movies,
+        enabled: true,
+        removable: true,
+        sentinel: None,
+    };
+    let eperm = std::io::Error::from_raw_os_error(libc::EPERM);
+    let issue = scanner::classify_root_error(&cfg, &eperm);
+    assert_eq!(issue.code, "permission_denied");
+    assert!(
+        issue
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("Privacy & Security"))
+    );
 }

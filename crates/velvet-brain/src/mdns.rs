@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+use std::net::IpAddr;
 use std::net::SocketAddr;
 
 use mdns_sd::{DaemonEvent, IfKind, ServiceDaemon, ServiceInfo};
@@ -6,11 +8,26 @@ use crate::config::BrainConfig;
 
 pub const SERVICE_TYPE: &str = "_velvet._tcp.local.";
 
-pub(crate) struct Advertisement(ServiceDaemon);
+pub(crate) struct Advertisement {
+    daemon: ServiceDaemon,
+    #[cfg(target_os = "macos")]
+    info: ServiceInfo,
+}
+
+#[cfg(target_os = "macos")]
+impl Advertisement {
+    /// Re-register the service info so Bonjour/mDNS immediately re-announces
+    /// after macOS sleep/wake or network transitions.
+    pub(crate) fn reannounce(&self) {
+        if let Err(err) = self.daemon.register(self.info.clone()) {
+            tracing::warn!(error = %err, "mDNS re-announcement failed");
+        }
+    }
+}
 
 impl Drop for Advertisement {
     fn drop(&mut self) {
-        let _ = self.0.shutdown();
+        let _ = self.daemon.shutdown();
     }
 }
 
@@ -34,27 +51,69 @@ pub(crate) fn advertise(
     }
 }
 
+#[cfg(target_os = "macos")]
+fn disable_macos_virtual_interfaces(daemon: &ServiceDaemon) {
+    let _ = daemon.disable_interface(IfKind::LoopbackV4);
+    if let Ok(interfaces) = if_addrs::get_if_addrs() {
+        let mut disabled = std::collections::HashSet::new();
+        for iface in interfaces {
+            if crate::is_excluded_lan_interface(&iface.name) && disabled.insert(iface.name.clone())
+            {
+                let _ = daemon.disable_interface(IfKind::Name(iface.name));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn disable_if_excluded_ip(daemon: &ServiceDaemon, ip: IpAddr) {
+    if let Ok(interfaces) = if_addrs::get_if_addrs() {
+        for iface in interfaces {
+            if iface.ip() == ip && crate::is_excluded_lan_interface(&iface.name) {
+                let _ = daemon.disable_interface(IfKind::Name(iface.name));
+            }
+        }
+    }
+}
+
 fn register(
     config: &BrainConfig,
     addr: SocketAddr,
     brain_id: &str,
 ) -> mdns_sd::Result<Advertisement> {
     let info = service(config, addr, brain_id)?;
-    let advertisement = Advertisement(ServiceDaemon::new()?);
-    let daemon = &advertisement.0;
+    let daemon = ServiceDaemon::new()?;
     if addr.is_ipv4() {
         daemon.disable_interface(IfKind::IPv6)?;
     }
+    #[cfg(target_os = "macos")]
+    disable_macos_virtual_interfaces(&daemon);
     let events = daemon.monitor()?;
+    #[cfg(target_os = "macos")]
+    daemon.register(info.clone())?;
+    #[cfg(not(target_os = "macos"))]
     daemon.register(info)?;
+    #[cfg(target_os = "macos")]
+    let monitor_daemon = daemon.clone();
     tokio::spawn(async move {
         while let Ok(event) = events.recv_async().await {
-            if let DaemonEvent::Error(err) = event {
-                tracing::warn!(error = %err, "mDNS advertisement error");
+            match event {
+                DaemonEvent::Error(err) => {
+                    tracing::warn!(error = %err, "mDNS advertisement error");
+                }
+                #[cfg(target_os = "macos")]
+                DaemonEvent::IpAdd(ip) => {
+                    disable_if_excluded_ip(&monitor_daemon, ip);
+                }
+                _ => {}
             }
         }
     });
-    Ok(advertisement)
+    Ok(Advertisement {
+        daemon,
+        #[cfg(target_os = "macos")]
+        info,
+    })
 }
 
 fn service(config: &BrainConfig, addr: SocketAddr, id: &str) -> mdns_sd::Result<ServiceInfo> {

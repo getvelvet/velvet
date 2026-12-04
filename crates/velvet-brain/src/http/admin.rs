@@ -488,7 +488,9 @@ async fn diagnostics(
             }
         }
     }));
-    let (slots, addons) = tokio::join!(slots, addons);
+    let (slots, addons, ffmpeg) = tokio::join!(slots, addons, async {
+        state.watch.ffmpeg().await.map(|info| info.version.clone())
+    });
     let pairing = state.pairing_info();
     Ok(Json(DiagnosticsReport {
         version: env!("CARGO_PKG_VERSION").into(),
@@ -515,6 +517,7 @@ async fn diagnostics(
         recent_resolves: state.resolve_traces(),
         builtin_scrapers: state.plugins.builtin_scrapers_enabled(),
         addons,
+        ffmpeg,
     }))
 }
 

@@ -103,9 +103,12 @@ test("GET /install.sh serves a shell script with the documented headers", async 
   const script = await response.text();
   assert.ok(script.startsWith("#!/usr/bin/env bash\n"));
   assert.ok(script.includes("https://github.com/0xBreadguy/velvet/releases/latest/download"));
-  for (const target of ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin"]) assert.ok(script.includes(target));
+  for (const target of ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin"]) assert.ok(script.includes(target));
   assert.ok(script.includes("sha256sum -c -") && script.includes("shasum -a 256 -c -"));
   for (const step of ["velvet-brain init", "velvet-brain service install", "velvet-brain setup-url"]) assert.ok(script.includes(step));
+  assert.ok(script.includes(`echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc`));
+  assert.ok(script.includes(`echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bash_profile`));
+  assert.ok(script.includes(`echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc`));
   assert.ok(script.indexOf("sha256sum -c -") < script.indexOf("tar xzf"), "the checksum is verified before unpacking");
   assert.ok(!script.includes("sudo "));
 });
@@ -198,11 +201,11 @@ test("install.sh refuses to unpack on a checksum mismatch or a missing checksum 
 });
 
 test("install.sh stops on a platform without a prebuilt binary", async () => {
-  const fx = fixture("Darwin x86_64");
+  const fx = fixture("FreeBSD amd64");
   try {
     const result = await runInstaller(fx);
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /no prebuilt binary for Darwin x86_64/);
+    assert.match(result.stderr, /no prebuilt binary for FreeBSD amd64/);
   } finally {
     rmSync(fx.root, { recursive: true, force: true });
   }

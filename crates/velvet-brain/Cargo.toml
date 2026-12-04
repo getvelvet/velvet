@@ -40,6 +40,9 @@ velvet-plugins = { path = "../velvet-plugins" }
 velvet-proto = { path = "../velvet-proto" }
 velvet-ranker = { path = "../velvet-ranker" }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
+
 [build-dependencies]
 flate2 = "1"
 

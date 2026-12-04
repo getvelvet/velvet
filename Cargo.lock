@@ -3649,6 +3649,7 @@ dependencies = [
  "futures",
  "getrandom 0.4.3",
  "hex",
+ "icu_normalizer",
  "if-addrs",
  "libc",
  "mdns-sd",

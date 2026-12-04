@@ -192,12 +192,11 @@ pub(super) async fn sideload(
 ) -> Result<Output> {
     match adb(&["version"], 4).await {
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            return failure(
-                &host,
-                "adb_missing",
-                "Install Android platform-tools to use ADB.",
-                false,
-            );
+            #[cfg(target_os = "macos")]
+            let msg = "Install Android platform-tools (`brew install --cask android-platform-tools`) to use ADB.";
+            #[cfg(not(target_os = "macos"))]
+            let msg = "Install Android platform-tools to use ADB.";
+            return failure(&host, "adb_missing", msg, false);
         }
         Ok(output) if output.status.success() => {}
         _ => {
@@ -351,7 +350,9 @@ fn contains(output: &std::process::Output, needle: &str) -> bool {
 }
 
 async fn adb(args: &[&str], seconds: u64) -> std::io::Result<std::process::Output> {
-    let mut cmd = Command::new("adb");
+    let bin = crate::tools::find_adb()
+        .ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, "adb not found"))?;
+    let mut cmd = Command::new(bin);
     cmd.args(args).stdin(Stdio::null()).kill_on_drop(true);
     tokio::time::timeout(Duration::from_secs(seconds), cmd.output())
         .await

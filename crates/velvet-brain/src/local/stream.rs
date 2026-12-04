@@ -367,12 +367,18 @@ async fn libraries(
     let rows = state.db.local_libraries().await.map_err(db_error)?;
     let items: Vec<_> = state.config.local_libraries.iter().map(|cfg| {
         let row = rows.iter().find(|l| l.library_id == cfg.id && Path::new(&l.root_path) == cfg.path);
-        json!({
+        let mut item = json!({
             "id": cfg.id, "name": cfg.name, "kind": cfg.kind.as_str(), "enabled": cfg.enabled,
             "removable": cfg.removable,
             "status": if !cfg.enabled { "disabled" } else { row.map_or("pending", |r| r.status.as_str()) },
             "last_scan_at": row.and_then(|r| r.last_scan_at.as_deref()), "scan_ms": row.and_then(|r| r.scan_ms),
-        })
+        });
+        if let Some(issue) = state.local_root_issue(&cfg.id)
+            && let Some(map) = item.as_object_mut()
+        {
+            map.insert("issue".into(), json!(issue));
+        }
+        item
     }).collect();
     Ok(Json(json!({ "libraries": items })))
 }

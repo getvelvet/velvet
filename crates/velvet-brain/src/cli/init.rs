@@ -20,14 +20,62 @@ pub(super) fn run(cli: &CliOptions) -> Result<Output> {
     }
     let created_secrets = config::scaffold_secrets(&secrets)?;
     let (lan_url, tailscale_url) = advertise_urls(&brain);
-    Output::new(json!({
+    let service_manager = match std::env::consts::OS {
+        "macos" => "launchd",
+        "linux" => "systemd",
+        _ => "manual",
+    };
+    let next_steps: Vec<String> = if cfg!(target_os = "macos") {
+        vec![
+            format!(
+                "Install the launchd background service: velvet-brain service install --config {}",
+                path.display()
+            ),
+            format!(
+                "Mint a private setup link for provider keys: velvet-brain setup-url --config {}",
+                path.display()
+            ),
+            "Approve macOS's Local Network prompt when shown so TVs auto-discover Velvet.".into(),
+            "Install ffmpeg for browser/phone Watch Here remuxing: brew install ffmpeg".into(),
+        ]
+    } else {
+        vec![
+            format!(
+                "Install the user service: velvet-brain service install --config {}",
+                path.display()
+            ),
+            format!(
+                "Mint a private setup link for provider keys: velvet-brain setup-url --config {}",
+                path.display()
+            ),
+        ]
+    };
+    let human = format!(
+        "Initialized Velvet Brain config\n  config:  {}\n  secrets: {}\n  LAN URL: {}{}\n\nNext steps:\n{}",
+        path.display(),
+        secrets.display(),
+        lan_url,
+        tailscale_url
+            .as_deref()
+            .map(|url| format!("\n  Tailscale: {url}"))
+            .unwrap_or_default(),
+        next_steps
+            .iter()
+            .map(|step| format!("  - {step}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    Ok(Output::new(json!({
         "config_path": path,
         "secrets_path": secrets,
         "created_config": created_config,
         "created_secrets": created_secrets,
         "lan_url": lan_url,
         "tailscale_url": tailscale_url,
-    }))
+        "service_manager": service_manager,
+        "next_steps": next_steps,
+    }))?
+    .human(human))
 }
 
 pub(super) fn advertise_urls(config: &BrainConfig) -> (String, Option<String>) {
@@ -48,12 +96,25 @@ pub(super) fn advertise_urls(config: &BrainConfig) -> (String, Option<String>) {
         if inferred == format!("http://127.0.0.1:{port}")
             && (config.bind_addr.starts_with("0.0.0.0:") || config.bind_addr.starts_with("[::]:"))
         {
-            return interfaces
-                .iter()
-                .map(|interface| interface.ip())
-                .filter(|ip| matches!(ip, IpAddr::V4(ip) if ip.is_private() || ip.is_link_local()))
-                .min()
-                .map_or(inferred, |ip| ip_url(ip, port));
+            #[cfg(target_os = "macos")]
+            {
+                let pairs: Vec<(String, IpAddr)> = interfaces
+                    .iter()
+                    .map(|interface| (interface.name.clone(), interface.ip()))
+                    .collect();
+                return crate::pick_lan_ip(&pairs, None).map_or(inferred, |ip| ip_url(ip, port));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                return interfaces
+                    .iter()
+                    .map(|interface| interface.ip())
+                    .filter(
+                        |ip| matches!(ip, IpAddr::V4(ip) if ip.is_private() || ip.is_link_local()),
+                    )
+                    .min()
+                    .map_or(inferred, |ip| ip_url(ip, port));
+            }
         }
         inferred
     });

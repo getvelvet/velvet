@@ -1,17 +1,20 @@
 use std::fs;
 use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::Result;
 use reqwest::Method;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 use velvet_plugins::{
     AddonProber, KNOWN_SLOTS, PluginHost, SecretConfig, describe_addons, secret_for_slot,
 };
 use velvet_proto::{DiagnosticPlugin, DiagnosticsReport, ProviderSlotStatus, ProviderStatus};
 
-use super::{BrainClient, Output, config_path, init::advertise_urls, local_url, response_json};
+use super::{
+    BrainClient, Output, config_path, init::advertise_urls, local_url, response_json, service,
+};
 use crate::{
     BrainState,
     config::{self, BrainConfig, CliOptions},
@@ -19,18 +22,84 @@ use crate::{
 };
 
 #[derive(Serialize)]
+struct ToolCheck {
+    available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    version: Option<String>,
+}
+
+#[derive(Serialize)]
+struct LocalLibraryCheck {
+    id: String,
+    path: PathBuf,
+    enabled: bool,
+    status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issue_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issue: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+}
+
+#[derive(Serialize)]
+struct PowerCheck {
+    sleep_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
+}
+
+#[derive(Serialize)]
+struct HostDiagnostics {
+    os: &'static str,
+    arch: &'static str,
+    ffmpeg: ToolCheck,
+    adb: ToolCheck,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service: Option<service::ServiceStatus>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    local_libraries: Vec<LocalLibraryCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    power: Option<PowerCheck>,
+}
+
+#[derive(Serialize)]
 struct Doctor {
     #[serde(flatten)]
     diagnostics: DiagnosticsReport,
     brain_reachable: bool,
-    config_path: std::path::PathBuf,
+    config_path: PathBuf,
     config_ok: bool,
-    secrets_path: std::path::PathBuf,
+    secrets_path: PathBuf,
     secrets_permissions_ok: bool,
     scraper_plugin_installed: bool,
     debrid_plugin_installed: bool,
     custom_addon_configured: bool,
+    host: HostDiagnostics,
     next_steps: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct LiveLibrariesResponse {
+    libraries: Vec<LiveLibraryItem>,
+}
+
+#[derive(Deserialize)]
+struct LiveLibraryItem {
+    id: String,
+    status: String,
+    #[serde(default)]
+    issue: Option<LiveLibraryIssue>,
+}
+
+#[derive(Deserialize)]
+struct LiveLibraryIssue {
+    code: String,
+    message: String,
+    #[serde(default)]
+    hint: Option<String>,
 }
 
 pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Result<Output> {
@@ -109,6 +178,16 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         None => offline(&config, probe && !brain_reachable, &mut steps).await?,
     };
 
+    let host = inspect_host(
+        &config,
+        &client,
+        brain_reachable,
+        external_brain,
+        diagnostics.ffmpeg.as_deref(),
+        &mut steps,
+    )
+    .await;
+
     let installed = |role: &str| {
         diagnostics
             .plugins
@@ -121,14 +200,19 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         .addons
         .iter()
         .any(|a| !matches!(a.status, ProviderStatus::Invalid | ProviderStatus::Missing));
-    if !scraper_plugin_installed && !custom_addon_configured {
-        steps.push("For stream sources, run velvet-brain plugin install <pack.tar.gz> or add a custom Stremio addon with velvet-brain addon add <id>.".into());
-    } else if scraper_plugin_installed && !diagnostics.builtin_scrapers && !custom_addon_configured
-    {
-        steps.push("Enable installed scrapers with velvet-brain config set scrapers.builtin true, or add a custom Stremio addon.".into());
-    }
-    if !debrid_plugin_installed {
-        steps.push("For torrent playback, run velvet-brain plugin install <pack.tar.gz>, then connect your provider.".into());
+    let local_only = !external_brain && config.has_local_libraries() && !diagnostics.needs_setup;
+    if !local_only {
+        if !scraper_plugin_installed && !custom_addon_configured {
+            steps.push("For stream sources, run velvet-brain plugin install <pack.tar.gz> or add a custom Stremio addon with velvet-brain addon add <id>.".into());
+        } else if scraper_plugin_installed
+            && !diagnostics.builtin_scrapers
+            && !custom_addon_configured
+        {
+            steps.push("Enable installed scrapers with velvet-brain config set scrapers.builtin true, or add a custom Stremio addon.".into());
+        }
+        if !debrid_plugin_installed {
+            steps.push("For torrent playback, run velvet-brain plugin install <pack.tar.gz>, then connect your provider.".into());
+        }
     }
 
     if diagnostics.needs_setup {
@@ -164,17 +248,20 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
                 _ => {}
             }
         }
-        probe_ok = ["catalog", "debrid"].iter().all(|role| {
-            diagnostics
-                .slots
-                .iter()
-                .any(|slot| &slot.role == role && slot.status == ProviderStatus::Ok)
-        });
+        if !local_only {
+            probe_ok = ["catalog", "debrid"].iter().all(|role| {
+                diagnostics
+                    .slots
+                    .iter()
+                    .any(|slot| &slot.role == role && slot.status == ProviderStatus::Ok)
+            });
+        }
     }
     let addons_ok = addon_steps(&diagnostics, probe, &mut steps);
-    let streams_available =
-        (scraper_plugin_installed && diagnostics.builtin_scrapers) || custom_addon_configured;
-    let plugins_ok = !diagnostics.plugins.is_empty();
+    let streams_available = local_only
+        || (scraper_plugin_installed && diagnostics.builtin_scrapers)
+        || custom_addon_configured;
+    let plugins_ok = local_only || !diagnostics.plugins.is_empty();
     if got_diagnostics && !plugins_ok {
         steps.push(
             "Install the Velvet provider components in the brain's plugins directory.".into(),
@@ -186,7 +273,7 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         && secrets_ok
         && plugins_ok
         && streams_available
-        && debrid_plugin_installed
+        && (local_only || debrid_plugin_installed)
         && !diagnostics.needs_setup
         && probe_ok
         && addons_ok;
@@ -200,9 +287,245 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         scraper_plugin_installed,
         debrid_plugin_installed,
         custom_addon_configured,
+        host,
         next_steps: steps,
     })
     .map(|output| output.failed(!healthy))
+}
+
+async fn inspect_host(
+    config: &BrainConfig,
+    client: &BrainClient,
+    brain_reachable: bool,
+    external_brain: bool,
+    live_ffmpeg_version: Option<&str>,
+    steps: &mut Vec<String>,
+) -> HostDiagnostics {
+    let ffmpeg_path = crate::tools::find_ffmpeg();
+    let (ffmpeg_available, ffmpeg_version) = if brain_reachable {
+        match live_ffmpeg_version {
+            Some(v) => (true, Some(v.to_owned())),
+            None => {
+                if !external_brain && let Some(local_path) = &ffmpeg_path {
+                    steps.push(format!(
+                        "ffmpeg is installed at {}, but the running brain has not detected it yet; run `velvet-brain service restart`.",
+                        local_path.display()
+                    ));
+                }
+                (false, None)
+            }
+        }
+    } else {
+        let ver = if !external_brain && ffmpeg_path.is_some() {
+            crate::watch::supervisor::probe_ffmpeg()
+                .await
+                .map(|info| info.version)
+        } else {
+            None
+        };
+        (ver.is_some(), ver)
+    };
+    if !external_brain && !ffmpeg_available && ffmpeg_path.is_none() {
+        #[cfg(target_os = "macos")]
+        steps.push(
+            "Install ffmpeg for browser/phone Watch Here remuxing (`brew install ffmpeg`), then run `velvet-brain service restart`."
+                .into(),
+        );
+        #[cfg(not(target_os = "macos"))]
+        steps.push(
+            "Install ffmpeg for browser/phone Watch Here remuxing, then restart velvet-brain."
+                .into(),
+        );
+    }
+
+    let adb_path = crate::tools::find_adb();
+    let service = if external_brain {
+        None
+    } else {
+        service::inspect_local_service().await
+    };
+    if !external_brain
+        && !brain_reachable
+        && let Some(svc) = &service
+        && svc.installed
+        && !svc.running
+        && let Some(log) = &svc.log_path
+    {
+        steps.push(format!(
+            "The service is installed but not running; inspect {} or run `velvet-brain service status`.",
+            log.display()
+        ));
+    }
+
+    let local_libraries = if external_brain || config.local_libraries.is_empty() {
+        Vec::new()
+    } else {
+        inspect_local_libraries(config, client, brain_reachable, steps).await
+    };
+
+    let power = if external_brain {
+        None
+    } else {
+        inspect_macos_power().await
+    };
+
+    HostDiagnostics {
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        ffmpeg: ToolCheck {
+            available: ffmpeg_available,
+            path: (!external_brain).then_some(ffmpeg_path).flatten(),
+            version: ffmpeg_version,
+        },
+        adb: ToolCheck {
+            available: adb_path.is_some(),
+            path: adb_path,
+            version: None,
+        },
+        service,
+        local_libraries,
+        power,
+    }
+}
+
+async fn inspect_local_libraries(
+    config: &BrainConfig,
+    client: &BrainClient,
+    brain_reachable: bool,
+    steps: &mut Vec<String>,
+) -> Vec<LocalLibraryCheck> {
+    let live: Option<Vec<LiveLibraryItem>> = if brain_reachable {
+        match client
+            .request(Method::GET, "/api/v1/local/libraries")
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+        {
+            Ok(resp) => response_json::<LiveLibrariesResponse>(resp, "local libraries")
+                .await
+                .ok()
+                .map(|r| r.libraries),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    let mut out = Vec::with_capacity(config.local_libraries.len());
+    for cfg in &config.local_libraries {
+        if !cfg.enabled {
+            out.push(LocalLibraryCheck {
+                id: cfg.id.clone(),
+                path: cfg.path.clone(),
+                enabled: false,
+                status: "disabled".into(),
+                issue_code: None,
+                issue: None,
+                hint: None,
+            });
+            continue;
+        }
+        if let Some(item) = live
+            .as_ref()
+            .and_then(|rows| rows.iter().find(|r| r.id == cfg.id))
+        {
+            let (issue_code, issue_msg, hint) = match &item.issue {
+                Some(i) => (
+                    Some(i.code.clone()),
+                    Some(i.message.clone()),
+                    i.hint.clone(),
+                ),
+                None => (None, None, None),
+            };
+            if let Some(h) = &hint
+                && matches!(
+                    issue_code.as_deref(),
+                    Some("permission_denied" | "mount_conflict")
+                )
+            {
+                steps.push(format!("Local library {}: {h}", cfg.id));
+            }
+            out.push(LocalLibraryCheck {
+                id: cfg.id.clone(),
+                path: cfg.path.clone(),
+                enabled: true,
+                status: item.status.clone(),
+                issue_code,
+                issue: issue_msg,
+                hint,
+            });
+            continue;
+        }
+
+        // Offline local probe: check root accessibility and macOS TCC / mount conflicts.
+        let (status, issue_code, issue_msg, hint) = match crate::local::probe_root_access(cfg) {
+            Ok(()) => ("accessible".into(), None, None, None),
+            Err(issue) => {
+                if let Some(h) = &issue.hint
+                    && matches!(issue.code.as_str(), "permission_denied" | "mount_conflict")
+                {
+                    steps.push(format!("Local library {}: {h}", cfg.id));
+                }
+                (
+                    "offline".into(),
+                    Some(issue.code),
+                    Some(issue.message),
+                    issue.hint,
+                )
+            }
+        };
+        out.push(LocalLibraryCheck {
+            id: cfg.id.clone(),
+            path: cfg.path.clone(),
+            enabled: true,
+            status,
+            issue_code,
+            issue: issue_msg,
+            hint,
+        });
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+async fn inspect_macos_power() -> Option<PowerCheck> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::process::Command::new("/usr/bin/pmset")
+            .arg("-g")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let sleep_mins = text.lines().find_map(|line| {
+        let trimmed = line.trim();
+        let rest = trimmed.strip_prefix("sleep")?;
+        if !rest.starts_with(char::is_whitespace) {
+            return None;
+        }
+        rest.split_whitespace().next()?.parse::<u64>().ok()
+    })?;
+    let sleep_enabled = sleep_mins > 0;
+    Some(PowerCheck {
+        sleep_enabled,
+        hint: sleep_enabled.then(|| {
+            format!(
+                "macOS automatic system sleep is enabled ({sleep_mins} min). For an always-on TV brain, disable automatic sleep in System Settings → Energy / Battery."
+            )
+        }),
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn inspect_macos_power() -> Option<PowerCheck> {
+    None
 }
 
 /// Next steps for misconfigured or unreachable custom addons. Only ids,
@@ -296,8 +619,13 @@ async fn offline(
             describe_addons(&secrets.addons)
         }
     };
-    let (slots, plugins, addons) = tokio::join!(slots, plugins, addons);
-    if plugins.is_empty() {
+    let ffmpeg = async {
+        crate::watch::supervisor::probe_ffmpeg()
+            .await
+            .map(|info| info.version)
+    };
+    let (slots, plugins, addons, ffmpeg) = tokio::join!(slots, plugins, addons, ffmpeg);
+    if plugins.is_empty() && !config.has_local_libraries() {
         steps.push(format!(
             "Install the Velvet provider components in {}.",
             config.plugins_dir.display()
@@ -312,7 +640,7 @@ async fn offline(
             lan_url,
             tailscale_url,
             require_auth: config.require_auth,
-            needs_setup: BrainState::secrets_need_setup(&secrets),
+            needs_setup: !config.has_local_libraries() && BrainState::secrets_need_setup(&secrets),
             ranker: velvet_ranker::kernel_engine_name().into(),
             plugins,
             slots,
@@ -320,6 +648,7 @@ async fn offline(
             recent_resolves: Vec::new(),
             builtin_scrapers: config.builtin_scrapers,
             addons,
+            ffmpeg,
         },
         secrets_ok,
     ))

@@ -32,11 +32,9 @@ pub struct FfmpegInfo {
     pub version: String,
 }
 
-/// Find and probe `ffmpeg` (`VELVET_FFMPEG`, else `ffmpeg` on `PATH`). `None` when absent.
+/// Find and probe `ffmpeg` (`VELVET_FFMPEG`, `PATH`, and macOS Homebrew fallbacks). `None` when absent.
 pub async fn probe_ffmpeg() -> Option<FfmpegInfo> {
-    let path = std::env::var_os("VELVET_FFMPEG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let path = crate::tools::find_ffmpeg()?;
     let output = tokio::time::timeout(
         Duration::from_secs(3),
         Command::new(&path)

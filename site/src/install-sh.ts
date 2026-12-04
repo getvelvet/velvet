@@ -10,7 +10,7 @@ export function installScript(repo: Repo): string {
 #   curl -fsSL https://getvelvet.tv/install.sh | bash
 #
 # What it does, and nothing else:
-#   1. Picks the prebuilt velvet-brain for this machine (Linux x86_64, Linux arm64, macOS arm64).
+#   1. Picks the prebuilt velvet-brain for this machine (Linux x86_64/arm64, macOS Apple silicon/Intel).
 #   2. Downloads that tarball and SHA256SUMS.txt from the latest GitHub release.
 #   3. Verifies the tarball's SHA-256 against SHA256SUMS.txt and stops if it does not match.
 #   4. Installs velvet-brain and the velvet symlink into ~/.local/bin, and the provider
@@ -20,15 +20,31 @@ export function installScript(repo: Repo): string {
 set -euo pipefail
 
 main() {
-  local base target tarball sums_line verified tool
+  local base platform os arch target tarball sums_line verified tool mac_major shell_name
   base="\${VELVET_RELEASE_BASE:-https://github.com/${repo.owner}/${repo.name}/releases/latest/download}"
 
-  case "$(uname -sm)" in
-    "Linux x86_64")  target=x86_64-unknown-linux-gnu ;;
-    "Linux aarch64") target=aarch64-unknown-linux-gnu ;;
-    "Darwin arm64")  target=aarch64-apple-darwin ;;
+  platform="$(uname -sm)"
+  os="\${platform%% *}"
+  arch="\${platform#* }"
+  if [ "$os" = "Darwin" ]; then
+    mac_major="$(sw_vers -productVersion 2>/dev/null | cut -d. -f1 || echo 0)"
+    if [ "$mac_major" -gt 0 ] && [ "$mac_major" -lt 11 ]; then
+      echo "velvet: macOS 11 (Big Sur) or newer is required (detected $(sw_vers -productVersion))." >&2
+      exit 1
+    fi
+    # A Rosetta-translated shell reports x86_64 on Apple silicon; install the native arm64 build.
+    if [ "$arch" = "x86_64" ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = "1" ]; then
+      arch="arm64"
+    fi
+  fi
+
+  case "$os $arch" in
+    "Linux x86_64")            target=x86_64-unknown-linux-gnu ;;
+    "Linux aarch64"|"Linux arm64") target=aarch64-unknown-linux-gnu ;;
+    "Darwin arm64")            target=aarch64-apple-darwin ;;
+    "Darwin x86_64")           target=x86_64-apple-darwin ;;
     *)
-      echo "velvet: no prebuilt binary for $(uname -sm)." >&2
+      echo "velvet: no prebuilt binary for $os $arch." >&2
       echo "velvet: use Docker or build from source: https://github.com/${repo.owner}/${repo.name}" >&2
       exit 1
       ;;
@@ -45,8 +61,8 @@ main() {
   cd "$velvet_tmp"
 
   echo "velvet: downloading $tarball"
-  curl -fsSLO "$base/$tarball"
-  curl -fsSLO "$base/SHA256SUMS.txt"
+  curl -fsSL --globoff -o "$tarball" -- "$base/$tarball"
+  curl -fsSL --globoff -o SHA256SUMS.txt -- "$base/SHA256SUMS.txt"
 
   # Exactly one checksum line must name this tarball. Anything else is treated as tampering.
   sums_line="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+[*]?$tarball\\$" SHA256SUMS.txt || true)"
@@ -71,17 +87,67 @@ main() {
 
   tar xzf "$tarball"
   mkdir -p "$HOME/.local/bin" "$HOME/.local/share/velvet/plugins" "$HOME/.config/velvet"
+  # Use install (unlink + create) rather than cp so overwriting a running signed arm64 binary
+  # on macOS never triggers a code-signature kill on the replacement inode.
   install -m 0755 "velvet-brain-$target/velvet-brain" "$HOME/.local/bin/velvet-brain"
   ln -sf velvet-brain "$HOME/.local/bin/velvet"
   cp "velvet-brain-$target"/plugins/*.component.wasm "$HOME/.local/share/velvet/plugins/"
   cp "velvet-brain-$target/velvet.example.toml" "$HOME/.local/share/velvet/"
 
+  if [ "$os" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
+    xattr -d com.apple.quarantine "$HOME/.local/bin/velvet-brain" 2>/dev/null || true
+    xattr -dr com.apple.quarantine "$HOME/.local/share/velvet/plugins" 2>/dev/null || true
+  fi
+
+  if ! "$HOME/.local/bin/velvet-brain" --version >/dev/null 2>&1; then
+    echo "velvet: installed binary at ~/.local/bin/velvet-brain failed its --version check." >&2
+    exit 1
+  fi
+
   echo
   echo "velvet: installed velvet-brain to ~/.local/bin (checksum verified)."
   case ":$PATH:" in
     *":$HOME/.local/bin:"*) ;;
-    *) echo "velvet: ~/.local/bin is not on your PATH. Add it to your shell profile first." ;;
+    *)
+      shell_name="$(basename "\${SHELL:-}")"
+      echo "velvet: ~/.local/bin is not on your PATH."
+      case "$shell_name" in
+        zsh)
+          cat <<'PATH_HINT'
+velvet: add it with:  echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc
+PATH_HINT
+          ;;
+        fish)
+          echo 'velvet: add it with:  fish_add_path ~/.local/bin'
+          ;;
+        bash)
+          if [ "$os" = "Darwin" ]; then
+            cat <<'PATH_HINT'
+velvet: add it with:  echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bash_profile && source ~/.bash_profile
+PATH_HINT
+          else
+            cat <<'PATH_HINT'
+velvet: add it with:  echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
+PATH_HINT
+          fi
+          ;;
+        *)
+          echo 'velvet: add "$HOME/.local/bin" to your shell profile PATH.'
+          ;;
+      esac
+      ;;
   esac
+
+  if [ "$os" = "Darwin" ] && command -v launchctl >/dev/null 2>&1 && launchctl print "gui/$(id -u)/dev.bread.velvet.brain" >/dev/null 2>&1; then
+    echo
+    echo "velvet: existing launchd service detected. Restart it to load the new binary:"
+    echo "  velvet-brain service restart"
+  elif [ "$os" = "Linux" ] && command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet velvet-brain.service 2>/dev/null; then
+    echo
+    echo "velvet: existing systemd service detected. Restart it to load the new binary:"
+    echo "  velvet-brain service restart"
+  fi
+
   cat <<'NEXT'
 
 Next steps:

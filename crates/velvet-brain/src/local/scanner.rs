@@ -10,7 +10,7 @@ use anyhow::Result;
 use velvet_db::VelvetDb;
 use velvet_db::local::{FileRevision, LocalFile, LocalFileUpdate, LocalLibrary, LocalSidecar};
 
-use super::{LocalLibraryConfig, fs_safe, matcher, probe};
+use super::{LocalLibraryConfig, RootIssue, fs_safe, matcher, probe};
 use crate::preflight::{ProbeReport, facts_row};
 
 type DirectoryRevision = (i64, i64, i64, i64, i64, i64);
@@ -38,6 +38,8 @@ struct Walk<'a> {
     scanned: LibraryCache,
     directories: HashSet<(i64, i64)>,
     incomplete: HashSet<PathBuf>,
+    case_sensitive: bool,
+    network_fs: bool,
     video_entries: bool,
     seen: Vec<Seen>,
 }
@@ -139,13 +141,16 @@ impl Walk<'_> {
                 "library contains a cyclic or too-deep directory",
             ));
         }
-        let names = match self.fast.directories.remove(relative) {
+        let names = match (!self.network_fs)
+            .then(|| self.fast.directories.remove(relative))
+            .flatten()
+        {
             Some((stamp, names)) if stamp == before => names,
             _ => {
                 let mut names = Vec::new();
-                for entry in fs::read_dir(fs_safe::descriptor_path(dir))? {
+                for entry in fs_safe::read_names(dir)? {
                     match entry {
-                        Ok(entry) => names.push(entry.file_name()),
+                        Ok(name) => names.push(name),
                         Err(error) => self.skip(relative, &error),
                     }
                 }
@@ -167,21 +172,24 @@ impl Walk<'_> {
         } = siblings;
         // Longest stem wins ("Movie.Commentary.srt" belongs to
         // "Movie.Commentary.mkv" if present, otherwise it can belong to Movie).
+        // On macOS, match on NFC (and lowercased on case-insensitive volumes)
+        // keys while keeping stored `rel_path` raw for exact reopening.
         let stems: Vec<_> = videos
             .iter()
             .map(|v| {
-                Path::new(&v.path)
+                let raw = Path::new(&v.path)
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .unwrap_or_default()
-                    .to_owned()
+                    .unwrap_or_default();
+                fs_safe::stem_match_key(raw, self.case_sensitive)
             })
             .collect();
         for (path, rev, format) in sidecars {
-            let stem = path
+            let raw_stem = path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
+            let stem = fs_safe::stem_match_key(raw_stem, self.case_sensitive);
             let owner = stems
                 .iter()
                 .filter(|v| {
@@ -234,7 +242,14 @@ impl Walk<'_> {
         let Some(name_str) = name.to_str() else {
             return Ok(());
         };
-        let pin = fs_safe::inspect(dir, name)?;
+        if fs_safe::skip_entry(name_str) {
+            return Ok(());
+        }
+        let pin = match fs_safe::inspect(dir, name) {
+            Ok(pin) => pin,
+            Err(error) if error.kind() == ErrorKind::Unsupported => return Ok(()),
+            Err(error) => return Err(error),
+        };
         let meta = pin.metadata()?;
         if meta.is_dir() && !skip_dir(name_str) {
             let child = fs_safe::open_dir(dir, name)?;
@@ -336,14 +351,71 @@ fn probe_fingerprint(revision: FileRevision) -> i64 {
 struct RootStamp {
     identity: (i64, i64),
     sentinel: Option<String>,
+    stable_inodes: bool,
 }
 
 struct RootScan {
     library: LocalLibrary,
     remounted: bool,
+    stable_inodes: bool,
+    issue: Option<RootIssue>,
     seen: Vec<Seen>,
     incomplete: HashSet<PathBuf>,
     cache: LibraryCache,
+}
+
+pub(crate) fn classify_root_error(cfg: &LocalLibraryConfig, error: &io::Error) -> RootIssue {
+    let raw = error.raw_os_error();
+    let is_eperm = raw == Some(libc::EPERM);
+    let is_eacces = raw == Some(libc::EACCES) || error.kind() == ErrorKind::PermissionDenied;
+    if is_eperm || is_eacces {
+        #[cfg(target_os = "macos")]
+        let hint = Some(
+            "Grant velvet-brain access in System Settings → Privacy & Security → Files & Folders (or Full Disk Access for external drives), then restart the service."
+                .into(),
+        );
+        #[cfg(not(target_os = "macos"))]
+        let hint = Some("Check directory permissions for the user running velvet-brain.".into());
+        return RootIssue {
+            code: "permission_denied".into(),
+            message: format!("cannot access {}: {error}", cfg.path.display()),
+            hint,
+        };
+    }
+    if error.kind() == ErrorKind::NotFound {
+        if let Some(alt) = fs_safe::detect_numbered_remount(&cfg.path) {
+            return RootIssue {
+                code: "mount_conflict".into(),
+                message: format!(
+                    "expected volume at {}, but macOS mounted a numbered volume at {}",
+                    cfg.path.display(),
+                    alt.display()
+                ),
+                hint: Some(format!(
+                    "Eject the drive, remove the stale empty directory at {}, and reconnect the drive.",
+                    cfg.path.display()
+                )),
+            };
+        }
+        return RootIssue {
+            code: "not_found".into(),
+            message: format!("{}: {error}", cfg.path.display()),
+            hint: cfg.removable.then(|| {
+                "Connect and mount the external volume, then trigger a library rescan.".into()
+            }),
+        };
+    }
+    let msg = error.to_string();
+    let code = if msg.contains("sentinel") {
+        "sentinel_mismatch"
+    } else {
+        "offline"
+    };
+    RootIssue {
+        code: code.into(),
+        message: msg,
+        hint: None,
+    }
 }
 
 fn inspect_root(
@@ -358,6 +430,9 @@ fn inspect_root(
     if roots.contains(&stamp) {
         return Err(io::Error::other("duplicate local library root inode"));
     }
+    walk.case_sensitive = fs_safe::is_case_sensitive(&root);
+    walk.network_fs = fs_safe::is_network_fs(&root);
+    let stable_inodes = fs_safe::stable_inodes(&root);
     let saved_marker = library
         .sentinel_stamp
         .as_deref()
@@ -396,6 +471,7 @@ fn inspect_root(
     Ok(RootStamp {
         identity: stamp,
         sentinel: marker,
+        stable_inodes,
     })
 }
 
@@ -427,14 +503,19 @@ fn scan_root(
         scanned: LibraryCache::default(),
         directories: HashSet::new(),
         incomplete: HashSet::new(),
+        case_sensitive: true,
+        network_fs: false,
         video_entries: false,
         seen: Vec::new(),
     };
     let mut remounted = false;
+    let mut stable_inodes = true;
+    let mut issue = None;
     if cfg.enabled {
         match inspect_root(cfg, &library, &mut walk, roots, populated) {
             Ok(stamp) => {
                 remounted = library.root.is_some_and(|old| old != stamp.identity);
+                stable_inodes = stamp.stable_inodes;
                 library.root = Some(stamp.identity);
                 library.sentinel_stamp = stamp.sentinel;
                 library.status = "online".into();
@@ -442,6 +523,7 @@ fn scan_root(
             }
             Err(error) => {
                 library.status = "offline".into();
+                issue = Some(classify_root_error(cfg, &error));
                 walk.seen.clear();
                 walk.scanned = LibraryCache::default();
                 tracing::warn!(library = %cfg.id, %error, "local library scan could not be verified");
@@ -452,6 +534,8 @@ fn scan_root(
     RootScan {
         library,
         remounted,
+        stable_inodes,
+        issue,
         seen: walk.seen,
         incomplete: walk.incomplete,
         cache: walk.scanned,
@@ -463,9 +547,9 @@ pub async fn rescan(
     configs: Vec<LocalLibraryConfig>,
     cache: ScanCache,
     force: bool,
-) -> Result<ScanCache> {
+) -> Result<(ScanCache, HashMap<String, RootIssue>)> {
     if configs.is_empty() {
-        return Ok(ScanCache::new());
+        return Ok((ScanCache::new(), HashMap::new()));
     }
     let previous: HashMap<_, _> = db
         .local_inventory()
@@ -521,8 +605,10 @@ pub async fn rescan(
         .collect();
     let identity = |r: FileRevision| (r.dev, r.ino);
     let keeps_path = |old: &LocalFile, seen: &Seen| {
-        identity(old.revision) == identity(seen.revision)
-            || (online[old.library_id.as_str()].remounted && same_hash(old, seen))
+        let scan = online[old.library_id.as_str()];
+        let inode_match = identity(old.revision) == identity(seen.revision)
+            && (scan.stable_inodes || same_hash(old, seen));
+        inode_match || (scan.remounted && same_hash(old, seen))
     };
     let checked = |file: &LocalFile| {
         online.get(file.library_id.as_str()).is_some_and(|scan| {
@@ -575,7 +661,8 @@ pub async fn rescan(
             let exact = current.filter(|f| keeps_path(f, seen));
             let renamed = (new_inodes.get(&inode) == Some(&1))
                 .then(|| unique(&inodes, inode))
-                .flatten();
+                .flatten()
+                .filter(|f| scan.stable_inodes || same_hash(f, seen));
             let copied = seen
                 .os_hash
                 .as_deref()
@@ -654,10 +741,28 @@ pub async fn rescan(
                 .report
                 .as_ref()
                 .map(|report| facts_row(&file.uid, 0, report));
+            let mut sidecars = seen.sidecars.clone();
+            if let Some(prev) = old
+                && prev.library_id == cfg.id
+                && prev.rel_path == seen.path
+                && let Some(prev_sidecars) = old_sidecars.get(&prev.file_id)
+            {
+                let dir_failed = Path::new(&seen.path)
+                    .parent()
+                    .is_some_and(|dir| scan.incomplete.contains(dir));
+                for prev_sub in prev_sidecars {
+                    let sub_failed =
+                        dir_failed || scan.incomplete.contains(Path::new(&prev_sub.rel_path));
+                    if sub_failed && !sidecars.iter().any(|s| s.rel_path == prev_sub.rel_path) {
+                        sidecars.push(prev_sub.clone());
+                    }
+                }
+                sidecars.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+            }
             updates.push(LocalFileUpdate {
                 file,
                 units: parsed.units,
-                sidecars: seen.sidecars.clone(),
+                sidecars,
                 facts,
             });
         }
@@ -693,16 +798,31 @@ pub async fn rescan(
         // A move can span two roots. Keep the whole inventory snapshot intact
         // when any contributing root vanished before this scan could commit.
         db.apply_local_scan(&failed, &[], &[]).await?;
-        return Ok(ScanCache::new());
+        let mut issues = HashMap::new();
+        for lib in &failed {
+            issues.insert(
+                lib.library_id.clone(),
+                RootIssue {
+                    code: "offline".into(),
+                    message: "library root changed or vanished before scan could commit".into(),
+                    hint: None,
+                },
+            );
+        }
+        return Ok((ScanCache::new(), issues));
     }
     let mut libraries = Vec::new();
     let mut cache = ScanCache::new();
+    let mut issues = HashMap::new();
     for (cfg, scan) in scans {
+        if let Some(issue) = scan.issue {
+            issues.insert(cfg.id.clone(), issue);
+        }
         cache.insert(cfg.id, scan.cache);
         libraries.push(scan.library);
     }
     db.apply_local_scan(&libraries, &updates, &missing).await?;
-    Ok(cache)
+    Ok((cache, issues))
 }
 
 fn unique<'a, K: std::hash::Hash + Eq>(
@@ -721,7 +841,7 @@ fn same_hash(old: &LocalFile, seen: &Seen) -> bool {
         && old.revision.size_bytes == seen.revision.size_bytes
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use crate::local::tests::{config, state};

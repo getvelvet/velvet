@@ -30,6 +30,7 @@ pub mod subtitles;
 mod throw;
 mod tickets;
 pub mod tonight;
+pub mod tools;
 pub mod trailer;
 mod trakt_ratings;
 pub mod watch;
@@ -3729,19 +3730,127 @@ async fn extract_palette_async(cached: &CachedArtwork) -> Option<AdaptivePalette
         .and_then(|result| result.ok())
 }
 
+/// Returns `true` for macOS virtual, tunnel, peer-to-peer, or bridge interfaces
+/// that must never be advertised as the Brain's LAN address or used for mDNS.
+pub fn is_excluded_macos_interface(name: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "lo", "awdl", "llw", "anpi", "ap", "bridge", "utun", "ipsec", "gif", "stf", "pktap",
+        "feth", "XHC", "vmnet", "vmenet", "vnic",
+    ];
+    PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
+pub fn is_excluded_lan_interface(name: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        is_excluded_macos_interface(name)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        name == "lo" || name.starts_with("lo")
+    }
+}
+
+/// Rank candidate LAN IPv4 addresses, filtering out virtual/tunnel interfaces.
+/// Prefers `preferred` (when it belongs to an allowed interface and is RFC 1918),
+/// then RFC 1918 addresses on `en*`, then other RFC 1918 addresses, then link-local
+/// `169.254/16` only as a last resort.
+pub fn pick_lan_ip(interfaces: &[(String, IpAddr)], preferred: Option<IpAddr>) -> Option<IpAddr> {
+    pick_lan_ip_with_filter(interfaces, preferred, is_excluded_lan_interface)
+}
+
+fn pick_lan_ip_with_filter(
+    interfaces: &[(String, IpAddr)],
+    preferred: Option<IpAddr>,
+    excluded: fn(&str) -> bool,
+) -> Option<IpAddr> {
+    let mut candidates: Vec<(&str, std::net::Ipv4Addr)> = interfaces
+        .iter()
+        .filter_map(|(name, ip)| {
+            if excluded(name) {
+                return None;
+            }
+            match ip {
+                IpAddr::V4(v4) if v4.is_private() || v4.is_link_local() => {
+                    Some((name.as_str(), *v4))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    if let Some(IpAddr::V4(pref)) = preferred
+        && pref.is_private()
+        && candidates.iter().any(|(_, ip)| *ip == pref)
+    {
+        return Some(IpAddr::V4(pref));
+    }
+    candidates.sort_by(|(name_a, ip_a), (name_b, ip_b)| {
+        let rank = |name: &str, ip: std::net::Ipv4Addr| -> u8 {
+            if ip.is_private() && name.starts_with("en") {
+                0
+            } else if ip.is_private() {
+                1
+            } else {
+                2
+            }
+        };
+        rank(name_a, *ip_a)
+            .cmp(&rank(name_b, *ip_b))
+            .then_with(|| name_a.cmp(name_b))
+            .then_with(|| ip_a.cmp(ip_b))
+    });
+    candidates.first().map(|(_, ip)| IpAddr::V4(*ip))
+}
+
+/// Pure sleep/wake gap check for Darwin: `Instant` uses `CLOCK_UPTIME_RAW` (pauses
+/// during system sleep) while `SystemTime` advances across sleep.
+pub fn detect_sleep_wake_gap(wall_delta_secs: f64, mono_delta_secs: f64) -> bool {
+    wall_delta_secs.is_finite()
+        && mono_delta_secs.is_finite()
+        && (wall_delta_secs - mono_delta_secs) > 10.0
+}
+
 pub fn infer_lan_url(bind_addr: &str) -> String {
     let port = bind_addr
         .rsplit_once(':')
         .and_then(|(_, port)| port.parse::<u16>().ok())
         .unwrap_or(7420);
     let host = if bind_addr.starts_with("0.0.0.0") || bind_addr.starts_with("[::]") {
-        UdpSocket::bind("0.0.0.0:0")
+        let route_ip = UdpSocket::bind("0.0.0.0:0")
             .and_then(|socket| {
                 socket.connect("192.0.2.1:80")?;
                 socket.local_addr()
             })
-            .map(|addr| addr.ip().to_string())
-            .unwrap_or_else(|_| "127.0.0.1".into())
+            .map(|addr| addr.ip())
+            .ok();
+        #[cfg(target_os = "macos")]
+        {
+            let mcast_ip = UdpSocket::bind("0.0.0.0:0")
+                .and_then(|socket| {
+                    socket.connect("224.0.0.251:5353")?;
+                    socket.local_addr()
+                })
+                .map(|addr| addr.ip())
+                .ok();
+            let ifaces: Vec<(String, IpAddr)> = if_addrs::get_if_addrs()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|i| {
+                    let ip = i.ip();
+                    (i.name, ip)
+                })
+                .collect();
+            let preferred = mcast_ip.or(route_ip);
+            pick_lan_ip(&ifaces, preferred)
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "127.0.0.1".into())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            route_ip
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "127.0.0.1".into())
+        }
     } else {
         bind_addr
             .rsplit_once(':')
@@ -3772,6 +3881,40 @@ fn pairing_entropy() -> u32 {
 mod tests {
     use super::*;
     use velvet_proto::{ExternalIds, OpticalAudioBadge, ParsedRelease};
+
+    #[test]
+    fn macos_lan_ranker_ignores_virtual_tunnels_and_prefers_en0_private_ipv4() {
+        let ifaces = vec![
+            ("lo0".into(), "127.0.0.1".parse().unwrap()),
+            ("utun4".into(), "10.0.0.2".parse().unwrap()),
+            ("awdl0".into(), "169.254.1.1".parse().unwrap()),
+            ("llw0".into(), "169.254.1.2".parse().unwrap()),
+            ("anpi0".into(), "169.254.2.1".parse().unwrap()),
+            ("bridge100".into(), "192.168.64.1".parse().unwrap()),
+            ("en5".into(), "169.254.10.2".parse().unwrap()),
+            ("en0".into(), "192.168.1.42".parse().unwrap()),
+        ];
+        // Even if default route points through VPN utun4 (10.0.0.2), pick en0's LAN IP.
+        assert_eq!(
+            pick_lan_ip_with_filter(
+                &ifaces,
+                Some("10.0.0.2".parse().unwrap()),
+                is_excluded_macos_interface
+            ),
+            Some("192.168.1.42".parse().unwrap())
+        );
+        // Link-local is only selected when no RFC 1918 interface exists.
+        let link_only = vec![
+            ("utun0".into(), "10.8.0.1".parse().unwrap()),
+            ("en5".into(), "169.254.10.2".parse().unwrap()),
+        ];
+        assert_eq!(
+            pick_lan_ip_with_filter(&link_only, None, is_excluded_macos_interface),
+            Some("169.254.10.2".parse().unwrap())
+        );
+        assert!(detect_sleep_wake_gap(45.0, 15.0));
+        assert!(!detect_sleep_wake_gap(15.2, 15.0));
+    }
 
     fn candidate(raw_title: &str, filename: Option<&str>, score: i32, cached: bool) -> StreamCandidate {
         StreamCandidate {

@@ -33,7 +33,7 @@ Commands:
   plugin list|install|remove  Manage Wasm components in brain.plugins_dir
   auth realdebrid|trakt      Authorize a provider using a device code
   setup-url                 Mint a short-lived browser setup link
-  service install           Install a per-user background service
+  service install|status|restart|uninstall  Manage the per-user background service
   tv discover|sideload      Find TVs or install the Velvet APK
   import redlight|json      Import watch history
   mcp                       Run the stdio MCP server for AI agents
@@ -77,8 +77,8 @@ pub enum Command {
     },
     SetupUrl(Option<Url>),
     Service {
+        action: service::ServiceAction,
         kind: Option<service::Kind>,
-        print_only: bool,
     },
     TvDiscover,
     TvSideload {
@@ -159,7 +159,7 @@ const SPECS: &[Spec] = &[
     },
     Spec {
         name: "service",
-        usage: "service install [--systemd|--launchd] [--print-only]",
+        usage: "service install [--systemd|--launchd] [--print-only]\n       velvet-brain service status|restart|uninstall [--systemd|--launchd]",
         options: &[],
         flags: &["--systemd", "--launchd", "--print-only"],
     },
@@ -291,9 +291,7 @@ impl Invocation {
                     let key: config_cmd::Key = key.parse()?;
                     Command::ConfigSet(key, key.parse_value(value)?)
                 }
-                ("addon", ["list"])
-                    if !options.keys().any(|k| *k != "--probe") =>
-                {
+                ("addon", ["list"]) if !options.keys().any(|k| *k != "--probe") => {
                     Command::AddonList {
                         probe: options.contains_key("--probe"),
                     }
@@ -346,8 +344,8 @@ impl Invocation {
                     }
                 }
                 ("setup-url", []) => Command::SetupUrl(take_url(&mut options, "--brain")?),
-                ("service", ["install"]) => Command::Service {
-                    kind: match (
+                ("service", [sub @ ("install" | "status" | "restart" | "uninstall")]) => {
+                    let kind = match (
                         options.contains_key("--systemd"),
                         options.contains_key("--launchd"),
                     ) {
@@ -355,9 +353,20 @@ impl Invocation {
                         (true, false) => Some(service::Kind::Systemd),
                         (false, true) => Some(service::Kind::Launchd),
                         _ => None,
-                    },
-                    print_only: options.contains_key("--print-only"),
-                },
+                    };
+                    let print_only = options.contains_key("--print-only");
+                    if print_only && *sub != "install" {
+                        bail!("--print-only is only valid with `service install`");
+                    }
+                    let action = match *sub {
+                        "install" => service::ServiceAction::Install { print_only },
+                        "status" => service::ServiceAction::Status,
+                        "restart" => service::ServiceAction::Restart,
+                        "uninstall" => service::ServiceAction::Uninstall,
+                        _ => unreachable!(),
+                    };
+                    Command::Service { action, kind }
+                }
                 ("tv", ["discover"]) if options.is_empty() => Command::TvDiscover,
                 ("tv", ["sideload", host]) => Command::TvSideload {
                     host: tv::serial(host)?,
@@ -439,9 +448,7 @@ impl Invocation {
                 session_id,
             } => auth::poll(&cli, brain, provider, session_id).await?,
             Command::SetupUrl(brain) => auth::setup_url(&cli, brain).await?,
-            Command::Service { kind, print_only } => {
-                service::install(&cli, kind, print_only).await?
-            }
+            Command::Service { action, kind } => service::run(&cli, action, kind).await?,
             Command::TvDiscover => tv::discover().await?,
             Command::TvSideload {
                 host,
@@ -604,7 +611,11 @@ fn take_url(options: &mut HashMap<&str, String>, key: &str) -> Result<Option<Url
 fn local_url(config: &BrainConfig) -> Url {
     if let Ok(addr) = config.bind_addr.parse::<std::net::SocketAddr>() {
         let host = if addr.ip().is_unspecified() {
-            if addr.is_ipv6() { "[::1]".into() } else { "127.0.0.1".into() }
+            if addr.is_ipv6() {
+                "[::1]".into()
+            } else {
+                "127.0.0.1".into()
+            }
         } else if addr.is_ipv6() {
             format!("[{}]", addr.ip())
         } else {
@@ -801,10 +812,32 @@ mod tests {
         assert!(matches!(
             parse_command(&["service", "install"]),
             Command::Service {
+                action: service::ServiceAction::Install { print_only: false },
                 kind: None,
-                print_only: false
             }
         ));
+        assert!(matches!(
+            parse_command(&["service", "status", "--launchd"]),
+            Command::Service {
+                action: service::ServiceAction::Status,
+                kind: Some(service::Kind::Launchd),
+            }
+        ));
+        assert!(matches!(
+            parse_command(&["service", "restart"]),
+            Command::Service {
+                action: service::ServiceAction::Restart,
+                kind: None,
+            }
+        ));
+        assert!(matches!(
+            parse_command(&["service", "uninstall"]),
+            Command::Service {
+                action: service::ServiceAction::Uninstall,
+                kind: None,
+            }
+        ));
+        assert!(parse(&["service", "status", "--print-only"]).is_err());
         assert!(matches!(
             parse_command(&["tv", "discover"]),
             Command::TvDiscover
@@ -845,10 +878,29 @@ mod tests {
         assert!(parse(&["addon", "list", "--allow-private-network"]).is_err());
         assert!(parse(&["addon", "remove", "aio", "--probe"]).is_err());
         assert!(matches!(
-            parse(&["addon", "add", "home", "--allow-private-network", "--timeout-ms", "8000", "--name", "Home Comet"]).unwrap().command,
-            Command::AddonAdd(addon::AddOptions { allow_private_network: true, timeout_ms: Some(8000), validate: true, .. })
+            parse(&[
+                "addon",
+                "add",
+                "home",
+                "--allow-private-network",
+                "--timeout-ms",
+                "8000",
+                "--name",
+                "Home Comet"
+            ])
+            .unwrap()
+            .command,
+            Command::AddonAdd(addon::AddOptions {
+                allow_private_network: true,
+                timeout_ms: Some(8000),
+                validate: true,
+                ..
+            })
         ));
-        assert!(matches!(parse(&["addon", "list", "--probe"]).unwrap().command, Command::AddonList { probe: true }));
+        assert!(matches!(
+            parse(&["addon", "list", "--probe"]).unwrap().command,
+            Command::AddonList { probe: true }
+        ));
         assert!(parse(&["import", "json", "-", "--batch-size", "5001"]).is_err());
         let error = parse(&["config", "set", "catalog.warm_interval_mins", "-1"])
             .err()

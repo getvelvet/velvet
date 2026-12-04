@@ -91,28 +91,41 @@ Pick **one** install path:
 | --- | --- | --- |
 | Linux x86_64 / arm64 with Docker running | **Docker Compose** (host networking) | Isolated, one-command upgrades, mDNS works |
 | Linux x86_64 / arm64 without Docker | **Prebuilt binary** + systemd user service | Small, no daemon |
-| macOS Apple silicon | **Prebuilt binary** + launchd | Docker Desktop can't pass mDNS to the LAN, so TVs wouldn't auto-discover |
+| macOS (Apple silicon or Intel, macOS 11+) | **Prebuilt binary** + launchd | Docker Desktop can't pass mDNS to the LAN, so TVs wouldn't auto-discover |
 | Windows | Docker Desktop with `ports: ["7420:7420"]`, or the Linux binary inside WSL2 | No native build; provision TVs over ADB with `velvet-brain tv sideload <tv-ip> --brain-url ...` |
-| Intel Mac, 32-bit ARM | Build from source (ask first) | No prebuilt binary |
+| 32-bit ARM | Build from source (ask first) | No prebuilt binary |
 
 ### 1a. Prebuilt binary (Linux / macOS)
+
+Recommended one-liner (verifies SHA-256 against `SHA256SUMS.txt`, handles Rosetta shells on Apple silicon, strips `com.apple.quarantine` if present, never uses `sudo`):
+
+```bash
+curl -fsSL https://getvelvet.tv/install.sh | bash
+```
+
+Or run the equivalent steps directly:
 
 ```bash
 (
   set -euo pipefail
-  case "$(uname -sm)" in
-    "Linux x86_64")  target=x86_64-unknown-linux-gnu ;;
-    "Linux aarch64") target=aarch64-unknown-linux-gnu ;;
-    "Darwin arm64")  target=aarch64-apple-darwin ;;
-    *) echo "no prebuilt binary for $(uname -sm)"; exit 1 ;;
+  os="$(uname -s)"; arch="$(uname -m)"
+  if [ "$os" = Darwin ] && [ "$arch" = x86_64 ] && [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || echo 0)" = 1 ]; then
+    arch=arm64
+  fi
+  case "$os $arch" in
+    "Linux x86_64")            target=x86_64-unknown-linux-gnu ;;
+    "Linux aarch64"|"Linux arm64") target=aarch64-unknown-linux-gnu ;;
+    "Darwin arm64")            target=aarch64-apple-darwin ;;
+    "Darwin x86_64")           target=x86_64-apple-darwin ;;
+    *) echo "no prebuilt binary for $os $arch"; exit 1 ;;
   esac
   base=https://github.com/0xBreadguy/velvet/releases/latest/download
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   cd "$tmp"
-  curl -fsSLO "$base/velvet-brain-$target.tar.gz"
-  curl -fsSLO "$base/SHA256SUMS.txt"
-  grep " velvet-brain-$target.tar.gz\$" SHA256SUMS.txt | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
+  curl -fsSL --globoff -o "velvet-brain-$target.tar.gz" -- "$base/velvet-brain-$target.tar.gz"
+  curl -fsSL --globoff -o SHA256SUMS.txt -- "$base/SHA256SUMS.txt"
+  grep -E "^[0-9a-fA-F]{64}[[:space:]]+[*]?velvet-brain-$target.tar.gz\$" SHA256SUMS.txt | (sha256sum -c - 2>/dev/null || shasum -a 256 -c -)
   tar xzf "velvet-brain-$target.tar.gz"
   mkdir -p ~/.local/bin ~/.local/share/velvet/plugins ~/.config/velvet
   install -m 0755 "velvet-brain-$target/velvet-brain" ~/.local/bin/velvet-brain
@@ -122,8 +135,11 @@ Pick **one** install path:
 )
 ```
 
-Make sure `~/.local/bin` is on `PATH` (add it to the shell profile if not). Linux binaries need
-glibc ≥ 2.36 (Debian 12, Ubuntu 22.10+, Raspberry Pi OS bookworm, Fedora 37+); on older systems use Docker.
+Make sure `~/.local/bin` is on `PATH`:
+- macOS default (`zsh`): `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc`
+- macOS `bash`: `~/.bash_profile`; Linux `bash`: `~/.bashrc`
+
+For browser/phone **Watch Here** remuxing, install `ffmpeg` (`brew install ffmpeg` on macOS, `apt install ffmpeg` on Debian/Ubuntu). Linux binaries need glibc ≥ 2.36 (Debian 12, Ubuntu 22.10+, Raspberry Pi OS bookworm, Fedora 37+); on older systems use Docker.
 
 ### 1b. Docker Compose (Linux)
 
@@ -160,8 +176,11 @@ velvet-brain service install --print-only --config ~/.config/velvet/velvet.toml 
 velvet-brain service install --config ~/.config/velvet/velvet.toml                # systemd (Linux) or launchd (macOS), auto-detected
 ```
 
-`init` reports the detected LAN and Tailscale URLs. On Linux, keep the user service alive after
-logout with `loginctl enable-linger "$USER"` (ask first; some distros need `sudo`).
+`init` reports the detected LAN and Tailscale URLs. Manage the service anytime with
+`velvet-brain service status`, `velvet-brain service restart`, or `velvet-brain service uninstall`.
+
+- **Linux:** keep the user service alive after logout with `loginctl enable-linger "$USER"` (ask first; some distros need `sudo`).
+- **macOS:** the LaunchAgent starts automatically at login (`~/Library/LaunchAgents/dev.bread.velvet.brain.plist`), logs to `~/Library/Logs/velvet/brain.log`, and includes `/opt/homebrew/bin` and `/usr/local/bin` on `PATH` so Homebrew `ffmpeg` and `adb` work out of the box. Approve macOS's **Local Network** prompt when shown, disable automatic system sleep on an always-on Mac (System Settings → Energy / Battery), and enable automatic login on headless Macs (note: FileVault disables automatic login).
 
 On a brand-new install the brain writes a one-time setup link (valid 30 minutes) to
 `<data_dir>/first-run-setup.url` (mode `0600`) instead of printing it in the logs. The brain revokes
@@ -179,8 +198,7 @@ Already running from Step 1b. `init` ran automatically; re-run it any time with
 curl -fsS http://127.0.0.1:7420/health
 ```
 
-If it fails: Linux `journalctl --user -u velvet-brain -n 50`; macOS: the log path shown by
-`service install --print-only`; Docker `docker compose logs --tail 50 velvet`.
+If it fails: Linux `journalctl --user -u velvet-brain -n 50`; macOS `tail -n 50 ~/Library/Logs/velvet/brain.log` (or `velvet-brain service status`); Docker `docker compose logs --tail 50 velvet`.
 
 ---
 
@@ -263,8 +281,8 @@ URL. If a slot comes back `invalid`, tell the user which one and send a fresh se
 The TV app discovers the brain over mDNS (`_velvet._tcp.local.`) on the same LAN, with no Google
 services needed. Your job is just getting the APK onto the TV.
 
-**Option A — sideload over ADB (you do it).** Needs `adb` on the host (`android-tools` /
-`android-platform-tools`) and ADB debugging on the TV:
+**Option A — sideload over ADB (you do it).** Needs `adb` on the host (Linux: `android-tools` /
+`android-platform-tools`; macOS: `brew install --cask android-platform-tools`) and ADB debugging on the TV:
 
 - Fire TV: Settings → My Fire TV → About → select the device name 7× → Developer options → **ADB debugging** on.
 - Google TV / Android TV: Settings → System → About → select *Android TV OS build* 7× → Developer options → **USB debugging** (and *Network debugging* if shown) on.
@@ -378,7 +396,11 @@ configured (names and status only), TVs connected, audio profiles, and how to op
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
 | TV/phone can't reach the brain | Host firewall | `sudo ufw allow 7420/tcp && sudo ufw allow 5353/udp` (or `firewall-cmd --add-port=7420/tcp --add-service=mdns --permanent && firewall-cmd --reload`). macOS: allow `velvet-brain` in System Settings → Network → Firewall |
-| TV never auto-discovers, but the URL works | mDNS blocked: guest Wi-Fi, AP/client isolation, mesh or VLAN split, Docker Desktop | Put TV and brain on the same main SSID/VLAN, use host networking (Linux Docker), or set the brain URL once on the TV (Step 4) |
+| TV never auto-discovers, but the URL works | mDNS blocked: guest Wi-Fi, AP/client isolation, mesh or VLAN split, Docker Desktop, or macOS Local Network privacy | Put TV and brain on the same main SSID/VLAN, use host networking (Linux Docker), allow `velvet-brain` under macOS System Settings → Privacy & Security → Local Network, or set the brain URL once on the TV (Step 4) |
+| macOS: Watch Here unavailable when running as a service | `ffmpeg` missing or installed after the service started | `brew install ffmpeg && velvet-brain service restart` (verify with `velvet-brain doctor --json`) |
+| macOS: Local library offline with `permission_denied` / `Operation not permitted` | macOS TCC blocked access to `~/Desktop`, `~/Documents`, `~/Downloads`, or `/Volumes/*` | Grant `velvet-brain` access in System Settings → Privacy & Security → Files & Folders (or Full Disk Access for external drives), then run `velvet-brain service restart` |
+| macOS: Brain unreachable after Mac sits idle | macOS put the host to sleep | Disable automatic sleep in System Settings → Energy / Battery (Velvet re-announces mDNS and rescans local libraries automatically on wake) |
+| macOS: `service install` fails over SSH with `no_gui_session` | No logged-in GUI session (`gui/<uid>`) | The plist is installed and loads at next GUI login; for headless Macs, enable automatic login (or run `velvet-brain serve` in a session) |
 | Video plays, **no audio** on an optical soundbar | DD+/TrueHD over S/PDIF | Set the device to `optical_spdif` (Step 5) |
 | Remote access away from home | Not exposed beyond the LAN (good) | Install Tailscale on the brain host, `velvet config set brain.tailscale_url http://<host>.<tailnet>.ts.net:7420 --json`, and open `/remote` over the tailnet. With `brain.require_auth` on, each Android/Fire TV enrolls once with the eight-digit code in `<data_dir>/tv-pairing-code` on the Brain host (confirm the fingerprint the TV shows against the Brain startup log); phones pair with the regular pairing code. Rely on Tailscale ACLs and never port-forward 7420 to the internet |
 | `doctor` shows `plugins: []` | `brain.plugins_dir` points at the wrong place | Binary: `~/.local/share/velvet/plugins`. Docker: built in at `/usr/share/velvet/plugins` |
@@ -393,6 +415,5 @@ configured (names and status only), TVs connected, audio profiles, and how to op
 | APK install fails "signatures do not match" | Earlier build signed with a different key | Uninstall Velvet on the TV first, then install again (watch history lives on the brain, so nothing is lost) |
 
 **Upgrades:** Docker `docker compose pull && docker compose up -d`. Binary: repeat Step 1a, then
-restart the service (`systemctl --user restart velvet-brain` on Linux; on macOS
-`launchctl kickstart -k gui/$(id -u)/<label>` with the label `service install --print-only` reports).
+run `velvet-brain service restart` (works on both systemd and launchd).
 Config and data are untouched by upgrades. Finish with `velvet doctor --json`.

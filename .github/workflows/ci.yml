@@ -143,6 +143,30 @@ jobs:
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
+  rust-macos:
+    name: Rust macOS (${{ inputs.tier || 'tier1' }})
+    if: inputs.tier != 'perf'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: x86_64-apple-darwin
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ci-rust-macos
+      - name: Clippy (aarch64-apple-darwin)
+        run: cargo clippy --locked -p velvet-brain --all-targets -- -D warnings
+      - name: Clippy (x86_64-apple-darwin)
+        run: cargo clippy --locked -p velvet-brain --all-targets --target x86_64-apple-darwin -- -D warnings
+      - name: Native macOS tests (APFS local libraries, launchd plist lint, mDNS, tools)
+        env:
+          VELVET_SKIP_PLUGINS: "1"
+        run: cargo test --locked -p velvet-brain -p velvet-db -p velvet-ranker -p velvet-artwork -p velvet-proto
+
   zig:
     name: Zig TV Engine (${{ inputs.tier || 'tier1' }})
     runs-on: ubuntu-24.04
@@ -196,14 +220,14 @@ jobs:
 
   ci-gate:
     name: CI Gate
-    needs: [contracts-and-web, rust, zig, android]
+    needs: [contracts-and-web, rust, rust-macos, zig, android]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Verify all required jobs succeeded
         run: |
-          for r in "${{ needs.contracts-and-web.result }}" "${{ needs.rust.result }}" "${{ needs.zig.result }}" "${{ needs.android.result }}"; do
+          for r in "${{ needs.contracts-and-web.result }}" "${{ needs.rust.result }}" "${{ needs.rust-macos.result }}" "${{ needs.zig.result }}" "${{ needs.android.result }}"; do
             if [[ "$r" != "success" && "$r" != "skipped" ]]; then
               echo "::error::A CI lane failed or was cancelled ($r)"
               exit 1

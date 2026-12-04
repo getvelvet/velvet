@@ -1,19 +1,22 @@
 //! Resolve filesystem names from directory descriptors, and read only pinned regular inodes.
 
 use sha2::{Digest, Sha256};
-use std::ffi::CString;
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{File, Metadata};
 use std::io::{self, ErrorKind, Read};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use velvet_db::local::FileRevision;
 
 use super::LocalLibraryConfig;
+#[cfg(target_os = "macos")]
+use super::fs_safe_darwin as darwin;
 
+pub const SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
 pub const MIN_VIDEO: i64 = 1024 * 1024;
 pub const MAX_SIDECAR: i64 = 16 * 1024 * 1024;
-const DIR: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+pub(super) const DIR: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
 
 pub fn identity(meta: &Metadata) -> (i64, i64) {
     (meta.dev() as i64, meta.ino() as i64)
@@ -32,7 +35,7 @@ pub fn revision(meta: &Metadata) -> FileRevision {
     }
 }
 
-fn openat(dir: &File, name: &std::ffi::OsStr, flags: i32) -> io::Result<File> {
+pub(super) fn openat(dir: &File, name: &OsStr, flags: i32) -> io::Result<File> {
     let name = CString::new(name.as_bytes()).map_err(|_| ErrorKind::InvalidInput)?;
     // SAFETY: the descriptor and NUL-terminated name live through the call.
     let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
@@ -53,6 +56,7 @@ fn descend(mut dir: File, path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
+#[cfg(not(target_os = "macos"))]
 pub fn open_absolute_dir(path: &Path) -> io::Result<File> {
     let relative = path
         .strip_prefix("/")
@@ -60,8 +64,17 @@ pub fn open_absolute_dir(path: &Path) -> io::Result<File> {
     descend(File::open("/")?, relative)
 }
 
+#[cfg(target_os = "macos")]
+pub fn open_absolute_dir(path: &Path) -> io::Result<File> {
+    darwin::open_absolute_dir(path)
+}
+
 pub fn open_root(cfg: &LocalLibraryConfig) -> io::Result<(File, Option<String>)> {
     let root = open_absolute_dir(&cfg.path)?;
+    #[cfg(target_os = "macos")]
+    if cfg.removable {
+        darwin::verify_removable_mount(&cfg.path, &root)?;
+    }
     let stamp = cfg
         .sentinel
         .as_deref()
@@ -139,19 +152,132 @@ pub fn read_regular(pin: &File) -> io::Result<File> {
     Ok(opened)
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn descriptor_path(_: &File) -> std::path::PathBuf {
-    unreachable!("enabled local roots are validated as Linux-only")
+#[cfg(target_os = "linux")]
+pub fn read_names(dir: &File) -> io::Result<Vec<io::Result<OsString>>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(descriptor_path(dir))? {
+        names.push(entry.map(|entry| entry.file_name()));
+    }
+    Ok(names)
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn inspect(_: &File, _: &std::ffi::OsStr) -> io::Result<File> {
+#[cfg(target_os = "macos")]
+pub fn inspect(dir: &File, name: &OsStr) -> io::Result<File> {
+    darwin::inspect(dir, name)
+}
+
+#[cfg(target_os = "macos")]
+pub fn read_regular(pin: &File) -> io::Result<File> {
+    darwin::read_regular(pin)
+}
+
+#[cfg(target_os = "macos")]
+pub fn read_names(dir: &File) -> io::Result<Vec<io::Result<OsString>>> {
+    darwin::read_names(dir)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn read_names(_: &File) -> io::Result<Vec<io::Result<OsString>>> {
     Err(ErrorKind::Unsupported.into())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn inspect(_: &File, _: &OsStr) -> io::Result<File> {
+    Err(ErrorKind::Unsupported.into())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn read_regular(_: &File) -> io::Result<File> {
     Err(ErrorKind::Unsupported.into())
+}
+
+/// Skip macOS/NAS OS metadata litter before inspecting or probing entries.
+/// In particular, AppleDouble resource forks (`._Movie.2024.mkv`, `._Movie.2024.srt`)
+/// end in media/subtitle extensions and must never be probed or attached as sidecars.
+pub fn skip_entry(name: &str) -> bool {
+    name.starts_with("._")
+        || matches!(
+            name,
+            ".DS_Store"
+                | ".Spotlight-V100"
+                | ".Trashes"
+                | ".fseventsd"
+                | ".TemporaryItems"
+                | ".DocumentRevisions-V100"
+                | ".MobileBackups"
+                | ".timemachine"
+                | "com.apple.TimeMachine.localsnapshots"
+                | ".apdisk"
+                | "Icon\r"
+                | "$RECYCLE.BIN"
+                | "System Volume Information"
+        )
+}
+
+pub fn is_case_sensitive(_root: &File) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        darwin::is_case_sensitive(_root)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+pub fn stable_inodes(_root: &File) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        darwin::stable_inodes(_root)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+pub fn is_network_fs(_root: &File) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        darwin::is_network_fs(_root)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
+pub fn normalize_display_text(text: &str) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        darwin::normalize_display_text(text)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        text.to_owned()
+    }
+}
+
+pub fn stem_match_key(stem: &str, _case_sensitive: bool) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        darwin::stem_match_key(stem, _case_sensitive)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        stem.to_owned()
+    }
+}
+
+pub fn detect_numbered_remount(_path: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        darwin::detect_numbered_remount(_path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
 }
 
 pub fn open_regular_anchored(root: &File, relative: &Path) -> io::Result<File> {

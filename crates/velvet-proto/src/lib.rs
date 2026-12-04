@@ -1076,6 +1076,9 @@ pub struct DiagnosticsReport {
     /// User-configured Stremio addons (display-safe view, never the URL).
     #[serde(default)]
     pub addons: Vec<AddonInfo>,
+    /// First line of `ffmpeg -version` when found on the brain host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ffmpeg: Option<String>,
 }
 
 fn default_true() -> bool {

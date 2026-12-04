@@ -3100,11 +3100,53 @@ pub async fn serve_until(
 
     let addr = listener.local_addr()?;
     state.note_bound_addr(addr);
-    let _advertisement = crate::mdns::advertise(&state.config, addr, state.brain_id());
+    let advertisement = crate::mdns::advertise(&state.config, addr, state.brain_id()).map(Arc::new);
     // Probed once at boot: diagnostics only.
     if let Some(version) = state.watch.probe().await {
         tracing::info!(%version, "ffmpeg found for Watch Here remux");
+    } else {
+        #[cfg(target_os = "macos")]
+        tracing::info!("ffmpeg not found; install with `brew install ffmpeg` to enable Watch Here remuxing");
+        #[cfg(not(target_os = "macos"))]
+        tracing::info!("ffmpeg not found; Watch Here remuxing disabled until ffmpeg is installed");
     }
+    #[cfg(target_os = "macos")]
+    let wake_task = {
+        let wake_state = state.clone();
+        let wake_ad = advertisement.clone();
+        tokio::spawn(async move {
+            let mut last_wall = std::time::SystemTime::now();
+            let mut last_mono = std::time::Instant::now();
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                let now_wall = std::time::SystemTime::now();
+                let now_mono = std::time::Instant::now();
+                let wall_delta = now_wall
+                    .duration_since(last_wall)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                let mono_delta = now_mono.duration_since(last_mono).as_secs_f64();
+                last_wall = now_wall;
+                last_mono = now_mono;
+                if crate::detect_sleep_wake_gap(wall_delta, mono_delta) {
+                    tracing::info!(
+                        wall_delta_secs = wall_delta as u64,
+                        mono_delta_secs = mono_delta as u64,
+                        "macOS wake detected; refreshing mDNS and local libraries"
+                    );
+                    if let Some(ad) = &wake_ad {
+                        ad.reannounce();
+                    }
+                    if wake_state.config.has_local_libraries()
+                        && let Err(err) = wake_state.request_local_rescan().await
+                    {
+                        tracing::warn!(error = %err, "post-wake local library rescan failed");
+                    }
+                }
+            }
+        })
+    };
+    let _keep_advertisement = advertisement;
     state.watch.spawn_reaper();
     // Tonight's audience decays at 4 AM even when nobody touches the TV: every screen hears.
     let sweeper = state.hub.spawn_audience_sweeper();
@@ -3160,6 +3202,8 @@ pub async fn serve_until(
     sever.send_replace(true);
     hub.sever_all();
     sweeper.abort();
+    #[cfg(target_os = "macos")]
+    wake_task.abort();
     let reaper = reaping.lock().unwrap().take();
     if let Some(reaper) = reaper {
         let _ = reaper.await;

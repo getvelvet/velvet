@@ -4,6 +4,9 @@
 [brain]
 name = "Velvet Brain"
 bind_addr = "0.0.0.0:7420"
+# Paths below are relative to the service's working directory unless absolute.
+# For Watch Here remuxing, install ffmpeg (Linux: apt install ffmpeg; macOS: brew install ffmpeg)
+# or point VELVET_FFMPEG at the binary.
 data_dir = "./data"
 plugins_dir = "./plugins/dist"
 enable_web_remote = true
@@ -38,7 +41,7 @@ online = true
 # Custom Stremio addons: VELVET_ADDON_<ID>_URL (plus _NAME, _TIMEOUT_MS,
 # _ALLOW_PRIVATE_NETWORK), where <ID> is the addon id upper-cased with `_`
 # for `-` (home-comet -> VELVET_ADDON_HOME_COMET_URL). Prefer secrets.toml:
-# env values show up in systemd unit files and `docker inspect`.
+# env values show up in systemd unit files, launchd plists, and `docker inspect`.
 path = "./secrets.toml"
 
 # Custom Stremio scraper addons (AIOStreams, self-hosted Comet, MediaFusion,
@@ -60,8 +63,13 @@ path = "./secrets.toml"
 # Velvet's debrid accounts; debrid links play through the brain, so the
 # addon's key never reaches your TV.
 
-# Local libraries are configured on the Linux Brain host or in its Linux container.
+# Local libraries are configured on the Brain host (Linux or macOS) or in a Linux container.
 # Use an absolute directory with no symlink components and a stable ID per root.
+# Note: on macOS, /tmp, /var, and /etc are symlinks to /private/*; use real paths such as
+# /Volumes/<Disk>/Movies or ~/Media/Movies (expanded to an absolute path).
+# On macOS, if a library lives in ~/Desktop, ~/Documents, ~/Downloads, or /Volumes/*,
+# grant velvet-brain permission in System Settings -> Privacy & Security -> Files & Folders
+# (or Full Disk Access for external drives) when running under launchd.
 # For removable disks and NAS mounts, create the sentinel on the mounted volume.
 # Put a stable, unique text value in the sentinel (up to 4 KiB) so Brain can
 # recognize the volume after a remount even if its device and inode change.
@@ -69,7 +77,7 @@ path = "./secrets.toml"
 # [[local_libraries]]
 # id = "movies"
 # name = "Local Movies"
-# path = "/mnt/media/movies"
+# path = "/mnt/media/movies"        # macOS example: "/Volumes/MediaDrive/Movies"
 # kind = "movies"  # movies, series, anime, or mixed
 # enabled = true
 # removable = true

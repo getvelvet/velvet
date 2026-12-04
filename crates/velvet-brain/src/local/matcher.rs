@@ -10,7 +10,7 @@ use velvet_db::{
 };
 use velvet_proto::MediaKind;
 
-use super::LocalLibraryKind;
+use super::{LocalLibraryKind, fs_safe};
 
 static TMDB: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)(?:\{tmdb-(\d+)\}|\[tmdbid-(\d+)\])").unwrap());
@@ -83,22 +83,32 @@ fn title(raw: &str) -> (String, Option<i64>) {
 }
 
 pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
-    let stem = path
+    let raw_stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
-    let parent = path
+    let stem_owned = fs_safe::normalize_display_text(raw_stem);
+    let stem = stem_owned.as_str();
+    let parent_owned = path
         .parent()
         .and_then(Path::file_name)
-        .and_then(|s| s.to_str());
+        .and_then(|s| s.to_str())
+        .map(fs_safe::normalize_display_text);
+    let parent = parent_owned.as_deref();
     let season_folder = parent
         .and_then(|p| SEASON.captures(p))
         .and_then(|c| c[1].parse::<i64>().ok());
-    let parent_title = if season_folder.is_some() {
+    let grandparent_owned = if season_folder.is_some() {
         path.parent()
             .and_then(Path::parent)
             .and_then(Path::file_name)
             .and_then(|s| s.to_str())
+            .map(fs_safe::normalize_display_text)
+    } else {
+        None
+    };
+    let parent_title = if season_folder.is_some() {
+        grandparent_owned.as_deref()
     } else {
         parent
     };

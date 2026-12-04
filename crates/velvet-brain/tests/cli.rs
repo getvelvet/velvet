@@ -20,6 +20,8 @@ impl Scratch {
     fn new() -> Self {
         let dir = std::env::temp_dir().join(format!("velvet-cli-{}", Uuid::new_v4()));
         fs::create_dir(&dir).unwrap();
+        // On macOS, /var is a symlink to /private/var; canonicalize so dir matches child `current_dir()`.
+        let dir = fs::canonicalize(&dir).unwrap_or(dir);
         Self(dir)
     }
 
@@ -590,6 +592,96 @@ async fn service_installs_and_reports_each_systemd_action() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn service_launchd_install_status_restart_and_uninstall_lifecycle() {
+    let dir = Scratch::new();
+    let state_file = dir.path("loaded");
+    script(
+        &dir.path("launchctl"),
+        &format!(
+            r#"#!/bin/sh
+STATE="{}"
+case "$1" in
+  print)
+    case "$2" in
+      gui/*/*)
+        if [ -f "$STATE" ]; then
+          printf 'gui/501/dev.bread.velvet.brain = {{\n\tstate = running\n\tpid = 4242\n}}\n'
+          exit 0
+        fi
+        exit 113
+        ;;
+      gui/*)
+        exit 0
+        ;;
+    esac
+    ;;
+  bootout)
+    /bin/rm -f "$STATE"
+    exit 0
+    ;;
+  enable)
+    exit 0
+    ;;
+  bootstrap)
+    : > "$STATE"
+    exit 0
+    ;;
+  kickstart)
+    [ -f "$STATE" ] && exit 0 || exit 1
+    ;;
+esac
+exit 1
+"#,
+            state_file.display()
+        ),
+    );
+    let installed = dir
+        .command(&["service", "install", "--launchd", "--json"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let report = parsed(&installed, 0);
+    assert_eq!(report["manager"], "launchd");
+    assert_eq!(report["installed"], true);
+    assert_eq!(report["started"], true);
+    let plist_path = PathBuf::from(report["path"].as_str().unwrap());
+    let plist = fs::read_to_string(&plist_path).unwrap();
+    assert!(plist.contains("/opt/homebrew/bin:/usr/local/bin"));
+    assert!(plist.contains("<key>StandardOutPath</key>"));
+    assert!(plist.contains("<key>NumberOfFiles</key><integer>8192</integer>"));
+
+    let status = dir
+        .command(&["service", "status", "--launchd", "--json"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    let st = parsed(&status, 0);
+    assert_eq!(st["installed"], true);
+    assert_eq!(st["running"], true);
+    assert_eq!(st["pid"], 4242);
+
+    let restart = dir
+        .command(&["service", "restart", "--launchd", "--json"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(parsed(&restart, 0)["restarted"], true);
+
+    let uninstall = dir
+        .command(&["service", "uninstall", "--launchd", "--json"])
+        .env("PATH", &dir.0)
+        .output()
+        .await
+        .unwrap();
+    assert_eq!(parsed(&uninstall, 0)["removed"], true);
+    assert!(!plist_path.exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn tv_handles_missing_adb_and_reports_adb_device_states() {
     let dir = Scratch::new();
     let discover = ["tv", "discover", "--json"];
@@ -906,7 +998,12 @@ async fn mcp_subcommand_roundtrips_against_live_brain() {
     assert_eq!(list["id"], 2);
     let tools = list["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 13);
-    for name in ["velvet_plan", "velvet_commit", "velvet_plan_status", "velvet_play_on_tv"] {
+    for name in [
+        "velvet_plan",
+        "velvet_commit",
+        "velvet_plan_status",
+        "velvet_play_on_tv",
+    ] {
         assert!(tools.iter().any(|t| t["name"] == name), "missing {name}");
     }
 

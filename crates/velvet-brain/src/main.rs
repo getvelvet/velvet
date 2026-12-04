@@ -74,6 +74,8 @@ fn main() -> std::process::ExitCode {
 }
 
 async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
+    #[cfg(target_os = "macos")]
+    macos_runtime_prep();
     let loaded = config::load(&cli)?;
     let listener = tokio::net::TcpListener::bind(&loaded.brain.bind_addr).await?;
     let state = Arc::new(BrainState::new(loaded.brain, loaded.secrets).await?);
@@ -140,7 +142,9 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
         }
         return Ok(0);
     }
-    http::serve_until(listener, state, http::shutdown_signal()).await.map(|()| 0)
+    http::serve_until(listener, state, http::shutdown_signal())
+        .await
+        .map(|()| 0)
 }
 
 #[cfg(unix)]
@@ -170,4 +174,25 @@ fn listen_for_reload(state: Arc<BrainState>) {
             }
         }
     });
+}
+
+#[cfg(target_os = "macos")]
+fn macos_runtime_prep() {
+    // macOS launchd and Terminal both default to a soft open-file limit of 256,
+    // which is easily exhausted by Turso + HTTP clients + recursive library scans.
+    // Cap at OPEN_MAX (10240) so Darwin does not reject with EINVAL when hard == RLIM_INFINITY.
+    const DARWIN_OPEN_MAX: libc::rlim_t = 10_240;
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: valid mutable pointer to libc::rlimit.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } == 0 {
+        let target = lim.rlim_max.min(DARWIN_OPEN_MAX);
+        if lim.rlim_cur < target {
+            lim.rlim_cur = target;
+            // SAFETY: raising soft limit within rlim_max and DARWIN_OPEN_MAX.
+            let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lim) };
+        }
+    }
 }

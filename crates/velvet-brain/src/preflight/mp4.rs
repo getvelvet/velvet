@@ -1080,7 +1080,7 @@ fn be64(b: &[u8], at: usize) -> Option<u64> {
 // Tests
 // ---------------------------------------------------------------------------------------
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) use tests::local_fixture;
 
 #[cfg(test)]
@@ -1089,7 +1089,7 @@ mod tests {
     use super::super::model::HdrFormat;
     use super::*;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn local_fixture() -> Vec<u8> {
         let video = trak(1, true, b"vide", "und", visual(b"avc1", 1280, 720, &[]), &[], None);
         let audio = trak(2, true, b"soun", "eng",

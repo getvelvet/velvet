@@ -1,22 +1,32 @@
 //! Host-configured local inventory and revision-pinned playback.
 
 mod fs_safe;
+#[cfg(target_os = "macos")]
+mod fs_safe_darwin;
 mod matcher;
 mod probe;
 mod scanner;
 pub(crate) mod stream;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use anyhow::{Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use velvet_db::local::{LocalFile, LocalLookup};
 use velvet_proto::{OpticalAudioBadge, StreamCandidate, StreamResolveRequest};
 
 use crate::BrainState;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct RootIssue {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -64,7 +74,14 @@ fn enabled() -> bool {
 }
 
 fn overlap(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
+    #[cfg(target_os = "macos")]
+    {
+        fs_safe_darwin::paths_overlap(a, b)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        a.starts_with(b) || b.starts_with(a)
+    }
 }
 
 pub(crate) fn validate_libraries(
@@ -73,6 +90,7 @@ pub(crate) fn validate_libraries(
 ) -> Result<()> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let canonical_home = home.as_ref().and_then(|p| std::fs::canonicalize(p).ok());
+    #[cfg(not(target_os = "macos"))]
     let system = [
         "/root", "/boot", "/etc", "/proc", "/sys", "/dev", "/usr", "/bin", "/sbin", "/lib",
         "/lib32", "/lib64", "/var",
@@ -101,20 +119,25 @@ pub(crate) fn validate_libraries(
             cfg.id
         );
         let path: PathBuf = path.components().collect();
-        ensure!(
-            path != Path::new("/")
-                && home.as_ref() != Some(&path)
-                && canonical_home.as_ref() != Some(&path)
-                && !system.iter().any(|p| path.starts_with(p))
-                && (!path.starts_with("/run") || path.starts_with("/run/media"))
-                && !path.components().any(|part| {
-                    matches!(part, Component::Normal(name) if
-                        matches!(name.to_str(), Some(".ssh" | ".gnupg" | ".config")))
-                })
-                && !protected.iter().any(|p| overlap(p, &path)),
-            "protected root for local library {}",
-            cfg.id
+        #[cfg(target_os = "macos")]
+        let is_protected = fs_safe_darwin::is_protected_root(
+            &path,
+            home.as_deref(),
+            canonical_home.as_deref(),
+            protected,
         );
+        #[cfg(not(target_os = "macos"))]
+        let is_protected = path == Path::new("/")
+            || home.as_ref() == Some(&path)
+            || canonical_home.as_ref() == Some(&path)
+            || system.iter().any(|p| path.starts_with(p))
+            || (path.starts_with("/run") && !path.starts_with("/run/media"))
+            || path.components().any(|part| {
+                matches!(part, Component::Normal(name) if
+                    matches!(name.to_str(), Some(".ssh" | ".gnupg" | ".config")))
+            })
+            || protected.iter().any(|p| overlap(p, &path));
+        ensure!(!is_protected, "protected root for local library {}", cfg.id);
         ensure!(
             !roots.iter().any(|p| overlap(p, &path)),
             "overlapping root for local library {}",
@@ -131,12 +154,18 @@ pub(crate) fn validate_libraries(
             );
         }
         ensure!(
-            cfg!(target_os = "linux") || !cfg.enabled,
-            "enabled local libraries require Linux"
+            fs_safe::SUPPORTED || !cfg.enabled,
+            "enabled local libraries require Linux or macOS"
         );
         roots.push(path);
     }
     Ok(())
+}
+
+pub(crate) fn probe_root_access(cfg: &LocalLibraryConfig) -> std::result::Result<(), RootIssue> {
+    fs_safe::open_root(cfg)
+        .map(|_| ())
+        .map_err(|error| scanner::classify_root_error(cfg, &error))
 }
 
 pub(crate) fn file_id(id: &str) -> Option<&str> {
@@ -209,6 +238,7 @@ type ScanReceipts = watch::Receiver<Option<Result<(), String>>>;
 pub(crate) struct LocalMedia {
     scan: AsyncMutex<scanner::ScanCache>,
     pending_rescan: Mutex<Option<ScanReceipts>>,
+    root_issues: Mutex<HashMap<String, RootIssue>>,
     pub tickets: stream::Tickets,
 }
 
@@ -217,6 +247,7 @@ impl LocalMedia {
         Ok(Self {
             scan: Default::default(),
             pending_rescan: Default::default(),
+            root_issues: Default::default(),
             tickets: stream::Tickets::new()?,
         })
     }
@@ -269,14 +300,25 @@ impl BrainState {
     }
 
     async fn run_local_scan(&self, cache: &mut scanner::ScanCache, force: bool) -> Result<()> {
-        *cache = scanner::rescan(
+        let (next_cache, issues) = scanner::rescan(
             &self.db,
             self.config.local_libraries.clone(),
             std::mem::take(cache),
             force,
         )
         .await?;
+        *cache = next_cache;
+        *self.local.root_issues.lock().expect("local root issues") = issues;
         Ok(())
+    }
+
+    pub(crate) fn local_root_issue(&self, id: &str) -> Option<RootIssue> {
+        self.local
+            .root_issues
+            .lock()
+            .expect("local root issues")
+            .get(id)
+            .cloned()
     }
 
     async fn lookup_local_source(
@@ -389,5 +431,5 @@ impl BrainState {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;

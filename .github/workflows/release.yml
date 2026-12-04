@@ -12,6 +12,7 @@
 #   velvet-brain-x86_64-unknown-linux-gnu.tar.gz
 #   velvet-brain-aarch64-unknown-linux-gnu.tar.gz
 #   velvet-brain-aarch64-apple-darwin.tar.gz
+#   velvet-brain-x86_64-apple-darwin.tar.gz
 #   velvet-plugins.tar.gz          core catalog and metadata components
 #   velvet-tv.apk                  multi-ABI (armeabi-v7a + arm64-v8a) Android TV / Fire TV
 #   THIRD_PARTY_NOTICES.md         third-party attributions and licenses (also inside the APK)
@@ -242,7 +243,11 @@ jobs:
             container: rust:1.99-bookworm
             docker_arch: arm64
           - target: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-15
+            container: ""
+            docker_arch: ""
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
             container: ""
             docker_arch: ""
     defaults:
@@ -251,6 +256,7 @@ jobs:
     env:
       TARGET: ${{ matrix.target }}
       VERSION: ${{ needs.meta.outputs.version }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -267,15 +273,28 @@ jobs:
         run: |
           rustc --version
           cargo --version
-          rustc -vV | grep -q "host: $TARGET" \
-            || { echo "::error::runner host does not match $TARGET"; rustc -vV; exit 1; }
+          if [[ "$TARGET" == *-apple-darwin ]]; then
+            rustup target list --installed | grep -qx "$TARGET" \
+              || { echo "::error::target $TARGET is not installed"; rustup target list --installed; exit 1; }
+          else
+            rustc -vV | grep -q "host: $TARGET" \
+              || { echo "::error::runner host does not match $TARGET"; rustc -vV; exit 1; }
+          fi
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: release-${{ matrix.target }}
 
       - name: Build
-        run: cargo build --release --locked -p velvet-brain --target "$TARGET"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p velvet-brain --target "$TARGET"
+          if [[ "$TARGET" == *-apple-darwin ]]; then
+            # Apple's linker ad-hoc signs arm64 automatically, but not x86_64; sign both
+            # explicitly before smoke testing and packaging so codesign --verify always passes.
+            codesign --force --sign - "target/$TARGET/release/velvet-brain"
+            codesign --verify --strict "target/$TARGET/release/velvet-brain"
+          fi
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -286,11 +305,25 @@ jobs:
         run: |
           set -euo pipefail
           bin="target/$TARGET/release/velvet-brain"
+          run_cmd=("$bin")
+          if [[ "$TARGET" == "x86_64-apple-darwin" && "$(uname -m)" == "arm64" ]]; then
+            if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+              softwareupdate --install-rosetta --agree-to-license || true
+            fi
+            if arch -x86_64 /usr/bin/true 2>/dev/null; then
+              run_cmd=(arch -x86_64 "$bin")
+            else
+              echo "::notice::Rosetta unavailable on runner; verifying binary arch and signature only"
+              [[ "$(lipo -archs "$bin")" == "x86_64" ]]
+              codesign --verify --strict "$bin"
+              exit 0
+            fi
+          fi
           data="$(mktemp -d)"
           log="$(mktemp)"
           # Unset VELVET_* so nothing from the runner leaks in; flags-only form = serve.
           while read -r v; do unset "$v"; done < <(compgen -v | grep '^VELVET_' || true)
-          "$bin" --bind 127.0.0.1:17420 --data-dir "$data" --plugins-dir dist/plugins \
+          "${run_cmd[@]}" --bind 127.0.0.1:17420 --data-dir "$data" --plugins-dir dist/plugins \
             >"$log" 2>&1 &
           pid=$!
           ok=0
@@ -328,6 +361,14 @@ jobs:
           mkdir -p "$stage/plugins"
           cp "target/$TARGET/release/velvet-brain" "$stage/velvet-brain"
           chmod 0755 "$stage/velvet-brain"
+          if [[ "$TARGET" == *-apple-darwin ]]; then
+            expected_arch="${TARGET%%-*}"
+            [[ "$expected_arch" == "aarch64" ]] && expected_arch="arm64"
+            actual_arch="$(lipo -archs "$stage/velvet-brain")"
+            [[ "$actual_arch" == "$expected_arch" ]] \
+              || { echo "::error::expected Mach-O arch $expected_arch, got $actual_arch"; exit 1; }
+            codesign --verify --strict "$stage/velvet-brain"
+          fi
           ln -s velvet-brain "$stage/velvet"
           cp dist/plugins/*.component.wasm "$stage/plugins/"
           cp docs/velvet.example.toml README.md LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE "$stage/"
@@ -827,6 +868,7 @@ jobs:
           - **Linux x86_64:** [velvet-brain-x86_64-unknown-linux-gnu.tar.gz]($dl/velvet-brain-x86_64-unknown-linux-gnu.tar.gz)
           - **Linux arm64 (Pi 4/5, ARM servers):** [velvet-brain-aarch64-unknown-linux-gnu.tar.gz]($dl/velvet-brain-aarch64-unknown-linux-gnu.tar.gz)
           - **macOS Apple silicon:** [velvet-brain-aarch64-apple-darwin.tar.gz]($dl/velvet-brain-aarch64-apple-darwin.tar.gz)
+          - **macOS Intel:** [velvet-brain-x86_64-apple-darwin.tar.gz]($dl/velvet-brain-x86_64-apple-darwin.tar.gz)
           - **Android TV / Fire TV:** [velvet-tv.apk]($dl/velvet-tv.apk) (armeabi-v7a + arm64-v8a). $apk_note
             On Fire TV, the Downloader app can fetch \`$repo/releases/latest/download/velvet-tv.apk\` directly.
 
@@ -850,6 +892,7 @@ jobs:
             dist/velvet-brain-x86_64-unknown-linux-gnu.tar.gz
             dist/velvet-brain-aarch64-unknown-linux-gnu.tar.gz
             dist/velvet-brain-aarch64-apple-darwin.tar.gz
+            dist/velvet-brain-x86_64-apple-darwin.tar.gz
             dist/velvet-plugins.tar.gz
             dist/velvet-tv.apk
             dist/THIRD_PARTY_NOTICES.md
