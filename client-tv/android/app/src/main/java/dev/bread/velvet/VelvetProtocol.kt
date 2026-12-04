@@ -117,6 +117,14 @@ sealed interface EngineCommand {
 
     data object CancelPreparePlay : EngineCommand
 
+    data class PrefetchFocus(
+        val mediaId: String,
+        val kind: String,
+        val tmdbId: Long?,
+        val season: Int?,
+        val episode: Int?,
+    ) : EngineCommand
+
     data class FetchStreams(
         val mediaId: String,
         val season: Int?,
@@ -376,6 +384,15 @@ sealed interface EngineCommand {
                     PreparePlay(it, season, episode, o.optBoolean("season_is_spine", false))
                 }
                 "cancel_prepare_play" -> CancelPreparePlay
+                "prefetch_focus" -> o.str("media_id")?.let {
+                    PrefetchFocus(
+                        mediaId = it,
+                        kind = o.str("kind").orEmpty(),
+                        tmdbId = o.longOrNull("tmdb_id")?.takeIf { id -> id > 0 },
+                        season = season,
+                        episode = episode,
+                    )
+                }
                 "fetch_streams" -> o.str("media_id")?.let {
                     FetchStreams(it, season, episode, o.intOrNull("request_id"), o.optBoolean("season_is_spine", false))
                 }
@@ -1298,7 +1315,14 @@ object StreamPayloads {
      * Body for `POST /api/v1/streams/play`. velvet-proto has no struct for it yet, so the
      * selector fields are sent flat (what the architecture doc names) plus the whole candidate.
      */
-    fun playRequest(candidate: JSONObject, context: PlayContext, deviceId: String): JSONObject {
+    fun playRequest(
+        candidate: JSONObject,
+        context: PlayContext,
+        deviceId: String,
+        startSecs: Double? = null,
+        skipHeadBytes: Long? = null,
+        resumeByteOffset: Long? = null,
+    ): JSONObject {
         val wireMediaId = context.effectiveWireMediaId
         val wireKind = context.effectiveWireKind
         val isNativeWork = context.isNativeWork
@@ -1317,6 +1341,15 @@ object StreamPayloads {
         if (isNativeWork && wireEpisode != null && wireEpisode > 0) {
             body.put("unit", wireEpisode)
         }
+        if (startSecs != null && startSecs.isFinite() && startSecs >= 0.0) {
+            body.put("start_secs", startSecs)
+        }
+        if (skipHeadBytes != null && skipHeadBytes > 0L) {
+            body.put("skip_head_bytes", skipHeadBytes)
+        }
+        if (resumeByteOffset != null && resumeByteOffset > 0L) {
+            body.put("resume_byte_offset", resumeByteOffset)
+        }
         for (key in listOf("info_hash", "file_idx", "provider")) {
             if (!candidate.isNull(key)) body.put(key, candidate.get(key))
         }
@@ -1324,7 +1357,7 @@ object StreamPayloads {
     }
 
     fun playableUrl(response: JSONObject): String? =
-        listOf("url", "direct_url", "stream_url")
+        listOf("lan_stream_url", "url", "direct_url", "stream_url")
             .firstNotNullOfOrNull { response.str(it) }
             ?.takeIf { BrainUrls.isHttp(it) }
 

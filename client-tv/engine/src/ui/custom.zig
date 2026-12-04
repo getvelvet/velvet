@@ -47,7 +47,9 @@ pub const IconKind = enum(u8) {
 
 pub const CustomElement = struct {
     kind: CustomKind,
-    payload: union {
+    // Keep tagged: Zig 0.14.1 ReleaseFast miscompiles comptime-constant bare-union
+    // literals inside structs (dropping `kind` to 0 for `focus_pill` / `video_hole`).
+    payload: union(CustomKind) {
         ambient_backdrop: AmbientBackdrop,
         media_card: MediaCard,
         radial_progress: RadialProgress,

@@ -218,23 +218,25 @@ class VelvetBrainClient(
         .build()
 
     /** Stream resolution fans out to several scrapers, so it gets longer to answer. */
-    private val slow = api.newBuilder().readTimeout(45, TimeUnit.SECONDS).build()
+    private val slow: OkHttpClient by lazy { api.newBuilder().readTimeout(45, TimeUnit.SECONDS).build() }
 
-    private val socketClient = api.newBuilder().pingInterval(20, TimeUnit.SECONDS).build()
+    private val socketClient: OkHttpClient by lazy { api.newBuilder().pingInterval(20, TimeUnit.SECONDS).build() }
 
     /**
      * For brains found on the LAN: uncached and quick to give up, as most guesses are cheap.
      * Redirects aren't followed, so the candidate address has to answer `/health` itself
      * instead of pointing at some other server that does.
      */
-    private val probeClient = http.newBuilder()
-        .cache(null)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .connectTimeout(3, TimeUnit.SECONDS)
-        .readTimeout(3, TimeUnit.SECONDS)
-        .callTimeout(5, TimeUnit.SECONDS)
-        .build()
+    private val probeClient: OkHttpClient by lazy {
+        http.newBuilder()
+            .cache(null)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(3, TimeUnit.SECONDS)
+            .callTimeout(5, TimeUnit.SECONDS)
+            .build()
+    }
 
     var baseUrl: String = ""
         private set
@@ -575,26 +577,63 @@ class VelvetBrainClient(
     // One file per brain, so switching brains never shows another brain's library.
     private fun homeCacheFile(base: String) = File(stateDir, "home-${base.hashCode().toUInt()}.json")
 
+    private class PreloadedHome(
+        val brainUrl: String,
+        val raw: String,
+        val json: JSONObject,
+        val artPlan: List<ArtRequest>,
+    )
+
+    @Volatile private var preloadedHome: PreloadedHome? = null
+
+    /**
+     * Starts reading and parsing the cached home JSON on the background disk thread during
+     * `onCreate()` so view inflation overlaps disk I/O and [start] can deliver cached home faster.
+     */
+    fun preloadCachedHome(brainUrl: String) {
+        if (brainUrl.isBlank()) return
+        val file = homeCacheFile(brainUrl)
+        disk.execute {
+            val loaded = readCachedHomeFile(brainUrl, file) ?: return@execute
+            preloadedHome = loaded
+        }
+    }
+
+    private fun readCachedHomeFile(url: String, file: File): PreloadedHome? {
+        val text = try {
+            if (file.isFile) file.readText() else return null
+        } catch (_: IOException) {
+            return null
+        }
+        val home = try {
+            JSONObject(text)
+        } catch (_: JSONException) {
+            return null
+        }
+        return PreloadedHome(url, text, home, ArtworkPlan.forHome(home))
+    }
+
     /** Paints the last known home immediately, before the network answers. */
     private fun loadCachedHome() {
         val expected = epoch
-        val file = homeCacheFile(baseUrl)
+        val targetUrl = baseUrl
+        val ready = preloadedHome
+        if (ready != null && ready.brainUrl == targetUrl) {
+            preloadedHome = null
+            if (!liveHomeShown) {
+                listener.onHome(ready.raw, ready.json, ready.artPlan, true)
+            }
+            return
+        }
+        val file = homeCacheFile(targetUrl)
         disk.execute {
-            val text = try {
-                if (file.isFile) file.readText() else return@execute
-            } catch (_: IOException) {
-                return@execute
-            }
-            val home = try {
-                JSONObject(text)
-            } catch (_: JSONException) {
-                return@execute
-            }
-            val artPlan = ArtworkPlan.forHome(home)
+            val loaded = preloadedHome?.takeIf { it.brainUrl == targetUrl }?.also { preloadedHome = null }
+                ?: readCachedHomeFile(targetUrl, file)
+                ?: return@execute
             main.post {
                 // Never overwrite a live snapshot that beat the disk read.
                 if (expected == epoch && !liveHomeShown) {
-                    listener.onHome(text, home, artPlan, true)
+                    listener.onHome(loaded.raw, loaded.json, loaded.artPlan, true)
                 }
             }
         }
@@ -707,10 +746,17 @@ class VelvetBrainClient(
         )
     }
 
-    fun fetchMedia(mediaId: String, done: (Result<JSONObject>) -> Unit) {
+    fun fetchMedia(
+        mediaId: String,
+        prefetch: Boolean = false,
+        done: (Result<JSONObject>) -> Unit,
+    ): Call? {
         val url = "$baseUrl/api/v1/media".toHttpUrlOrNull()?.newBuilder()?.addPathSegment(mediaId)?.build()
-            ?: return done(Result.failure(IOException("Bad brain URL")))
-        execute(api, Request.Builder().url(url).build(), parse = ::JSONObject, done = done)
+        if (url == null) {
+            done(Result.failure(IOException("Bad brain URL")))
+            return null
+        }
+        return execute(api, Request.Builder().url(url).build(), parse = ::JSONObject, prefetch = prefetch, done = done)
     }
 
     // Each of these parses on OkHttp's worker thread and returns raw JSON, parsed object, and art plan.
@@ -759,16 +805,24 @@ class VelvetBrainClient(
     }
 
     /** `SeriesDetailResponse`. */
-    fun fetchSeries(tmdbId: Long, onResult: (Result<ParsedPayload>) -> Unit) {
+    fun fetchSeries(
+        tmdbId: Long,
+        prefetch: Boolean = false,
+        onResult: (Result<ParsedPayload>) -> Unit,
+    ): Call? {
         val url = apiUrl("series", tmdbId.toString())
-            ?: return onResult(Result.failure(IOException("Bad brain URL")))
-        execute(
+        if (url == null) {
+            onResult(Result.failure(IOException("Bad brain URL")))
+            return null
+        }
+        return execute(
             slow,
             Request.Builder().url(url).build(),
             parse = { raw ->
                 val json = JSONObject(raw)
                 ParsedPayload(raw = raw, json = json, artPlan = ArtworkPlan.forSeries(json))
             },
+            prefetch = prefetch,
             done = onResult,
         )
     }
@@ -840,14 +894,23 @@ class VelvetBrainClient(
     }
 
     /** Work-native detail adapted into `SeriesDetailResponse` for the TV engine & playback queue. */
-    fun fetchWorkDetail(mediaId: String, workId: Long?, onResult: (Result<ParsedPayload>) -> Unit) {
+    fun fetchWorkDetail(
+        mediaId: String,
+        workId: Long?,
+        prefetch: Boolean = false,
+        onResult: (Result<ParsedPayload>) -> Unit,
+    ): Call? {
         val url = if (workId != null && workId > 0L) {
             apiUrl("works", workId.toString())
         } else {
             apiUrl("works", "by-media", mediaId)
-        } ?: return onResult(Result.failure(IOException("Bad brain URL")))
+        }
+        if (url == null) {
+            onResult(Result.failure(IOException("Bad brain URL")))
+            return null
+        }
         val token = bearer
-        execute(
+        return execute(
             slow,
             Request.Builder().url(url).build(),
             parse = { raw ->
@@ -871,6 +934,7 @@ class VelvetBrainClient(
                     artPlan = ArtworkPlan.forSeries(adapted),
                 )
             },
+            prefetch = prefetch,
             done = onResult,
         )
     }
@@ -1080,9 +1144,10 @@ class VelvetBrainClient(
     fun resolveStreams(
         request: JSONObject,
         engineMeta: StreamPayloads.EngineMeta? = null,
+        prefetch: Boolean = false,
         done: (Result<ResolvedStreams>) -> Unit,
-    ) {
-        post(
+    ): Call? {
+        return post(
             slow,
             "/api/v1/streams/resolve",
             request,
@@ -1092,6 +1157,7 @@ class VelvetBrainClient(
                 val engineJson = if (empty) "" else StreamPayloads.prepareForEngine(json, engineMeta)
                 ResolvedStreams(raw, json, engineJson)
             },
+            prefetch = prefetch,
             done = done,
         )
     }
@@ -1242,11 +1308,16 @@ class VelvetBrainClient(
         path: String,
         body: JSONObject,
         parse: (String) -> T,
+        prefetch: Boolean = false,
         done: (Result<T>) -> Unit,
-    ) {
-        val url = BrainUrls.resolve(baseUrl, path) ?: return done(Result.failure(IOException("Bad brain URL")))
+    ): Call? {
+        val url = BrainUrls.resolve(baseUrl, path)
+        if (url == null) {
+            done(Result.failure(IOException("Bad brain URL")))
+            return null
+        }
         val request = Request.Builder().url(url).post(body.toString().toRequestBody(JSON)).build()
-        execute(client, request, parse, done)
+        return execute(client, request, parse, prefetch = prefetch, done = done)
     }
 
     private fun controlPost(
@@ -1267,17 +1338,32 @@ class VelvetBrainClient(
         client: OkHttpClient,
         request: Request,
         parse: (String) -> T,
+        prefetch: Boolean = false,
         done: (Result<T>) -> Unit,
-    ) {
-        if (!verified) return done(Result.failure(IOException("Waiting for Brain verification")))
+    ): Call? {
+        if (!verified) {
+            done(Result.failure(IOException("Waiting for Brain verification")))
+            return null
+        }
         val toBrain = request.url.toString().startsWith("$baseUrl/")
         val token = bearer
-        val authenticated = if (toBrain && token != null) {
-            request.newBuilder().header("Authorization", "Bearer $token").build()
+        val needsAuth = toBrain && token != null
+        val authenticated = if (needsAuth || prefetch) {
+            request.newBuilder().apply {
+                if (needsAuth) header("Authorization", "Bearer $token")
+                if (prefetch) header(PREFETCH_HEADER, "1")
+            }.build()
         } else {
             request
         }
-        executeRequest(client, authenticated, toBrain, parse, done = done)
+        return executeRequest(
+            client,
+            authenticated,
+            toBrain = toBrain && !prefetch,
+            parse = parse,
+            prefetch = prefetch,
+            done = done,
+        )
     }
 
     /**
@@ -1290,17 +1376,22 @@ class VelvetBrainClient(
         toBrain: Boolean,
         parse: (String) -> T,
         onDiscarded: (T) -> Unit = {},
+        prefetch: Boolean = false,
         done: (Result<T>) -> Unit,
-    ) {
+    ): Call {
         val expected = epoch
-        client.newCall(request).enqueue(object : Callback {
+        val call = client.newCall(request)
+        call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
-                finish(Result.failure(e), networkError = e.message ?: e.javaClass.simpleName)
+                finish(Result.failure(e), networkError = if (prefetch || call.isCanceled()) null else (e.message ?: e.javaClass.simpleName))
             }
 
             override fun onResponse(call: Call, response: Response) {
                 val result: Result<T> = try {
                     val text = response.use {
+                        if (prefetch && it.code == 204) {
+                            return finish(Result.failure(PrefetchSkippedException()), networkError = null)
+                        }
                         if (it.isSuccessful) {
                             val body = it.body
                             if (body == null) "" else BoundedBody.text(body, BoundedBody.MAX_JSON_BYTES)
@@ -1340,6 +1431,7 @@ class VelvetBrainClient(
                 }
             }
         })
+        return call
     }
 
     /**
@@ -1535,6 +1627,7 @@ class VelvetBrainClient(
     }
 
     companion object {
+        const val PREFETCH_HEADER = "X-Velvet-Prefetch"
         private const val TAG = "VelvetBrain"
         private const val MAX_HEALTH_BYTES = 64L * 1024
         private const val MAX_PROOF_BYTES = 16L * 1024
@@ -1545,3 +1638,6 @@ class VelvetBrainClient(
         internal var httpCustomizer: (OkHttpClient.Builder) -> OkHttpClient.Builder = { it }
     }
 }
+
+/** Returned when the Brain sheds a speculative prefetch (`204 No Content`). */
+class PrefetchSkippedException : IOException("Prefetch skipped")

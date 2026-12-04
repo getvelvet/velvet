@@ -376,6 +376,39 @@ class PlaybackNetworkGuardTest {
         assertEquals("trailer", get(trailer))
     }
 
+    @Test
+    fun sharedBaseClientReusesConnectionPoolAndPlaybackBufferStartsFast() {
+        val a = PlaybackHttp.sharedBaseClient
+        val b = PlaybackHttp.sharedBaseClient
+        val derived = a.newBuilder().connectTimeout(5, java.util.concurrent.TimeUnit.SECONDS).build()
+        assertTrue("PlaybackHttp.sharedBaseClient must be a singleton", a === b)
+        assertTrue("Derived chapter client must share OkHttp connectionPool", derived.connectionPool === a.connectionPool)
+        assertTrue("Derived chapter client must share OkHttp dispatcher", derived.dispatcher === a.dispatcher)
+        assertTrue(
+            "Initial start buffer should stay under 1s while rebuffer recovery remains conservative",
+            VelvetPlaybackController.BUFFER_FOR_PLAYBACK_MS in 250..1_000 &&
+                VelvetPlaybackController.BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS >= 2_500,
+        )
+        assertEquals(
+            "http://192.168.1.50:7420/api/v1/streams/lan/abc/movie.mkv",
+            StreamPayloads.playableUrl(
+                org.json.JSONObject()
+                    .put("direct_url", "https://cdn.example/movie.mkv")
+                    .put("lan_stream_url", "http://192.168.1.50:7420/api/v1/streams/lan/abc/movie.mkv"),
+            ),
+        )
+        assertEquals(
+            "https://cdn.example/movie.mkv",
+            StreamPayloads.playableUrl(
+                org.json.JSONObject().put("direct_url", "https://cdn.example/movie.mkv"),
+            ),
+        )
+        assertFalse(MkvChapterReader.isProbeEligibleUrl("https://cdn.example/movie.mp4?token=1"))
+        assertFalse(MkvChapterReader.isProbeEligibleUrl("https://cdn.example/master.m3u8"))
+        assertTrue(MkvChapterReader.isProbeEligibleUrl("https://cdn.example/movie.mkv?token=1"))
+        assertTrue(MkvChapterReader.isProbeEligibleUrl("https://cdn.example/download/abc123"))
+    }
+
     // ---- Media3 ---------------------------------------------------------------------------
 
     /** What VelvetPlaybackController builds: Media3 must surface refusals as playback errors. */

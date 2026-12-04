@@ -272,6 +272,15 @@ class ProtocolV2Test {
             parse("""{"cmd":"cancel_prepare_play"}"""),
         )
         assertEquals(
+            EngineCommand.PrefetchFocus("series:77", "series", 77L, 1, 6),
+            parse("""{"cmd":"prefetch_focus","media_id":"series:77","kind":"series","tmdb_id":77,"season":1,"episode":6}"""),
+        )
+        assertEquals(
+            EngineCommand.PrefetchFocus("movie:42", "movie", 42L, null, null),
+            parse("""{"cmd":"prefetch_focus","media_id":"movie:42","kind":"movie","tmdb_id":42}"""),
+        )
+        assertNull(parse("""{"cmd":"prefetch_focus","kind":"movie"}"""))
+        assertEquals(
             EngineCommand.PlayStream("http://x/v.mkv", "Film", "4K", "st-1", 42L, startFromBeginning = true, resumeConfirmed = false),
             parse("""{"cmd":"play_stream","url":"http://x/v.mkv","title":"Film","badge":"4K","stream_id":"st-1","resolve_id":42,"start_from_beginning":true}"""),
         )

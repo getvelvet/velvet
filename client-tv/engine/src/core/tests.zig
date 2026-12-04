@@ -210,6 +210,7 @@ test "D-pad spatial focus, trailer dwell, source picker, and command queue" {
     try std.testing.expect(!app.instant_trailer_enabled);
     for (0..40) |_| app.update(0.05);
     try std.testing.expect(!app.trailer_active);
+    try expectCmd(&app, "\"cmd\":\"prefetch_focus\"");
 
     // When opt-in instant trailers are enabled, dwelling 2.0s triggers play_trailer
     app.instant_trailer_enabled = true;
@@ -220,12 +221,13 @@ test "D-pad spatial focus, trailer dwell, source picker, and command queue" {
     defer alloc.free(trailer_cmd);
     try std.testing.expect(std.mem.indexOf(u8, trailer_cmd, "\"cmd\":\"play_trailer\"") != null);
 
-    // LongSelect opens the Detail sheet (stopping the dwell preview, starting the framed trailer);
-    // "Choose Source" then opens the Source Picker and queues stop_trailer + fetch_streams.
+    // LongSelect opens the Detail sheet (stopping the dwell preview, starting the framed trailer,
+    // and pre-warming the default Play stream resolve); "Choose Source" then opens the Source Picker.
     app.onDpad(.long_select);
     try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
     try expectCmd(&app, "\"cmd\":\"stop_trailer\"");
     try expectCmd(&app, "\"rect\":[750,150,1080,608]");
+    try expectCmd(&app, "\"cmd\":\"prepare_play\"");
     app.onDpad(.right);
     app.onDpad(.select);
     try std.testing.expect(app.source_picker.open);
@@ -604,6 +606,7 @@ test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watchin
     try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
     try std.testing.expectEqual(types.FocusZone.detail_actions, app.focus_zone);
     try expectCmd(&app, "{\"cmd\":\"play_trailer\",\"media_id\":\"movie:1\",\"muted\":true,\"rect\":[750,150,1080,608]}");
+    try expectCmd(&app, "{\"cmd\":\"prepare_play\",\"media_id\":\"movie:1\"}");
 
     var abuf: [6]types.DetailAction = undefined;
     const acts = app.detailActions(&abuf);
@@ -1003,6 +1006,7 @@ test "dropped feed / series replies never deadlock paging or the episode pane" {
     try std.testing.expect(app.feed_loading);
     for (0..@as(usize, @intFromFloat(state.REQUEST_TIMEOUT_SECS * 10.0)) + 2) |_| app.update(0.1);
     try std.testing.expect(!app.feed_loading);
+    try expectCmd(&app, "\"cmd\":\"prefetch_focus\"");
     // The next move retries the same page.
     app.onDpad(.up);
     app.onDpad(.down);
@@ -4956,6 +4960,7 @@ test "cross-PR: Detail Undo defers History refresh until close and local removal
     try std.testing.expect(app.history_needs_refresh_on_detail_close);
 
     app.onDpad(.back);
+    try expectCmd(&app, "{\"cmd\":\"cancel_prepare_play\"}");
     try expectCmd(&app, "{\"cmd\":\"load_feed\",\"feed\":\"history_movies\",\"page\":1,\"append\":false}");
 }
 
@@ -5196,6 +5201,7 @@ test "Continue Watching Up Next plays directly, survives detail Undo, and anchor
 
     app.onDpad(.long_select);
     try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
+    try expectCmd(&app, "{\"cmd\":\"prepare_play\",\"media_id\":\"series:7\",\"season\":1,\"episode\":4}");
     app.onDpad(.select);
     try expectCmd(&app, play);
     app.onDpad(.right);
@@ -6378,11 +6384,47 @@ test "House Lights: the slow tick arms on wall time and costs no full-rate frame
     for (0..20) |_| app.update(0.1);
     try std.testing.expect(!app.needsNextFrame());
     try std.testing.expect(app.wantsLowRateFrames());
-    // Playing again: no slow tick at all.
+    // Playing again: steady OSD auto-hide rides the 4 Hz slow tick (never 60 fps), then drops to 0 Hz once hidden.
     app.setPlaybackState(true, false, 1250.0, 3060.0, "Heat", "4K");
     for (0..10) |_| app.update(0.1);
     try std.testing.expect(!app.houseLightsLit());
+    try std.testing.expect(!app.needsNextFrame());
+    try std.testing.expect(app.wantsLowRateFrames());
+    for (0..40) |_| app.update(0.1);
+    try std.testing.expect(!app.needsNextFrame());
     try std.testing.expect(!app.wantsLowRateFrames());
+    try std.testing.expect(app.transparentPlayback());
+}
+
+test "steady playback OSD rides the 4 Hz slow tick, fades out at full rate, then goes silent" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 120.0, 3600.0, "Arrival", "4K");
+    // Settle the initial OSD fade-in.
+    for (0..10) |_| app.update(0.05);
+    try std.testing.expect(app.osd_alpha.isSettled());
+    try std.testing.expect(app.playback.osd_timer > 0.0);
+    // Steady OSD visible: low-rate 4 Hz tick, NOT 60 fps.
+    try std.testing.expect(!app.needsNextFrame());
+    try std.testing.expect(app.wantsLowRateFrames());
+
+    // Advance on 250 ms slow ticks until the 4 s auto-hide timer expires and begins fading out.
+    var ticks: usize = 0;
+    while (app.playback.osd_timer > 0.0 and ticks < 20) : (ticks += 1) {
+        app.update(0.25);
+    }
+    // 0.5 s elapsed during fade-in + 14 x 0.25 s = 4.0 s real wall time (not stretched by 100 ms clamp).
+    try std.testing.expect(ticks >= 13 and ticks <= 15);
+    try std.testing.expectEqual(@as(f32, 0.0), app.playback.osd_timer);
+    try std.testing.expectEqual(@as(f32, 0.0), app.osd_alpha.target);
+    // Fade-out animates at full 60 fps until settled.
+    try std.testing.expect(app.needsNextFrame());
+    for (0..20) |_| app.update(0.05);
+    try std.testing.expect(!app.needsNextFrame());
+    try std.testing.expect(!app.wantsLowRateFrames());
+    try std.testing.expect(app.transparentPlayback());
 }
 
 test "House Lights: never arms during skip, seek settle, rail, picker, or while playing" {
@@ -6777,4 +6819,30 @@ test "updateWithMotionCap prevents first-frame jump after 4 Hz idle while keepin
     // Wall clock advances the full 0.25 s, while motion stays on a single 1/60 s step (~24%, not ~81%).
     try std.testing.expectApproxEqAbs(@as(f32, 0.25), app.elapsed_secs, 0.0001);
     try std.testing.expect(app.grid_scroll_y.value > 5.0 and app.grid_scroll_y.value < 35.0);
+}
+
+test "focus-dwell emits prefetch_focus once after threshold and resets on fast D-pad flinging" {
+    const allocator = std.testing.allocator;
+    var app = try appWithTrending(allocator, 6);
+    defer app.deinit();
+    drainCmds(&app);
+
+    // Fast D-pad flinging (100 ms per card < 450 ms threshold) emits zero prefetch_focus commands.
+    for (0..4) |_| {
+        app.update(0.10);
+        app.onDpad(.right);
+    }
+    while (app.popCommand()) |cmd| {
+        defer allocator.free(cmd);
+        try std.testing.expect(std.mem.indexOf(u8, cmd, "\"cmd\":\"prefetch_focus\"") == null);
+    }
+    try std.testing.expect(!app.focus_prefetched);
+
+    // Resting on the card for 0.50 s emits exactly one prefetch_focus and then settles idle.
+    for (0..10) |_| app.update(0.05);
+    try std.testing.expect(app.focus_prefetched);
+    try std.testing.expect(!app.focus_dwelling);
+    try expectCmd(&app, "\"cmd\":\"prefetch_focus\"");
+    for (0..20) |_| app.update(0.05);
+    try std.testing.expect(app.popCommand() == null);
 }

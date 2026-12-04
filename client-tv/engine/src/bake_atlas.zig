@@ -20,7 +20,7 @@ const FONT_BLOBS = [text.FONT_COUNT][]const u8{
 
 const ATLAS_W = text.ATLAS_W;
 const ATLAS_H = text.ATLAS_H;
-const atlas_bitmap = @import("atlas_bitmap.zig");
+const eac_r11 = @import("eac_r11.zig");
 const KERN_N = text.KERN_N;
 const GLYPHS_PER_FACE = text.GLYPHS_PER_FACE;
 
@@ -28,10 +28,13 @@ const Baked = struct {
     faces: [text.BAKED_SPECS.len]text.BakedFace,
     kern: [text.FONT_COUNT][KERN_N * KERN_N]i16,
     bitmap: []u8,
+    eac: []u8,
     compressed: []u8,
     used_rows: usize,
     overflow_glyphs: usize,
     missing_glyphs: usize,
+    rmse: f64,
+    max_err: u8,
 };
 
 fn bake(allocator: std.mem.Allocator) !*Baked {
@@ -261,20 +264,31 @@ fn bake(allocator: std.mem.Allocator) !*Baked {
             g.v1 = @as(f32, @floatFromInt(@as(usize, r.y) + r.h)) / ah;
         }
     }
-    // Keep Latin accents near their base glyph so LZ4 sees their shared body.
-    std.mem.sort(usize, order, rects.items, struct {
-        fn lt(all: []const Rect, lhs: usize, rhs: usize) bool {
-            return all[lhs].group < all[rhs].group;
-        }
-    }.lt);
-    var encoder = atlas_bitmap.Encoder.init(allocator);
-    defer encoder.deinit();
-    for (order) |i| {
-        const r = rects.items[i];
-        if (r.parent != null) continue;
-        try encoder.append(r.x, r.y, @intCast(r.w), @intCast(r.h), r.pixels);
+    out.eac = try eac_r11.encodeImage(allocator, out.bitmap, ATLAS_W, atlas_height);
+    const decoded_r8 = try allocator.alloc(u8, out.bitmap.len);
+    defer allocator.free(decoded_r8);
+    try eac_r11.decodeImage(out.eac, decoded_r8, ATLAS_W, atlas_height);
+    const stats = eac_r11.measureQuality(out.bitmap, decoded_r8);
+    if (stats.zero_leaks != 0) {
+        std.debug.print("[bake-atlas] EAC R11 zero leaks: {d}\n", .{stats.zero_leaks});
+        return error.AtlasEacZeroLeak;
     }
-    out.compressed = try encoder.finish();
+    if (stats.rmse > 3.5) {
+        std.debug.print("[bake-atlas] EAC R11 quality exceeded: rmse={d:.3} max_err={d}\n", .{ stats.rmse, stats.max_err });
+        return error.AtlasEacQualityExceeded;
+    }
+    out.rmse = stats.rmse;
+    out.max_err = stats.max_err;
+    out.compressed = try eac_r11.compressStream(allocator, out.eac);
+    std.debug.print("[bake-atlas] EAC R11: {d}x{d} ({d} KiB EAC -> {d} KiB LZ4, rmse={d:.3}/255, max_err={d}, zero_leaks={d})\n", .{
+        ATLAS_W,
+        atlas_height,
+        out.eac.len / 1024,
+        out.compressed.len / 1024,
+        stats.rmse,
+        stats.max_err,
+        stats.zero_leaks,
+    });
     return out;
 }
 
@@ -303,10 +317,10 @@ pub fn main() !void {
     }, &baked.faces, &baked.kern);
     try blob.appendSlice(baked.compressed);
 
-    // Round-trip the blob (both bitmap and compressed metadata/kerning) through the runtime decoder before writing.
+    // Round-trip the blob (EAC blocks + compressed metadata/kerning) through the runtime decoder before writing.
     const parsed = try text.parseAtlasBlob(blob.items);
-    const check = try text.inflateAtlasBitmap(arena, parsed);
-    if (!std.mem.eql(u8, check, baked.bitmap)) return error.AtlasRoundTripMismatch;
+    const check_eac = try text.inflateAtlasEac(arena, parsed);
+    if (!std.mem.eql(u8, check_eac, baked.eac)) return error.AtlasRoundTripMismatch;
     var check_faces: [text.BAKED_SPECS.len]text.BakedFace = undefined;
     var check_kern: [text.FONT_COUNT][KERN_N * KERN_N]i16 = undefined;
     try text.decodeAtlasMetadata(arena, parsed, &check_faces, &check_kern);

@@ -5,11 +5,13 @@ package dev.bread.velvet
 import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.content.Context
+import android.media.MediaCodecList
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.os.Trace
 import android.util.Log
 import android.view.Gravity
 import android.view.SurfaceView
@@ -20,6 +22,7 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
@@ -34,16 +37,25 @@ import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.drm.DrmSessionManagerProvider
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.LoadEventInfo
 import androidx.media3.exoplayer.source.MediaLoadData
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.exoplayer.source.SampleStream
 import androidx.media3.exoplayer.text.TextOutput
 import androidx.media3.exoplayer.text.TextRenderer
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import java.io.IOException
 import java.util.Locale
@@ -159,6 +171,16 @@ class VelvetPlaybackController(
 
         /** The feature's displayed aspect (pixel aspect applied) is known or changed. */
         fun onVideoAspect(aspect: Float) = Unit
+
+        /** The current feature rendered its first video frame (once per item). */
+        fun onFirstFrameRendered(prepareToReadyMs: Long, prepareToFirstFrameMs: Long) = Unit
+
+        /** Overload carrying per-stage startup breakdown telemetry for `VelvetPerf`. */
+        fun onFirstFrameRendered(
+            prepareToReadyMs: Long,
+            prepareToFirstFrameMs: Long,
+            @Suppress("UNUSED_PARAMETER") stageSummary: String,
+        ) = onFirstFrameRendered(prepareToReadyMs, prepareToFirstFrameMs)
     }
 
     var mode = Mode.IDLE
@@ -255,6 +277,13 @@ class VelvetPlaybackController(
 
     /** The current feature has reached READY once, so it counts as playing cleanly. */
     private var mediaReady = false
+    private var mediaReadyAtMs = 0L
+    private var firstFrameNotifiedForItem = false
+    private var firstLoadStartAtMs = 0L
+    private var tracksReadyAtMs = 0L
+    private var videoCodecInitAtMs = 0L
+    private var audioCodecInitAtMs = 0L
+    private var trackOverrideWrites = 0
 
     /** Where a boxed trailer sits; null while the video is fullscreen. */
     private var stageBox: PixelBox? = null
@@ -268,9 +297,34 @@ class VelvetPlaybackController(
 
     // Every request the player sends (the stream, HLS playlists and segments, each redirect
     // hop) goes through PlaybackHttp, which checks the destination and every address its name
-    // resolves to. Only the brain's exact origin may be local.
-    private val streamingHttp = OkHttpDataSource.Factory(PlaybackHttp.callFactory(brainUrl, manualBrain = manualBrain, manualResolver = manualResolver))
-        .setUserAgent(Util.getUserAgent(context, "Velvet"))
+    // resolves to. Only the brain's exact origin may be local. Lazy so onCreate() never triggers
+    // OkHttp/Conscrypt or PackageManager IPC on the cold-boot critical path.
+    private val streamingHttp: OkHttpDataSource.Factory by lazy {
+        OkHttpDataSource.Factory(PlaybackHttp.callFactory(brainUrl, manualBrain = manualBrain, manualResolver = manualResolver))
+            .setUserAgent(Util.getUserAgent(context, "Velvet"))
+    }
+    private val mkvIgnition: MkvIgnitionController by lazy { MkvIgnitionController(context.cacheDir) }
+    private var ignitionLoadControl: IgnitionLoadControl? = null
+
+    /** Reveals the video SurfaceView ahead of `/streams/play` so SurfaceFlinger finishes creation during Brain RTT. */
+    fun preShowVideoSurface() {
+        if (videoSurface.visibility != View.VISIBLE) {
+            videoSurface.visibility = View.VISIBLE
+        }
+    }
+
+    /** Starts loading a disk MKV capsule off the main thread in parallel with `/api/v1/streams/play`. */
+    fun prefetchCapsuleAsync(infoHash: String?, fileIdx: Int?) {
+        mkvIgnition.prefetchCapsuleAsync(MkvIgnitionController.buildCapsuleKey(infoHash, fileIdx))
+    }
+
+    /** Peeks cached capsule hints (`skip_head_bytes`, `resume_byte_offset`) for `/api/v1/streams/play`. */
+    internal fun peekPlayHints(
+        infoHash: String?,
+        fileIdx: Int?,
+        startPositionSecs: Double,
+    ): MkvIgnitionController.PlayIgnitionHints =
+        mkvIgnition.peekPlayHints(MkvIgnitionController.buildCapsuleKey(infoHash, fileIdx), startPositionSecs)
 
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -316,20 +370,35 @@ class VelvetPlaybackController(
         override fun onTracksChanged(tracks: Tracks) {
             if (mode != Mode.MEDIA || isHoldingMediaForFallback || !isExpectedItem()) return
             tracksLoaded = tracks.groups.isNotEmpty()
-            if (tracksLoaded) {
-                if (!manualAudioOverride) {
-                    applyDefaultAudioSelection(tracks)
-                } else if (reapplyManualAudioAfterMerge) {
-                    reapplyManualAudioSelection(tracks)
-                }
+            if (tracksLoaded && tracksReadyAtMs == 0L) {
+                tracksReadyAtMs = SystemClock.elapsedRealtime()
             }
-            val pendingId = pendingSelectSubtitleId
-            if (pendingId != null) {
-                if (applyTrackSelectionById(tracks, pendingId)) {
-                    pendingSelectSubtitleId = null
+            val p = player
+            if (p != null) {
+                // Batch default audio + subtitle selection into at most one trackSelectionParameters
+                // write so initial prepare never triggers back-to-back TrackSelector re-selections.
+                val paramsBuilder = p.trackSelectionParameters.buildUpon()
+                var paramsDirty = false
+                if (tracksLoaded) {
+                    if (!manualAudioOverride) {
+                        paramsDirty = applyDefaultAudioSelection(tracks, paramsBuilder) || paramsDirty
+                    } else if (reapplyManualAudioAfterMerge) {
+                        paramsDirty = reapplyManualAudioSelection(tracks, paramsBuilder) || paramsDirty
+                    }
                 }
-            } else if (!manualSubtitleOverride && tracksLoaded) {
-                applyDefaultSubtitleSelection(tracks)
+                val pendingId = pendingSelectSubtitleId
+                if (pendingId != null) {
+                    if (applyTrackSelectionById(tracks, pendingId, paramsBuilder)) {
+                        pendingSelectSubtitleId = null
+                        paramsDirty = true
+                    }
+                } else if (!manualSubtitleOverride && tracksLoaded) {
+                    paramsDirty = applyDefaultSubtitleSelection(tracks, paramsBuilder) || paramsDirty
+                }
+                if (paramsDirty) {
+                    trackOverrideWrites++
+                    p.trackSelectionParameters = paramsBuilder.build()
+                }
             }
             val catalog = buildTrackCatalog(tracks)
             catalog.subtitleTracks.firstOrNull { it.selected }?.let { active ->
@@ -375,6 +444,41 @@ class VelvetPlaybackController(
 
     /** Decoder-side facts the player listener does not carry. Features only. */
     private val analyticsListener = object : AnalyticsListener {
+        override fun onLoadStarted(
+            eventTime: AnalyticsListener.EventTime,
+            loadEventInfo: LoadEventInfo,
+            mediaLoadData: MediaLoadData,
+        ) {
+            if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
+            if (firstLoadStartAtMs == 0L &&
+                (mediaLoadData.dataType == C.DATA_TYPE_MEDIA || mediaLoadData.trackType == C.TRACK_TYPE_UNKNOWN)
+            ) {
+                firstLoadStartAtMs = SystemClock.elapsedRealtime()
+            }
+        }
+
+        override fun onVideoDecoderInitialized(
+            eventTime: AnalyticsListener.EventTime,
+            decoderName: String,
+            initializedTimestampMs: Long,
+            initializationDurationMs: Long,
+        ) {
+            if (mode == Mode.MEDIA && !isHoldingMediaForFallback && videoCodecInitAtMs == 0L) {
+                videoCodecInitAtMs = SystemClock.elapsedRealtime()
+            }
+        }
+
+        override fun onAudioDecoderInitialized(
+            eventTime: AnalyticsListener.EventTime,
+            decoderName: String,
+            initializedTimestampMs: Long,
+            initializationDurationMs: Long,
+        ) {
+            if (mode == Mode.MEDIA && !isHoldingMediaForFallback && audioCodecInitAtMs == 0L) {
+                audioCodecInitAtMs = SystemClock.elapsedRealtime()
+            }
+        }
+
         override fun onRenderedFirstFrame(eventTime: AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
             onFirstFrame(frameMediaId(eventTime), renderTimeMs)
         }
@@ -481,7 +585,16 @@ class VelvetPlaybackController(
         fallbackBadge = ""
         mediaReady = false
         telemetry.startItem()
-        prepare(url, mimeType = null, (startPositionSecs * 1000).toLong(), muted = false)
+        val inferredMime = MkvIgnitionController.inferContainerMimeType(url, next.releaseFilename)
+        val requestedStartMs = (startPositionSecs * 1000).toLong().coerceAtLeast(0L)
+        val effectiveStartMs = mkvIgnition.armSession(
+            url = url,
+            capsuleKey = MkvIgnitionController.buildCapsuleKey(next.infoHash, next.fileIdx),
+            isMkv = inferredMime == MimeTypes.VIDEO_MATROSKA,
+            startPositionMs = requestedStartMs,
+            enableFastStart = true,
+        )
+        prepare(url, mimeType = inferredMime, effectiveStartMs, muted = false)
         listener.onPlaybackChanged()
         return true
     }
@@ -528,7 +641,13 @@ class VelvetPlaybackController(
         bypassVolumeLevelingForCurrentItem = false
         syncAudioPipelineState()
         if (videoSurface.visibility != View.VISIBLE) videoSurface.visibility = View.VISIBLE
-        resetItemTracking(url, mimeType = null, isTrailer = false)
+        val inferredMime = MkvIgnitionController.inferContainerMimeType(url, next.releaseFilename)
+        mkvIgnition.armSession(
+            url = url,
+            capsuleKey = MkvIgnitionController.buildCapsuleKey(next.infoHash, next.fileIdx),
+            isMkv = inferredMime == MimeTypes.VIDEO_MATROSKA,
+        )
+        resetItemTracking(url, mimeType = inferredMime, isTrailer = false)
         val nextId = nextMediaId()
         expectedMediaId = nextId
         try {
@@ -536,8 +655,15 @@ class VelvetPlaybackController(
             p.trackSelectionParameters = applyPreferenceParams(
                 p.trackSelectionParameters.buildUpon().clearOverrides(),
             ).build()
+            p.setSeekParameters(if (startMs > 0L) SeekParameters.PREVIOUS_SYNC else SeekParameters.EXACT)
             p.volume = 1f
-            p.addMediaItem(MediaItem.Builder().setMediaId(nextId).setUri(url).build())
+            p.addMediaItem(
+                MediaItem.Builder()
+                    .setMediaId(nextId)
+                    .setUri(url)
+                    .apply { if (inferredMime != null) setMimeType(inferredMime) }
+                    .build(),
+            )
             val index = SeamlessBinge.indexOfMediaId(mediaIds(p), nextId)
             check(index >= 0) { "adopted item missing from the playlist" }
             p.seekTo(index, startMs)
@@ -548,7 +674,7 @@ class VelvetPlaybackController(
         } catch (e: RuntimeException) {
             // Never the exception text: Media3 messages can echo the URI.
             Log.w(TAG, "Seamless adoption failed (${e.javaClass.simpleName}); restarting the player")
-            prepare(url, mimeType = null, startMs, muted = false)
+            prepare(url, mimeType = inferredMime, startMs, muted = false)
         }
         listener.onPlaybackChanged()
         return true
@@ -590,6 +716,7 @@ class VelvetPlaybackController(
         val allowed = allowedUrl(url) ?: return false
         mode = Mode.TRAILER
         trailerTitle = title
+        mkvIgnition.clearSession()
         stage(rect)
         prepare(allowed, mimeType, startPositionMs = 0, muted = muted)
         listener.onPlaybackChanged()
@@ -656,9 +783,10 @@ class VelvetPlaybackController(
         if (mode == Mode.MEDIA && !isHoldingMediaForFallback) p.playWhenReady = !p.playWhenReady
     }
 
-    fun seekTo(positionSecs: Double) {
+    fun seekTo(positionSecs: Double, exact: Boolean = true) {
         val p = player ?: return
         if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
+        p.setSeekParameters(if (exact) SeekParameters.EXACT else SeekParameters.PREVIOUS_SYNC)
         var target = (positionSecs * 1000).toLong().coerceAtLeast(0)
         if (p.duration != C.TIME_UNSET) target = target.coerceAtMost(p.duration)
         p.seekTo(target)
@@ -667,7 +795,7 @@ class VelvetPlaybackController(
 
     fun seekBy(deltaSecs: Double) {
         val p = player ?: return
-        seekTo(p.currentPosition / 1000.0 + deltaSecs)
+        seekTo(p.currentPosition / 1000.0 + deltaSecs, exact = false)
     }
 
     /** Current track catalog snapshot for the Zig Projectionist Rail and Web Remote. */
@@ -955,34 +1083,41 @@ class VelvetPlaybackController(
     }
 
     private fun prepare(url: String, mimeType: String?, startPositionMs: Long, muted: Boolean) {
-        bypassVolumeLevelingForCurrentItem = false
-        syncAudioPipelineState()
-        if (videoSurface.visibility != View.VISIBLE) {
-            videoSurface.visibility = View.VISIBLE
+        Trace.beginSection("Velvet.playPrepare")
+        try {
+            bypassVolumeLevelingForCurrentItem = false
+            syncAudioPipelineState()
+            if (videoSurface.visibility != View.VISIBLE) {
+                videoSurface.visibility = View.VISIBLE
+            }
+            val p = player ?: buildPlayer().also { player = it }
+            val isTrailer = mode == Mode.TRAILER
+            resetItemTracking(url, mimeType, isTrailer)
+            val itemId = nextMediaId()
+            expectedMediaId = itemId
+            p.stop()
+            p.clearMediaItems()
+            // Track picks belong to the previous item; apply current audio & subtitle defaults.
+            p.trackSelectionParameters = applyPreferenceParams(
+                p.trackSelectionParameters.buildUpon().clearOverrides(),
+                isTrailer = isTrailer,
+            ).build()
+            // A silent preview must not take audio focus from whatever else is playing.
+            p.setAudioAttributes(movieAudio, /* handleAudioFocus = */ !muted)
+            p.setSeekParameters(if (!isTrailer && startPositionMs > 0L) SeekParameters.PREVIOUS_SYNC else SeekParameters.EXACT)
+            p.volume = if (muted) 0f else 1f
+            val item = MediaItem.Builder()
+                .setMediaId(itemId)
+                .setUri(url)
+                .apply { if (mimeType != null) setMimeType(mimeType) }
+                .build()
+            p.setMediaItem(item, startPositionMs)
+            ignitionLoadControl?.resetForNewItem()
+            p.prepare()
+            p.playWhenReady = true
+        } finally {
+            Trace.endSection()
         }
-        val p = player ?: buildPlayer().also { player = it }
-        val isTrailer = mode == Mode.TRAILER
-        resetItemTracking(url, mimeType, isTrailer)
-        val itemId = nextMediaId()
-        expectedMediaId = itemId
-        p.stop()
-        p.clearMediaItems()
-        // Track picks belong to the previous item; apply current audio & subtitle defaults.
-        p.trackSelectionParameters = applyPreferenceParams(
-            p.trackSelectionParameters.buildUpon().clearOverrides(),
-            isTrailer = isTrailer,
-        ).build()
-        // A silent preview must not take audio focus from whatever else is playing.
-        p.setAudioAttributes(movieAudio, /* handleAudioFocus = */ !muted)
-        p.volume = if (muted) 0f else 1f
-        val item = MediaItem.Builder()
-            .setMediaId(itemId)
-            .setUri(url)
-            .apply { if (mimeType != null) setMimeType(mimeType) }
-            .build()
-        p.setMediaItem(item, startPositionMs)
-        p.prepare()
-        p.playWhenReady = true
     }
 
     /**
@@ -1012,12 +1147,41 @@ class VelvetPlaybackController(
         videoVisible = true
         // An adopted successor can go READY -> READY with no state callback (Sol B5).
         if (player?.playbackState == Player.STATE_READY) markMediaReadyIfCurrent()
+        if (mode == Mode.MEDIA && !firstFrameNotifiedForItem) {
+            firstFrameNotifiedForItem = true
+            ignitionLoadControl?.onFirstFrameRendered()
+            mkvIgnition.onFirstFrameRendered()
+            val nowMs = SystemClock.elapsedRealtime()
+            val prepareToFrameMs = (nowMs - itemStartedAtMs).coerceAtLeast(0L)
+            val prepareToReadyMs = if (mediaReadyAtMs >= itemStartedAtMs) {
+                (mediaReadyAtMs - itemStartedAtMs).coerceAtLeast(0L)
+            } else {
+                prepareToFrameMs
+            }
+            fun stageMs(at: Long): Long = if (at >= itemStartedAtMs) (at - itemStartedAtMs).coerceAtLeast(0L) else -1L
+            val src = if (currentMediaUrl?.contains("/api/v1/streams/lan/") == true) "lan" else "cdn"
+            val stageSummary = "src=$src " +
+                "load=${stageMs(firstLoadStartAtMs)}ms " +
+                "tracks=${stageMs(tracksReadyAtMs)}ms " +
+                "vdec=${stageMs(videoCodecInitAtMs)}ms " +
+                "adec=${stageMs(audioCodecInitAtMs)}ms " +
+                "overrides=$trackOverrideWrites " +
+                mkvIgnition.currentSummary()
+            listener.onFirstFrameRendered(prepareToReadyMs, prepareToFrameMs, stageSummary)
+        }
         listener.onPlaybackChanged()
     }
 
     /** Per-item track, subtitle and frame state, shared by [prepare] and [adoptNext]. */
     private fun resetItemTracking(url: String, mimeType: String?, isTrailer: Boolean) {
         itemStartedAtMs = SystemClock.elapsedRealtime()
+        mediaReadyAtMs = 0L
+        firstFrameNotifiedForItem = false
+        firstLoadStartAtMs = 0L
+        tracksReadyAtMs = 0L
+        videoCodecInitAtMs = 0L
+        audioCodecInitAtMs = 0L
+        trackOverrideWrites = 0
         videoVisible = false
         mediaFrameRate = 0f
         tracksLoaded = false
@@ -1053,6 +1217,7 @@ class VelvetPlaybackController(
     private fun markMediaReadyIfCurrent() {
         if (mode != Mode.MEDIA || mediaReady || !isExpectedItem()) return
         mediaReady = true
+        mediaReadyAtMs = SystemClock.elapsedRealtime()
         telemetry.onPlayingCleanly()
         logMediaState("playback_started")
     }
@@ -1149,10 +1314,13 @@ class VelvetPlaybackController(
         return builder
     }
 
-    private fun applyDefaultAudioSelection(tracks: Tracks) {
-        val p = player ?: return
+    private fun applyDefaultAudioSelection(
+        tracks: Tracks,
+        batchBuilder: androidx.media3.common.TrackSelectionParameters.Builder? = null,
+    ): Boolean {
+        val p = player ?: return false
         val supported = supportedTracksWithGroupIndex(tracks, C.TRACK_TYPE_AUDIO)
-        if (supported.isEmpty()) return
+        if (supported.isEmpty()) return false
         val inputs = supported.mapIndexed { idx, (gIdx, group, tIdx) ->
             toAudioInput(gIdx, group, tIdx, idx + 1)
         }
@@ -1188,23 +1356,33 @@ class VelvetPlaybackController(
                 preferContainerDefaultOnNoMatch = audioLang == AudioLanguagePref.ORIGINAL,
                 fallbackLangs = fallbackLangs,
             )
-        } ?: return
+        } ?: return false
         val (_, group, tIdx) = supported[chosenIdx]
         if (!group.isTrackSelected(tIdx)) {
+            val override = TrackSelectionOverride(group.mediaTrackGroup, tIdx)
+            if (batchBuilder != null) {
+                batchBuilder.setOverrideForType(override)
+                return true
+            }
             p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
+                .setOverrideForType(override)
                 .build()
+            return true
         }
+        return false
     }
 
-    private fun reapplyManualAudioSelection(tracks: Tracks) {
-        val p = player ?: return
+    private fun reapplyManualAudioSelection(
+        tracks: Tracks,
+        batchBuilder: androidx.media3.common.TrackSelectionParameters.Builder? = null,
+    ): Boolean {
+        val p = player ?: return false
         val sig = manualAudioSignature ?: run {
             reapplyManualAudioAfterMerge = false
-            return
+            return false
         }
         val supported = supportedTracksWithGroupIndex(tracks, C.TRACK_TYPE_AUDIO)
-        if (supported.isEmpty()) return
+        if (supported.isEmpty()) return false
         reapplyManualAudioAfterMerge = false
         val match = supported.firstOrNull { (_, group, tIdx) ->
             val fmt = group.getTrackFormat(tIdx)
@@ -1220,13 +1398,19 @@ class VelvetPlaybackController(
                 fmt.sampleMimeType == sig.sampleMimeType &&
                 fmt.channelCount == sig.channelCount &&
                 fmt.label == sig.label
-        } ?: supported.getOrNull(sig.ordinal) ?: return
+        } ?: supported.getOrNull(sig.ordinal) ?: return false
         val (_, group, tIdx) = match
         // Always write the explicit override: attachExternalSubtitles cleared the prior group
         // override, so skipping when Media3 happened to auto-pick this track would leave it unlocked.
+        val override = TrackSelectionOverride(group.mediaTrackGroup, tIdx)
+        if (batchBuilder != null) {
+            batchBuilder.setOverrideForType(override)
+            return true
+        }
         p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
-            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
+            .setOverrideForType(override)
             .build()
+        return true
     }
 
     private fun resolveFailedExternalSubtitleId(
@@ -1252,19 +1436,29 @@ class VelvetPlaybackController(
         return null
     }
 
-    private fun applyDefaultSubtitleSelection(tracks: Tracks) {
-        val p = player ?: return
+    private fun applyDefaultSubtitleSelection(
+        tracks: Tracks,
+        batchBuilder: androidx.media3.common.TrackSelectionParameters.Builder? = null,
+    ): Boolean {
+        val p = player ?: return false
         if (subtitleDefaultMode == SubtitleDefaultMode.OFF) {
             activeExternalSubtitleId = null
             externalLoadErrorMessage = ""
             if (C.TRACK_TYPE_TEXT !in p.trackSelectionParameters.disabledTrackTypes) {
                 resetSubtitlesForTrackSwitch()
+                if (batchBuilder != null) {
+                    batchBuilder
+                        .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    return true
+                }
                 p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
                     .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                     .build()
+                return true
             }
-            return
+            return false
         }
 
         val supported = supportedTracksWithGroupIndex(tracks, C.TRACK_TYPE_TEXT)
@@ -1320,7 +1514,6 @@ class VelvetPlaybackController(
             SubtitleDefaultMode.OFF -> null
         }
 
-        val params = p.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_TEXT)
         if (chosenIdx == null) {
             activeExternalSubtitleId = null
             externalLoadErrorMessage = ""
@@ -1328,9 +1521,13 @@ class VelvetPlaybackController(
             // keep text off if external subtitles haven't arrived yet (avoiding unrequested foreign subs).
             if (C.TRACK_TYPE_TEXT !in p.trackSelectionParameters.disabledTrackTypes) {
                 resetSubtitlesForTrackSwitch()
-                p.trackSelectionParameters = params.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true).build()
+                val params = (batchBuilder ?: p.trackSelectionParameters.buildUpon())
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                if (batchBuilder == null) p.trackSelectionParameters = params.build()
+                return true
             }
-            return
+            return false
         }
 
         val (_, group, tIdx) = supported[chosenIdx]
@@ -1344,14 +1541,21 @@ class VelvetPlaybackController(
         if (textDisabled || !group.isTrackSelected(tIdx)) {
             resetSubtitlesForTrackSwitch()
             subtitles.setTrackIsSsa(TrackCatalog.subtitleFormat(fmt.sampleMimeType, fmt.codecs).first == "ASS")
-            p.trackSelectionParameters = params
+            val params = (batchBuilder ?: p.trackSelectionParameters.buildUpon())
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
                 .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
                 .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
-                .build()
+            if (batchBuilder == null) p.trackSelectionParameters = params.build()
+            return true
         }
+        return false
     }
 
-    private fun applyTrackSelectionById(tracks: Tracks, id: String): Boolean {
+    private fun applyTrackSelectionById(
+        tracks: Tracks,
+        id: String,
+        batchBuilder: androidx.media3.common.TrackSelectionParameters.Builder? = null,
+    ): Boolean {
         val p = player ?: return false
         val target: Pair<Tracks.Group, Int>? = if (id.startsWith("ext:")) {
             tracks.groups
@@ -1380,11 +1584,11 @@ class VelvetPlaybackController(
         resetSubtitlesForTrackSwitch()
         val fmt = group.getTrackFormat(tIdx)
         subtitles.setTrackIsSsa(TrackCatalog.subtitleFormat(fmt.sampleMimeType, fmt.codecs).first == "ASS")
-        p.trackSelectionParameters = p.trackSelectionParameters.buildUpon()
+        val params = (batchBuilder ?: p.trackSelectionParameters.buildUpon())
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, tIdx))
-            .build()
+        if (batchBuilder == null) p.trackSelectionParameters = params.build()
         return true
     }
 
@@ -1693,6 +1897,16 @@ class VelvetPlaybackController(
         if (box != null) subtitles.setCues(emptyList())
     }
 
+    /**
+     * Builds an idle Media3 [ExoPlayer] once during post-boot idle so the viewer's first Play
+     * skips ~190 ms of synchronous track-selector/renderer-factory/builder setup on the UI thread.
+     * No codecs, media buffers, or audio focus are acquired until [prepare] runs.
+     */
+    fun prewarmPlayer() {
+        if (player != null || mode != Mode.IDLE) return
+        player = buildPlayer()
+    }
+
     private fun buildPlayer(): ExoPlayer {
         val selector = CompanionTrackSelector(context) { extId -> extId in brainMergedExternalIds }
         selector.setCompanionEnabled(forcedOverlayEnabled)
@@ -1703,11 +1917,19 @@ class VelvetPlaybackController(
 
         // TV boxes have little RAM (and AFTDCT31 is 32-bit / 1.7 GB): cap buffer at 40 MiB there.
         val maxBufferBytes = resolveMaxBufferBytes()
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 50_000, 1_500, 3_000)
+        val baseLoadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(
+                MIN_BUFFER_MS,
+                MAX_BUFFER_MS,
+                BUFFER_FOR_PLAYBACK_MS,
+                BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+            )
             .setTargetBufferBytes(maxBufferBytes)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
+        val loadControl = IgnitionLoadControl(baseLoadControl).also {
+            ignitionLoadControl = it
+        }
 
         val subtitleParserFactory = VelvetSubtitleParserFactory()
         val renderers = object : DefaultRenderersFactory(context) {
@@ -1744,14 +1966,58 @@ class VelvetPlaybackController(
                 }
             }
         }.setEnableDecoderFallback(true)
+            // Media3 enables async MediaCodec buffer queueing automatically only on API 31+;
+            // Fire OS 7 (API 28) benefits from decoupling OMX buffer queueing off the playback thread.
+            .forceEnableMediaCodecAsynchronousQueueing()
+        val mkvDataSourceFactory = mkvIgnition.wrapFactory(streamingHttp)
+        val fallbackExtractors = DefaultExtractorsFactory()
+            .setSubtitleParserFactory(subtitleParserFactory)
+        val velvetExtractors = ExtractorsFactory {
+            if (mkvIgnition.shouldUseFastStart() && !hasMergedSubtitles) {
+                arrayOf<Extractor>(
+                    FastStartMatroskaExtractor(subtitleParserFactory) { durUs, firstClusterOff ->
+                        mkvIgnition.createDeferredSeekMap(durUs, firstClusterOff)
+                    },
+                )
+            } else {
+                fallbackExtractors.createExtractors()
+            }
+        }
+        val defaultMediaSourceFactory = DefaultMediaSourceFactory(mkvDataSourceFactory, velvetExtractors)
+            .setSubtitleParserFactory(subtitleParserFactory)
+        val progressiveMkvFactory = ProgressiveMediaSource.Factory(mkvDataSourceFactory, velvetExtractors)
+            .setContinueLoadingCheckIntervalBytes(MKV_CONTINUE_LOADING_CHECK_BYTES)
+        val mediaSourceFactory = object : MediaSource.Factory {
+            override fun setDrmSessionManagerProvider(drmSessionManagerProvider: DrmSessionManagerProvider): MediaSource.Factory {
+                defaultMediaSourceFactory.setDrmSessionManagerProvider(drmSessionManagerProvider)
+                progressiveMkvFactory.setDrmSessionManagerProvider(drmSessionManagerProvider)
+                return this
+            }
+
+            override fun setLoadErrorHandlingPolicy(loadErrorHandlingPolicy: LoadErrorHandlingPolicy): MediaSource.Factory {
+                defaultMediaSourceFactory.setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
+                progressiveMkvFactory.setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
+                return this
+            }
+
+            override fun getSupportedTypes(): IntArray = defaultMediaSourceFactory.supportedTypes
+
+            override fun createMediaSource(mediaItem: MediaItem): MediaSource {
+                val local = mediaItem.localConfiguration
+                val isFastProgressiveMkv = local != null &&
+                    local.mimeType == MimeTypes.VIDEO_MATROSKA &&
+                    local.subtitleConfigurations.isEmpty()
+                return if (isFastProgressiveMkv) {
+                    progressiveMkvFactory.createMediaSource(mediaItem)
+                } else {
+                    defaultMediaSourceFactory.createMediaSource(mediaItem)
+                }
+            }
+        }
         return ExoPlayer.Builder(context, renderers)
             .setTrackSelector(selector)
             .setLoadControl(loadControl)
-            .setMediaSourceFactory(
-                DefaultMediaSourceFactory(context)
-                    .setDataSourceFactory(streamingHttp)
-                    .setSubtitleParserFactory(subtitleParserFactory),
-            )
+            .setMediaSourceFactory(mediaSourceFactory)
             .setHandleAudioBecomingNoisy(true)
             .build()
             .also {
@@ -1811,6 +2077,7 @@ class VelvetPlaybackController(
         telemetry.endItem()
         mediaReady = false
         isHoldingMediaForFallback = true
+        mkvIgnition.clearSession()
         resetStreamState()
         player?.run {
             stop()
@@ -1837,6 +2104,7 @@ class VelvetPlaybackController(
         isHoldingMediaForFallback = false
         fallbackTitle = ""
         fallbackBadge = ""
+        mkvIgnition.clearSession()
         resetStreamState()
         player?.run {
             stop()
@@ -1909,9 +2177,59 @@ class VelvetPlaybackController(
             .build()
 
         const val TAG = "VelvetPlayback"
+        const val MIN_BUFFER_MS = 15_000
+        const val MAX_BUFFER_MS = 50_000
+        /**
+         * Initial playback start threshold (ms). Trimmed from 1,500 ms -> 600 ms -> 350 ms after
+         * real AFTDCT31 Fire TV profiling showed warm-capsule starts spending 827 ms post-vdec
+         * waiting to accumulate 600 ms of 4K DV bitstream, while steady-state rebuffer recovery
+         * stays conservative at [BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS].
+         */
+        const val BUFFER_FOR_PLAYBACK_MS = 350
+        const val BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 3_000
+        private const val MKV_CONTINUE_LOADING_CHECK_BYTES = 128 * 1024
         const val MAX_BUFFER_BYTES = 64 * 1024 * 1024
         const val LOW_RAM_MAX_BUFFER_BYTES = 40 * 1024 * 1024
         private const val LOW_RAM_TOTAL_BYTES = 2_200L * 1024 * 1024
+        private val codecWarmStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /**
+         * Pre-warms Media3's decoder info cache, Android's full MediaCodecList, and OkHttp's TLS
+         * trust store on a low-priority background thread after cold boot so the first trailer or
+         * feature playback does not stall ~700 ms scanning OMX capabilities and CA certs.
+         */
+        fun warmCodecCacheAsync() {
+            if (!codecWarmStarted.compareAndSet(false, true)) return
+            // Run TLS store warmup and MediaCodecList/MediaCodecUtil warmup in parallel so a slow
+            // CA-store init never delays codec-cache readiness before the first feature play.
+            Thread({
+                PlaybackHttp.warmTls()
+            }, "velvet-tls-warm").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY - 1
+                start()
+            }
+            Thread({
+                runCatching { MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos }
+                for (mime in arrayOf(
+                    MimeTypes.VIDEO_H264,
+                    MimeTypes.VIDEO_H265,
+                    MimeTypes.VIDEO_DOLBY_VISION,
+                    MimeTypes.VIDEO_VP9,
+                    MimeTypes.AUDIO_AAC,
+                    MimeTypes.AUDIO_AC3,
+                    MimeTypes.AUDIO_E_AC3,
+                    MimeTypes.AUDIO_TRUEHD,
+                    MimeTypes.AUDIO_DTS,
+                )) {
+                    runCatching { MediaCodecUtil.warmDecoderInfoCache(mime, false, false) }
+                }
+            }, "velvet-media-warm").apply {
+                isDaemon = true
+                priority = Thread.NORM_PRIORITY - 1
+                start()
+            }
+        }
 
         fun selectMaxBufferBytes(
             model: String,

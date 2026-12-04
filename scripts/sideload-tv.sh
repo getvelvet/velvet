@@ -43,6 +43,8 @@ fi
 for serial in "${TARGETS[@]}"; do
   echo "==> Installing Velvet onto $serial ..."
   adb -s "$serial" install -r -d "$APK"
+  echo "==> AOT-compiling Velvet (speed profile) on $serial ..."
+  adb -s "$serial" shell cmd package compile -m speed -f dev.bread.velvet || true
   if [ -n "$BRAIN_URL" ]; then
     echo "==> Provisioning Velvet on $serial with brain_url=$BRAIN_URL ..."
     # -f 0x20 (FLAG_INCLUDE_STOPPED_PACKAGES) reaches a freshly installed, never-launched app.

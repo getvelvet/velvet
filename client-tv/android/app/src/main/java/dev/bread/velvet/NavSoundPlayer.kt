@@ -10,6 +10,8 @@ import java.util.EnumMap
 
 /** Playback sink for UI tile-navigation sounds. Tests replace it to verify playback cues. */
 interface NavSoundSink {
+    fun preload(sound: NavSound) = Unit
+
     fun play(sound: NavSound)
 
     fun release()
@@ -21,12 +23,17 @@ interface NavSoundSink {
  * Uses [AudioAttributes.USAGE_MEDIA] with [AudioAttributes.CONTENT_TYPE_SONIFICATION] so cues
  * scale naturally with the TV / soundbar volume and are never silently dropped by Fire OS
  * system-click settings, without ever requesting or ducking audio focus.
+ *
+ * Sounds are loaded lazily (one active cue via [preload], or on demand in [play]) so cold boot
+ * never spawns 6 sequential OMX audio decoders across `nativeInit` and first Home paint.
  */
 class SoundPoolNavSoundPlayer(
     context: Context,
     private val clock: () -> Long = SystemClock::elapsedRealtime,
 ) : NavSoundSink {
-    private val pool: SoundPool
+    private val appCtx: Context = context.applicationContext ?: context
+    private val lock = Any()
+    private var pool: SoundPool? = null
     private val soundIds = EnumMap<NavSound, Int>(NavSound::class.java)
     private val loaded = Collections.synchronizedSet(HashSet<Int>())
     @Volatile private var released = false
@@ -34,26 +41,36 @@ class SoundPoolNavSoundPlayer(
     private var lastSound: NavSound? = null
     private var lastPlayedAt = Long.MIN_VALUE / 2
 
-    init {
+    private fun ensurePoolLocked(): SoundPool? {
+        if (released) return null
+        pool?.let { return it }
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
             .build()
-        pool = SoundPool.Builder()
+        return SoundPool.Builder()
             .setMaxStreams(MAX_STREAMS)
             .setAudioAttributes(attrs)
             .build()
-        pool.setOnLoadCompleteListener { _, sampleId, status ->
-            if (status == 0) {
-                loaded.add(sampleId)
-            } else {
-                Log.w(TAG, "Failed to load nav sound sampleId=$sampleId status=$status")
+            .also { sp ->
+                sp.setOnLoadCompleteListener { _, sampleId, status ->
+                    if (status == 0) {
+                        loaded.add(sampleId)
+                    } else {
+                        Log.w(TAG, "Failed to load nav sound sampleId=$sampleId status=$status")
+                    }
+                }
+                pool = sp
             }
-        }
-        val appCtx = context.applicationContext ?: context
-        for (sound in NavSound.entries) {
-            val resId = rawResIdOf(sound) ?: continue
-            val sampleId = runCatching { pool.load(appCtx, resId, 1) }
+    }
+
+    override fun preload(sound: NavSound) {
+        if (released || sound == NavSound.OFF) return
+        val resId = rawResIdOf(sound) ?: return
+        synchronized(lock) {
+            if (released || soundIds.containsKey(sound)) return
+            val sp = ensurePoolLocked() ?: return
+            val sampleId = runCatching { sp.load(appCtx, resId, 1) }
                 .onFailure { Log.w(TAG, "Could not load ${sound.wire}: ${it.message}") }
                 .getOrDefault(0)
             if (sampleId != 0) soundIds[sound] = sampleId
@@ -62,7 +79,20 @@ class SoundPoolNavSoundPlayer(
 
     override fun play(sound: NavSound) {
         if (released || sound == NavSound.OFF) return
-        val sampleId = soundIds[sound] ?: return
+        val (sp, sampleId) = synchronized(lock) {
+            if (released) return
+            val existing = soundIds[sound]
+            if (existing == null) {
+                val resId = rawResIdOf(sound) ?: return
+                val createdPool = ensurePoolLocked() ?: return
+                val id = runCatching { createdPool.load(appCtx, resId, 1) }
+                    .onFailure { Log.w(TAG, "Could not load ${sound.wire}: ${it.message}") }
+                    .getOrDefault(0)
+                if (id != 0) soundIds[sound] = id
+                return
+            }
+            (pool ?: return) to existing
+        }
         if (sampleId !in loaded) return
 
         val now = clock()
@@ -75,15 +105,18 @@ class SoundPoolNavSoundPlayer(
         lastPlayedAt = now
 
         val volume = (MASTER_GAIN * step.gain).coerceIn(0f, 1f)
-        pool.play(sampleId, volume, volume, 1, 0, step.rate)
+        sp.play(sampleId, volume, volume, 1, 0, step.rate)
     }
 
     override fun release() {
-        if (released) return
-        released = true
-        loaded.clear()
-        soundIds.clear()
-        runCatching { pool.release() }
+        val toRelease = synchronized(lock) {
+            if (released) return
+            released = true
+            loaded.clear()
+            soundIds.clear()
+            pool.also { pool = null }
+        }
+        if (toRelease != null) runCatching { toRelease.release() }
     }
 
     companion object {

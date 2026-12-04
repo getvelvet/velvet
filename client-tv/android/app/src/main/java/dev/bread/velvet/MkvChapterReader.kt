@@ -211,14 +211,19 @@ object MkvChapterReader {
      * Fetches MKV chapters from [url] using bounded HTTP Range requests through [callFactory].
      * Returns an empty list for non-MKV containers, missing chapters, or any I/O error.
      */
+    /** False for known non-Matroska extensions (`.mp4`, `.m3u8`, etc.) that never carry EBML chapters. */
+    fun isProbeEligibleUrl(url: String): Boolean {
+        val pathPart = url.substringBefore('?').substringBefore('#')
+        val ext = pathPart.substringAfterLast('/', "").substringAfterLast('.', "").lowercase()
+        return ext !in NON_MKV_EXTENSIONS
+    }
+
     fun fetchChapters(
         url: String,
         callFactory: Call.Factory,
         onCallCreated: ((Call) -> Unit)? = null,
     ): List<Chapter> {
-        val pathPart = url.substringBefore('?').substringBefore('#')
-        val ext = pathPart.substringAfterLast('/', "").substringAfterLast('.', "").lowercase()
-        if (ext in NON_MKV_EXTENSIONS) return emptyList()
+        if (!isProbeEligibleUrl(url)) return emptyList()
         val head = fetchRange(url, callFactory, 0L, HEADER_PROBE_BYTES - 1L, onCallCreated) ?: return emptyList()
         val parsed = parseHeader(head)
         if (parsed.chapters.isNotEmpty()) return parsed.chapters

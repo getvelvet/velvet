@@ -238,6 +238,45 @@ class PerformanceOptimizationTest {
         }
     }
 
+    @Test
+    fun preloadCachedHomeDeliversPreParsedHomeImmediatelyOnStart() {
+        val app = RuntimeEnvironment.getApplication()
+        val stateDir = java.io.File(app.filesDir, "preload-home-test-${System.nanoTime()}").apply { mkdirs() }
+        val url = "http://192.168.1.99:7420"
+        val cacheFile = java.io.File(stateDir, "home-${url.hashCode().toUInt()}.json")
+        cacheFile.writeText("""{"brain_name":"Warm","rails":[{"id":"r1","title":"Popular","items":[]}]}""")
+
+        val delivered = CopyOnWriteArrayList<Pair<String, Boolean>>()
+        val profile = DeviceProfiles.resolve("AFTDCT31", "mantis", "tv-1", { CodecSupport(true, true, true, true) })
+        val client = VelvetBrainClient(
+            app.cacheDir,
+            stateDir,
+            profile,
+            object : VelvetBrainClient.Listener {
+                override fun onHome(json: String, home: JSONObject, cached: Boolean) {
+                    delivered += home.getString("brain_name") to cached
+                }
+                override fun onStatus(status: VelvetBrainClient.Status) = Unit
+                override fun onPairing(info: JSONObject) = Unit
+                override fun onRemoteCommand(command: RemoteCommand) = Unit
+                override fun onRemoteConnected() = Unit
+            },
+        )
+        try {
+            client.preloadCachedHome(url)
+            // Wait for the background disk preload to finish, then delete the file to prove start()
+            // consumes the preloaded in-memory object without re-reading disk.
+            Thread.sleep(100)
+            assertTrue(cacheFile.delete())
+
+            client.start(url)
+            assertEquals(listOf("Warm" to true), delivered.toList())
+        } finally {
+            client.shutdown()
+            stateDir.deleteRecursively()
+        }
+    }
+
     private fun findSurface(view: View): SurfaceView? = when (view) {
         is SurfaceView -> if (view is VelvetEngineView) null else view
         is ViewGroup -> (0 until view.childCount).firstNotNullOfOrNull { findSurface(view.getChildAt(it)) }
@@ -308,5 +347,18 @@ class EngineRenderPolicyTest {
         assertEquals("velvet-stream:c0", prepared.getJSONObject("auto_play").getString("direct_url"))
         assertEquals(50, root.getJSONArray("candidates").length())
         assertNull(root.getJSONObject("auto_play").str("direct_url"))
+    }
+
+    @Test
+    fun codecSupportBitmaskRoundTripsAllCapabilities() {
+        val samples = listOf(
+            CodecSupport(hevc = false, av1 = false, dolbyVision = false, hdr10 = false, hi10pHw = false),
+            CodecSupport(hevc = true, av1 = false, dolbyVision = true, hdr10 = true, hi10pHw = false),
+            CodecSupport(hevc = true, av1 = true, dolbyVision = true, hdr10 = true, hi10pHw = true),
+            CodecSupport(hevc = false, av1 = true, dolbyVision = false, hdr10 = false, hi10pHw = true),
+        )
+        for (sample in samples) {
+            assertEquals(sample, DeviceProfiles.decodeCodecSupport(DeviceProfiles.encodeCodecSupport(sample)))
+        }
     }
 }

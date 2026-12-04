@@ -1,0 +1,308 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
+package dev.bread.velvet
+
+import android.net.Uri
+import androidx.media3.common.C
+import androidx.media3.common.MimeTypes
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.Dispatcher
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
+import okio.Buffer
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+import java.io.IOException
+import java.util.concurrent.CopyOnWriteArrayList
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [28])
+class MkvIgnitionDataSourceTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    private fun syntheticFile(size: Int): ByteArray = ByteArray(size) { i -> ((i * 31 + 17) and 0xFF).toByte() }
+
+    private fun rangeServer(
+        fileBytes: ByteArray,
+        recorded: CopyOnWriteArrayList<RecordedRequest>,
+        contentType: String = "application/octet-stream",
+        supportRange: Boolean = true,
+    ): MockWebServer = MockWebServer().apply {
+        dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                recorded += request
+                val total = fileBytes.size
+                val range = request.getHeader("Range")
+                if (supportRange && range != null && range.startsWith("bytes=")) {
+                    val spec = range.removePrefix("bytes=")
+                    val start = spec.substringBefore('-').toInt()
+                    val endStr = spec.substringAfter('-')
+                    val end = if (endStr.isEmpty()) total - 1 else minOf(endStr.toInt(), total - 1)
+                    val len = (end - start + 1).coerceAtLeast(0)
+                    val buf = Buffer().write(fileBytes, start, len)
+                    return MockResponse()
+                        .setResponseCode(206)
+                        .setHeader("Content-Type", contentType)
+                        .setHeader("Content-Range", "bytes $start-$end/$total")
+                        .setHeader("Content-Length", len.toString())
+                        .setBody(buf)
+                }
+                return MockResponse()
+                    .setResponseCode(200)
+                    .setHeader("Content-Type", contentType)
+                    .setHeader("Content-Length", total.toString())
+                    .setBody(Buffer().write(fileBytes))
+            }
+        }
+        start()
+    }
+
+    private fun readFully(ds: androidx.media3.datasource.DataSource, count: Int): ByteArray {
+        val out = ByteArray(count)
+        var got = 0
+        while (got < count) {
+            val n = ds.read(out, got, count - got)
+            if (n == C.RESULT_END_OF_INPUT) break
+            got += n
+        }
+        return out.copyOf(got)
+    }
+
+    @Test
+    fun boundedRangeKeepAliveReusesSingleTcpSocketAndPersistsDiskCapsule() {
+        val totalSize = 6 * 1024 * 1024 // 6 MiB synthetic MKV
+        val payload = syntheticFile(totalSize)
+        val requests = CopyOnWriteArrayList<RecordedRequest>()
+        val server = rangeServer(payload, requests)
+        val cacheDir = tempFolder.newFolder("cache-ka")
+        val client = OkHttpClient.Builder().build()
+        val upstreamFactory = OkHttpDataSource.Factory(client)
+        val key = MkvIgnitionController.buildCapsuleKey("0123456789abcdef0123456789abcdef01234567", 0)!!
+
+        try {
+            val url = server.url("/movie.mkv").toString()
+            val controller1 = MkvIgnitionController(cacheDir)
+            controller1.armSession(url, key, isMkv = true)
+            val ds1 = controller1.wrapFactory(upstreamFactory).createDataSource()
+
+            // 1. Head open @ pos=0 (length=UNSET): should send bounded 512 KiB Range, return full totalSize,
+            // normalize Content-Type to video/x-matroska, and drain unread tail on close() to keep socket warm.
+            val headLen = ds1.open(DataSpec(Uri.parse(url)))
+            assertEquals(totalSize.toLong(), headLen)
+            assertEquals(
+                listOf(MimeTypes.VIDEO_MATROSKA),
+                ds1.responseHeaders["Content-Type"],
+            )
+            val headRead = readFully(ds1, 32 * 1024)
+            assertArrayEquals(payload.copyOfRange(0, 32 * 1024), headRead)
+            ds1.close()
+
+            // 2. EOF Cues jump @ total - 256 KiB: reuses the SAME warm HTTP/1.1 connection (sequenceNumber == 1)!
+            val cuesPos = (totalSize - 256 * 1024).toLong()
+            val cuesLen = ds1.open(DataSpec.Builder().setUri(url).setPosition(cuesPos).build())
+            assertEquals(256L * 1024L, cuesLen)
+            val cuesRead = readFully(ds1, 64 * 1024)
+            assertArrayEquals(payload.copyOfRange(cuesPos.toInt(), cuesPos.toInt() + 64 * 1024), cuesRead)
+            ds1.close()
+
+            // 3. Cluster read @ 2 MiB: reuses the SAME warm HTTP/1.1 connection (sequenceNumber == 2)!
+            val clusterPos = 2L * 1024L * 1024L
+            ds1.open(DataSpec.Builder().setUri(url).setPosition(clusterPos).build())
+            val clusterRead = readFully(ds1, 16 * 1024)
+            assertArrayEquals(payload.copyOfRange(clusterPos.toInt(), clusterPos.toInt() + 16 * 1024), clusterRead)
+            ds1.close()
+
+            assertEquals("Expected exactly 3 upstream Range requests", 3, requests.size)
+            assertEquals("bytes=0-${MkvIgnitionController.HEAD_WINDOW_BYTES - 1}", requests[0].getHeader("Range"))
+            assertEquals("bytes=$cuesPos-${totalSize - 1}", requests[1].getHeader("Range"))
+            assertEquals("bytes=$clusterPos-", requests[2].getHeader("Range"))
+            assertEquals(0, requests[0].sequenceNumber)
+            assertEquals("Cues request must reuse warm socket #0", 1, requests[1].sequenceNumber)
+            assertEquals("Cluster request must reuse warm socket #0", 2, requests[2].sequenceNumber)
+
+            // Wait briefly for the async capsule write to flush to disk.
+            val capsuleDir = cacheDir.resolve("mkv-capsules")
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (System.currentTimeMillis() < deadline &&
+                capsuleDir.listFiles { f -> f.name.endsWith(".cap") }.orEmpty().isEmpty()
+            ) {
+                Thread.sleep(20)
+            }
+            assertTrue("Disk capsule file should exist", capsuleDir.listFiles { f -> f.name.endsWith(".cap") }.orEmpty().isNotEmpty())
+
+            // 4. Fresh controller (cold in-memory cache, reads from disk!) on a DIFFERENT CDN URL for the same torrent:
+            // Head + Cues must be served with ZERO upstream HTTP calls, then single WAN GET at resume Cluster!
+            requests.clear()
+            val url2 = server.url("/cdn-edge-2/movie.mkv").toString()
+            val controller2 = MkvIgnitionController(cacheDir)
+            controller2.armSession(url2, key, isMkv = true)
+            val ds2 = controller2.wrapFactory(upstreamFactory).createDataSource()
+
+            assertEquals(totalSize.toLong(), ds2.open(DataSpec(Uri.parse(url2))))
+            assertArrayEquals(payload.copyOfRange(0, 48 * 1024), readFully(ds2, 48 * 1024))
+            ds2.close()
+
+            assertEquals(256L * 1024L, ds2.open(DataSpec.Builder().setUri(url2).setPosition(cuesPos).build()))
+            assertArrayEquals(payload.copyOfRange(cuesPos.toInt(), cuesPos.toInt() + 64 * 1024), readFully(ds2, 64 * 1024))
+            ds2.close()
+
+            assertEquals("Head + Cues on resume must make 0 WAN HTTP requests", 0, requests.size)
+            assertTrue(controller2.currentSummary().contains("capsule=hit(2)"))
+
+            // Single WAN GET straight at the resume Cluster!
+            val resumePos = 3L * 1024L * 1024L
+            ds2.open(DataSpec.Builder().setUri(url2).setPosition(resumePos).build())
+            assertArrayEquals(payload.copyOfRange(resumePos.toInt(), resumePos.toInt() + 32 * 1024), readFully(ds2, 32 * 1024))
+            ds2.close()
+
+            assertEquals("Resume play must make only 1 WAN request", 1, requests.size)
+            assertEquals("bytes=$resumePos-", requests[0].getHeader("Range"))
+        } finally {
+            server.shutdown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun seamlessContinuationPastHeadWindowReadsAllBytesWithoutPrematureEof() {
+        val totalSize = 2 * 1024 * 1024
+        val payload = syntheticFile(totalSize)
+        val requests = CopyOnWriteArrayList<RecordedRequest>()
+        val server = rangeServer(payload, requests)
+        val client = OkHttpClient.Builder().build()
+
+        try {
+            val url = server.url("/continuous.mkv").toString()
+            val controller = MkvIgnitionController(tempFolder.newFolder("cache-cont"))
+            controller.armSession(url, capsuleKey = null, isMkv = true)
+            val ds = controller.wrapFactory(OkHttpDataSource.Factory(client)).createDataSource()
+
+            assertEquals(totalSize.toLong(), ds.open(DataSpec(Uri.parse(url))))
+            val readLen = 700 * 1024 // Past HEAD_WINDOW_BYTES (512 KiB)
+            val got = readFully(ds, readLen)
+            ds.close()
+
+            assertEquals(readLen, got.size)
+            assertArrayEquals(payload.copyOfRange(0, readLen), got)
+            assertEquals(2, requests.size)
+            assertEquals("bytes=0-${MkvIgnitionController.HEAD_WINDOW_BYTES - 1}", requests[0].getHeader("Range"))
+            assertEquals("bytes=${MkvIgnitionController.HEAD_WINDOW_BYTES}-", requests[1].getHeader("Range"))
+            assertEquals("Continuation must reuse warm socket #0", 1, requests[1].sequenceNumber)
+        } finally {
+            server.shutdown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun nonRange200OkServerDegradesCleanlyToPassthrough() {
+        val payload = syntheticFile(900 * 1024)
+        val requests = CopyOnWriteArrayList<RecordedRequest>()
+        val server = rangeServer(payload, requests, supportRange = false)
+        val client = OkHttpClient.Builder().build()
+
+        try {
+            val url = server.url("/no-range.mkv").toString()
+            val controller = MkvIgnitionController(tempFolder.newFolder("cache-200"))
+            controller.armSession(url, capsuleKey = null, isMkv = true)
+            val ds = controller.wrapFactory(OkHttpDataSource.Factory(client)).createDataSource()
+
+            assertEquals(payload.size.toLong(), ds.open(DataSpec(Uri.parse(url))))
+            val got = readFully(ds, payload.size)
+            ds.close()
+
+            assertArrayEquals(payload, got)
+            assertEquals("First probe discovers 200 OK, fallback re-opens unbounded stream", 2, requests.size)
+        } finally {
+            server.shutdown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun staleCapsuleSizeMismatchEvictsCacheAndThrowsForCleanRetry() {
+        val oldSize = 4 * 1024 * 1024
+        val newSize = 5 * 1024 * 1024
+        val newPayload = syntheticFile(newSize)
+        val requests = CopyOnWriteArrayList<RecordedRequest>()
+        val server = rangeServer(newPayload, requests)
+        val cacheDir = tempFolder.newFolder("cache-stale")
+        val client = OkHttpClient.Builder().build()
+        val key = MkvIgnitionController.buildCapsuleKey("abcdef0123456789abcdef0123456789abcdef01", 2)!!
+
+        // Pre-seed stale capsule with oldSize.
+        MkvIgnitionCache(cacheDir.resolve("mkv-capsules")).saveBlocking(
+            MkvIgnitionCapsule(
+                key = key,
+                totalLength = oldSize.toLong(),
+                headBytes = syntheticFile(64 * 1024),
+                cuesOffset = (oldSize - 64 * 1024).toLong(),
+                cuesBytes = syntheticFile(64 * 1024),
+            ),
+        )
+
+        try {
+            val url = server.url("/changed.mkv").toString()
+            val controller = MkvIgnitionController(cacheDir)
+            controller.armSession(url, key, isMkv = true)
+            val ds = controller.wrapFactory(OkHttpDataSource.Factory(client)).createDataSource()
+
+            // Cluster open sees Content-Range total=5 MiB != cached 4 MiB -> invalidates & throws.
+            try {
+                ds.open(DataSpec.Builder().setUri(url).setPosition(1024L * 1024L).build())
+                fail("Expected IOException on capsule total-length mismatch")
+            } catch (_: IOException) {
+                // Expected.
+            } finally {
+                ds.close()
+            }
+            assertTrue(controller.currentSummary().contains("capsule=invalidated"))
+        } finally {
+            server.shutdown()
+            client.dispatcher.executorService.shutdown()
+            client.connectionPool.evictAll()
+        }
+    }
+
+    @Test
+    fun containerMimeInferenceUsesReleaseFilenameEvenForOpaqueDebridUrls() {
+        assertEquals(
+            MimeTypes.VIDEO_MATROSKA,
+            MkvIgnitionController.inferContainerMimeType(
+                "https://cdn.example.com/d/opaque-token-12345",
+                "Dune.2021.2160p.DV.REMUX.mkv",
+            ),
+        )
+        assertEquals(
+            MimeTypes.VIDEO_MATROSKA,
+            MkvIgnitionController.inferContainerMimeType(
+                "https://cdn.example.com/files/movie.MKV?sig=abc",
+                null,
+            ),
+        )
+        assertEquals(
+            MimeTypes.VIDEO_MP4,
+            MkvIgnitionController.inferContainerMimeType("https://cdn.example.com/trailer.mp4", null),
+        )
+        assertNull(
+            MkvIgnitionController.inferContainerMimeType("https://cdn.example.com/d/opaque", null),
+        )
+    }
+}

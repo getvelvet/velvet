@@ -1,10 +1,12 @@
 const std = @import("std");
 const text = @import("render/text.zig");
 const textures = @import("render/textures.zig");
+const eac_r11 = @import("eac_r11.zig");
 const core_types = @import("core/types.zig");
 
 test {
     _ = textures;
+    _ = eac_r11;
 }
 
 fn atlas() !*text.TextAtlas {

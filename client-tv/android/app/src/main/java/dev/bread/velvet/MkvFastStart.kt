@@ -1,0 +1,702 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
+package dev.bread.velvet
+
+import androidx.media3.common.C
+import androidx.media3.common.Timeline
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.LoadControl
+import androidx.media3.exoplayer.analytics.PlayerId
+import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.TrackGroupArray
+import androidx.media3.exoplayer.trackselection.ExoTrackSelection
+import androidx.media3.exoplayer.upstream.Allocator
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorInput
+import androidx.media3.extractor.ExtractorOutput
+import androidx.media3.extractor.PositionHolder
+import androidx.media3.extractor.SeekMap
+import androidx.media3.extractor.SeekPoint
+import androidx.media3.extractor.TrackOutput
+import androidx.media3.extractor.mkv.MatroskaExtractor
+import androidx.media3.extractor.text.SubtitleParser
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+
+/**
+ * Compact video-only Matroska keyframe index (`timesUs[]`, `offsets[]`) stored inside VKC2
+ * ignition capsules and swapped directly into [DeferredCuesSeekMap] with zero EBML Cues parsing
+ * on cold ART.
+ */
+internal class MkvSeekIndex(
+    val timesUs: LongArray,
+    val offsets: LongArray,
+    val firstClusterOffset: Long,
+    val durationUs: Long,
+) {
+    init {
+        require(timesUs.size == offsets.size) { "timesUs and offsets length mismatch" }
+    }
+
+    val size: Int get() = timesUs.size
+
+    /**
+     * Returns `(keyframePtsUs, clusterFileOffset)` for the last video keyframe at or before
+     * [targetUs], or null when the index is empty.
+     */
+    fun findSyncPoint(targetUs: Long): Pair<Long, Long>? {
+        if (timesUs.isEmpty()) return null
+        if (targetUs <= timesUs[0]) return timesUs[0] to offsets[0]
+        var lo = 0
+        var hi = timesUs.size - 1
+        while (lo < hi) {
+            val mid = (lo + hi + 1) ushr 1
+            if (timesUs[mid] <= targetUs) lo = mid else hi = mid - 1
+        }
+        return timesUs[lo] to offsets[lo]
+    }
+
+    fun toSeekMap(fallbackDurationUs: Long = durationUs): SeekMap {
+        val effectiveDuration = if (durationUs > 0L && durationUs != C.TIME_UNSET) durationUs else fallbackDurationUs
+        return BinarySeekMap(timesUs, offsets, effectiveDuration)
+    }
+
+    fun encode(): ByteArray {
+        val out = ByteArrayOutputStream(20 + timesUs.size * 16)
+        DataOutputStream(out).use { d ->
+            d.writeInt(timesUs.size)
+            d.writeLong(firstClusterOffset)
+            d.writeLong(durationUs)
+            for (i in timesUs.indices) {
+                d.writeLong(timesUs[i])
+                d.writeLong(offsets[i])
+            }
+        }
+        return out.toByteArray()
+    }
+
+    companion object {
+        private const val MAX_ENTRIES = 65_536
+
+        fun decode(raw: ByteArray): MkvSeekIndex? = runCatching {
+            if (raw.size < 20) return null
+            DataInputStream(ByteArrayInputStream(raw)).use { d ->
+                val n = d.readInt()
+                if (n < 0 || n > MAX_ENTRIES) return null
+                if (raw.size < 20 + n * 16) return null
+                val firstCluster = d.readLong()
+                val duration = d.readLong()
+                if (firstCluster < 0L) return null
+                val times = LongArray(n)
+                val offs = LongArray(n)
+                for (i in 0 until n) {
+                    times[i] = d.readLong()
+                    offs[i] = d.readLong()
+                }
+                MkvSeekIndex(times, offs, firstCluster, duration)
+            }
+        }.getOrNull()
+    }
+}
+
+/** Exact binary-search [SeekMap] over video keyframe `(timeUs, clusterFileOffset)` pairs. */
+internal class BinarySeekMap(
+    private val timesUs: LongArray,
+    private val offsets: LongArray,
+    private val durationUs: Long,
+) : SeekMap {
+    override fun isSeekable(): Boolean = timesUs.isNotEmpty()
+    override fun getDurationUs(): Long = durationUs
+
+    override fun getSeekPoints(timeUs: Long): SeekMap.SeekPoints {
+        if (timesUs.isEmpty()) return SeekMap.SeekPoints(SeekPoint.START)
+        var lo = 0
+        var hi = timesUs.size - 1
+        if (timeUs <= timesUs[0]) {
+            val first = SeekPoint(timesUs[0], offsets[0])
+            return SeekMap.SeekPoints(first)
+        }
+        while (lo < hi) {
+            val mid = (lo + hi + 1) ushr 1
+            if (timesUs[mid] <= timeUs) lo = mid else hi = mid - 1
+        }
+        val primary = SeekPoint(timesUs[lo], offsets[lo])
+        if (primary.timeUs == timeUs || lo == timesUs.size - 1) {
+            return SeekMap.SeekPoints(primary)
+        }
+        return SeekMap.SeekPoints(primary, SeekPoint(timesUs[lo + 1], offsets[lo + 1]))
+    }
+}
+
+/**
+ * Hot-swappable [SeekMap] paired with `MatroskaExtractor(FLAG_DISABLE_SEEK_FOR_CUES)`.
+ *
+ * On `0:00` cold opens, `MatroskaExtractor` skips the EOF `Cues` detour completely and rolls
+ * straight from `Tracks` into `Cluster 1` on a single uninterrupted HTTP GET. This map reports
+ * `isSeekable() = true` immediately so Media3's `Timeline` stays seekable, serves `timeUs <= 0`
+ * at `firstClusterOffset`, and atomically swaps in the real video-keyframe [MkvSeekIndex] once
+ * the background post-first-frame `Cues` fetch completes (or immediately on capsule hit!).
+ */
+internal class DeferredCuesSeekMap(
+    private val initialDurationUs: Long,
+    private val firstClusterOffset: Long,
+    initialIndex: MkvSeekIndex? = null,
+) : SeekMap {
+    @Volatile
+    private var resolved: SeekMap? = initialIndex?.toSeekMap(initialDurationUs)
+
+    @Volatile
+    private var resolvedDurationUs: Long = initialIndex?.durationUs?.takeIf { it > 0L && it != C.TIME_UNSET }
+        ?: initialDurationUs
+
+    private val latch = CountDownLatch(if (initialIndex != null) 0 else 1)
+
+    fun install(index: MkvSeekIndex) {
+        if (index.size > 0) {
+            resolved = index.toSeekMap(initialDurationUs)
+            if (index.durationUs > 0L && index.durationUs != C.TIME_UNSET) {
+                resolvedDurationUs = index.durationUs
+            }
+        }
+        latch.countDown()
+    }
+
+    fun markUnavailable() {
+        latch.countDown()
+    }
+
+    fun isResolved(): Boolean = resolved != null
+
+    override fun isSeekable(): Boolean = true
+
+    override fun getDurationUs(): Long = resolvedDurationUs
+
+    override fun getSeekPoints(timeUs: Long): SeekMap.SeekPoints {
+        resolved?.let { return it.getSeekPoints(timeUs) }
+        if (timeUs <= 0L) {
+            return SeekMap.SeekPoints(SeekPoint(0L, firstClusterOffset.coerceAtLeast(0L)))
+        }
+        // Early scrub before background Cues finish: wait briefly for the real keyframe table so
+        // the seek lands on a real Cluster boundary instead of falling back to Cluster 1.
+        runCatching { latch.await(EARLY_SCRUB_WAIT_MS, TimeUnit.MILLISECONDS) }
+        resolved?.let { return it.getSeekPoints(timeUs) }
+        return SeekMap.SeekPoints(SeekPoint(0L, firstClusterOffset.coerceAtLeast(0L)))
+    }
+
+    companion object {
+        private const val EARLY_SCRUB_WAIT_MS = 2_000L
+    }
+}
+
+/** Parsed Matroska top-level metadata from the leading bytes (`0..512 KiB`). */
+internal data class MkvHeadInfo(
+    val segmentDataOffset: Long,
+    val cuesFileOffset: Long,
+    val firstClusterOffset: Long,
+    val timecodeScaleNs: Long,
+    val durationUs: Long,
+    val videoTrackNumber: Long,
+)
+
+/**
+ * Lightweight, allocation-minimal EBML parser that extracts `SeekHead -> Cues`, `Info`, video
+ * `TrackNumber`, and `Cluster 1` offset from head bytes, and parses **video-track-only** keyframe
+ * `(timeUs, clusterFileOffset)` pairs from EOF `Cues` bytes (skipping tens of thousands of
+ * subtitle `CuePoint`s).
+ */
+internal object MkvEbmlParser {
+    private const val ID_EBML = 0x1A45DFA3L
+    private const val ID_SEGMENT = 0x18538067L
+    private const val ID_SEEK_HEAD = 0x114D9B74L
+    private const val ID_SEEK = 0x4DBBL
+    private const val ID_SEEK_ID = 0x53ABL
+    private const val ID_SEEK_POSITION = 0x53ACL
+    private const val ID_INFO = 0x1549A966L
+    private const val ID_TIMECODE_SCALE = 0x2AD7B1L
+    private const val ID_DURATION = 0x4489L
+    private const val ID_TRACKS = 0x1654AE6BL
+    private const val ID_TRACK_ENTRY = 0xAEL
+    private const val ID_TRACK_NUMBER = 0xD7L
+    private const val ID_TRACK_TYPE = 0x83L
+    private const val ID_CLUSTER = 0x1F43B675L
+    private const val ID_CUES = 0x1C53BB6BL
+    private const val ID_CUE_POINT = 0xBBL
+    private const val ID_CUE_TIME = 0xB3L
+    private const val ID_CUE_TRACK_POSITIONS = 0xB7L
+    private const val ID_CUE_TRACK = 0xF7L
+    private const val ID_CUE_CLUSTER_POSITION = 0xF1L
+    private const val UNKNOWN_SIZE = -1L
+
+    fun parseHead(head: ByteArray, totalLength: Long): MkvHeadInfo? {
+        if (head.size < 16) return null
+        val c = Cursor(head, 0, head.size)
+        val ebmlId = c.readId() ?: return null
+        if (ebmlId != ID_EBML) return null
+        val ebmlSize = c.readSize() ?: return null
+        if (ebmlSize < 0 || !c.skip(ebmlSize)) return null
+
+        val segId = c.readId() ?: return null
+        if (segId != ID_SEGMENT) return null
+        c.readSize() ?: return null // Segment often has unknown size (-1)
+        val segmentDataOffset = c.pos.toLong()
+
+        var cuesFileOffset = -1L
+        var firstClusterOffset = -1L
+        var timecodeScaleNs = 1_000_000L
+        var durationRaw = Double.NaN
+        var videoTrackNumber = -1L
+
+        while (c.remaining() > 0) {
+            val elemStart = c.pos.toLong()
+            val id = c.readId() ?: break
+            val size = c.readSize() ?: break
+            if (id == ID_CLUSTER) {
+                firstClusterOffset = elemStart
+                break
+            }
+            if (size < 0) break
+            val bodyStart = c.pos
+            val bodyEnd = bodyStart + size
+            if (bodyEnd > head.size.toLong()) break
+            val endInt = bodyEnd.toInt()
+            when (id) {
+                ID_SEEK_HEAD -> {
+                    val found = parseSeekHeadForCues(head, bodyStart, endInt, segmentDataOffset, totalLength)
+                    if (found > 0L) cuesFileOffset = found
+                }
+                ID_INFO -> {
+                    val info = parseInfo(head, bodyStart, endInt)
+                    if (info.first > 0L) timecodeScaleNs = info.first
+                    if (!info.second.isNaN()) durationRaw = info.second
+                }
+                ID_TRACKS -> {
+                    if (videoTrackNumber < 0L) {
+                        val vt = parseVideoTrackNumber(head, bodyStart, endInt)
+                        if (vt > 0L) videoTrackNumber = vt
+                    }
+                }
+            }
+            c.pos = endInt
+        }
+
+        val durationUs = if (!durationRaw.isNaN() && durationRaw > 0.0) {
+            ((durationRaw * timecodeScaleNs.toDouble()) / 1000.0).toLong().coerceAtLeast(1L)
+        } else {
+            C.TIME_UNSET
+        }
+        return MkvHeadInfo(
+            segmentDataOffset = segmentDataOffset,
+            cuesFileOffset = cuesFileOffset,
+            firstClusterOffset = firstClusterOffset,
+            timecodeScaleNs = timecodeScaleNs,
+            durationUs = durationUs,
+            videoTrackNumber = videoTrackNumber,
+        )
+    }
+
+    fun parseCues(
+        cuesBytes: ByteArray,
+        segmentDataOffset: Long,
+        timecodeScaleNs: Long,
+        videoTrackNumber: Long,
+        firstClusterOffset: Long,
+        durationUs: Long,
+    ): MkvSeekIndex? {
+        if (cuesBytes.size < 8) return null
+        val c = Cursor(cuesBytes, 0, cuesBytes.size)
+        val id = c.readId() ?: return null
+        if (id != ID_CUES) return null
+        val cuesSize = c.readSize() ?: return null
+        val end = if (cuesSize >= 0L) {
+            minOf(cuesBytes.size.toLong(), c.pos.toLong() + cuesSize).toInt()
+        } else {
+            cuesBytes.size
+        }
+
+        val times = LongArrayList(2048)
+        val offs = LongArrayList(2048)
+        var lastTimeUs = Long.MIN_VALUE
+
+        val inner = Cursor(cuesBytes, c.pos, end)
+        while (inner.remaining() > 0) {
+            val pid = inner.readId() ?: break
+            val psize = inner.readSize() ?: break
+            if (psize < 0L) break
+            val pEnd = (inner.pos.toLong() + psize)
+            if (pEnd > end.toLong()) break // truncated final CuePoint in window; keep parsed prefix
+            val pEndInt = pEnd.toInt()
+            if (pid == ID_CUE_POINT) {
+                parseCuePoint(
+                    bytes = cuesBytes,
+                    start = inner.pos,
+                    end = pEndInt,
+                    segmentDataOffset = segmentDataOffset,
+                    timecodeScaleNs = timecodeScaleNs,
+                    videoTrackNumber = videoTrackNumber,
+                )?.let { (ptsUs, fileOff) ->
+                    if (ptsUs > lastTimeUs && fileOff >= segmentDataOffset) {
+                        times.add(ptsUs)
+                        offs.add(fileOff)
+                        lastTimeUs = ptsUs
+                    }
+                }
+            }
+            inner.pos = pEndInt
+        }
+
+        if (times.size == 0) return null
+        val cluster0 = if (firstClusterOffset > 0L) firstClusterOffset else offs.get(0)
+        return MkvSeekIndex(
+            timesUs = times.toArray(),
+            offsets = offs.toArray(),
+            firstClusterOffset = cluster0,
+            durationUs = durationUs,
+        )
+    }
+
+    private fun parseSeekHeadForCues(
+        bytes: ByteArray,
+        start: Int,
+        end: Int,
+        segmentDataOffset: Long,
+        totalLength: Long,
+    ): Long {
+        val c = Cursor(bytes, start, end)
+        while (c.remaining() > 0) {
+            val id = c.readId() ?: break
+            val size = c.readSize() ?: break
+            if (size < 0L || c.pos + size > end.toLong()) break
+            val subEnd = (c.pos + size).toInt()
+            if (id == ID_SEEK) {
+                var targetId = -1L
+                var seekPos = -1L
+                val s = Cursor(bytes, c.pos, subEnd)
+                while (s.remaining() > 0) {
+                    val fid = s.readId() ?: break
+                    val fsize = s.readSize() ?: break
+                    if (fsize < 0L || s.pos + fsize > subEnd.toLong()) break
+                    val fLen = fsize.toInt()
+                    when (fid) {
+                        ID_SEEK_ID -> targetId = readUnsignedInt(bytes, s.pos, fLen)
+                        ID_SEEK_POSITION -> seekPos = readUnsignedInt(bytes, s.pos, fLen)
+                    }
+                    s.pos += fLen
+                }
+                if (targetId == ID_CUES && seekPos >= 0L) {
+                    val abs = segmentDataOffset + seekPos
+                    if (totalLength <= 0L || abs < totalLength) return abs
+                }
+            }
+            c.pos = subEnd
+        }
+        return -1L
+    }
+
+    private fun parseInfo(bytes: ByteArray, start: Int, end: Int): Pair<Long, Double> {
+        var scale = -1L
+        var dur = Double.NaN
+        val c = Cursor(bytes, start, end)
+        while (c.remaining() > 0) {
+            val id = c.readId() ?: break
+            val size = c.readSize() ?: break
+            if (size < 0L || c.pos + size > end.toLong()) break
+            val len = size.toInt()
+            when (id) {
+                ID_TIMECODE_SCALE -> scale = readUnsignedInt(bytes, c.pos, len)
+                ID_DURATION -> dur = readFloat(bytes, c.pos, len)
+            }
+            c.pos += len
+        }
+        return scale to dur
+    }
+
+    private fun parseVideoTrackNumber(bytes: ByteArray, start: Int, end: Int): Long {
+        val c = Cursor(bytes, start, end)
+        while (c.remaining() > 0) {
+            val id = c.readId() ?: break
+            val size = c.readSize() ?: break
+            if (size < 0L || c.pos + size > end.toLong()) break
+            val subEnd = (c.pos + size).toInt()
+            if (id == ID_TRACK_ENTRY) {
+                var trackNum = -1L
+                var trackType = -1L
+                val t = Cursor(bytes, c.pos, subEnd)
+                while (t.remaining() > 0) {
+                    val fid = t.readId() ?: break
+                    val fsize = t.readSize() ?: break
+                    if (fsize < 0L || t.pos + fsize > subEnd.toLong()) break
+                    val len = fsize.toInt()
+                    when (fid) {
+                        ID_TRACK_NUMBER -> trackNum = readUnsignedInt(bytes, t.pos, len)
+                        ID_TRACK_TYPE -> trackType = readUnsignedInt(bytes, t.pos, len)
+                    }
+                    t.pos += len
+                }
+                if (trackType == 1L && trackNum > 0L) return trackNum
+            }
+            c.pos = subEnd
+        }
+        return -1L
+    }
+
+    private fun parseCuePoint(
+        bytes: ByteArray,
+        start: Int,
+        end: Int,
+        segmentDataOffset: Long,
+        timecodeScaleNs: Long,
+        videoTrackNumber: Long,
+    ): Pair<Long, Long>? {
+        var cueTime = -1L
+        var bestClusterPos = -1L
+        val c = Cursor(bytes, start, end)
+        while (c.remaining() > 0) {
+            val id = c.readId() ?: break
+            val size = c.readSize() ?: break
+            if (size < 0L || c.pos + size > end.toLong()) break
+            val subEnd = (c.pos + size).toInt()
+            when (id) {
+                ID_CUE_TIME -> cueTime = readUnsignedInt(bytes, c.pos, size.toInt())
+                ID_CUE_TRACK_POSITIONS -> {
+                    var track = -1L
+                    var clusterPos = -1L
+                    val tp = Cursor(bytes, c.pos, subEnd)
+                    while (tp.remaining() > 0) {
+                        val tid = tp.readId() ?: break
+                        val tsize = tp.readSize() ?: break
+                        if (tsize < 0L || tp.pos + tsize > subEnd.toLong()) break
+                        val len = tsize.toInt()
+                        when (tid) {
+                            ID_CUE_TRACK -> track = readUnsignedInt(bytes, tp.pos, len)
+                            ID_CUE_CLUSTER_POSITION -> clusterPos = readUnsignedInt(bytes, tp.pos, len)
+                        }
+                        tp.pos += len
+                    }
+                    val matchesVideo = videoTrackNumber <= 0L || track == videoTrackNumber
+                    if (matchesVideo && clusterPos >= 0L && bestClusterPos < 0L) {
+                        bestClusterPos = clusterPos
+                    }
+                }
+            }
+            c.pos = subEnd
+        }
+        if (cueTime < 0L || bestClusterPos < 0L) return null
+        val ptsUs = (cueTime * timecodeScaleNs) / 1000L
+        return ptsUs to (segmentDataOffset + bestClusterPos)
+    }
+
+    private fun readUnsignedInt(bytes: ByteArray, offset: Int, length: Int): Long {
+        if (length <= 0 || length > 8 || offset + length > bytes.size) return -1L
+        var v = 0L
+        for (i in 0 until length) {
+            v = (v shl 8) or (bytes[offset + i].toLong() and 0xFFL)
+        }
+        return v
+    }
+
+    private fun readFloat(bytes: ByteArray, offset: Int, length: Int): Double {
+        if (offset + length > bytes.size) return Double.NaN
+        return when (length) {
+            4 -> ByteBuffer.wrap(bytes, offset, 4).float.toDouble()
+            8 -> ByteBuffer.wrap(bytes, offset, 8).double
+            else -> Double.NaN
+        }
+    }
+
+    private class Cursor(
+        private val bytes: ByteArray,
+        var pos: Int,
+        private val end: Int,
+    ) {
+        fun remaining(): Int = end - pos
+
+        fun skip(n: Long): Boolean {
+            if (n < 0L || pos.toLong() + n > end.toLong()) return false
+            pos += n.toInt()
+            return true
+        }
+
+        fun readId(): Long? {
+            if (pos >= end) return null
+            val first = bytes[pos].toInt() and 0xFF
+            if (first == 0) return null
+            val len = Integer.numberOfLeadingZeros(first) - 24 + 1
+            if (len !in 1..4 || pos + len > end) return null
+            var v = first.toLong()
+            for (i in 1 until len) {
+                v = (v shl 8) or (bytes[pos + i].toLong() and 0xFFL)
+            }
+            pos += len
+            return v
+        }
+
+        fun readSize(): Long? {
+            if (pos >= end) return null
+            val first = bytes[pos].toInt() and 0xFF
+            if (first == 0) return null
+            val len = Integer.numberOfLeadingZeros(first) - 24 + 1
+            if (len !in 1..8 || pos + len > end) return null
+            val mask = (1 shl (8 - len)) - 1
+            var v = (first and mask).toLong()
+            var allOnes = v == mask.toLong()
+            for (i in 1 until len) {
+                val b = bytes[pos + i].toInt() and 0xFF
+                if (b != 0xFF) allOnes = false
+                v = (v shl 8) or b.toLong()
+            }
+            pos += len
+            return if (allOnes) UNKNOWN_SIZE else v
+        }
+    }
+
+    private class LongArrayList(initialCapacity: Int) {
+        private var data = LongArray(initialCapacity)
+        var size: Int = 0
+            private set
+
+        fun add(v: Long) {
+            if (size == data.size) {
+                data = data.copyOf(data.size * 2)
+            }
+            data[size++] = v
+        }
+
+        fun get(i: Int): Long = data[i]
+
+        fun toArray(): LongArray = data.copyOf(size)
+    }
+}
+
+/**
+ * Wraps [MatroskaExtractor] with `FLAG_DISABLE_SEEK_FOR_CUES` and substitutes a
+ * [DeferredCuesSeekMap] (either pre-populated from a VKC2 disk capsule's compact [MkvSeekIndex],
+ * or deferred for background post-first-frame Cues hydration on cold `0:00` starts).
+ */
+internal class FastStartMatroskaExtractor(
+    subtitleParserFactory: SubtitleParser.Factory,
+    private val createDeferredSeekMap: (durationUs: Long, firstClusterOffset: Long) -> DeferredCuesSeekMap,
+) : Extractor {
+    private val delegate = MatroskaExtractor(
+        subtitleParserFactory,
+        MatroskaExtractor.FLAG_DISABLE_SEEK_FOR_CUES,
+    )
+    private var lastReadPosition: Long = 0L
+
+    @Throws(IOException::class)
+    override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
+
+    override fun init(output: ExtractorOutput) {
+        delegate.init(object : ExtractorOutput {
+            override fun track(id: Int, type: Int): TrackOutput = output.track(id, type)
+
+            override fun endTracks() {
+                output.endTracks()
+            }
+
+            override fun seekMap(seekMap: SeekMap) {
+                if (!seekMap.isSeekable) {
+                    val replacement = createDeferredSeekMap(seekMap.durationUs, lastReadPosition)
+                    output.seekMap(replacement)
+                } else {
+                    output.seekMap(seekMap)
+                }
+            }
+        })
+    }
+
+    @Throws(IOException::class)
+    override fun read(input: ExtractorInput, seekPosition: PositionHolder): Int {
+        lastReadPosition = input.position
+        return delegate.read(input, seekPosition)
+    }
+
+    override fun seek(position: Long, timeUs: Long) {
+        delegate.seek(position, timeUs)
+    }
+
+    override fun release() {
+        delegate.release()
+    }
+}
+
+/**
+ * First-frame-priority [LoadControl] wrapping [DefaultLoadControl].
+ *
+ * On initial playback start (`!firstFrameRendered && !rebuffering`), allows ExoPlayer to enter
+ * `STATE_READY` and decode/render Frame 0 as soon as [initialPlaybackUs] (~1 frame = 42 ms) is
+ * buffered instead of stalling for 350–600 ms (~3.5–5.5 MiB) of 4K Dolby Vision bitstream.
+ * Once Frame 0 renders — or on any rebuffer — delegates strictly to [DefaultLoadControl]
+ * (`BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS = 3_000`, `MIN_BUFFER_MS = 15_000`, 40 MiB cap).
+ */
+internal class IgnitionLoadControl(
+    private val delegate: DefaultLoadControl,
+    private val initialPlaybackUs: Long = INITIAL_FIRST_FRAME_BUFFER_US,
+) : LoadControl {
+    @Volatile
+    private var firstFrameRendered: Boolean = false
+
+    fun resetForNewItem() {
+        firstFrameRendered = false
+    }
+
+    fun onFirstFrameRendered() {
+        firstFrameRendered = true
+    }
+
+    override fun onPrepared(playerId: PlayerId) {
+        firstFrameRendered = false
+        delegate.onPrepared(playerId)
+    }
+
+    override fun onTracksSelected(
+        parameters: LoadControl.Parameters,
+        trackGroups: TrackGroupArray,
+        trackSelections: Array<out ExoTrackSelection?>,
+    ) {
+        delegate.onTracksSelected(parameters, trackGroups, trackSelections)
+    }
+
+    override fun onStopped(playerId: PlayerId) {
+        firstFrameRendered = false
+        delegate.onStopped(playerId)
+    }
+
+    override fun onReleased(playerId: PlayerId) {
+        firstFrameRendered = false
+        delegate.onReleased(playerId)
+    }
+
+    override fun getAllocator(): Allocator = delegate.allocator
+
+    override fun getBackBufferDurationUs(playerId: PlayerId): Long = delegate.getBackBufferDurationUs(playerId)
+
+    override fun retainBackBufferFromKeyframe(playerId: PlayerId): Boolean =
+        delegate.retainBackBufferFromKeyframe(playerId)
+
+    override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean =
+        delegate.shouldContinueLoading(parameters)
+
+    override fun shouldContinuePreloading(
+        timeline: Timeline,
+        mediaPeriodId: MediaSource.MediaPeriodId,
+        bufferedDurationUs: Long,
+    ): Boolean = delegate.shouldContinuePreloading(timeline, mediaPeriodId, bufferedDurationUs)
+
+    override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
+        if (!firstFrameRendered && !parameters.rebuffering && parameters.bufferedDurationUs >= initialPlaybackUs) {
+            return true
+        }
+        return delegate.shouldStartPlayback(parameters)
+    }
+
+    companion object {
+        /** ~1 video frame at 24 fps (42 ms) for fast initial frame-0 release. */
+        const val INITIAL_FIRST_FRAME_BUFFER_US: Long = 42_000L
+    }
+}

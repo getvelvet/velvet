@@ -605,7 +605,7 @@ class VolumeLevelingControllerTest {
                 }
                 "clearMediaItems" -> { item = null }
                 "prepare" -> { prepares++ }
-                "stop", "setAudioAttributes", "setVolume" -> Unit
+                "stop", "setAudioAttributes", "setVolume", "setSeekParameters" -> Unit
                 else -> error("Unexpected ExoPlayer call: ${method.name}")
             }
         } as ExoPlayer

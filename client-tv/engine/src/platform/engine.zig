@@ -301,7 +301,7 @@ pub const VelvetEngine = struct {
 
     /// Video aspect + applied Fit / Fill (separate from playback info so chapters survive).
     pub fn setVideoGeometryJson(self: *VelvetEngine, json: []const u8) void {
-        self.state.setVideoGeometryJson(json) catch |err| {
+        self.mutableState().setVideoGeometryJson(json) catch |err| {
             std.log.warn("Velvet setVideoGeometryJson failed: {}", .{err});
             return;
         };
@@ -405,7 +405,8 @@ const FrameTelemetry = struct {
     fn record(self: *FrameTelemetry, dt: f32, update: u64, layout: u64, render: u64, renderer: *const render_mod.GlesRenderer) void {
         self.frames[self.count] = update + layout + render;
         self.count += 1;
-        self.seconds += std.math.clamp(dt, 0.0, 0.1);
+        // Preserve real wall-clock dt (up to 1 s) so 4 Hz low-rate windows report ~4.0 fps instead of 10.0.
+        self.seconds += std.math.clamp(dt, 0.0, 1.0);
         self.update_ns += update;
         self.layout_ns += layout;
         self.render_ns += render;

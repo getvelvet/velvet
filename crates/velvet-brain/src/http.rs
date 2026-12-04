@@ -228,6 +228,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         // capability instead; outside CORS and compression.
         .merge(crate::watch::routes::media_routes())
         .merge(crate::local::stream::media_routes())
+        .merge(crate::lan_ignition::media_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
             require_trusted_host,
@@ -842,30 +843,74 @@ async fn anime_discovery(
     Json(crate::anime::anime_discovery_catalog(&state).await)
 }
 
+fn is_prefetch_request(headers: &HeaderMap) -> bool {
+    headers
+        .get(crate::prefetch::PREFETCH_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            let trimmed = s.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
+}
+
 async fn work_detail(
     State(state): State<Arc<BrainState>>,
+    headers: HeaderMap,
     AxumPath(work_id): AxumPath<i64>,
-) -> Result<Json<velvet_proto::anime::WorkDetailResponse>, ApiError> {
+) -> Result<Response, ApiError> {
     if work_id <= 0 {
         return Err(api_error(StatusCode::BAD_REQUEST, "invalid work_id"));
     }
-    crate::anime::fetch_work_detail(&state, work_id)
-        .await
-        .map(Json)
-        .map_err(|err| api_error(StatusCode::NOT_FOUND, err))
+    let prefetch = is_prefetch_request(&headers);
+    let _permit = if prefetch {
+        match state.prefetch.try_acquire_prefetch() {
+            Some(permit) => Some(permit),
+            None => return Ok(StatusCode::NO_CONTENT.into_response()),
+        }
+    } else {
+        None
+    };
+    match crate::anime::fetch_work_detail(&state, work_id).await {
+        Ok(body) => Ok(Json(body).into_response()),
+        Err(_) if prefetch => {
+            state.prefetch.record_prefetch_failure();
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        Err(err) => Err(api_error(StatusCode::NOT_FOUND, err)),
+    }
 }
 
 async fn work_by_media(
     State(state): State<Arc<BrainState>>,
+    headers: HeaderMap,
     AxumPath(media_id): AxumPath<String>,
-) -> Result<Json<velvet_proto::anime::WorkDetailResponse>, ApiError> {
-    let work_id = crate::anime::resolve_media_to_work_id(&state, &media_id)
-        .await
-        .map_err(|err| api_error(StatusCode::NOT_FOUND, err))?;
-    crate::anime::fetch_work_detail(&state, work_id)
-        .await
-        .map(Json)
-        .map_err(|err| api_error(StatusCode::NOT_FOUND, err))
+) -> Result<Response, ApiError> {
+    let prefetch = is_prefetch_request(&headers);
+    let _permit = if prefetch {
+        match state.prefetch.try_acquire_prefetch() {
+            Some(permit) => Some(permit),
+            None => return Ok(StatusCode::NO_CONTENT.into_response()),
+        }
+    } else {
+        None
+    };
+    let work_id = match crate::anime::resolve_media_to_work_id(&state, &media_id).await {
+        Ok(id) => id,
+        Err(_) if prefetch => {
+            state.prefetch.record_prefetch_failure();
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        Err(err) => return Err(api_error(StatusCode::NOT_FOUND, err)),
+    };
+    match crate::anime::fetch_work_detail(&state, work_id).await {
+        Ok(body) => Ok(Json(body).into_response()),
+        Err(_) if prefetch => {
+            state.prefetch.record_prefetch_failure();
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        Err(err) => Err(api_error(StatusCode::NOT_FOUND, err)),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -987,12 +1032,26 @@ async fn work_prefs_post(
 
 async fn series_detail(
     State(state): State<Arc<BrainState>>,
+    headers: HeaderMap,
     AxumPath(tmdb_id): AxumPath<u64>,
-) -> Result<Json<velvet_proto::SeriesDetailResponse>, ApiError> {
-    crate::series::fetch_series_detail(&state, tmdb_id)
-        .await
-        .map(Json)
-        .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))
+) -> Result<Response, ApiError> {
+    let prefetch = is_prefetch_request(&headers);
+    let _permit = if prefetch {
+        match state.prefetch.try_acquire_prefetch() {
+            Some(permit) => Some(permit),
+            None => return Ok(StatusCode::NO_CONTENT.into_response()),
+        }
+    } else {
+        None
+    };
+    match crate::series::fetch_series_detail(&state, tmdb_id).await {
+        Ok(body) => Ok(Json(body).into_response()),
+        Err(_) if prefetch => {
+            state.prefetch.record_prefetch_failure();
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        Err(err) => Err(api_error(StatusCode::BAD_GATEWAY, err)),
+    }
 }
 
 async fn season_episodes(
@@ -1086,12 +1145,25 @@ async fn search(
 
 async fn media_detail(
     State(state): State<Arc<BrainState>>,
+    headers: HeaderMap,
     AxumPath(id): AxumPath<String>,
-) -> Result<Json<MediaItem>, ApiError> {
-    state
-        .ensure_warm_catalog()
-        .await
-        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+) -> Result<Response, ApiError> {
+    let prefetch = is_prefetch_request(&headers);
+    let _permit = if prefetch {
+        match state.prefetch.try_acquire_prefetch() {
+            Some(permit) => Some(permit),
+            None => return Ok(StatusCode::NO_CONTENT.into_response()),
+        }
+    } else {
+        None
+    };
+    if let Err(err) = state.ensure_warm_catalog().await {
+        if prefetch {
+            state.prefetch.record_prefetch_failure();
+            return Ok(StatusCode::NO_CONTENT.into_response());
+        }
+        return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, err));
+    }
     let kind = id
         .split_once(':')
         .and_then(|(prefix, _)| MediaKind::parse(prefix));
@@ -1101,19 +1173,23 @@ async fn media_detail(
     };
     let mut item = match hydrated {
         Some(item) => item,
-        None => state
-            .db
-            .get_catalog_item(&id)
-            .await
-            .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?
-            .ok_or_else(|| api_error(StatusCode::NOT_FOUND, format!("media {id} not found")))?,
+        None => match state.db.get_catalog_item(&id).await {
+            Ok(Some(item)) => item,
+            Ok(None) if prefetch => return Ok(StatusCode::NO_CONTENT.into_response()),
+            Ok(None) => return Err(api_error(StatusCode::NOT_FOUND, format!("media {id} not found"))),
+            Err(_) if prefetch => {
+                state.prefetch.record_prefetch_failure();
+                return Ok(StatusCode::NO_CONTENT.into_response());
+            }
+            Err(err) => return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, err)),
+        },
     };
     crate::anime_enrich::refresh_crosswalk_ratings(&state, std::slice::from_mut(&mut item), Some(&state)).await;
     if let Ok(Some(progress)) = state.db.latest_media_progress(&item.id, item.kind).await {
         item.progress = Some(progress);
     }
     crate::connections::attach_known_connections(&state, &mut item).await;
-    Ok(Json(item))
+    Ok(Json(item).into_response())
 }
 
 async fn resolve_stream(
@@ -1122,7 +1198,16 @@ async fn resolve_stream(
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(mut request): Json<StreamResolveRequest>,
-) -> Result<Json<velvet_proto::StreamResolveResponse>, ApiError> {
+) -> Result<Response, ApiError> {
+    let prefetch = is_prefetch_request(&headers);
+    let _permit = if prefetch {
+        match state.prefetch.try_acquire_prefetch() {
+            Some(permit) => Some(permit),
+            None => return Ok(StatusCode::NO_CONTENT.into_response()),
+        }
+    } else {
+        None
+    };
     // A device-bound TV bearer always speaks for its own TV: a forged `device_id`
     // never reaches another TV's print ledger, caps or trace.
     request.device_id = requesting_device(access.as_deref(), request.device_id.as_deref());
@@ -1134,11 +1219,17 @@ async fn resolve_stream(
     } else {
         None
     };
-    state
+    match state
         .resolve_streams_with_bitrate(request, screen_bitrate)
         .await
-        .map(Json)
-        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
+    {
+        Ok(resp) => Ok(Json(resp).into_response()),
+        Err(_) if prefetch => {
+            state.prefetch.record_prefetch_failure();
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        Err(err) => Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, err)),
+    }
 }
 
 async fn search_subtitles(
@@ -1357,6 +1448,17 @@ struct StreamPlayRequest {
     /// bearer always speaks for its own device).
     #[serde(default)]
     device_id: Option<String>,
+    /// Optional playback start timestamp (seconds) so LAN ignition targets the resume Cluster
+    /// directly instead of wasting WAN bandwidth on Cluster 1.
+    #[serde(default)]
+    start_secs: Option<f64>,
+    /// Optional bytes already cached on the client (e.g., disk capsule covering `0..512 KiB`)
+    /// so LAN ignition starts streaming immediately at the first missing byte.
+    #[serde(default)]
+    skip_head_bytes: Option<u64>,
+    /// Optional known Cluster byte offset for a mid-movie resume (from the client's cached SeekIndex).
+    #[serde(default)]
+    resume_byte_offset: Option<u64>,
 }
 
 /// Media kind implied by a media id (`movie:`, `anime:`, `al:`, `work:`, `series:`/`tv:`).
@@ -1709,13 +1811,27 @@ async fn play_stream_inner(
             .resolve_playback(stream_id)
             .await
             .map_err(|err| playback_error(err.for_remote()))?;
+        let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
+        let unforwarded_loopback = peer.is_some_and(|ip| ip.is_loopback());
+        let mut body = json!({
+            "direct_url": playback.direct_url,
+            "filename": playback.filename,
+            "size_bytes": playback.size_bytes,
+            "headers": [],
+        });
+        if state.lan_ignition.eligible(lan, unforwarded_loopback)
+            && let Some(path) = state.lan_ignition.register(
+                playback.direct_url.clone(),
+                Vec::new(),
+                playback.filename.as_deref(),
+                playback.size_bytes,
+                state.preflight.prober().allows_private(),
+            )
+        {
+            body["lan_stream_url"] = json!(format!("{}{path}", local_media_origin(&state, &headers)));
+        }
         return Ok(PlayOutcome {
-            body: json!({
-                "direct_url": playback.direct_url,
-                "filename": playback.filename,
-                "size_bytes": playback.size_bytes,
-                "headers": [],
-            }),
+            body,
             source: Some(crate::playhead::ResolvedSource {
                 origin: crate::watch::SourceOrigin::Http { url: playback.direct_url.clone(), headers: Vec::new() },
                 filename: playback.filename.clone(),
@@ -1919,15 +2035,34 @@ async fn play_stream_inner(
         playback_id.as_deref(),
         false,
     ));
+    let mut body = json!({
+        "direct_url": playback.direct_url,
+        "filename": playback.filename,
+        "size_bytes": playback.size_bytes,
+        "headers": playback.headers,
+        "playback_id": playback_id,
+        "lease_id": lease_id,
+    });
+    let unforwarded_loopback = peer.is_some_and(|ip| ip.is_loopback());
+    let ignition_hint = crate::lan_ignition::IgnitionHint {
+        start_secs: request.start_secs,
+        skip_head_bytes: request.skip_head_bytes,
+        resume_byte_offset: request.resume_byte_offset,
+    };
+    if state.lan_ignition.eligible(lan, unforwarded_loopback)
+        && let Some(path) = state.lan_ignition.register_with_hint(
+            playback.direct_url.clone(),
+            playback.headers.clone(),
+            playback.filename.as_deref(),
+            playback.size_bytes,
+            state.preflight.prober().allows_private(),
+            ignition_hint,
+        )
+    {
+        body["lan_stream_url"] = json!(format!("{}{path}", local_media_origin(&state, &headers)));
+    }
     Ok(PlayOutcome {
-        body: json!({
-            "direct_url": playback.direct_url,
-            "filename": playback.filename,
-            "size_bytes": playback.size_bytes,
-            "headers": playback.headers,
-            "playback_id": playback_id,
-            "lease_id": lease_id,
-        }),
+        body,
         source: Some(crate::playhead::ResolvedSource {
             origin: crate::watch::SourceOrigin::Http { url: playback.direct_url.clone(), headers: playback.headers.clone() },
             filename: playback.filename.clone(),
@@ -2281,13 +2416,17 @@ async fn after_debrid_play(
         state
             .subsync
             .remember_stream(&crate::preflight::normalize_hash(info_hash), key, peer, &playback.direct_url, &playback.headers);
-        state.preflight.spawn_probe(
-            state.db.clone(),
-            playback.direct_url.clone(),
-            playback.headers.clone(),
-            info_hash.to_string(),
-            key,
-        );
+        // Defer background preflight probing past the initial play-start burst so its separate
+        // HTTP client never competes with the TV / LAN ignition for first-frame WAN bandwidth.
+        let preflight = state.preflight.clone();
+        let db = state.db.clone();
+        let probe_url = playback.direct_url.clone();
+        let probe_headers = playback.headers.clone();
+        let probe_hash = info_hash.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+            preflight.spawn_probe(db, probe_url, probe_headers, probe_hash, key);
+        });
     }
     let model = match device_id {
         Some(id) => state.db.get_device(id).await.ok().flatten().map(|profile| profile.model),

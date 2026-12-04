@@ -371,9 +371,10 @@ pub const TextureCache = struct {
         }
 
         errdefer if (owned_key) |k| self.allocator.free(k);
-        const created_tid = existing == null or existing.?.tex_id == 0;
-        var tid: gl.GLuint = if (existing) |e| e.tex_id else 0;
-        if (tid == 0) gl.glGenTextures(1, &tid);
+        // Immutable glTexStorage2D cannot be called twice on one texture ID, so always allocate
+        // a fresh texture object and delete any prior ID for this key once the upload succeeds.
+        var tid: gl.GLuint = 0;
+        gl.glGenTextures(1, &tid);
         if (tid == 0) return error.GlTextureCreateFailed;
 
         // Clear any pre-existing error once before the first compressed upload in
@@ -384,10 +385,13 @@ pub const TextureCache = struct {
         uploadCompressedLevels(tid, @intCast(width), @intCast(height), @intCast(gl_format), @intCast(levels), data);
         if (!self.compressed_gl_verified) {
             if (gl.glGetError() != gl.GL_NO_ERROR) {
-                if (created_tid) gl.glDeleteTextures(1, &tid);
+                gl.glDeleteTextures(1, &tid);
                 return error.GlCompressedUploadFailed;
             }
             self.compressed_gl_verified = true;
+        }
+        if (existing) |e| {
+            if (e.tex_id != 0) gl.glDeleteTextures(1, &e.tex_id);
         }
 
         const rev = self.nextRevision();
@@ -624,25 +628,6 @@ fn uploadCompressedLevels(
     gl.glBindTexture(gl.GL_TEXTURE_2D, tid);
     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_BASE_LEVEL, 0);
     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, @intCast(levels - 1));
-    var w = width;
-    var h = height;
-    var offset: usize = 0;
-    for (0..levels) |level| {
-        const level_bytes = etc2LevelBytes(w, h) orelse unreachable;
-        gl.glCompressedTexImage2D(
-            gl.GL_TEXTURE_2D,
-            @intCast(level),
-            gl_format,
-            @intCast(w),
-            @intCast(h),
-            0,
-            @intCast(level_bytes),
-            data.ptr + offset,
-        );
-        offset += level_bytes;
-        w = @max(1, w / 2);
-        h = @max(1, h / 2);
-    }
     gl.glTexParameteri(
         gl.GL_TEXTURE_2D,
         gl.GL_TEXTURE_MIN_FILTER,
@@ -651,6 +636,33 @@ fn uploadCompressedLevels(
     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);
     gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
+    gl.glTexStorage2D(
+        gl.GL_TEXTURE_2D,
+        @intCast(levels),
+        gl_format,
+        @intCast(width),
+        @intCast(height),
+    );
+    var w = width;
+    var h = height;
+    var offset: usize = 0;
+    for (0..levels) |level| {
+        const level_bytes = etc2LevelBytes(w, h) orelse unreachable;
+        gl.glCompressedTexSubImage2D(
+            gl.GL_TEXTURE_2D,
+            @intCast(level),
+            0,
+            0,
+            @intCast(w),
+            @intCast(h),
+            gl_format,
+            @intCast(level_bytes),
+            data.ptr + offset,
+        );
+        offset += level_bytes;
+        w = @max(1, w / 2);
+        h = @max(1, h / 2);
+    }
 }
 
 pub fn hashF(x: u32) f32 {

@@ -923,9 +923,7 @@ const Sim = struct {
         if (self.eng.frame_status & 1 == 0) return error.SettingsJsonDidNotMarkDirty;
         self.settle(1);
 
-        self.dpad(.down); // About Velvet
-        self.dpad(.down); // Clear local cache
-        self.dpad(.down); // Reset settings
+        while (self.eng.state.focusedSettingsRow() != .reset_settings) self.dpad(.down);
         self.settle(1);
         self.dpad(.select);
         if (self.eng.frame_status & 1 == 0 or !self.eng.state.settings_reset_armed)
@@ -983,7 +981,8 @@ const Sim = struct {
         state.reduced_motion = true;
         self.eng.setPlaybackState(true, false, 1, 100, "Stress test", "4K");
         self.settle(1);
-        if (self.eng.frame_status & 1 == 0) return error.MissingOsdTimerStatus;
+        // Steady OSD auto-hide rides the 4 Hz slow tick (bit 3) rather than pinning 60 fps (bit 0).
+        if ((self.eng.frame_status & 8) == 0 or (self.eng.frame_status & 1) != 0) return error.MissingOsdTimerStatus;
         self.eng.state.playback.osd_timer = 0;
         self.eng.state.osd_alpha.snap(0);
         self.eng.state.pushCommand("{}");
@@ -1844,7 +1843,7 @@ pub fn main() !void {
     try sim.checkFrameStatusAndLayout();
     const ui = eng.ui;
     const atlas = eng.renderer.text_atlas;
-    const bitmap = atlas.bitmap.?.ptr;
+    if (atlas.bitmap != null) return error.AtlasCpuBufferRetained;
     // Replace the context while keeping the engine and all CPU-side layout resources.
     var replacement = try EglHeadless.init();
     defer {
@@ -1854,11 +1853,11 @@ pub fn main() !void {
     try eng.recreateGl(SIM_W, SIM_H);
     engine_needs_cleanup = false;
     defer eng.deinit();
-    if (eng.ui != ui or eng.renderer.text_atlas != atlas or atlas.bitmap.?.ptr != bitmap or atlas.inflate_ns != 0)
+    if (eng.ui != ui or eng.renderer.text_atlas != atlas or atlas.bitmap != null or atlas.tex_id == 0)
         return error.RecreatedCpuResources;
     sim.settle(1);
     if (eng.renderer.draws == 0 or gl.glGetError() != gl.GL_NO_ERROR) return error.RecreatedGlResourcesInvalid;
-    std.debug.print("[velvet-sim] Context recreation retained Clay and the decoded atlas\n", .{});
+    std.debug.print("[velvet-sim] Context recreation retained Clay and metrics, re-uploaded R11_EAC, and freed CPU buffer\n", .{});
 
     std.debug.print("[velvet-sim] All {d} v2 captures rendered successfully!\n", .{sim.count});
 }

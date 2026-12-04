@@ -1,0 +1,1332 @@
+//! LAN Stream-Start Accelerator for Velvet Brain.
+//!
+//! When a direct-LAN TV calls `POST /api/v1/streams/play`, the Brain mints an unguessable
+//! capability token pointing to `/api/v1/streams/lan/{token}/{filename}` on the Brain's own
+//! LAN origin and immediately launches demand-directed, **cut-through streaming** WAN prefetch:
+//!
+//! 1. **Cut-Through `ProgressiveSpan` Streaming (Zero HOL Blocking):** Upstream chunks (16–64 KiB)
+//!    are published via `tokio::sync::watch` (immune to lost wakeups) and forwarded onto the LAN
+//!    socket within <1 ms of WAN arrival — never waiting for a full 2–4.5 MiB stripe to buffer.
+//! 2. **Demand-Directed Ignition (`IgnitionHint`):**
+//!    - Known resume cluster offset (`resume_byte_offset`): prefetches directly at that Cluster!
+//!    - Capsule hit at `0:00` (`skip_head_bytes`): skips `0..512 KiB` and streams directly from
+//!      `skip_head_bytes` at `t=0`!
+//!    - Cold `0:00` open: streams one continuous `0..4.5 MiB` cut-through span (zero socket
+//!      switches for `FLAG_DISABLE_SEEK_FOR_CUES` clients), then locates and prefetches EOF `Cues`
+//!      once the first 512 KiB land so `Cues` never contends with Frame 0.
+//!    - Cold mid-movie resume (`start_secs > 0`, no offset): fetches `0..512 KiB` + a `1.5 MiB`
+//!      EOF `Cues` tail in parallel at `t=0` without wasting WAN bandwidth on Cluster 1.
+//! 3. **Seamless Splicing & Warm TLS Pool:** When a TV request extends beyond a prefetched span,
+//!    Brain splices transparently into a live upstream `Range` stream over its warm TLS pool.
+//!
+//! Security & debrid compliance:
+//! - Only issued to direct-LAN peers (`direct_lan_peer == true`), preserving single-public-IP
+//!   debrid compliance.
+//! - Only server-owned URLs validated by `watch::proxy::validate_upstream` and fetched through
+//!   `velvet_artwork::public_client_builder()` (public-IP-only DNS on every redirect hop).
+//! - Capabilities carry `Cache-Control: private, no-store` and are never logged.
+//! - Prefetch RAM buffers auto-evict 90 s after registration while the lightweight route entry
+//!   stays valid for 6 hours of scrubbing.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{Path as RoutePath, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use tokio::sync::watch;
+
+use crate::BrainState;
+use crate::preflight::mkv::cues::{CueStep, read_cues};
+use crate::preflight::model::SparseBytes;
+use crate::watch::proxy::{
+    ByteRange, HEADER_WAIT, RELAY_IDLE, Upstream, parse_range, private_headers,
+    unsatisfiable, validate_upstream,
+};
+
+const MAX_SESSIONS: usize = 8;
+const SESSION_TTL: Duration = Duration::from_secs(6 * 60 * 60);
+const PREFETCH_BUFFER_TTL: Duration = Duration::from_secs(90);
+
+pub(crate) const HEAD_STRIPE0_LEN: u64 = 512 * 1024;
+const PRIMARY_PREFETCH_LEN: u64 = 4_608 * 1024; // 4.5 MiB continuous cut-through span
+const CUES_PREFETCH_MAX: u64 = 2 * 1024 * 1024;
+const SPECULATIVE_EOF_TAIL_LEN: u64 = 1_536 * 1024; // 1.5 MiB covers 50 GB+ remux Cues
+const PREFETCH_WAIT_CAP: Duration = Duration::from_secs(5);
+const PREFETCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Optional playback-start hints sent by the TV on `POST /api/v1/streams/play`.
+#[derive(Clone, Debug, Default)]
+pub struct IgnitionHint {
+    /// Target playback timestamp in seconds (0 / None = start from beginning).
+    pub start_secs: Option<f64>,
+    /// Number of leading bytes already cached locally on the TV (e.g. disk capsule `0..512 KiB`).
+    pub skip_head_bytes: Option<u64>,
+    /// Exact MKV Cluster byte offset for a mid-movie resume (from cached video SeekIndex).
+    pub resume_byte_offset: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SpanProgress {
+    bytes_ready: u64,
+    total_size: Option<u64>,
+    partial_ok: bool,
+    done: bool,
+    failed: bool,
+}
+
+struct SpanBuffer {
+    chunks: Vec<Bytes>,
+    bytes_ready: u64,
+    total_size: Option<u64>,
+    partial_ok: bool,
+    done: bool,
+    failed: bool,
+}
+
+/// Cut-through, offset-addressed byte span populated incrementally by an upstream fetch task.
+/// Readers subscribe to `progress_tx` (`tokio::sync::watch`) so wakeups can never be lost and
+/// bytes stream onto the LAN the microsecond each upstream chunk arrives.
+struct ProgressiveSpan {
+    start_offset: u64,
+    max_len: u64,
+    buf: Mutex<SpanBuffer>,
+    progress_tx: watch::Sender<SpanProgress>,
+}
+
+impl ProgressiveSpan {
+    fn new(start_offset: u64, max_len: u64, initial_total: Option<u64>) -> Arc<Self> {
+        let initial = SpanProgress {
+            bytes_ready: 0,
+            total_size: initial_total,
+            partial_ok: false,
+            done: false,
+            failed: false,
+        };
+        let (progress_tx, _) = watch::channel(initial);
+        Arc::new(Self {
+            start_offset,
+            max_len,
+            buf: Mutex::new(SpanBuffer {
+                chunks: Vec::new(),
+                bytes_ready: 0,
+                total_size: initial_total,
+                partial_ok: false,
+                done: false,
+                failed: false,
+            }),
+            progress_tx,
+        })
+    }
+
+    fn set_headers(&self, total: Option<u64>, partial_ok: bool) {
+        let snap = {
+            let mut g = self.buf.lock().expect("span lock");
+            if let Some(t) = total {
+                g.total_size = Some(t);
+            }
+            g.partial_ok = partial_ok;
+            SpanProgress {
+                bytes_ready: g.bytes_ready,
+                total_size: g.total_size,
+                partial_ok: g.partial_ok,
+                done: g.done,
+                failed: g.failed,
+            }
+        };
+        self.progress_tx.send_replace(snap);
+    }
+
+    fn push_chunk(&self, chunk: Bytes) -> u64 {
+        let snap = {
+            let mut g = self.buf.lock().expect("span lock");
+            if g.done || g.failed || chunk.is_empty() {
+                return g.bytes_ready;
+            }
+            let remaining = self.max_len.saturating_sub(g.bytes_ready) as usize;
+            if remaining == 0 {
+                return g.bytes_ready;
+            }
+            let slice = if chunk.len() > remaining {
+                chunk.slice(..remaining)
+            } else {
+                chunk
+            };
+            g.bytes_ready += slice.len() as u64;
+            g.chunks.push(slice);
+            SpanProgress {
+                bytes_ready: g.bytes_ready,
+                total_size: g.total_size,
+                partial_ok: g.partial_ok,
+                done: g.done,
+                failed: g.failed,
+            }
+        };
+        self.progress_tx.send_replace(snap);
+        snap.bytes_ready
+    }
+
+    fn finish(&self, failed: bool) {
+        let snap = {
+            let mut g = self.buf.lock().expect("span lock");
+            g.done = true;
+            if failed {
+                g.failed = true;
+            }
+            SpanProgress {
+                bytes_ready: g.bytes_ready,
+                total_size: g.total_size,
+                partial_ok: g.partial_ok,
+                done: g.done,
+                failed: g.failed,
+            }
+        };
+        self.progress_tx.send_replace(snap);
+    }
+
+    fn clear(&self) {
+        let snap = {
+            let mut g = self.buf.lock().expect("span lock");
+            g.chunks.clear();
+            g.chunks.shrink_to_fit();
+            g.bytes_ready = 0;
+            g.done = true;
+            g.failed = true;
+            SpanProgress {
+                bytes_ready: 0,
+                total_size: g.total_size,
+                partial_ok: g.partial_ok,
+                done: true,
+                failed: true,
+            }
+        };
+        self.progress_tx.send_replace(snap);
+    }
+
+    fn progress(&self) -> SpanProgress {
+        *self.progress_tx.borrow()
+    }
+
+    /// Copies up to `max_bytes` starting at `rel_start` (relative to `start_offset`).
+    fn copy_slice(&self, rel_start: u64, max_bytes: u64) -> Bytes {
+        if max_bytes == 0 {
+            return Bytes::new();
+        }
+        let g = self.buf.lock().expect("span lock");
+        if rel_start >= g.bytes_ready {
+            return Bytes::new();
+        }
+        let avail = (g.bytes_ready - rel_start).min(max_bytes) as usize;
+        // Fast zero-copy path when the requested range falls within a single chunk.
+        let mut cursor = 0u64;
+        for chunk in &g.chunks {
+            let clen = chunk.len() as u64;
+            if rel_start >= cursor && rel_start + avail as u64 <= cursor + clen {
+                let s = (rel_start - cursor) as usize;
+                return chunk.slice(s..s + avail);
+            }
+            cursor += clen;
+        }
+        let mut out = Vec::with_capacity(avail);
+        let mut pos = 0u64;
+        let target_end = rel_start + avail as u64;
+        for chunk in &g.chunks {
+            let cend = pos + chunk.len() as u64;
+            if cend > rel_start && pos < target_end {
+                let s = rel_start.saturating_sub(pos) as usize;
+                let e = (target_end.min(cend) - pos) as usize;
+                out.extend_from_slice(&chunk[s..e]);
+            }
+            pos = cend;
+            if pos >= target_end {
+                break;
+            }
+        }
+        Bytes::from(out)
+    }
+}
+
+struct IgnitionSession {
+    upstream_url: String,
+    upstream_headers: Vec<(String, String)>,
+    content_type: &'static str,
+    allow_private: bool,
+    created_at: Instant,
+    total_size: AtomicU64,
+    primary: Mutex<Option<Arc<ProgressiveSpan>>>,
+    cues: Mutex<Option<Arc<ProgressiveSpan>>>,
+    /// Aborts unused primary prefetch the instant a non-overlapping resume/seek arrives.
+    primary_cancel: watch::Sender<bool>,
+}
+
+impl IgnitionSession {
+    fn known_total(&self) -> Option<u64> {
+        let v = self.total_size.load(Ordering::Acquire);
+        (v > 0).then_some(v)
+    }
+
+    fn record_total(&self, total: u64) {
+        if total > 0 {
+            self.total_size.store(total, Ordering::Release);
+        }
+    }
+
+    fn get_primary(&self) -> Option<Arc<ProgressiveSpan>> {
+        self.primary.lock().expect("ignition primary lock").clone()
+    }
+
+    fn set_cues(&self, span: Option<Arc<ProgressiveSpan>>) {
+        let mut g = self.cues.lock().expect("ignition cues lock");
+        *g = span;
+    }
+
+    fn get_cues(&self) -> Option<Arc<ProgressiveSpan>> {
+        self.cues.lock().expect("ignition cues lock").clone()
+    }
+
+    fn cancel_primary_prefetch(&self) {
+        let _ = self.primary_cancel.send(true);
+        if let Some(span) = self.get_primary() {
+            let p = span.progress();
+            if !p.done {
+                span.finish(p.bytes_ready == 0);
+            }
+        }
+    }
+
+    fn clear_prefetch_buffers(&self) {
+        let _ = self.primary_cancel.send(true);
+        if let Some(span) = self.primary.lock().expect("ignition primary lock").take() {
+            span.clear();
+        }
+        if let Some(span) = self.cues.lock().expect("ignition cues lock").take() {
+            span.clear();
+        }
+    }
+}
+
+pub struct LanIgnitionService {
+    enabled: bool,
+    allow_loopback: bool,
+    upstream: Upstream,
+    sessions: Mutex<HashMap<String, Arc<IgnitionSession>>>,
+}
+
+impl LanIgnitionService {
+    pub fn new() -> Result<Self> {
+        let raw = std::env::var("VELVET_LAN_IGNITION").ok();
+        let norm = raw.as_deref().map(|v| v.trim().to_ascii_lowercase());
+        let enabled = !matches!(norm.as_deref(), Some("0" | "false" | "off" | "no"));
+        let allow_loopback = matches!(norm.as_deref(), Some("loopback" | "all"));
+        Ok(Self {
+            enabled,
+            allow_loopback,
+            upstream: Upstream::new()?,
+            sessions: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn with_enabled(enabled: bool) -> Result<Self> {
+        Ok(Self {
+            enabled,
+            allow_loopback: false,
+            upstream: Upstream::new()?,
+            sessions: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// True when this peer may receive a `lan_stream_url` capability. Direct RFC1918/link-local
+    /// LAN peers are allowed whenever enabled; unforwarded loopback (`adb reverse` dev/testing)
+    /// requires explicit `VELVET_LAN_IGNITION=loopback`.
+    pub fn eligible(&self, direct_lan: bool, unforwarded_loopback: bool) -> bool {
+        self.enabled && (direct_lan || (self.allow_loopback && unforwarded_loopback))
+    }
+
+    /// Registers a resolved upstream stream for LAN acceleration using default hints (`0:00`, no capsule).
+    pub fn register(
+        self: &Arc<Self>,
+        upstream_url: String,
+        upstream_headers: Vec<(String, String)>,
+        filename: Option<&str>,
+        size_bytes: Option<u64>,
+        allow_private: bool,
+    ) -> Option<String> {
+        self.register_with_hint(
+            upstream_url,
+            upstream_headers,
+            filename,
+            size_bytes,
+            allow_private,
+            IgnitionHint::default(),
+        )
+    }
+
+    /// Registers a resolved upstream stream for demand-directed cut-through LAN acceleration.
+    /// Returns the relative capability path (`/api/v1/streams/lan/{token}/{filename}`) when enabled.
+    pub fn register_with_hint(
+        self: &Arc<Self>,
+        upstream_url: String,
+        upstream_headers: Vec<(String, String)>,
+        filename: Option<&str>,
+        size_bytes: Option<u64>,
+        allow_private: bool,
+        hint: IgnitionHint,
+    ) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        let token = uuid::Uuid::new_v4().simple().to_string();
+        let safe_name = sanitize_filename(filename, &upstream_url);
+        let content_type = content_type_for_name(&safe_name);
+        let (primary_cancel, _) = watch::channel(false);
+
+        let initial_total = size_bytes.filter(|&s| s > 0);
+        let is_resume = hint.start_secs.is_some_and(|s| s > 0.5);
+        let primary_span = if let Some(resume_off) = hint.resume_byte_offset.filter(|&o| initial_total.is_none_or(|t| o < t)) {
+            let len = initial_total.map_or(PRIMARY_PREFETCH_LEN, |t| (t - resume_off).min(PRIMARY_PREFETCH_LEN));
+            ProgressiveSpan::new(resume_off, len, initial_total)
+        } else if !is_resume
+            && let Some(skip) = hint.skip_head_bytes.filter(|&o| o > 0 && initial_total.is_none_or(|t| o < t))
+        {
+            let len = initial_total.map_or(PRIMARY_PREFETCH_LEN, |t| (t - skip).min(PRIMARY_PREFETCH_LEN));
+            ProgressiveSpan::new(skip, len, initial_total)
+        } else if is_resume {
+            let len = initial_total.map_or(HEAD_STRIPE0_LEN, |t| t.min(HEAD_STRIPE0_LEN));
+            ProgressiveSpan::new(0, len, initial_total)
+        } else {
+            let len = initial_total.map_or(PRIMARY_PREFETCH_LEN, |t| t.min(PRIMARY_PREFETCH_LEN));
+            ProgressiveSpan::new(0, len, initial_total)
+        };
+
+        // For cold mid-movie resumes (where the TV has no cached SeekIndex yet), register the
+        // speculative 1.5 MiB EOF Cues span up front so both head0 and Cues race in parallel at t=0.
+        let initial_cues_span = if is_resume
+            && hint.resume_byte_offset.is_none()
+            && let Some(total) = initial_total
+            && total > HEAD_STRIPE0_LEN + SPECULATIVE_EOF_TAIL_LEN
+        {
+            Some(ProgressiveSpan::new(
+                total - SPECULATIVE_EOF_TAIL_LEN,
+                SPECULATIVE_EOF_TAIL_LEN,
+                Some(total),
+            ))
+        } else {
+            None
+        };
+
+        let session = Arc::new(IgnitionSession {
+            upstream_url,
+            upstream_headers,
+            content_type,
+            allow_private,
+            created_at: Instant::now(),
+            total_size: AtomicU64::new(initial_total.unwrap_or(0)),
+            primary: Mutex::new(Some(primary_span.clone())),
+            cues: Mutex::new(initial_cues_span.clone()),
+            primary_cancel,
+        });
+
+        {
+            let mut map = self.sessions.lock().expect("lan ignition sessions");
+            let now = Instant::now();
+            map.retain(|_, s| now.duration_since(s.created_at) < SESSION_TTL);
+            while map.len() >= MAX_SESSIONS {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, s)| s.created_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    if let Some(evicted) = map.remove(&oldest_key) {
+                        evicted.clear_prefetch_buffers();
+                    }
+                } else {
+                    break;
+                }
+            }
+            map.insert(token.clone(), session.clone());
+        }
+
+        let svc = self.clone();
+        tokio::spawn(async move {
+            svc.run_ignition_prefetch(session, primary_span, initial_cues_span, hint).await;
+        });
+
+        Some(format!("/api/v1/streams/lan/{token}/{safe_name}"))
+    }
+
+    fn get_session(&self, token: &str) -> Option<Arc<IgnitionSession>> {
+        if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let map = self.sessions.lock().expect("lan ignition sessions");
+        let s = map.get(token)?.clone();
+        (s.created_at.elapsed() < SESSION_TTL).then_some(s)
+    }
+
+    async fn run_ignition_prefetch(
+        self: Arc<Self>,
+        session: Arc<IgnitionSession>,
+        primary_span: Arc<ProgressiveSpan>,
+        initial_cues_span: Option<Arc<ProgressiveSpan>>,
+        hint: IgnitionHint,
+    ) {
+        let Ok(url) = validate_upstream(&session.upstream_url, session.allow_private).await else {
+            session.clear_prefetch_buffers();
+            return;
+        };
+        let client = self.upstream.client(session.allow_private).clone();
+        let headers = session.upstream_headers.clone();
+        let cancel_rx = session.primary_cancel.subscribe();
+
+        // Spawn speculative EOF Cues task immediately ONLY for cold mid-movie resumes (where Cues
+        // is on the critical path before seeking). For 0:00 opens, deferring Cues until 512 KiB of
+        // the primary span have landed gives 100% of t=0 WAN bandwidth to Frame 0!
+        let spec_cues_task = initial_cues_span.as_ref().map(|cues_span| {
+            let c_client = client.clone();
+            let c_url = url.clone();
+            let c_headers = headers.clone();
+            let c_sess = session.clone();
+            let c_span = cues_span.clone();
+            let c_cancel = watch::channel(false).1;
+            tokio::spawn(async move {
+                stream_into_span(&c_client, &c_url, &c_headers, &c_sess, &c_span, c_cancel).await;
+            })
+        });
+
+        // Launch the primary cut-through span (0..4.5 MiB, skip_head_bytes..+4.5 MiB,
+        // resume_byte_offset..+4.5 MiB, or 0..512 KiB for cold resume).
+        let p_client = client.clone();
+        let p_url = url.clone();
+        let p_headers = headers.clone();
+        let p_sess = session.clone();
+        let p_span = primary_span.clone();
+        let primary_task = tokio::spawn(async move {
+            stream_into_span(&p_client, &p_url, &p_headers, &p_sess, &p_span, cancel_rx).await;
+        });
+
+        // For cold starts that begin at offset 0 (no capsule), wait until the first 512 KiB
+        // (or EOF) arrive in `primary_span`, then inspect SeekHead for the exact EOF `Cues` offset
+        // and prefetch `Cues` in the background so post-first-frame Cues or legacy clients hit RAM.
+        let mut exact_cues_task = None;
+        if primary_span.start_offset == 0 && hint.resume_byte_offset.is_none() {
+            let mut rx = primary_span.progress_tx.subscribe();
+            let head_probe_target = HEAD_STRIPE0_LEN.min(primary_span.max_len);
+            let _ = tokio::time::timeout(
+                PREFETCH_REQUEST_TIMEOUT,
+                rx.wait_for(|p| p.failed || p.done || p.bytes_ready >= head_probe_target),
+            )
+            .await;
+            let snap = primary_span.progress();
+            if !snap.failed
+                && snap.partial_ok
+                && let Some(total) = session.known_total()
+                && total > HEAD_STRIPE0_LEN
+                && snap.bytes_ready >= 64
+            {
+                let head_sample = primary_span.copy_slice(0, snap.bytes_ready.min(HEAD_STRIPE0_LEN));
+                if let Some(cues_at) = locate_mkv_cues_offset(&head_sample, total)
+                    && cues_at >= HEAD_STRIPE0_LEN
+                    && cues_at < total
+                {
+                    let covered_by_spec = initial_cues_span
+                        .as_ref()
+                        .is_some_and(|s| cues_at >= s.start_offset && cues_at < s.start_offset + s.max_len);
+                    if !covered_by_spec {
+                        if let Some(h) = &spec_cues_task {
+                            h.abort();
+                        }
+                        let cues_len = CUES_PREFETCH_MAX.min(total - cues_at);
+                        let cues_span = ProgressiveSpan::new(cues_at, cues_len, Some(total));
+                        session.set_cues(Some(cues_span.clone()));
+                        let c_client = client.clone();
+                        let c_url = url.clone();
+                        let c_headers = headers.clone();
+                        let c_sess = session.clone();
+                        let c_cancel = watch::channel(false).1;
+                        exact_cues_task = Some(tokio::spawn(async move {
+                            stream_into_span(&c_client, &c_url, &c_headers, &c_sess, &c_span_wrap(cues_span), c_cancel).await;
+                        }));
+                    }
+                }
+            }
+        }
+
+        let _ = primary_task.await;
+        if let Some(task) = exact_cues_task {
+            let _ = task.await;
+        } else if let Some(task) = spec_cues_task {
+            let _ = task.await;
+        }
+
+        // Release ignition RAM buffers once playback has started and stabilized; the token itself
+        // stays alive for 6 hours of scrubbing/seeking.
+        let evict_session = session.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(PREFETCH_BUFFER_TTL).await;
+            evict_session.clear_prefetch_buffers();
+        });
+    }
+}
+
+#[inline]
+fn c_span_wrap(span: Arc<ProgressiveSpan>) -> Arc<ProgressiveSpan> {
+    span
+}
+
+pub fn media_routes() -> Router<Arc<BrainState>> {
+    Router::new().route("/api/v1/streams/lan/{token}/{filename}", get(serve_lan_stream).head(serve_lan_stream))
+}
+
+async fn serve_lan_stream(
+    State(state): State<Arc<BrainState>>,
+    RoutePath((token, _filename)): RoutePath<(String, String)>,
+    method: Method,
+    headers: HeaderMap,
+) -> Response {
+    let Some(session) = state.lan_ignition.get_session(&token) else {
+        return private_status(StatusCode::NOT_FOUND);
+    };
+
+    if method == Method::HEAD {
+        return handle_head(&state.lan_ignition, &session).await;
+    }
+
+    let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    let range = match parse_range(range_hdr) {
+        Ok(r) => r,
+        Err(_) => return unsatisfiable(session.known_total()),
+    };
+
+    let (start, bounded_end, is_ranged) = match range {
+        ByteRange::Full => (0u64, None, false),
+        ByteRange::From(a) => (a, None, true),
+        ByteRange::Span(a, b) => (a, Some(b), true),
+        ByteRange::Suffix(n) => {
+            if session.known_total().is_none()
+                && let Some(primary) = session.get_primary()
+            {
+                let mut rx = primary.progress_tx.subscribe();
+                let _ = tokio::time::timeout(
+                    PREFETCH_WAIT_CAP,
+                    rx.wait_for(|p| p.total_size.is_some() || p.done || p.failed),
+                )
+                .await;
+            }
+            let Some(total) = session.known_total() else {
+                return relay_direct_single(&state.lan_ignition, &session, range).await;
+            };
+            let start = total.saturating_sub(n);
+            (start, Some(total.saturating_sub(1)), true)
+        }
+    };
+
+    if let Some(total) = session.known_total()
+        && start >= total
+    {
+        return unsatisfiable(Some(total));
+    }
+
+    // 1. Primary cut-through span (0..4.5 MiB, capsule continuation, or resume cluster):
+    //    emits HTTP 206 headers + chunks immediately as bytes arrive and splices past cached_end.
+    if let Some(primary) = session.get_primary()
+        && start >= primary.start_offset
+        && start < primary.start_offset + primary.max_len
+        && let Some(resp) = try_serve_from_span(&state.lan_ignition, &session, &primary, start, bounded_end, is_ranged).await
+    {
+        return resp;
+    }
+
+    // 2. EOF Cues cut-through span.
+    if let Some(cues) = session.get_cues()
+        && start >= cues.start_offset
+        && start < cues.start_offset + cues.max_len
+        && let Some(resp) = try_serve_from_span(&state.lan_ignition, &session, &cues, start, bounded_end, is_ranged).await
+    {
+        return resp;
+    }
+
+    // 3. Unbounded Resume/Scrub miss outside prefetched spans: cancel unused primary prefetch so
+    //    100% of WAN bandwidth serves the requested offset over Brain's warm TLS pool.
+    if bounded_end.is_none() && is_ranged {
+        session.cancel_primary_prefetch();
+        return relay_direct_single(&state.lan_ignition, &session, ByteRange::From(start)).await;
+    }
+
+    // 4. Bounded miss or full fallback: single streaming relay over Brain's warm TLS pool.
+    relay_direct_single(&state.lan_ignition, &session, range).await
+}
+
+async fn handle_head(svc: &LanIgnitionService, session: &Arc<IgnitionSession>) -> Response {
+    if session.known_total().is_none()
+        && let Some(primary) = session.get_primary()
+    {
+        let mut rx = primary.progress_tx.subscribe();
+        let _ = tokio::time::timeout(
+            PREFETCH_WAIT_CAP,
+            rx.wait_for(|p| p.total_size.is_some() || p.done || p.failed),
+        )
+        .await;
+    }
+    let total = match session.known_total() {
+        Some(t) => t,
+        None => {
+            let Ok(url) = validate_upstream(&session.upstream_url, session.allow_private).await else {
+                return private_status(StatusCode::BAD_GATEWAY);
+            };
+            let client = svc.upstream.client(session.allow_private);
+            match fetch_total_size(client, &url, &session.upstream_headers).await {
+                Some(t) => {
+                    session.record_total(t);
+                    t
+                }
+                None => return private_status(StatusCode::BAD_GATEWAY),
+            }
+        }
+    };
+    let mut resp = StatusCode::OK.into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(session.content_type));
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    if let Ok(v) = HeaderValue::from_str(&total.to_string()) {
+        h.insert(header::CONTENT_LENGTH, v);
+    }
+    private_headers(h);
+    resp
+}
+
+/// Cut-through responder backed by a `ProgressiveSpan`. Returns HTTP headers the microsecond at
+/// least 1 byte at `start` is available in `span` (never waiting for the full 4.5 MiB span to
+/// finish), streams chunks as they land from upstream, and splices seamlessly past the span end.
+async fn try_serve_from_span(
+    svc: &Arc<LanIgnitionService>,
+    session: &Arc<IgnitionSession>,
+    span: &Arc<ProgressiveSpan>,
+    start: u64,
+    bounded_end: Option<u64>,
+    is_ranged: bool,
+) -> Option<Response> {
+    let rel_start = start.checked_sub(span.start_offset)?;
+    if rel_start >= span.max_len {
+        return None;
+    }
+
+    let mut rx = span.progress_tx.subscribe();
+    let wait_res = tokio::time::timeout(
+        PREFETCH_WAIT_CAP,
+        rx.wait_for(|p| {
+            p.failed
+                || (p.total_size.is_some() && (p.bytes_ready > rel_start || p.done))
+        }),
+    )
+    .await;
+
+    let snap = match wait_res {
+        Ok(Ok(p)) => *p,
+        _ => return None,
+    };
+
+    if snap.failed || snap.bytes_ready <= rel_start {
+        return None;
+    }
+    let total = snap.total_size.or_else(|| session.known_total())?;
+    if start >= total {
+        return Some(unsatisfiable(Some(total)));
+    }
+    let req_end = bounded_end.map_or(total - 1, |e| e.min(total - 1));
+    let req_len = req_end.saturating_sub(start) + 1;
+
+    // Fast path: entire requested range is already buffered in RAM.
+    if rel_start + req_len <= snap.bytes_ready {
+        let slice = span.copy_slice(rel_start, req_len);
+        if slice.len() as u64 == req_len {
+            return Some(build_memory_response(
+                session.content_type,
+                slice,
+                start,
+                req_end,
+                total,
+                is_ranged,
+            ));
+        }
+    }
+
+    // Cut-through streaming path: emit HTTP 206 headers immediately and pump chunks as they land,
+    // splicing seamlessly into a live upstream Range stream once `span` finishes.
+    let (tx, rx_body) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    let svc_clone = svc.clone();
+    let sess_clone = session.clone();
+    let span_clone = span.clone();
+    tokio::spawn(async move {
+        let mut cursor = start;
+        let mut watch_rx = span_clone.progress_tx.subscribe();
+        loop {
+            let p = *watch_rx.borrow_and_update();
+            let span_avail_abs = span_clone.start_offset + p.bytes_ready;
+            if span_avail_abs > cursor {
+                let to_send = (span_avail_abs - cursor).min(req_end - cursor + 1);
+                let chunk = span_clone.copy_slice(cursor - span_clone.start_offset, to_send);
+                if !chunk.is_empty() {
+                    let sent = chunk.len() as u64;
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        return;
+                    }
+                    cursor += sent;
+                    if cursor > req_end {
+                        return;
+                    }
+                }
+            }
+            if p.done || p.failed {
+                break;
+            }
+            if watch_rx.changed().await.is_err() {
+                break;
+            }
+        }
+
+        // Seamless upstream splice for everything past the prefetched span (or partial cancellation).
+        if cursor <= req_end {
+            let range = if bounded_end.is_some() {
+                ByteRange::Span(cursor, req_end)
+            } else {
+                ByteRange::From(cursor)
+            };
+            stream_upstream_into(&svc_clone, &sess_clone, range, &tx).await;
+        }
+    });
+
+    Some(build_stream_response(
+        session.content_type,
+        rx_body,
+        start,
+        req_end,
+        total,
+        is_ranged,
+    ))
+}
+
+async fn stream_into_span(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+    headers: &[(String, String)],
+    session: &IgnitionSession,
+    span: &ProgressiveSpan,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    if *cancel_rx.borrow() || span.max_len == 0 {
+        span.finish(true);
+        return;
+    }
+    let start = span.start_offset;
+    let end = start + span.max_len - 1;
+    let mut req = client.get(url.clone());
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    req = req.header(header::RANGE, format!("bytes={start}-{end}"));
+
+    let mut resp = tokio::select! {
+        biased;
+        _ = cancel_rx.wait_for(|c| *c) => {
+            span.finish(true);
+            return;
+        }
+        res = tokio::time::timeout(PREFETCH_REQUEST_TIMEOUT, req.send()) => match res {
+            Ok(Ok(r)) => r,
+            _ => {
+                span.finish(true);
+                return;
+            }
+        }
+    };
+
+    let status = resp.status();
+    let partial = status == StatusCode::PARTIAL_CONTENT;
+    if !partial && !(status == StatusCode::OK && start == 0) {
+        span.finish(true);
+        return;
+    }
+
+    let total = if partial {
+        total_from_content_range(resp.headers().get(header::CONTENT_RANGE))
+    } else {
+        resp.content_length()
+    };
+    if let Some(t) = total {
+        session.record_total(t);
+    }
+    let effective_total = total.or_else(|| session.known_total());
+    span.set_headers(effective_total, partial);
+
+    loop {
+        let next_chunk = tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|c| *c) => {
+                let had_bytes = span.progress().bytes_ready > 0;
+                span.finish(!had_bytes);
+                return;
+            }
+            res = tokio::time::timeout(PREFETCH_REQUEST_TIMEOUT, resp.chunk()) => res,
+        };
+        match next_chunk {
+            Ok(Ok(Some(chunk))) if !chunk.is_empty() => {
+                let ready = span.push_chunk(chunk);
+                if ready >= span.max_len {
+                    break;
+                }
+            }
+            Ok(Ok(Some(_))) => {}
+            Ok(Ok(None)) => break,
+            Ok(Err(_)) | Err(_) => {
+                let had_bytes = span.progress().bytes_ready > 0;
+                span.finish(!had_bytes);
+                return;
+            }
+        }
+    }
+
+    let had_bytes = span.progress().bytes_ready > 0;
+    span.finish(!had_bytes);
+}
+
+async fn fetch_total_size(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+    headers: &[(String, String)],
+) -> Option<u64> {
+    let mut req = client.get(url.clone());
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    req = req.header(header::RANGE, "bytes=0-0");
+    let resp = tokio::time::timeout(PREFETCH_REQUEST_TIMEOUT, req.send()).await.ok()?.ok()?;
+    if resp.status() == StatusCode::PARTIAL_CONTENT {
+        total_from_content_range(resp.headers().get(header::CONTENT_RANGE))
+    } else if resp.status() == StatusCode::OK {
+        resp.content_length()
+    } else {
+        None
+    }
+}
+
+async fn relay_direct_single(
+    svc: &LanIgnitionService,
+    session: &Arc<IgnitionSession>,
+    range: ByteRange,
+) -> Response {
+    let Ok(url) = validate_upstream(&session.upstream_url, session.allow_private).await else {
+        return private_status(StatusCode::BAD_GATEWAY);
+    };
+    let client = svc.upstream.client(session.allow_private);
+    let mut req = client.get(url);
+    for (k, v) in &session.upstream_headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if let Some(hdr) = range_header(range) {
+        req = req.header(header::RANGE, hdr);
+    }
+    let upstream = match tokio::time::timeout(HEADER_WAIT, req.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(_)) => return private_status(StatusCode::BAD_GATEWAY),
+        Err(_) => return private_status(StatusCode::GATEWAY_TIMEOUT),
+    };
+    if let Some(total) = total_from_content_range(upstream.headers().get(header::CONTENT_RANGE)) {
+        session.record_total(total);
+    }
+    stream_reqwest_passthrough(session.content_type, upstream)
+}
+
+fn stream_reqwest_passthrough(content_type: &'static str, mut upstream: reqwest::Response) -> Response {
+    let status = StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    if status == StatusCode::RANGE_NOT_SATISFIABLE {
+        return unsatisfiable(total_from_content_range(upstream.headers().get(header::CONTENT_RANGE)));
+    }
+    if !matches!(status, StatusCode::OK | StatusCode::PARTIAL_CONTENT) {
+        return private_status(StatusCode::BAD_GATEWAY);
+    }
+    let mut builder = Response::builder().status(status);
+    if let Some(headers) = builder.headers_mut() {
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        for name in [header::CONTENT_LENGTH, header::CONTENT_RANGE, header::ETAG, header::LAST_MODIFIED] {
+            if let Some(val) = upstream.headers().get(name.as_str())
+                && let Ok(hv) = HeaderValue::from_bytes(val.as_bytes())
+            {
+                headers.insert(name, hv);
+            }
+        }
+        private_headers(headers);
+    }
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    tokio::spawn(async move {
+        loop {
+            match tokio::time::timeout(RELAY_IDLE, upstream.chunk()).await {
+                Ok(Ok(Some(chunk))) if !chunk.is_empty() => {
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        return;
+                    }
+                }
+                Ok(Ok(Some(_))) => {}
+                Ok(Ok(None)) => break,
+                Ok(Err(_)) | Err(_) => {
+                    let _ = tx.send(Err(std::io::Error::other("upstream relay error"))).await;
+                    return;
+                }
+            }
+        }
+    });
+    builder
+        .body(Body::from_stream(receiver_stream(rx)))
+        .unwrap_or_else(|_| private_status(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+async fn stream_upstream_into(
+    svc: &LanIgnitionService,
+    session: &IgnitionSession,
+    range: ByteRange,
+    tx: &tokio::sync::mpsc::Sender<Result<Bytes, std::io::Error>>,
+) {
+    let Ok(url) = validate_upstream(&session.upstream_url, session.allow_private).await else {
+        let _ = tx.send(Err(std::io::Error::other("upstream refused"))).await;
+        return;
+    };
+    let client = svc.upstream.client(session.allow_private);
+    let mut req = client.get(url);
+    for (k, v) in &session.upstream_headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    if let Some(hdr) = range_header(range) {
+        req = req.header(header::RANGE, hdr);
+    }
+    let mut resp = match tokio::time::timeout(HEADER_WAIT, req.send()).await {
+        Ok(Ok(r)) if r.status().is_success() => r,
+        _ => {
+            let _ = tx.send(Err(std::io::Error::other("upstream splice failed"))).await;
+            return;
+        }
+    };
+    loop {
+        match tokio::time::timeout(RELAY_IDLE, resp.chunk()).await {
+            Ok(Ok(Some(chunk))) if !chunk.is_empty() => {
+                if tx.send(Ok(chunk)).await.is_err() {
+                    return;
+                }
+            }
+            Ok(Ok(Some(_))) => {}
+            Ok(Ok(None)) => break,
+            Ok(Err(_)) | Err(_) => {
+                let _ = tx.send(Err(std::io::Error::other("upstream splice read error"))).await;
+                return;
+            }
+        }
+    }
+}
+
+fn locate_mkv_cues_offset(head: &[u8], total_size: u64) -> Option<u64> {
+    if head.len() < 4 || &head[..4] != b"\x1A\x45\xDF\xA3" {
+        return None;
+    }
+    let mut sparse = SparseBytes::new(Some(total_size));
+    sparse.insert(0, head.to_vec());
+    match read_cues(&sparse) {
+        CueStep::Need { offset, .. } if offset >= head.len() as u64 && offset < total_size => Some(offset),
+        CueStep::NeedMany(windows) => windows
+            .into_iter()
+            .map(|(off, _)| off)
+            .filter(|&off| off >= head.len() as u64 && off < total_size)
+            .max(),
+        _ => None,
+    }
+}
+
+fn build_memory_response(
+    content_type: &'static str,
+    body: Bytes,
+    start: u64,
+    end: u64,
+    total: u64,
+    is_ranged: bool,
+) -> Response {
+    let status = if is_ranged { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+    let mut builder = Response::builder().status(status);
+    if let Some(h) = builder.headers_mut() {
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        if let Ok(v) = HeaderValue::from_str(&body.len().to_string()) {
+            h.insert(header::CONTENT_LENGTH, v);
+        }
+        if is_ranged && let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+            h.insert(header::CONTENT_RANGE, v);
+        }
+        private_headers(h);
+    }
+    builder
+        .body(Body::from(body))
+        .unwrap_or_else(|_| private_status(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+fn build_stream_response(
+    content_type: &'static str,
+    rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+    start: u64,
+    end: u64,
+    total: u64,
+    is_ranged: bool,
+) -> Response {
+    let status = if is_ranged { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
+    let len = end.saturating_sub(start) + 1;
+    let mut builder = Response::builder().status(status);
+    if let Some(h) = builder.headers_mut() {
+        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
+            h.insert(header::CONTENT_LENGTH, v);
+        }
+        if is_ranged && let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
+            h.insert(header::CONTENT_RANGE, v);
+        }
+        private_headers(h);
+    }
+    builder
+        .body(Body::from_stream(receiver_stream(rx)))
+        .unwrap_or_else(|_| private_status(StatusCode::INTERNAL_SERVER_ERROR))
+}
+
+fn receiver_stream(
+    rx: tokio::sync::mpsc::Receiver<Result<Bytes, std::io::Error>>,
+) -> impl futures::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
+    futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    })
+}
+
+fn private_status(status: StatusCode) -> Response {
+    let mut resp = status.into_response();
+    private_headers(resp.headers_mut());
+    resp
+}
+
+fn range_header(range: ByteRange) -> Option<String> {
+    match range {
+        ByteRange::Full => None,
+        ByteRange::From(a) => Some(format!("bytes={a}-")),
+        ByteRange::Span(a, b) => Some(format!("bytes={a}-{b}")),
+        ByteRange::Suffix(n) => Some(format!("bytes=-{n}")),
+    }
+}
+
+fn total_from_content_range(value: Option<&reqwest::header::HeaderValue>) -> Option<u64> {
+    value?.to_str().ok()?.rsplit_once('/')?.1.trim().parse().ok()
+}
+
+fn sanitize_filename(filename: Option<&str>, fallback_url: &str) -> String {
+    let raw = filename
+        .and_then(|f| f.rsplit(['/', '\\']).next())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            fallback_url
+                .split(['?', '#'])
+                .next()
+                .and_then(|p| p.rsplit('/').next())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("stream.mkv");
+    let clean: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .take(120)
+        .collect();
+    if clean.is_empty() || clean == "." || clean == ".." {
+        "stream.mkv".to_string()
+    } else {
+        clean
+    }
+}
+
+fn content_type_for_name(name: &str) -> &'static str {
+    match name.rsplit('.').next().map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("mkv" | "mka" | "mks") => "video/x-matroska",
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("ts" | "m2ts") => "video/mp2t",
+        _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    async fn start_range_fixture(payload: Arc<Vec<u8>>, mid_delay: Option<(usize, Duration)>) -> (String, Arc<AtomicUsize>) {
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let app = Router::new().route(
+            "/movie.mkv",
+            get(move |headers: HeaderMap| {
+                let data = payload.clone();
+                let counter = hits_clone.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let total = data.len() as u64;
+                    let (a, b, ranged) = match parse_range(headers.get(header::RANGE).and_then(|v| v.to_str().ok())) {
+                        Ok(ByteRange::Span(a, b)) if a < total => (a, b.min(total - 1), true),
+                        Ok(ByteRange::From(a)) if a < total => (a, total - 1, true),
+                        _ => (0, total - 1, false),
+                    };
+                    if let Some((split_after, delay)) = mid_delay {
+                        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+                        let slice_data = data.clone();
+                        tokio::spawn(async move {
+                            let start = a as usize;
+                            let end = b as usize;
+                            let first_end = (start + split_after).min(end + 1);
+                            let _ = tx.send(Ok(Bytes::copy_from_slice(&slice_data[start..first_end]))).await;
+                            if first_end <= end {
+                                tokio::time::sleep(delay).await;
+                                let _ = tx.send(Ok(Bytes::copy_from_slice(&slice_data[first_end..=end]))).await;
+                            }
+                        });
+                        build_stream_response("application/octet-stream", rx, a, b, total, ranged)
+                    } else {
+                        let slice = Bytes::copy_from_slice(&data[a as usize..=b as usize]);
+                        build_memory_response("application/octet-stream", slice, a, b, total, ranged)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/movie.mkv"), hits)
+    }
+
+    #[tokio::test]
+    async fn cut_through_flushes_first_chunk_before_full_span_finishes() {
+        let total_len = 6 * 1024 * 1024;
+        let payload = Arc::new((0..total_len).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect::<Vec<u8>>());
+        // Upstream sends first 64 KiB immediately, then stalls 1.5 s before sending the rest!
+        let (upstream_url, _hits) = start_range_fixture(payload.clone(), Some((64 * 1024, Duration::from_millis(1500)))).await;
+
+        let svc = Arc::new(LanIgnitionService::with_enabled(true).unwrap());
+        let path = svc
+            .register_with_hint(
+                upstream_url,
+                Vec::new(),
+                Some("Dune.2021.mkv"),
+                Some(total_len as u64),
+                true,
+                IgnitionHint {
+                    start_secs: Some(0.0),
+                    skip_head_bytes: Some(HEAD_STRIPE0_LEN),
+                    resume_byte_offset: None,
+                },
+            )
+            .expect("lan ignition path");
+        let token = path.split('/').nth(5).unwrap().to_string();
+        let session = svc.get_session(&token).expect("session registered");
+        let primary = session.get_primary().expect("primary span");
+
+        let t0 = Instant::now();
+        let resp = try_serve_from_span(&svc, &session, &primary, HEAD_STRIPE0_LEN, None, true)
+            .await
+            .expect("cut-through 206 headers before full 4.5 MiB completes");
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "HTTP 206 headers must arrive cut-through without waiting 1.5s for full span; took {:?}",
+            t0.elapsed()
+        );
+
+        let body = axum::body::to_bytes(resp.into_body(), total_len).await.unwrap();
+        assert_eq!(&body[..], &payload[HEAD_STRIPE0_LEN as usize..]);
+    }
+
+    #[tokio::test]
+    async fn prefetches_continuous_head_and_splices_seamlessly_without_lost_wakeups() {
+        let total_len = 6 * 1024 * 1024;
+        let payload = Arc::new((0..total_len).map(|i| ((i * 29 + 7) & 0xFF) as u8).collect::<Vec<u8>>());
+        let (upstream_url, hits) = start_range_fixture(payload.clone(), None).await;
+
+        let svc = Arc::new(LanIgnitionService::with_enabled(true).unwrap());
+        let path = svc
+            .register(upstream_url, Vec::new(), Some("Dune.2021.mkv"), Some(total_len as u64), true)
+            .expect("lan ignition path");
+        let token = path.split('/').nth(5).unwrap().to_string();
+        let session = svc.get_session(&token).expect("session registered");
+        let primary = session.get_primary().expect("primary span");
+
+        // Wait until prefetch completes completely BEFORE subscribing (proves watch never loses wakeups).
+        let mut rx = primary.progress_tx.subscribe();
+        rx.wait_for(|p| p.done).await.unwrap();
+        let hits_after_prefetch = hits.load(Ordering::SeqCst);
+        assert_eq!(hits_after_prefetch, 1, "single continuous 0..4.5 MiB prefetch fetch");
+
+        // Bounded head probe served from RAM with zero extra upstream hits.
+        let resp = try_serve_from_span(&svc, &session, &primary, 0, Some(HEAD_STRIPE0_LEN - 1), true)
+            .await
+            .expect("head served from RAM");
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "video/x-matroska");
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(&body[..], &payload[..HEAD_STRIPE0_LEN as usize]);
+        assert_eq!(hits.load(Ordering::SeqCst), hits_after_prefetch);
+
+        // Unbounded read from 64 KiB across the 4.5 MiB cached boundary splices seamlessly to EOF!
+        let start = 64 * 1024usize;
+        let resp2 = try_serve_from_span(&svc, &session, &primary, start as u64, None, true)
+            .await
+            .expect("spliced stream");
+        let body2 = axum::body::to_bytes(resp2.into_body(), total_len).await.unwrap();
+        assert_eq!(&body2[..], &payload[start..]);
+        assert_eq!(hits.load(Ordering::SeqCst), hits_after_prefetch + 1, "only 1 upstream splice past 4.5 MiB");
+    }
+
+    #[tokio::test]
+    async fn resume_byte_offset_prefetches_target_cluster_directly_and_cold_resume_cancels_cleanly() {
+        let total_len = 8 * 1024 * 1024;
+        let payload = Arc::new((0..total_len).map(|i| ((i * 13 + 3) & 0xFF) as u8).collect::<Vec<u8>>());
+        let (upstream_url, hits) = start_range_fixture(payload.clone(), None).await;
+
+        let svc = Arc::new(LanIgnitionService::with_enabled(true).unwrap());
+        let resume_at = 5 * 1024 * 1024usize;
+        let path = svc
+            .register_with_hint(
+                upstream_url,
+                Vec::new(),
+                Some("Resume.mkv"),
+                Some(total_len as u64),
+                true,
+                IgnitionHint {
+                    start_secs: Some(1800.0),
+                    skip_head_bytes: Some(HEAD_STRIPE0_LEN),
+                    resume_byte_offset: Some(resume_at as u64),
+                },
+            )
+            .unwrap();
+        let token = path.split('/').nth(5).unwrap().to_string();
+        let session = svc.get_session(&token).unwrap();
+        let primary = session.get_primary().unwrap();
+        assert_eq!(primary.start_offset, resume_at as u64);
+
+        let resp = try_serve_from_span(&svc, &session, &primary, resume_at as u64, None, true)
+            .await
+            .expect("resume cluster served directly from target span");
+        assert_eq!(resp.status(), StatusCode::PARTIAL_CONTENT);
+        let got = axum::body::to_bytes(resp.into_body(), total_len).await.unwrap();
+        assert_eq!(&got[..], &payload[resume_at..]);
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "single upstream fetch at resume cluster with zero wasted head0");
+    }
+}

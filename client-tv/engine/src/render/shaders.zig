@@ -145,7 +145,10 @@ pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS 
     \\        col = vec4(outRgb, clamp(col.a + ga, 0.0, 1.0));
     \\    }
     \\
-    \\    if (col.a < 0.002) discard;
+    \\    if (col.a < 0.002) {
+    \\        fragColor = vec4(0.0);
+    \\        return;
+    \\    }
     \\    // Dither scaled by coverage so translucent glass/plates also land within +-1 LSB of the final pixel
     \\    col.rgb += (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0) / max(col.a, 0.25);
     \\    fragColor = col;
@@ -401,7 +404,10 @@ pub const MEDIA_CARD_FRAG_SRC = withDither("#define VARYING in\n" ++ CARD_VARYIN
     \\    }
     \\
     \\    col.a *= uAlpha;
-    \\    if (col.a < 0.002) discard;
+    \\    if (col.a < 0.002) {
+    \\        fragColor = vec4(0.0);
+    \\        return;
+    \\    }
     \\    col.rgb += (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0) / max(col.a, 0.25);
     \\    fragColor = col;
     \\}
@@ -453,8 +459,7 @@ pub const RADIAL_PIE_FRAG_SRC =
     \\        a = ring * mix(0.26, 1.0, arc);
     \\    }
     \\    a *= uAlpha;
-    \\    if (a < 0.003) discard;
-    \\    fragColor = vec4(col, a);
+    \\    fragColor = a < 0.003 ? vec4(0.0) : vec4(col, a);
     \\}
 ;
 
@@ -572,8 +577,7 @@ pub const SCRUB_BAR_FRAG_SRC =
     \\        col.a = max(col.a, thumbMask);
     \\    }
     \\    col.a *= uAlpha;
-    \\    if (col.a < 0.002) discard;
-    \\    fragColor = col;
+    \\    fragColor = col.a < 0.002 ? vec4(0.0) : col;
     \\}
 ;
 
@@ -773,8 +777,8 @@ pub const ICON_FRAG_SRC =
     \\    // Screen-space anti-aliasing: crisp ~1px edge at any icon size
     \\    float aa = max(fwidth(d), 1e-4) * 0.75;
     \\    float m = 1.0 - smoothstep(-aa, aa, d);
-    \\    if (m * uColor.a < 0.002) discard;
-    \\    fragColor = vec4(uColor.rgb, uColor.a * m);
+    \\    float a = uColor.a * m;
+    \\    fragColor = a < 0.002 ? vec4(0.0) : vec4(uColor.rgb, a);
     \\}
 ;
 
@@ -816,8 +820,7 @@ pub const TEXT_FRAG_SRC =
     \\
     \\void main() {
     \\    float a = texture(uAtlas, vUv).r;
-    \\    if (a < 0.004) discard;
-    \\    fragColor = vec4(vColor.rgb, vColor.a * a);
+    \\    fragColor = a < 0.004 ? vec4(0.0) : vec4(vColor.rgb, vColor.a * a);
     \\}
 ;
 
@@ -834,7 +837,10 @@ pub const SCRIM_FRAG_SRC = withDither(
     \\void main() {
     \\    float t = (uHorizontal > 0.5) ? vUv.x : vUv.y;
     \\    vec4 c = mix(uColorA, uColorB, smoothstep(0.0, 1.0, t));
-    \\    if (c.a < 0.002) discard;
+    \\    if (c.a < 0.002) {
+    \\        fragColor = vec4(0.0);
+    \\        return;
+    \\    }
     \\    c.rgb += (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0) / max(c.a, 0.25);
     \\    fragColor = c;
     \\}
@@ -870,8 +876,7 @@ pub const CLEARLOGO_FRAG_SRC =
     \\        rgb = IVORY * mix(0.52, 1.0, smoothstep(0.0, 0.85, n));
     \\    }
     \\    float a = t.a * uAlpha;
-    \\    if (a < 0.003) discard;
-    \\    fragColor = vec4(rgb, a);
+    \\    fragColor = a < 0.003 ? vec4(0.0) : vec4(rgb, a);
     \\}
 ;
 

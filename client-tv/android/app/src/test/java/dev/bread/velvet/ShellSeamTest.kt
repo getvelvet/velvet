@@ -152,6 +152,7 @@ class ShellSeamTest {
     private val server = MockWebServer()
     private val identity = TestBrainIdentity()
     private val requests = CopyOnWriteArrayList<Pair<String, String>>()
+    private val prefetchHeaders = CopyOnWriteArrayList<Pair<String, String?>>()
     private val engine = RecordingEngine()
     private lateinit var controller: ActivityController<MainActivity>
     private lateinit var activity: MainActivity
@@ -206,6 +207,7 @@ class ShellSeamTest {
                 }
                 val bodyText = request.body.readUtf8()
                 requests += "${request.method} $path" to bodyText
+                prefetchHeaders += "${request.method} $path" to request.getHeader(VelvetBrainClient.PREFETCH_HEADER)
                 return when {
                     path == "/api/v1/discovery" -> json("""{"categories":[]}""")
                     path == "/api/v1/home" -> homeReply()
@@ -236,6 +238,7 @@ class ShellSeamTest {
                     path == "/api/v1/series/1" -> series1Reply()
                     path == "/api/v1/series/1/season/3" -> series1SeasonThreeReply()
                     path == "/api/v1/series/7" -> series7Reply()
+                    path == "/api/v1/series/204" -> MockResponse().setResponseCode(204)
                     path == "/api/v1/series/7/season/2" -> seasonTwoReply()
                     path.startsWith("/api/v1/series/") && path.endsWith("/segments") -> segmentsReply()
                     // A movie that stays buffering for as long as the test runs.
@@ -1190,6 +1193,71 @@ class ShellSeamTest {
             activity.playbackMode == VelvetPlaybackController.Mode.MEDIA &&
                 requests.count { it.first == "POST /api/v1/streams/resolve" } == 2
         }
+    }
+
+    @Test
+    fun prefetchFocusSendsHeaderWarmsSeriesCacheAndTreats204Quietly() {
+        requests.clear()
+        prefetchHeaders.clear()
+        engine.series.clear()
+
+        command("""{"cmd":"prefetch_focus","media_id":"series:7","kind":"series","tmdb_id":7}""")
+        await("prefetch_focus series warmed") {
+            requests.count { it.first == "GET /api/v1/series/7" } == 1
+        }
+        assertEquals(
+            "1",
+            prefetchHeaders.last { it.first == "GET /api/v1/series/7" }.second,
+        )
+        // Wait for the prefetch response to land in ResponseCache on the main looper.
+        await("prefetch response cached") {
+            activity.hasCachedResponse(ResponseCache.seriesKey(7L))
+        }
+        command("""{"cmd":"load_series","media_id":"series:7","tmdb_id":7}""")
+        await("series delivered from cache") { engine.series.isNotEmpty() }
+        // Opening the series screen hit the prefetched ResponseCache with zero second network request.
+        assertEquals(1, requests.count { it.first == "GET /api/v1/series/7" })
+
+        // A 204 No Content shed from Brain is silently ignored without touching notices or reachability.
+        command("""{"cmd":"prefetch_focus","media_id":"series:204","kind":"series","tmdb_id":204}""")
+        await("204 prefetch shed recorded") {
+            requests.any { it.first == "GET /api/v1/series/204" }
+        }
+        settle()
+        assertEquals(
+            "1",
+            prefetchHeaders.last { it.first == "GET /api/v1/series/204" }.second,
+        )
+        assertNull(activity.visibleNoticeText)
+    }
+
+    @Test
+    fun freshMovieDetailPlayReusesPreparedResolveWithoutSecondRequest() {
+        val freshHome = """{"brain_name":"b","rails":[{"id":"trending","section":"movies","title":"Trending","items":[
+            {"id":"movie:9002","ids":{"tmdb":9002},"kind":"movie","title":"Arrival","runtime_mins":116}
+        ]}]}"""
+        activity.onHome(freshHome, JSONObject(freshHome), false)
+        resolveReply = {
+            json("""{"elapsed_ms":10,"candidates":[{"id":"st-1","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}],"auto_play":{"id":"st-1","direct_url":"${server.url("/movie.mp4")}","cached":true,"score":900}}""")
+        }
+        requests.clear()
+        prefetchHeaders.clear()
+
+        // Detail open warms the default Play resolve with X-Velvet-Prefetch: 1.
+        command("""{"cmd":"prepare_play","media_id":"movie:9002"}""")
+        await("prepare_play cached") { activity.hasPreparedPlay }
+        assertEquals(1, requests.count { it.first == "POST /api/v1/streams/resolve" })
+        assertEquals(
+            "1",
+            prefetchHeaders.last { it.first == "POST /api/v1/streams/resolve" }.second,
+        )
+
+        // Clicking Play on the fresh movie Detail screen reuses preparedPlay with no second resolve.
+        command("""{"cmd":"play_media","media_id":"movie:9002"}""")
+        await("fresh movie playing from prepared resolve") {
+            activity.playbackMode == VelvetPlaybackController.Mode.MEDIA
+        }
+        assertEquals(1, requests.count { it.first == "POST /api/v1/streams/resolve" })
     }
 
     @Test

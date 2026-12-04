@@ -141,4 +141,19 @@ object DeviceProfiles {
             // The Brain ranks streams by height. Keep both dimensions from the same mode.
             .maxWithOrNull(compareBy<DisplayResolution> { it.height }.thenBy { it.width })
             ?: DisplayResolution(1920, 1080)
+
+    fun encodeCodecSupport(codecs: CodecSupport): Int =
+        (if (codecs.hevc) 1 else 0) or
+            (if (codecs.av1) 2 else 0) or
+            (if (codecs.dolbyVision) 4 else 0) or
+            (if (codecs.hdr10) 8 else 0) or
+            (if (codecs.hi10pHw) 16 else 0)
+
+    fun decodeCodecSupport(mask: Int): CodecSupport = CodecSupport(
+        hevc = (mask and 1) != 0,
+        av1 = (mask and 2) != 0,
+        dolbyVision = (mask and 4) != 0,
+        hdr10 = (mask and 8) != 0,
+        hi10pHw = (mask and 16) != 0,
+    )
 }

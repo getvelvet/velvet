@@ -64,18 +64,56 @@ class VelvetSubtitleParserFactory(
             MimeTypes.APPLICATION_VOBSUB -> ({ VelvetVobsubParser(delegate.create(format), format.initializationData) })
             else -> ({ delegate.create(format) })
         }
-        val initial = try {
-            creator()
-        } catch (e: RuntimeException) {
-            VelvetSubtitleDiagnostics.recordFailure(mime, phase = "create", error = e, count = 1)
-            return NoOpSubtitleParser(advertisedBehavior)
-        }
-        return ResilientSubtitleParser(
+        // Defer underlying parser construction (SSA header parsing, VobSub zlib/IDX init, PGS buffers)
+        // until the first sample actually arrives for this track, avoiding eager cold-ART work across
+        // 25-35 unselected subtitle tracks in 4K remuxes during prepare().
+        return LazyResilientSubtitleParser(
             mimeType = mime,
-            cueReplacementBehavior = initial.cueReplacementBehavior,
-            initialDelegate = initial,
-            recreateDelegate = creator,
+            advertisedBehavior = advertisedBehavior,
+            creator = creator,
         )
+    }
+}
+
+private class LazyResilientSubtitleParser(
+    private val mimeType: String,
+    private val advertisedBehavior: Int,
+    private val creator: () -> SubtitleParser,
+) : SubtitleParser {
+    private var delegate: SubtitleParser? = null
+
+    private fun resolve(): SubtitleParser {
+        delegate?.let { return it }
+        val created = try {
+            val initial = creator()
+            ResilientSubtitleParser(
+                mimeType = mimeType,
+                cueReplacementBehavior = initial.cueReplacementBehavior,
+                initialDelegate = initial,
+                recreateDelegate = creator,
+            )
+        } catch (e: RuntimeException) {
+            VelvetSubtitleDiagnostics.recordFailure(mimeType, phase = "create", error = e, count = 1)
+            NoOpSubtitleParser(advertisedBehavior)
+        }
+        delegate = created
+        return created
+    }
+
+    override fun getCueReplacementBehavior(): Int = delegate?.cueReplacementBehavior ?: advertisedBehavior
+
+    override fun parse(
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        outputOptions: SubtitleParser.OutputOptions,
+        output: Consumer<CuesWithTiming>,
+    ) {
+        resolve().parse(data, offset, length, outputOptions, output)
+    }
+
+    override fun reset() {
+        delegate?.reset()
     }
 }
 

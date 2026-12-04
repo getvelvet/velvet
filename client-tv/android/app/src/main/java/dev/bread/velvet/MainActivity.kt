@@ -36,6 +36,7 @@ import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.media3.common.MimeTypes
 import androidx.media3.ui.AspectRatioFrameLayout
+import okhttp3.Call
 import okhttp3.OkHttpClient
 import org.json.JSONArray
 import org.json.JSONObject
@@ -244,8 +245,12 @@ class MainActivity :
     private var prepareGeneration = 0
     private var preparedPlay: PreparedPlay? = null
     private var prepareInFlightKey: PrepareKey? = null
+    private var preparePlayCall: Call? = null
     private var pendingPreparedAttach: ((Long, PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit)? = null
     private var retryPreparedResolve: (() -> Unit)? = null
+    private var focusPrefetchCall: Call? = null
+    private var focusPrefetchGeneration = 0
+    private val recentFocusPrefetchAtMs = HashMap<String, Long>()
 
     // Bumping a generation orphans the matching in-flight request.
     private var playGeneration = 0
@@ -281,6 +286,11 @@ class MainActivity :
     /** Per-playback id the phone remote echoes back with `skip_segment`, so stale taps miss. */
     private var playbackSessionId = ""
     private var playbackStartElapsedMs = 0L
+    private var playClickAtMs = 0L
+    private var brainPlayReplyAtMs = 0L
+    private var postBootWarmScheduled = false
+    private var engineGlReady = false
+    private var pendingInitialArtPlan: List<ArtRequest>? = null
     private var playbackOutcomeReported = false
 
     /**
@@ -347,10 +357,13 @@ class MainActivity :
         Thread(r, "velvet-chapters").apply { isDaemon = true }
     }
     @Volatile private var activeChapterCall: okhttp3.Call? = null
+    private var deferredChapterProbe: Runnable? = null
     private val chapterHttp by lazy {
         PlaybackHttp.callFactory(
             brainUrl = { brainUrl },
-            base = OkHttpClient.Builder()
+            // Derive from PlaybackHttp.sharedBaseClient so chapter probes reuse ExoPlayer's
+            // warmed connection pool and TLS trust context instead of running a duplicate TLS handshake.
+            base = PlaybackHttp.sharedBaseClient.newBuilder()
                 .connectTimeout(5, TimeUnit.SECONDS)
                 .readTimeout(5, TimeUnit.SECONDS)
                 .callTimeout(5, TimeUnit.SECONDS)
@@ -361,8 +374,34 @@ class MainActivity :
     }
 
     private fun cancelActiveChapterProbe() {
+        deferredChapterProbe?.let { main.removeCallbacks(it) }
+        deferredChapterProbe = null
         activeChapterCall?.cancel()
         activeChapterCall = null
+    }
+
+    /**
+     * Defers a CDN MKV chapter HTTP Range probe until [onFirstFrameRendered] so ExoPlayer owns the
+     * initial CDN connection and keyframe burst uncontested; a fallback timer still fires it if
+     * first frame is slow (e.g., audio-only or stalled start).
+     */
+    private fun scheduleChapterProbeAfterFirstFrame(probe: () -> Unit) {
+        deferredChapterProbe?.let { main.removeCallbacks(it) }
+        val task = object : Runnable {
+            override fun run() {
+                if (deferredChapterProbe !== this) return
+                deferredChapterProbe = null
+                if (!isDestroyed) probe()
+            }
+        }
+        deferredChapterProbe = task
+        main.postDelayed(task, DEFERRED_CHAPTER_PROBE_FALLBACK_MS)
+    }
+
+    private fun flushDeferredChapterProbe() {
+        val task = deferredChapterProbe ?: return
+        main.removeCallbacks(task)
+        task.run()
     }
 
     /** The engine is showing a source picker over the video, so Back belongs to it. */
@@ -444,7 +483,7 @@ class MainActivity :
             },
             onCommit = { targetSecs ->
                 touchOsd()
-                playback.seekTo(targetSecs)
+                playback.seekTo(targetSecs, exact = false)
             },
             onCleared = {
                 updateFallback {
@@ -488,6 +527,7 @@ class MainActivity :
         wrestlingEnabled = loadWrestlingEnabled()
 
         brain = VelvetBrainClient(cacheDir, filesDir, profile, this)
+        brain.preloadCachedHome(brainUrl)
         artwork = ArtworkLoader(brain.http) { key, art, priority ->
             engine?.uploadTexture(key, art, priority)?.forEach { artwork.forget(it) } ?: art.release()
         }
@@ -588,6 +628,8 @@ class MainActivity :
         brainDiscovery?.shutdown()
         brainDiscovery = null
         main.removeCallbacksAndMessages(null)
+        cancelFocusPrefetch()
+        clearPreparedPlay()
         engineView?.destroyEngine()
         engine = null
         navSounds?.release()
@@ -982,7 +1024,9 @@ class MainActivity :
         }
         // Keep the current request during a fallback lookup or before a successor's format is
         // known, avoiding a round trip through the UI mode between sources with the same fps.
-        if (!resumed || snapshot.session == null) return
+        // Wait until the first frame is visible so HDMI preferredDisplayModeId changes never
+        // interrupt Fire OS 7 surface/decoder setup mid-prepare().
+        if (!resumed || snapshot.session == null || !snapshot.videoVisible) return
         val fps = playback.mediaFrameRate
         if (fps <= 0f) {
             if (snapshot.videoVisible) restoreDisplayMode()
@@ -1027,6 +1071,12 @@ class MainActivity :
     }
 
     private fun probeCodecs(): CodecSupport {
+        val prefs = preferences()
+        val fp = Build.FINGERPRINT.orEmpty()
+        if (fp.isNotEmpty() && prefs.getString(PREF_CODEC_CACHE_FP, null) == fp) {
+            val cachedMask = prefs.getInt(PREF_CODEC_CACHE_MASK, -1)
+            if (cachedMask >= 0) return DeviceProfiles.decodeCodecSupport(cachedMask)
+        }
         val decoders = runCatching {
             MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filterNot { it.isEncoder }
         }.getOrDefault(emptyList())
@@ -1065,13 +1115,20 @@ class MainActivity :
             // Android can consult the active mode when reading HDR capabilities.
             null
         }
-        return CodecSupport(
+        val probed = CodecSupport(
             hevc = MediaFormat.MIMETYPE_VIDEO_HEVC in types,
             av1 = "video/av01" in types,
             dolbyVision = "video/dolby-vision" in types,
             hdr10 = hdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_HDR10) == true,
             hi10pHw = hi10pHw,
         )
+        if (fp.isNotEmpty()) {
+            prefs.edit()
+                .putString(PREF_CODEC_CACHE_FP, fp)
+                .putInt(PREF_CODEC_CACHE_MASK, DeviceProfiles.encodeCodecSupport(probed))
+                .apply()
+        }
+        return probed
     }
 
     private fun buildViews(initialCaptions: CaptionSettings): AspectRatioFrameLayout {
@@ -1387,6 +1444,8 @@ class MainActivity :
         workSeasonEpisodesCache.clear()
         episodeProgress.clear()
         responses.clear()
+        recentFocusPrefetchAtMs.clear()
+        cancelFocusPrefetch()
         resetHistoryInFlight()
         shownSeries = null
         seriesRefreshGeneration++
@@ -1797,12 +1856,25 @@ class MainActivity :
         cancelPending()
     }
 
+    internal val hasPreparedPlay: Boolean
+        get() = preparedPlay != null
+
+    internal fun hasCachedResponse(key: String): Boolean = responses.get(key) != null
+
     private fun clearPreparedPlay() {
         prepareGeneration++
+        preparePlayCall?.cancel()
+        preparePlayCall = null
         preparedPlay = null
         prepareInFlightKey = null
         pendingPreparedAttach = null
         retryPreparedResolve = null
+    }
+
+    private fun cancelFocusPrefetch() {
+        focusPrefetchGeneration++
+        focusPrefetchCall?.cancel()
+        focusPrefetchCall = null
     }
 
     private fun closeResumePromptOverlay(evenIfUntracked: Boolean = false) {
@@ -1840,6 +1912,7 @@ class MainActivity :
 
     private fun cancelPending(closeEnginePicker: Boolean = true, preservePrepared: Boolean = false) {
         cancelPendingPlay()
+        cancelFocusPrefetch()
         if (!preservePrepared) clearPreparedPlay()
         if (closeEnginePicker) {
             closeResumePromptOverlay()
@@ -1907,6 +1980,7 @@ class MainActivity :
                 seasonIsSpine = command.seasonIsSpine,
             )
             EngineCommand.CancelPreparePlay -> cancelPreparePlay()
+            is EngineCommand.PrefetchFocus -> prefetchFocus(command)
             is EngineCommand.FetchStreams -> fetchStreams(command)
             is EngineCommand.PlayStream -> playStream(command)
             is EngineCommand.PlayTrailer -> playTrailer(command)
@@ -2020,6 +2094,7 @@ class MainActivity :
             is EngineCommand.PlaybackOverlayState -> handlePlaybackOverlayState(command)
             is EngineCommand.SetNavSound -> {
                 saveNavSound(command.sound)
+                navSounds?.preload(command.sound)
                 syncSettingsToEngine()
             }
             EngineCommand.ReconnectBrain -> {
@@ -2029,6 +2104,8 @@ class MainActivity :
             EngineCommand.EditBrainUrl -> openBrainUrlDialog()
             EngineCommand.RefreshHome -> {
                 responses.clear()
+                recentFocusPrefetchAtMs.clear()
+                cancelFocusPrefetch()
                 discoveryLoaded = false
                 baseDiscoveryRaw = null
                 animeDiscoveryPending = false
@@ -2091,6 +2168,8 @@ class MainActivity :
 
     private fun clearLocalCache() {
         responses.clear()
+        recentFocusPrefetchAtMs.clear()
+        cancelFocusPrefetch()
         browsedItems.clear()
         discoveryLoaded = false
         baseDiscoveryRaw = null
@@ -2140,6 +2219,13 @@ class MainActivity :
 
     override fun onCompressedArtSupportChanged(supported: Boolean) {
         artwork.compressedArt = supported
+        if (!engineGlReady) {
+            engineGlReady = true
+            pendingInitialArtPlan?.let { plan ->
+                pendingInitialArtPlan = null
+                artwork.prefetch(plan)
+            }
+        }
     }
 
     override fun onCompressedUploadFailed(key: String, permanent: Boolean) {
@@ -2185,7 +2271,25 @@ class MainActivity :
         // Retry discovery when the home catalog refreshes.
         if (!cached && !discoveryLoaded) loadDiscovery()
         publishHome()
-        if (engine != null) artwork.prefetch(artPlan)
+        if (engine != null) {
+            if (engineGlReady || engineView == null) {
+                artwork.prefetch(artPlan)
+            } else {
+                pendingInitialArtPlan = artPlan
+            }
+        }
+        if (!postBootWarmScheduled) {
+            postBootWarmScheduled = true
+            main.postDelayed({
+                if (isDestroyed) return@postDelayed
+                navSounds?.preload(loadNavSound())
+                VelvetPlaybackController.warmCodecCacheAsync()
+                Looper.myQueue().addIdleHandler {
+                    if (!isDestroyed && resumed) playback.prewarmPlayer()
+                    false
+                }
+            }, POST_BOOT_WARM_DELAY_MS)
+        }
         updateFallback {
             val source = if (cached) " (cached)" else ""
             fun count(n: Int, noun: String) = "$n $noun${if (n == 1) "" else "s"}"
@@ -2494,7 +2598,7 @@ class MainActivity :
                     PlaybackAction.TOGGLE -> toggleOrReclaim()
                     PlaybackAction.SEEK -> command.seekSecs?.let {
                         fallbackSeek.reset()
-                        playback.seekTo(it)
+                        playback.seekTo(it, exact = false)
                         syncPlayback(forcePosition = true)
                     }
                     PlaybackAction.STOP -> stopEverything()
@@ -2818,7 +2922,7 @@ class MainActivity :
         shownSeries = ShownSeries(command.tmdbId, command.mediaId, null)
         cachedFetch(
             key = ResponseCache.seriesKey(command.tmdbId),
-            fetch = { brain.fetchSeries(command.tmdbId, it) },
+            fetch = { brain.fetchSeries(command.tmdbId, onResult = it) },
             titles = { payload -> showTitles(command.tmdbId, payload.json) },
             artPlanForHit = ArtworkPlan::forSeries,
         ) { result ->
@@ -2942,13 +3046,111 @@ class MainActivity :
         return bound
     }
 
+    private fun workTitles(requestedId: String, body: JSONObject): Set<String>? {
+        if (!body.has("item") && (body.optJSONArray("episodes")?.length() ?: 0) == 0) return null
+        val tags = HashSet<String>(3)
+        tags += MediaIds.normalize(requestedId)
+        body.optJSONObject("item")?.let { item ->
+            item.str("id")?.let { tags += MediaIds.normalize(it) }
+            item.optJSONObject("ids")?.longOrNull("tmdb")?.takeIf { it > 0L }?.let {
+                tags += ResponseCache.showTag(it)
+            }
+        }
+        return tags
+    }
+
+    private fun prefetchFocus(command: EngineCommand.PrefetchFocus) {
+        if (!resumed || playPending || playback.mode == VelvetPlaybackController.Mode.MEDIA) return
+        cancelFocusPrefetch()
+        val existingItem = MediaIds.lookup(mediaIndex, command.mediaId)
+        if (existingItem != null && engine != null) {
+            val heroArt = ArrayList<ArtRequest>(2)
+            existingItem.str(ArtVariant.BACKDROP.field)?.let { heroArt += ArtRequest(it, ArtVariant.BACKDROP) }
+            existingItem.str(ArtVariant.CLEARLOGO.field)?.let { heroArt += ArtRequest(it, ArtVariant.CLEARLOGO) }
+            if (heroArt.isNotEmpty()) artwork.prefetchNext(heroArt)
+        }
+        val normalizedId = MediaIds.normalize(command.mediaId)
+        val now = SystemClock.elapsedRealtime()
+        val lastAt = recentFocusPrefetchAtMs[normalizedId]
+        if (lastAt != null && now - lastAt < FOCUS_PREFETCH_COOLDOWN_MS) return
+        if (recentFocusPrefetchAtMs.size >= FOCUS_PREFETCH_COOLDOWN_MAX_ENTRIES) {
+            recentFocusPrefetchAtMs.entries.removeAll { now - it.value >= FOCUS_PREFETCH_COOLDOWN_MS }
+            if (recentFocusPrefetchAtMs.size >= FOCUS_PREFETCH_COOLDOWN_MAX_ENTRIES) {
+                recentFocusPrefetchAtMs.clear()
+            }
+        }
+        recentFocusPrefetchAtMs[normalizedId] = now
+        val generation = focusPrefetchGeneration
+
+        when {
+            MediaIds.isNativeWork(command.mediaId) -> {
+                val key = ResponseCache.workKey(command.mediaId)
+                if (responses.get(key) != null) return
+                val asked = responses.revision
+                focusPrefetchCall = brain.fetchWorkDetail(command.mediaId, null, prefetch = true) { result ->
+                    if (generation != focusPrefetchGeneration) return@fetchWorkDetail
+                    focusPrefetchCall = null
+                    result.onSuccess { payload ->
+                        workTitles(command.mediaId, payload.json)?.let { responses.put(key, payload.raw, it, asked) }
+                        rememberWorkSpine(command.mediaId, payload.json)
+                        val nativeId = payload.json.optJSONObject("item")?.str("id")
+                            ?.takeIf { it != command.mediaId && MediaIds.isNativeWork(it) }
+                        if (nativeId != null) rememberWorkSpine(nativeId, payload.json)
+                        if (engine != null) artwork.prefetchNext(payload.artPlan)
+                    }
+                }
+            }
+            (command.kind == "series" || command.kind == "anime") && command.tmdbId != null && command.tmdbId > 0L -> {
+                val tmdbId = command.tmdbId
+                val key = ResponseCache.seriesKey(tmdbId)
+                if (responses.get(key) != null) return
+                val asked = responses.revision
+                focusPrefetchCall = brain.fetchSeries(tmdbId, prefetch = true) { result ->
+                    if (generation != focusPrefetchGeneration) return@fetchSeries
+                    focusPrefetchCall = null
+                    result.onSuccess { payload ->
+                        showTitles(tmdbId, payload.json)?.let { responses.put(key, payload.raw, it, asked) }
+                        indexSeries(tmdbId, command.mediaId, payload.json)
+                        if (engine != null) artwork.prefetchNext(payload.artPlan)
+                    }
+                }
+            }
+            command.kind == "movie" && existingItem == null -> {
+                focusPrefetchCall = brain.fetchMedia(command.mediaId, prefetch = true) { result ->
+                    if (generation != focusPrefetchGeneration) return@fetchMedia
+                    focusPrefetchCall = null
+                    result.onSuccess { body ->
+                        val item = when {
+                            body.has("id") -> body
+                            else -> body.optJSONObject("item") ?: body.optJSONObject("media")
+                        }
+                        if (item != null) {
+                            mediaIndex[command.mediaId] = item
+                            if (engine != null) {
+                                val heroArt = ArrayList<ArtRequest>(2)
+                                item.str(ArtVariant.BACKDROP.field)?.let { heroArt += ArtRequest(it, ArtVariant.BACKDROP) }
+                                item.str(ArtVariant.CLEARLOGO.field)?.let { heroArt += ArtRequest(it, ArtVariant.CLEARLOGO) }
+                                if (heroArt.isNotEmpty()) artwork.prefetchNext(heroArt)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private fun loadWork(command: EngineCommand.LoadWork) {
         if (shownSeries?.mediaId != command.mediaId) detailNavGeneration++
         val generation = ++seriesGeneration
         seasonGeneration++
         shownSeries = ShownSeries(0L, command.mediaId, null)
-        brain.fetchWorkDetail(command.mediaId, command.workId) { result ->
-            if (generation != seriesGeneration) return@fetchWorkDetail
+        cachedFetch(
+            key = ResponseCache.workKey(command.mediaId),
+            fetch = { brain.fetchWorkDetail(command.mediaId, command.workId, onResult = it) },
+            titles = { payload -> workTitles(command.mediaId, payload.json) },
+            artPlanForHit = ArtworkPlan::forSeries,
+        ) { result ->
+            if (generation != seriesGeneration) return@cachedFetch
             result.onSuccess { payload ->
                 rememberWorkSpine(command.mediaId, payload.json)
                 // A legacy `anime:<tmdb>` open continues under the spine's native id (the engine
@@ -2967,7 +3169,7 @@ class MainActivity :
                 if (fallback != null && brain.isNotFound(it)) {
                     // No AniList match for this TMDb show: quietly open the legacy series view.
                     loadSeries(EngineCommand.LoadSeries(fallback, command.mediaId))
-                    return@fetchWorkDetail
+                    return@cachedFetch
                 }
                 engine?.setSeriesJson(EnginePayloads.REQUEST_FAILED)
                 // Viewer copy stays plain (no HTTP codes or paths); the cause goes to the log.
@@ -3334,10 +3536,16 @@ class MainActivity :
 
     // ---- Resolve and play -----------------------------------------------------------------
 
-    private fun withMedia(mediaId: String, isCurrent: () -> Boolean, then: (JSONObject?) -> Unit) {
+    private fun withMedia(
+        mediaId: String,
+        isCurrent: () -> Boolean,
+        prefetch: Boolean = false,
+        onCall: ((Call?) -> Unit)? = null,
+        then: (JSONObject?) -> Unit,
+    ) {
         if (!isCurrent()) return
         MediaIds.lookup(mediaIndex, mediaId)?.let { return then(it) }
-        brain.fetchMedia(mediaId) { result ->
+        val call = brain.fetchMedia(mediaId, prefetch = prefetch) { result ->
             if (!isCurrent()) return@fetchMedia
             val body = result.getOrNull()
             // Tolerate a detail response that wraps the MediaItem.
@@ -3349,6 +3557,7 @@ class MainActivity :
             item?.let { mediaIndex[mediaId] = it }
             then(item)
         }
+        onCall?.invoke(call)
     }
 
     private fun resolve(
@@ -3362,10 +3571,22 @@ class MainActivity :
         done: (Long, PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
         failed: (String) -> Unit,
         seasonIsSpine: Boolean = false,
+        prefetch: Boolean = false,
+        onCall: ((Call?) -> Unit)? = null,
     ) {
-        withMedia(mediaId, isCurrent) { item ->
+        withMedia(mediaId, isCurrent, prefetch = prefetch, onCall = onCall) { item ->
             val context = buildPlayContext(mediaId, item, season, episode, seasonIsSpine = seasonIsSpine)
-            resolveContext(context, requestId, unsolicited, overVideo, isCurrent, done, failed)
+            resolveContext(
+                context,
+                requestId,
+                unsolicited,
+                overVideo,
+                isCurrent,
+                done,
+                failed,
+                prefetch = prefetch,
+                onCall = onCall,
+            )
         }
     }
 
@@ -3377,6 +3598,8 @@ class MainActivity :
         isCurrent: () -> Boolean,
         done: (Long, PlayContext, VelvetBrainClient.ResolvedStreams) -> Unit,
         failed: (String) -> Unit,
+        prefetch: Boolean = false,
+        onCall: ((Call?) -> Unit)? = null,
     ) {
         val pbPrefs = loadPlaybackSettings()
         val localeLang = java.util.Locale.getDefault().language
@@ -3410,7 +3633,11 @@ class MainActivity :
             durationSecs = durationSecs,
             percent = percent,
         )
-        brain.resolveStreams(context.resolveRequest(profile.deviceId, prefAudio, prefSub), engineMeta) { result ->
+        val call = brain.resolveStreams(
+            context.resolveRequest(profile.deviceId, prefAudio, prefSub),
+            engineMeta,
+            prefetch = prefetch,
+        ) { result ->
             if (!isCurrent()) return@resolveStreams
             result
                 .onSuccess { resolved ->
@@ -3419,6 +3646,7 @@ class MainActivity :
                 }
                 .onFailure { failed(it.message ?: "unknown error") }
         }
+        onCall?.invoke(call)
     }
 
     private fun prepareKey(mediaId: String, season: Int?, episode: Int?): PrepareKey =
@@ -3443,6 +3671,7 @@ class MainActivity :
             overVideo = playback.mode == VelvetPlaybackController.Mode.MEDIA,
             isCurrent = { gen == prepareGeneration },
             done = { resolveId, ctx, resolved ->
+                preparePlayCall = null
                 prepareInFlightKey = null
                 val attach = pendingPreparedAttach
                 pendingPreparedAttach = null
@@ -3451,6 +3680,10 @@ class MainActivity :
                     attach(resolveId, ctx, resolved)
                 } else {
                     preparedPlay = PreparedPlay(key, resolveId, ctx, resolved, SystemClock.elapsedRealtime())
+                    resolved.json.optJSONArray("candidates")?.optJSONObject(0)?.let { top ->
+                        playback.prefetchCapsuleAsync(top.str("info_hash"), top.intOrNull("file_idx"))
+                    }
+                    Unit
                 }
             },
             failed = {
@@ -3459,6 +3692,8 @@ class MainActivity :
                 retry?.invoke()
             },
             seasonIsSpine = seasonIsSpine,
+            prefetch = true,
+            onCall = { call -> if (gen == prepareGeneration) preparePlayCall = call },
         )
     }
 
@@ -3488,6 +3723,8 @@ class MainActivity :
         val key = prepareKey(mediaId, season, episode)
         val canPrompt = !startFromBeginning && !resumeConfirmed && engine != null && startAtOverride == null
         val now = SystemClock.elapsedRealtime()
+        playClickAtMs = now
+        brainPlayReplyAtMs = 0L
         fun matchesEpisode(context: PlayContext): Boolean {
             val item = MediaIds.lookup(mediaIndex, mediaId) ?: context.item
             val effective = buildPlayContext(mediaId, item, season, episode, seasonIsSpine = seasonIsSpine)
@@ -3497,12 +3734,19 @@ class MainActivity :
                 context.effectiveWireWorkId == effective.effectiveWireWorkId
         }
 
-        val readyPrepared = preparedPlay?.takeIf {
-            !canPrompt && it.key.canShareResolveWith(key) && matchesEpisode(it.context) &&
+        val preparedMatch = preparedPlay?.takeIf {
+            it.key.canShareResolveWith(key) && matchesEpisode(it.context) &&
                 now - it.createdAtMs < PREPARE_PLAY_TTL_MS
         }
-        val inFlightMatches = !canPrompt && prepareInFlightKey?.canShareResolveWith(key) == true
-        cancelPending(closeEnginePicker = !fromEngine, preservePrepared = readyPrepared != null || inFlightMatches)
+        val inFlightKeyMatch = prepareInFlightKey?.canShareResolveWith(key) == true
+        val knownItem = MediaIds.lookup(mediaIndex, mediaId) ?: preparedMatch?.context?.item
+        val knownContext = knownItem?.let { buildPlayContext(mediaId, it, season, episode, seasonIsSpine = seasonIsSpine) }
+        val needsResumePrompt = canPrompt && (knownContext == null || knownContext.resumeSecs() > 0.0)
+        val readyPrepared = if (!needsResumePrompt) preparedMatch else null
+        val inFlightMatches = !needsResumePrompt && inFlightKeyMatch
+        val preservePrepared = readyPrepared != null || inFlightMatches ||
+            (needsResumePrompt && (preparedMatch != null || inFlightKeyMatch))
+        cancelPending(closeEnginePicker = !fromEngine, preservePrepared = preservePrepared)
         val generation = playGeneration
         val isCurrent = { generation == playGeneration }
         playPending = true
@@ -3549,7 +3793,9 @@ class MainActivity :
             return
         }
 
-        if (!canPrompt && !resumePromptOpen) showNotice("Finding the best stream…", persist = true)
+        if (readyPrepared == null && !needsResumePrompt && !resumePromptOpen) {
+            showNotice("Finding the best stream…", persist = true)
+        }
 
         fun resolveNormally() {
             withMedia(mediaId, isCurrent) { item ->
@@ -3747,6 +3993,8 @@ class MainActivity :
             showNotice("That source is no longer available")
             return
         }
+        playClickAtMs = SystemClock.elapsedRealtime()
+        brainPlayReplyAtMs = 0L
         val candidate = StreamPayloads.findCandidate(resolved?.response, command.url, command.streamId)
         if (command.resolveId != null && candidate == null) {
             showNotice("That source is no longer available")
@@ -3848,11 +4096,27 @@ class MainActivity :
 
         val direct = candidate.str("direct_url")?.takeIf { BrainUrls.isHttp(it) }
         if (direct != null) {
+            brainPlayReplyAtMs = SystemClock.elapsedRealtime()
             start(direct)
             return
         }
         if (!resumePromptOpen) showNotice("Preparing the stream…", persist = true)
-        brain.playStream(StreamPayloads.playRequest(candidate, context, profile.deviceId)) { result ->
+        val candInfoHash = candidate.str("info_hash")
+        val candFileIdx = candidate.intOrNull("file_idx")
+        // Pre-show SurfaceView and kick off background disk-capsule read in parallel with Brain RTT.
+        playback.preShowVideoSurface()
+        playback.prefetchCapsuleAsync(candInfoHash, candFileIdx)
+        val ignitionHints = playback.peekPlayHints(candInfoHash, candFileIdx, startAtSecs)
+        brain.playStream(
+            StreamPayloads.playRequest(
+                candidate = candidate,
+                context = context,
+                deviceId = profile.deviceId,
+                startSecs = startAtSecs,
+                skipHeadBytes = ignitionHints.skipHeadBytes,
+                resumeByteOffset = ignitionHints.resumeByteOffset,
+            ),
+        ) { result ->
             val playResponse = result.getOrNull()
             val lease = PlaybackLease.fromResponse(playResponse)
             if (generation != playGeneration || !resumed) {
@@ -3862,6 +4126,7 @@ class MainActivity :
             }
             val url = playResponse?.let { StreamPayloads.playableUrl(it) }
             if (url != null) {
+                brainPlayReplyAtMs = SystemClock.elapsedRealtime()
                 start(url, playResponse, lease)
             } else {
                 lease?.release(brain::releasePlaybackLease)
@@ -3976,7 +4241,12 @@ class MainActivity :
             playbackQueue = null
             playbackQueueGeneration++
             engine?.setPlaybackQueueJson(PlaybackSeriesQueue.INACTIVE_JSON)
-            probeMovieChapters(session.url)
+            if (MkvChapterReader.isProbeEligibleUrl(session.url)) {
+                val movieInfoGen = playbackInfoGeneration
+                scheduleChapterProbeAfterFirstFrame {
+                    if (movieInfoGen == playbackInfoGeneration) probeMovieChapters(session.url)
+                }
+            }
         }
         lastPushedMediaKey = ""
         playback.setVideoFill(videoFill.isFill(session.context?.mediaId))
@@ -4007,6 +4277,35 @@ class MainActivity :
 
     override fun onVideoAspect(aspect: Float) {
         main.post { pushVideoGeometry() }
+    }
+
+    override fun onFirstFrameRendered(
+        prepareToReadyMs: Long,
+        prepareToFirstFrameMs: Long,
+        stageSummary: String,
+    ) {
+        main.post {
+            if (isDestroyed) return@post
+            flushDeferredChapterProbe()
+            val nowMs = SystemClock.elapsedRealtime()
+            val clickMs = playClickAtMs
+            val brainMs = if (clickMs > 0L && brainPlayReplyAtMs >= clickMs) {
+                (brainPlayReplyAtMs - clickMs).coerceAtLeast(0L)
+            } else {
+                -1L
+            }
+            val totalMs = if (clickMs > 0L && nowMs >= clickMs) {
+                (nowMs - clickMs).coerceAtLeast(0L)
+            } else {
+                prepareToFirstFrameMs
+            }
+            Log.i(
+                PERF_TAG,
+                "play_start total=${totalMs}ms brain=${brainMs}ms prepare_to_ready=${prepareToReadyMs}ms prepare_to_frame=${prepareToFirstFrameMs}ms $stageSummary",
+            )
+            playClickAtMs = 0L
+            brainPlayReplyAtMs = 0L
+        }
     }
 
     /**
@@ -4104,7 +4403,18 @@ class MainActivity :
      */
     private fun loadEpisodeSegments(url: String, queue: PlaybackSeriesQueue?, generation: Int) {
         if (queue == null) return
-        probeStreamChapters(url, queue, generation)
+        if (!queue.chaptersSettled) {
+            if (PlaybackUrlGuard.sanitize(url, brainUrl) == null || !MkvChapterReader.isProbeEligibleUrl(url)) {
+                queue.markChaptersSettled()
+                pushPlaybackQueueJson(queue)
+            } else {
+                scheduleChapterProbeAfterFirstFrame {
+                    if (generation == playbackQueueGeneration && playbackQueue === queue) {
+                        probeStreamChapters(url, queue, generation)
+                    }
+                }
+            }
+        }
         fetchExternalSegments(queue, generation)
         if (queue.segmentsSettled) return
         main.postDelayed({
@@ -4425,7 +4735,7 @@ class MainActivity :
         if (needSeries) {
             cachedFetch(
                 key = ResponseCache.seriesKey(tmdbId),
-                fetch = { brain.fetchSeries(tmdbId, it) },
+                fetch = { brain.fetchSeries(tmdbId, onResult = it) },
                 titles = { payload -> showTitles(tmdbId, payload.json) },
                 artPlanForHit = ArtworkPlan::forSeries,
             ) { result ->
@@ -5385,11 +5695,13 @@ class MainActivity :
             maybePreResolveNext(queue, snapshot, today)
         }
 
-        // Avoid waking the dirty-mode GL overlay and crossing JNI 4x/sec while fullscreen video
-        // plays with its OSD hidden; push immediately whenever metadata, credits boundary, or OSD visibility changes.
+        // Avoid waking the dirty-mode GL overlay and crossing JNI during idle browse heartbeats or
+        // while fullscreen video plays with its OSD hidden; push immediately for trailer position
+        // ticks and whenever metadata, credits boundary, or OSD visibility changes.
         // Push playback state BEFORE queue JSON so Zig always evaluates buffering/credits changes
         // against the live playhead rather than a stale hidden-OSD position.
-        if (forcePosition || !media || osdVisible || creditsJustEntered || segmentPhaseChanged || shouldPushQueue ||
+        val trailer = snapshot.mode == VelvetPlaybackController.Mode.TRAILER
+        if (forcePosition || trailer || osdVisible || creditsJustEntered || segmentPhaseChanged || shouldPushQueue ||
             mediaMetaKey != lastPushedMediaKey
         ) {
             lastPushedMediaKey = mediaMetaKey
@@ -5590,12 +5902,17 @@ class MainActivity :
 
         private const val TAG = "VelvetMain"
         private const val BOOT_TAG = "VelvetBoot"
+        private const val PERF_TAG = "VelvetPerf"
+        private const val POST_BOOT_WARM_DELAY_MS = 400L
+        private const val DEFERRED_CHAPTER_PROBE_FALLBACK_MS = 1_800L
         private const val PREF_AUDIO_LANG = "audio_lang"
         internal const val PREF_AUDIO_LANG_DEFAULT_V2 = "audio_lang_default_v2"
         private const val PREF_SEEK_STEP = "seek_step_secs"
         private const val PREF_INSTANT_TRAILER = "instant_trailer"
         private const val PREF_AUTO_PLAY_NEXT = "auto_play_next"
         private const val PREF_DEVICE_ID = "device_id"
+        private const val PREF_CODEC_CACHE_FP = "codec_cache_fingerprint"
+        private const val PREF_CODEC_CACHE_MASK = "codec_cache_mask"
         private const val PREF_SUB_DEFAULT = "sub_default"
         private const val PREF_SUB_LANG = "sub_lang"
         private const val PREF_SUB_STYLE = "sub_style"
@@ -5638,6 +5955,8 @@ class MainActivity :
         private const val RESCAN_MIN_MS = 15_000L
         private const val RESCAN_MAX_MS = 120_000L
         private const val PREPARE_PLAY_TTL_MS = 90_000L
+        private const val FOCUS_PREFETCH_COOLDOWN_MS = 30_000L
+        private const val FOCUS_PREFETCH_COOLDOWN_MAX_ENTRIES = 64
         private const val BOOKMARK_PROTECT_SECS = 120.0
         private const val BLOCKED_SOURCE = "That source points to a blocked address"
     }

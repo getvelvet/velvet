@@ -276,9 +276,12 @@ pub const GlesRenderer = struct {
         };
         if (retained != null) {
             atlas.inflate_ns = 0;
-            atlas.uploadGl();
+            atlas.uploadGl() catch |err| {
+                allocator.destroy(self);
+                return err;
+            };
         }
-        std.log.info("Velvet text atlas: inflate {d:.1} ms + GL_R8 upload {d:.1} ms ({d}/{d} rows, {d} KiB baked)", .{
+        std.log.info("Velvet text atlas: inflate {d:.1} ms + R11_EAC upload {d:.1} ms ({d}/{d} rows, {d} KiB baked)", .{
             nsToMs(atlas.inflate_ns),
             nsToMs(atlas.upload_ns),
             atlas.used_rows,

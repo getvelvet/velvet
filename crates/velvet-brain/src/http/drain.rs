@@ -38,6 +38,7 @@ impl axum::serve::Listener for SeveringListener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (io, addr) = <TcpListener as axum::serve::Listener>::accept(&mut self.inner).await;
+        let _ = io.set_nodelay(true);
         (Severable::new(io, self.sever.clone()), addr)
     }
 

@@ -180,6 +180,24 @@ object PlaybackHttp {
         .build()
 
     /**
+     * Shared base client for ExoPlayer streaming and MKV chapter probes so both reuse one
+     * OkHttp connection pool, dispatcher, and warmed TLS trust context instead of running
+     * duplicate TLS handshakes against the same debrid CDN at Play start.
+     */
+    val sharedBaseClient: OkHttpClient by lazy { baseClient() }
+
+    /**
+     * Warms OkHttp's TLS trust store / SSLContext off the main thread so the first HTTPS
+     * stream or trailer open does not pay Android's cold certificate-store initialization.
+     */
+    fun warmTls() {
+        runCatching {
+            sharedBaseClient.sslSocketFactory
+            javax.net.ssl.SSLContext.getDefault()
+        }
+    }
+
+    /**
      * Calls guarded against [brainUrl]'s current value. [resolver] and [isPublic] are seams for
      * tests, which can't serve a real public address.
      *
@@ -190,7 +208,7 @@ object PlaybackHttp {
      */
     fun callFactory(
         brainUrl: () -> String,
-        base: OkHttpClient = baseClient(),
+        base: OkHttpClient = sharedBaseClient,
         resolver: Dns = Dns.SYSTEM,
         isPublic: (InetAddress) -> Boolean = PublicIp::isPublic,
         manualBrain: (String) -> Boolean = { false },

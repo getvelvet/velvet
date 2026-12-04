@@ -64,6 +64,8 @@ class ResponseCache(
 
         fun seasonKey(tmdbId: Long, season: Int) = "season:$tmdbId:$season"
 
+        fun workKey(mediaId: String) = "work:${MediaIds.normalize(mediaId)}"
+
         /** Movies and shows number separately on TMDb; `series`, `anime` and `tv` are one. */
         fun titleTag(kind: String, tmdbId: Long?, mediaId: String): String = when {
             tmdbId == null -> MediaIds.normalize(mediaId)

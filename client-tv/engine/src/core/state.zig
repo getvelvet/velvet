@@ -14,6 +14,8 @@ pub const UNFOCUSED_DIM: f32 = 0.80;
 pub const REQUEST_TIMEOUT_SECS: f32 = 12.0;
 pub const OUT_OF_GRID_DIM: f32 = 0.86;
 pub const TRAILER_DWELL_THRESHOLD_SECS: f32 = 1.8;
+/// Speculative focus-dwell warm-up threshold on Browse cards (fast enough to beat OK, slow enough to ignore fast flings).
+pub const FOCUS_DWELL_THRESHOLD_SECS: f32 = 0.45;
 pub const OSD_AUTO_HIDE_SECS: f32 = 4.0;
 pub const SKIP_COMMIT_DELAY_SECS: f32 = 0.75;
 pub const SKIP_LINGER_SECS: f32 = 0.65;
@@ -1075,6 +1077,11 @@ pub const AppState = struct {
     trailer_requested_for_focus: bool = false,
     /// Seconds since play_trailer was sent without the surface going live (startup deadline).
     trailer_wait_secs: f32 = 0.0,
+
+    // Speculative focus-dwell prefetch state (Browse grid cards)
+    focus_dwell_secs: f32 = 0.0,
+    focus_prefetched: bool = false,
+    focus_dwelling: bool = false,
 
     // Source Picker modal overlay
     source_picker: SourcePickerState = .{},
@@ -5671,11 +5678,28 @@ pub const AppState = struct {
         self.resetWallData();
         self.beginDetailConnections();
         if (self.detail_item.?.hasTrailer()) self.emitPlayTrailer(&self.detail_item.?, trailer_muted, true);
+        self.emitDetailPreparePlay(&self.detail_item.?);
         self.syncFocusTargets(false);
+    }
+
+    fn emitDetailPreparePlay(self: *AppState, item: *const types.MediaItem) void {
+        if (item.id.len == 0) return;
+        if (!item.isEpisodic()) {
+            self.emitPreparePlay(item.id, null, null);
+        } else if (item.up_next) |next| {
+            self.emitPreparePlay(item.id, next.season, next.episode);
+        } else if (item.hasResume()) {
+            if (item.progress) |prog| {
+                if (prog.season != null and prog.episode != null) {
+                    self.emitPreparePlay(item.id, prog.season, prog.episode);
+                }
+            }
+        }
     }
 
     pub fn closeDetail(self: *AppState) void {
         self.stopTrailerIfActive();
+        if (!self.playback.active) self.emitCancelPreparePlay();
         if (self.detail_item) |*d| d.deinit(self.allocator);
         self.detail_item = null;
         self.resetDetailHistory();
@@ -8402,6 +8426,9 @@ pub const AppState = struct {
         self.stopTrailerIfActive();
         self.trailer_dwell_secs = 0.0;
         self.trailer_requested_for_focus = false;
+        self.focus_dwell_secs = 0.0;
+        self.focus_prefetched = false;
+        self.focus_dwelling = false;
     }
 
     fn stopTrailerIfActive(self: *AppState) void {
@@ -8703,6 +8730,34 @@ pub const AppState = struct {
             }
         }
 
+        // Speculative focus-dwell prefetch (Browse grid cards): fires once after resting
+        // 450 ms on a card so opening Detail or Series hits a warm cache; rapid D-pad flinging
+        // resets `focus_dwell_secs` via `onFocusedCardMoved` and emits zero requests.
+        self.focus_dwelling = false;
+        if (self.screen_mode == .browse and
+            !self.drawer.open and
+            !self.playback.active and
+            !self.source_picker.open and
+            !self.resume_prompt.open and
+            self.focus_zone == .content_grid and
+            self.section.isBrowsable())
+        {
+            if (!self.focus_prefetched) {
+                if (self.focusedItem()) |item| {
+                    if (item.id.len > 0) {
+                        self.focus_dwell_secs += dt_wall;
+                        if (self.focus_dwell_secs >= FOCUS_DWELL_THRESHOLD_SECS) {
+                            self.focus_prefetched = true;
+                            self.emitPrefetchFocus(item);
+                        } else self.focus_dwelling = true;
+                    }
+                }
+            }
+        } else {
+            self.focus_dwell_secs = 0.0;
+            self.focus_prefetched = false;
+        }
+
         // Instant Trailer dwell timer (Browse poster wall only)
         self.trailer_dwelling = false;
         if (self.instant_trailer_enabled and
@@ -8768,7 +8823,7 @@ pub const AppState = struct {
             }
             if (!self.playback_rail.open and !self.episode_tray.open) {
                 if (!self.playback.paused and self.playback.osd_timer > 0.0) {
-                    self.playback.osd_timer -= dt;
+                    self.playback.osd_timer -= dt_wall;
                     if (self.playback.osd_timer <= 0.0) {
                         self.playback.osd_timer = 0.0;
                         self.playback.osd_control = .scrub;
@@ -8910,7 +8965,8 @@ pub const AppState = struct {
     /// Wall-clock work other than the search caret, whose visible phase can
     /// be keyed separately when retaining a settled presentation.
     pub fn hasLowRateDeadlines(self: *const AppState) bool {
-        return self.house_veil.on or self.houseLightsEligible() or self.trailer_dwelling or
+        return self.house_veil.on or self.houseLightsEligible() or self.osdAutoHideRunning() or
+            self.trailer_dwelling or self.focus_dwelling or
             (self.trailer_active and !self.trailer_surface_ready) or
             self.feed_loading or self.series.loading or self.pairing.loading or
             self.episode_tray.loading_season != null or (self.resume_prompt.open and self.resume_prompt.resolving);
@@ -8926,7 +8982,6 @@ pub const AppState = struct {
 
     /// Slow visual changes and deadlines can tick at ~4 Hz once transitions settle.
     pub fn wantsLowRateFrames(self: *const AppState) bool {
-        if (self.osdAutoHideRunning()) return false;
         return self.hasLowRateDeadlines() or
             (!self.playback.active and !self.post_episode.active and self.screen_mode == .browse and
                 self.section == .search and !self.reduced_motion and self.showsSearchCaret());
@@ -8963,7 +9018,6 @@ pub const AppState = struct {
             return self.playback.skip_active or self.playback.skip_linger_secs > 0.0 or
                 self.playback.scrub_detent_secs > 0.0 or
                 self.playback.seek_settle_secs > 0.0 or
-                self.osdAutoHideRunning() or
                 (!self.osd_alpha.isSettled() and (self.osd_alpha.value > OVERLAY_VISIBLE_EPS or self.osd_alpha.target > OVERLAY_VISIBLE_EPS)) or
                 !self.playback_rail.slide.isSettled() or
                 !self.playback_rail.scroll_y.isSettled() or
@@ -9258,6 +9312,35 @@ pub const AppState = struct {
 
     fn emitCancelPreparePlay(self: *AppState) void {
         self.pushCommand("{\"cmd\":\"cancel_prepare_play\"}");
+    }
+
+    fn emitPrefetchFocus(self: *AppState, item: *const types.MediaItem) void {
+        if (item.id.len == 0) return;
+        var buf: [512]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        w.writeAll("{\"cmd\":\"prefetch_focus\",\"media_id\":") catch return;
+        std.json.encodeJsonString(item.id, .{}, w) catch return;
+        const kind_str: []const u8 = switch (item.kind) {
+            .movie => "movie",
+            .series => "series",
+            .anime => "anime",
+        };
+        std.fmt.format(w, ",\"kind\":\"{s}\"", .{kind_str}) catch return;
+        if (item.ids.tmdb) |tid| {
+            if (tid > 0) std.fmt.format(w, ",\"tmdb_id\":{d}", .{tid}) catch return;
+        }
+        if (item.up_next) |next| {
+            std.fmt.format(w, ",\"season\":{d},\"episode\":{d}", .{ next.season, next.episode }) catch return;
+        } else if (item.progress) |prog| {
+            if (prog.season) |s| {
+                if (prog.episode) |e| {
+                    std.fmt.format(w, ",\"season\":{d},\"episode\":{d}", .{ s, e }) catch return;
+                }
+            }
+        }
+        w.writeAll("}") catch return;
+        self.pushCommand(fbs.getWritten());
     }
 
     // =============================================================================

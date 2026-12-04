@@ -18,9 +18,11 @@ pub mod household;
 pub mod http;
 mod identity;
 pub(crate) mod lan;
+pub mod lan_ignition;
 pub mod lenses;
 pub mod mdns;
 mod local;
+pub mod prefetch;
 pub mod preflight;
 pub mod providers;
 pub mod remote;
@@ -115,6 +117,8 @@ pub struct BrainState {
     /// Single-flight in-progress anime hydration/lens jobs with waiter notification
     /// (always cleaned up via RAII Drop guard so HTTP cancellation never leaks locks).
     pub(crate) single_flight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
+    /// Single-flight stream-resolve cache and speculative prefetch concurrency/backoff guard.
+    pub(crate) prefetch: prefetch::PrefetchCoordinator,
     /// Serializes crosswalk alias writes (forward TMDb→AniList links, reverse
     /// AniList→TMDb links and span refreshes) so the "already linked to
     /// another franchise" check and the write happen atomically.
@@ -145,6 +149,8 @@ pub struct BrainState {
     /// Watch Here sessions, server-owned sources and the remux supervisor
     /// (Wave 3B, `docs/HANDOFF.md`).
     pub watch: Arc<watch::WatchService>,
+    /// LAN stream-start accelerator: striped WAN head/Cues prefetch and LAN HTTP relay.
+    pub lan_ignition: Arc<lan_ignition::LanIgnitionService>,
     /// Limits concurrent lazy ETC2 transcode jobs on the blocking pool.
     pub(crate) etc2_semaphore: Arc<tokio::sync::Semaphore>,
     /// Wave 3A: which (TV, film) pairs last resolved to a verified cached
@@ -365,6 +371,7 @@ impl BrainState {
             .unwrap_or_else(|| infer_lan_url(&config.bind_addr));
         let remote_root = std::fs::canonicalize(&config.web_remote_dir).ok();
         let watch = Arc::new(watch::WatchService::new(&config.data_dir)?);
+        let lan_ignition = Arc::new(lan_ignition::LanIgnitionService::new()?);
         // One local KV read: nothing wrestling is seeded or fetched at startup.
         let wrestling_enabled = wrestling::load_from_db(&db).await.map(|p| p.enabled).unwrap_or(false);
         // Curated wrestling titles always live in the wrestling domain (a
@@ -417,6 +424,7 @@ impl BrainState {
             background_jobs: Mutex::new(HashSet::new()),
             anilist_limiter: Mutex::new(crate::anime::AniListLimiter::new()),
             single_flight: Arc::new(Mutex::new(HashMap::new())),
+            prefetch: prefetch::PrefetchCoordinator::new(),
             crosswalk_write: tokio::sync::Mutex::new(()),
             lan_url: RwLock::new(lan_url),
             catalog_warm: AtomicBool::new(false),
@@ -429,6 +437,7 @@ impl BrainState {
             preflight: Arc::new(preflight::PreflightService::new()?),
             subsync: Arc::new(subsync::SubSyncService::new()),
             watch,
+            lan_ignition,
             etc2_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
@@ -1557,8 +1566,17 @@ impl BrainState {
         });
         // "4K ready" speaks for one (TV, film): only the film this resolve actually scrapes.
         let print_claim = connections::PrintClaim::for_request(&request);
+        let resolve_key = prefetch::ResolveKey::from_request(&request, screen_bitrate_mbps);
         let result = self
-            .resolve_streams_inner(request, started, screen_bitrate_mbps)
+            .prefetch
+            .resolve_single_flight(resolve_key, || {
+                let req = request.clone();
+                let this = Arc::clone(self);
+                async move {
+                    this.resolve_streams_inner(req, Instant::now(), screen_bitrate_mbps)
+                        .await
+                }
+            })
             .await;
         if let Ok(response) = result.as_ref() {
             self.watch.remember_candidates(

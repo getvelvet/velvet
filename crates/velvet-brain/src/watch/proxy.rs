@@ -175,12 +175,17 @@ impl Upstream {
             .referer(false)
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
+            .tcp_nodelay(true)
+            .http2_adaptive_window(true)
+            .http2_initial_stream_window_size(Some(4 * 1024 * 1024))
+            .http2_initial_connection_window_size(Some(8 * 1024 * 1024))
             .no_gzip()
             .build()?;
         let local = reqwest::Client::builder()
             .referer(false)
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
+            .tcp_nodelay(true)
             .no_gzip()
             .build()?;
         Ok(Self { public, local })
