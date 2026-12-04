@@ -428,7 +428,7 @@ export function renderHome(model: HomeModel): string {
       <a class="button button-primary" href="${model.sponsorsUrl}">Sponsor on GitHub</a>
       <a class="button" href="/cla">Contribute code</a>
     </p>
-    <p class="support-links"><a href="${model.repoUrl}/blob/master/LICENSE">License</a> <span class="dot">·</span> <a href="${model.repoUrl}/blob/master/TRADEMARK.md">Trademark policy</a> <span class="dot">·</span> <a href="/cla">Contributor agreement</a></p>
+    <p class="support-links"><a href="${model.repoUrl}/blob/master/LICENSE">License</a> <span class="dot">·</span> <a href="${model.repoUrl}/blob/master/docs/legal/TRADEMARK.md">Trademark policy</a> <span class="dot">·</span> <a href="/cla">Contributor agreement</a></p>
     </div>
   </div>
 </section>`;

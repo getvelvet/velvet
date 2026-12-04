@@ -25,7 +25,7 @@ GITHUB_REPO = "velvet"
 
 # Leave empty to version signatures by the SHA-256 of the bundled agreement text
 # (src/cla/text.ts), which always matches what the signer read. Set it only to pin a
-# specific identifier, such as the git blob SHA of CLA.md.
+# specific identifier, such as the git blob SHA of docs/legal/CLA.md.
 CLA_VERSION_SHA = ""
 
 # Public identifiers:

@@ -80,6 +80,7 @@ export async function handleClaPage(request: Request, env: Env, deps: Deps): Pro
     repoSlug: `${repo.owner}/${repo.name}`,
     markdown: CLA_MARKDOWN,
     version,
+    sourcePath: CLA_SOURCE,
     sourceUrl: `${repoUrl(env)}/blob/master/${CLA_SOURCE}`,
     pr,
     session: session ? { id: session.id, login: session.login } : null,

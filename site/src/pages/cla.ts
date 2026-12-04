@@ -25,6 +25,7 @@ export interface ClaModel {
   repoSlug: string;
   markdown: string;
   version: string;
+  sourcePath?: string;
   sourceUrl: string;
   pr: number | null;
   session: { id: number; login: string } | null;
@@ -36,32 +37,52 @@ export interface ClaModel {
   error: ClaError | null;
 }
 
-function safeAgreementHref(raw: string, repoUrl: string): string | null {
+function resolveRepoMarkdownPath(raw: string, sourcePath: string): string | null {
+  if (!/^[A-Za-z0-9._/-]+\.md$/.test(raw) || raw.startsWith("/")) return null;
+  const baseParts = sourcePath.split("/").slice(0, -1).filter(Boolean);
+  for (const segment of raw.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (baseParts.length === 0) return null;
+      baseParts.pop();
+    } else {
+      baseParts.push(segment);
+    }
+  }
+  return baseParts.length > 0 ? baseParts.join("/") : null;
+}
+
+function safeAgreementHref(raw: string, repoUrl: string, sourcePath: string): string | null {
   if (/^https:\/\/[^\s<>"]+$/.test(raw)) return raw;
-  if (/^[A-Za-z0-9._/-]+\.md$/.test(raw) && !raw.includes("..")) return `${repoUrl}/blob/master/${raw}`;
+  const resolved = resolveRepoMarkdownPath(raw, sourcePath);
+  if (resolved) return `${repoUrl}/blob/master/${resolved}`;
   return null;
 }
 
-function inline(text: string, repoUrl: string): string {
+function inline(text: string, repoUrl: string, sourcePath: string): string {
   const escaped = escapeHtml(text)
     .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
     .replace(/`([^`]+)`/g, "<code>$1</code>");
   return escaped.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (full, label: string, rawHref: string) => {
-    const href = safeAgreementHref(rawHref, repoUrl);
+    const href = safeAgreementHref(rawHref, repoUrl, sourcePath);
     return href ? `<a href="${escapeHtml(href)}">${label}</a>` : full;
   });
 }
 
 /** Renders the small Markdown subset the agreement uses: headings, paragraphs, bullet/ordered lists, links, bold, code. */
-export function renderAgreement(markdown: string, repoUrl = "https://github.com/0xBreadguy/velvet"): Markup {
+export function renderAgreement(
+  markdown: string,
+  repoUrl = "https://github.com/0xBreadguy/velvet",
+  sourcePath = "",
+): Markup {
   const out: string[] = [];
   let paragraph: string[] = [];
   let listTag: "ul" | "ol" | null = null;
   let items: string[] = [];
   const flush = () => {
-    if (paragraph.length > 0) out.push(`<p>${inline(paragraph.join(" "), repoUrl)}</p>`);
+    if (paragraph.length > 0) out.push(`<p>${inline(paragraph.join(" "), repoUrl, sourcePath)}</p>`);
     if (listTag && items.length > 0) {
-      out.push(`<${listTag}>${items.map((item) => `<li>${inline(item, repoUrl)}</li>`).join("")}</${listTag}>`);
+      out.push(`<${listTag}>${items.map((item) => `<li>${inline(item, repoUrl, sourcePath)}</li>`).join("")}</${listTag}>`);
     }
     paragraph = [];
     listTag = null;
@@ -74,7 +95,7 @@ export function renderAgreement(markdown: string, repoUrl = "https://github.com/
     if (heading) {
       flush();
       // The page supplies the h1; the document title is skipped and sections become h2.
-      if (heading[1] !== "#") out.push(`<h2>${inline(heading[2]!, repoUrl)}</h2>`);
+      if (heading[1] !== "#") out.push(`<h2>${inline(heading[2]!, repoUrl, sourcePath)}</h2>`);
     } else if (bullet) {
       if (paragraph.length > 0 || listTag === "ol") flush();
       listTag = "ul";
@@ -182,7 +203,7 @@ export function renderCla(model: ClaModel): string {
 <div class="wrap cla-layout">
   <article class="agreement" aria-labelledby="agreement-title">
     <p class="caps agreement-kicker" id="agreement-title">The agreement</p>
-    ${renderAgreement(model.markdown, model.repoUrl)}
+    ${renderAgreement(model.markdown, model.repoUrl, model.sourcePath ?? "")}
     <p class="agreement-version">Version <code>${model.version.slice(0, 12)}</code> <span class="dot">·</span> <a href="${model.sourceUrl}">Source text on GitHub</a></p>
   </article>
   <aside class="sign-panel" id="sign" aria-labelledby="sign-title">

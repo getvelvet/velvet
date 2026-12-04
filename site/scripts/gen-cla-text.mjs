@@ -1,5 +1,5 @@
 // Bakes the agreement text into src/cla/text.ts so the Worker serves, hashes, and versions
-// exactly one text. The repository's root CLA.md is the master once it exists; until then
+// exactly one text. The repository's docs/legal/CLA.md is the master once it exists; until then
 // site/content/CLA.md stands in for it.
 //
 //   node scripts/gen-cla-text.mjs           write src/cla/text.ts
@@ -10,11 +10,11 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const site = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const rootMaster = join(site, "..", "CLA.md");
+const repoMaster = join(site, "..", "docs", "legal", "CLA.md");
 const standIn = join(site, "content", "CLA.md");
-const useRoot = existsSync(rootMaster);
-const sourcePath = useRoot ? rootMaster : standIn;
-const sourceLabel = useRoot ? "CLA.md" : "site/content/CLA.md";
+const useMaster = existsSync(repoMaster);
+const sourcePath = useMaster ? repoMaster : standIn;
+const sourceLabel = useMaster ? "docs/legal/CLA.md" : "site/content/CLA.md";
 
 const markdown = readFileSync(sourcePath, "utf8").replace(/\r\n/g, "\n").trim() + "\n";
 const sha256 = createHash("sha256").update(markdown, "utf8").digest("hex");

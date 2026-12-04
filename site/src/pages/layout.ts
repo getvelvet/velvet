@@ -62,9 +62,9 @@ ${options.main}
     <ul class="footer-links">
       <li><a href="${options.repoUrl}">GitHub</a></li>
       <li><a href="${options.repoUrl}/blob/master/LICENSE">License</a></li>
-      <li><a href="${options.repoUrl}/blob/master/TRADEMARK.md">Trademark</a></li>
+      <li><a href="${options.repoUrl}/blob/master/docs/legal/TRADEMARK.md">Trademark</a></li>
       <li><a href="/cla">Contributor agreement</a></li>
-      <li><a href="${options.repoUrl}/blob/master/SECURITY.md">Security</a></li>
+      <li><a href="${options.repoUrl}/blob/master/.github/SECURITY.md">Security</a></li>
     </ul>
   </div>
 </footer>

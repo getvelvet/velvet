@@ -278,16 +278,16 @@ direction to be wrong in.
 
 ## The agreement text
 
-The page renders the repository's root [`CLA.md`](../CLA.md) (baked into `src/cla/text.ts` by
+The page renders [`docs/legal/CLA.md`](../docs/legal/CLA.md) (baked into `src/cla/text.ts` by
 `npm run sync-assets`), and each signature records the SHA-256 of the exact text the signer
-read and submitted. Whenever `CLA.md` changes, run `npm run sync-assets`, commit the updated
+read and submitted. Whenever `docs/legal/CLA.md` changes, run `npm run sync-assets`, commit the updated
 `src/cla/text.ts`, and deploy; anyone with a stale tab open gets a `409` prompt to review the
 new version before signing.
 - **Changing the text asks everyone to sign again.** Any edit, even to whitespace, is a new
   version, and earlier signatures stop counting toward the check. That is deliberate. Settle
   the wording before launch, and leave `CLA_VERSION_SHA` empty unless you have a reason to
   pin it.
-- The page links to `TRADEMARK.md` and describes the project licence. Check both against
+- The page links to `docs/legal/TRADEMARK.md` and describes the project licence. Check both against
   what the repository actually ships on launch day.
 
 ## Local development

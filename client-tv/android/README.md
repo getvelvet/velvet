@@ -22,7 +22,7 @@ cd client-tv/android
 
 To bundle the engine, copy it into `app/src/main/jniLibs/{armeabi-v7a,arm64-v8a}/libvelvet_engine.so` (`scripts/build-all.sh` does this). Those files are gitignored.
 
-Gradle also stages the repository-root `LICENSE` (AGPL-3.0-only), `LICENSE-MIT` (the `velvet-proto` wire protocol and `wit/` plugin ABI), and `THIRD_PARTY_NOTICES.md` into `assets/licenses/` inside every debug and release APK (covering the bundled SIL OFL fonts and Clay in `libvelvet_engine.so`) without duplicating those files under `client-tv/android/`.
+Gradle also stages `LICENSE` (AGPL-3.0-only), `docs/legal/LICENSE-MIT` (the `velvet-proto` wire protocol and `wit/` plugin ABI), and `docs/legal/THIRD_PARTY_NOTICES.md` into `assets/licenses/` inside every debug and release APK (covering the bundled SIL OFL fonts and Clay in `libvelvet_engine.so`) without duplicating those files under `client-tv/android/`.
 
 The standalone boot test runs the real activity under Robolectric at API 28 against a fake brain, and writes frames of the fallback screen to `app/build/reports/velvet-frames/`.
 

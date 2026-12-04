@@ -42,7 +42,7 @@ velvet-brain service install --config "$cfg"                              # writ
 velvet-brain setup-url --config "$cfg"                                    # prints a /remote#setup link to add API keys from your browser
 ```
 
-To configure manually instead, copy [`velvet.example.toml`](../velvet.example.toml) to `~/.config/velvet/velvet.toml` and point paths at your host layout (`data_dir`, `plugins_dir`, `web_remote_dir`, `secrets.path`). You can also set explicit `lan_url` / `tailscale_url` values so QR codes and pairing payloads advertise the exact addresses you want, and optionally enable `require_auth = true` if you want Bearer token auth on REST and WebSocket control routes.
+To configure manually instead, copy [`docs/velvet.example.toml`](velvet.example.toml) to `~/.config/velvet/velvet.toml` and point paths at your host layout (`data_dir`, `plugins_dir`, `web_remote_dir`, `secrets.path`). You can also set explicit `lan_url` / `tailscale_url` values so QR codes and pairing payloads advertise the exact addresses you want, and optionally enable `require_auth = true` if you want Bearer token auth on REST and WebSocket control routes.
 
 Keep API keys outside git in `~/.config/velvet/secrets.toml` (`chmod 600`; `velvet-brain` also checks and repairs group/world-readable permissions back to `0600` on startup):
 

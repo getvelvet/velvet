@@ -234,8 +234,8 @@ RUN apt-get update \
 COPY --from=brain /out/velvet-brain /usr/local/bin/velvet-brain
 COPY --chown=${VELVET_UID}:${VELVET_GID} --from=plugins /out/ /usr/share/velvet/plugins/
 COPY web-remote/ /usr/share/velvet/web-remote/
-COPY velvet.example.toml /usr/share/velvet/velvet.example.toml
-COPY LICENSE LICENSE-MIT THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE /usr/share/velvet/
+COPY docs/velvet.example.toml /usr/share/velvet/velvet.example.toml
+COPY LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE /usr/share/velvet/
 RUN ln -s velvet-brain /usr/local/bin/velvet
 
 COPY --chmod=0755 <<'EOF' /usr/local/bin/velvet-entrypoint

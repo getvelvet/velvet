@@ -330,7 +330,7 @@ jobs:
           chmod 0755 "$stage/velvet-brain"
           ln -s velvet-brain "$stage/velvet"
           cp dist/plugins/*.component.wasm "$stage/plugins/"
-          cp velvet.example.toml README.md LICENSE LICENSE-MIT THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE "$stage/"
+          cp docs/velvet.example.toml README.md LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE "$stage/"
           echo "$VERSION" > "$stage/VERSION"
           (cd "$stage" && find . -type f | LC_ALL=C sort | sed 's|^\./||' \
             | while read -r f; do sha256 "$f"; done > ../SHA256SUMS.tmp)
@@ -483,7 +483,7 @@ jobs:
             [[ "$(unzip -p dist/release/velvet-tv.apk "$notice" | wc -c)" -gt 0 ]] \
               || { echo "::error::$notice is empty in dist/release/velvet-tv.apk"; exit 1; }
           done
-          cp THIRD_PARTY_NOTICES.md dist/release/THIRD_PARTY_NOTICES.md
+          cp docs/legal/THIRD_PARTY_NOTICES.md dist/release/THIRD_PARTY_NOTICES.md
           echo "signing=$signing" >> "$GITHUB_OUTPUT"
           ls -l dist/release
 
@@ -792,7 +792,7 @@ jobs:
         run: |
           set -euo pipefail
           test -s dist/THIRD_PARTY_NOTICES.md || { echo "::error::missing dist/THIRD_PARTY_NOTICES.md"; exit 1; }
-          cp LICENSE LICENSE-MIT THIRD_PARTY_NOTICES.md plugins-stage/
+          cp LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md plugins-stage/
           tar -C plugins-stage -czf dist/velvet-plugins.tar.gz .
           for f in LICENSE LICENSE-MIT THIRD_PARTY_NOTICES.md; do
             tar -tzf dist/velvet-plugins.tar.gz | grep -qE "^(\./)?${f//./\\.}$" \

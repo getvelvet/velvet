@@ -17,4 +17,4 @@ BREAD doesn't have to accept or use any contribution. Apart from the promises in
 
 You sign once, and it covers all your future contributions. When you open your first pull request from outside the maintainer team, a check links you to [getvelvet.tv/cla](https://getvelvet.tv/cla). Sign in with GitHub (one click) and pass a short human check. Your signature is recorded against your GitHub account. No email addresses or other personal details are committed to the repository.
 
-Questions about this agreement go in a GitHub Discussion before you sign. See also [CONTRIBUTING.md](CONTRIBUTING.md) and [TRADEMARK.md](TRADEMARK.md).
+Questions about this agreement go in a GitHub Discussion before you sign. See also [CONTRIBUTING.md](../../.github/CONTRIBUTING.md) and [TRADEMARK.md](TRADEMARK.md).

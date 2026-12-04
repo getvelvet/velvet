@@ -110,7 +110,7 @@ The Brain omits query strings from request spans. Configure reverse proxies to o
   - `render/` — OpenGL ES 3.2 / Desktop GL 3.3 renderer consuming Clay render commands, pre-baked font atlas, and GLES 3.0 shader binary cache.
   - `platform/` — Thin hosts (Android JNI bridge and Linux headless EGL capture simulator).
 - **Open plugin ecosystem:** Every catalog, scraper, and Debrid provider compiles to a standard WebAssembly Component targeting [`wit/velvet-provider.wit`](../wit/velvet-provider.wit), so new providers can be written in MoonBit, Rust, Go, or JS without recompiling the brain. See [Provider Plugins](PLUGINS.md). The one exception is user-configured Stremio addons (AIOStreams, Comet, MediaFusion, private Torrentio): their URLs are secrets, so a host-side client scrapes them next to the plugins. See [Custom Stremio addons](PLUGINS.md#custom-stremio-addons).
-- **Zero hardcoded personal config:** All endpoints, paths, and credentials live in `velvet.toml`, `secrets.toml`, or `VELVET_*` environment variables (see [`velvet.example.toml`](../velvet.example.toml)).
+- **Zero hardcoded personal config:** All endpoints, paths, and credentials live in `velvet.toml`, `secrets.toml`, or `VELVET_*` environment variables (see [`docs/velvet.example.toml`](velvet.example.toml)).
 
 ## Security & Secret Boundary
 

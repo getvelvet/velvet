@@ -2,7 +2,7 @@
 
 Thanks for wanting to work on Velvet. A candid note before you start: Velvet is built by one maintainer with an agent stack. Writing code is cheap here. Reviewing it isn't. Review time is the bottleneck, so these rules exist to spend it on changes that make Velvet better for the people watching TV with it.
 
-> **Before your first PR:** sign the one-time [Contributor License Agreement](CLA.md). Your first external PR gets a check that links to a 1-click GitHub sign-in and a short human check. You keep your copyright. If you plan to fork or redistribute Velvet, read the [Trademark and Brand Policy](TRADEMARK.md) too.
+> **Before your first PR:** sign the one-time [Contributor License Agreement](../docs/legal/CLA.md). Your first external PR gets a check that links to a 1-click GitHub sign-in and a short human check. You keep your copyright. If you plan to fork or redistribute Velvet, read the [Trademark and Brand Policy](../docs/legal/TRADEMARK.md) too.
 
 ---
 
@@ -26,8 +26,8 @@ Start a [GitHub Discussion](https://github.com/0xBreadguy/velvet/discussions) an
 
 - **New features.**
 - **UI/UX overhauls,** restyles, or new surfaces.
-- **New providers or plugins** (catalogs, scrapers, debrid services) to bundle in this repo. You don't need permission to build one in your own repo: the [`wit/`](wit/) plugin ABI is MIT-licensed.
-- **Protocol changes:** [`crates/velvet-proto`](crates/velvet-proto/), [`wit/`](wit/), the `:7420` HTTP/WS contract, or the JNI contract.
+- **New providers or plugins** (catalogs, scrapers, debrid services) to bundle in this repo. You don't need permission to build one in your own repo: the [`wit/`](../wit/) plugin ABI is MIT-licensed.
+- **Protocol changes:** [`crates/velvet-proto`](../crates/velvet-proto/), [`wit/`](../wit/), the `:7420` HTTP/WS contract, or the JNI contract.
 - **Architectural refactors.**
 
 An unsolicited large PR in one of these categories may be closed without review. That's about review capacity, not the quality of your work.
@@ -42,11 +42,11 @@ An unsolicited large PR in one of these categories may be closed without review.
   - **Hardware, codec, or audio fixes:** name the device, OS version, and stream (codec, HDR format, audio format), and include logs or a capture from the real device.
   - **Performance:** include before and after numbers and how you measured them.
 - **Run the checks for the layers you touched** (see [Running Tests Locally](#running-tests-locally)) and keep `./scripts/check-hygiene.sh` passing.
-- **AI-assisted code is welcome** if you've personally reviewed and verified all of it. You're responsible for everything you submit, and the [CLA](CLA.md) asks you to confirm that.
+- **AI-assisted code is welcome** if you've personally reviewed and verified all of it. You're responsible for everything you submit, and the [CLA](../docs/legal/CLA.md) asks you to confirm that.
 
 ### Licensing and Brand
 
-Your contribution ships under the license of the code it touches: [`AGPL-3.0-only`](LICENSE) for most of the repo, and [MIT](LICENSE-MIT) for `crates/velvet-proto` and `wit/`. The [CLA](CLA.md) also lets the maintainer ship it in official store and packaged builds. The Velvet name and the Parted Curtain marks aren't covered by either license. Public forks have to rebrand and say they're unofficial; see [TRADEMARK.md](TRADEMARK.md).
+Your contribution ships under the license of the code it touches: [`AGPL-3.0-only`](../LICENSE) for most of the repo, and [MIT](../docs/legal/LICENSE-MIT) for `crates/velvet-proto` and `wit/`. The [CLA](../docs/legal/CLA.md) also lets the maintainer ship it in official store and packaged builds. The Velvet name and the Parted Curtain marks aren't covered by either license. Public forks have to rebrand and say they're unofficial; see [TRADEMARK.md](../docs/legal/TRADEMARK.md).
 
 ---
 
@@ -78,7 +78,7 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 - **Rust workspace (`crates/`):**
   - Rust `>= 1.97` (edition 2024; CI pins `1.99` because `wasmtime` 51 requires `>= 1.97`).
   - A host C compiler (`cc`) for compiling `crates/velvet-ranker`.
-  - **Goose is NOT required** unless you are editing [`crates/velvet-ranker/goose/ranker.goose`](crates/velvet-ranker/goose/ranker.goose). The emitted C kernel ([`crates/velvet-ranker/generated/ranker_goose.c`](crates/velvet-ranker/generated/ranker_goose.c)) is checked in and compiled directly by `cc`. See [`crates/velvet-ranker/goose/BUILD.md`](crates/velvet-ranker/goose/BUILD.md) for regeneration steps.
+  - **Goose is NOT required** unless you are editing [`crates/velvet-ranker/goose/ranker.goose`](../crates/velvet-ranker/goose/ranker.goose). The emitted C kernel ([`crates/velvet-ranker/generated/ranker_goose.c`](../crates/velvet-ranker/generated/ranker_goose.c)) is checked in and compiled directly by `cc`. See [`crates/velvet-ranker/goose/BUILD.md`](../crates/velvet-ranker/goose/BUILD.md) for regeneration steps.
 - **TV UI engine (`client-tv/engine`):**
   - Zig `0.14.1`.
   - On Linux, `libegl-dev` and `libgles-dev` (or distro equivalents) are only needed for `zig build` and the headless `velvet-sim` simulator (`zig build test` is GL-free).
@@ -88,7 +88,7 @@ The codebase spans a few languages, **but you only need the toolchain for the la
   - Android SDK with `platforms;android-35`, `build-tools;35.0.0`, and `ndk;27.2.12479018`.
   - **Zero-GMS rule:** Never introduce `com.google.android.gms` or `com.google.firebase` dependencies (directly or transitively). Velvet must run identically on Fire OS and de-Googled Android TV builds.
 - **Provider plugins (`plugins/`):**
-  - `moon`, `wit-bindgen` (with MoonBit support), and `wasm-tools`. Exact pinned versions and SHA-256 digests are kept in [`.github/workflows/ci.yml`](.github/workflows/ci.yml) and [`.github/workflows/release.yml`](.github/workflows/release.yml).
+  - `moon`, `wit-bindgen` (with MoonBit support), and `wasm-tools`. Exact pinned versions and SHA-256 digests are kept in [`.github/workflows/ci.yml`](workflows/ci.yml) and [`.github/workflows/release.yml`](workflows/release.yml).
 - **Web Remote (`web-remote/`):**
   - No build step and no npm dependencies. Edit HTML, CSS, or JS directly and reload `/remote`.
 
@@ -126,10 +126,10 @@ Run the checks that cover the layers you modified:
 
 ## Writing a WIT Provider Plugin
 
-Every catalog, scraper, and Debrid integration is a WebAssembly Component targeting [`wit/velvet-provider.wit`](wit/velvet-provider.wit). Start with:
+Every catalog, scraper, and Debrid integration is a WebAssembly Component targeting [`wit/velvet-provider.wit`](../wit/velvet-provider.wit). Start with:
 
-- [`docs/PLUGINS.md`](docs/PLUGINS.md) — capability boundary, 4-way `auth-slot` credential injection, SSRF rules, and host limits.
-- [`plugins/README.md`](plugins/README.md) — MoonBit build flow, `plugins/common/` helpers, and wiring a new plugin into `plugins/build.sh`.
+- [`docs/PLUGINS.md`](../docs/PLUGINS.md) — capability boundary, 4-way `auth-slot` credential injection, SSRF rules, and host limits.
+- [`plugins/README.md`](../plugins/README.md) — MoonBit build flow, `plugins/common/` helpers, and wiring a new plugin into `plugins/build.sh`.
 
 Plugins never touch raw API keys, raw sockets, or the filesystem. Tag authenticated requests with a named `auth-slot`, declare the exact upstream hostnames in `meta().allowed-hosts`, and add tests covering hostile inputs.
 
@@ -139,9 +139,9 @@ Plugins never touch raw API keys, raw sockets, or the filesystem. Tag authentica
 
 If you're changing TV UI, subtitles, launcher assets, or Web Remote styling, read:
 
-- [`docs/BRAND-LANGUAGE.md`](docs/BRAND-LANGUAGE.md) — palette tokens, typography, materials, motion, and surface playbooks.
-- [`assets/brand/BRAND.md`](assets/brand/BRAND.md) — Parted Curtain identity rules.
-- [`TRADEMARK.md`](TRADEMARK.md) — who may use the Velvet name and marks, and what forks must change.
+- [`docs/BRAND-LANGUAGE.md`](../docs/BRAND-LANGUAGE.md) — palette tokens, typography, materials, motion, and surface playbooks.
+- [`assets/brand/BRAND.md`](../assets/brand/BRAND.md) — Parted Curtain identity rules.
+- [`docs/legal/TRADEMARK.md`](../docs/legal/TRADEMARK.md) — who may use the Velvet name and marks, and what forks must change.
 
 Two hard rules:
 1. **Either/Or mark rule:** Use either the lowercase `velvet` wordmark OR the standalone Parted Curtain `V` mark on a given surface — never both together.

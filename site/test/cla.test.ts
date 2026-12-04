@@ -28,6 +28,9 @@ test("GET /cla renders the agreement, including the AI responsibility clause", a
   assert.match(html, /<strong>You keep your copyright\.<\/strong>/);
   assert.match(html, /href="\/api\/cla\/oauth\/start\?pr=128"/);
   assert.match(html, new RegExp(CLA_TEXT_SHA256.slice(0, 12)));
+  assert.ok(html.includes("https://github.com/0xBreadguy/velvet/blob/master/docs/legal/CLA.md"));
+  assert.ok(html.includes("https://github.com/0xBreadguy/velvet/blob/master/.github/CONTRIBUTING.md"));
+  assert.ok(html.includes("https://github.com/0xBreadguy/velvet/blob/master/docs/legal/TRADEMARK.md"));
   assert.ok(!html.includes('name="csrf"'), "no form before sign-in");
 });
 

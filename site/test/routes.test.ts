@@ -32,7 +32,8 @@ test("GET / renders the showcase with the headline, install tabs, and real captu
   for (const shot of ["browse", "detail-trailer", "playback-osd", "web-remote-compact"]) assert.ok(html.includes(`/assets/screens/${shot}.webp`));
   assert.ok(html.includes("https://github.com/sponsors/0xBreadguy"));
   assert.ok(html.includes("https://github.com/0xBreadguy/velvet/blob/master/LICENSE"));
-  assert.ok(html.includes("https://github.com/0xBreadguy/velvet/blob/master/TRADEMARK.md"));
+  assert.ok(html.includes("https://github.com/0xBreadguy/velvet/blob/master/docs/legal/TRADEMARK.md"));
+  assert.ok(html.includes("https://github.com/0xBreadguy/velvet/blob/master/.github/SECURITY.md"));
   assert.ok(html.includes('href="/cla"'));
   assert.equal(app.github.calls.length, 0, "the home page makes no outbound request");
 });

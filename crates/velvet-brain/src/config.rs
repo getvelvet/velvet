@@ -1300,7 +1300,7 @@ url = "https://n.example.com/x"
         let mut config = BrainConfig::default();
         apply_brain_file(&mut config, toml::from_str(DEFAULT_CONFIG).unwrap()).unwrap();
         assert!(config.builtin_scrapers);
-        let example = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../velvet.example.toml")).unwrap();
+        let example = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/velvet.example.toml")).unwrap();
         let mut config = BrainConfig::default();
         apply_brain_file(&mut config, toml::from_str(&example).unwrap()).unwrap();
         assert!(config.builtin_scrapers);

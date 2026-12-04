@@ -1,6 +1,7 @@
 # Keep the build context small and secret-free. The image needs only:
 #   Cargo.toml, Cargo.lock, crates/, wit/, plugins/ (source + optional dist/),
-#   web-remote/, velvet.example.toml, and (release CI only) dist/docker/.
+#   web-remote/, assets/, docs/velvet.example.toml, docs/legal/{LICENSE-MIT,THIRD_PARTY_NOTICES.md},
+#   and (release CI only) dist/docker/.
 
 # --- Never send credentials or local runtime state to the daemon -------------
 secrets.toml
@@ -38,7 +39,12 @@ client-tv/
 # getvelvet.tv launch site (Cloudflare Worker). Never part of the brain image or tarballs.
 site/
 
-docs/
+docs/*
+!docs/velvet.example.toml
+!docs/legal/
+docs/legal/*
+!docs/legal/LICENSE-MIT
+!docs/legal/THIRD_PARTY_NOTICES.md
 scripts/
 skills/
 Dockerfile

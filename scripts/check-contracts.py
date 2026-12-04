@@ -236,7 +236,7 @@ def check_toolchain_pins() -> None:
     ci_yml = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     build_zig = (ROOT / "client-tv/engine/build.zig").read_text(encoding="utf-8")
     gradle = (ROOT / "client-tv/android/app/build.gradle.kts").read_text(encoding="utf-8")
-    contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    contributing = (ROOT / ".github/CONTRIBUTING.md").read_text(encoding="utf-8")
     android_readme = (ROOT / "client-tv/android/README.md").read_text(encoding="utf-8")
 
     def eq(name: str, values: dict[str, str]) -> None:
@@ -283,7 +283,7 @@ def check_toolchain_pins() -> None:
         "release.yml": extract_one(release_yml, r'ANDROID_BUILD_TOOLS:\s*"([^"]+)"', "release.yml build-tools"),
         "ci.yml": extract_one(ci_yml, r'ANDROID_BUILD_TOOLS:\s*"([^"]+)"', "ci.yml build-tools"),
         "build.gradle.kts": extract_one(gradle, r'buildToolsVersion\s*=\s*"([^"]+)"', "gradle build-tools"),
-        "CONTRIBUTING.md": extract_unique(contributing, r"build-tools;([0-9.]+)", "CONTRIBUTING.md build-tools"),
+        ".github/CONTRIBUTING.md": extract_unique(contributing, r"build-tools;([0-9.]+)", ".github/CONTRIBUTING.md build-tools"),
         "client-tv/android/README.md": extract_unique(android_readme, r"build-tools;([0-9.]+)", "android README build-tools"),
     })
     compile_sdk = extract_unique(gradle, r"compileSdk\s*=\s*(\d+)", "gradle compileSdk")
@@ -294,7 +294,7 @@ def check_toolchain_pins() -> None:
         "release.yml": extract_unique(release_yml, r"platforms;android-(\d+)", "release.yml compileSdk"),
         "ci.yml": extract_unique(ci_yml, r"platforms;android-(\d+)", "ci.yml compileSdk"),
         "build.gradle.kts": compile_sdk,
-        "CONTRIBUTING.md": extract_unique(contributing, r"platforms;android-(\d+)", "CONTRIBUTING.md compileSdk"),
+        ".github/CONTRIBUTING.md": extract_unique(contributing, r"platforms;android-(\d+)", ".github/CONTRIBUTING.md compileSdk"),
         "client-tv/android/README.md": extract_unique(android_readme, r"platforms;android-(\d+)", "android README compileSdk"),
     })
     for wf_rel, wf_text in [(".github/workflows/ci.yml", ci_yml), (".github/workflows/release.yml", release_yml)]:

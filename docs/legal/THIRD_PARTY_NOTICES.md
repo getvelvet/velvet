@@ -2,25 +2,25 @@
 
 Velvet's own code ships under two licenses:
 
-- **Applications and core engine:** the [GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`). That covers everything not listed in the next bullet, including `velvet-brain` and the other workspace crates, the provider plugins in `plugins/`, the TV engine, the Android shell, and the Web Remote.
-- **Wire protocol and plugin ABI:** the [MIT License](LICENSE-MIT) for [`crates/velvet-proto/`](crates/velvet-proto/LICENSE) and [`wit/`](wit/LICENSE), so independent clients and plugins can build on them under a license of their choice.
+- **Applications and core engine:** the [GNU Affero General Public License v3.0 only](../../LICENSE) (`AGPL-3.0-only`). That covers everything not listed in the next bullet, including `velvet-brain` and the other workspace crates, the provider plugins in `plugins/`, the TV engine, the Android shell, and the Web Remote.
+- **Wire protocol and plugin ABI:** the [MIT License](LICENSE-MIT) for [`crates/velvet-proto/`](../../crates/velvet-proto/LICENSE) and [`wit/`](../../wit/LICENSE), so independent clients and plugins can build on them under a license of their choice.
 
 Neither license grants rights to the Velvet name, the Parted Curtain marks, or other brand assets; see [TRADEMARK.md](TRADEMARK.md).
 
 This repository vendors or bundles the following third-party source libraries, generated runtime code, and font assets, each governed by its respective license. All of them are compatible with distributing Velvet under `AGPL-3.0-only` (and with the MIT-licensed protocol crate, which uses none of them):
 
 - **Clay** (zlib/libpng) and **`stb_truetype` / `stb_image_write`** (MIT or Unlicense) are permissive and GPL-compatible.
-- **Goose runtime** (Apache-2.0) can be combined into GPLv3-family works, including AGPLv3; its full license text stays with the generated code in [`GOOSE-LICENSE`](crates/velvet-ranker/generated/GOOSE-LICENSE).
+- **Goose runtime** (Apache-2.0) can be combined into GPLv3-family works, including AGPLv3; its full license text stays with the generated code in [`GOOSE-LICENSE`](../../crates/velvet-ranker/generated/GOOSE-LICENSE).
 - **Inter, Newsreader, and Noto Sans** (SIL OFL 1.1) may be bundled with software under any license, as long as the fonts aren't sold on their own.
 
 ## Summary
 
 | Component | Version / Ref | Location | License | Scope |
 | :--- | :--- | :--- | :--- | :--- |
-| Clay | `0.14` | [`client-tv/engine/deps/clay.h`](client-tv/engine/deps/clay.h) | zlib/libpng | Shipped in TV engine & simulator |
-| `stb_truetype` | `1.28` | [`client-tv/engine/deps/stb_truetype.h`](client-tv/engine/deps/stb_truetype.h) | MIT or Public Domain (Unlicense) | Host-only build/simulator tool (excluded from Android `.so`) |
-| `stb_image_write` | `1.19` | [`client-tv/engine/deps/stb_image_write.h`](client-tv/engine/deps/stb_image_write.h) | MIT or Public Domain (Unlicense) | Host-only simulator PNG output |
-| Goose Runtime / Compiler | Runtime `ce832afee04f` / Compiler `96bc6e2` | [`crates/velvet-ranker/generated/ranker_goose.c`](crates/velvet-ranker/generated/ranker_goose.c) | Apache-2.0 | Compiled into `velvet-ranker` |
+| Clay | `0.14` | [`client-tv/engine/deps/clay.h`](../../client-tv/engine/deps/clay.h) | zlib/libpng | Shipped in TV engine & simulator |
+| `stb_truetype` | `1.28` | [`client-tv/engine/deps/stb_truetype.h`](../../client-tv/engine/deps/stb_truetype.h) | MIT or Public Domain (Unlicense) | Host-only build/simulator tool (excluded from Android `.so`) |
+| `stb_image_write` | `1.19` | [`client-tv/engine/deps/stb_image_write.h`](../../client-tv/engine/deps/stb_image_write.h) | MIT or Public Domain (Unlicense) | Host-only simulator PNG output |
+| Goose Runtime / Compiler | Runtime `ce832afee04f` / Compiler `96bc6e2` | [`crates/velvet-ranker/generated/ranker_goose.c`](../../crates/velvet-ranker/generated/ranker_goose.c) | Apache-2.0 | Compiled into `velvet-ranker` |
 | Inter | `4.1` (variable subset) | `web-remote/fonts/inter-variable.woff2` | SIL OFL 1.1 | Bundled in Web Remote PWA |
 | Newsreader | `1.003` | `client-tv/engine/assets/Newsreader-{Regular,Display}.ttf`, `client-tv/android/app/src/main/assets/fonts/Newsreader-Display.ttf`, `web-remote/fonts/newsreader-regular.woff2` | SIL OFL 1.1 | TV atlas baking, Android fallback UI, Web Remote PWA |
 | Noto Sans | `2.015` | `client-tv/engine/assets/NotoSans-{Regular,Bold}.ttf`, `client-tv/android/app/src/main/assets/fonts/NotoSans-{Regular,Medium,MediumItalic,Bold,BoldItalic}.ttf`, `web-remote/fonts/noto-sans-*.woff2` | SIL OFL 1.1 | TV atlas baking, Android subtitles, Web Remote PWA |
@@ -31,43 +31,43 @@ This repository vendors or bundles the following third-party source libraries, g
 
 ### Clay v0.14
 
-- **Files:** [`client-tv/engine/deps/clay.h`](client-tv/engine/deps/clay.h)
+- **Files:** [`client-tv/engine/deps/clay.h`](../../client-tv/engine/deps/clay.h)
 - **Copyright:** `Copyright (c) 2024 Nic Barker`
-- **License:** zlib/libpng License (reproduced in [License Texts](#license-texts) below and embedded at the bottom of [`client-tv/engine/deps/clay.h`](client-tv/engine/deps/clay.h))
+- **License:** zlib/libpng License (reproduced in [License Texts](#license-texts) below and embedded at the bottom of [`client-tv/engine/deps/clay.h`](../../client-tv/engine/deps/clay.h))
 - **Usage:** Layout engine compiled into both `libvelvet_engine.so` (Android TV / Fire TV) and `velvet-sim` (Linux headless simulator).
 
 ### stb_truetype v1.28
 
-- **Files:** [`client-tv/engine/deps/stb_truetype.h`](client-tv/engine/deps/stb_truetype.h)
+- **Files:** [`client-tv/engine/deps/stb_truetype.h`](../../client-tv/engine/deps/stb_truetype.h)
 - **Copyright:** `Copyright (c) 2017 Sean Barrett` (authored 2009–2021 by Sean Barrett / RAD Game Tools)
-- **License:** Dual-licensed under the MIT License or Public Domain (Unlicense) (full text embedded at the bottom of [`client-tv/engine/deps/stb_truetype.h`](client-tv/engine/deps/stb_truetype.h))
+- **License:** Dual-licensed under the MIT License or Public Domain (Unlicense) (full text embedded at the bottom of [`client-tv/engine/deps/stb_truetype.h`](../../client-tv/engine/deps/stb_truetype.h))
 - **Usage:** Host-only build and simulator tool (`velvet-bake-atlas` and `velvet-sim`). Excluded from Android `.so` builds via `-DVELVET_NO_STB_TRUETYPE`.
 
 ### stb_image_write v1.19
 
-- **Files:** [`client-tv/engine/deps/stb_image_write.h`](client-tv/engine/deps/stb_image_write.h)
+- **Files:** [`client-tv/engine/deps/stb_image_write.h`](../../client-tv/engine/deps/stb_image_write.h)
 - **Copyright:** `Copyright (c) 2017 Sean Barrett`
-- **License:** Dual-licensed under the MIT License or Public Domain (Unlicense) (full text embedded at the bottom of [`client-tv/engine/deps/stb_image_write.h`](client-tv/engine/deps/stb_image_write.h))
+- **License:** Dual-licensed under the MIT License or Public Domain (Unlicense) (full text embedded at the bottom of [`client-tv/engine/deps/stb_image_write.h`](../../client-tv/engine/deps/stb_image_write.h))
 - **Usage:** Host-only PNG output in `velvet-sim`; not compiled into Android targets.
 
 ### Goose Runtime (`ce832afee04f`) & Compiler (`96bc6e2`)
 
 - **Upstream:** `aardappel/goose`
-- **Files:** [`crates/velvet-ranker/generated/ranker_goose.c`](crates/velvet-ranker/generated/ranker_goose.c), [`crates/velvet-ranker/generated/GOOSE-LICENSE`](crates/velvet-ranker/generated/GOOSE-LICENSE)
-- **License:** Apache License, Version 2.0 (full license text in [`crates/velvet-ranker/generated/GOOSE-LICENSE`](crates/velvet-ranker/generated/GOOSE-LICENSE))
+- **Files:** [`crates/velvet-ranker/generated/ranker_goose.c`](../../crates/velvet-ranker/generated/ranker_goose.c), [`crates/velvet-ranker/generated/GOOSE-LICENSE`](../../crates/velvet-ranker/generated/GOOSE-LICENSE)
+- **License:** Apache License, Version 2.0 (full license text in [`crates/velvet-ranker/generated/GOOSE-LICENSE`](../../crates/velvet-ranker/generated/GOOSE-LICENSE))
 - **Usage:** Pre-emitted C kernel and embedded Goose runtime headers compiled via `cc` into `crates/velvet-ranker`.
 
 ---
 
 ## Bundled Fonts
 
-All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**. The full SIL OFL 1.1 license text is reproduced in [License Texts](#license-texts) below (and also kept in [`web-remote/fonts/Inter-OFL.txt`](web-remote/fonts/Inter-OFL.txt)).
+All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**. The full SIL OFL 1.1 license text is reproduced in [License Texts](#license-texts) below (and also kept in [`web-remote/fonts/Inter-OFL.txt`](../../web-remote/fonts/Inter-OFL.txt)).
 
 ### Inter 4.1 (variable subset)
 
 - **Files:** `web-remote/fonts/inter-variable.woff2`
 - **Copyright:** `Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)`
-- **License:** SIL Open Font License, Version 1.1 ([`web-remote/fonts/Inter-OFL.txt`](web-remote/fonts/Inter-OFL.txt))
+- **License:** SIL Open Font License, Version 1.1 ([`web-remote/fonts/Inter-OFL.txt`](../../web-remote/fonts/Inter-OFL.txt))
 
 ### Newsreader v1.003
 
@@ -98,8 +98,8 @@ All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**.
 ## Additional Notes
 
 - **Android APK packaging:** `velvet-tv.apk` bundles `LICENSE` (AGPL-3.0-only), `LICENSE-MIT`, and `THIRD_PARTY_NOTICES.md` under `assets/licenses/`. Release tarballs and the container image (`/usr/share/velvet/`) carry the same files plus `GOOSE-LICENSE`.
-- **Navigation sound effects:** The bundled WAV files in `client-tv/android/app/src/main/res/raw/nav_*.wav` are procedurally synthesized in-repo by [`scripts/generate-nav-sounds.py`](scripts/generate-nav-sounds.py) and contain no third-party audio samples.
-- **Package-managed dependencies:** External Rust, Android/Kotlin, and MoonBit dependencies resolved at build time carry their own licenses as declared in [`Cargo.lock`](Cargo.lock), [`client-tv/android/app/build.gradle.kts`](client-tv/android/app/build.gradle.kts), and plugin package manifests.
+- **Navigation sound effects:** The bundled WAV files in `client-tv/android/app/src/main/res/raw/nav_*.wav` are procedurally synthesized in-repo by [`scripts/generate-nav-sounds.py`](../../scripts/generate-nav-sounds.py) and contain no third-party audio samples.
+- **Package-managed dependencies:** External Rust, Android/Kotlin, and MoonBit dependencies resolved at build time carry their own licenses as declared in [`Cargo.lock`](../../Cargo.lock), [`client-tv/android/app/build.gradle.kts`](../../client-tv/android/app/build.gradle.kts), and plugin package manifests.
 
 ---
 
