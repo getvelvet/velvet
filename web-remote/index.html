@@ -16,8 +16,8 @@
   <meta name="apple-mobile-web-app-title" content="Velvet">
   <link rel="icon" type="image/svg+xml" href="icons/favicon.svg">
   <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
-  <link rel="preload" href="fonts/newsreader-regular.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="fonts/inter-variable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/plus-jakarta-sans-variable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/jetbrains-mono-variable.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="stylesheet" href="styles.css">
   <script src="app.js" defer></script>
@@ -63,9 +63,13 @@
   <main class="app" data-mode="remote">
     <header class="top">
       <h1 class="wordmark" aria-label="Velvet">
-        <svg class="wordmark-svg" viewBox="23 22 352 110" aria-hidden="true" focusable="false">
-          <g transform="translate(25.12,127.88)">
-            <path d="M70.35 -67.34 L41.30 1.82 L39.48 1.82 L7.84 -66.71 L-1.12 -69.37 L-1.12 -71.68 L32.27 -71.68 L32.27 -69.37 L22.12 -66.85 L46.69 -12.46 L43.61 -12.46 L64.75 -67.27 L54.74 -69.37 L54.74 -71.68 L78.68 -71.68 L78.68 -69.37 Z M108.22 -73.08 Q115.57 -73.08 121.03 -70.04 Q126.49 -66.99 129.71 -61.08 Q132.93 -55.16 133.56 -46.48 L87.22 -46.48 L87.22 -50.54 L125.86 -50.54 L120.40 -47.74 Q119.70 -55.30 117.92 -60.13 Q116.13 -64.96 113.23 -67.31 Q110.32 -69.65 106.12 -69.65 Q100.45 -69.65 96.39 -66.36 Q92.33 -63.07 90.16 -56.81 Q87.99 -50.54 87.99 -41.65 Q87.99 -29.96 91.04 -22.65 Q94.08 -15.33 99.89 -11.97 Q105.70 -8.61 114.03 -8.61 Q117.88 -8.61 121.59 -9.66 Q125.30 -10.71 128.56 -12.81 Q131.81 -14.91 134.12 -18.06 L135.24 -17.29 Q130.90 -10.36 126.53 -6.27 Q122.15 -2.17 117.36 -0.39 Q112.56 1.40 106.89 1.40 Q97.79 1.40 90.48 -2.70 Q83.16 -6.79 78.93 -14.81 Q74.69 -22.82 74.69 -34.58 Q74.69 -45.01 78.65 -53.76 Q82.60 -62.51 90.13 -67.80 Q97.65 -73.08 108.22 -73.08 Z M159.04 -3.99 L169.05 -1.89 L169.05 0.00 L136.15 0.00 L136.15 -1.89 L146.16 -3.99 L146.16 -92.05 Q145.25 -92.47 143.61 -93.21 Q141.96 -93.94 139.72 -94.96 Q137.48 -95.97 134.75 -97.23 L134.75 -98.49 L158.76 -103.88 L159.04 -103.88 L159.04 -91.70 Z M235.13 -67.34 L206.08 1.82 L204.26 1.82 L172.62 -66.71 L163.66 -69.37 L163.66 -71.68 L197.05 -71.68 L197.05 -69.37 L186.90 -66.85 L211.47 -12.46 L208.39 -12.46 L229.53 -67.27 L219.52 -69.37 L219.52 -71.68 L243.46 -71.68 L243.46 -69.37 Z M273.00 -73.08 Q280.35 -73.08 285.81 -70.04 Q291.27 -66.99 294.49 -61.08 Q297.71 -55.16 298.34 -46.48 L252.00 -46.48 L252.00 -50.54 L290.64 -50.54 L285.18 -47.74 Q284.48 -55.30 282.70 -60.13 Q280.91 -64.96 278.01 -67.31 Q275.10 -69.65 270.90 -69.65 Q265.23 -69.65 261.17 -66.36 Q257.11 -63.07 254.94 -56.81 Q252.77 -50.54 252.77 -41.65 Q252.77 -29.96 255.82 -22.65 Q258.86 -15.33 264.67 -11.97 Q270.48 -8.61 278.81 -8.61 Q282.66 -8.61 286.37 -9.66 Q290.08 -10.71 293.34 -12.81 Q296.59 -14.91 298.90 -18.06 L300.02 -17.29 Q295.68 -10.36 291.31 -6.27 Q286.93 -2.17 282.14 -0.39 Q277.34 1.40 271.67 1.40 Q262.57 1.40 255.26 -2.70 Q247.94 -6.79 243.71 -14.81 Q239.47 -22.82 239.47 -34.58 Q239.47 -45.01 243.43 -53.76 Q247.38 -62.51 254.91 -67.80 Q262.43 -73.08 273.00 -73.08 Z M322.49 -18.34 Q322.49 -13.16 325.75 -10.54 Q329.00 -7.91 334.32 -7.91 Q337.40 -7.91 340.76 -8.47 Q344.12 -9.03 348.60 -10.36 L348.60 -8.40 Q342.09 -4.55 338.07 -2.42 Q334.04 -0.28 331.17 0.60 Q328.30 1.47 325.15 1.47 Q321.16 1.47 317.63 -0.35 Q314.09 -2.17 311.85 -6.16 Q309.61 -10.15 309.61 -16.66 L309.61 -62.72 L300.72 -68.18 L300.72 -69.16 Q301.42 -69.65 302.82 -70.53 Q304.22 -71.40 306.15 -72.66 Q308.07 -73.92 310.52 -75.53 Q312.97 -77.14 315.84 -79.00 Q318.71 -80.85 321.86 -82.88 L322.49 -82.88 L322.49 -69.16 Z M318.15 -64.12 L318.15 -71.68 L346.64 -71.68 L345.52 -64.12 Z" fill="currentColor"/>
+        <svg class="wordmark-svg" viewBox="0 0 614.7 128.0" aria-hidden="true" focusable="false">
+          <g transform="translate(14,14)">
+            <path class="wordmark-swatch-against" d="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V81.25 C93.75 88.15 88.15 93.75 81.25 93.75 H59.375 L50 81.25 L40.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" fill="#3D0C15"/>
+            <path class="wordmark-swatch-sheen" d="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V21.875 L15.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" fill="#7A1E2E"/>
+          </g>
+          <g transform="translate(132,96.5)">
+            <path d="M51.00 -9.00 L39.60 -9.20 L64.80 -49.00 L91.30 -49.00 L56.40 0.00 L33.80 0.00 L0.50 -49.00 L26.90 -49.00 L51.00 -9.00 Z M159.90 -17.60 L183.50 -17.60 Q182.60 -11.80 177.75 -7.50 Q172.90 -3.20 163.65 -0.85 Q154.40 1.50 140.10 1.50 Q125.00 1.50 114.05 -0.90 Q103.10 -3.30 97.20 -9.00 Q91.30 -14.70 91.30 -24.40 Q91.30 -34.00 97.05 -39.75 Q102.80 -45.50 113.70 -48.00 Q124.60 -50.50 140.10 -50.50 Q155.30 -50.50 165.00 -47.80 Q174.70 -45.10 179.30 -39.05 Q183.90 -33.00 183.70 -22.70 L115.70 -22.70 Q116.20 -20.10 118.55 -17.90 Q120.90 -15.70 125.85 -14.35 Q130.80 -13.00 139.10 -13.00 Q147.70 -13.00 153.25 -14.20 Q158.80 -15.40 159.90 -17.60 Z M139.10 -36.00 Q128.50 -36.00 122.95 -33.70 Q117.40 -31.40 116.40 -29.10 L160.40 -29.10 Q159.70 -31.70 154.80 -33.85 Q149.90 -36.00 139.10 -36.00 Z M189.20 -69.00 L213.20 -69.00 L213.20 0.00 L189.20 0.00 L189.20 -69.00 Z M266.20 -9.00 L254.80 -9.20 L280.00 -49.00 L306.50 -49.00 L271.60 0.00 L249.00 0.00 L215.70 -49.00 L242.10 -49.00 L266.20 -9.00 Z M375.10 -17.60 L398.70 -17.60 Q397.80 -11.80 392.95 -7.50 Q388.10 -3.20 378.85 -0.85 Q369.60 1.50 355.30 1.50 Q340.20 1.50 329.25 -0.90 Q318.30 -3.30 312.40 -9.00 Q306.50 -14.70 306.50 -24.40 Q306.50 -34.00 312.25 -39.75 Q318.00 -45.50 328.90 -48.00 Q339.80 -50.50 355.30 -50.50 Q370.50 -50.50 380.20 -47.80 Q389.90 -45.10 394.50 -39.05 Q399.10 -33.00 398.90 -22.70 L330.90 -22.70 Q331.40 -20.10 333.75 -17.90 Q336.10 -15.70 341.05 -14.35 Q346.00 -13.00 354.30 -13.00 Q362.90 -13.00 368.45 -14.20 Q374.00 -15.40 375.10 -17.60 Z M354.30 -36.00 Q343.70 -36.00 338.15 -33.70 Q332.60 -31.40 331.60 -29.10 L375.60 -29.10 Q374.90 -31.70 370.00 -33.85 Q365.10 -36.00 354.30 -36.00 Z M400.40 -49.00 L459.20 -49.00 L459.20 -34.00 L400.40 -34.00 L400.40 -49.00 Z M417.80 -64.00 L441.80 -64.00 L441.80 0.00 L417.80 0.00 L417.80 -64.00 Z" fill="currentColor"/>
           </g>
         </svg>
       </h1>
@@ -111,31 +115,46 @@
 
       <div class="now-live" id="now-live" hidden>
         <div class="now-head">
-          <img class="now-art" id="now-art" alt="" width="48" height="72" decoding="async" hidden>
+          <img class="now-art" id="now-art" alt="" width="46" height="69" decoding="async" hidden>
           <div class="now-text">
-            <p class="now-title" id="now-title"></p>
-            <p class="now-subtitle" id="now-subtitle"></p>
-            <ul class="badges" id="now-badges" aria-label="Stream format"></ul>
+            <div class="now-title-row">
+              <div class="now-titles">
+                <p class="now-title" id="now-title"></p>
+                <p class="now-subtitle" id="now-subtitle"></p>
+              </div>
+              <button type="button" class="icon-button quiet now-stop" data-playback="stop" aria-label="Stop playback">
+                <svg class="icon"><use href="#i-stop"/></svg>
+              </button>
+            </div>
+            <div class="now-meta-row">
+              <ul class="badges" id="now-badges" aria-label="Stream format"></ul>
+              <button type="button" class="now-next catch-pill" id="catch-here" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg>
+                <span class="catch-pill-label" id="catch-pill-label">This phone</span>
+                <span class="sr-only">
+                  <span id="catch-kicker">Continue on this phone</span>
+                  <span id="catch-title">Watch here</span>
+                  <span id="catch-truth"></span>
+                </span>
+              </button>
+            </div>
           </div>
-          <button type="button" class="icon-button quiet" data-playback="stop" aria-label="Stop playback">
-            <svg class="icon"><use href="#i-stop"/></svg>
-          </button>
         </div>
 
         <input type="range" class="scrub" id="scrub" min="0" max="1" step="1" value="0" aria-label="Playback position">
         <div class="times"><span id="time-position">0:00</span><span id="time-ends"></span><span id="time-duration">0:00</span></div>
 
         <div class="transport">
-          <button type="button" class="chip-button" data-playback="audio_track_next" aria-label="Next audio track">
-            <svg class="icon"><use href="#i-audio"/></svg><span>Audio</span><span class="chip-value" id="audio-track-value" hidden></span>
-          </button>
           <button type="button" class="round-button" data-skip="-15" aria-label="Skip back (tap for larger jumps, hold to scrub)">−15</button>
           <button type="button" class="round-button primary" id="play-pause" aria-label="Pause">
             <svg class="icon"><use href="#i-pause" id="play-pause-icon"/></svg>
           </button>
           <button type="button" class="round-button" data-skip="15" aria-label="Skip forward (tap for larger jumps, hold to scrub)">+15</button>
+          <button type="button" class="chip-button" data-playback="audio_track_next" aria-label="Next audio track">
+            <svg class="icon"><use href="#i-audio"/></svg><span class="chip-label">Audio</span><span class="chip-value" id="audio-track-value" hidden></span>
+          </button>
           <button type="button" class="chip-button" data-playback="subtitle_track_next" aria-label="Next subtitle track">
-            <svg class="icon"><use href="#i-subs"/></svg><span>Subs</span><span class="chip-value" id="subtitle-track-value" hidden></span>
+            <svg class="icon"><use href="#i-subs"/></svg><span class="chip-label">Subs</span><span class="chip-value" id="subtitle-track-value" hidden></span>
           </button>
         </div>
 
@@ -152,15 +171,26 @@
           </span>
           <svg class="icon now-next-arrow" aria-hidden="true"><use href="#i-right"/></svg>
         </button>
-        <button type="button" class="now-next catch-row" id="catch-here" hidden>
-          <svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg>
-          <span class="now-next-copy">
-            <span class="now-next-kicker" id="catch-kicker">Continue on this phone</span>
-            <span class="now-next-title" id="catch-title">Watch here</span>
-            <span class="now-next-detail" id="catch-truth"></span>
-          </span>
-          <svg class="icon now-next-arrow" aria-hidden="true"><use href="#i-right"/></svg>
-        </button>
+      </div>
+
+      <div class="watch-ready" id="watch-ready" hidden>
+        <div class="watch-ready-head">
+          <img class="watch-ready-art" id="watch-ready-art" alt="" width="56" height="84" decoding="async" hidden>
+          <div class="watch-ready-copy">
+            <p class="eyebrow" id="watch-ready-kicker">Watch on this phone</p>
+            <p class="watch-ready-title" id="watch-ready-title"></p>
+            <p class="watch-ready-subtitle" id="watch-ready-subtitle"></p>
+            <p class="watch-ready-truth" id="watch-ready-truth"></p>
+          </div>
+        </div>
+        <p class="watch-ready-note" id="watch-ready-note">Pauses the TV and continues right where you are.</p>
+        <div class="watch-ready-actions">
+          <button type="button" class="watch-ready-commit" id="watch-ready-commit">
+            <svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg>
+            <span id="watch-ready-commit-label">Watch here</span>
+          </button>
+          <button type="button" class="btn-secondary watch-ready-cancel" id="watch-ready-cancel">Back to remote</button>
+        </div>
       </div>
 
       <div class="watch" id="watch" data-rotate="0" data-state="idle" hidden>
@@ -266,6 +296,26 @@
             <button type="button" class="round-button" id="watch-forward" aria-label="Forward 15 seconds">+15</button>
           </div>
 
+          <div class="watch-bedside" id="watch-bedside">
+            <button type="button" class="watch-night watch-night-inline" id="watch-night-inline" role="switch" aria-checked="false" aria-labelledby="watch-night-inline-label" aria-describedby="watch-night-inline-detail" hidden>
+              <span class="watch-night-copy">
+                <span class="watch-night-title" id="watch-night-inline-label">Late-night audio</span>
+                <span class="watch-night-detail" id="watch-night-inline-detail">Softens explosions and boosts voices</span>
+              </span>
+              <span class="watch-switch" aria-hidden="true"></span>
+            </button>
+            <div class="watch-sleep-bar">
+              <span class="watch-sleep-bar-label" id="watch-sleep-bar-label"><svg class="icon" aria-hidden="true"><use href="#i-moon"/></svg><span>Sleep</span><span class="watch-sleep-live" id="watch-sleep-live"></span></span>
+              <div class="watch-sleep-pills" id="watch-sleep-pills" role="radiogroup" aria-labelledby="watch-sleep-bar-label">
+                <button type="button" class="sleep-pill" role="radio" aria-checked="true" tabindex="0" data-sleep="off">Off</button>
+                <button type="button" class="sleep-pill" role="radio" aria-checked="false" tabindex="-1" data-sleep="15">15m</button>
+                <button type="button" class="sleep-pill" role="radio" aria-checked="false" tabindex="-1" data-sleep="30">30m</button>
+                <button type="button" class="sleep-pill" role="radio" aria-checked="false" tabindex="-1" data-sleep="45">45m</button>
+                <button type="button" class="sleep-pill" role="radio" aria-checked="false" tabindex="-1" data-sleep="episode" id="watch-sleep-end-pill">End</button>
+              </div>
+            </div>
+          </div>
+
           <div class="watch-chips" role="group" aria-label="Watching options">
             <button type="button" class="chip-button" id="watch-sleep" aria-label="Sleep timer: off">
               <svg class="icon"><use href="#i-moon"/></svg><span>Sleep</span><span class="chip-value" id="watch-sleep-value">Off</span>
@@ -311,26 +361,38 @@
     </section>
 
     <div class="thumb-zone remote-only" id="panel-remote" role="tabpanel" aria-labelledby="mode-remote">
-      <button type="button" class="search-open" id="open-search" aria-haspopup="dialog">
-        <svg class="icon"><use href="#i-search"/></svg>
-        <span>Search or paste a link</span>
-      </button>
-
-      <div class="dpad" role="group" aria-label="Directional pad">
-        <button type="button" class="wedge up" data-repeat="up" aria-label="Up"><svg class="icon"><use href="#i-up"/></svg></button>
-        <button type="button" class="wedge right" data-repeat="right" aria-label="Right"><svg class="icon"><use href="#i-right"/></svg></button>
-        <button type="button" class="wedge down" data-repeat="down" aria-label="Down"><svg class="icon"><use href="#i-down"/></svg></button>
-        <button type="button" class="wedge left" data-repeat="left" aria-label="Left"><svg class="icon"><use href="#i-left"/></svg></button>
-        <button type="button" class="ok" id="ok" aria-label="OK. Press and hold for sources" aria-describedby="ok-hint">
-          <span class="ok-label">OK</span>
-        </button>
+      <div class="pad-bar">
+        <div class="pad-switch" id="pad-switch" role="radiogroup" aria-label="Navigation surface">
+          <button type="button" role="radio" aria-checked="true" tabindex="0" data-pad="dpad">D-Pad</button>
+          <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pad="velvet">Velvet Pad</button>
+        </div>
+        <p class="hint" id="ok-hint">Hold OK for sources</p>
       </div>
-      <p class="hint" id="ok-hint">Hold OK for sources</p>
+
+      <div class="nav-deck" id="nav-deck">
+        <div class="dpad" id="dpad" role="group" aria-label="Directional pad">
+          <button type="button" class="wedge up" data-repeat="up" aria-label="Up"><svg class="icon"><use href="#i-up"/></svg></button>
+          <button type="button" class="wedge right" data-repeat="right" aria-label="Right"><svg class="icon"><use href="#i-right"/></svg></button>
+          <button type="button" class="wedge down" data-repeat="down" aria-label="Down"><svg class="icon"><use href="#i-down"/></svg></button>
+          <button type="button" class="wedge left" data-repeat="left" aria-label="Left"><svg class="icon"><use href="#i-left"/></svg></button>
+          <button type="button" class="ok" id="ok" aria-label="OK. Press and hold for sources" aria-describedby="ok-hint">
+            <span class="ok-label">OK</span>
+          </button>
+        </div>
+
+        <div class="velvet-pad" id="velvet-pad" role="group" tabindex="0" aria-label="Touch pad. Swipe or use arrow keys to move, tap or press Enter for OK, hold for sources" hidden>
+          <span class="velvet-pad-sheen" aria-hidden="true"></span>
+          <span class="velvet-pad-mark" aria-hidden="true"></span>
+          <span class="velvet-pad-ring" aria-hidden="true"></span>
+          <span class="velvet-pad-hint" aria-hidden="true">Swipe to navigate · tap OK</span>
+        </div>
+      </div>
 
       <div class="cluster">
         <button type="button" class="key" data-dpad="back"><svg class="icon"><use href="#i-back"/></svg><span>Back</span></button>
         <button type="button" class="key" data-dpad="home"><svg class="icon"><use href="#i-home"/></svg><span>Home</span></button>
         <button type="button" class="key" data-dpad="trailer"><svg class="icon"><use href="#i-trailer"/></svg><span>Trailer</span></button>
+        <button type="button" class="key key-search" id="open-search" aria-haspopup="dialog"><svg class="icon"><use href="#i-search"/></svg><span>Search</span></button>
       </div>
     </div>
 
@@ -359,9 +421,12 @@
     </section>
   </main>
 
-  <nav class="modebar" id="modebar" role="tablist" aria-label="Remote or browse">
+  <nav class="modebar" id="modebar" role="tablist" aria-label="Views" data-here-tab="false">
     <button type="button" role="tab" id="mode-remote" aria-selected="true" aria-controls="panel-remote" tabindex="0" data-mode="remote">
       <svg class="icon"><use href="#i-remote"/></svg><span>Remote</span>
+    </button>
+    <button type="button" role="tab" id="mode-here" aria-selected="false" aria-controls="now" tabindex="-1" data-mode="here" hidden>
+      <svg class="icon"><use href="#i-phone"/></svg><span>Watch Here</span>
     </button>
     <button type="button" role="tab" id="mode-browse" aria-selected="false" aria-controls="browse" tabindex="-1" data-mode="browse">
       <svg class="icon"><use href="#i-browse"/></svg><span>Browse</span>

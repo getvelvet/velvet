@@ -3382,7 +3382,7 @@ fn remote_shell_headers(mut response: Response) -> Response {
 
 fn remote_fallback(message: &str) -> Response {
     remote_shell_headers(Html(format!(
-        r##"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0A0908"><title>Velvet Remote</title><link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3CradialGradient id='g' cx='50%25' cy='80%25' r='80%25'%3E%3Cstop offset='0%25' stop-color='%2348101A'/%3E%3Cstop offset='65%25' stop-color='%2314090B'/%3E%3Cstop offset='100%25' stop-color='%230A0908'/%3E%3C/radialGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='7' fill='url(%23g)'/%3E%3Cg transform='translate(3.2,3.7) scale(0.256)'%3E%3Cpath d='M13 16h25c.8 23 4.4 45 8.6 68h-4.2C29 62.5 18.2 40.5 13 16z' fill='%23F2EFEA'/%3E%3Cpath d='M69.5 16H87c-5.2 24.5-16 46.5-29.4 68h-4.2C60.5 61 66.2 39 69.5 16z' fill='%23E9DABB'/%3E%3C/g%3E%3C/svg%3E"><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0A0908;background-image:radial-gradient(120% 45% at 50% -10%,rgba(233,218,187,0.06),transparent 68%);color:#F2EFEA;font:16px/1.5 Inter,"Noto Sans",system-ui,sans-serif}}main{{max-width:34rem;margin:1.5rem;padding:2rem;border:1px solid rgba(242,239,234,0.14);border-radius:1.25rem;background:#12100E}}.eyebrow{{margin:0 0 .35rem;color:#E9DABB;font-size:.75rem;font-weight:600;letter-spacing:.12em;text-transform:uppercase}}h1{{margin:0 0 .75rem;color:#F2EFEA;font-family:Newsreader,Georgia,serif;font-weight:400;letter-spacing:-0.022em;font-size:2rem;line-height:1.1}}p{{margin:0;color:#BDB6AB;line-height:1.55}}</style></head><body><main><div class="eyebrow">Companion Remote</div><h1>velvet</h1><p>{message}</p></main></body></html>"##
+        r##"<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0A0908"><title>Velvet Remote</title><link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='fbg' x1='0%25' y1='0%25' x2='100%25' y2='100%25'%3E%3Cstop offset='0%25' stop-color='%237A1E2E'/%3E%3Cstop offset='52%25' stop-color='%235C1420'/%3E%3Cstop offset='100%25' stop-color='%23350A12'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='7' fill='url(%23fbg)'/%3E%3Cg transform='translate(5.2,5.2) scale(0.216)'%3E%3Cpath d='M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V81.25 C93.75 88.15 88.15 93.75 81.25 93.75 H60.5 L50 77.5 L39.5 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z' fill='%23F5EFEA'/%3E%3C/g%3E%3C/svg%3E"><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#0A0908;background-image:radial-gradient(120% 45% at 50% -10%,rgba(122,30,46,0.22),transparent 68%);color:#F2EFEA;font:16px/1.5 "Plus Jakarta Sans","Noto Sans",system-ui,sans-serif}}main{{max-width:34rem;margin:1.5rem;padding:2rem;border:1px solid rgba(242,239,234,0.14);border-radius:1.25rem;background:#131110}}.eyebrow{{margin:0 0 .55rem;color:#DEC6CA;font-size:.75rem;font-weight:600;letter-spacing:.12em;text-transform:uppercase}}.wordmark-svg{{height:28px;width:auto;display:block;margin:0 0 .9rem;color:#F5EFEA}}p{{margin:0;color:#B8B1A7;line-height:1.55}}</style></head><body><main><div class="eyebrow">Companion Remote</div><svg class="wordmark-svg" viewBox="0 0 614.7 128.0" role="img" aria-label="Velvet"><g transform="translate(14,14)"><path d="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V81.25 C93.75 88.15 88.15 93.75 81.25 93.75 H59.375 L50 81.25 L40.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" fill="#3D0C15"/><path d="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V21.875 L15.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" fill="#7A1E2E"/></g><g transform="translate(132,96.5)"><path d="M51.00 -9.00 L39.60 -9.20 L64.80 -49.00 L91.30 -49.00 L56.40 0.00 L33.80 0.00 L0.50 -49.00 L26.90 -49.00 L51.00 -9.00 Z M159.90 -17.60 L183.50 -17.60 Q182.60 -11.80 177.75 -7.50 Q172.90 -3.20 163.65 -0.85 Q154.40 1.50 140.10 1.50 Q125.00 1.50 114.05 -0.90 Q103.10 -3.30 97.20 -9.00 Q91.30 -14.70 91.30 -24.40 Q91.30 -34.00 97.05 -39.75 Q102.80 -45.50 113.70 -48.00 Q124.60 -50.50 140.10 -50.50 Q155.30 -50.50 165.00 -47.80 Q174.70 -45.10 179.30 -39.05 Q183.90 -33.00 183.70 -22.70 L115.70 -22.70 Q116.20 -20.10 118.55 -17.90 Q120.90 -15.70 125.85 -14.35 Q130.80 -13.00 139.10 -13.00 Q147.70 -13.00 153.25 -14.20 Q158.80 -15.40 159.90 -17.60 Z M139.10 -36.00 Q128.50 -36.00 122.95 -33.70 Q117.40 -31.40 116.40 -29.10 L160.40 -29.10 Q159.70 -31.70 154.80 -33.85 Q149.90 -36.00 139.10 -36.00 Z M189.20 -69.00 L213.20 -69.00 L213.20 0.00 L189.20 0.00 L189.20 -69.00 Z M266.20 -9.00 L254.80 -9.20 L280.00 -49.00 L306.50 -49.00 L271.60 0.00 L249.00 0.00 L215.70 -49.00 L242.10 -49.00 L266.20 -9.00 Z M375.10 -17.60 L398.70 -17.60 Q397.80 -11.80 392.95 -7.50 Q388.10 -3.20 378.85 -0.85 Q369.60 1.50 355.30 1.50 Q340.20 1.50 329.25 -0.90 Q318.30 -3.30 312.40 -9.00 Q306.50 -14.70 306.50 -24.40 Q306.50 -34.00 312.25 -39.75 Q318.00 -45.50 328.90 -48.00 Q339.80 -50.50 355.30 -50.50 Q370.50 -50.50 380.20 -47.80 Q389.90 -45.10 394.50 -39.05 Q399.10 -33.00 398.90 -22.70 L330.90 -22.70 Q331.40 -20.10 333.75 -17.90 Q336.10 -15.70 341.05 -14.35 Q346.00 -13.00 354.30 -13.00 Q362.90 -13.00 368.45 -14.20 Q374.00 -15.40 375.10 -17.60 Z M354.30 -36.00 Q343.70 -36.00 338.15 -33.70 Q332.60 -31.40 331.60 -29.10 L375.60 -29.10 Q374.90 -31.70 370.00 -33.85 Q365.10 -36.00 354.30 -36.00 Z M400.40 -49.00 L459.20 -49.00 L459.20 -34.00 L400.40 -34.00 L400.40 -49.00 Z M417.80 -64.00 L441.80 -64.00 L441.80 0.00 L417.80 0.00 L417.80 -64.00 Z" fill="currentColor"/></g></svg><p>{message}</p></main></body></html>"##
     ))
     .into_response())
 }
@@ -4470,7 +4470,7 @@ mod tests {
         assert_eq!(fallback.headers()[header::REFERRER_POLICY], "no-referrer");
         assert_eq!(fallback.headers()[header::CACHE_CONTROL], "no-store");
         assert!(fallback.text().await.unwrap().contains("wordmark-svg"));
-        let asset = get("/remote/fonts/newsreader-regular.woff2")
+        let asset = get("/remote/fonts/plus-jakarta-sans-variable.woff2")
             .send()
             .await
             .unwrap();
@@ -6054,7 +6054,7 @@ mod tests {
 
         // Fonts/icons: immutable for a year, fonts never re-compressed.
         let font = raw
-            .get(format!("{base}/remote/fonts/newsreader-regular.woff2"))
+            .get(format!("{base}/remote/fonts/plus-jakarta-sans-variable.woff2"))
             .header(header::ACCEPT_ENCODING, "gzip")
             .send()
             .await
@@ -6081,7 +6081,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(String::from_utf8(fallback_bytes.to_vec()).unwrap().contains("Remote unavailable in test."));
+        let fallback_text = String::from_utf8(fallback_bytes.to_vec()).unwrap();
+        assert!(fallback_text.contains("Remote unavailable in test."));
+        assert!(fallback_text.contains("wordmark-svg"));
+        assert!(fallback_text.contains("Companion Remote"));
+        let fallback_lower = fallback_text.to_ascii_lowercase();
+        assert!(!fallback_lower.contains("48101a"), "retired v1 oxblood in remote_fallback");
+        assert!(!fallback_lower.contains("e9dabb"), "retired v2 champagne in remote_fallback");
 
         // Missing subresources are real 404s, not the HTML fallback page.
         for missing in ["fonts/nope.woff2", "icons/nope.png", "missing.js"] {
@@ -6737,20 +6743,28 @@ mod tests {
     }
 
     #[test]
-    fn web_remote_brand_and_font_assets_hold_obsidian_champagne_locks() {
+    fn web_remote_brand_and_font_assets_hold_velvet_v3_locks() {
         let web_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web-remote");
         let css = std::fs::read_to_string(web_dir.join("styles.css")).expect("styles.css");
         let html = std::fs::read_to_string(web_dir.join("index.html")).expect("index.html");
 
-        // Obsidian + Champagne palette, zero oxblood/iris regressions.
-        assert!(css.contains("--canvas: #0a0908;"), "obsidian canvas token missing");
-        assert!(css.contains("--accent: #e9dabb;"), "champagne accent token missing");
-        assert!(css.contains("rgb(233 218 187 / 0.06)"), "champagne hairline token missing");
+        // Velvet v3 Nap x Oxblood palette + 5-dye Swatch Book, zero retired champagne/iris/v1 hexes.
         let lower_css = css.to_ascii_lowercase();
-        for forbidden in ["#48101a", "#7b1e2e", "#8f88e8"] {
+        assert!(lower_css.contains("--canvas: #0a0908;"), "obsidian canvas token missing");
+        assert!(lower_css.contains("--focus-ring: #f2efea;"), "warm ivory focus ring missing");
+        for dye_with in ["#5c1420", "#245940", "#8f5614", "#8a321c", "#1a5263"] {
+            assert!(lower_css.contains(dye_with), "missing v3 swatch dye {dye_with} in styles.css");
+        }
+        for forbidden in ["#48101a", "#7b1e2e", "#8f88e8", "#8b7cff", "#06050c", "#e9dabb"] {
             assert!(!lower_css.contains(forbidden), "forbidden legacy color {forbidden} in styles.css");
         }
+        for font_face in ["\"Syne\"", "\"Plus Jakarta Sans\"", "\"JetBrains Mono\""] {
+            assert!(css.contains(font_face), "missing @font-face {font_face} in styles.css");
+        }
         assert!(html.contains("wordmark-svg"), "wordmark-svg missing from index.html");
+        assert!(html.contains("fonts/plus-jakarta-sans-variable.woff2"), "Plus Jakarta Sans preload missing");
+        assert!(!html.contains("newsreader-regular.woff2"), "retired Newsreader preload still in index.html");
+        assert!(!html.contains("inter-variable.woff2"), "retired Inter preload still in index.html");
 
         // PR #70 pull-to-refresh rules.
         let flat_css = css.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -6761,16 +6775,19 @@ mod tests {
             "watch-here overscroll lock missing"
         );
 
-        // Self-hosted font payload budgets.
+        // Self-hosted v3 OFL font payload budgets and license files.
         let fonts_dir = web_dir.join("fonts");
-        let newsreader = std::fs::metadata(fonts_dir.join("newsreader-regular.woff2"))
-            .expect("newsreader-regular.woff2")
-            .len();
-        let inter = std::fs::metadata(fonts_dir.join("inter-variable.woff2"))
-            .expect("inter-variable.woff2")
-            .len();
-        assert!(newsreader > 0 && newsreader < 48 * 1024, "newsreader size {newsreader} exceeds 48KB");
-        assert!(inter > 0 && inter < 64 * 1024, "inter size {inter} exceeds 64KB");
+        for (file, max_kb) in [
+            ("syne-variable.woff2", 48),
+            ("plus-jakarta-sans-variable.woff2", 48),
+            ("jetbrains-mono-variable.woff2", 48),
+        ] {
+            let size = std::fs::metadata(fonts_dir.join(file)).expect(file).len();
+            assert!(size > 0 && size < max_kb * 1024, "{file} size {size} exceeds {max_kb}KB");
+        }
+        for license in ["Syne-OFL.txt", "PlusJakartaSans-OFL.txt", "JetBrainsMono-OFL.txt"] {
+            assert!(fonts_dir.join(license).is_file(), "missing OFL license {license}");
+        }
     }
 
     #[tokio::test]

@@ -1,11 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
   <defs>
-    <radialGradient id="fbg" cx="50%" cy="80%" r="80%">
-      <stop offset="0%" stop-color="#48101A"/>
-      <stop offset="65%" stop-color="#14090B"/>
-      <stop offset="100%" stop-color="#0A0908"/>
-    </radialGradient>
+    <linearGradient id="fbg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7A1E2E"/>
+      <stop offset="52%" stop-color="#5C1420"/>
+      <stop offset="100%" stop-color="#350A12"/>
+    </linearGradient>
   </defs>
   <rect width="32" height="32" rx="7" fill="url(#fbg)"/>
-  <g transform="translate(3.20,3.70) scale(0.25600)" ><path d="M 13.0 16.0 L 38.0 16.0 C 38.8 39.0, 42.4 61.0, 46.6 84.0 L 42.4 84.0 C 29.0 62.5, 18.2 40.5, 13.0 16.0 Z" fill="#F2EFEA"/><path d="M 69.5 16.0 L 87.0 16.0 C 81.8 40.5, 71.0 62.5, 57.6 84.0 L 53.4 84.0 C 60.5 61.0, 66.2 39.0, 69.5 16.0 Z" fill="#E9DABB"/></g>
+  <g transform="translate(5.2,5.2) scale(0.216)">
+    <path d="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V81.25 C93.75 88.15 88.15 93.75 81.25 93.75 H60.5 L50 77.5 L39.5 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" fill="#F5EFEA"/>
+  </g>
 </svg>

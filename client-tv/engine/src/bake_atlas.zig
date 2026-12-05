@@ -14,8 +14,9 @@ const stb = @cImport({
 const FONT_BLOBS = [text.FONT_COUNT][]const u8{
     @embedFile("font_regular"),
     @embedFile("font_bold"),
-    @embedFile("font_serif"),
-    @embedFile("font_display"),
+    @embedFile("font_title"),
+    @embedFile("font_mono"),
+    @embedFile("font_brand"),
 };
 
 const ATLAS_W = text.ATLAS_W;
@@ -101,9 +102,16 @@ fn bake(allocator: std.mem.Allocator) !*Baked {
         };
         for (0..GLYPHS_PER_FACE) |gi| {
             const cp = text.codepointForIndex(gi);
-            var glyph_id = stb.stbtt_FindGlyphIndex(info, @intCast(cp));
+            const allowed = switch (spec.font_id) {
+                // Brand display (Syne 800) is strictly limited to the lowercase "velvet" wordmark glyphs.
+                text.FONT_ID_BRAND => (cp == 'v' or cp == 'e' or cp == 'l' or cp == 't' or cp == '?'),
+                // Large 64px Mono is used exclusively for pair codes ("482 913").
+                text.FONT_ID_MONO => if (spec.px >= 48.0) ((cp >= '0' and cp <= '9') or cp == ' ' or cp == '-' or cp == '?') else true,
+                else => true,
+            };
+            var glyph_id = if (allowed) stb.stbtt_FindGlyphIndex(info, @intCast(cp)) else 0;
             if (glyph_id == 0) {
-                if (cp != 0xA0 and cp != 0xAD) out.missing_glyphs += 1;
+                if (allowed and cp != 0xA0 and cp != 0xAD) out.missing_glyphs += 1;
                 glyph_id = stb.stbtt_FindGlyphIndex(info, if (cp == 0xA0) ' ' else '?');
             }
             var adv: c_int = 0;

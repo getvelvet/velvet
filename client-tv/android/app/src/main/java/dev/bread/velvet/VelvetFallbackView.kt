@@ -49,16 +49,19 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
     private val text = TextPaint(Paint.ANTI_ALIAS_FLAG)
     private val rect = RectF()
+    private val lockup = context.getDrawable(R.drawable.velvet_lockup)
     private val display = runCatching {
-        Typeface.createFromAsset(context.assets, "fonts/Newsreader-Display.ttf")
-    }.getOrElse { Typeface.create("serif", Typeface.NORMAL) }
+        Typeface.createFromAsset(context.assets, "fonts/PlusJakartaSans-SemiBold.ttf")
+    }.getOrElse { Typeface.create("sans-serif-medium", Typeface.NORMAL) }
     private val body = runCatching {
-        Typeface.createFromAsset(context.assets, "fonts/NotoSans-Regular.ttf")
+        Typeface.createFromAsset(context.assets, "fonts/PlusJakartaSans-Regular.ttf")
     }.getOrElse { Typeface.create("sans-serif", Typeface.NORMAL) }
-    private val mono = Typeface.MONOSPACE
+    private val mono = runCatching {
+        Typeface.createFromAsset(context.assets, "fonts/JetBrainsMono-Medium.ttf")
+    }.getOrElse { Typeface.MONOSPACE }
     private val halo = RadialGradient(
         260f, 120f, 1100f,
-        intArrayOf(Color.argb(46, 233, 218, 187), Color.argb(14, 233, 218, 187), Color.TRANSPARENT),
+        intArrayOf(Color.argb(46, 122, 30, 46), Color.argb(14, 92, 20, 32), Color.TRANSPARENT),
         floatArrayOf(0f, 0.45f, 1f),
         Shader.TileMode.CLAMP,
     )
@@ -84,12 +87,15 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
         canvas.drawRect(0f, 0f, 1920f, 1080f, fill)
         fill.shader = null
 
-        label(canvas, "velvet", 120f, 170f, 76f, TEXT, display, tracking = -0.022f)
+        lockup?.let {
+            it.setBounds(112, 110, 112 + 346, 110 + 72)
+            it.draw(canvas)
+        } ?: label(canvas, "velvet", 120f, 170f, 72f, TEXT, display, tracking = -0.022f)
         label(canvas, "Waiting for the Velvet TV interface", 122f, 222f, 26f, MUTED)
 
         // Brain card
         card(canvas, 120f, 288f, 920f, 820f)
-        label(canvas, "Brain", 168f, 356f, 30f, ACCENT_TEXT, display)
+        label(canvas, "Brain", 168f, 356f, 30f, DYE_MUTED, display)
         label(canvas, state.brainUrl, 168f, 414f, 30f, TEXT, mono, maxWidth = 704f)
         val status = state.status
         statusRow(
@@ -106,11 +112,11 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
 
         // Pairing card
         card(canvas, 960f, 288f, 1800f, 820f)
-        label(canvas, "Pair your phone", 1008f, 356f, 30f, ACCENT_TEXT, display)
+        label(canvas, "Pair your phone", 1008f, 356f, 30f, DYE_MUTED, display)
         val formattedCode = state.pairCode?.let { c ->
             if (c.length == 6) "${c.substring(0, 3)} ${c.substring(3)}" else c
         } ?: "······"
-        label(canvas, formattedCode, 1008f, 478f, 92f, TEXT, display, tracking = 0.04f, maxWidth = 744f)
+        label(canvas, formattedCode, 1008f, 478f, 80f, TEXT, mono, tracking = 0.06f, maxWidth = 744f)
         label(canvas, "Open on your phone", 1008f, 556f, 22f, MUTED)
         label(canvas, state.remoteUrl ?: "Waiting for the brain", 1008f, 598f, 30f, TEXT, maxWidth = 744f)
 
@@ -133,13 +139,13 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
         fill.shader = null
 
         label(canvas, playback.title, 120f, 856f, 44f, TEXT, display, maxWidth = 1680f)
-        if (playback.badge.isNotEmpty()) label(canvas, playback.badge, 120f, 902f, 22f, ACCENT_TEXT, maxWidth = 1680f)
+        if (playback.badge.isNotEmpty()) label(canvas, playback.badge, 120f, 902f, 22f, DYE_MUTED, maxWidth = 1680f)
 
         val duration = playback.durationSecs
         val displayPos = state.pendingSkipPositionSecs ?: playback.positionSecs
         val progress = if (duration > 0) (displayPos / duration).toFloat().coerceIn(0f, 1f) else 0f
         bar(canvas, 1f, CONTROL)
-        bar(canvas, progress, ACCENT)
+        bar(canvas, progress, DYE_LINE)
         fill.color = TEXT
         canvas.drawCircle(120f + 1680f * progress, 944f, 12f, fill)
 
@@ -150,17 +156,17 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
             playback.paused -> "Paused · $times"
             else -> times
         }
-        label(canvas, leftLine, 120f, 1002f, 24f, if (skipBadge != null) ACCENT_TEXT else TEXT)
+        label(canvas, leftLine, 120f, 1002f, 24f, if (skipBadge != null) DYE_MUTED else TEXT, mono)
         if (duration > 0) {
             val remainingMs = ((duration - displayPos) * 1000).toLong().coerceAtLeast(0)
             val endsAt = SimpleDateFormat("h:mm a", Locale.getDefault())
                 .format(Date(System.currentTimeMillis() + remainingMs))
-            label(canvas, "Ends at $endsAt", 1800f, 1002f, 24f, TEXT, align = Paint.Align.RIGHT)
+            label(canvas, "Ends at $endsAt", 1800f, 1002f, 24f, DYE_MUTED, mono, align = Paint.Align.RIGHT)
         }
     }
 
     private fun drawTrailerPill(canvas: Canvas) {
-        fill.color = Color.argb(214, 24, 19, 16)
+        fill.color = Color.argb(214, 19, 17, 16)
         rect.set(1620f, 980f, 1800f, 1032f)
         canvas.drawRoundRect(rect, 26f, 26f, fill)
         label(canvas, "Trailer", 1710f, 1015f, 24f, TEXT, align = Paint.Align.CENTER)
@@ -220,13 +226,13 @@ class VelvetFallbackView(context: Context, private val engineReason: String) : V
 
     private companion object {
         val CANVAS = Color.parseColor("#0A0908")
-        val SURFACE = Color.parseColor("#12100E")
-        val CONTROL = Color.parseColor("#1C1815")
-        val CONTROL_BORDER = Color.parseColor("#8E877D")
+        val SURFACE = Color.parseColor("#131110")
+        val CONTROL = Color.parseColor("#1C1917")
+        val CONTROL_BORDER = Color.parseColor("#888178")
         val TEXT = Color.parseColor("#F2EFEA")
-        val MUTED = Color.parseColor("#BDB6AB")
-        val ACCENT = Color.parseColor("#E9DABB")
-        val ACCENT_TEXT = Color.parseColor("#E9DABB")
+        val MUTED = Color.parseColor("#B8B1A7")
+        val DYE_LINE = Color.parseColor("#C45C6C")
+        val DYE_MUTED = Color.parseColor("#DEC6CA")
         val ONLINE = Color.parseColor("#9AC8A2")
     }
 }

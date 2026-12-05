@@ -190,6 +190,85 @@ pub const AnimatedPalette = struct {
     }
 };
 
+/// Smooth 280ms RGB crossfade across all 7 channels of a Velvet Swatch Book dye (80ms in reduced motion).
+pub const AnimatedDye = struct {
+    const dye_mod = @import("dye.zig");
+
+    target_id: dye_mod.DyeId,
+    with: SmoothRgb,
+    against: SmoothRgb,
+    sheen: SmoothRgb,
+    deep: SmoothRgb,
+    ink: SmoothRgb,
+    muted: SmoothRgb,
+    line: SmoothRgb,
+
+    pub fn init(id: dye_mod.DyeId) AnimatedDye {
+        const s = id.spec();
+        return .{
+            .target_id = id,
+            .with = SmoothRgb.init(s.with, 0.28),
+            .against = SmoothRgb.init(s.against, 0.28),
+            .sheen = SmoothRgb.init(s.sheen, 0.28),
+            .deep = SmoothRgb.init(s.deep, 0.28),
+            .ink = SmoothRgb.init(s.ink, 0.28),
+            .muted = SmoothRgb.init(s.muted, 0.28),
+            .line = SmoothRgb.init(s.line, 0.28),
+        };
+    }
+
+    pub fn setTarget(self: *AnimatedDye, id: dye_mod.DyeId) void {
+        self.target_id = id;
+        const s = id.spec();
+        self.with.setTarget(s.with);
+        self.against.setTarget(s.against);
+        self.sheen.setTarget(s.sheen);
+        self.deep.setTarget(s.deep);
+        self.ink.setTarget(s.ink);
+        self.muted.setTarget(s.muted);
+        self.line.setTarget(s.line);
+    }
+
+    pub fn snap(self: *AnimatedDye, id: dye_mod.DyeId) void {
+        self.target_id = id;
+        const s = id.spec();
+        self.with.snap(s.with);
+        self.against.snap(s.against);
+        self.sheen.snap(s.sheen);
+        self.deep.snap(s.deep);
+        self.ink.snap(s.ink);
+        self.muted.snap(s.muted);
+        self.line.snap(s.line);
+    }
+
+    pub fn step(self: *AnimatedDye, dt: f32, reduced_motion: bool) void {
+        self.with.step(dt, reduced_motion);
+        self.against.step(dt, reduced_motion);
+        self.sheen.step(dt, reduced_motion);
+        self.deep.step(dt, reduced_motion);
+        self.ink.step(dt, reduced_motion);
+        self.muted.step(dt, reduced_motion);
+        self.line.step(dt, reduced_motion);
+    }
+
+    pub fn isSettled(self: *const AnimatedDye) bool {
+        return self.with.isSettled() and self.against.isSettled() and self.sheen.isSettled() and
+            self.deep.isSettled() and self.ink.isSettled() and self.muted.isSettled() and self.line.isSettled();
+    }
+
+    pub fn current(self: *const AnimatedDye) dye_mod.DyeColors {
+        return .{
+            .with = self.with.current,
+            .against = self.against.current,
+            .sheen = self.sheen.current,
+            .deep = self.deep.current,
+            .ink = self.ink.current,
+            .muted = self.muted.current,
+            .line = self.line.current,
+        };
+    }
+};
+
 pub fn easeInOutCubic(t_in: f32) f32 {
     const t = std.math.clamp(t_in, 0.0, 1.0);
     if (t < 0.5) return 4.0 * t * t * t;

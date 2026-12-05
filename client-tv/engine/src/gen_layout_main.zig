@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const types = @import("core/types.zig");
+const dye = @import("core/dye.zig");
 const state_mod = @import("core/state.zig");
 const pointer = @import("core/pointer.zig");
 const fb = @import("web/frame_block.zig");
@@ -56,6 +57,7 @@ pub fn main() !void {
     try writeEnum(w, "SettingsTab", types.SettingsTab);
     try writeEnum(w, "DpadAction", types.DpadAction);
     try writeEnum(w, "NavSound", types.NavSound);
+    try writeEnum(w, "DyeId", dye.DyeId);
 
     try w.writeAll("  OVERLAY: Object.freeze({\n");
     try w.print("    DRAWER: {d},\n", .{fb.OVERLAY_DRAWER});

@@ -1,53 +1,34 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Velvet v3 adaptive icon background (exact translation of assets/brand/velvet-icon-1024.svg ground). -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Deep obsidian velvet ground with restrained oxblood theatrical warmth -->
     <path android:pathData="M0,0h108v108h-108z">
         <aapt:attr name="android:fillColor">
             <gradient
-                android:centerX="54"
-                android:centerY="84.24"
-                android:gradientRadius="84.24"
-                android:type="radial">
-                <item android:offset="0.0" android:color="#FF4E121D" />
-                <item android:offset="0.45" android:color="#FF22080D" />
-                <item android:offset="0.85" android:color="#FF0B0908" />
-                <item android:offset="1.0" android:color="#FF080706" />
-            </gradient>
-        </aapt:attr>
-    </path>
-    <!-- Subtle vertical drapery shadow folds -->
-    <path android:pathData="M0,0h108v108h-108z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:endX="108"
-                android:endY="54"
                 android:startX="0"
-                android:startY="54"
+                android:startY="0"
+                android:endX="108"
+                android:endY="108"
                 android:type="linear">
-                <item android:offset="0.0" android:color="#57000000" />
-                <item android:offset="0.22" android:color="#1F6B1927" />
-                <item android:offset="0.50" android:color="#2E000000" />
-                <item android:offset="0.78" android:color="#1F6B1927" />
-                <item android:offset="1.0" android:color="#57000000" />
+                <item android:offset="0.0" android:color="#FF7A1E2E" />
+                <item android:offset="0.48" android:color="#FF5C1420" />
+                <item android:offset="1.0" android:color="#FF2D0810" />
             </gradient>
         </aapt:attr>
     </path>
-    <!-- Subtle overhead projection lamp cone illuminating the parted curtain -->
     <path android:pathData="M0,0h108v108h-108z">
         <aapt:attr name="android:fillColor">
             <gradient
-                android:centerX="54"
-                android:centerY="21.6"
-                android:gradientRadius="62.64"
+                android:centerX="34.56"
+                android:centerY="25.92"
+                android:gradientRadius="73.44"
                 android:type="radial">
-                <item android:offset="0.0" android:color="#24E9DABB" />
-                <item android:offset="0.55" android:color="#08E9DABB" />
-                <item android:offset="1.0" android:color="#000A0908" />
+                <item android:offset="0.0" android:color="#5796283B" />
+                <item android:offset="1.0" android:color="#0024070D" />
             </gradient>
         </aapt:attr>
     </path>

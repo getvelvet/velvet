@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("types.zig");
+const dye = @import("dye.zig");
 const motion = @import("motion.zig");
 const clock = @import("clock.zig");
 const json_parse = @import("json_parse.zig");
@@ -1057,6 +1058,10 @@ pub const AppState = struct {
     elapsed_secs: f32 = 0.0,
     card_anims: [MAX_CARD_ANIM]CardAnim = [_]CardAnim{.{}} ** MAX_CARD_ANIM,
     palette: motion.AnimatedPalette = motion.AnimatedPalette.init(types.AdaptivePalette.default),
+    focus_dye: motion.AnimatedDye = motion.AnimatedDye.init(.oxblood),
+    ui_dye: motion.AnimatedDye = motion.AnimatedDye.init(.oxblood),
+    playback_dye: dye.DyeId = .oxblood,
+    focus_neutral: bool = true,
     grid_scroll_y: motion.SmoothFloat = motion.SmoothFloat.initPixels(0.0, 0.24),
     backdrop_crossfade: motion.SmoothFloat = motion.SmoothFloat.init(1.0, 0.28),
     prev_backdrop_key_buf: [160]u8 = undefined,
@@ -3369,6 +3374,10 @@ pub const AppState = struct {
             self.up_next_playback_id_len = copyClipped(&self.up_next_playback_id_buf, next_pid);
             self.up_next_episode_season = next.current_season;
             self.up_next_episode_number = next.current_episode;
+            if (next.show_title.len > 0) {
+                self.playback_dye = self.resolveDyeForTitle(next.show_title);
+                self.ui_dye.setTarget(self.activeUiDyeId());
+            }
         } else if (!same_pid) {
             // Same episode switched to a new source/stream: reset segment masks and active Up Next
             // presentation so the new stream never inherits the old stream's countdown or Credit Dark.
@@ -3458,6 +3467,7 @@ pub const AppState = struct {
             if (self.source_picker.open) self.closeSourcePicker();
             if (self.resume_prompt.open) self.closeResumePromptInternal(false, false);
             if (self.pairing.open) self.closePairingModal();
+            self.playback_dye = self.resolveDyeForTitle(title);
         }
         self.playback.active = playing;
         var suppress_wake = false;
@@ -8535,15 +8545,80 @@ pub const AppState = struct {
         }
     }
 
+    /// Resolves the Swatch Book dye for an active playback title from loaded catalog items,
+    /// falling back to Velvet Oxblood when the playing title isn't matched (e.g. phone-cast from Settings).
+    fn resolveDyeForTitle(self: *const AppState, title: []const u8) dye.DyeId {
+        if (title.len == 0) {
+            return if (self.heroItem() != null) self.focus_dye.target_id else .oxblood;
+        }
+        if (self.detail_item) |*it| {
+            if (std.mem.eql(u8, it.title, title)) return dye.swatchFor(it.palette.focus_rgb);
+        }
+        if (self.series.item) |*it| {
+            if (std.mem.eql(u8, it.title, title)) return dye.swatchFor(it.palette.focus_rgb);
+        }
+        if (self.heroItem()) |it| {
+            if (std.mem.eql(u8, it.title, title)) return dye.swatchFor(it.palette.focus_rgb);
+        }
+        if (self.feed) |*f| {
+            for (f.items) |*it| {
+                if (std.mem.eql(u8, it.title, title)) return dye.swatchFor(it.palette.focus_rgb);
+            }
+        }
+        if (self.home) |*h| {
+            for (h.rails) |*r| {
+                for (r.items) |*it| {
+                    if (std.mem.eql(u8, it.title, title)) return dye.swatchFor(it.palette.focus_rgb);
+                }
+            }
+        }
+        return .oxblood;
+    }
+
+    /// Browse, Search, Settings, Drawer, Pairing, and Connection Wall stay anchored in Velvet Oxblood;
+    /// title-scoped screens (Detail, Series, Source Picker, Resume, Playback OSD/Rail/UpNext/Slate)
+    /// take the active title's Swatch Book dye.
+    pub fn activeUiDyeId(self: *const AppState) dye.DyeId {
+        if (self.drawer.open or self.pairing.open) return .oxblood;
+        if (self.playback.active or self.post_episode.active or self.house_veil.on or self.episode_tray.open) {
+            return self.playback_dye;
+        }
+        if (self.source_picker.open or self.resume_prompt.open or
+            self.screen_mode == .detail or self.screen_mode == .series_detail)
+        {
+            return self.focus_dye.target_id;
+        }
+        return .oxblood;
+    }
+
     fn syncBackdrop(self: *AppState, snap: bool) void {
         if (self.heroItem()) |item| {
-            if (snap) self.palette.snap(item.palette) else self.palette.setTarget(item.palette);
+            const next_dye = dye.swatchFor(item.palette.focus_rgb);
+            self.focus_neutral = dye.isNeutralRgb(item.palette.focus_rgb);
+            if (snap) {
+                self.palette.snap(item.palette);
+                self.focus_dye.snap(next_dye);
+                self.ui_dye.snap(self.activeUiDyeId());
+            } else {
+                self.palette.setTarget(item.palette);
+                self.focus_dye.setTarget(next_dye);
+                self.ui_dye.setTarget(self.activeUiDyeId());
+            }
             const next_key = item.backdrop_path orelse item.landscape_path orelse item.poster_path orelse item.id;
             const next_seed = hashSeed(item.id);
             self.setBackdropKey(next_key, next_seed, snap);
             self.backdrop_section = self.section;
         } else {
-            if (snap) self.palette.snap(types.AdaptivePalette.default) else self.palette.setTarget(types.AdaptivePalette.default);
+            self.focus_neutral = true;
+            if (snap) {
+                self.palette.snap(types.AdaptivePalette.default);
+                self.focus_dye.snap(.oxblood);
+                self.ui_dye.snap(.oxblood);
+            } else {
+                self.palette.setTarget(types.AdaptivePalette.default);
+                self.focus_dye.setTarget(.oxblood);
+                self.ui_dye.setTarget(.oxblood);
+            }
             // Hold art briefly while waiting for another tab inside the same section,
             // but clear to the bare room on section change, feed failure, or settled empty state.
             if (self.section != self.backdrop_section or !self.browseWaiting()) {
@@ -8578,6 +8653,9 @@ pub const AppState = struct {
         self.drawer.step(dt, self.reduced_motion);
 
         self.palette.step(dt, self.reduced_motion);
+        self.ui_dye.setTarget(self.activeUiDyeId());
+        self.focus_dye.step(dt, self.reduced_motion);
+        self.ui_dye.step(dt, self.reduced_motion);
         self.grid_scroll_y.step(dt, self.reduced_motion);
         self.settings_scroll_y.step(dt, self.reduced_motion);
         self.backdrop_crossfade.step(dt, self.reduced_motion);
@@ -9037,6 +9115,7 @@ pub const AppState = struct {
         }
 
         if (!self.drawer.isSettled() or !self.palette.focus.isSettled() or !self.palette.ambient.isSettled() or
+            !self.focus_dye.isSettled() or !self.ui_dye.isSettled() or
             !self.backdrop_crossfade.isSettled() or !self.grid_scroll_y.isSettled() or
             !self.episode_scroll_y.isSettled() or !self.settings_scroll_y.isSettled()) return true;
         for (&self.card_anims) |*card| {

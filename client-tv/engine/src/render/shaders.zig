@@ -196,10 +196,11 @@ const MIX_BLUR_GLSL =
     \\
 ;
 
-/// 2B. Ambient Backdrop Composite — Projection Room warm obsidian (#0A0908) with
+/// 2B. Ambient Backdrop Composite — Velvet v3 2AM OLED Mineral Obsidian (#0A0908) with
 /// mode 0: full-bleed hero art (right/top) on clean obsidian ground behind the title column,
-/// mode 1: calm obsidian with a whisper of blurred art, mode 2: editorial umber left column.
-/// The item's ambient palette lifts the floor by at most ~8% (desaturated), the mineral floor stays dominant.
+/// mode 1: calm obsidian with a whisper of blurred art, mode 2: editorial umber left column,
+/// mode 3: Monolith Settings room with fixed quiet Oxblood sheen overhead throw.
+/// The active film's curated Swatch Book dye lifts the floor by at most 8% (0% for neutral art).
 pub const BACKDROP_COMP_FRAG_SRC = withDither(MIX_BLUR_GLSL ++
     \\in highp vec2 vUv;
     \\
@@ -207,30 +208,28 @@ pub const BACKDROP_COMP_FRAG_SRC = withDither(MIX_BLUR_GLSL ++
     \\uniform sampler2D uSharpTex1;
     \\uniform float uCrossfade;
     \\uniform vec3 uAmbientRgb;
-    \\uniform float uMode;     // 0 hero, 1 calm, 2 editorial
+    \\uniform vec3 uLampRgb;
+    \\uniform float uMode;     // 0 hero, 1 calm, 2 editorial, 3 monolith
     \\uniform float uHeroFrac; // hero art height / 1080
     \\
     \\out vec4 fragColor;
     \\
     \\const vec3 CANVAS = vec3(10.0, 9.0, 8.0) / 255.0;
-    \\const vec3 LAMP = vec3(233.0, 218.0, 187.0) / 255.0;
     \\
     \\void main() {
     \\    if (uMode >= 2.5) {
-    \\        // Monolith room (Settings): pure Mineral Obsidian floor with one quiet overhead champagne throw,
+    \\        // Monolith room (Settings): pure Mineral Obsidian floor with one quiet Oxblood sheen throw,
     \\        // completely independent of any prior poster's blur or ambient tint.
     \\        vec3 col = CANVAS;
     \\        float throwMask = exp(-length((vUv - vec2(0.50, -0.14)) * vec2(0.85, 1.65)) * 2.3);
-    \\        col += LAMP * throwMask * 0.042;
+    \\        col += uLampRgb * throwMask * 0.10;
     \\        col += (grainHash(gl_FragCoord.xy) - 0.5) * (2.4 / 255.0) * vec3(1.0, 0.96, 0.9);
     \\        fragColor = vec4(dither8(col), 1.0);
     \\        return;
     \\    }
     \\    vec3 blurred = sampleBlur(vUv, uCrossfade);
-    \\    // Ambient tint: heavily damped + desaturated toward warm grey, capped at ~8% lift over the floor.
-    \\    float ambL = dot(uAmbientRgb, vec3(0.2126, 0.7152, 0.0722));
-    \\    vec3 amb = mix(vec3(ambL), uAmbientRgb, 0.45) * vec3(1.0, 0.96, 0.90);
-    \\    vec3 floorCol = CANVAS + amb * 0.08;
+    \\    // Curated Swatch Book floor tint: <= 8% lift over Mineral Obsidian (0 for neutral titles).
+    \\    vec3 floorCol = CANVAS + uAmbientRgb * 0.08;
     \\    vec3 col = floorCol;
     \\    if (uMode < 0.5) {
     \\        // Title & synopsis column (x < ~770px) sits on clean obsidian; art holds through the tab bar.
@@ -263,8 +262,8 @@ pub const BACKDROP_COMP_FRAG_SRC = withDither(MIX_BLUR_GLSL ++
     \\        float aura = exp(-length((vUv - vec2(0.16, 0.12)) * vec2(1.3, 1.0)) * 2.4);
     \\        col = mix(col, blurred * 0.6 + col * 0.4, aura * 0.22);
     \\    }
-    \\    // Single quiet warm lamp bloom (top-left, behind the title)
-    \\    col += LAMP * exp(-length((vUv - vec2(0.10, 0.16)) * vec2(1.7, 1.0)) * 3.6) * 0.035;
+    \\    // Single quiet dyed nap lamp bloom (top-left, behind the title)
+    \\    col += uLampRgb * exp(-length((vUv - vec2(0.10, 0.16)) * vec2(1.7, 1.0)) * 3.6) * 0.08;
     \\    // Static warm film grain (+-1.2 LSB) + IGN dither: zero banding on 8-bit panels
     \\    col += (grainHash(gl_FragCoord.xy) - 0.5) * (2.4 / 255.0) * vec3(1.0, 0.96, 0.9);
     \\    fragColor = vec4(dither8(col), 1.0);
@@ -333,7 +332,6 @@ pub const MEDIA_CARD_FRAG_SRC = withDither("#define VARYING in\n" ++ CARD_VARYIN
     \\
     \\out vec4 fragColor;
     \\
-    \\const vec3 ACCENT = vec3(233.0, 218.0, 187.0) / 255.0;
     \\const vec3 INK = vec3(242.0, 239.0, 234.0) / 255.0;
     \\const vec3 CANVAS = vec3(10.0, 9.0, 8.0) / 255.0;
     \\
@@ -366,7 +364,7 @@ pub const MEDIA_CARD_FRAG_SRC = withDither("#define VARYING in\n" ++ CARD_VARYIN
     \\        rgb = mix(rgb, CANVAS, s * uBottomScrim);
     \\    }
     \\
-    \\    // Inset 3px progress pill, 14px above the bottom edge, rounded caps (never touches the focus ring)
+    \\    // Inset 3px Warm Ivory progress pill, 14px above the bottom edge (neutral on artwork)
     \\    if (uProgress >= 0.0) {
     \\        float barW = max(uBoxSize.x - uBarInset * 2.0, 8.0);
     \\        vec2 bc = vec2(uBarInset + barW * 0.5, uBoxSize.y - 14.0 - 1.5);
@@ -375,7 +373,7 @@ pub const MEDIA_CARD_FRAG_SRC = withDither("#define VARYING in\n" ++ CARD_VARYIN
     \\        float fillX = uBarInset + barW * clamp(uProgress, 0.0, 1.0);
     \\        float filled = 1.0 - smoothstep(fillX - 0.6, fillX + 0.6, local.x);
     \\        vec3 track = mix(rgb * 0.35, INK, 0.16);
-    \\        vec3 barCol = mix(track, ACCENT, filled);
+    \\        vec3 barCol = mix(track, INK, filled);
     \\        rgb = mix(rgb, barCol, barMask * mix(0.82, 1.0, filled));
     \\    }
     \\
@@ -388,17 +386,17 @@ pub const MEDIA_CARD_FRAG_SRC = withDither("#define VARYING in\n" ++ CARD_VARYIN
     \\    }
     \\
     \\    if (uHalo > 0.01) {
-    \\        // Crisp 2px champagne ring sitting 4px outside the artwork
-    \\        float ring = smoothstep(3.5, 4.3, d) * (1.0 - smoothstep(5.7, 6.5, d));
-    \\        // Warm lamp bloom beyond the ring, drifting from champagne into the title's own palette
+    \\        // 0..3px Obsidian keyline separating bright posters, then 3..6px Warm Ivory focus ring
+    \\        float keyline = smoothstep(-0.3, 0.5, d) * (1.0 - smoothstep(2.6, 3.3, d));
+    \\        float ring = smoothstep(2.6, 3.3, d) * (1.0 - smoothstep(5.6, 6.4, d));
+    \\        // Quiet Swatch Book sheen bloom beyond the ivory ring (2AM OLED calm)
     \\        float bloom = exp(-max(d - 6.0, 0.0) / (uGlowMargin * 0.32)) * (1.0 - smoothstep(uGlowMargin * 0.6, uGlowMargin * 1.0, d)) * step(6.0, d);
-    \\        vec3 warm = mix(vec3(0.80, 0.62, 0.38), uFocusRgb, 0.5);
-    \\        vec3 bloomCol = mix(ACCENT, warm, smoothstep(6.0, 20.0, d));
     \\        float outside = 1.0 - cardMask;
+    \\        float ka = keyline * 0.92 * uHalo * outside;
     \\        float ra = ring * 0.98 * uHalo * outside;
-    \\        float ba = bloom * 0.22 * uBreath * uHalo * outside * (1.0 - ring);
-    \\        float ga = ra + ba;
-    \\        vec3 glowRgb = (ACCENT * ra + bloomCol * ba) / max(ga, 0.0001);
+    \\        float ba = bloom * 0.30 * uBreath * uHalo * outside * (1.0 - ring) * (1.0 - keyline);
+    \\        float ga = ka + ra + ba;
+    \\        vec3 glowRgb = (CANVAS * ka + INK * ra + uFocusRgb * ba) / max(ga, 0.0001);
     \\        vec3 outRgb = (col.rgb * col.a + glowRgb * ga) / max(col.a + ga, 0.0001);
     \\        col = vec4(outRgb, clamp(col.a + ga, 0.0, 1.0));
     \\    }
@@ -463,7 +461,7 @@ pub const RADIAL_PIE_FRAG_SRC =
     \\}
 ;
 
-/// 5. Scrub bar — slim ivory track, champagne fill, ivory thumb only when focused (thin mode: 3px, no thumb).
+/// 5. Scrub bar — debossed Obsidian groove, slim ivory track, Swatch Book Line fill, ivory thumb when focused.
 /// Intro/recap spans mark by subtraction: thinning the track cleanly to a 2px centreline in the same ink.
 pub const SCRUB_BAR_FRAG_SRC =
     \\#version 300 es
@@ -488,6 +486,7 @@ pub const SCRUB_BAR_FRAG_SRC =
     \\out vec4 fragColor;
     \\
     \\const vec3 INK = vec3(242.0, 239.0, 234.0) / 255.0;
+    \\const vec3 CANVAS = vec3(10.0, 9.0, 8.0) / 255.0;
     \\
     \\float sdRound(vec2 p, vec2 b, float r) {
     \\    vec2 q = abs(p) - b + vec2(r);
@@ -538,12 +537,27 @@ pub const SCRUB_BAR_FRAG_SRC =
     \\    vec2 tp = vLocalPx - vec2(padX + trackW * 0.5, cy);
     \\    float dTrack = sdRound(tp, vec2(trackW * 0.5, trackR), trackR);
     \\    float trackMask = 1.0 - smoothstep(-0.6, 0.6, dTrack);
-    \\    vec4 col = vec4(INK, trackMask * 0.22);
+    \\    vec4 col = vec4(0.0);
+    \\    if (uThin < 0.5) {
+    \\        // Debossed 12px/14px Obsidian groove so dyed Line fills keep >= 3:1 contrast over bright frames.
+    \\        float grooveR = mix(6.0, 7.0, uFocused);
+    \\        float dGroove = sdRound(tp, vec2(trackW * 0.5 + 4.0, grooveR), grooveR);
+    \\        float grooveMask = 1.0 - smoothstep(-0.6, 0.6, dGroove);
+    \\        col = vec4(CANVAS, grooveMask * 0.80);
+    \\    }
+    \\    if (trackMask > 0.001) {
+    \\        float ta = trackMask * 0.22;
+    \\        float outA = ta + col.a * (1.0 - ta);
+    \\        col.rgb = (INK * ta + col.rgb * col.a * (1.0 - ta)) / max(outA, 0.0001);
+    \\        col.a = outA;
+    \\    }
     \\
     \\    float fillW = trackW * clamp(uFraction, 0.0, 1.0);
-    \\    if (vLocalPx.x - padX <= fillW) {
-    \\        col.rgb = (uThin > 0.5) ? INK : uAccentRgb;
-    \\        col.a = trackMask * 0.96;
+    \\    if (vLocalPx.x - padX <= fillW && trackMask > 0.001) {
+    \\        vec3 fCol = (uThin > 0.5) ? INK : uAccentRgb;
+    \\        float fa = trackMask * 0.96;
+    \\        col.rgb = mix(col.rgb, fCol, fa);
+    \\        col.a = max(col.a, fa);
     \\    }
     \\    if (uThin < 0.5) {
     \\        float fillX = padX + fillW;
@@ -560,16 +574,16 @@ pub const SCRUB_BAR_FRAG_SRC =
     \\            col.a = max(col.a, tickAlpha);
     \\        }
     \\        if (uHotTick > 0.0) {
-    \\            // Chapter Snap detent: a taller Champagne notch that stands proud of the thumb.
+    \\            // Chapter Snap detent: a taller Warm Ivory notch that stands proud of the thumb.
     \\            float hx = padX + trackW * uHotTick;
     \\            float hmx = 1.0 - smoothstep(1.1, 2.0, abs(vLocalPx.x - hx));
     \\            float hmy = 1.0 - smoothstep(16.4, 17.4, abs(vLocalPx.y - cy));
     \\            float hm = hmx * hmy;
-    \\            col.rgb = mix(col.rgb, uAccentRgb, hm);
+    \\            col.rgb = mix(col.rgb, INK, hm);
     \\            col.a = max(col.a, hm * 0.96);
     \\        }
     \\        float dThumb = length(vLocalPx - vec2(fillX, cy));
-    \\        float halo = (1.0 - smoothstep(10.0, 18.5, dThumb)) * 0.42 * uFocused;
+    \\        float halo = (1.0 - smoothstep(10.0, 18.5, dThumb)) * 0.32 * uFocused;
     \\        float thumbMask = (1.0 - smoothstep(8.8, 10.4, dThumb)) * uFocused;
     \\        col.rgb = mix(col.rgb, uAccentRgb, halo);
     \\        col.a = max(col.a, halo);
@@ -578,6 +592,47 @@ pub const SCRUB_BAR_FRAG_SRC =
     \\    }
     \\    col.a *= uAlpha;
     \\    fragColor = col.a < 0.002 ? vec4(0.0) : col;
+    \\}
+;
+
+/// 5B. Velvet v3 Notched Swatch SDF mark (two-tone diagonal nap split + pinking-shears bottom V-notch).
+pub const BRAND_SWATCH_FRAG_SRC =
+    \\#version 300 es
+    \\precision highp float;
+    \\
+    \\in vec2 vUv;
+    \\
+    \\uniform vec4 uWithCol;
+    \\uniform vec4 uSheenCol;
+    \\uniform float uAlpha;
+    \\
+    \\out vec4 fragColor;
+    \\
+    \\float sdRoundBox(vec2 p, vec2 b, float r) {
+    \\    vec2 q = abs(p) - b + vec2(r);
+    \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+    \\}
+    \\
+    \\void main() {
+    \\    // 100x100 master viewBox coordinates (matching assets/brand/velvet-mark-color.svg)
+    \\    vec2 p = vUv * 100.0;
+    \\    float dBox = sdRoundBox(p - vec2(50.0, 50.0), vec2(43.75, 43.75), 12.5);
+    \\    // Bottom pinking-shears V-notch triangle: (40.625, 93.75) -> (50.0, 81.25) -> (59.375, 93.75)
+    \\    // Subtract notch from rounded square (positive notchSlope = inside notch cutout):
+    \\    float notchSlope = (p.y - 81.25) * 0.75 - abs(p.x - 50.0);
+    \\    float dShape = max(dBox, notchSlope * 0.8);
+    \\    float aa = 3.2; // ~1px on 28px swatch
+    \\    float mask = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, dShape);
+    \\    if (mask < 0.004) discard;
+    \\    // Diagonal nap split from (93.75, 21.875) to (15.625, 93.75)
+    \\    vec2 a = vec2(93.75, 21.875);
+    \\    vec2 b = vec2(15.625, 93.75);
+    \\    vec2 ab = b - a;
+    \\    float side = ((p.x - a.x) * ab.y - (p.y - a.y) * ab.x) / length(ab);
+    \\    float sheenMix = 1.0 - smoothstep(-aa * 0.5, aa * 0.5, side);
+    \\    vec3 rgb = mix(uWithCol.rgb, uSheenCol.rgb, sheenMix);
+    \\    float outA = mask * uAlpha;
+    \\    fragColor = vec4(rgb, outA);
     \\}
 ;
 

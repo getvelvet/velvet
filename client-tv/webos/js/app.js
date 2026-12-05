@@ -963,6 +963,24 @@
     }
   }
 
+  var DYE_NAMES = [];
+  var DYE_WITH = {
+    oxblood: "#5c1420",
+    bottle: "#245940",
+    ochre: "#8f5614",
+    rust: "#8a321c",
+    teal: "#1a5263",
+  };
+  (function () {
+    var keys = Object.keys(ABI.DyeId || {});
+    for (var i = 0; i < keys.length; i++) {
+      DYE_NAMES[ABI.DyeId[keys[i]]] = keys[i];
+    }
+    if (!DYE_NAMES.length) DYE_NAMES = ["oxblood", "bottle", "ochre", "rust", "teal"];
+  })();
+  var lastUiDye = "";
+  var lastFloorColor = "";
+
   // ---------------- FrameBlock Fast Path (Composite-Only Transforms/Opacity) ----------------
   function applyFrameBlock() {
     var c = state.core;
@@ -974,6 +992,22 @@
     var SM = ABI.ScreenMode;
     var SEC = ABI.Section;
     var FZ = ABI.FocusZone;
+
+    // Sync Velvet v3 Swatch Book dye from Wasm core
+    var uiDyeIdx = c.u32("ui_dye");
+    var dyeName = DYE_NAMES[uiDyeIdx] || "oxblood";
+    if (dyeName !== lastUiDye) {
+      lastUiDye = dyeName;
+      document.documentElement.setAttribute("data-dye", dyeName);
+    }
+    var focusNeutral = c.u32("focus_neutral") !== 0;
+    var focusDyeName = DYE_NAMES[c.u32("focus_dye")] || "oxblood";
+    var floorColor = focusNeutral ? "#0a0908" : (DYE_WITH[focusDyeName] || DYE_WITH.oxblood);
+    if (floorColor !== lastFloorColor) {
+      lastFloorColor = floorColor;
+      var floor = $("ambient-floor");
+      if (floor) floor.style.backgroundColor = floorColor;
+    }
 
     // View visibility
     $("view-browse").hidden = !(sm === SM.browse && sec !== SEC.settings && sec !== SEC.search);
@@ -991,7 +1025,7 @@
       drawerEl.style.transform = "translate3d(" + (-450 * (1 - dt)).toFixed(1) + "px, 0, 0)";
     }
 
-    // Wall scroll transform + single translated Champagne focus lamp
+    // Wall scroll transform + single translated Warm Ivory focus ring
     var scrollY = c.f32("grid_scroll_y");
     $("wall-track").style.transform = "translate3d(0, " + (-scrollY).toFixed(1) + "px, 0)";
 

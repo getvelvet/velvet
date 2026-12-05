@@ -3,10 +3,12 @@ const text = @import("render/text.zig");
 const textures = @import("render/textures.zig");
 const eac_r11 = @import("eac_r11.zig");
 const core_types = @import("core/types.zig");
+const core_dye = @import("core/dye.zig");
 
 test {
     _ = textures;
     _ = eac_r11;
+    _ = core_dye;
 }
 
 fn atlas() !*text.TextAtlas {
@@ -51,9 +53,9 @@ test "accented titles measure with real glyphs, not spaces (Shōgun, Amélie, Po
 test "kerning tightens classic pairs in both measure and render" {
     const a = try atlas();
     defer a.deinit();
-    const f = text.trackedPx(text.FONT_ID_SERIF, 0); // explicit zero tracking isolates kerning
-    const av = a.measureText("AV", f, 72, 0).width;
-    const sep = a.measureText("A", f, 72, 0).width + a.measureText("V", f, 72, 0).width;
+    const f = text.trackedPx(text.FONT_ID_TITLE, 0); // explicit zero tracking isolates kerning
+    const av = a.measureText("AV", f, 64, 0).width;
+    const sep = a.measureText("A", f, 64, 0).width + a.measureText("V", f, 64, 0).width;
     try std.testing.expect(av < sep - 2.0);
     const to = a.measureText("To", text.trackedPx(text.FONT_ID_REGULAR, 0), 26, 0).width;
     const to_sep = a.measureText("T", text.trackedPx(text.FONT_ID_REGULAR, 0), 26, 0).width + a.measureText("o", text.trackedPx(text.FONT_ID_REGULAR, 0), 26, 0).width;
@@ -62,35 +64,42 @@ test "kerning tightens classic pairs in both measure and render" {
     // Render quads use the same pen: the 'V' quad starts strictly left of where an unkerned pen places it.
     var verts = std.ArrayList(f32).init(std.testing.allocator);
     defer verts.deinit();
-    a.appendQuads(&verts, "AV", 0, 0, 80, f, 72, 0);
+    a.appendQuads(&verts, "AV", 0, 0, 80, f, 64, 0);
     try std.testing.expectEqual(@as(usize, 2 * 24), verts.items.len);
     for (verts.items, 0..) |v, idx| {
         if (idx % 4 == 0) try std.testing.expectEqual(@round(v), v); // glyph x origins snap to whole pixels
     }
     const kerned_v_x = verts.items[24]; // first vertex x of the 2nd glyph ('V')
-    const unkerned_a_adv = a.measureText("A", f, 72, 0).width;
+    const unkerned_a_adv = a.measureText("A", f, 64, 0).width;
     var single_v = std.ArrayList(f32).init(std.testing.allocator);
     defer single_v.deinit();
-    a.appendQuads(&single_v, "V", unkerned_a_adv, 0, 80, f, 72, 0);
+    a.appendQuads(&single_v, "V", unkerned_a_adv, 0, 80, f, 64, 0);
     const unkerned_v_x = single_v.items[0];
     try std.testing.expect(kerned_v_x < unkerned_v_x - 1.5);
 }
 
-test "tracking encodes through the font id and display serif tightens automatically" {
+test "tracking encodes through the font id and title/brand faces tighten automatically" {
     const a = try atlas();
     defer a.deinit();
     const caps_wide = a.measureText("SEASONS", text.trackedEm(text.FONT_ID_BOLD, 18, 0.12), 18, 0).width;
     const caps = a.measureText("SEASONS", text.FONT_ID_BOLD, 18, 0).width;
     try std.testing.expect(caps_wide >= caps + 7.0 * 18.0 * 0.12 - 2.0);
-    const auto = a.measureText("Velvet Nights", text.FONT_ID_SERIF, 72, 0).width;
-    const none = a.measureText("Velvet Nights", text.trackedPx(text.FONT_ID_SERIF, 0), 72, 0).width;
+    const auto = a.measureText("Velvet Nights", text.FONT_ID_TITLE, 64, 0).width;
+    const none = a.measureText("Velvet Nights", text.trackedPx(text.FONT_ID_TITLE, 0), 64, 0).width;
     try std.testing.expect(auto < none - 8.0);
-    const d = text.decodeFont(text.trackedPx(text.FONT_ID_SERIF, -1.5));
-    try std.testing.expectEqual(text.FONT_ID_SERIF, d.base);
+    const d = text.decodeFont(text.trackedPx(text.FONT_ID_TITLE, -1.5));
+    try std.testing.expectEqual(text.FONT_ID_TITLE, d.base);
     try std.testing.expectEqual(@as(f32, -1.5), d.tracking_px.?);
-    // Serif >= 34px is served by the opsz=72 display cut.
-    try std.testing.expectEqual(text.FONT_ID_DISPLAY, a.pickFace(text.FONT_ID_SERIF, 44).face.font_id);
-    try std.testing.expectEqual(text.FONT_ID_SERIF, a.pickFace(text.FONT_ID_SERIF, 26).face.font_id);
+    try std.testing.expectEqual(text.FONT_ID_TITLE, a.pickFace(text.FONT_ID_TITLE, 44).face.font_id);
+    try std.testing.expectEqual(text.FONT_ID_MONO, a.pickFace(text.FONT_ID_MONO, 22).face.font_id);
+    try std.testing.expectEqual(text.FONT_ID_BRAND, a.pickFace(text.FONT_ID_BRAND, 32).face.font_id);
+    // Syne 800 wordmark width guard (32px at -0.04em tracking).
+    const wm_w = a.measureText("velvet", text.FONT_ID_BRAND, 32, 0).width;
+    try std.testing.expect(wm_w >= 136.0 and wm_w <= 156.0);
+    // Non-wordmark characters in FONT_ID_BRAND intentionally render as '?'.
+    const stray = a.measureText("A", text.FONT_ID_BRAND, 32, 0).width;
+    const qmark = a.measureText("?", text.FONT_ID_BRAND, 32, 0).width;
+    try std.testing.expectEqual(qmark, stray);
 }
 
 test "unbaked codepoints render a visible fallback glyph" {

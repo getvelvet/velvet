@@ -1,73 +1,82 @@
-# Velvet Brand Identity — "The Parted Curtain"
+# Velvet Brand Identity — "Nap × Oxblood" (v3)
 
-Approved brand system for **Velvet**, extending the v2 **"Projection Room x Monolith"** UI into a complete surface-level identity.
+Approved brand system for **Velvet**, evolving our living-room identity from theatrical curtains to **Nap: the couch, not the curtain** — tactile brushed upholstery led by **Velvet Oxblood**.
 
-> This file is the approved identity record and asset inventory. The full cross-surface rules (palette scoping, type scale, materials, motion, surface playbooks and voice) live in [**docs/BRAND-LANGUAGE.md**](../../docs/BRAND-LANGUAGE.md).
+> This file is the approved identity record and asset inventory. The full cross-surface rules (5-dye Swatch Book, 2AM OLED dark-room physics, unified OFL type stack, materials, motion, surface playbooks, and voice) live in [**docs/BRAND-LANGUAGE.md**](../../docs/BRAND-LANGUAGE.md).
 
-> **These assets aren't open source.** Velvet's code licenses (`AGPL-3.0-only` and `MIT`) don't cover the Velvet name, the Parted Curtain marks, or anything in this directory. Public forks and redistributions must replace them and say they're unofficial. See the [**Trademark and Brand Policy**](../../docs/legal/TRADEMARK.md).
+> **These assets aren't open source.** Velvet's code licenses (`AGPL-3.0-only` and `MIT`) don't cover the Velvet name, the Notched Swatch marks, or anything in this directory. Public forks and redistributions must replace them and say they're unofficial. See the [**Trademark and Brand Policy**](../../docs/legal/TRADEMARK.md).
 
-## 1. Core Rule: Strict Either / Or (Netflix / Criterion Standard)
+## 1. Mark System: Notched Swatch + `velvet` Wordmark
 
-**Never** combine the Parted Curtain `V` symbol and the `velvet` wordmark in the same lockup, and **never** substitute the Parted Curtain `V` for the initial `v` in `velvet`.
+- **Notched Swatch symbol:** A soft rounded upholstery swatch with a pinking-shears `V`-notch cut from its bottom edge, split diagonally across the nap (with-nap sheen vs against-nap shadow). Below `20px` and in 1-color monochrome, drop the diagonal split and render the solid notched square.
+- **`velvet` wordmark:** Lowercase `velvet` set in `Syne 800` (`letter-spacing: -0.04em`), outlined to font-independent SVG paths across master brand assets.
 
 | Surface | Approved Mark | Rule |
 | :--- | :--- | :--- |
-| App Icon (`1024x1024`, Android adaptive & monochrome) | Standalone **Parted Curtain `V`** | Symbol only — zero text |
-| Browser & PWA Favicon (`16px` / `32px`, maskable `512px`) | Standalone **Parted Curtain `V`** (micro-cut) | Symbol only |
-| Android TV / Fire TV Launcher Banner (`320x180dp` / `1280x720`) | Standalone **`velvet` wordmark** | Wordmark only — no `V` emblem beside it |
-| TV UI Header (`velvet | ≡ Movies`) & Slide Drawer | Standalone **`velvet` wordmark** (`Newsreader`) | Wordmark only |
-| Companion Web Remote Header (`/remote`) | Standalone **`velvet` wordmark** (`Newsreader`) | Wordmark only |
-| Pre-Roll / Boot Title Card (`16:9`) & Teaser Poster (`2:3`) | Standalone **Parted Curtain `V`** | Centerpiece emblem only |
+| App Icon (`1024×1024`, Android adaptive & monochrome) | Standalone **Notched Swatch** | Symbol only — zero text |
+| Browser & PWA Favicon (`16px` / `32px`, maskable `512px`) | Standalone **Notched Swatch** (micro-cut on Oxblood tile) | Symbol only |
+| Monumental debossed hero / backdrop supergraphics | Standalone **`velvet` wordmark** | Wordmark only — debossed tone-on-tone |
+| Website nav, Phone Remote header, TV Launcher Banner, README & Docs | **Lockup** (Notched Swatch + `velvet`) or standalone **`velvet` wordmark** | Clean horizontal lockup; never substitute the swatch for the `v` |
+| 16:9 Title Card / Open Graph Preview | **Lockup** over debossed `velvet` nap ground | Centered inside matte safe frame |
 
-### Do / Don't
-- **Do** use the Parted Curtain `V` on square, micro, and atmospheric showcase surfaces.
-- **Do** use the lowercase `velvet` wordmark on wide, editorial, and navigation surfaces.
-- **Don't** place `V` next to or stacked above `velvet` (avoids `V + v` redundancy).
-- **Don't** replace the initial `v` of `velvet` with the Parted Curtain `V`.
-- **Don't** introduce Theatrical Oxblood inside in-app browsing/detail/OSD UI chrome — films supply the color inside the player.
+## 2. Color System: Lead Dye + 5-Dye Swatch Book + 2AM OLED Dark
 
-## 2. Palette Split
+### Lead Dye — Velvet Oxblood (default home & brand dye)
+| Plane | Hex | Role |
+| :--- | :--- | :--- |
+| Sheen (with-nap highlight) | `#7A1E2E` | Diagonal nap highlight, active scrub fill, border catch |
+| **Velvet Oxblood** (with-nap) | `#5C1420` | Lead upholstery dye, primary brand surfaces & active controls |
+| Against-Nap (shadow) | `#3D0C15` | Diagonal shadow plane, brushed card depth, focus ground |
+| Deep / Deboss | `#24070D` | Debossed `velvet` supergraphics & grounded shadow |
+| Warm Ivory Ink | `#F5EFEA` | Primary ink on dyed surfaces (`12.1:1` AAA on `#5C1420`) |
+| Muted Rose Ivory | `#DEC6CA` | Secondary copy & telemetry on Oxblood surfaces |
 
-### In-App TV & Remote UI Chrome (Unchanged)
+### Film-Adaptive Swatch Book (for `/remote` & adaptive living-room states)
+When a film is playing, Velvet maps the poster's dominant hue to one of 5 OKLCH-balanced upholstery dyes (falling back to **Velvet Oxblood** when idle, neutral, or browsing):
 
-This includes the Web Remote and the brain fallback page. Their only ambient light is a faint Quiet Champagne lamp spill, never oxblood.
+| Dye | With-Nap | Against-Nap | Sheen | Deep |
+| :--- | :--- | :--- | :--- | :--- |
+| **Velvet Oxblood** (Lead / Default) | `#5C1420` | `#3D0C15` | `#7A1E2E` | `#24070D` |
+| **Bottle Green** | `#245940` | `#184332` | `#337958` | `#0F2B1F` |
+| **Warm Ochre** | `#8F5614` | `#673C0D` | `#B36E1E` | `#3E2206` |
+| **Terracotta Rust** | `#8A321C` | `#602011` | `#AE4328` | `#381108` |
+| **Deep Teal** | `#1A5263` | `#113946` | `#266E83` | `#0A232C` |
 
+### 2AM OLED Dark-Room Ground (TV UI & in-app dark surfaces)
 | Token | Hex | Role |
 | :--- | :--- | :--- |
-| Mineral Obsidian | `#0A0908` | Primary canvas & OLED ground |
-| Smoked Espresso | `#12100E` | Elevated cards, sheets, drawer surface |
-| Warm Basalt | `#1C1815` | Controls & input fields |
-| Warm Ivory | `#F2EFEA` | Primary ink & primary `V` curtain fold |
-| Quiet Champagne | `#E9DABB` | Primary accent, focus ring & secondary `V` fold |
+| Mineral Obsidian | `#0A0908` | Primary OLED ground (films bring all the color) |
+| Smoked Espresso | `#131110` | Elevated cards, sheets, console panels |
+| Warm Basalt | `#1C1917` | Resting controls, keys, scrub tracks |
+| Warm Ivory | `#F2EFEA` | Primary ink on dark |
+| Stone / Pewter | `#B8B1A7` / `#888178` | Secondary / tertiary metadata |
 
-### Brand Surfaces Only (Icon, TV Banner, Splash, Poster)
-| Token | Hex | Role |
+## 3. Unified OFL Typography Stack
+
+Every face is SIL OFL-licensed and bundleable across Web, Web Remote, webOS, and Zig/GLES:
+
+| Role | Family | Use |
 | :--- | :--- | :--- |
-| Theatrical Oxblood | `#5C1420` | Restrained plush curtain glow |
-| Deep Oxblood | `#4E121D` | Center radial focal warmth behind mark |
-| Oxblood Shadow | `#22080D` | Mid-falloff drapery fold depth |
-
-## 3. Typography & Optical Kerning
-
-- **Display Wordmark:** `Newsreader-Display` (lowercase `velvet`), outlined as font-independent SVG paths across master brand assets.
-  - Base tracking: `-0.022em`
-  - Pair overrides: `v-e -0.048em`, `e-l -0.012em`, `l-v -0.026em`, `e-t -0.016em`
-- **UI & Companion Body:** `Noto Sans` (`400` / `700`) on the TV engine; `Inter` on the Web Remote, bundled as `web-remote/fonts/inter-variable.woff2`, with Noto Sans as the glyph fallback.
+| **Brand Display ONLY** | **Syne 800** | Lowercase `velvet` wordmark, debossed hero supergraphics, short display headlines, TV banner. **Never** used for movie/show titles or dense UI. |
+| **All UI & Film Titles** | **Plus Jakarta Sans** (`400–700`) | Every in-app heading, movie/episode title, body copy, button, and 10-ft label. |
+| **Hardware Telemetry & CLI** | **JetBrains Mono** (`400–500`) | Codecs, bitrates, timestamps (`Ends at 9:42 PM`), and install commands. |
+| **CJK Anime Fallback** | **Noto Sans JP** (`400–700`) | Native AniList / SeaDex anime titles (`葬送のフリーレン`). |
 
 ## 4. Asset Inventory & Production Wiring
 
 | Asset (`assets/brand/`) | Purpose & Dimensions | Production Wiring |
 | :--- | :--- | :--- |
-| `velvet-icon-1024.svg` | `1024x1024` master app icon (mark inside the maskable safe circle) | `assets/icon.svg`, `web-remote/icons/icon.svg`, and the rendered `icon-192/512.png`, `icon-maskable-512.png`, `apple-touch-icon.png` |
-| `velvet-icon-adaptive-bg.svg` | `108x108` Android adaptive background layer | `client-tv/android/.../res/drawable/ic_velvet_background.xml` |
-| `velvet-icon-adaptive-fg.svg` | `108x108` Android adaptive foreground (`66dp` safe zone) | `client-tv/android/.../res/drawable/ic_velvet_foreground.xml` |
-| `velvet-icon-mono.svg` | `108x108` monochrome adaptive layer (API 33+) | `client-tv/android/.../res/drawable/ic_velvet_monochrome.xml` |
-| `velvet-tv-banner.svg` | `1280x720` (`16:9`) Leanback launcher banner | `client-tv/android/.../res/drawable/velvet_banner.xml` |
-| `velvet-favicon-32.svg` | `32x32` optically bolded micro-cut favicon | `web-remote/index.html` (`<link rel="icon">`) |
-| `velvet-mark-color.svg` | `100x100` transparent two-tone `V` symbol | Transparent lockups and badges. The `V` geometry is shared with the app icon master |
-| `velvet-mark-mono-light.svg` | `100x100` single-color ivory `V` symbol | Light-on-dark lockups & badges |
-| `velvet-mark-mono-dark.svg` | `100x100` single-color obsidian `V` symbol | Dark-on-light lockups & print |
-| `velvet-wordmark-dark.svg` | Outlined ivory `velvet` wordmark (dark ground) | Wide dark-ground lockups |
-| `velvet-wordmark-light.svg` | Outlined obsidian `velvet` wordmark (light ground) | Wide light-ground lockups |
-| `velvet-titlecard-16x9.svg` | `1920x1080` (`16:9`) boot / pre-roll title card | Canonical splash / pre-roll master |
-| `velvet-poster-2x3.svg` | `1000x1500` (`2:3`) theatrical teaser poster | Canonical showcase poster |
+| `velvet-icon-1024.svg` | `1024×1024` master app icon (Notched Swatch inside maskable safe circle) | `assets/icon.svg`, `web-remote/icons/icon.svg`, rendered `icon-192/512.png`, `icon-maskable-512.png`, `apple-touch-icon.png` |
+| `velvet-icon-adaptive-bg.svg` | `108×108` Android adaptive Oxblood nap background | Android adaptive icon background |
+| `velvet-icon-adaptive-fg.svg` | `108×108` Android adaptive Notched Swatch foreground (`66dp` safe zone) | Android adaptive icon foreground |
+| `velvet-icon-mono.svg` | `108×108` monochrome adaptive layer (API 33+) | Android monochrome themed icon |
+| `velvet-tv-banner.svg` | `1280×720` (`16:9`) Leanback launcher banner | Android TV / Fire TV launcher banner |
+| `velvet-favicon-32.svg` | `32×32` micro-cut Notched Swatch on Oxblood tile | `web-remote/icons/favicon.svg`, `site/public/assets/brand/velvet-favicon-32.svg` |
+| `velvet-mark-color.svg` | `100×100` two-tone Oxblood Notched Swatch | `site/public/assets/brand/velvet-mark-color.svg`, transparent badges |
+| `velvet-mark-mono-light.svg` | `100×100` single-color ivory Notched Swatch | Light-on-dark badges & CLI stamps |
+| `velvet-mark-mono-dark.svg` | `100×100` single-color obsidian Notched Swatch | Dark-on-light print & stamps |
+| `velvet-wordmark-dark.svg` | Outlined ivory `Syne 800` `velvet` wordmark | `site/public/assets/brand/velvet-wordmark-dark.svg`, wide dark-ground headers |
+| `velvet-wordmark-light.svg` | Outlined obsidian `Syne 800` `velvet` wordmark | Light-ground headers |
+| `velvet-lockup-dark.svg` | Outlined Notched Swatch + `Syne 800` `velvet` (dark ground) | `site/public/assets/brand/velvet-lockup-dark.svg`, `README.md` dark mode |
+| `velvet-lockup-light.svg` | Outlined Notched Swatch + `Syne 800` `velvet` (light ground) | `README.md` light mode |
+| `velvet-titlecard-16x9.svg` | `1920×1080` (`16:9`) boot / Open Graph card | `site/public/assets/brand/og-titlecard.png` (`1200×675` via `sync-assets.sh`) |

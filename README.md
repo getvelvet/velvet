@@ -1,8 +1,8 @@
 <h1>
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/velvet-wordmark-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/brand/velvet-wordmark-light.svg">
-    <img alt="Velvet" src="assets/brand/velvet-wordmark-light.svg" width="240">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/velvet-lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/velvet-lockup-light.svg">
+    <img alt="Velvet" src="assets/brand/velvet-lockup-light.svg" width="260">
   </picture>
 </h1>
 

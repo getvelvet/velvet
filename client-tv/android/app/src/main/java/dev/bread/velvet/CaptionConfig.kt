@@ -37,7 +37,7 @@ enum class CaptionColor(
         highContrastInkColor = 0xFFF8F8F6.toInt(),
         italicInkColor = 0xFFE5E3DE.toInt(),
         sfxInkColor = 0xFFC8C2B8.toInt(),
-        speakerInkColor = 0xFFE9DABB.toInt(),
+        speakerInkColor = 0xFFE5D0B4.toInt(),
     ),
     IVORY(
         wire = "ivory",
@@ -46,7 +46,7 @@ enum class CaptionColor(
         highContrastInkColor = 0xFFF2EFEA.toInt(),
         italicInkColor = 0xFFDCD6CC.toInt(),
         sfxInkColor = 0xFFBDB6AB.toInt(),
-        speakerInkColor = 0xFFE9DABB.toInt(),
+        speakerInkColor = 0xFFE5D0B4.toInt(),
     ),
     GOLD(
         wire = "gold",
@@ -171,7 +171,7 @@ object VelvetCaptionTokens {
 
     val SPEAKER_PALETTE: IntArray = intArrayOf(
         0xFFF6F6F4.toInt(),
-        0xFFE9DABB.toInt(),
+        0xFFE5D0B4.toInt(),
         0xFFC9D3D6.toInt(),
     )
 

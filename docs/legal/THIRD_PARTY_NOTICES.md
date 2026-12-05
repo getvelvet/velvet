@@ -5,13 +5,13 @@ Velvet's own code ships under two licenses:
 - **Applications and core engine:** the [GNU Affero General Public License v3.0 only](../../LICENSE) (`AGPL-3.0-only`). That covers everything not listed in the next bullet, including `velvet-brain` and the other workspace crates, the provider plugins in `plugins/`, the TV engine, the Android shell, and the Web Remote.
 - **Wire protocol and plugin ABI:** the [MIT License](LICENSE-MIT) for [`crates/velvet-proto/`](../../crates/velvet-proto/LICENSE) and [`wit/`](../../wit/LICENSE), so independent clients and plugins can build on them under a license of their choice.
 
-Neither license grants rights to the Velvet name, the Parted Curtain marks, or other brand assets; see [TRADEMARK.md](TRADEMARK.md).
+Neither license grants rights to the Velvet name, the Notched Swatch mark, or other brand assets; see [TRADEMARK.md](TRADEMARK.md).
 
 This repository vendors or bundles the following third-party source libraries, generated runtime code, and font assets, each governed by its respective license. All of them are compatible with distributing Velvet under `AGPL-3.0-only` (and with the MIT-licensed protocol crate, which uses none of them):
 
 - **Clay** (zlib/libpng) and **`stb_truetype` / `stb_image_write`** (MIT or Unlicense) are permissive and GPL-compatible.
 - **Goose runtime** (Apache-2.0) can be combined into GPLv3-family works, including AGPLv3; its full license text stays with the generated code in [`GOOSE-LICENSE`](../../crates/velvet-ranker/generated/GOOSE-LICENSE).
-- **Inter, Newsreader, and Noto Sans** (SIL OFL 1.1) may be bundled with software under any license, as long as the fonts aren't sold on their own.
+- **Syne, Plus Jakarta Sans, JetBrains Mono, Inter, Newsreader, and Noto Sans** (SIL OFL 1.1) may be bundled with software under any license, as long as the fonts aren't sold on their own.
 
 ## Summary
 
@@ -21,9 +21,12 @@ This repository vendors or bundles the following third-party source libraries, g
 | `stb_truetype` | `1.28` | [`client-tv/engine/deps/stb_truetype.h`](../../client-tv/engine/deps/stb_truetype.h) | MIT or Public Domain (Unlicense) | Host-only build/simulator tool (excluded from Android `.so`) |
 | `stb_image_write` | `1.19` | [`client-tv/engine/deps/stb_image_write.h`](../../client-tv/engine/deps/stb_image_write.h) | MIT or Public Domain (Unlicense) | Host-only simulator PNG output |
 | Goose Runtime / Compiler | Runtime `ce832afee04f` / Compiler `96bc6e2` | [`crates/velvet-ranker/generated/ranker_goose.c`](../../crates/velvet-ranker/generated/ranker_goose.c) | Apache-2.0 | Compiled into `velvet-ranker` |
-| Inter | `4.1` (variable subset) | `web-remote/fonts/inter-variable.woff2` | SIL OFL 1.1 | Bundled in Web Remote PWA |
-| Newsreader | `1.003` | `client-tv/engine/assets/Newsreader-{Regular,Display}.ttf`, `client-tv/android/app/src/main/assets/fonts/Newsreader-Display.ttf`, `web-remote/fonts/newsreader-regular.woff2` | SIL OFL 1.1 | TV atlas baking, Android fallback UI, Web Remote PWA |
-| Noto Sans | `2.015` | `client-tv/engine/assets/NotoSans-{Regular,Bold}.ttf`, `client-tv/android/app/src/main/assets/fonts/NotoSans-{Regular,Medium,MediumItalic,Bold,BoldItalic}.ttf`, `web-remote/fonts/noto-sans-*.woff2` | SIL OFL 1.1 | TV atlas baking, Android subtitles, Web Remote PWA |
+| Syne | `3.0` | `client-tv/engine/assets/Syne-ExtraBold.ttf`, `web-remote/fonts/syne-variable.woff2`, `site/public/assets/fonts/syne-variable.woff2` | SIL OFL 1.1 | Velvet wordmark across TV engine, Web Remote, and `getvelvet.tv` |
+| Plus Jakarta Sans | `2.7` | `client-tv/engine/assets/PlusJakartaSans-{Regular,SemiBold,Bold}.ttf`, `client-tv/android/app/src/main/assets/fonts/PlusJakartaSans-{Regular,SemiBold}.ttf`, `client-tv/webos/fonts/plus-jakarta-sans-*.woff2`, `web-remote/fonts/plus-jakarta-sans-variable.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | SIL OFL 1.1 | Primary UI & display typeface across TV, webOS, Web Remote, and `getvelvet.tv` |
+| JetBrains Mono | `2.304` | `client-tv/engine/assets/JetBrainsMono-Medium.ttf`, `client-tv/android/app/src/main/assets/fonts/JetBrainsMono-Medium.ttf`, `client-tv/webos/fonts/jetbrains-mono-medium.woff2`, `web-remote/fonts/jetbrains-mono-variable.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | SIL OFL 1.1 | Tabular clocks, timecodes, pair codes, and technical copy |
+| Inter | `4.1` (variable subset) | `web-remote/fonts/inter-variable.woff2` | SIL OFL 1.1 | Retained legacy Web Remote font asset |
+| Newsreader | `1.003` | `web-remote/fonts/newsreader-regular.woff2` | SIL OFL 1.1 | Retained legacy Web Remote font asset |
+| Noto Sans | `2.015` | `client-tv/android/app/src/main/assets/fonts/NotoSans-{Regular,Medium,MediumItalic,Bold,BoldItalic}.ttf`, `client-tv/webos/fonts/noto-sans-*.woff2`, `web-remote/fonts/noto-sans-*.woff2` | SIL OFL 1.1 | Android subtitles, webOS caption/script fallback, Web Remote script fallback |
 
 ---
 
@@ -63,6 +66,37 @@ This repository vendors or bundles the following third-party source libraries, g
 
 All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**. The full SIL OFL 1.1 license text is reproduced in [License Texts](#license-texts) below (and also kept in [`web-remote/fonts/Inter-OFL.txt`](../../web-remote/fonts/Inter-OFL.txt)).
 
+### Syne v3.0
+
+- **Files:**
+  - `client-tv/engine/assets/Syne-ExtraBold.ttf`
+  - `web-remote/fonts/syne-variable.woff2`
+  - `site/public/assets/fonts/syne-variable.woff2`
+- **Copyright:** `Copyright 2020 The Syne Project Authors (https://gitlab.com/bonjour-monde/fonderie/syne-typeface)`
+- **License:** SIL Open Font License, Version 1.1
+
+### Plus Jakarta Sans v2.7
+
+- **Files:**
+  - `client-tv/engine/assets/PlusJakartaSans-{Regular,SemiBold,Bold}.ttf`
+  - `client-tv/android/app/src/main/assets/fonts/PlusJakartaSans-{Regular,SemiBold}.ttf`
+  - `client-tv/webos/fonts/plus-jakarta-sans-*.woff2`
+  - `web-remote/fonts/plus-jakarta-sans-variable.woff2`
+  - `site/public/assets/fonts/plus-jakarta-sans-variable.woff2`
+- **Copyright:** `Copyright 2020 The Plus Jakarta Sans Project Authors (https://github.com/tokotype/PlusJakartaSans)`
+- **License:** SIL Open Font License, Version 1.1
+
+### JetBrains Mono v2.304
+
+- **Files:**
+  - `client-tv/engine/assets/JetBrainsMono-Medium.ttf`
+  - `client-tv/android/app/src/main/assets/fonts/JetBrainsMono-Medium.ttf`
+  - `client-tv/webos/fonts/jetbrains-mono-medium.woff2`
+  - `web-remote/fonts/jetbrains-mono-variable.woff2`
+  - `site/public/assets/fonts/jetbrains-mono-variable.woff2`
+- **Copyright:** `Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)`
+- **License:** SIL Open Font License, Version 1.1
+
 ### Inter 4.1 (variable subset)
 
 - **Files:** `web-remote/fonts/inter-variable.woff2`
@@ -72,9 +106,6 @@ All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**.
 ### Newsreader v1.003
 
 - **Files:**
-  - `client-tv/engine/assets/Newsreader-Regular.ttf`
-  - `client-tv/engine/assets/Newsreader-Display.ttf`
-  - `client-tv/android/app/src/main/assets/fonts/Newsreader-Display.ttf`
   - `web-remote/fonts/newsreader-regular.woff2`
 - **Copyright:** `Copyright 2020 The Newsreader Project Authors (http://github.com/productiontype/Newsreader)`
 - **License:** SIL Open Font License, Version 1.1
@@ -82,13 +113,12 @@ All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**.
 ### Noto Sans v2.015
 
 - **Files:**
-  - `client-tv/engine/assets/NotoSans-Regular.ttf`
-  - `client-tv/engine/assets/NotoSans-Bold.ttf`
   - `client-tv/android/app/src/main/assets/fonts/NotoSans-Regular.ttf`
   - `client-tv/android/app/src/main/assets/fonts/NotoSans-Medium.ttf`
   - `client-tv/android/app/src/main/assets/fonts/NotoSans-MediumItalic.ttf`
   - `client-tv/android/app/src/main/assets/fonts/NotoSans-Bold.ttf`
   - `client-tv/android/app/src/main/assets/fonts/NotoSans-BoldItalic.ttf`
+  - `client-tv/webos/fonts/noto-sans-*.woff2`
   - `web-remote/fonts/noto-sans-*.woff2`
 - **Copyright:** `Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)`
 - **License:** SIL Open Font License, Version 1.1

@@ -10,10 +10,10 @@ disagree, **the code wins**. Fix whichever one is wrong, and log anything left u
 
 | Document | Owns |
 | :--- | :--- |
-| [`assets/brand/BRAND.md`](../assets/brand/BRAND.md) | The approved Parted Curtain identity: the either/or rule and the master asset inventory and wiring |
+| [`assets/brand/BRAND.md`](../assets/brand/BRAND.md) | The approved **Nap × Oxblood** (v3) identity: Notched Swatch mark, `Syne` wordmark, 5-dye Swatch Book, and master asset inventory |
 | [`docs/images/`](images/) | Curated simulator & web-remote showcase captures |
 | [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) | System design: why the TV UI floats over a hardware `SurfaceView` |
-| **This document** | The unified rules: tokens, type, materials, motion, surface playbooks, voice |
+| **This document** | The unified rules: tokens, Swatch Book, type, materials, motion, surface playbooks, voice |
 
 ---
 
@@ -36,350 +36,189 @@ disagree, **the code wins**. Fix whichever one is wrong, and log anything left u
 ## 0. Quick reference
 
 ```text
-CHROME (in-app)                          BRAND SURFACES ONLY
-  #0A0908  Mineral Obsidian  canvas        #5C1420  Theatrical Oxblood  curtain glow
-  #12100E  Smoked Espresso   surfaces      #4E121D  Deep Oxblood        focal warmth
-  #1C1815  Warm Basalt       controls      #22080D  Oxblood Shadow      fold depth
-  #F2EFEA  Warm Ivory        primary ink
-  #DCD6CC  Body Ivory        body copy   TYPE
-  #BDB6AB  Stone             secondary     Newsreader (Display opsz=72 / text cut)  editorial
-  #8E877D  Pewter            tertiary      Noto Sans 400 / 500 / 700  TV functional
-  #E9DABB  Quiet Champagne   the accent    Inter (variable, bundled)  Web Remote body
-                                           TV micro-caps floor: 20px Bold +0.12em
+LEAD DYE — VELVET OXBLOOD                2AM OLED DARK-ROOM GROUND
+  #7A1E2E  Oxblood Sheen     with-nap     #0A0908  Mineral Obsidian  canvas
+  #5C1420  Velvet Oxblood    lead dye     #131110  Smoked Espresso   surfaces
+  #3D0C15  Smoked Bordeaux   against-nap  #1C1917  Warm Basalt       controls
+  #24070D  Deep Deboss       recessed     #F2EFEA  Warm Ivory        primary ink
+  #F5EFEA  Warm Ivory Ink    12.1:1 AAA   #B8B1A7  Stone             secondary
+  #DEC6CA  Muted Rose Ivory  secondary    #888178  Pewter            tertiary
 
-MARKS: Parted Curtain V  ←  either / or  →  lowercase "velvet" wordmark. Never both.
+FILM-ADAPTIVE SWATCH BOOK (5 OKLCH-BALANCED DYES)
+  Oxblood #5C1420 (lead/idle) · Bottle Green #245940 · Warm Ochre #8F5614
+  Terracotta Rust #8A321C · Deep Teal #1A5263
+
+UNIFIED OFL TYPE STACK (TV · WEB REMOTE · SITE)
+  Syne 800            Brand display & lowercase "velvet" wordmark ONLY (never film titles)
+  Plus Jakarta Sans   All app UI, 10-ft & phone film titles, body copy (400–700)
+  JetBrains Mono      Hardware-truth telemetry, timestamps, CLI & install blocks (400–500)
+  Noto Sans JP        CJK anime title fallback (400–700)
+
+MARKS: Notched Swatch (pinking-shears V-notch, diagonal nap split) + Syne "velvet" wordmark.
+       Standalone swatch on icons/favicons; standalone wordmark on debossed supergraphics;
+       clean horizontal lockup in navbars, banners, and documentation.
 ```
 
 ---
 
 ## 1. Brand essence & positioning
 
-**What Velvet is.** Velvet is a split-brain, headless-first living-room streaming engine. An
-always-on brain keeps catalogs warm, ranks streams for each TV's real codec and audio path, and
-syncs watch state. The TV client is a thin, fast cinema surface over the hardware decoder. Video
-is never transcoded.
+**What Velvet is.** Velvet is a private, self-hosted home-cinema app you run on a computer you already own. It finds the version of a movie or show that actually plays cleanly on your TV and soundbar, starts immediately in full quality, and follows you to your phone when you head to bed.
 
-**What the brand has to say.** *Quiet theatrical craft instead of noisy streaming clutter.* The
-direction is named **Projection Room × Monolith**:
+**What the brand has to say.** *Nap: the couch, not the curtain.* The v3 direction evolves Velvet from theatrical curtains into **tactile living-room upholstery** led by **Velvet Oxblood**:
 
-- **Projection Room.** Warm mineral darkness, ivory ink and a single champagne lamp. It should feel
-  like a private screening room, not a storefront. The films bring all the color.
-- **Monolith.** One calm surface, generous space, one line of metadata, no badge confetti. The
-  collapsible drawer gives the full 1920px canvas back to the art.
-- **The Parted Curtain.** The identity: the moment the curtains open. On brand surfaces this is a
-  restrained oxblood drape lit by an overhead projector throw. Inside the app the curtain is already
-  open, so the oxblood goes away.
+- **The Couch, Not the Curtain.** Velvet is warm domestic fabric with a directional nap — soft, quiet, brushed two ways (with the nap vs against the nap) for tone-on-tone depth instead of gold borders, neon accents, or stiff private-club gloss.
+- **The Swatch Book.** Five curated, OKLCH-balanced upholstery dyes led by **Velvet Oxblood (`#5C1420`)**. When a film plays on `/remote` or adaptive surfaces, the velvet subtly shifts toward the film's closest curated dye — and returns to Oxblood when idle.
+- **2AM OLED Physics.** In a dark living room on a 4K OLED TV, the dye steps back into warm obsidian (`#0A0908`) and focus reads as a calm luminance-step nap reversal — never a bright glowing halo. The films bring all the color.
 
 **Brand attributes, and what each one rules out:**
 
 | We are | We are not |
 | :--- | :--- |
-| Calm, dark, warm | Neon, glossy, gamer-RGB |
-| Editorial (serif display, micro-caps captions) | Generic app chrome, pill soup |
-| Tactile (springs, lamp bloom, glass) | Bouncy, attention-seeking motion |
-| Precise about hardware truth ("Optical native", "Ends at 9:42 PM") | Marketing claims inside the UI |
-| Self-hosted and personal ("your Velvet Brain") | A branded addon or a streaming service |
-
-Positioning lines that already exist in our brand art (outlined in `velvet-poster-2x3.svg` and
-`velvet-titlecard-16x9.svg`): **PRIVATE LIVING ROOM CINEMA** · **ZERO TRANSCODE · PURE SIGNAL** ·
-**4K HDR · DOLBY VISION · 60 FPS** · **THE PROJECTION ROOM**.
+| Soft, tactile, warm, dark-room calm | Neon, glossy, gamer-RGB, loud or jagged |
+| Human and consumer-clear on the surface | Developer-jargon walls on public pages |
+| Tone-on-tone brushed depth & debossed craft | Gold-on-black luxury clichés or pill soup |
+| Honest about what your room can play ("Optical native", "Ends at 9:42 PM") | Mystery buffering or fake quality labels |
+| Free, private, built in the open by one person | A storefront, subscription, or surveillance feed |
 
 ---
 
 ## 2. Mark architecture
 
-### 2.1 Two marks, never together
+### 2.1 Two elements: Notched Swatch + `velvet` wordmark
 
 | Mark | What it is | Master files |
 | :--- | :--- | :--- |
-| **Parted Curtain `V`** | Two asymmetric tapering folds that almost meet at the base: a wide warm-ivory fold (left) and a narrower champagne "gilt" fold (right), with a thin parting gap where light comes through | `velvet-mark-color.svg`, `velvet-mark-mono-light.svg`, `velvet-mark-mono-dark.svg`, `velvet-favicon-32.svg` (micro-cut) |
-| **`velvet` wordmark** | Lowercase `velvet` in Newsreader Display, optically kerned and outlined to font-independent paths | `velvet-wordmark-dark.svg` (ivory, for dark grounds), `velvet-wordmark-light.svg` (obsidian, for light grounds) |
+| **Notched Swatch** | A soft rounded upholstery square (`rx = 12.5` on `100×100`) with a crisp pinking-shears `V`-notch cut from the bottom center (`x 40.625 → 50 → 59.375`), split diagonally into a lighter with-nap plane and darker against-nap plane | `velvet-mark-color.svg`, `velvet-mark-mono-light.svg`, `velvet-mark-mono-dark.svg`, `velvet-favicon-32.svg` (micro-cut) |
+| **`velvet` wordmark** | Lowercase `velvet` set in `Syne 800` at `-0.04em` tracking, outlined to font-independent SVG paths (`viewBox 0 0 498.7 110.5`) | `velvet-wordmark-dark.svg` (`#F5EFEA`), `velvet-wordmark-light.svg` (`#0A0908`) |
+| **Horizontal lockup** | Notched Swatch paired to the left of the outlined `Syne 800` `velvet` wordmark | `velvet-lockup-dark.svg`, `velvet-lockup-light.svg` |
 
-### 2.2 The either/or rule (Netflix / Criterion standard)
+### 2.2 Pairing & reduction rules
 
-1. **Never lock the marks up.** No `V` beside, above, below or behind `velvet`, on any surface,
-   at any size.
-2. **Never substitute.** The Parted Curtain `V` never replaces the initial `v` of `velvet`.
-3. **Pick by shape.** Square, micro and atmospheric showcase surfaces get the **symbol**. Wide,
-   editorial and navigation surfaces get the **wordmark**.
-4. **The symbol carries no text.** Supporting captions (micro-caps lines on the poster and title card)
-   are allowed, but they must never spell the product name next to the `V`.
-
-The rule is enforced in the master art itself. The TV banner's wordmark group is commented
-"Netflix / Criterion Rule: zero double-V", and the poster's emblem group "Either/Or: emblem speaks
-alone".
+1. **Icons & favicons use the Notched Swatch alone** — zero text. Below `20px` and in 1-color monochrome, drop the diagonal split and render the solid notched square.
+2. **Monumental debossed headers use the `velvet` wordmark alone** — tone-on-tone debossed into the brushed upholstery ground (`#24070D` on `#5C1420`).
+3. **Navbars, TV launcher banners, title cards, and docs use the horizontal Lockup** (Notched Swatch + `velvet`) or standalone wordmark — never substitute the Notched Swatch for the initial `v` of `velvet`.
+4. **Clear space:** keep at least `0.25×` swatch width clear on all four sides.
 
 ### 2.3 Surface matrix
 
 | Surface | Mark | Production file |
 | :--- | :--- | :--- |
-| Master app icon `1024×1024` | `V` | `assets/icon.svg` (byte-identical to `assets/brand/velvet-icon-1024.svg`) |
-| Android adaptive icon (API 26+) | `V` | `client-tv/android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml` → `drawable/ic_velvet_background.xml` + `drawable/ic_velvet_foreground.xml` |
-| Android themed/monochrome icon (API 33+) | `V` (mono) | `mipmap-anydpi-v33/ic_launcher.xml` adds `drawable/ic_velvet_monochrome.xml` |
-| Android TV / Fire TV launcher banner `320×180dp` | **wordmark** | `drawable/velvet_banner.xml` (viewport `1280×720`), set as `android:banner` in `AndroidManifest.xml` |
-| Web Remote favicon (`32` / `16px`) | `V` micro-cut | `web-remote/icons/favicon.svg` (byte-identical to `velvet-favicon-32.svg`) |
-| Web Remote PWA icons | `V` | `web-remote/icons/icon.svg`, `icon-192.png`, `icon-512.png`, `icon-maskable-512.png`, `apple-touch-icon.png` (180). All are rendered from `velvet-icon-1024.svg`. Its `V` stays within 302/1024 of the center, inside the 409.6 maskable safe circle, so the master doubles as the maskable source |
-| Brain fallback page favicon | `V` micro-cut | Inline data-URI in `remote_fallback()`, `crates/velvet-brain/src/http.rs` |
-| TV top bar (`velvet │ ≡ Movies`) and slide drawer | **wordmark** | `client-tv/engine/src/ui/ui.zig` `buildTopBar` / drawer (live Newsreader text) |
-| Web Remote header | **wordmark** | `web-remote/index.html` `.wordmark-svg` (inlined master wordmark path) |
-| TV fallback / recovery screen | **wordmark** | `VelvetFallbackView.kt` (live Newsreader Display) |
-| Brain "remote unavailable" page | **wordmark** | `<h1>velvet</h1>` in `remote_fallback()` |
-| Boot / pre-roll title card `16:9` | `V` | `assets/brand/velvet-titlecard-16x9.svg` (`1920×1080`) |
-| Theatrical teaser poster `2:3` | `V` | `assets/brand/velvet-poster-2x3.svg` (`1000×1500`) |
-| README / repo collateral | outlined wordmark SVG (`<picture>` dark/light), the word **Velvet** in prose | `README.md` |
+| Master app icon `1024×1024` | Notched Swatch (ivory/oxblood diagonal on Oxblood nap) | `assets/icon.svg` (byte-identical to `assets/brand/velvet-icon-1024.svg`) |
+| Web Remote favicon (`32` / `16px`) | Notched Swatch micro-cut (ivory on Oxblood tile) | `web-remote/icons/favicon.svg` (byte-identical to `velvet-favicon-32.svg`) |
+| Web Remote PWA icons (`192`, `512`, maskable, `180` Apple touch) | Notched Swatch | `web-remote/icons/icon*.png`, rendered from `velvet-icon-1024.svg` (glyph sits cleanly inside the `409.6px` maskable safe circle) |
+| Website (`getvelvet.tv`) navbar & OG card | Horizontal Lockup + Oxblood OG card | `site/public/assets/brand/velvet-lockup-dark.svg`, `og-titlecard.png` (`1200×675`) |
+| GitHub README | Horizontal Lockup (`<picture>` dark/light) | `assets/brand/velvet-lockup-dark.svg`, `velvet-lockup-light.svg` |
+| TV launcher banner `1280×720` | Lockup over debossed Oxblood nap | `assets/brand/velvet-tv-banner.svg` |
+| Boot / pre-roll title card `1920×1080` | Lockup over debossed Oxblood nap inside matte frame | `assets/brand/velvet-titlecard-16x9.svg` |
 
-### 2.4 Parted Curtain construction
+### 2.4 Misuse
 
-Measured from `velvet-mark-color.svg` (`viewBox 0 0 100 100`):
-
-| Property | Master | Micro-cut (`velvet-favicon-32.svg`) |
-| :--- | :--- | :--- |
-| Mark bounds | x `14.5–85.5`, y `17–83` (71 × 66, ≈ 1.08 : 1) | x `13–87`, y `16–84` (74 × 68) |
-| Ivory fold top width | `23.0` | `25.0` (bolder) |
-| Champagne fold top width | `13.3` | `17.5` (bolder) |
-| Fold tips at base | `3.1` each | `4.2` each |
-| Parting gap at base | `5.0` (x `47.5–52.5`) | `6.8` (x `46.6–53.4`) |
-| Colors | `#F2EFEA` left · `#E9DABB` right | same, on an oxblood tile |
-
-The asymmetry carries meaning. The ivory fold is the dominant drape and the champagne fold catches
-the light. **Never mirror the mark, equalize the folds, close the gap, or swap the fold colors.**
-
-On dimensional brand surfaces (`icon-1024`, adaptive foreground, title card, poster) the folds take
-tactile gradients:
-
-- Ivory fold: `#FAF7F2 → #F2EFEA → #DCD5C9`
-- Champagne fold: `#F5E9D0 → #E9DABB → #C6AC7D`
-- Grounded drop shadow (`#000` at ≈26% in the adaptive layer) and a faint central aperture
-  hair-beam in champagne.
-
-### 2.5 Clear space & sizing
-
-All measured from the merged masters. Treat these proportions as the minimum clear space when you
-build new art.
-
-| Asset | Mark size | Placement |
-| :--- | :--- | :--- |
-| `icon-1024` / `assets/icon.svg` | 458 × 426 px (**≈45% of tile width**) | Centered on x; optical center y≈528 (slightly low, leaving headroom for the lamp cone). Full-bleed square, platform applies the mask |
-| Adaptive foreground (`108dp` canvas) | 45.8 × 42.6 dp | Fully inside the **66dp safe zone** (21–87dp) with ≥10dp to spare on every side, so any launcher mask shape is safe |
-| Favicon micro-cut (`32px`) | 18.9 × 17.4 px (**≈59% of tile**) | On a `rx=7` rounded oxblood tile. It runs larger and bolder so it reads at 16px |
-| Title card `1920×1080` | 273 × 254 px (≈14% of width) | Centered x=960, cy≈502, inside CinemaScope 2.39:1 matte guides |
-| Poster `1000×1500` | 494 × 459 px (≈49% of width) | Monumental centerpiece, cy≈690, inside a proscenium frame with registration ticks |
-| Wordmark masters | 349.7 × 105.7 units | **Exactly 24 units clear space on all four sides** inside the `397.7 × 153.7` viewBox (≈ 0.23 × wordmark height). Never crop the viewBox tighter |
-| TV launcher banner | wordmark 680 × 207 of 1280 × 720 (**≈53% width**) | Centered on x (299.8→980.2), baseline y=422, inside a 28px-inset proscenium hairline |
-
-**Minimum sizes.** Use the master `V` at 24px and up. Below 24px, use only the micro-cut
-(`velvet-favicon-32.svg`). The wordmark has no outlined master below 22px tall (the Web Remote
-header size). Don't go smaller.
-
-### 2.6 Wordmark specification
-
-- **Face:** Newsreader Display (`opsz=72` static instance), lowercase only.
-- **Base tracking:** `-0.022em`.
-- **Optical pair kerning** (outlined into the master paths): `v-e −0.048em`, `e-l −0.012em`,
-  `l-v −0.026em`, `e-t −0.016em`.
-- **Color:** Warm Ivory `#F2EFEA` on dark grounds, Mineral Obsidian `#0A0908` on light grounds.
-  The wordmark is always solid and single-color. The banner allows only a subtle top-lit ivory
-  gradient (`#FAF7F2 → #F2EFEA → #DED7CC`) with a soft drop shadow.
-
-How each surface renders the wordmark:
-
-| Surface | Rendering | Size | Tracking / kerning |
-| :--- | :--- | :--- | :--- |
-| Launcher banner, Web Remote header, `velvet-wordmark-*.svg` | **Outlined master paths** (identical path data) | Banner 680 units wide, remote `22px` tall | Baked in |
-| TV top bar and drawer | Live `FONT_SERIF` → display cut (≥34px) | `SIZE_WORDMARK` = `44px` | Engine auto-tracking `-0.022em` for serif ≥40px (`render/text.zig`) plus Newsreader GPOS kerning |
-| TV fallback screen | Live `Newsreader-Display.ttf` | `76px` | `letterSpacing = -0.022` |
-| Brain fallback page | Live CSS `Newsreader` 400 | `2rem` | `letter-spacing: -0.022em` |
-
-Use the outlined masters wherever the wordmark is an image. Use live text only inside the
-engine, Android views or HTML, where the bundled Newsreader font is guaranteed.
-
-### 2.7 Monochrome & micro-cut
-
-- **`velvet-mark-mono-light.svg`**: both folds `#F2EFEA`, for light-on-dark badges and lockups.
-- **`velvet-mark-mono-dark.svg`**: both folds `#0A0908`, for print and light grounds.
-- **`ic_velvet_monochrome.xml`**: both folds `#F2EFEA` at the adaptive transform
-  (`scale 0.645`, `translate 21.75, 23.35`). Android 13+ re-tints it to the user's theme, so the
-  shape has to carry the mark on its own.
-- **Micro-cut favicon**: always on its oxblood tile (`#48101A → #14090B → #0A0908` radial, `rx=7`).
-  Never drop the bare micro-cut onto a light browser tab strip.
-
-### 2.8 Misuse
-
-- ✗ `V` + `velvet` side by side, stacked, or `V` as a watermark behind the wordmark
-- ✗ `Velvet` / `VELVET` as a logotype (the wordmark is lowercase; prose uses **Velvet**)
-- ✗ Swapping the wordmark's `v` for the Parted Curtain
-- ✗ Re-typesetting the wordmark in another serif, or in Newsreader without the pair kerning
-- ✗ Recoloring folds (no champagne-left, no oxblood folds, no gradients outside §2.4)
-- ✗ Outlines, bevels, glows, neon strokes, or rotation
-- ✗ Putting the mark on busy key art without the oxblood/obsidian ground
+- ✗ Swapping the initial `v` of `velvet` for the Notched Swatch
+- ✗ Using `Syne` for movie titles, episode titles, synopses, or dense UI copy
+- ✗ Neon strokes, outer glow halos, gold-on-black private-club gradients, film reels, or play-button triangles as the mark
+- ✗ Mid-tone or bright upholstery fills flooding the 2AM OLED TV browse/playback canvas
 
 ---
 
 ## 3. Color architecture
 
-### 3.1 In-app chrome palette
+### 3.1 Lead dye — Velvet Oxblood (`#5C1420`)
 
-This is the full palette for the TV UI, the phone remote and the recovery screens. There is
-**one accent**. Everything else is warm neutral.
+Velvet Oxblood is the default brand, website, icon, and resting `/remote` upholstery dye. In OKLCH (`L = 0.319, C = 0.103, H = 16.0°`), it matches the chroma density of the rest of the Swatch Book while delivering `12.1:1` AAA contrast against Warm Ivory ink.
 
-| Token | Value | Role | Defined in |
-| :--- | :--- | :--- | :--- |
-| Mineral Obsidian | `#0A0908` | Canvas, OLED ground, scrim base, light-ground ink | `theme.zig` `N_CANVAS`, `colors.xml` `velvet_canvas`, CSS `--canvas` |
-| Smoked Espresso | `#12100E` | Elevated cards, sheets, ink on champagne (`ON_ACCENT`) | `colors.xml` `velvet_surface`, CSS `--surface` / `--on-accent` |
-| Warm Basalt | `#1C1815` | Controls, inputs, keys, progress tracks | `theme.zig` `COLOR_BASALT`, CSS `--control` |
-| Warm Ivory | `#F2EFEA` | Primary ink, focused-button fill, primary `V` fold | `COLOR_INK`, `velvet_ivory`, `--text` |
-| Body Ivory | `#DCD6CC` | Synopsis and body paragraphs | `COLOR_BODY` |
-| Stone | `#BDB6AB` | Secondary text, icons, unfocused drawer items | `COLOR_STONE`, `--muted` |
-| Pewter | `#8E877D` | Tertiary text, hints, micro-caps headings, idle borders | `COLOR_PEWTER`, `--control-border` |
-| Quiet Champagne | `#E9DABB` | The accent: focus ring, lamp bloom, active markers, progress, secondary `V` fold | `COLOR_ACCENT`, `velvet_accent`, `--accent` / `--focus-ring` |
-| Ivory plate | `rgba(242,239,234,0.065)` | Resting tile and plate fill | `COLOR_PLATE` |
-| Divider | `rgba(242,239,234,0.14)` | Hairlines, card borders | `COLOR_DIVIDER`, `--divider` |
-| Glass | `rgba(24,19,16,0.84)` | Smoked-espresso glass panels (see §5.1) | `ui.zig`, trailer pill |
-| Lamp | `rgba(233,218,187,0.18)` | Warm bloom around focus | `ui.zig`, `render/shaders.zig` |
+| Plane | Value | Role |
+| :--- | :--- | :--- |
+| Oxblood Sheen | `#7A1E2E` | Diagonal with-nap highlight, scrub fill, active hairline catch |
+| **Velvet Oxblood** | `#5C1420` | Lead with-nap upholstery dye, primary brand & tactile control fill |
+| Smoked Bordeaux | `#3D0C15` | Against-nap shadow plane, brushed card depth, focused row ground |
+| Deep Deboss | `#24070D` | Debossed `velvet` supergraphics & grounded shadow |
+| Warm Ivory Ink | `#F5EFEA` | Primary ink on dyed surfaces (`12.1:1` on `#5C1420`) |
+| Muted Rose Ivory | `#DEC6CA` | Secondary copy & quiet telemetry on Oxblood |
 
-Android's window theme (`values/styles.xml`) paints window, status bar and navigation bar
-`#0A0908` and sets `colorAccent` to `#E9DABB`. Nothing white ever flashes on boot.
+### 3.2 Film-adaptive Swatch Book (5 curated dyes)
 
-### 3.2 Theatrical Oxblood: brand surfaces only
+Instead of passing arbitrary raw poster colors straight into UI chrome (which can produce muddy yellows or harsh neons), `/remote` and adaptive surfaces quantize a playing film's poster hue onto 5 OKLCH-tuned upholstery dyes. Idle, browsing, and low-saturation art return to **Velvet Oxblood**.
+
+| Dye | With-Nap | Against-Nap | Sheen | Deep / Deboss | Ink / Muted | Line (`--dye-line`) |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Velvet Oxblood** (Lead / Idle) | `#5C1420` | `#3D0C15` | `#7A1E2E` | `#24070D` | `#F5EFEA` / `#DEC6CA` | `#C45C6C` |
+| **Bottle Green** | `#245940` | `#184332` | `#337958` | `#0F2B1F` | `#F2F5F2` / `#B9D4C6` | `#52A87E` |
+| **Warm Ochre** | `#8F5614` | `#673C0D` | `#B36E1E` | `#3E2206` | `#FAF5EC` / `#E5D0B4` | `#CF8A36` |
+| **Terracotta Rust** | `#8A321C` | `#602011` | `#AE4328` | `#381108` | `#FAF2EE` / `#E2C0B6` | `#D4694E` |
+| **Deep Teal** | `#1A5263` | `#113946` | `#266E83` | `#0A232C` | `#EFF5F7` / `#B3D0D9` | `#499EB8` |
+
+### 3.3 2AM OLED Dark-Room Ground
+
+On 10-foot TV surfaces and dark in-app shells, the ground stays deep warm mineral obsidian so the films carry all the color.
 
 | Token | Value | Role |
 | :--- | :--- | :--- |
-| Theatrical Oxblood | `#5C1420` | Restrained plush curtain glow |
-| Deep Oxblood | `#4E121D` | Center radial focal warmth behind the mark |
-| Oxblood Shadow | `#22080D` | Mid-falloff drapery fold depth |
+| Mineral Obsidian | `#0A0908` | Primary OLED ground, scrim base |
+| Smoked Espresso | `#131110` | Elevated cards, sheets, console panels |
+| Warm Basalt | `#1C1917` | Resting controls, keys, scrub tracks |
+| Warm Ivory | `#F2EFEA` | Primary ink on dark |
+| Body Ivory | `#DCD6CC` | Paragraphs and synopses |
+| Stone | `#B8B1A7` | Secondary text, icons |
+| Pewter | `#888178` | Tertiary hints, micro-caps labels |
+| Divider | `rgba(242,239,234,0.12)` | Hairlines and card borders |
 
-**Where oxblood is allowed:** app icon and adaptive background, launcher banner, favicon and PWA
-tiles, title card, poster, and repo/social collateral.
-
-**Where oxblood is forbidden:** anywhere in TV browsing, detail, episodes, search, settings,
-pairing, the playback OSD and subtitles, **and in the Web Remote and brain fallback page**.
-Inside the player the films supply the color.
-
-**Gradient derivatives.** The master art builds its drapes from oxblood-family stops near the
-tokens: `#52131E`, `#4A111B`, `#48101A`, `#5B1421`, `#27090F`, `#1E080C`, and fold highlights
-`#6B1927` / `#6E1928` / `#7A1D2D`, all falling off into obsidian (`#0B0908 … #070605`). These live
-only inside gradients. **Never use a derivative as a flat fill or a UI token.**
-
-**The companion lamp spill.** The phone remote and the brain fallback page have no film art to
-supply warmth, so their canvas carries one faint top radial of **Quiet Champagne**, a projector
-lamp spilling from above:
-`radial-gradient(120% 44% at 50% -10%, rgb(233 218 187 / 0.06), transparent 68%)`. The brain page
-uses `45%` height. At its brightest it lifts the canvas from `#0A0908` to about `#110F0D`. It is
-test-locked: `web_remote_and_fallback_use_v2_branding_and_manual_pairing_ui` in
-`crates/velvet-brain/src/http.rs` asserts the champagne spill and the **absence** of the old
-oxblood glow (`rgb(78 18 29)`). These are in-app chrome, so oxblood doesn't belong here
-(BRAND.md §2).
-
-### 3.3 Functional state colors
-
-These are the only non-palette hues allowed in chrome. Each one has a single job:
+### 3.4 Functional state colors
 
 | Value | Job | Where |
 | :--- | :--- | :--- |
-| `#9AC8A2` sage | "Online / connected" status dot | CSS `--online`, `VelvetFallbackView.ONLINE` |
-| `#E6C184` warm amber | Warning / attention state in Setup & Diagnostics | CSS `--warn` |
-| `#E5A09A` dusty rose | Inline form error text | `.pair-feedback[data-state="error"]` |
+| `#9AC8A2` sage | "Online / connected" status dot | `/remote` room pill, TV fallback |
+| `#E6C184` warm amber | Warning / attention state in Setup & Diagnostics | Setup banner, diagnostics |
+| `#E5A09A` dusty rose | Inline form error text | Pairing & form feedback |
 | `#C9D3D6` cool slate | Third speaker color in captions | `VelvetCaptionTokens.SPEAKER_PALETTE` |
-
-All four are muted on purpose. If you need a new state color, keep it muted and pass 4.5:1 on
-`#12100E` (§3.5). Never use pure red, green or blue.
-
-### 3.4 Adaptive poster-matched palette
-
-The brain extracts an `AdaptivePalette` from every poster (`extract_adaptive_palette` in
-`crates/velvet-artwork/src/lib.rs`) and sends it in `velvet-proto`:
-
-```rust
-pub struct AdaptivePalette {
-    pub focus_rgb:    [u8; 3], // default [233, 218, 187]  Quiet Champagne
-    pub ambient_rgb:  [u8; 3], // default [24, 19, 16]     Smoked Espresso
-    pub on_focus_rgb: [u8; 3], // default [18, 16, 14]     On-Accent
-}
-```
-
-**Extraction rules:**
-
-1. Sample about 12,000 pixels and skip transparent ones. Weight each pixel by *vibrance*
-   (saturation, plus a preference for mid-lightness near 0.52). The heaviest 4-bit color bucket wins.
-2. **Near-greyscale art (saturation < 0.18) gets warm champagne hue 40° at saturation 0.48.** Grey
-   posters stay in the brand.
-3. Clamp saturation to `0.46–0.90` and focus lightness to `0.50–0.72`.
-4. **4.5:1 WCAG floor.** Lighten in 0.008 steps until `focus_rgb` reaches ≥4.5:1 against
-   `#0A0908`. If it still fails, fall back to a desaturated (×0.35) pale tint at lightness 0.88.
-5. `ambient_rgb` is the same hue at saturation `×0.46` (clamped `0.16–0.42`) and lightness `0.095`,
-   which is always a deep, moody tint.
-6. `on_focus_rgb` is whichever of Warm Ivory `#F2EFEA` or `#12100E` has the higher contrast on the
-   focus color.
-
-**How each surface uses it:**
-
-| Surface | Rule |
-| :--- | :--- |
-| TV focus ring | **Always Quiet Champagne.** The poster palette never recolors the 2px ring |
-| TV lamp bloom | Starts champagne at the ring and drifts toward `mix(warm, focus_rgb, 0.5)` over 6→20px outside the art (card shader in `render/shaders.zig`) |
-| TV ambient backdrop | `ambient_rgb` is desaturated (`mix(lum, rgb, 0.45)`), warmed, and **capped at ~8% lift over the obsidian floor** |
-| Web Remote `--media-accent` | Now Playing border, glow, scrub fill, primary play button and optical badge take the poster's `focus_rgb`. `legibleAccent()` in `web-remote/app.js` re-checks 4.5:1 on `#0A0908`, lightening in 12% steps. Legacy iris `[139,124,255]` is rejected and falls back to champagne |
-| Captions, OSD text, wordmark | Never adaptive |
 
 ### 3.5 Contrast guarantees
 
-WCAG 2.x ratios, computed from the tokens:
-
-| Pair | Ratio | | Pair | Ratio |
-| :--- | ---: | --- | :--- | ---: |
-| Ivory `#F2EFEA` / canvas | 17.35 | | Ivory / espresso `#12100E` | 16.55 |
-| Body Ivory `#DCD6CC` / canvas | 13.77 | | Stone / espresso | 9.44 |
-| Stone `#BDB6AB` / canvas | 9.89 | | Pewter / espresso | 5.34 |
-| Pewter `#8E877D` / canvas | 5.60 | | Champagne / espresso | 13.75 |
-| Champagne `#E9DABB` / canvas | 14.41 | | `#12100E` on champagne | 13.75 |
-| Caption ink `#ECE6DC` / canvas | 16.03 | | Ivory / basalt `#1C1815` | 15.38 |
-| Ivory / Oxblood `#5C1420` | 11.62 | | Champagne / Oxblood | 9.65 |
-
-**Rules:**
-
-- Text reaches **≥4.5:1** against the surface it sits on. Pewter is the lightest-weight ink allowed
-  on `#0A0908` and `#12100E`. Don't put Pewter text on Basalt (`4.96:1`, which passes, but only just).
-- Adaptive accents are generated at ≥4.5:1 by construction (§3.4). Don't hand-pick poster colors.
-- Text over moving video always gets a scrim or a plate (§5.3). Never rely on the art behind it.
+All text must meet **≥4.5:1** WCAG contrast against its ground (`#F5EFEA` on `#5C1420` is `12.1:1`; all 5 Swatch Book dyes exceed `5.4:1` against Warm Ivory ink). Text over moving video always gets a scrim or plate (§5.3).
 
 ---
 
 ## 4. Typography
 
-### 4.1 Families
+### 4.1 Unified OFL families
 
-| Role | Family | Files |
-| :--- | :--- | :--- |
-| **Editorial display**: wordmark, section titles, hero fallbacks, drawer, modal titles, pair codes, Now Playing titles | **Newsreader** | Engine: `client-tv/engine/assets/Newsreader-Display.ttf` (static `opsz=72`), `Newsreader-Regular.ttf` (text cut). Android: `app/src/main/assets/fonts/Newsreader-Display.ttf`. Web: `web-remote/fonts/newsreader-regular.woff2` |
-| **Functional UI (TV, Android)**: metadata, buttons, hints, micro-caps, captions, controls | **Noto Sans** | Engine: `NotoSans-Regular.ttf`, `NotoSans-Bold.ttf`. Android captions: `NotoSans-Medium`, `-MediumItalic`, `-Bold`, `-BoldItalic`, `-Regular` |
-| **Companion body (Web Remote)**: labels, buttons, status, sheets | **Inter** (BRAND.md §3), Noto Sans as glyph fallback | Web: `web-remote/fonts/inter-variable.woff2` (Inter 4.1 variable, subsetted `wght 400–700` / `opsz 14` Latin + UI glyphs, preloaded; OFL in `Inter-OFL.txt`). Fallback: `noto-sans-regular/medium/bold.woff2` |
-| Diagnostics only | System monospace | Brain URLs and `adb` lines in fallback/diagnostic panels, plus the remote's badges, timecodes and pair input |
+Every face is SIL OFL-licensed and bundled locally (zero remote font requests at runtime):
 
-**Optical sizing in the engine** (`render/text.zig`): serif at ≤30px uses the 16pt text cut, and
-serif at ≥34px switches automatically to the high-contrast `opsz=72` display cut. Serif at ≥40px
-gets automatic `-0.022em` tracking. The baked atlas covers ASCII, Latin-1, Latin Extended-A and
-typographic punctuation, so curly quotes, `…`, `–`, `·` and accented titles render correctly.
+| Role | Family | Files | Strict Rule |
+| :--- | :--- | :--- | :--- |
+| **Brand Display ONLY** | **Syne 800** | `web-remote/fonts/syne-variable.woff2`, `site/public/assets/fonts/syne-variable.woff2` | Lowercase `velvet` wordmark, debossed hero supergraphics, short display headlines, TV banner. **Never** used on movie/show titles or dense UI. |
+| **All App UI & Film Titles** | **Plus Jakarta Sans** (`400–700`) | `web-remote/fonts/plus-jakarta-sans-variable.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | Every movie/episode title, section heading, button, sheet, and body paragraph across web, `/remote`, and TV. |
+| **Hardware Telemetry & CLI** | **JetBrains Mono** (`400–500`) | `web-remote/fonts/jetbrains-mono-variable.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | Codec lines, timestamps (`Ends at 9:42 PM`), bitrate specs, and copyable install commands. |
+| **CJK Anime Fallback** | **Noto Sans JP** (`400–700`) | System / bundled CJK fallback | Native AniList & SeaDex anime titles (`葬送のフリーレン`). |
+
+**TV font atlas** (`render/text.zig` / `bake_atlas.zig`): five baked static OFL cuts — Plus Jakarta Sans
+Regular, SemiBold, Bold, JetBrains Mono Medium, and Syne ExtraBold (`FONT_BRAND`, restricted to the
+lowercase `velvet` lockup). Titles at ≥40px get automatic `-0.025em` tracking. The baked atlas covers
+ASCII, Latin-1, Latin Extended-A and typographic punctuation, so curly quotes, `…`, `–`, `·` and
+accented titles render correctly.
 
 ### 4.2 10-foot TV type scale
 
-Pixels at the `1920×1080` virtual canvas (`client-tv/engine/src/ui/theme.zig`):
+Pixels at the `1920×1080` virtual canvas (`client-tv/engine/src/ui/theme.zig`, Velvet v3 Nap × Oxblood):
 
 | Token | px | Face | Use |
 | :--- | ---: | :--- | :--- |
-| `SIZE_HERO_SERIF` | 72 | Newsreader Display | Hero title fallback, pair code (`+0.04em`) |
-| `SIZE_WORDMARK` | 44 | Newsreader Display | `velvet` wordmark, series section title. OSD title uses `44 + 4 = 48` |
-| `SIZE_DRAWER_MAJOR` | 44 | Newsreader Display | Drawer: Movies · TV Shows · Anime |
-| `SIZE_SEASON` | 40 | Newsreader Display | Season names, modal titles ("Phone Pairing") |
-| `SIZE_EPISODE_TITLE_FOCUS` | 40 | Newsreader Display | Focused episode row |
-| `SIZE_EPISODE_TITLE` | 34 | Newsreader Display | Episode rows |
-| `SIZE_STRIP` | 34 | Newsreader | Genre / List word strip |
-| `SIZE_DRAWER_MINOR` | 30 | Newsreader text cut | Drawer: Search · Settings |
-| `SIZE_NAV` / `SIZE_TAB` / `SIZE_CLOCK` | 26 | Noto Sans | Top-bar section label, tab bar, clock |
-| `SIZE_METADATA` | 25 | Noto Sans | The one metadata line (Year · Cert · Runtime · Ends at) |
-| `SIZE_BUTTON` | 24 | Noto Sans (Bold when focused or primary) | Action buttons |
-| `SIZE_SYNOPSIS` | 23 | Noto Sans Regular, Body Ivory | Two-line hero synopsis |
-| `SIZE_BODY` / `SIZE_HINT` | 22 | Noto Sans | Overviews, couch hints |
-| `SIZE_MICRO_CAPS` / `SIZE_OPTICAL` | **20** | Noto Sans Bold | Micro-caps labels, optical/source spec lines |
+| `SIZE_HERO_SERIF` | 64 | Plus Jakarta Sans SemiBold (600) | Hero title fallback (`-0.025em`); pair code uses `FONT_MONO` 64 (`+0.06em`) |
+| `SIZE_OSD_TITLE` | 44 | Plus Jakarta Sans SemiBold (600) | Playback OSD title |
+| `SIZE_DRAWER_MAJOR` | 40 | Plus Jakarta Sans SemiBold (600) | Drawer: Movies · TV Shows · Anime |
+| `SIZE_SEASON` | 36 | Plus Jakarta Sans SemiBold (600) | Season names, modal titles ("Phone Pairing") |
+| `SIZE_EPISODE_TITLE_FOCUS` | 36 | Plus Jakarta Sans SemiBold (600) | Focused episode row |
+| `SIZE_WORDMARK` | 32 | **Syne ExtraBold (800)** (`FONT_BRAND`) | `velvet` lockup beside the 32×32 (28px visible) Oxblood Notched Swatch (sole `FONT_BRAND` call site) |
+| `SIZE_EPISODE_TITLE` | 30 | Plus Jakarta Sans SemiBold (600) | Episode rows |
+| `SIZE_STRIP` | 30 | Plus Jakarta Sans SemiBold (600) | Genre / List word strip |
+| `SIZE_DRAWER_MINOR` | 26 | Plus Jakarta Sans Regular (400) | Drawer: Search · Settings |
+| `SIZE_NAV` / `SIZE_TAB` | 26 | Plus Jakarta Sans Regular / Bold | Top-bar section label, tab bar |
+| `SIZE_CLOCK` | 24 | **JetBrains Mono Medium (500)** | Living-room clock, OSD timecodes (tabular figures, zero jitter) |
+| `SIZE_METADATA` | 25 | Plus Jakarta Sans Regular (400) | The one metadata line (Year · Cert · Runtime · `Ends at` in Mono 22) |
+| `SIZE_BUTTON` | 24 | Plus Jakarta Sans (Bold when focused or primary) | Action buttons |
+| `SIZE_SYNOPSIS` | 23 | Plus Jakarta Sans Regular (400), Body Ivory | Two-line hero synopsis |
+| `SIZE_BODY` / `SIZE_HINT` | 22 | Plus Jakarta Sans Regular (400) | Overviews, couch hints |
+| `SIZE_MICRO_CAPS` / `SIZE_OPTICAL` | **20** | Plus Jakarta Sans Bold (700) | Micro-caps labels, optical/source spec lines |
 
 **The 20px floor.** Nothing on the TV renders smaller than 20px. Micro-caps are the smallest
 type, and they make up for it with weight and tracking:
@@ -389,10 +228,10 @@ type, and they make up for it with weight and tracking:
 text(s, theme.tracked(theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, 0.12), theme.SIZE_MICRO_CAPS, color, 24);
 ```
 
-Micro-caps are UPPERCASE, Noto Sans Bold 20px, `+0.12em`, line height 24, and colored Pewter (or
-Champagne for the one label that names the panel's purpose, e.g. `COMPANION REMOTE`,
-`PAIR CODE`). Separate groups with a spaced middle dot: `SEASON 2  ·  10 EPISODES`. The engine
-uses two spaces on each side.
+Micro-caps are UPPERCASE, Plus Jakarta Sans Bold 20px, `+0.12em`, line height 24, and colored
+Pewter (or active `dye.muted` for the one label that names the panel's purpose, e.g.
+`COMPANION REMOTE`, `PAIR CODE`, `PROJECTION GLASS`). Separate groups with a spaced middle dot:
+`SEASON 2  ·  10 EPISODES`. The engine uses two spaces on each side.
 
 ### 4.3 Projection Glass subtitle type
 
@@ -411,22 +250,22 @@ From `CaptionConfig.kt` and `VelvetSubtitleView.kt`, in px at 1080p:
   - Dialogue `#ECE6DC`: a slightly lowered ivory that stays comfortable on HDR highlights.
   - Italics `#DCD6CC`.
   - SFX lines `#BDB6AB` at `42/46` scale.
-  - Speaker labels `#E9DABB` at `38/46` scale.
-  - Multi-speaker colors map onto `#ECE6DC` / `#E9DABB` / `#C9D3D6`.
+  - Speaker labels `#E5D0B4` (warm sand / Swatch Book `ochre.muted`) at `38/46` scale.
+  - Multi-speaker colors map onto `#F6F6F4` / `#E5D0B4` / `#C9D3D6`.
   - Leading speaker dashes are normalized to an en dash: `– `.
 
 ### 4.4 Web Remote type
 
-From `web-remote/styles.css`:
+From `web-remote/styles.css` (Velvet v3 Nap × Oxblood):
 
 | Element | Spec |
 | :--- | :--- |
-| Body | `15px/1.4` Inter (bundled variable font, preloaded). Noto Sans covers any glyph Inter lacks |
-| Display headings | Newsreader (`newsreader-regular.woff2`, loaded at weight `500`). Titles use `500` at 16–22px (`.now-title` 17px, `.sheet-head h2` 22px) |
-| Pair code | Newsreader 500 `36px`, `+0.08em` |
-| OK key label | Inter 600 `15px`, `+0.14em` |
-| Panel labels | Inter 600 `13px`, Champagne |
-| Badges, timecode, pair input | Monospace (`11–18px`). The pair input uses `+0.14em` |
+| Brand wordmark | Inline outlined Notched Swatch + `Syne 800` lowercase `velvet` lockup SVG (`22px` tall) |
+| Body & headings | `Plus Jakarta Sans` (`400–700`, variable WOFF2 preloaded). `Noto Sans` stays as glyph fallback. Movie/episode titles and sheet headings use `Plus Jakarta Sans 600` — never `Syne` |
+| Pair code | `Plus Jakarta Sans 600` `36px`, `+0.08em`, tabular numerals |
+| OK key label | `Plus Jakarta Sans 600` `14.5px`, `+0.14em` |
+| Panel labels | `Plus Jakarta Sans 600` `13px`, active dye muted ink (`--accent-text`) |
+| Badges, timecode, pair input, sleep pills | `JetBrains Mono` (`400–600`, preloaded, `11–18px`). The pair input uses `+0.14em` |
 | Search input | `17px` (≥16px, so iOS doesn't zoom on focus) |
 
 ---
@@ -440,7 +279,7 @@ From `web-remote/styles.css`:
 | **Obsidian canvas** | `#0A0908`, opaque | Every screen ground |
 | **Smoked-espresso glass** | Cached GPU backdrop blur behind the panel, tinted `rgba(14,12,10,0.84)`, crisp 1px right hairline, 56px cast shadow onto content | TV slide drawer (`450px`) |
 | **Modal plate** | Screen dim `rgba(10,9,8,0.84)`, plate `rgba(24,19,16,0.96)` | Pairing modal, source picker |
-| **Settings canvas** | Pure Mineral Obsidian `#0A0908` + whisper-quiet overhead champagne throw (`0.042`), `1px` drafting hairlines (`rgba(242,239,234,0.08)`), unboxed resting rows & open inspector | Settings (`BackdropMode.monolith`) |
+| **Settings canvas** | Pure Mineral Obsidian `#0A0908` + whisper-quiet overhead Oxblood sheen throw (`0.042`), `1px` drafting hairlines (`rgba(242,239,234,0.08)`), unboxed resting rows & open inspector | Settings (`BackdropMode.monolith`) |
 | **Projection Glass** (captions) | *Painted* glass. Nothing above a hardware `SurfaceView` can sample video pixels, so captions fake depth with a top-lit espresso gradient (`α 0.50 → 0.58 → 0.66`), a 1px top-lit ivory hairline (`α 0.18 → 0.04`), an outside-only `28px` shadow (`#000` at 30%, y+10), radius `16`, padding `13 / 30 / 15` | `VelvetSubtitleView.kt` |
 | **Ivory plate** | `rgba(242,239,234,0.065–0.08)` with an ivory rim at 16–40% | Resting buttons, chips |
 | **Cards** | Radius `10`, quiet ivory hairline rim at 10% that fades as focus arrives | Poster (`256×384`) and landscape (`552×310`) tiles |
@@ -467,7 +306,7 @@ Every scrim is Mineral Obsidian at varying alpha. There are no black or tinted s
 | Playback OSD, top | `0–280px` | `0.90 → 0` |
 | Playback OSD, bottom | `740–1080px` | `0 → 0.94` |
 | Grid and episode-list bottom fade | to solid canvas | `0 → 1.0` |
-| Textless poster title (`poster_has_title == false`) | bottom of the card, shader-rounded with it | eases in from 34% height, peaks `0.82`; Newsreader Warm Ivory title, ≤2 lines, never under 20px |
+| Textless poster title (`poster_has_title == false`) | bottom of the card, shader-rounded with it | eases in from 34% height, peaks `0.82`; Plus Jakarta Sans SemiBold Warm Ivory title, ≤2 lines, never under 20px |
 | Caption scrim, Glass | from `y=700` | peaks at `0x47` (≈28%) |
 | Caption scrim, Cinema | from `y=660` | peaks at `0x6B` (≈42%) |
 | TV fallback OSD | `640–1080px` | `0 → 0.92` |
@@ -483,24 +322,33 @@ the film has been paused for 25 s, or the credits are rolling behind Up Next.
 Focus is the brand's main interaction moment. Every focused element is unambiguous from 10 feet,
 and it is never neon.
 
-- **The lamp** (`ui.zig` `lamp()`): soft top-lit ivory fill, a **crisp 2px Quiet Champagne ring**
-  and a warm champagne radial bloom (strength `0.16`). Used for drawer rows, settings rows, the
-  source picker and episode rows.
-- **Artwork halo** (card shader): a 2px champagne ring sitting **4px outside** the art, then a lamp
-  bloom that drifts toward the title's own palette (§3.4). The bloom breathes.
+- **The lamp** (`ui.zig` `lamp()`): dyed Against-Nap row fill (`mix(against, with, 0.35)` top →
+  `against` bottom at α0.92), a **crisp 2px Warm Ivory (`#F2EFEA`) inset ring**, and a dyed sheen
+  radial bloom (strength `0.16`). Primary text uses `dye.ink`; secondary text uses `dye.muted`.
+  Used for drawer rows, settings rows, the source picker, episode rows, and the Projectionist Rail.
+- **Artwork halo** (card shader): a **3px Obsidian keyline** + **3px Warm Ivory (`#F2EFEA`) ring**
+  sitting outside the art, then a film-dyed `focus_dye.sheen` bloom (`α0.30`). Artwork overlays
+  (rings, card progress pills, Connection Wall origin dot) stay Warm Ivory or Obsidian — never dyed.
 - **Scale:** posters spring to **`1.06×`** and landscape cards to **`1.035×`**
   (`FOCUS_SCALE_TARGET` / `FOCUS_SCALE_LANDSCAPE`).
 - **Recession:** unfocused posters rest at **80% luminance** (`UNFOCUSED_DIM`), and art outside the
   grid rests at 86%. It reads like a screening-room gallery wall, where the lit work is the one
   you're looking at.
-- **Buttons, where fill follows focus:** the focused button is solid warm ivory with obsidian ink
-  and a lamp glow (`0.18`, radius `12`, height `64`). The rest sit in smoked plate with a
-  hairline rim. The primary action gets a brighter rim (40%), never a different fill. OK's
-  target is never ambiguous.
-- **Active vs focused:** the active drawer section shows an 8px champagne dot, and the focused row
-  gets the lamp.
-- **Web Remote:** `:focus-visible` gets a `2px` champagne outline at `2px` offset. D-pad wedges
-  tint `rgb(233 218 187 / 0.24)` while pressed and `0.34` on keyboard focus.
+- **Buttons, where fill follows focus:** the focused button wears dyed **With-Nap** fill (`with`
+  top → `mix(with, against, 0.35)` bottom), a **2px Warm Ivory inset ring**, and `dye.ink` Bold
+  (radius `12`, height `64`). The resting primary CTA (`Play` / `Resume`) uses Against-Nap fill
+  with a 1px `sheen` rim (α0.55) and `dye.ink` Bold; secondary buttons rest in smoked plate with
+  a hairline rim. OK's target is never ambiguous.
+- **5-Dye Swatch Book scope on TV:** Browse, Search, Settings, Drawer, Pairing, and Connection
+  Wall stay anchored in **Velvet Oxblood** (`ui_dye`); title-scoped screens (Detail, Series,
+  Source Picker, Resume prompt, Playback OSD/Rail/UpNext/Episode Tray/House Lights/Post-Episode
+  Slate) adopt the active title's OKLCH-quantized dye (Velvet Oxblood, Bottle Green, Warm Ochre,
+  Terracotta Rust, Deep Teal).
+- **Active vs focused:** active drawer/settings/rail items show an 8px `dye.line` dot; focused
+  rows get the lamp; focused tab underlines use Warm Ivory while active unfocused underlines use
+  `dye.line`.
+- **Web Remote:** `:focus-visible` gets a `2px` Warm Ivory (`#F2EFEA`) outline at `2px` offset. D-pad wedges
+  tint `color-mix(in srgb, var(--dye-sheen) 38%, transparent)` while pressed and `rgb(242 239 234 / 0.42)` on keyboard focus.
 
 ### 5.5 Motion language
 
@@ -569,24 +417,24 @@ parallax: it moves one text block on a paused screen, never layers against each 
   `HBO`, `FX`, `AMC`, `BBC`.
 - **Detail Connection Strip** at `x=750, y=880`, `1080px` wide, up to four slots in fixed order
   (director or creator, composer, studio, collection), split evenly with a 48px gap. Role in
-  Pewter micro-caps (`DIRECTED BY`, `MUSIC BY`, `STUDIO`, `PART OF`), name in Newsreader 30
-  (fitted down to 24), Stone at rest and Ivory with a 2px champagne underline when focused.
+  Pewter micro-caps (`DIRECTED BY`, `MUSIC BY`, `STUDIO`, `PART OF`), name in Plus Jakarta Sans SemiBold 30
+  (fitted down to 24), Stone at rest and Ivory with a 2px active `dye.line` underline when focused.
   Down from the bottom action row (or Right from the right column) enters slot 0; Up returns to
   the remembered action; Right from a lone button on an odd last row enters it too. Hint:
   `OK  See all films` (`See all titles` for series).
 - **Connection Wall** is full screen on the Monolith canvas, with `velvet │ ← Connections` in the
-  top bar. The trailer `video_hole` is torn down first. Role line at `y=150` in Champagne
-  micro-caps (`DIRECTOR`, `COMPOSER`), name at `y=180` in Newsreader 72 (fitted down to 44), and
+  top bar. The trailer `video_hole` is torn down first. Role line at `y=150` in Oxblood `dye.muted`
+  micro-caps (`DIRECTOR`, `COMPOSER`), name at `y=180` in Plus Jakarta Sans SemiBold 72 (fitted down to 44), and
   sibling connections right-aligned in 30px Stone. The line at `y=272` (`272..306`) reads
   `11 films · 4 watched` at rest and the focused film (`Arrival · 2016 · 1h 56m · Watched March
   2024`) on the grid, at most four segments with later ones dropped. The 6-column grid starts at
   `y=344` (`256×384`, pitch 424) with peekFade: its clip opens at `y=316`, clear of that line,
   leaving ~20px above the 1.06× focused poster's ring and bloom. The film you came from carries
-  an 8px Champagne dot inside a 2px Mineral Obsidian ring, so it holds on bright key art. The
+  an 8px Warm Ivory dot inside a 2px Mineral Obsidian ring, so it holds on bright key art. The
   Back hint names the trail (`Back  Dune: Part Two`, `Back  Denis Villeneuve`) and restores exact
   focus; Home collapses the trail.
 - **Search Entity Hops** sit under the search field: role in micro-caps over the name in
-  Newsreader 28, with a person's count after a middle dot (`Denis Villeneuve · 6 titles`). A
+  Plus Jakarta Sans SemiBold 28, with a person's count after a middle dot (`Denis Villeneuve · 6 titles`). A
   focused hop's hints read `Back  Keyboard`, `OK  See all titles`, `Right  Results`.
 - **Tonight's Screening Plan** keeps the six tabs. Time lenses lead the Lists strip:
   `Ends Before 11 PM` (follows the `Lights out` setting, default 11:00 PM, 10-minute margin,
@@ -598,12 +446,12 @@ parallax: it moves one text block on a paused screen, never layers against each 
 
 **Do**
 - Keep **one** metadata line (`Year · Cert · Runtime · Ends at`) and **two** synopsis lines on Browse.
-- Use real Clearlogos. Fall back to Newsreader set in ivory, never to a generic sans.
+- Use real Clearlogos. Fall back to Plus Jakarta Sans SemiBold set in Warm Ivory (`-0.025em`), never to Syne.
 - Show a Stone star and one decimal place in the right metadata column of each rated anime
   spine entry when at least two entries have AniList scores. Keep TV scores free of provider names, badges, and
   color coding. Phone Remote Title Detail can add one Stone provenance word, as in
   `★ 8.6 · AniList`.
-- Show progress as slim champagne bars (4px) or radial rings. Show watched as a quiet check.
+- Show progress as slim bars (`4px`, Warm Ivory on cards, active `dye.line` on detail/OSD) or radial rings. Show watched as a quiet check.
 - State hardware truth plainly in source rows: optical badge, cached state, remux, size.
 - Put remote hints at the bottom in 22px Stone, with the key name (`OK`, `Back`) in Bold ivory:
   on Browse the left hint names where Back steps out to (`Back  A24` / `Back  HBO` /
@@ -613,7 +461,7 @@ parallax: it moves one text block on a paused screen, never layers against each 
   does an empty shelf (`Nothing here yet` · `Try another studio.`).
 
 **Don't**
-- No oxblood, neon, saturated badges or pill clusters.
+- No neon, saturated badges, pill clusters, or retired Quiet Champagne (`#E9DABB`) accents.
 - No hover states or cursor assumptions. Everything is D-pad.
 - No text smaller than 20px. Don't put text over art without a scrim.
 - Don't cover the center of the picture during playback.
@@ -645,41 +493,32 @@ scale, not brackets in other colors.
 
 ### 6.3 Launcher, adaptive & monochrome icons (`client-tv/android/.../res`)
 
-- **Banner** (`velvet_banner.xml`, `320×180dp`): the **wordmark only**, on an obsidian/oxblood
-  radial (`#52131E → #27090F → #0F0B0A → #090807`). Pleated curtain shadows at the edges, a soft
-  champagne projector throw from the top center, top/bottom vignette, and an inner proscenium
-  hairline (`28px` inset, `rx 8`, `#E9DABB` at 12%, `1.5px`). **Never add the `V`.**
-- **Adaptive background** (`ic_velvet_background.xml`): radial `#4E121D → #22080D → #0B0908 →
-  #080706`, drapery folds, champagne lamp cone. No mark lives in the background layer.
-- **Adaptive foreground** (`ic_velvet_foreground.xml`): the `V` only, at `scale 0.645`, inside the
-  66dp safe zone, with its drop shadow and aperture hair-beam. Don't scale it up. Launchers crop
-  up to the safe zone.
-- **Monochrome** (`ic_velvet_monochrome.xml`, API 33+): flat ivory folds, no gradient or shadow.
+- **Banner** (`velvet_banner.xml`, `320×180dp`): Mineral Obsidian `#0A0908` ground with a deep
+  Oxblood radial glow (`#5C1420 → #3D0C15 → #0A0908`), centered Velvet v3 horizontal lockup
+  (Oxblood Notched Swatch + Syne 800 lowercase `velvet` in `#F5EFEA`), and a quiet inset hairline
+  border.
+- **Adaptive background** (`ic_velvet_background.xml`): obsidian-to-espresso radial gradient
+  (`#181112 → #0A0908`) with a subtle Oxblood vignette. No mark lives in the background layer.
+- **Adaptive foreground** (`ic_velvet_foreground.xml`): the two-tone Oxblood Notched Swatch
+  (`#3D0C15` against-nap base, `#7A1E2E` diagonal with-nap sheen) inside the 66dp safe zone.
+  Launchers crop up to the safe zone.
+- **Monochrome** (`ic_velvet_monochrome.xml`, API 33+): single-tone flat `#FFF5EFEA` Notched
+  Swatch silhouette — no diagonal split, gradient, or shadow.
 - `android:icon` and `android:roundIcon` both point at `@mipmap/ic_launcher`. The app label is
   **Velvet**.
 
 ### 6.4 Mobile Web Remote PWA (`web-remote/`)
 
-- **Identity:** wordmark header (`22px` outlined SVG, `aria-label="Velvet"`), micro-cut favicon,
-  Parted Curtain PWA icons. Manifest `name` is "Velvet Remote", `short_name` is "Velvet", and
-  `theme_color` / `background_color` are `#0A0908`, so splash and status bar match the canvas.
-- **Layout:** single column, `max-width 460px`, 16px gutters plus safe-area insets. The D-pad is
-  `min(68vw, 29dvh, 288px)` (smaller on short phones and with the setup banner, so Back/Home/Trailer stay above the mode bar). Every touch target is **≥44px**.
-- **Color:** chrome palette plus the champagne lamp spill (§3.2). No oxblood. The live media accent
-  comes from the playing poster (§3.4) and resets to champagne when idle.
-- **Icons:** 24-unit line icons, `22px`, `stroke-width 1.9`, round caps and joins. Only play,
-  pause and stop are solid.
-- **Connections:** Title Detail chips mirror the TV strip: role in Pewter micro-caps
-  (`10.5px`, Bold, `+0.12em`) over the name in Newsreader 17 Stone, Ivory when pressed. The
-  Connection Sheet sits on the canvas with a Champagne micro-caps role and a Newsreader 30 name;
-  the origin film keeps an 8px Champagne dot.
-- **Tonight:** a leading `Tonight` chip with lights-out picks. Each poster on a Tonight shelf gets
-  exactly one 12px muted reason line (`Ends at 10:43 PM`), never two.
+- **Identity:** inline Notched Swatch + `Syne 800` `velvet` lockup header (`22px` outlined SVG, `aria-label="Velvet"`), Notched Swatch favicon and PWA icons. Manifest `name` is "Velvet Remote", `short_name` is "Velvet", and `theme_color` / `background_color` are `#0A0908`, so splash and status bar match the canvas.
+- **Layout:** single column, `max-width 460px`, 16px gutters plus safe-area insets. A flex `.nav-deck` (`132–248px`, `container-type: size`) switches between the classic circular **D-Pad** and the dyed upholstery **Velvet Pad**, keeping the 4-key thumb row (`Back · Home · Trailer · Search`) clear of the bottom bar at `390×844` and `375×667`. Every touch target is **≥44px**.
+- **Color (5-Dye Film-Adaptive Swatch Book):** Obsidian `#0A0908` canvas, Espresso `#131110` surfaces, Basalt `#1C1917` controls, and Warm Ivory `#F2EFEA` focus rings (Quiet Champagne is retired). Idle/neutral states default to **Velvet Oxblood** (`#5C1420`); active films quantize `AdaptivePalette.focus_rgb` via OKLCH hue into Oxblood, Bottle Green, Warm Ochre, Terracotta Rust, or Deep Teal.
+- **Dynamic Watch Here tab:** the bottom mode bar runs 2 tabs (`Remote · Browse`) while idle and expands a center `Watch Here` tab when a stream is catchable or playing on this phone. Tapping `Watch Here` while the TV plays opens a staged confirmation pane with an explicit **`Watch here`** commit button so brushing the tab bar never pauses the living room.
+- **Bedside controls:** active Watch Here surfaces an inline `Late-night audio` switch and 5-step Sleep timer pills (`Off · 15m · 30m · 45m · End`) beneath the player while stepping the active dye down to a low-glare hairline.
+- **Icons:** 24-unit line icons, `22px`, `stroke-width 1.9`, round caps and joins. Only play, pause and stop are solid.
+- **Connections & Tonight:** Browse keeps its 3-column poster grid, retyped in `Plus Jakarta Sans` + `JetBrains Mono`. Tonight shelves keep one muted reason line (`Ends at 10:43 PM`), never two.
 
-**Do:** keep the D-pad in the thumb zone. Mirror TV state honestly ("Connecting…", "No TV
-connected"). Keep diagnostics behind "Brain details".
-**Don't:** put the `V` in the header, add marketing copy, or use any accent other than champagne
-or the poster accent.
+**Do:** keep the pad deck in the thumb zone, mirror TV state honestly ("Connecting…", "No TV connected"), and keep diagnostics behind "Brain details".
+**Don't:** put text on Warm Ochre sheen (`#B36E1E`), reintroduce retired Quiet Champagne or iris hexes, or add marketing copy.
 
 ### 6.5 Fallback & recovery states
 
@@ -687,13 +526,14 @@ Velvet degrades with dignity. A broken state still looks like Velvet and always 
 what to do next.
 
 - **TV fallback** (`VelvetFallbackView.kt`): shown when `libvelvet_engine.so` is missing or fails.
-  Obsidian canvas with a champagne radial halo (`α 0.18 → 0.055 → 0`), the **`velvet` wordmark**
-  (76px), and two espresso cards (radius `28`): **Brain** (status dots in sage or pewter,
-  "Press OK to reconnect") and **Pair your phone** (92px Newsreader code grouped `XXX XXX`). During
-  playback it collapses to a scrimmed OSD or a small glass "Trailer" pill.
-- **Brain "remote unavailable" page** (`remote_fallback()` in `http.rs`): espresso card with a
-  champagne eyebrow micro-caps (`Companion Remote`), the `velvet` wordmark in Newsreader, and the
-  message in Stone. Test-locked colors.
+  Obsidian canvas with an Oxblood sheen radial halo (`#7A1E2E → #5E1220 → 0`), the **`velvet_lockup`**
+  VectorDrawable (Notched Swatch + Syne 800 `velvet`), and two Espresso `#131110` cards (radius `28`):
+  **Brain** (Oxblood muted heading, status dots in sage or pewter, "Press OK to reconnect") and
+  **Pair your phone** (80px JetBrains Mono code grouped `XXX XXX`). During playback it collapses to
+  a scrimmed OSD with an Oxblood `#C45C6C` scrub fill and Mono timecodes, or a small Espresso "Trailer" pill.
+- **Brain "remote unavailable" page** (`remote_fallback()` in `http.rs`): espresso card with an
+  Oxblood muted eyebrow micro-caps (`Companion Remote`), the inline outlined Notched Swatch +
+  `Syne 800` `velvet` lockup SVG, and the message in Stone. Test-locked colors.
 - **In-engine empty and error states:** a serif headline plus one plain sentence that names the fix
   ("Couldn’t reach your Velvet Brain", "Check brain connection and refresh").
 
@@ -738,8 +578,11 @@ remote, so every word has to be readable at 10 feet and actionable with five but
    - "Gathering titles…" · "Finding the best sources for your setup…" · "Fresh picks arrive from your Velvet Brain in a moment."
 3. **Hardware truth, in plain words.** Be specific when it helps the viewer choose:
    "Optical native", "Optical downmix", "Heavy for optical", "HDMI passthrough", "Ends at 9:42 PM".
-4. **No jargon in viewer-facing UI.** "Debrid", "WebSocket", "JNI", status codes and URLs belong
-   only in diagnostic panels ("Brain details", fallback engine line, debug builds).
+4. **No jargon in viewer-facing UI or public marketing copy.** "Transcode", "byte-probe", "demux",
+   "remux", "Cues", "Rust", "Zig/GLES", "Wasm32", "Debrid", "WebSocket", "JNI", status codes, and
+   URLs belong only in diagnostic panels, README architecture notes, or a quiet builder footnote —
+   never in headlines or consumer feature pitches. Sell what people actually feel: *fast, quiet,
+   smart, starts immediately, sound works on the first try, take the movie to bed.*
 5. **Personal, self-hosted.** It's *your* brain: "Couldn’t reach your Velvet Brain", "Open
    Velvet on a TV and it appears here."
 6. **No hype inside the product.** Positioning lines (PRIVATE LIVING ROOM CINEMA) live on brand
@@ -799,7 +642,7 @@ remote, so every word has to be readable at 10 feet and actionable with five but
 **When you change brand-bearing code, run:**
 
 ```bash
-cargo test -p velvet-brain web_remote_and_fallback_use_v2_branding   # locked web/fallback tokens
+cargo test -p velvet-brain web_remote_brand_and_font_assets_hold_velvet_v3_locks  # locked web/fallback tokens
 cargo test -p velvet-artwork                                         # adaptive palette + 4.5:1 floor
 (cd client-tv/engine && zig build test)                              # springs, reduced motion, text atlas
 (cd client-tv/android && ./gradlew testDebugUnitTest)                # caption normalizer & config
@@ -827,3 +670,4 @@ canonical.
 | 3 | CSS listed `"Inter"` first but bundled only Noto Sans | **Fixed.** Inter 4.1 variable is bundled and preloaded (§4.4), per BRAND.md §3 |
 | 4 | `icon-maskable-512.png` was a flat composite with no SVG master | **Fixed.** Re-rendered from `velvet-icon-1024.svg`, which already sits inside the maskable safe circle (§2) |
 | 5 | README technology badges used ecosystem colors (`#E89B4F`, `#6C5CE7`, `#F7A41D`). `#6C5CE7` echoed the retired iris | **Fixed.** Re-tinted to brand tokens, as recommended by the Parted Curtain identity author (§6.6) |
+| 6 | **v3 Nap × Oxblood rollout** | **Complete across all 4 stages.** Stage 1 (brand masters in `assets/brand/`, OFL fonts `Syne` / `Plus Jakarta Sans` / `JetBrains Mono`, icons, OG card, and docs), Stage 2 (`web-remote/` 5-dye Swatch Book, Velvet Pad, dynamic Watch Here tab + staged commit, inline bedside controls, and `http.rs` fallback/locks), Stage 3 (`site/` `getvelvet.tv` Nap × Oxblood consumer landing page, live 5-dye Swatch Book + real Stage 2 phone captures, and Oxblood `/cla` masthead), and Stage 4 (`client-tv/` Zig/GLES engine, Android TV launcher/fallback/captions, and LG webOS Wasm/DOM shell) are all landed and verified |

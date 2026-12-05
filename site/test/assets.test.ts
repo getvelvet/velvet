@@ -28,9 +28,21 @@ test("the bundled agreement matches its source file and its recorded hash", () =
 test("copied brand assets are byte-identical to their masters", () => {
   const pairs: [string, string][] = [
     ["assets/brand/velvet-wordmark-dark.svg", "assets/brand/velvet-wordmark-dark.svg"],
+    ["assets/brand/velvet-lockup-dark.svg", "assets/brand/velvet-lockup-dark.svg"],
     ["assets/brand/velvet-mark-color.svg", "assets/brand/velvet-mark-color.svg"],
     ["assets/brand/velvet-favicon-32.svg", "assets/brand/velvet-favicon-32.svg"],
-    ["web-remote/fonts/inter-variable.woff2", "assets/fonts/inter-variable.woff2"],
+    ["web-remote/fonts/syne-variable.woff2", "assets/fonts/syne-variable.woff2"],
+    ["web-remote/fonts/Syne-OFL.txt", "assets/fonts/Syne-OFL.txt"],
+    ["web-remote/fonts/plus-jakarta-sans-variable.woff2", "assets/fonts/plus-jakarta-sans-variable.woff2"],
+    ["web-remote/fonts/PlusJakartaSans-OFL.txt", "assets/fonts/PlusJakartaSans-OFL.txt"],
+    ["web-remote/fonts/jetbrains-mono-variable.woff2", "assets/fonts/jetbrains-mono-variable.woff2"],
+    ["web-remote/fonts/JetBrainsMono-OFL.txt", "assets/fonts/JetBrainsMono-OFL.txt"],
+    ["docs/images/web-remote-compact.webp", "assets/screens/web-remote-compact.webp"],
+    ["docs/images/remote-oxblood.webp", "assets/screens/remote-oxblood.webp"],
+    ["docs/images/remote-bottle.webp", "assets/screens/remote-bottle.webp"],
+    ["docs/images/remote-ochre.webp", "assets/screens/remote-ochre.webp"],
+    ["docs/images/remote-rust.webp", "assets/screens/remote-rust.webp"],
+    ["docs/images/remote-teal.webp", "assets/screens/remote-teal.webp"],
   ];
   for (const [master, copy] of pairs) {
     assert.ok(readFileSync(join(repo, master)).equals(readFileSync(join(pub, copy))), copy);
@@ -69,13 +81,29 @@ test("nothing private or oversized is published", () => {
 
 test("stylesheet and script stay inside the brand and CSP rules", () => {
   const css = readFileSync(join(pub, "assets/site.css"), "utf8");
+  const remoteCss = readFileSync(join(repo, "web-remote/styles.css"), "utf8");
   const js = readFileSync(join(pub, "assets/site.js"), "utf8");
-  // Oxblood is atmosphere only: it may tint gradients, never text, borders, or buttons.
-  for (const match of css.matchAll(/([a-z-]+)\s*:\s*[^;{}]*#(?:5c1420|4e121d|22080d)[^;{}]*/gi)) {
-    assert.ok(/^(--[a-z0-9-]+|background|background-image)$/i.test(match[1]!), `oxblood used in ${match[1]}`);
+  const cssNoComments = css.replace(/\/\*[\s\S]*?\*\//g, "");
+
+  // Velvet v3 Nap × Oxblood: canonical 5-dye tokens stay in parity with web-remote/styles.css.
+  const canonicalHexes = [
+    "#5c1420", "#3d0c15", "#7a1e2e", "#24070d", "#c45c6c",
+    "#245940", "#184332", "#337958", "#0f2b1f", "#52a87e",
+    "#8f5614", "#673c0d", "#b36e1e", "#3e2206", "#cf8a36",
+    "#8a321c", "#602011", "#ae4328", "#381108", "#d4694e",
+    "#1a5263", "#113946", "#266e83", "#0a232c", "#499eb8",
+  ];
+  for (const hex of canonicalHexes) {
+    assert.ok(remoteCss.toLowerCase().includes(hex), `remote styles carry ${hex}`);
+    assert.ok(cssNoComments.toLowerCase().includes(hex), `site.css carries canonical dye token ${hex}`);
   }
-  assert.ok(!/@import|https?:\/\//i.test(css.replace(/\/\*[\s\S]*?\*\//g, "")), "no remote stylesheets or fonts");
-  assert.ok(!/\beval\(|new Function|innerHTML|document\.write/.test(js), "no script-injection sinks");
+  // Progressive enhancement: tab bar stays hidden without JS and opens only under html.js.
+  assert.match(cssNoComments, /\.tablist\s*\{\s*display:\s*none;/, "no-JS hides dead install tab bar");
+  assert.match(cssNoComments, /html\.js\s+\.tablist\s*\{/, "html.js enables the install tab bar");
+  // Retired palettes (Quiet Champagne, v1 burgundy, iris) and pure #fff are banned.
+  assert.ok(!/#(?:e9dabb|4e121d|22080d|836ee5|8f7df0|ffffff)\b|#fff(?![0-9a-f])|rgb\(\s*233\s+218\s+187/i.test(cssNoComments), "no retired palette hexes or pure white");
+  assert.ok(!/@import|https?:\/\//i.test(cssNoComments), "no remote stylesheets or fonts");
+  assert.ok(!/\beval\(|new Function|innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(js), "no script-injection sinks");
 });
 
 test("the wrangler config carries no secrets and has a valid D1 database id", () => {

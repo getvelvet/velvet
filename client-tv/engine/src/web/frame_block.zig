@@ -54,6 +54,9 @@ pub const FrameBlock = extern struct {
     grid_cols: u32 = 6,
     is_landscape: u32 = 0,
     reduced_motion: u32 = 0,
+    ui_dye: u32 = 0,
+    focus_dye: u32 = 0,
+    focus_neutral: u32 = 1,
 
     // Per-region monotonically increasing revisions (bumped only on content hash change)
     region_rev: [REGION_COUNT]u32 = [_]u32{0} ** REGION_COUNT,
@@ -85,9 +88,9 @@ pub const FrameBlock = extern struct {
 
     // Adaptive palette RGB (0..1): focus[0..3], ambient[3..6], on_focus[6..9]
     palette: [9]f32 = .{
-        233.0 / 255.0, 218.0 / 255.0, 187.0 / 255.0,
-        24.0 / 255.0,  19.0 / 255.0,  16.0 / 255.0,
-        18.0 / 255.0,  16.0 / 255.0,  14.0 / 255.0,
+        122.0 / 255.0, 30.0 / 255.0, 46.0 / 255.0,
+        28.0 / 255.0,  25.0 / 255.0, 23.0 / 255.0,
+        245.0 / 255.0, 239.0 / 255.0, 234.0 / 255.0,
     },
 
     // Playback timing
@@ -138,6 +141,9 @@ pub const FrameBlock = extern struct {
         self.grid_cols = @intCast(s.gridColumns());
         self.is_landscape = if (s.isLandscapeMode()) 1 else 0;
         self.reduced_motion = if (s.reduced_motion) 1 else 0;
+        self.ui_dye = @intFromEnum(s.activeUiDyeId());
+        self.focus_dye = @intFromEnum(s.focus_dye.target_id);
+        self.focus_neutral = if (s.focus_neutral) 1 else 0;
 
         self.grid_scroll_y = s.grid_scroll_y.value;
         self.episode_scroll_y = s.episode_scroll_y.value;

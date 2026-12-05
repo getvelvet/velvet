@@ -16,7 +16,10 @@ test("GET / renders the showcase with the headline, install tabs, and real captu
   assert.equal(response.status, 200);
   assert.match(response.headers.get("Content-Type") ?? "", /^text\/html; charset=utf-8/);
   const html = await response.text();
-  assert.match(html, /Private living-room cinema\. <span class="hero-line">Zero transcode, pure signal\.<\/span>/);
+  assert.match(html, /Press play\. <span class="hero-line">It just starts\.<\/span>/);
+  for (const dye of ["oxblood", "ochre", "teal", "bottle", "rust"]) {
+    assert.match(html, new RegExp(`id="dye-${dye}" value="${dye}"`));
+  }
   assert.match(html, /role="tablist" aria-label="Install method"/);
   assert.equal(html.match(/role="tab" /g)?.length, 4);
   assert.equal(html.match(/role="tabpanel"/g)?.length, 4);
@@ -43,7 +46,7 @@ test("GET / V1 Preview renders hardware-truth proof, phone Watch Here, LG webOS 
   assert.ok(html.includes("/assets/screens/source-picker.webp"));
   assert.ok(html.includes("/assets/screens/settings-subtitles.webp"));
   assert.ok(html.includes("Optical native") && html.includes("Heavy for optical") && html.includes("Audio unverified"));
-  assert.ok(html.includes("Night mix") && html.includes("Subtitles from the MKV itself"));
+  assert.ok(html.includes("Night mix") && html.includes("Built-in subtitles"));
   assert.ok(html.includes("scripts/sideload-webos.sh --tv &lt;tv-ip&gt;"));
   assert.ok(html.includes("irm https://getvelvet.tv/install.ps1 | iex"));
   assert.ok(html.includes('href="/install.ps1"'));
@@ -51,28 +54,32 @@ test("GET / V1 Preview renders hardware-truth proof, phone Watch Here, LG webOS 
   assert.ok(html.includes("Shipped in V1 Preview"));
 });
 
-test("brand rule: pages carry the wordmark in navigation and never the Parted Curtain V in content", async () => {
+test("brand rule: pages carry the Velvet v3 lockup in navigation and Notched Swatch favicon", async () => {
   const app = createApp();
   for (const path of ["/", "/cla", "/missing"]) {
     const html = await (await app.request(path)).text();
-    assert.equal(html.match(/velvet-wordmark-dark\.svg/g)?.length, 1, `${path} shows the wordmark once`);
-    assert.ok(!html.includes("velvet-mark-"), `${path} must not place the V symbol in the page`);
-    assert.ok(html.includes('rel="icon" href="/assets/brand/velvet-favicon-32.svg"'), `${path} uses the V only as its favicon`);
+    assert.equal(html.match(/class="brand-lockup"/g)?.length, 1, `${path} shows the inline Velvet v3 lockup once`);
+    assert.ok(html.includes("wordmark-swatch-against") && html.includes("wordmark-swatch-sheen"), `${path} carries dyeable Notched Swatch paths`);
+    assert.ok(!html.includes("velvet-mark-"), `${path} does not hot-link retired mark image`);
+    assert.ok(html.includes('rel="icon" href="/assets/brand/velvet-favicon-32.svg"'), `${path} uses the Notched Swatch favicon`);
   }
 });
 
-test("HTML responses carry a strict content security policy and no inline script", async () => {
+test("HTML responses carry a strict content security policy and no inline script or style", async () => {
   const app = createApp();
-  const response = await app.request("/");
-  const csp = response.headers.get("Content-Security-Policy") ?? "";
-  assert.match(csp, /default-src 'none'/);
-  assert.match(csp, /frame-ancestors 'none'/);
-  assert.match(csp, /script-src 'self' https:\/\/challenges\.cloudflare\.com/);
-  assert.ok(!csp.includes("unsafe-inline"));
-  assert.equal(response.headers.get("X-Content-Type-Options"), "nosniff");
-  const html = await response.text();
-  assert.ok(!/<script(?![^>]*\bsrc=)/.test(html), "every script tag is external");
-  assert.ok(!/\sstyle="/.test(html), "no inline style attributes");
+  for (const path of ["/", "/cla", "/nope"]) {
+    const response = await app.request(path);
+    const csp = response.headers.get("Content-Security-Policy") ?? "";
+    assert.match(csp, /default-src 'none'/);
+    assert.match(csp, /frame-ancestors 'none'/);
+    assert.match(csp, /script-src 'self' https:\/\/challenges\.cloudflare\.com/);
+    assert.ok(!csp.includes("unsafe-inline"));
+    assert.equal(response.headers.get("X-Content-Type-Options"), "nosniff");
+    const html = await response.text();
+    assert.ok(!/<script(?![^>]*\bsrc=)/.test(html), `${path}: every script tag is external`);
+    assert.ok(!/<style\b/i.test(html), `${path}: no inline style block`);
+    assert.ok(!/\sstyle="/.test(html), `${path}: no inline style attributes`);
+  }
 });
 
 test("the Downloader code shows Coming soon until DOWNLOADER_CODE is a valid code", async () => {

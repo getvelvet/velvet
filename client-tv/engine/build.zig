@@ -229,8 +229,8 @@ pub fn build(b: *std.Build) void {
         .strip = optimize == .ReleaseFast,
     });
     sim.root_module.addAnonymousImport("baked_atlas", .{ .root_source_file = baked_atlas });
-    // The simulator's own synthetic Clearlogos rasterize with NotoSans Bold (host only).
-    sim.root_module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/NotoSans-Bold.ttf") });
+    // The simulator's own synthetic Clearlogos rasterize with Plus Jakarta Sans Bold (host only).
+    sim.root_module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/PlusJakartaSans-Bold.ttf") });
     sim.addIncludePath(b.path("deps"));
     sim.addCSourceFiles(.{
         .files = &.{ "deps/c_impl.c", "deps/stb_write_impl.c" },
@@ -343,10 +343,11 @@ fn addWasmCore(b: *std.Build, step: *std.Build.Step) void {
 }
 
 fn addFontImports(b: *std.Build, exe: *std.Build.Step.Compile) void {
-    exe.root_module.addAnonymousImport("font_regular", .{ .root_source_file = b.path("assets/NotoSans-Regular.ttf") });
-    exe.root_module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/NotoSans-Bold.ttf") });
-    exe.root_module.addAnonymousImport("font_serif", .{ .root_source_file = b.path("assets/Newsreader-Regular.ttf") });
-    exe.root_module.addAnonymousImport("font_display", .{ .root_source_file = b.path("assets/Newsreader-Display.ttf") });
+    exe.root_module.addAnonymousImport("font_regular", .{ .root_source_file = b.path("assets/PlusJakartaSans-Regular.ttf") });
+    exe.root_module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/PlusJakartaSans-Bold.ttf") });
+    exe.root_module.addAnonymousImport("font_title", .{ .root_source_file = b.path("assets/PlusJakartaSans-SemiBold.ttf") });
+    exe.root_module.addAnonymousImport("font_mono", .{ .root_source_file = b.path("assets/JetBrainsMono-Medium.ttf") });
+    exe.root_module.addAnonymousImport("font_brand", .{ .root_source_file = b.path("assets/Syne-ExtraBold.ttf") });
 }
 
 const AndroidBuildSpec = struct {

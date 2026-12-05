@@ -15,6 +15,7 @@ pub const CustomKind = enum(u8) {
     glass_panel,
     qr_code,
     caption_sample,
+    brand_swatch,
 };
 
 pub const IconKind = enum(u8) {
@@ -62,7 +63,15 @@ pub const CustomElement = struct {
         glass_panel: GlassPanel,
         qr_code: QrCode,
         caption_sample: CaptionSample,
+        brand_swatch: BrandSwatch,
     },
+};
+
+/// Notched Swatch mark rendered via GPU SDF (two-tone diagonal nap split + pinking-shears bottom notch).
+pub const BrandSwatch = struct {
+    with_col: [4]f32,
+    sheen_col: [4]f32,
+    alpha: f32 = 1.0,
 };
 
 pub const BackdropMode = enum(u8) {

@@ -127,6 +127,9 @@ pub const VelvetUi = struct {
 
     // Per-frame scratch arena (reset every frame, zero per-frame heap churn)
     frame_arena: std.heap.ArenaAllocator,
+    // Velvet v3 live Swatch Book dyes (refreshed each frame from AppState)
+    ui_dye: core.DyeColors = core.DyeColors.fromId(.oxblood),
+    focus_dye: core.DyeColors = core.DyeColors.fromId(.oxblood),
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -340,14 +343,72 @@ pub const VelvetUi = struct {
         text(s, theme.tracked(theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, 0.12), theme.SIZE_MICRO_CAPS, color, 24);
     }
 
-    /// Quiet champagne lamp: soft top highlight fill + 2px ring + warm radial bloom (never neon).
-    fn lamp(self: *VelvetUi, radius: f32, spread: f32, fill_alpha: f32, a: f32) ?*anyopaque {
+    fn dyeWith(self: *const VelvetUi, a: f32) clay.Clay_Color {
+        return theme.rgbColor(self.ui_dye.with, 255.0 * a);
+    }
+    fn dyeAgainst(self: *const VelvetUi, a: f32) clay.Clay_Color {
+        return theme.rgbColor(self.ui_dye.against, 255.0 * a);
+    }
+    fn dyeSheen(self: *const VelvetUi, a: f32) clay.Clay_Color {
+        return theme.rgbColor(self.ui_dye.sheen, 255.0 * a);
+    }
+    fn dyeInk(self: *const VelvetUi, a: f32) clay.Clay_Color {
+        return theme.rgbColor(self.ui_dye.ink, 255.0 * a);
+    }
+    fn dyeMuted(self: *const VelvetUi, a: f32) clay.Clay_Color {
+        return theme.rgbColor(self.ui_dye.muted, 255.0 * a);
+    }
+    fn dyeLine(self: *const VelvetUi, a: f32) clay.Clay_Color {
+        return theme.rgbColor(self.ui_dye.line, 255.0 * a);
+    }
+
+    /// Velvet v3 horizontal lockup (Notched Swatch 32x32 / 28px visible + Syne 800 lowercase "velvet" at 32px).
+    /// Always anchored in Velvet Oxblood against-nap (#3D0C15) + sheen (#7A1E2E) matching velvet-lockup-dark.svg.
+    /// This is the sole call site of `FONT_BRAND` across the TV engine.
+    fn brandLockup(self: *VelvetUi, a: f32) void {
+        const ox = core.DyeColors.fromId(.oxblood);
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(TOPBAR_H) },
+            .childGap = 8,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        self.customBox(32, 32, .{ .kind = .brand_swatch, .payload = .{ .brand_swatch = .{
+            .with_col = theme.rgbNorm(ox.against, 1.0),
+            .sheen_col = theme.rgbNorm(ox.sheen, 1.0),
+            .alpha = a,
+        } } });
+        text("velvet", theme.FONT_BRAND, theme.SIZE_WORDMARK, theme.fade(theme.rgba(245, 239, 234, 255), a), 36);
+        close();
+    }
+
+    /// Velvet v3 focused button/chip/key fill: With-Nap top to soft against-nap bottom, 2px inset Warm Ivory ring.
+    fn focusedButtonPill(self: *VelvetUi, radius: f32, spread: f32, a: f32) ?*anyopaque {
+        const bot = core.Rgb.lerp(self.ui_dye.with, self.ui_dye.against, 0.35);
         return self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
-            .fill_top = .{ theme.N_INK[0], theme.N_INK[1], theme.N_INK[2], (fill_alpha + 0.05) * a },
-            .fill_bottom = .{ theme.N_INK[0], theme.N_INK[1], theme.N_INK[2], fill_alpha * a },
-            .border_color = .{ theme.N_ACCENT[0], theme.N_ACCENT[1], theme.N_ACCENT[2], a },
+            .fill_top = theme.rgbNorm(self.ui_dye.with, a),
+            .fill_bottom = theme.rgbNorm(bot, a),
+            .border_color = .{ theme.N_FOCUS_RING[0], theme.N_FOCUS_RING[1], theme.N_FOCUS_RING[2], 0.96 * a },
             .border_width = 2.0,
-            .glow_color = theme.RGB_ACCENT,
+            .glow_color = theme.rgb3(self.ui_dye.sheen),
+            .glow_strength = 0.18 * a,
+            .glow_spread = spread,
+            .corner_radius = radius,
+            .fill_fraction = 0.0,
+            .fill_accent = .{ 0, 0, 0, 0 },
+        } } });
+    }
+
+    /// Velvet v3 focused row ground: against-nap brushed with 35% with-nap at top, 2px inset Warm Ivory ring.
+    fn lamp(self: *VelvetUi, radius: f32, spread: f32, fill_alpha: f32, a: f32) ?*anyopaque {
+        const top = core.Rgb.lerp(self.ui_dye.against, self.ui_dye.with, 0.35);
+        const fill_a = if (fill_alpha < 0.05) 0.55 * a else 0.92 * a;
+        return self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
+            .fill_top = theme.rgbNorm(top, fill_a),
+            .fill_bottom = theme.rgbNorm(self.ui_dye.against, fill_a),
+            .border_color = .{ theme.N_FOCUS_RING[0], theme.N_FOCUS_RING[1], theme.N_FOCUS_RING[2], a },
+            .border_width = 2.0,
+            .glow_color = theme.rgb3(self.ui_dye.sheen),
             .glow_strength = 0.16 * a,
             .glow_spread = spread,
             .corner_radius = radius,
@@ -406,7 +467,7 @@ pub const VelvetUi = struct {
         self.customBox(size, size, .{ .kind = .radial_progress, .payload = .{ .radial_progress = .{
             .fraction = fraction,
             .watched = watched,
-            .accent_rgb = .{ .r = theme.RGB_ACCENT[0], .g = theme.RGB_ACCENT[1], .b = theme.RGB_ACCENT[2] },
+            .accent_rgb = self.ui_dye.line,
             .alpha = alpha,
         } } });
     }
@@ -438,6 +499,8 @@ pub const VelvetUi = struct {
 
     pub fn layout(self: *VelvetUi, app: *const core.AppState) clay.Clay_RenderCommandArray {
         _ = self.frame_arena.reset(.retain_capacity);
+        self.ui_dye = app.ui_dye.current();
+        self.focus_dye = app.focus_dye.current();
         clay.Clay_SetCurrentContext(self.clay_ctx);
         clay.Clay_SetLayoutDimensions(.{ .width = theme.VIRTUAL_WIDTH, .height = theme.VIRTUAL_HEIGHT });
         clay.Clay_BeginLayout();
@@ -471,10 +534,22 @@ pub const VelvetUi = struct {
                 self.buildPlaybackEpisodeTray(app);
             }
         } else switch (app.screen_mode) {
-            .browse => self.buildBrowseScreen(app),
+            .browse => {
+                // Browse, Search, Settings, and Drawer chrome stay anchored in Velvet Oxblood
+                // even when a title-scoped modal (Resume Prompt / Source Picker) overlays Browse.
+                const modal_dye = self.ui_dye;
+                self.ui_dye = core.DyeColors.fromId(.oxblood);
+                self.buildBrowseScreen(app);
+                self.ui_dye = modal_dye;
+            },
             .detail => self.buildDetailSheet(app),
             .series_detail => self.buildSeriesScreen(app),
-            .connection_wall => self.buildConnectionWall(app),
+            .connection_wall => {
+                const modal_dye = self.ui_dye;
+                self.ui_dye = core.DyeColors.fromId(.oxblood);
+                self.buildConnectionWall(app);
+                self.ui_dye = modal_dye;
+            },
         }
 
         if (app.source_picker.open or app.source_picker.overlay_alpha.value > core.state.OVERLAY_VISIBLE_EPS) {
@@ -492,6 +567,7 @@ pub const VelvetUi = struct {
     }
 
     fn buildBackdrop(self: *VelvetUi, app: *const core.AppState, mode: custom.BackdropMode) void {
+        const floor_rgb: core.Rgb = if (app.focus_neutral) .{ .r = 0.0, .g = 0.0, .b = 0.0 } else self.focus_dye.with;
         const elem = custom.CustomElement{
             .kind = .ambient_backdrop,
             .payload = .{
@@ -501,10 +577,10 @@ pub const VelvetUi = struct {
                     .prev_seed = app.prev_backdrop_seed,
                     .curr_seed = app.curr_backdrop_seed,
                     .crossfade = app.backdrop_crossfade.value,
-                    .ambient_rgb = app.palette.ambient.current,
-                    .focus_rgb = app.palette.focus.current,
+                    .ambient_rgb = floor_rgb,
+                    .focus_rgb = self.focus_dye.sheen,
                     .mode = mode,
-                    // With the serif category strip showing, the art finishes fading before the strip so the
+                    // With the category strip showing, the art finishes fading before the strip so the
                     // words sit on calm obsidian (no bright art behind small type).
                     .hero_height = if (app.section.isBrowsable() and app.tabHasCategoryStrip(app.tab)) 500.0 else 640.0,
                 },
@@ -518,7 +594,7 @@ pub const VelvetUi = struct {
         close();
     }
 
-    /// Top bar: `velvet | ≡ Movies` (or `← Details`) on the left, local clock on the right.
+    /// Top bar: `[swatch] velvet | ≡ Movies` (or `← Details`) on the left, local Mono clock on the right.
     fn buildTopBar(self: *VelvetUi, app: *const core.AppState, label: []const u8, lead_icon: custom.IconKind, z: i16) void {
         // Soft top-edge vignette so the clock and topbar never wash out over bright backdrops
         self.scrim(0, 0, theme.VIRTUAL_WIDTH, 148, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.68 }, .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], 0.0 }, false, z - 1);
@@ -531,8 +607,8 @@ pub const VelvetUi = struct {
             },
             .floating = rootFloat(PAD_X, TOPBAR_Y, z),
         });
-        text("velvet", theme.FONT_SERIF, theme.SIZE_WORDMARK, theme.COLOR_INK, 52);
-        rect(1, 34, theme.withAlpha(theme.COLOR_INK, 64), 0);
+        self.brandLockup(1.0);
+        rect(1, 30, theme.withAlpha(theme.COLOR_INK, 64), 0);
         open(.{ .layout = .{
             .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(TOPBAR_H) },
             .childGap = 14,
@@ -544,7 +620,7 @@ pub const VelvetUi = struct {
         close();
         growX();
         var clk_buf: [24]u8 = undefined;
-        text(self.dupeStr(app.clock.formatNow(&clk_buf)), theme.FONT_REGULAR, theme.SIZE_CLOCK, theme.COLOR_INK, 34);
+        text(self.dupeStr(app.clock.formatNow(&clk_buf)), theme.FONT_MONO, theme.SIZE_CLOCK, theme.COLOR_INK, 34);
         close();
     }
 
@@ -595,21 +671,10 @@ pub const VelvetUi = struct {
         close();
     }
 
-    /// Quiet `✓ Mark watched` pill (episode rows and the season header). Focus fills it warm
-    /// ivory like Detail's buttons; at rest it is a hairline capsule.
+    /// Quiet `✓ Mark watched` pill (episode rows and the season header). Focus fills it With-Nap
+    /// + 2px inset Warm Ivory ring; at rest it is a hairline capsule.
     fn markChip(self: *VelvetUi, label: []const u8, focused: bool, done: bool, h: f32) void {
-        const glow: ?*anyopaque = if (focused) self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
-            .fill_top = .{ 0.965, 0.953, 0.937, 1.0 },
-            .fill_bottom = .{ 0.925, 0.910, 0.886, 1.0 },
-            .border_color = .{ 0, 0, 0, 0 },
-            .border_width = 0.0,
-            .glow_color = theme.RGB_ACCENT,
-            .glow_strength = 0.16,
-            .glow_spread = 16.0,
-            .corner_radius = h / 2.0,
-            .fill_fraction = 0.0,
-            .fill_accent = .{ 0, 0, 0, 0 },
-        } } }) else null;
+        const glow: ?*anyopaque = if (focused) self.focusedButtonPill(h / 2.0, 16.0, 1.0) else null;
         open(.{
             .layout = .{
                 .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(h) },
@@ -623,8 +688,8 @@ pub const VelvetUi = struct {
             .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else theme.withAlpha(theme.COLOR_INK, if (done) 72 else 40), .width = clay_wrap.borderAll(1) },
             .custom = .{ .customData = glow },
         });
-        const fg = if (focused) theme.COLOR_ON_ACCENT else if (done) theme.COLOR_INK else theme.COLOR_STONE;
-        self.icon(.check, 18, theme.norm(if (focused) theme.COLOR_ON_ACCENT else if (done) theme.COLOR_ACCENT else theme.COLOR_STONE));
+        const fg = if (focused) self.dyeInk(1.0) else if (done) theme.COLOR_INK else theme.COLOR_STONE;
+        self.icon(.check, 18, theme.norm(if (focused) self.dyeInk(1.0) else if (done) self.dyeLine(1.0) else theme.COLOR_STONE));
         text(label, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_HINT, fg, @intFromFloat(h));
         close();
     }
@@ -723,7 +788,7 @@ pub const VelvetUi = struct {
                         const rel = if (p.last_played_epoch) |ep| app.clock.formatRelativeDate(ep, &db) else "";
                         if (p.watched) {
                             if (!first) dot(theme.COLOR_PEWTER, size);
-                            self.icon(.check, 18, theme.N_ACCENT);
+                            self.icon(.check, 18, theme.rgbNorm(self.ui_dye.line, 1.0));
                             const wtxt = if (rel.len > 0) self.fmt("Watched {s}", .{rel}) else "Watched";
                             text(wtxt, theme.FONT_BOLD, size, theme.COLOR_INK, line_h);
                             showed_history = true;
@@ -737,7 +802,7 @@ pub const VelvetUi = struct {
                 if (!showed_history) {
                     var eb: [24]u8 = undefined;
                     if (!first) dot(theme.COLOR_PEWTER, size);
-                    text(self.fmt("Ends at {s}", .{app.clock.formatEndsAt12(item.remainingMins(), &eb)}), theme.FONT_BOLD, size, theme.COLOR_INK, line_h);
+                    text(self.fmt("Ends at {s}", .{app.clock.formatEndsAt12(item.remainingMins(), &eb)}), theme.FONT_MONO, theme.SIZE_TELEMETRY, theme.COLOR_INK, line_h);
                 }
             }
         }
@@ -979,13 +1044,14 @@ pub const VelvetUi = struct {
                 .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER },
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             } });
-            const col = if (active and tabs_focused) theme.COLOR_ACCENT else if (active) theme.COLOR_INK else theme.COLOR_STONE;
+            const col = if (active) theme.COLOR_INK else theme.COLOR_STONE;
             text(lbl, if (active) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_TAB, col, 34);
-            const ul = if (active and tabs_focused) theme.COLOR_ACCENT else if (active) theme.withAlpha(theme.COLOR_INK, 230) else theme.COLOR_TRANSPARENT;
+            const ul = if (active and tabs_focused) theme.COLOR_FOCUS_RING else if (active) self.dyeLine(1.0) else theme.COLOR_TRANSPARENT;
+            const ul_h: f32 = if (active and tabs_focused) 4.0 else 3.0;
             open(.{
-                .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(3) } },
+                .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(ul_h) } },
                 .backgroundColor = ul,
-                .cornerRadius = clay_wrap.cornerRadius(1.5),
+                .cornerRadius = clay_wrap.cornerRadius(ul_h * 0.5),
             });
             close();
             close();
@@ -1053,11 +1119,11 @@ pub const VelvetUi = struct {
                 .childGap = 4,
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             } });
-            const col = if (active and focused) theme.COLOR_ACCENT else if (active) theme.COLOR_INK else theme.withAlpha(theme.COLOR_STONE, 225);
-            text(word.label, theme.FONT_SERIF, theme.SIZE_STRIP, theme.fade(col, if (active) 1.0 else edge), 46);
+            const col = if (active) theme.COLOR_INK else theme.withAlpha(theme.COLOR_STONE, 225);
+            text(word.label, theme.FONT_TITLE, theme.SIZE_STRIP, theme.fade(col, if (active) 1.0 else edge), 44);
             open(.{
-                .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(2) } },
-                .backgroundColor = if (active and focused) theme.COLOR_ACCENT else if (active) theme.withAlpha(theme.COLOR_INK, 140) else theme.COLOR_TRANSPARENT,
+                .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(if (active and focused) 4.0 else 3.0) } },
+                .backgroundColor = if (active and focused) theme.COLOR_FOCUS_RING else if (active) self.dyeLine(1.0) else theme.COLOR_TRANSPARENT,
             });
             close();
             close();
@@ -1077,6 +1143,7 @@ pub const VelvetUi = struct {
     fn mediaCardElem(app: *const core.AppState, item: *const core.MediaItem, idx: usize, cols: usize, art_key: []const u8, landscape: bool, fallback_px: u16, scrim_amt: f32, progress: f32) custom.CustomElement {
         const anim = cardAnim(app, idx);
         const col = idx % cols;
+        const card_dye = core.dye.swatchFor(item.palette.focus_rgb).spec();
         return .{ .kind = .media_card, .payload = .{ .media_card = .{
             .art_key = art_key,
             .fallback_title = item.title,
@@ -1086,8 +1153,8 @@ pub const VelvetUi = struct {
             .scale = anim.scale.value,
             .luminance = anim.luminance.value,
             .halo = anim.halo.value,
-            .focus_rgb = core.Rgb.fromU8(item.palette.focus_rgb),
-            .ambient_rgb = core.Rgb.fromU8(item.palette.ambient_rgb),
+            .focus_rgb = core.Rgb.fromU8(card_dye.sheen),
+            .ambient_rgb = core.Rgb.fromU8(card_dye.against),
             .corner_radius = 10.0,
             .reduced_motion = app.reduced_motion,
             .bottom_scrim = scrim_amt,
@@ -1302,9 +1369,9 @@ pub const VelvetUi = struct {
                 },
                 .custom = .{ .customData = if (focused) self.lamp(12, 22, 0.06, t) else null },
             });
-            if (active) rect(8, 8, theme.COLOR_ACCENT, 4) else space(8, 8);
-            const col = if (focused or active) theme.COLOR_INK else theme.COLOR_STONE;
-            text(sec.label(), theme.FONT_SERIF, if (major) theme.SIZE_DRAWER_MAJOR else theme.SIZE_DRAWER_MINOR, col, if (major) 52 else 40);
+            if (active) rect(8, 8, self.dyeLine(1.0), 4) else space(8, 8);
+            const col = if (focused) self.dyeInk(1.0) else if (active) theme.COLOR_INK else theme.COLOR_STONE;
+            text(sec.label(), if (major) theme.FONT_TITLE else theme.FONT_REGULAR, if (major) theme.SIZE_DRAWER_MAJOR else theme.SIZE_DRAWER_MINOR, col, if (major) 48 else 36);
             close();
             space(1, 6);
         }
@@ -1325,7 +1392,7 @@ pub const VelvetUi = struct {
         });
         close();
 
-        // Wordmark anchored at exactly the top bar's position: zero jump between collapsed and open.
+        // Lockup anchored at exactly the top bar's position: zero jump between collapsed and open.
         open(.{
             .layout = .{
                 .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(TOPBAR_H) },
@@ -1333,7 +1400,7 @@ pub const VelvetUi = struct {
             },
             .floating = rootFloat(PAD_X, TOPBAR_Y, 47),
         });
-        text("velvet", theme.FONT_SERIF, theme.SIZE_WORDMARK, theme.COLOR_INK, 52);
+        self.brandLockup(1.0);
         close();
     }
 
@@ -1402,11 +1469,11 @@ pub const VelvetUi = struct {
             const f: core.types.SearchFilter = @enumFromInt(i);
             const active = app.search_filter == f;
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(40) }, .childGap = 6, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
-            const col = if (active and filters_focused) theme.COLOR_ACCENT else if (active) theme.COLOR_INK else theme.COLOR_STONE;
+            const col = if (active) theme.COLOR_INK else theme.COLOR_STONE;
             text(f.label(), if (active) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, col, 30);
             open(.{
-                .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(2) } },
-                .backgroundColor = if (active and filters_focused) theme.COLOR_ACCENT else if (active) theme.withAlpha(theme.COLOR_INK, 160) else theme.COLOR_TRANSPARENT,
+                .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(if (active and filters_focused) 3.0 else 2.0) } },
+                .backgroundColor = if (active and filters_focused) theme.COLOR_FOCUS_RING else if (active) self.dyeLine(1.0) else theme.COLOR_TRANSPARENT,
             });
             close();
             close();
@@ -1425,7 +1492,7 @@ pub const VelvetUi = struct {
                     .childGap = 2,
                     .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
                 } });
-                microCaps(self.upper(hop.role.noun()), if (focused) theme.COLOR_ACCENT else theme.COLOR_PEWTER);
+                microCaps(self.upper(hop.role.noun()), if (focused) self.dyeMuted(1.0) else theme.COLOR_PEWTER);
                 open(.{ .layout = .{
                     .sizing = .{ .width = clay_wrap.sizingFixed(SEARCH_COL_W), .height = clay_wrap.sizingFixed(32) },
                     .childGap = 10,
@@ -1521,15 +1588,15 @@ pub const VelvetUi = struct {
                 .sizing = fixed(w, KEY_H),
                 .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
             },
-            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.COLOR_PLATE,
+            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.COLOR_BASALT,
             .cornerRadius = clay_wrap.cornerRadius(10),
-            .custom = .{ .customData = if (focused) self.lamp(10, 14, 0.10, 1.0) else null },
+            .custom = .{ .customData = if (focused) self.focusedButtonPill(10, 14, 1.0) else null },
         });
         if (size <= theme.SIZE_HINT and label.len > 1) {
             // Action keys read as micro-caps with generous tracking
-            text(label, theme.tracked(if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, size, 0.08), size - 2, if (focused) theme.COLOR_INK else theme.COLOR_BODY, 30);
+            text(label, theme.tracked(if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, size, 0.08), size - 2, if (focused) self.dyeInk(1.0) else theme.COLOR_STONE, 30);
         } else {
-            text(label, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, size, if (focused) theme.COLOR_INK else theme.COLOR_BODY, 34);
+            text(label, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, size, if (focused) self.dyeInk(1.0) else theme.COLOR_STONE, 34);
         }
         close();
     }
@@ -1742,8 +1809,10 @@ pub const VelvetUi = struct {
                 },
                 .custom = .{ .customData = if (focused) self.lamp(12, 16, 0.06, 1.0) else null },
             });
-            if (active) rect(8, 8, theme.COLOR_ACCENT, 4) else space(8, 8);
-            const col = if (focused or active)
+            if (active) rect(8, 8, self.dyeLine(1.0), 4) else space(8, 8);
+            const col = if (focused)
+                self.dyeInk(1.0)
+            else if (active)
                 theme.COLOR_INK
             else if (rail_focused)
                 theme.COLOR_STONE
@@ -1901,13 +1970,13 @@ pub const VelvetUi = struct {
         }
     }
 
-    fn settingsToggleSwitch(on: bool, focused: bool) void {
-        const track_bg = if (on) theme.rgba(233, 218, 187, 56) else theme.COLOR_BASALT;
+    fn settingsToggleSwitch(self: *const VelvetUi, on: bool, focused: bool) void {
+        const track_bg = if (on) self.dyeWith(1.0) else theme.COLOR_BASALT;
         const track_rim = if (on)
-            theme.withAlpha(theme.COLOR_ACCENT, if (focused) 230 else 175)
+            self.dyeLine(if (focused) 0.90 else 0.70)
         else
             theme.withAlpha(theme.COLOR_PEWTER, if (focused) 180 else 120);
-        const knob_col = if (on) theme.COLOR_ACCENT else if (focused) theme.COLOR_INK else theme.COLOR_STONE;
+        const knob_col = if (on) self.dyeInk(1.0) else if (focused) theme.COLOR_INK else theme.COLOR_STONE;
         open(.{
             .layout = .{
                 .sizing = fixed(46.0, 24.0),
@@ -1953,7 +2022,7 @@ pub const VelvetUi = struct {
                 .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             } });
-            rect(2, 24, if (lit) theme.COLOR_ACCENT else theme.COLOR_DIVIDER, 1);
+            rect(2, 24, if (lit) self.dyeLine(1.0) else theme.COLOR_DIVIDER, 1);
             open(.{
                 .layout = .{
                     .sizing = fixed(SET_LIST_W - 32.0, S.SETTINGS_SUBROW_H),
@@ -1964,7 +2033,7 @@ pub const VelvetUi = struct {
                 },
                 .custom = .{ .customData = lamp_ptr },
             });
-            text(label, theme.FONT_REGULAR, theme.SIZE_BODY, if (lit) theme.COLOR_INK else theme.COLOR_BODY, 28);
+            text(label, theme.FONT_REGULAR, theme.SIZE_BODY, if (lit) self.dyeInk(1.0) else theme.COLOR_BODY, 28);
             growX();
             self.settingsRowRightSlot(app, row, focused, anchored, armed);
             close();
@@ -1983,9 +2052,9 @@ pub const VelvetUi = struct {
             .custom = .{ .customData = lamp_ptr },
         });
         const label_col = if (row.isReadOnly())
-            (if (lit) theme.COLOR_INK else theme.COLOR_STONE)
+            (if (lit) self.dyeInk(1.0) else theme.COLOR_STONE)
         else
-            (if (lit) theme.COLOR_INK else theme.COLOR_BODY);
+            (if (lit) self.dyeInk(1.0) else theme.COLOR_BODY);
         text(label, theme.FONT_REGULAR, theme.SIZE_BUTTON, label_col, 32);
         growX();
         self.settingsRowRightSlot(app, row, focused, anchored, armed);
@@ -2001,12 +2070,12 @@ pub const VelvetUi = struct {
         armed: bool,
     ) void {
         if (settingsRowToggleState(app, row)) |enabled| {
-            settingsToggleSwitch(enabled, focused);
+            self.settingsToggleSwitch(enabled, focused);
             return;
         }
         const value = self.settingsRowValue(app, row);
         if (row.isReadOnly()) {
-            text(value, theme.FONT_REGULAR, theme.SIZE_BODY, if (focused) theme.COLOR_STONE else theme.COLOR_PEWTER, 28);
+            text(value, theme.FONT_REGULAR, theme.SIZE_BODY, if (focused) self.dyeMuted(1.0) else theme.COLOR_PEWTER, 28);
             return;
         }
         open(.{ .layout = .{
@@ -2029,15 +2098,15 @@ pub const VelvetUi = struct {
         const val_color = if (armed)
             theme.COLOR_WARN
         else if (focused)
-            theme.COLOR_ACCENT
+            self.dyeInk(1.0)
         else if (anchored)
-            theme.COLOR_INK
+            self.dyeMuted(1.0)
         else
             theme.COLOR_STONE;
         const val_font = if (focused or armed) theme.FONT_BOLD else theme.FONT_REGULAR;
         text(value, val_font, theme.SIZE_BODY, val_color, 28);
         if (!armed) {
-            const chev_col = if (focused or anchored) theme.N_ACCENT else theme.N_PEWTER;
+            const chev_col = if (focused) theme.rgbNorm(self.ui_dye.ink, 1.0) else if (anchored) theme.rgbNorm(self.ui_dye.muted, 1.0) else theme.N_PEWTER;
             self.icon(.chevron_right, 14, chev_col);
         }
         close();
@@ -2071,9 +2140,9 @@ pub const VelvetUi = struct {
         } });
     }
 
-    fn settingsInspectorHeader(kicker: []const u8, title: []const u8, lede: []const u8, warn: bool) void {
+    fn settingsInspectorHeader(self: *const VelvetUi, kicker: []const u8, title: []const u8, lede: []const u8, warn: bool) void {
         settingsInspectorInsetOpen();
-        microCaps(kicker, if (warn) theme.COLOR_WARN else theme.COLOR_ACCENT);
+        microCaps(kicker, if (warn) theme.COLOR_WARN else self.dyeMuted(1.0));
         space(1, 8);
         text(title, theme.FONT_SERIF, theme.SIZE_SEASON, theme.COLOR_INK, 48);
         space(1, 14);
@@ -2108,7 +2177,7 @@ pub const VelvetUi = struct {
         growX();
         if (dot_col) |dc| rect(8, 8, dc, 4);
         const fitted = self.fitText(value, if (accent) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, theme.SIZE_OPTICAL, 460.0);
-        text(fitted.s, if (accent) theme.FONT_BOLD else theme.FONT_REGULAR, fitted.size, if (accent) theme.COLOR_ACCENT else theme.COLOR_INK, 28);
+        text(fitted.s, if (accent) theme.FONT_BOLD else theme.FONT_REGULAR, fitted.size, if (accent) self.dyeMuted(1.0) else theme.COLOR_INK, 28);
         close();
     }
 
@@ -2162,7 +2231,7 @@ pub const VelvetUi = struct {
             .custom = .{ .customData = if (focused) self.lamp(10, 14, 0.065, 1.0) else null },
         });
         if (active) {
-            rect(8, 8, theme.fade(theme.COLOR_ACCENT, k), 4);
+            rect(8, 8, self.dyeLine(k), 4);
         } else {
             open(.{
                 .layout = .{ .sizing = fixed(8, 8) },
@@ -2176,10 +2245,10 @@ pub const VelvetUi = struct {
             .childGap = 0,
             .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
         } });
-        const lbl_col = if (focused or active or whole) theme.COLOR_INK else theme.COLOR_STONE;
-        text(label, if (whole or focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(lbl_col, k), 28);
+        const lbl_col = if (focused) self.dyeInk(k) else if (active or whole) theme.fade(theme.COLOR_INK, k) else theme.fade(theme.COLOR_STONE, k);
+        text(label, if (whole or focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, lbl_col, 28);
         const fit_l = self.fitText(lens, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.SIZE_OPTICAL, SET_INSP_W - 80.0);
-        text(fit_l.s, theme.FONT_REGULAR, fit_l.size, theme.fade(if (focused) theme.COLOR_ACCENT else theme.COLOR_PEWTER, k), 24);
+        text(fit_l.s, theme.FONT_REGULAR, fit_l.size, if (focused) self.dyeMuted(k) else theme.fade(theme.COLOR_PEWTER, k), 24);
         close();
         close();
     }
@@ -2205,7 +2274,7 @@ pub const VelvetUi = struct {
             .custom = .{ .customData = if (focused) self.lamp(10, 14, 0.065, 1.0) else null },
         });
         if (active) {
-            rect(8, 8, theme.COLOR_ACCENT, 4);
+            rect(8, 8, self.dyeLine(1.0), 4);
         } else {
             open(.{
                 .layout = .{ .sizing = fixed(8, 8) },
@@ -2223,12 +2292,12 @@ pub const VelvetUi = struct {
             });
             close();
         }
-        const lbl_col = if (focused or active) theme.COLOR_INK else theme.COLOR_STONE;
+        const lbl_col = if (focused) self.dyeInk(1.0) else if (active) theme.COLOR_INK else theme.COLOR_STONE;
         text(label, if (active or focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, lbl_col, 28);
         if (detail.len > 0) {
             growX();
             const fit_d = self.fitText(detail, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.SIZE_OPTICAL, 420.0);
-            text(fit_d.s, theme.FONT_REGULAR, fit_d.size, if (focused) theme.COLOR_ACCENT else if (active) theme.COLOR_BODY else theme.COLOR_PEWTER, 26);
+            text(fit_d.s, theme.FONT_REGULAR, fit_d.size, if (focused) self.dyeMuted(1.0) else if (active) theme.COLOR_BODY else theme.COLOR_PEWTER, 26);
         }
         close();
     }
@@ -2273,7 +2342,7 @@ pub const VelvetUi = struct {
         switch (focused_row) {
             .audio_output => {
                 const eff = app.effectiveAudioOutput();
-                settingsInspectorHeader("SIGNAL PROFILE", "Audio Output", app.audio_output.description(), false);
+                self.settingsInspectorHeader("SIGNAL PROFILE", "Audio Output", app.audio_output.description(), false);
                 const opts = [_]core.types.AudioOutputSetting{ .auto, .optical_spdif, .hdmi_earc, .stereo_pcm };
                 for (opts, 0..) |opt, oi| {
                     const detail: []const u8 = switch (opt) {
@@ -2288,7 +2357,7 @@ pub const VelvetUi = struct {
                 settingsInspectorFooter("Updates playback track ranking and syncs with your Velvet Brain immediately.");
             },
             .volume_leveling => {
-                settingsInspectorHeader(
+                self.settingsInspectorHeader(
                     "DYNAMIC RANGE",
                     "Volume Leveling",
                     "Evens out loudness between quiet theatrical films and louder shows, boosts center dialogue on downmix, and softens sudden peaks.",
@@ -2306,7 +2375,7 @@ pub const VelvetUi = struct {
                 settingsInspectorFooter("Leave off to preserve untouched AC-3, DTS, and TrueHD passthrough for dedicated AV receivers.");
             },
             .audio_lang => {
-                settingsInspectorHeader("TRACK SELECTION", "Preferred Audio", app.audio_lang.description(), false);
+                self.settingsInspectorHeader("TRACK SELECTION", "Preferred Audio", app.audio_lang.description(), false);
                 const opts = [_]core.types.AudioLanguagePref{ .original, .device_default, .en, .ja, .es, .fr };
                 for (opts, 0..) |opt, oi| {
                     const detail: []const u8 = switch (opt) {
@@ -2323,7 +2392,7 @@ pub const VelvetUi = struct {
                 settingsInspectorFooter("Language outranks codec during playback so a dub never replaces your preferred language.");
             },
             else => {
-                settingsInspectorHeader("LIVE AUDITION", "Navigation Sound", app.nav_sound.description(), false);
+                self.settingsInspectorHeader("LIVE AUDITION", "Navigation Sound", app.nav_sound.description(), false);
                 const presets = [_]core.NavSound{
                     .velvet_felt,
                     .projection_click,
@@ -2356,7 +2425,7 @@ pub const VelvetUi = struct {
         settingsInspectorOpen();
         switch (focused_row) {
             .seek_step => {
-                settingsInspectorHeader(
+                self.settingsInspectorHeader(
                     "PLAYBACK SCRUB",
                     "Seek Step",
                     "Sets the first tap and hold-to-scrub interval. Rapid taps climb larger jumps before committing.",
@@ -2377,7 +2446,7 @@ pub const VelvetUi = struct {
                 settingsInspectorFooter("Hold Left or Right to scrub steadily, or tap quickly to jump minutes; opposite taps step back down.");
             },
             .auto_play_next => {
-                settingsInspectorHeader(
+                self.settingsInspectorHeader(
                     "EPISODE FLOW",
                     "Auto-Play Next Episode",
                     "Starts an 8-second countdown when end credits begin on chaptered episodes, near the finish otherwise, or after an episode ends.",
@@ -2388,7 +2457,7 @@ pub const VelvetUi = struct {
                 settingsInspectorFooter("Press Back to cancel and dismiss, or any directional key to cancel.");
             },
             .skip_segments => {
-                settingsInspectorHeader(
+                self.settingsInspectorHeader(
                     "EPISODE FLOW",
                     "Skip Intros & Recaps",
                     "Offers a Skip button during intros and recaps, or skips them for you with a 5-second undo.",
@@ -2409,7 +2478,7 @@ pub const VelvetUi = struct {
                 settingsInspectorFooter("Auto-skip runs only when chapters are marked in the file. Other timings always ask first.");
             },
             .chapters => {
-                settingsInspectorHeader(
+                self.settingsInspectorHeader(
                     "EPISODE FLOW",
                     "Chapters",
                     "Turning Chapters on adds chapter markers to the scrub bar, snaps seeking to chapter starts, and opens a Chapters list during playback.",
@@ -2421,7 +2490,7 @@ pub const VelvetUi = struct {
                 settingsInspectorFooter("Only files with marked chapters show them. Skip intros & recaps and Up Next keep working either way.");
             },
             .wrestling_section => {
-                settingsInspectorHeader(
+                self.settingsInspectorHeader(
                     "LIBRARY",
                     "Wrestling",
                     "Adds a Wrestling section after Anime: this week's shows, promotions and premium live events, matched by air date.",
@@ -2433,7 +2502,7 @@ pub const VelvetUi = struct {
                 settingsInspectorFooter("Turning it off hides wrestling everywhere and keeps your progress.");
             },
             .instant_trailer => {
-                settingsInspectorHeader(
+                self.settingsInspectorHeader(
                     "BROWSE STAGE",
                     "Instant Trailer Previews",
                     "When enabled, resting on a poster for 1.8 seconds begins a muted full-bleed trailer preview behind the wall.",
@@ -2444,7 +2513,7 @@ pub const VelvetUi = struct {
                 settingsInspectorFooter("Keeping this off preserves instant poster browsing on older streaming sticks.");
             },
             .match_frame_rate => {
-                settingsInspectorHeader(
+                self.settingsInspectorHeader(
                     "DISPLAY REFRESH",
                     "Match Frame Rate",
                     "Uses a matching refresh rate during playback when your TV supports it.",
@@ -2453,7 +2522,7 @@ pub const VelvetUi = struct {
                 settingsInspectorFooter("The picture may briefly go dark while your TV switches refresh rate.");
             },
             .reduced_motion => {
-                settingsInspectorHeader(
+                self.settingsInspectorHeader(
                     "ACCESSIBILITY",
                     "Reduced Motion",
                     "Replaces focus springs, drawer slides, and caption safe-area lifts with crisp instant snaps and brief fades.",
@@ -2464,7 +2533,7 @@ pub const VelvetUi = struct {
                 settingsInspectorFooter("Persists across restarts for both the TV interface and on-screen subtitles.");
             },
             .lights_out => {
-                settingsInspectorHeader(
+                self.settingsInspectorHeader(
                     "TONIGHT",
                     "Lights Out",
                     "When your evening ends. The Ends Before list keeps films that finish ten minutes before it.",
@@ -2563,7 +2632,7 @@ pub const VelvetUi = struct {
         // Uncolored text takes the chosen Text color in both Velvet and As authored modes,
         // matching Android (authored span colors only override where the stream sets them).
         const ink_col = subtitleInkColor(app.subtitle_color, is_hc);
-        const spk_col = if (app.subtitle_color == .gold) theme.rgba(255, 242, 194, 255) else theme.COLOR_ACCENT;
+        const spk_col = if (app.subtitle_color == .gold) theme.rgba(255, 242, 194, 255) else theme.COLOR_CAPTION_SPEAKER;
         const sfx_col = if (app.subtitle_color == .gold) theme.rgba(216, 198, 142, 255) else theme.COLOR_STONE;
         const semantic_on = app.stream_styling == .velvet and app.speaker_sfx_styling and !is_hc;
         const row1_h: f32 = @floatFromInt(preview_sfx_px + (if (is_hc) @as(u16, 8) else @as(u16, 6)));
@@ -2618,7 +2687,7 @@ pub const VelvetUi = struct {
         text(frame_meta, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.COLOR_STONE, 26);
         growX();
         const style_tag = self.fmt("{s}  ·  {s}", .{ subtitleStyleCaps(app.subtitle_style), subtitleSizeCaps(app.subtitle_size) });
-        microCaps(style_tag, theme.COLOR_ACCENT);
+        microCaps(style_tag, self.dyeMuted(1.0));
         close();
 
         space(1, 10);
@@ -2643,7 +2712,7 @@ pub const VelvetUi = struct {
             else
                 "Preserves embedded stream colors, styling spans, and authored bitmap tints.",
             .sub_speaker_sfx => if (app.speaker_sfx_styling)
-                "Highlights speaker labels in quiet champagne and gently softens [SFX] cues."
+                "Highlights speaker labels in warm sand and gently softens [SFX] cues."
             else
                 "Renders dialogue, speaker labels, and sound cues in one uniform text color.",
             else => app.subtitle_style.description(),
@@ -2749,7 +2818,7 @@ pub const VelvetUi = struct {
         settingsInspectorOpen();
         const brain_name = settingsBrainName(app);
         if (focused_row == .phone_pairing) {
-            settingsInspectorHeader(
+            self.settingsInspectorHeader(
                 "COMPANION REMOTE",
                 "Phone Remote",
                 "Use your phone as a living-room remote — browse, type searches fast, scrub playback, and cast titles straight to this TV.",
@@ -2786,17 +2855,17 @@ pub const VelvetUi = struct {
                     .childGap = 8,
                     .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
                 } });
-                microCaps("PAIR CODE", theme.COLOR_PEWTER);
+                microCaps("PAIR CODE", self.dyeMuted(1.0));
                 if (p.pair_code.len == 6) {
                     text(
                         self.fmt("{s} {s}", .{ p.pair_code[0..3], p.pair_code[3..6] }),
-                        theme.tracked(theme.FONT_SERIF, 54, 0.04),
-                        54,
+                        theme.tracked(theme.FONT_MONO, 48, 0.06),
+                        48,
                         theme.COLOR_INK,
-                        64,
+                        60,
                     );
                 } else if (p.pair_code.len > 0) {
-                    text(p.pair_code, theme.tracked(theme.FONT_SERIF, 54, 0.04), 54, theme.COLOR_INK, 64);
+                    text(p.pair_code, theme.tracked(theme.FONT_MONO, 48, 0.06), 48, theme.COLOR_INK, 60);
                 }
                 const url_line = self.fitText(p.remote_url, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.SIZE_OPTICAL, 460.0);
                 text(url_line.s, theme.FONT_REGULAR, url_line.size, theme.COLOR_STONE, 26);
@@ -2827,7 +2896,7 @@ pub const VelvetUi = struct {
                 .reconnect_brain => "Reconnects this TV to your Velvet Brain, refreshing its catalog link, remote connection, and device profile.",
                 else => "Clears cached library snapshots and pulls fresh recommendations and discovery categories from your Brain.",
             };
-            settingsInspectorHeader(if (live) "CONNECTED" else "BRAIN LINK", brain_name, desc, false);
+            self.settingsInspectorHeader(if (live) "CONNECTED" else "BRAIN LINK", brain_name, desc, false);
 
             self.settingsSpecRow("Brain address", if (app.runtime.brainUrl().len > 0) app.runtime.brainUrl() else "Default local Brain", false, null);
             self.settingsSpecRow("Found by", if (manual) "Set by hand" else if (app.runtime.brain_source == .discovered) "Automatic · local network" else "Automatic", false, null);
@@ -2884,7 +2953,7 @@ pub const VelvetUi = struct {
                 "Restores all local TV preferences to defaults without disconnecting from your Velvet Brain.",
             else => "",
         };
-        settingsInspectorHeader(kicker, title, guidance, armed);
+        self.settingsInspectorHeader(kicker, title, guidance, armed);
 
         self.settingsSpecRow("Model", app.runtime.deviceModel(), false, null);
         self.settingsSpecRow("Video & codecs", self.fmt("{s} · {s}", .{ app.runtime.maxResolution(), app.runtime.codecs() }), false, null);
@@ -3007,13 +3076,13 @@ pub const VelvetUi = struct {
             .childGap = 0,
             .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
         } });
-        microCaps("PAIR CODE", theme.fade(theme.COLOR_ACCENT, a));
+        microCaps("PAIR CODE", self.dyeMuted(a));
         space(1, 6);
         if (info) |p| {
             if (p.pair_code.len == 6) {
-                text(self.fmt("{s} {s}", .{ p.pair_code[0..3], p.pair_code[3..6] }), theme.tracked(theme.FONT_SERIF, theme.SIZE_HERO_SERIF, 0.04), theme.SIZE_HERO_SERIF, theme.fade(theme.COLOR_INK, a), 82);
+                text(self.fmt("{s} {s}", .{ p.pair_code[0..3], p.pair_code[3..6] }), theme.tracked(theme.FONT_MONO, theme.SIZE_HERO_SERIF, 0.06), theme.SIZE_HERO_SERIF, theme.fade(theme.COLOR_INK, a), 80);
             } else if (p.pair_code.len > 0) {
-                text(p.pair_code, theme.tracked(theme.FONT_SERIF, theme.SIZE_HERO_SERIF, 0.04), theme.SIZE_HERO_SERIF, theme.fade(theme.COLOR_INK, a), 82);
+                text(p.pair_code, theme.tracked(theme.FONT_MONO, theme.SIZE_HERO_SERIF, 0.06), theme.SIZE_HERO_SERIF, theme.fade(theme.COLOR_INK, a), 80);
             } else {
                 text("Protected on brain", theme.FONT_SERIF, 40, theme.fade(theme.COLOR_STONE, a), 50);
                 space(1, 4);
@@ -3060,18 +3129,7 @@ pub const VelvetUi = struct {
     }
 
     fn modalActionButton(self: *VelvetUi, label: []const u8, ic: custom.IconKind, focused: bool, width: f32, a: f32) void {
-        const glow: ?*anyopaque = if (focused) self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
-            .fill_top = .{ 0.965, 0.953, 0.937, a },
-            .fill_bottom = .{ 0.925, 0.910, 0.886, a },
-            .border_color = .{ 0, 0, 0, 0 },
-            .border_width = 0.0,
-            .glow_color = theme.RGB_ACCENT,
-            .glow_strength = 0.10 * a,
-            .glow_spread = 14.0,
-            .corner_radius = 12.0,
-            .fill_fraction = 0.0,
-            .fill_accent = .{ 0, 0, 0, 0 },
-        } } }) else null;
+        const glow: ?*anyopaque = if (focused) self.focusedButtonPill(12.0, 16.0, a) else null;
         open(.{
             .layout = .{
                 .sizing = fixed(width, 64),
@@ -3085,7 +3143,7 @@ pub const VelvetUi = struct {
             .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else theme.withAlpha(theme.COLOR_INK, 44.0 * a), .width = clay_wrap.borderAll(1) },
             .custom = .{ .customData = glow },
         });
-        const fg = if (focused) theme.fade(theme.COLOR_ON_ACCENT, a) else theme.fade(theme.COLOR_INK, a);
+        const fg = if (focused) self.dyeInk(a) else theme.fade(theme.COLOR_INK, a);
         self.icon(ic, if (ic == .restart) 24 else 20, theme.norm(fg));
         text(label, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BUTTON, fg, 34);
         close();
@@ -3137,7 +3195,7 @@ pub const VelvetUi = struct {
                 self.fmt("Removed from History · {d} episodes cleared", .{app.detail_history_removed_rows})
             else
                 "Removed from History";
-            text(removed_msg, theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_ACCENT, 30);
+            text(removed_msg, theme.FONT_REGULAR, theme.SIZE_HINT, self.dyeMuted(1.0), 30);
             close();
         } else if (item.hasResume()) {
             const p = item.progress.?;
@@ -3145,12 +3203,12 @@ pub const VelvetUi = struct {
             const bar_w: f32 = left_w;
             space(1, if (is_dense) 18 else 26);
             open(.{ .layout = .{ .sizing = fixed(bar_w, 4), .layoutDirection = clay.CLAY_LEFT_TO_RIGHT }, .backgroundColor = theme.withAlpha(theme.COLOR_INK, 56), .cornerRadius = clay_wrap.cornerRadius(2) });
-            rect(@max(4.0, bar_w * frac), 4, theme.COLOR_ACCENT, 2);
+            rect(@max(4.0, bar_w * frac), 4, self.dyeLine(1.0), 2);
             close();
             space(1, if (is_dense) 8 else 10);
             open(.{ .layout = .{ .sizing = fixed(bar_w, 30), .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
             var wb: [24]u8 = undefined;
-            text(self.fmt("Watched {s}", .{core.clock.formatDurationSecs(@floatCast(p.position_secs), &wb)}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 30);
+            text(self.fmt("Watched {s}", .{core.clock.formatDurationSecs(@floatCast(p.position_secs), &wb)}), theme.FONT_MONO, theme.SIZE_HINT, theme.COLOR_STONE, 30);
             growX();
             var lb: [24]u8 = undefined;
             text(self.dupeStr(core.clock.formatLeft(item.remainingMins(), &lb)), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 30);
@@ -3369,10 +3427,10 @@ pub const VelvetUi = struct {
                 .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
             } });
             text(fitted.s, theme.FONT_SERIF, fitted.size, if (focused) theme.COLOR_INK else theme.COLOR_STONE, 38);
-            // A 2px Champagne rule under the focused name (the strip's only focus mark).
+            // A 2px Warm Ivory focus rule under the focused name (the strip's only focus mark).
             open(.{
                 .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(2) } },
-                .backgroundColor = if (focused) theme.COLOR_ACCENT else theme.COLOR_TRANSPARENT,
+                .backgroundColor = if (focused) theme.COLOR_FOCUS_RING else theme.COLOR_TRANSPARENT,
             });
             close();
             close();
@@ -3397,14 +3455,14 @@ pub const VelvetUi = struct {
         const items = app.wallItems();
         const has_data = app.wall.data != null;
 
-        // Caption (Champagne micro-caps): `FROM DUNE: PART TWO`, or the role noun from Search.
+        // Caption (dyed muted micro-caps): `FROM DUNE: PART TWO`, or the role noun from Search.
         openAbs(PAD_X, 150, CONTENT_W, 30, 10, clay.CLAY_LEFT_TO_RIGHT, 0);
         const origin_title = app.wallOriginTitle();
         const caption = if (origin_title.len > 0)
             self.fitText(self.fmt("FROM {s}", .{self.upper(origin_title)}), theme.tracked(theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, 0.12), theme.SIZE_MICRO_CAPS, theme.SIZE_MICRO_CAPS, CONTENT_W).s
         else
             self.upper(conn.role.noun());
-        microCaps(caption, theme.fade(theme.COLOR_ACCENT, a));
+        microCaps(caption, self.dyeMuted(a));
         close();
 
         self.buildWallStrip(app);
@@ -3446,8 +3504,8 @@ pub const VelvetUi = struct {
                         },
                         .custom = .{ .customData = self.allocCustom(card) },
                     });
-                    // 8px Champagne dot on the film this wall was opened from, inside a 2px
-                    // Mineral Obsidian ring so it holds on bright key art.
+                    // 8px Warm Ivory dot on the film this wall was opened from, inside a 2px
+                    // Mineral Obsidian ring so it holds on bright key art (never dyed on artwork).
                     if (app.wall.isOrigin(item)) {
                         open(.{
                             .layout = .{
@@ -3459,7 +3517,7 @@ pub const VelvetUi = struct {
                         });
                         open(.{
                             .layout = .{ .sizing = fixed(8, 8) },
-                            .backgroundColor = theme.fade(theme.COLOR_ACCENT, a),
+                            .backgroundColor = theme.fade(theme.COLOR_FOCUS_RING, a),
                             .cornerRadius = clay_wrap.cornerRadius(4),
                         });
                         close();
@@ -3527,12 +3585,12 @@ pub const VelvetUi = struct {
                 },
                 .custom = .{ .customData = if (focused) self.lamp(12, 14, 0.065, 1.0) else null },
             });
-            text(cap_fit.s, cap_font, theme.SIZE_MICRO_CAPS, if (active) theme.COLOR_ACCENT else theme.COLOR_PEWTER, 24);
-            text(name_fit.s, theme.FONT_SERIF, name_fit.size, if (active or focused) theme.COLOR_INK else theme.COLOR_STONE, 38);
-            // 2px Champagne underline: the wall on screen.
+            text(cap_fit.s, cap_font, theme.SIZE_MICRO_CAPS, if (focused or active) self.dyeMuted(1.0) else theme.COLOR_PEWTER, 24);
+            text(name_fit.s, theme.FONT_SERIF, name_fit.size, if (focused) self.dyeInk(1.0) else if (active) theme.COLOR_INK else theme.COLOR_STONE, 38);
+            // 2px underline: Warm Ivory when focused, dyed line when active.
             open(.{
                 .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(2) } },
-                .backgroundColor = if (active) theme.COLOR_ACCENT else theme.COLOR_TRANSPARENT,
+                .backgroundColor = if (focused and active) theme.COLOR_FOCUS_RING else if (active) self.dyeLine(1.0) else theme.COLOR_TRANSPARENT,
             });
             close();
             close();
@@ -3627,20 +3685,9 @@ pub const VelvetUi = struct {
                 .removed, .restoring => .undo,
             },
         };
-        // Fill follows FOCUS (not "primary"): focused = solid warm ivory + obsidian ink + quiet lamp bloom;
-        // everything else rests in smoked basalt with a hairline rim, so OK's target is never ambiguous.
-        const glow: ?*anyopaque = if (focused) self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
-            .fill_top = .{ 0.965, 0.953, 0.937, 1.0 },
-            .fill_bottom = .{ 0.925, 0.910, 0.886, 1.0 },
-            .border_color = .{ 0, 0, 0, 0 },
-            .border_width = 0.0,
-            .glow_color = theme.RGB_ACCENT,
-            .glow_strength = 0.18,
-            .glow_spread = 22.0,
-            .corner_radius = 12.0,
-            .fill_fraction = 0.0,
-            .fill_accent = .{ 0, 0, 0, 0 },
-        } } }) else null;
+        // Velvet v3: focused button wears dyed With-Nap fill + 2px inset Warm Ivory ring + dye.ink;
+        // resting primary CTA (Play / Resume) wears Against-Nap + 1px sheen rim; resting secondary is smoked basalt.
+        const glow: ?*anyopaque = if (focused) self.focusedButtonPill(12.0, 22.0, 1.0) else null;
         open(.{
             .layout = .{
                 .sizing = fixed(width, 64),
@@ -3649,13 +3696,13 @@ pub const VelvetUi = struct {
                 .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             },
-            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.rgba(242, 239, 234, 20),
+            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else if (primary) self.dyeAgainst(1.0) else theme.rgba(242, 239, 234, 20),
             .cornerRadius = clay_wrap.cornerRadius(12),
-            .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else theme.withAlpha(theme.COLOR_INK, if (primary) 102 else 40), .width = clay_wrap.borderAll(1) },
+            .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else if (primary) self.dyeSheen(0.55) else theme.withAlpha(theme.COLOR_INK, 40), .width = clay_wrap.borderAll(1) },
             .clip = .{ .horizontal = true },
             .custom = .{ .customData = glow },
         });
-        const fg = if (focused) theme.COLOR_ON_ACCENT else theme.COLOR_INK;
+        const fg = if (focused or primary) self.dyeInk(1.0) else theme.COLOR_INK;
         const icon_sz: f32 = if (ic == .restart) 24 else if (ic == .remove or ic == .undo) 22 else 20;
         const font = if (focused or primary) theme.FONT_BOLD else theme.FONT_REGULAR;
         const fitted = self.fitText(label, font, theme.SIZE_BUTTON, 18, @max(64.0, width - 40.0 - icon_sz - 12.0));
@@ -3671,7 +3718,7 @@ pub const VelvetUi = struct {
         self.buildBackdrop(app, .editorial);
         const series = &app.series;
 
-        // Top: ← TV Shows (serif) + clock
+        // Top: ← TV Shows + Mono clock
         open(.{
             .layout = .{
                 .sizing = fixed(theme.VIRTUAL_WIDTH - SERIES_LEFT_X - PAD_X, TOPBAR_H),
@@ -3684,7 +3731,7 @@ pub const VelvetUi = struct {
         text(app.section.label(), theme.FONT_SERIF, theme.SIZE_WORDMARK, theme.COLOR_INK, 52);
         growX();
         var clk_buf: [24]u8 = undefined;
-        text(self.dupeStr(app.clock.formatNow(&clk_buf)), theme.FONT_REGULAR, theme.SIZE_CLOCK, theme.COLOR_INK, 34);
+        text(self.dupeStr(app.clock.formatNow(&clk_buf)), theme.FONT_MONO, theme.SIZE_CLOCK, theme.COLOR_INK, 34);
         close();
 
         // ---- Left editorial column
@@ -3758,13 +3805,13 @@ pub const VelvetUi = struct {
                     .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
                 } });
                 open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() }, .childGap = 4, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
-                const col = if (focused) theme.COLOR_ACCENT else if (active) theme.COLOR_INK else theme.COLOR_PEWTER;
+                const col = if (focused or active) theme.COLOR_INK else theme.COLOR_PEWTER;
                 const name_width = SERIES_LEFT_W - 190;
                 const fit = self.fitText(s.name, theme.FONT_SERIF, theme.SIZE_SEASON, 30, name_width);
                 text(fit.s, theme.FONT_SERIF, fit.size, col, 50);
                 open(.{
                     .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(2) } },
-                    .backgroundColor = if (active or focused) theme.COLOR_ACCENT else theme.COLOR_TRANSPARENT,
+                    .backgroundColor = if (focused) theme.COLOR_FOCUS_RING else if (active) self.dyeLine(1.0) else theme.COLOR_TRANSPARENT,
                 });
                 close();
                 close();
@@ -3922,7 +3969,7 @@ pub const VelvetUi = struct {
             },
             .backgroundColor = if (ring_alpha > 0.02) theme.COLOR_TRANSPARENT else theme.rgba(242, 239, 234, 10.0 * e),
             .cornerRadius = clay_wrap.cornerRadius(16),
-            .custom = .{ .customData = if (ring_alpha > 0.02) self.lamp(16, 26, 0.045, ring_alpha) else null },
+            .custom = .{ .customData = if (ring_alpha > 0.02) self.lamp(16, 26, 0.065, ring_alpha) else null },
             .clip = .{ .vertical = true },
         });
 
@@ -3965,12 +4012,12 @@ pub const VelvetUi = struct {
                 kicker = self.fmt("Episode {d}  ·  {d} min", .{ ep.episode, ep.runtime_mins orelse 0 });
             }
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(30) }, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
-            text(kicker, theme.FONT_REGULAR, theme.SIZE_HINT, if (is_next or ep.inProgress()) theme.COLOR_ACCENT else theme.COLOR_STONE, 30);
+            text(kicker, theme.FONT_REGULAR, theme.SIZE_HINT, if (is_next or ep.inProgress() or focused_row) self.dyeMuted(1.0) else theme.COLOR_STONE, 30);
             if (ep.displayRating()) |r| {
                 open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(30) }, .padding = .{ .left = 10 }, .childGap = 8, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
-                dot(theme.COLOR_PEWTER, theme.SIZE_HINT);
-                self.icon(.star, @floatFromInt(theme.SIZE_HINT - 6), theme.N_STONE);
-                text(self.fmt("{d:.1}", .{r}), theme.FONT_REGULAR, theme.SIZE_HINT, theme.COLOR_STONE, 30);
+                dot(if (focused_row) self.dyeMuted(0.75) else theme.COLOR_PEWTER, theme.SIZE_HINT);
+                self.icon(.star, @floatFromInt(theme.SIZE_HINT - 6), if (focused_row) theme.rgbNorm(self.ui_dye.muted, 1.0) else theme.N_STONE);
+                text(self.fmt("{d:.1}", .{r}), theme.FONT_REGULAR, theme.SIZE_HINT, if (focused_row) self.dyeMuted(1.0) else theme.COLOR_STONE, 30);
                 close();
             }
             growX();
@@ -3983,9 +4030,9 @@ pub const VelvetUi = struct {
             close();
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(52) }, .childGap = 18, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT }, .clip = .{ .horizontal = true, .vertical = true } });
             if (!is_slate) {
-                text(self.fmt("{d}", .{ep.episode}), theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE_FOCUS, theme.COLOR_PEWTER, 52);
+                text(self.fmt("{d}", .{ep.episode}), theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE_FOCUS, if (focused_row) self.dyeMuted(1.0) else theme.COLOR_PEWTER, 52);
             }
-            text(self.fitText(ep.title, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE_FOCUS, theme.SIZE_EPISODE_TITLE_FOCUS, if (is_slate) 610 else 560).s, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE_FOCUS, theme.COLOR_INK, 52);
+            text(self.fitText(ep.title, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE_FOCUS, theme.SIZE_EPISODE_TITLE_FOCUS, if (is_slate) 610 else 560).s, theme.FONT_SERIF, theme.SIZE_EPISODE_TITLE_FOCUS, if (focused_row) self.dyeInk(1.0) else theme.COLOR_INK, 52);
             close();
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(99) } }, .clip = .{ .vertical = true } });
             textWrap(self.clampLines(ep.overview, theme.FONT_REGULAR, theme.SIZE_BODY, EP_LIST_W - 456.0, 3), theme.FONT_REGULAR, theme.SIZE_BODY, theme.COLOR_BODY, 33);
@@ -4168,11 +4215,11 @@ pub const VelvetUi = struct {
             },
             .backgroundColor = theme.rgba(242, 239, 234, 14.0 * a),
             .cornerRadius = clay_wrap.cornerRadius(12),
-            .border = .{ .color = theme.withAlpha(theme.COLOR_ACCENT, 58.0 * a), .width = clay_wrap.borderAll(1) },
+            .border = .{ .color = self.dyeLine(0.45 * a), .width = clay_wrap.borderAll(1) },
         });
 
-        microCaps("START", theme.fade(theme.COLOR_ACCENT, a));
-        text("0:00", if (fresh) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(if (fresh) theme.COLOR_INK else theme.COLOR_PEWTER, a), 28);
+        microCaps("START", self.dyeMuted(a));
+        text("0:00", theme.FONT_MONO, theme.SIZE_HINT, theme.fade(if (fresh) theme.COLOR_INK else theme.COLOR_STONE, a), 28);
 
         // Two-stop inline track (440x24)
         open(.{ .layout = .{ .sizing = fixed(track_w, 24), .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER } } });
@@ -4188,17 +4235,17 @@ pub const VelvetUi = struct {
         open(.{
             .layout = .{ .sizing = fixed(saved_w, 4) },
             .floating = .{ .offset = .{ .x = 0, .y = 10 }, .zIndex = 62, .attachTo = clay.CLAY_ATTACH_TO_PARENT },
-            .backgroundColor = theme.withAlpha(theme.COLOR_ACCENT, 70.0 * a),
+            .backgroundColor = self.dyeLine(0.32 * a),
             .cornerRadius = clay_wrap.cornerRadius(2),
         });
         close();
-        // Live champagne fill
+        // Live dyed fill
         if (lamp_frac > 0.005) {
             const fill_w = @min(track_w, @max(4.0, track_w * lamp_frac));
             open(.{
                 .layout = .{ .sizing = fixed(fill_w, 4) },
                 .floating = .{ .offset = .{ .x = 0, .y = 10 }, .zIndex = 63, .attachTo = clay.CLAY_ATTACH_TO_PARENT },
-                .backgroundColor = theme.fade(theme.COLOR_ACCENT, a),
+                .backgroundColor = self.dyeLine(a),
                 .cornerRadius = clay_wrap.cornerRadius(2),
             });
             close();
@@ -4218,7 +4265,7 @@ pub const VelvetUi = struct {
             self.fmt("Resume · {s}", .{self.dupeStr(core.clock.formatDurationSecs(@floatCast(p.position_secs), &pos_buf))})
         else
             self.fmt("Resume · {d}%", .{@as(u32, @intFromFloat(@round(std.math.clamp(p.percent, 0.0, 100.0))))});
-        text(active_label, theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_ACCENT, a), 28);
+        text(active_label, theme.FONT_BOLD, theme.SIZE_HINT, self.dyeMuted(a), 28);
 
         growX();
         const mins_opt = if (fresh) sp.totalMins() else sp.remainingMins();
@@ -4230,21 +4277,22 @@ pub const VelvetUi = struct {
                 (if (mins >= 60) self.fmt("{d}h {d}m left", .{ mins / 60, mins % 60 }) else self.fmt("{d}m left", .{mins}));
             text(dur_label, theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
             dot(theme.fade(theme.COLOR_PEWTER, a), theme.SIZE_HINT);
-            text(self.fmt("Ends at {s}", .{ends_str}), theme.FONT_BOLD, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
+            text(self.fmt("Ends at {s}", .{ends_str}), theme.FONT_MONO, theme.SIZE_HINT, theme.fade(theme.COLOR_INK, a), 28);
         }
         close();
     }
 
-    /// SDF stop dot (solid champagne with lamp glow when lit; hollow obsidian ring when resting).
-    fn cueStopDot(self: *VelvetUi, cx: f32, cy: f32, lit: bool, champagne_ring: bool, a: f32, z: i16, attach_parent: bool) void {
+    /// SDF stop dot (solid dyed line with sheen glow when lit; hollow obsidian ring when resting).
+    fn cueStopDot(self: *VelvetUi, cx: f32, cy: f32, lit: bool, dye_ring: bool, a: f32, z: i16, attach_parent: bool) void {
         const size: f32 = if (lit) 18.0 else 14.0;
         const rad: f32 = size * 0.5;
+        const line_n = theme.rgbNorm(self.ui_dye.line, a);
         const pill = custom.CustomElement{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
-            .fill_top = if (lit) .{ theme.RGB_ACCENT[0], theme.RGB_ACCENT[1], theme.RGB_ACCENT[2], a } else .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], a },
-            .fill_bottom = if (lit) .{ theme.RGB_ACCENT[0], theme.RGB_ACCENT[1], theme.RGB_ACCENT[2], a } else .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], a },
-            .border_color = if (lit) .{ 0, 0, 0, 0 } else if (champagne_ring) .{ theme.RGB_ACCENT[0], theme.RGB_ACCENT[1], theme.RGB_ACCENT[2], 0.90 * a } else .{ theme.N_PEWTER[0], theme.N_PEWTER[1], theme.N_PEWTER[2], 0.85 * a },
+            .fill_top = if (lit) line_n else .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], a },
+            .fill_bottom = if (lit) line_n else .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], a },
+            .border_color = if (lit) .{ 0, 0, 0, 0 } else if (dye_ring) theme.rgbNorm(self.ui_dye.line, 0.90 * a) else .{ theme.N_PEWTER[0], theme.N_PEWTER[1], theme.N_PEWTER[2], 0.85 * a },
             .border_width = if (lit) 0.0 else 2.0,
-            .glow_color = theme.RGB_ACCENT,
+            .glow_color = theme.rgb3(self.ui_dye.sheen),
             .glow_strength = if (lit) 0.22 * a else 0.0,
             .glow_spread = 14.0,
             .corner_radius = rad,
@@ -4312,7 +4360,7 @@ pub const VelvetUi = struct {
             },
             .floating = rootFloat(PAD_X, 768.0 + rise_y, 70),
         });
-        microCaps("STARTING POINT", theme.fade(theme.COLOR_ACCENT, a));
+        microCaps("STARTING POINT", self.dyeMuted(a));
 
         open(.{ .layout = .{
             .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
@@ -4341,7 +4389,7 @@ pub const VelvetUi = struct {
             open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() }, .childGap = 10, .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER }, .layoutDirection = clay.CLAY_LEFT_TO_RIGHT } });
             text(dur_label, theme.FONT_REGULAR, theme.SIZE_METADATA, theme.fade(theme.COLOR_STONE, a), 36);
             dot(theme.fade(theme.COLOR_PEWTER, a), theme.SIZE_METADATA);
-            text(self.fmt("Ends at {s}", .{ends_str}), theme.FONT_BOLD, theme.SIZE_METADATA, theme.fade(theme.COLOR_INK, a), 36);
+            text(self.fmt("Ends at {s}", .{ends_str}), theme.FONT_MONO, theme.SIZE_CLOCK, theme.fade(theme.COLOR_INK, a), 36);
             close();
         }
         close();
@@ -4366,17 +4414,17 @@ pub const VelvetUi = struct {
         open(.{
             .layout = .{ .sizing = fixed(saved_w, 4.0) },
             .floating = rootFloat(track_x, track_y, 71),
-            .backgroundColor = theme.withAlpha(theme.COLOR_ACCENT, 64.0 * a),
+            .backgroundColor = self.dyeLine(0.30 * a),
             .cornerRadius = clay_wrap.cornerRadius(2),
         });
         close();
-        // Active champagne fill tracking lamp_frac spring
+        // Active dyed fill tracking lamp_frac spring
         if (lamp_frac > 0.005) {
             const fill_w = @min(track_w, @max(4.0, track_w * lamp_frac));
             open(.{
                 .layout = .{ .sizing = fixed(fill_w, 4.0) },
                 .floating = rootFloat(track_x, track_y, 72),
-                .backgroundColor = theme.fade(theme.COLOR_ACCENT, a),
+                .backgroundColor = self.dyeLine(a),
                 .cornerRadius = clay_wrap.cornerRadius(2),
             });
             close();
@@ -4394,7 +4442,7 @@ pub const VelvetUi = struct {
                     },
                     .floating = rootFloat(track_x + track_w + 12.0, track_cy - 14.0, 72),
                 });
-                text(dur_str, theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
+                text(dur_str, theme.FONT_MONO, theme.SIZE_HINT, theme.fade(theme.COLOR_STONE, a), 28);
                 close();
             }
         }
@@ -4441,7 +4489,7 @@ pub const VelvetUi = struct {
             const res_x: f32 = std.math.clamp(stop_x - res_w * 0.5, min_res_x, max_res_x);
             const stem_top: f32 = track_cy + 9.0;
             const stem_h: f32 = @max(4.0, plate_y - stem_top);
-            const stem_col = theme.withAlpha(theme.COLOR_ACCENT, 168.0 * a);
+            const stem_col = self.dyeLine(0.75 * a);
 
             // Connecting 1px champagne stem from lit stop down to focused plate (with stepped bridge when < ~18% or at head)
             if (fresh) {
@@ -4536,9 +4584,9 @@ pub const VelvetUi = struct {
             0 => "—",
             else => "SD",
         };
-        const res_col = if (unknown_res) theme.COLOR_PEWTER else if (sel and !vetoed) theme.COLOR_ACCENT else theme.COLOR_INK;
+        const res_col = if (unknown_res) theme.fade(theme.COLOR_PEWTER, row_a) else if (sel and !vetoed) self.dyeInk(row_a) else theme.fade(theme.COLOR_INK, row_a);
         open(.{ .layout = .{ .sizing = fixed(104, 60), .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER } } });
-        text(res, theme.FONT_SERIF, if (res.len <= 3) 40 else 30, theme.fade(res_col, row_a), 50);
+        text(res, theme.FONT_SERIF, if (res.len <= 3) 40 else 30, res_col, 50);
         close();
 
         open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFixed(850), .height = clay_wrap.sizingFit() }, .childGap = 6, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM }, .clip = .{ .horizontal = true } });
@@ -4546,22 +4594,22 @@ pub const VelvetUi = struct {
         var sz_buf: [24]u8 = undefined;
         const size_str = self.dupeStr(core.clock.formatFileSize(cand.size_bytes, &sz_buf));
         if (cand.provenance) |prov| {
-            const prov_col = if (sel) theme.COLOR_INK else if (verified) theme.COLOR_BODY else theme.COLOR_STONE;
+            const prov_col = if (sel) self.dyeInk(row_a) else if (verified) theme.fade(theme.COLOR_BODY, row_a) else theme.fade(theme.COLOR_STONE, row_a);
             const prov_line = if (cand.size_bytes > 0 and size_str.len > 0)
                 self.fmt("{s}  ·  {s}", .{ prov, size_str })
             else
                 prov;
-            text(prov_line, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(prov_col, row_a), 30);
+            text(prov_line, theme.FONT_REGULAR, theme.SIZE_BODY, prov_col, 30);
         } else {
             const hdr = if (cand.parsed.hdr.len > 0 and !std.mem.eql(u8, cand.parsed.hdr, "SDR")) self.fmt("{s}  ·  ", .{cand.parsed.hdr}) else "";
             const kind = if (cand.parsed.is_remux) "Remux  ·  " else if (cand.parsed.is_webdl) "WEB-DL  ·  " else "";
-            text(self.fmt("{s}{s}{s}  ·  {s} {s}  ·  {s}", .{ kind, hdr, cand.parsed.codec, cand.parsed.audio, cand.parsed.channels, size_str }), theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(if (sel) theme.COLOR_INK else theme.COLOR_BODY, row_a), 30);
+            text(self.fmt("{s}{s}{s}  ·  {s} {s}  ·  {s}", .{ kind, hdr, cand.parsed.codec, cand.parsed.audio, cand.parsed.channels, size_str }), theme.FONT_REGULAR, theme.SIZE_BODY, if (sel) self.dyeInk(row_a) else theme.fade(theme.COLOR_BODY, row_a), 30);
         }
         if (vetoed) {
-            // Render the plain-English veto reason in the wide middle column at full Stone contrast
+            // Render the plain-English veto reason in the wide middle column at full contrast
             // (>= 4.5:1) so it never clips inside the narrow right column or fades below legibility.
             const reason = cand.veto_line orelse "Not recommended for this TV";
-            text(reason, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.fade(theme.COLOR_STONE, a), 26);
+            text(reason, theme.FONT_REGULAR, theme.SIZE_OPTICAL, if (sel) self.dyeMuted(a) else theme.fade(theme.COLOR_STONE, a), 26);
         } else if (sel) {
             // The raw release filename only on the selected row: quiet, decision-supporting detail.
             const trunc_title = blk: {
@@ -4570,7 +4618,7 @@ pub const VelvetUi = struct {
                 const end = core.state.utf8Floor(cand.raw_title, max_len - 1);
                 break :blk self.fmt("{s}…", .{cand.raw_title[0..end]});
             };
-            text(trunc_title, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.fade(theme.COLOR_PEWTER, row_a), 26);
+            text(trunc_title, theme.FONT_REGULAR, theme.SIZE_OPTICAL, self.dyeMuted(row_a), 26);
         }
         close();
 
@@ -4580,7 +4628,8 @@ pub const VelvetUi = struct {
             (if (cand.debrid_provider) |dp| self.fmt("Cached · {s}", .{dp}) else "Cached")
         else
             self.fmt("{d} seeders", .{cand.seeders});
-        text(avail, theme.FONT_REGULAR, theme.SIZE_HINT, theme.fade(if (cand.cached and !vetoed) theme.COLOR_INK else theme.COLOR_STONE, row_a), 30);
+        const avail_col = if (sel) self.dyeInk(row_a) else if (cand.cached and !vetoed) theme.fade(theme.COLOR_INK, row_a) else theme.fade(theme.COLOR_STONE, row_a);
+        text(avail, theme.FONT_REGULAR, theme.SIZE_HINT, avail_col, 30);
         const proven_here = (cand.why & (@as(u64, 1) << 27)) != 0;
         const sub_status: []const u8 = if (vetoed)
             ""
@@ -4597,9 +4646,8 @@ pub const VelvetUi = struct {
         else
             "";
         if (sub_status.len > 0) {
-            const sub_col = if (proven_here or cand.optical_badge == .optical_native) theme.COLOR_STONE else theme.COLOR_PEWTER;
-            // Monochrome stone hierarchy for codec / optical / provenance specs (zero neon pills)
-            text(sub_status, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.fade(sub_col, row_a), 26);
+            const sub_col = if (sel) self.dyeMuted(row_a) else if (proven_here or cand.optical_badge == .optical_native) theme.fade(theme.COLOR_STONE, row_a) else theme.fade(theme.COLOR_PEWTER, row_a);
+            text(sub_status, theme.FONT_REGULAR, theme.SIZE_OPTICAL, sub_col, 26);
         }
         close();
         close();
@@ -4631,7 +4679,7 @@ pub const VelvetUi = struct {
         const queue_opt: ?*const core.types.PlaybackQueuePayload = if (app.playback_queue.payload) |*p| (if (p.active) p else null) else null;
         if (queue_opt) |q| {
             const show_name = if (q.show_title.len > 0) q.show_title else if (app.playback.title().len > 0) app.playback.title() else "Now Playing";
-            const fit_show = self.fitText(show_name, theme.FONT_SERIF, theme.SIZE_WORDMARK + 4, 28, 1320.0);
+            const fit_show = self.fitText(show_name, theme.FONT_SERIF, theme.SIZE_OSD_TITLE, 28, 1320.0);
             text(fit_show.s, theme.FONT_SERIF, fit_show.size, theme.fade(theme.COLOR_INK, a), 58);
 
             const code_str = self.fmt("S{d} · E{d}", .{ q.current_season, q.current_episode });
@@ -4658,16 +4706,16 @@ pub const VelvetUi = struct {
             close();
         } else {
             const play_title = if (app.playback.title().len > 0) app.playback.title() else "Now Playing";
-            const fit_title = self.fitText(play_title, theme.FONT_SERIF, theme.SIZE_WORDMARK + 4, 28, 1320.0);
+            const fit_title = self.fitText(play_title, theme.FONT_SERIF, theme.SIZE_OSD_TITLE, 28, 1320.0);
             text(fit_title.s, theme.FONT_SERIF, fit_title.size, theme.fade(theme.COLOR_INK, a), 58);
             if (app.playback.badge().len > 0) text(app.playback.badge(), theme.FONT_REGULAR, theme.SIZE_HINT + 2, theme.fade(theme.COLOR_STONE, a), 30);
         }
         close();
         open(.{ .layout = .{ .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() }, .padding = .{ .top = 10 }, .childGap = 18, .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT }, .layoutDirection = clay.CLAY_TOP_TO_BOTTOM } });
         var now_buf: [24]u8 = undefined;
-        text(self.dupeStr(app.clock.formatNow(&now_buf)), theme.FONT_REGULAR, theme.SIZE_CLOCK, theme.fade(theme.COLOR_INK, a), 34);
+        text(self.dupeStr(app.clock.formatNow(&now_buf)), theme.FONT_MONO, theme.SIZE_CLOCK, theme.fade(theme.COLOR_INK, a), 34);
         var end_buf: [24]u8 = undefined;
-        text(self.fmt("Ends at {s}", .{app.clock.formatEndsAt12(app.playback.displayRemainingMins(app.seek_step), &end_buf)}), theme.FONT_REGULAR, theme.SIZE_HINT + 2, theme.fade(theme.COLOR_ACCENT, a), 30);
+        text(self.fmt("Ends at {s}", .{app.clock.formatEndsAt12(app.playback.displayRemainingMins(app.seek_step), &end_buf)}), theme.FONT_MONO, theme.SIZE_HINT, self.dyeMuted(a), 30);
         close();
         close();
 
@@ -4715,7 +4763,7 @@ pub const VelvetUi = struct {
                     .cornerRadius = clay_wrap.cornerRadius(12),
                     .border = .{
                         .color = if (skip_delta != 0)
-                            theme.withAlpha(theme.COLOR_ACCENT, 120.0 * pa)
+                            self.dyeLine(0.65 * pa)
                         else
                             theme.withAlpha(theme.COLOR_INK, 44.0 * pa),
                         .width = clay_wrap.borderAll(1),
@@ -4725,7 +4773,7 @@ pub const VelvetUi = struct {
                     delta_str,
                     theme.FONT_BOLD,
                     theme.SIZE_BODY,
-                    theme.fade(if (skip_delta != 0) theme.COLOR_ACCENT else theme.COLOR_STONE, pa),
+                    if (skip_delta != 0) self.dyeInk(pa) else theme.fade(theme.COLOR_STONE, pa),
                     30,
                 );
                 if (snap_fit) |sf| {
@@ -4753,7 +4801,7 @@ pub const VelvetUi = struct {
             },
             .floating = rootFloat(PAD_X, 898, 22),
         });
-        text(pos_str, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_INK, a), 28);
+        text(pos_str, theme.FONT_MONO, theme.SIZE_CLOCK, theme.fade(theme.COLOR_INK, a), 28);
         var skip_spans = [_][2]f32{.{ 0.0, 0.0 }} ** core.types.MAX_SKIP_SEGMENTS;
         var chapter_ticks = [_]f32{0.0} ** core.types.MAX_CHAPTER_TICKS;
         if (app.playback.dur_secs >= 120.0) {
@@ -4774,7 +4822,7 @@ pub const VelvetUi = struct {
             .custom = .{ .customData = self.allocCustom(.{ .kind = .scrub_bar, .payload = .{ .scrub_bar = .{
                 .fraction = app.playback.displayProgressFraction(app.seek_step),
                 .focused = app.playback.osd_control == .scrub,
-                .accent_rgb = .{ .r = theme.RGB_ACCENT[0], .g = theme.RGB_ACCENT[1], .b = theme.RGB_ACCENT[2] },
+                .accent_rgb = self.ui_dye.line,
                 .alpha = a,
                 .thin = false,
                 .skip_spans = skip_spans,
@@ -4783,7 +4831,7 @@ pub const VelvetUi = struct {
             } } }) },
         });
         close();
-        text(dur_str, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(theme.COLOR_STONE, a), 28);
+        text(dur_str, theme.FONT_MONO, theme.SIZE_CLOCK, theme.fade(theme.COLOR_STONE, a), 28);
         close();
 
         openAbs(PAD_X, 956, CONTENT_W, 56, 22, clay.CLAY_LEFT_TO_RIGHT, 12);
@@ -4839,8 +4887,8 @@ pub const VelvetUi = struct {
         const pill_w = @min(max_w, @ceil(self.measure(fit.s, theme.FONT_REGULAR, fit.size)) + pad * 2.0);
 
         // Mirror the scrub row geometry: pos text, 20 gap, bar (shader pads the thumb 10px), 20 gap, dur.
-        const pos_w = self.measure(pos_str, theme.FONT_REGULAR, theme.SIZE_BODY);
-        const dur_w = self.measure(dur_str, theme.FONT_REGULAR, theme.SIZE_BODY);
+        const pos_w = self.measure(pos_str, theme.FONT_MONO, theme.SIZE_CLOCK);
+        const dur_w = self.measure(dur_str, theme.FONT_MONO, theme.SIZE_CLOCK);
         const bar_x = PAD_X + pos_w + 20.0;
         const bar_w = @max(pill_w, CONTENT_W - pos_w - dur_w - 40.0);
         const thumb_x = bar_x + 10.0 + (bar_w - 20.0) * app.playback.displayProgressFraction(app.seek_step);
@@ -4858,7 +4906,7 @@ pub const VelvetUi = struct {
             .backgroundColor = theme.rgba(18, 16, 14, 219.0 * a),
             .cornerRadius = clay_wrap.cornerRadius(12),
             .border = .{
-                .color = if (pending) theme.withAlpha(theme.COLOR_ACCENT, 120.0 * a) else theme.withAlpha(theme.COLOR_INK, 43.0 * a),
+                .color = if (pending) self.dyeLine(0.65 * a) else theme.withAlpha(theme.COLOR_INK, 43.0 * a),
                 .width = clay_wrap.borderAll(1),
             },
             .floating = rootFloat(@round(x), 842, 22),
@@ -4911,7 +4959,7 @@ pub const VelvetUi = struct {
             },
             .floating = rootFloat(PAD_X + dx, 956.0 - block_h + dy, 31),
         });
-        microCaps("PAUSED", theme.fade(theme.COLOR_ACCENT, ta));
+        microCaps("PAUSED", self.dyeMuted(ta));
         space(1, 14);
 
         const queue_opt: ?*const core.types.PlaybackQueuePayload = if (app.playback_queue.payload) |*q| (if (q.active) q else null) else null;
@@ -4921,7 +4969,7 @@ pub const VelvetUi = struct {
             }
             break :blk if (app.playback.title().len > 0) app.playback.title() else "Now Playing";
         };
-        const fit = self.fitText(raw_title, theme.FONT_SERIF, 72, 44, block_w);
+        const fit = self.fitText(raw_title, theme.FONT_SERIF, theme.SIZE_HERO_SERIF, 44, block_w);
         text(fit.s, theme.FONT_SERIF, fit.size, theme.fade(theme.COLOR_INK, ta), fit.size + 8);
         if (queue_opt) |q| {
             space(1, 6); // keeps title descenders clear of the episode line's caps
@@ -4943,7 +4991,7 @@ pub const VelvetUi = struct {
             // One single-spaced middle dot, like the episode line above it.
             break :blk self.fmt("{s} / {s} · Ends at {s}", .{ pos_str, dur_str, ends });
         } else pos_str;
-        text(time_line, theme.FONT_REGULAR, 25, theme.fade(theme.COLOR_STONE, ta), 34);
+        text(time_line, theme.FONT_MONO, theme.SIZE_CLOCK, theme.fade(theme.COLOR_STONE, ta), 34);
         if (app.playback_info.print) |print| {
             if (print.len > 0) {
                 space(1, 10);
@@ -5018,7 +5066,7 @@ pub const VelvetUi = struct {
                 .scale = 1.0,
                 .luminance = 0.96,
                 .halo = 0.0,
-                .focus_rgb = core.Rgb.fromU8(.{ 233, 218, 187 }),
+                .focus_rgb = self.ui_dye.sheen,
                 .ambient_rgb = app.palette.ambient.current,
                 .corner_radius = 12.0,
                 .reduced_motion = app.reduced_motion,
@@ -5031,7 +5079,7 @@ pub const VelvetUi = struct {
         });
         close();
 
-        // Right: Eyebrow + serif title + solid Warm Ivory primary button flush with still bottom
+        // Right: Eyebrow + title + dyed With-Nap primary button flush with still bottom
         open(.{ .layout = .{
             .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(still_h) },
             .childGap = 0,
@@ -5041,7 +5089,7 @@ pub const VelvetUi = struct {
             self.fmt("UP NEXT · S{d} · E{d} · {d} MIN", .{ nxt.season, nxt.episode, m })
         else
             self.fmt("UP NEXT · S{d} · E{d}", .{ nxt.season, nxt.episode });
-        microCaps(kicker, theme.fade(theme.COLOR_ACCENT, a));
+        microCaps(kicker, self.dyeMuted(a));
         space(1, 6);
         const clamped_title = self.clampLines(nxt.title, theme.FONT_SERIF, 30, 374.0, 2);
         textWrap(clamped_title, theme.FONT_SERIF, 30, theme.fade(theme.COLOR_INK, a), 35);
@@ -5053,18 +5101,7 @@ pub const VelvetUi = struct {
             .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
             .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
         } });
-        const glow = self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
-            .fill_top = .{ 0.965, 0.953, 0.937, a },
-            .fill_bottom = .{ 0.925, 0.910, 0.886, a },
-            .border_color = .{ 0, 0, 0, 0 },
-            .border_width = 0.0,
-            .glow_color = theme.RGB_ACCENT,
-            .glow_strength = 0.16 * a,
-            .glow_spread = 16.0,
-            .corner_radius = 12.0,
-            .fill_fraction = 0.0,
-            .fill_accent = .{ 0, 0, 0, 0 },
-        } } });
+        const glow = self.focusedButtonPill(12.0, 16.0, a);
         const btn_label = if (counting)
             self.fmt("Play Next · {d}s", .{@as(u32, @intFromFloat(@ceil(@max(0.01, app.up_next_countdown_secs))))})
         else
@@ -5083,8 +5120,9 @@ pub const VelvetUi = struct {
             .cornerRadius = clay_wrap.cornerRadius(12),
             .custom = .{ .customData = glow },
         });
-        self.icon(.play, 16, theme.norm(theme.fade(theme.COLOR_ON_ACCENT, a)));
-        text(btn_label, theme.FONT_BOLD, theme.SIZE_BODY, theme.fade(theme.COLOR_ON_ACCENT, a), 28);
+        const btn_fg = self.dyeInk(a);
+        self.icon(.play, 16, theme.norm(btn_fg));
+        text(btn_label, theme.FONT_BOLD, theme.SIZE_BODY, btn_fg, 28);
         close();
         growX();
         open(.{ .layout = .{
@@ -5100,7 +5138,7 @@ pub const VelvetUi = struct {
         close();
         close();
 
-        // Linear 4px Quiet Champagne countdown bar spanning the card base (honest 8s grace window)
+        // Linear 4px dyed countdown bar spanning the card base (honest 8s grace window)
         if (counting) {
             const bar_w: f32 = card_w - 44.0;
             const fill_up: f32 = std.math.clamp(1.0 - (app.up_next_countdown_secs / core.state.UP_NEXT_COUNTDOWN_SECS), 0.0, 1.0);
@@ -5113,7 +5151,7 @@ pub const VelvetUi = struct {
                 .cornerRadius = clay_wrap.cornerRadius(2),
             });
             const fill_w = @max(4.0, bar_w * fill_up);
-            rect(fill_w, 4.0, theme.fade(theme.COLOR_ACCENT, a), 2.0);
+            rect(fill_w, 4.0, self.dyeLine(a), 2.0);
             close();
         }
         close();
@@ -5131,31 +5169,9 @@ pub const VelvetUi = struct {
 
         const slide: f32 = if (app.reduced_motion or flashing) 0.0 else (1.0 - a) * 12.0;
         const pill_bg = if (flashing)
-            self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
-                .fill_top = .{ 0.965, 0.953, 0.937, a },
-                .fill_bottom = .{ 0.925, 0.910, 0.886, a },
-                .border_color = .{ 0, 0, 0, 0 },
-                .border_width = 0.0,
-                .glow_color = theme.RGB_ACCENT,
-                .glow_strength = 0.18 * a,
-                .glow_spread = 16.0,
-                .corner_radius = 12.0,
-                .fill_fraction = 0.0,
-                .fill_accent = .{ 0, 0, 0, 0 },
-            } } })
+            self.focusedButtonPill(12.0, 18.0, a)
         else
-            self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
-                .fill_top = .{ 26.0 / 255.0, 22.0 / 255.0, 19.0 / 255.0, 0.92 * a },
-                .fill_bottom = .{ 14.0 / 255.0, 12.0 / 255.0, 10.0 / 255.0, 0.96 * a },
-                .border_color = .{ theme.RGB_ACCENT[0], theme.RGB_ACCENT[1], theme.RGB_ACCENT[2], 0.96 * a },
-                .border_width = 2.0,
-                .glow_color = theme.RGB_ACCENT,
-                .glow_strength = 0.16 * a,
-                .glow_spread = 16.0,
-                .corner_radius = 12.0,
-                .fill_fraction = 0.0,
-                .fill_accent = .{ 0, 0, 0, 0 },
-            } } });
+            self.lamp(12.0, 16.0, 0.08, a);
 
         open(.{
             .layout = .{
@@ -5177,7 +5193,7 @@ pub const VelvetUi = struct {
             .custom = .{ .customData = pill_bg },
         });
         const is_anime = if (app.playback_queue.payload) |*q| (q.active and q.is_anime) else false;
-        const ink = if (flashing) theme.fade(theme.COLOR_ON_ACCENT, a) else theme.fade(theme.COLOR_INK, a);
+        const ink = self.dyeInk(a);
         text(kind.skipLabelFor(is_anime), theme.FONT_BOLD, theme.SIZE_BUTTON, ink, 30);
         close();
         close();
@@ -5193,7 +5209,7 @@ pub const VelvetUi = struct {
         const badge_bg = self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
             .fill_top = .{ 20.0 / 255.0, 17.0 / 255.0, 15.0 / 255.0, 0.88 * a },
             .fill_bottom = .{ 14.0 / 255.0, 12.0 / 255.0, 10.0 / 255.0, 0.90 * a },
-            .border_color = .{ theme.RGB_ACCENT[0], theme.RGB_ACCENT[1], theme.RGB_ACCENT[2], 0.47 * a },
+            .border_color = theme.rgbNorm(self.ui_dye.line, 0.55 * a),
             .border_width = 1.0,
             .glow_color = .{ 0, 0, 0 },
             .glow_strength = 0.0,
@@ -5286,15 +5302,15 @@ pub const VelvetUi = struct {
                 const s_label = if (s.season_number == 0) "Specials" else self.fmt("Season {d}", .{s.season_number});
                 const is_tab_focused = selected and seasons_focused;
                 const col = if (is_tab_focused)
-                    theme.fade(theme.COLOR_ACCENT, a)
+                    self.dyeInk(a)
                 else if (selected or loaded)
                     theme.fade(theme.COLOR_INK, a)
                 else
                     theme.fade(theme.COLOR_STONE, a);
                 const ul = if (is_tab_focused)
-                    theme.fade(theme.COLOR_ACCENT, a)
+                    theme.fade(theme.COLOR_FOCUS_RING, a)
                 else if (loaded)
-                    theme.withAlpha(theme.COLOR_INK, 190.0 * a)
+                    self.dyeLine(a)
                 else
                     theme.COLOR_TRANSPARENT;
                 open(.{
@@ -5305,7 +5321,7 @@ pub const VelvetUi = struct {
                         .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER },
                         .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
                     },
-                    .backgroundColor = if (is_tab_focused) theme.rgba(233, 218, 187, 28.0 * a) else theme.COLOR_TRANSPARENT,
+                    .backgroundColor = if (is_tab_focused) self.dyeAgainst(0.85 * a) else theme.COLOR_TRANSPARENT,
                     .cornerRadius = clay_wrap.cornerRadius(8),
                 });
                 text(s_label, if (selected or loaded) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BUTTON, col, 30);
@@ -5422,7 +5438,7 @@ pub const VelvetUi = struct {
                     .scale = anim.scale.value,
                     .luminance = anim.luminance.value,
                     .halo = anim.halo.value,
-                    .focus_rgb = core.Rgb.fromU8(.{ 233, 218, 187 }),
+                    .focus_rgb = self.ui_dye.sheen,
                     .ambient_rgb = app.palette.ambient.current,
                     .corner_radius = 12.0,
                     .reduced_motion = app.reduced_motion,
@@ -5437,7 +5453,7 @@ pub const VelvetUi = struct {
             close();
 
             if (!crosses_rail) {
-                // Metadata row: champagne reserved for the 8px playing dot; watched uses quiet radial check
+                // Metadata row: dyed line reserved for the 8px playing dot; watched uses quiet radial check
                 open(.{ .layout = .{
                     .sizing = .{ .width = clay_wrap.sizingFixed(core.state.TRAY_CARD_W), .height = clay_wrap.sizingFixed(24) },
                     .childGap = 8,
@@ -5445,7 +5461,7 @@ pub const VelvetUi = struct {
                     .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
                 } });
                 if (is_playing_ep) {
-                    rect(8, 8, theme.fade(theme.COLOR_ACCENT, a), 4);
+                    rect(8, 8, self.dyeLine(a), 4);
                 }
                 const meta_col = if (focused or is_playing_ep) theme.fade(theme.COLOR_INK, a) else theme.fade(theme.COLOR_STONE, a);
                 text(self.fmt("E{d}", .{ep.episode}), theme.FONT_BOLD, theme.SIZE_MICRO_CAPS, meta_col, 24);
@@ -5468,7 +5484,7 @@ pub const VelvetUi = struct {
                         .custom = .{ .customData = self.allocCustom(.{ .kind = .radial_progress, .payload = .{ .radial_progress = .{
                             .fraction = 1.0,
                             .watched = true,
-                            .accent_rgb = core.Rgb.fromU8(.{ 233, 218, 187 }),
+                            .accent_rgb = self.ui_dye.line,
                             .alpha = 0.80 * a,
                         } } }) },
                     });
@@ -5540,7 +5556,7 @@ pub const VelvetUi = struct {
         var clk_buf: [16]u8 = undefined;
         openAbs(PAD_X, 52, CONTENT_W, 40, 22, clay.CLAY_LEFT_TO_RIGHT, 0);
         growX();
-        text(self.dupeStr(app.clock.formatNow(&clk_buf)), theme.FONT_REGULAR, theme.SIZE_CLOCK, theme.fade(theme.COLOR_STONE, content_a), 34);
+        text(self.dupeStr(app.clock.formatNow(&clk_buf)), theme.FONT_MONO, theme.SIZE_CLOCK, theme.fade(theme.COLOR_STONE, content_a), 34);
         close();
 
         // Unified split composition on the 88px rail: editorial left column (including actions) + right 16:9 still
@@ -5560,7 +5576,7 @@ pub const VelvetUi = struct {
         } });
         if (pe.has_next) {
             const kicker = self.fmt("UP NEXT  ·  S{d} · E{d}", .{ pe.next_season, pe.next_episode });
-            microCaps(kicker, theme.fade(theme.COLOR_ACCENT, content_a));
+            microCaps(kicker, self.dyeMuted(content_a));
             space(1, 16);
             const headline = self.clampLines(pe.nextTitle(), theme.FONT_SERIF, 54, 956.0, 2);
             textWrap(headline, theme.FONT_SERIF, 54, theme.fade(theme.COLOR_INK, content_a), 62);
@@ -5581,7 +5597,7 @@ pub const VelvetUi = struct {
                 textWrap(self.clampLines(pe.nextOverview(), theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, 880.0, 3), theme.FONT_REGULAR, theme.SIZE_SYNOPSIS, theme.fade(theme.COLOR_BODY, content_a), 34);
             }
         } else {
-            microCaps(self.fmt("EPISODE COMPLETE  ·  S{d} · E{d}", .{ pe.completed_season, pe.completed_episode }), theme.fade(theme.COLOR_ACCENT, content_a));
+            microCaps(self.fmt("EPISODE COMPLETE  ·  S{d} · E{d}", .{ pe.completed_season, pe.completed_episode }), self.dyeMuted(content_a));
             space(1, 16);
             const headline_raw = if (pe.showTitle().len > 0)
                 self.fmt("All caught up on {s}", .{pe.showTitle()})
@@ -5639,7 +5655,7 @@ pub const VelvetUi = struct {
                 .scale = 1.0,
                 .luminance = 0.96,
                 .halo = 0.0,
-                .focus_rgb = core.Rgb.fromU8(.{ 233, 218, 187 }),
+                .focus_rgb = self.ui_dye.sheen,
                 .ambient_rgb = app.palette.ambient.current,
                 .corner_radius = 14.0,
                 .reduced_motion = app.reduced_motion,
@@ -5678,18 +5694,7 @@ pub const VelvetUi = struct {
 
     fn postEpisodeButton(self: *VelvetUi, label: []const u8, ic: custom.IconKind, focused: bool, countdown: bool, fill_up: f32, fixed_w: f32, a: f32) void {
         const bg: ?*anyopaque = if (focused)
-            self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
-                .fill_top = .{ 0.965, 0.953, 0.937, a },
-                .fill_bottom = .{ 0.925, 0.910, 0.886, a },
-                .border_color = .{ 0, 0, 0, 0 },
-                .border_width = 0.0,
-                .glow_color = theme.RGB_ACCENT,
-                .glow_strength = 0.18 * a,
-                .glow_spread = 20.0,
-                .corner_radius = 12.0,
-                .fill_fraction = 0.0,
-                .fill_accent = .{ 0, 0, 0, 0 },
-            } } })
+            self.focusedButtonPill(12.0, 20.0, a)
         else
             null;
         open(.{
@@ -5715,12 +5720,12 @@ pub const VelvetUi = struct {
             .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
             .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
         } });
-        const fg_c = if (focused) theme.fade(theme.COLOR_ON_ACCENT, a) else theme.fade(theme.COLOR_INK, a);
+        const fg_c = if (focused) self.dyeInk(a) else theme.fade(theme.COLOR_INK, a);
         self.icon(ic, 20, theme.norm(fg_c));
         text(label, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BUTTON, fg_c, 34);
         close();
         growY();
-        // Crisp 4px bottom progress bar filling 0->100% inside the solid Warm Ivory pill (no vertical split through text)
+        // Crisp 4px bottom progress bar filling 0->100% inside the focused dyed pill
         if (countdown and focused) {
             const bar_w: f32 = if (fixed_w > 48.0) fixed_w - 44.0 else 220.0;
             open(.{
@@ -5728,35 +5733,24 @@ pub const VelvetUi = struct {
                     .sizing = fixed(bar_w, 4),
                     .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
                 },
-                .backgroundColor = theme.rgba(18, 16, 14, 48.0 * a),
+                .backgroundColor = theme.rgba(245, 239, 234, 52.0 * a),
                 .cornerRadius = clay_wrap.cornerRadius(2),
             });
             const fill_w = @max(4.0, bar_w * std.math.clamp(fill_up, 0.0, 1.0));
-            rect(fill_w, 4.0, theme.rgba(18, 16, 14, 195.0 * a), 2.0);
+            rect(fill_w, 4.0, self.dyeInk(a), 2.0);
             close();
             space(1, 5);
         }
         close();
     }
 
-    /// OSD pill: solid warm-ivory + obsidian ink when focused (unmistakable at 10ft), quiet translucent plate when resting.
+    /// OSD pill: dyed With-Nap + 2px inset Warm Ivory ring when focused, quiet translucent plate when resting.
     fn osdButton(self: *VelvetUi, label: []const u8, value: []const u8, ic: custom.IconKind, focused: bool, a: f32) void {
         self.osdButtonW(label, value, ic, focused, a, 220.0);
     }
 
     fn osdButtonW(self: *VelvetUi, label: []const u8, value: []const u8, ic: custom.IconKind, focused: bool, a: f32, value_max_w: f32) void {
-        const glow: ?*anyopaque = if (focused) self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
-            .fill_top = .{ 0.965, 0.953, 0.937, a },
-            .fill_bottom = .{ 0.925, 0.910, 0.886, a },
-            .border_color = .{ 0, 0, 0, 0 },
-            .border_width = 0.0,
-            .glow_color = theme.RGB_ACCENT,
-            .glow_strength = 0.18 * a,
-            .glow_spread = 20.0,
-            .corner_radius = 12.0,
-            .fill_fraction = 0.0,
-            .fill_accent = .{ 0, 0, 0, 0 },
-        } } }) else null;
+        const glow: ?*anyopaque = if (focused) self.focusedButtonPill(12.0, 20.0, a) else null;
         open(.{
             .layout = .{
                 .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(56) },
@@ -5770,8 +5764,8 @@ pub const VelvetUi = struct {
             .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else theme.withAlpha(theme.COLOR_INK, 34.0 * a), .width = clay_wrap.borderAll(1) },
             .custom = .{ .customData = glow },
         });
-        const fg_primary = if (focused) theme.fade(theme.COLOR_ON_ACCENT, a) else theme.fade(theme.COLOR_INK, a);
-        const fg_secondary = if (focused) theme.rgba(10, 9, 8, 175.0 * a) else theme.fade(theme.COLOR_STONE, a);
+        const fg_primary = if (focused) self.dyeInk(a) else theme.fade(theme.COLOR_INK, a);
+        const fg_secondary = if (focused) self.dyeInk(a) else theme.fade(theme.COLOR_STONE, a);
         self.icon(ic, 18, theme.norm(fg_primary));
         if (value.len > 0) {
             const val_font = if (focused) theme.FONT_BOLD else theme.FONT_REGULAR;
@@ -5871,7 +5865,7 @@ pub const VelvetUi = struct {
             if (app.railTabAvailable(tab_kind)) {
                 const active = app.playback_rail.tab == tab_kind;
                 const focused = tabs_focused and active;
-                const fg = if (focused) theme.COLOR_ACCENT else if (active) theme.COLOR_INK else theme.COLOR_STONE;
+                const fg = if (focused or active) theme.COLOR_INK else theme.COLOR_STONE;
                 open(.{ .layout = .{
                     .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(48) },
                     .childGap = 8,
@@ -5887,7 +5881,7 @@ pub const VelvetUi = struct {
                 if (active) {
                     open(.{
                         .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(3) } },
-                        .backgroundColor = theme.fade(if (tabs_focused) theme.COLOR_ACCENT else theme.COLOR_INK, t),
+                        .backgroundColor = if (tabs_focused) theme.fade(theme.COLOR_FOCUS_RING, t) else self.dyeLine(t),
                         .cornerRadius = clay_wrap.cornerRadius(2),
                     });
                     close();
@@ -5926,7 +5920,7 @@ pub const VelvetUi = struct {
                 else
                     null;
                 var left_label: []const u8 = undefined;
-                var left_color = theme.fade(theme.COLOR_ACCENT, t);
+                var left_color = self.dyeMuted(t);
                 if (app.playback.subtitle_tracks.len == 0) {
                     left_label = if (!app.playback.tracks_hydrated)
                         "SUBTITLE TRACKS"
@@ -5968,7 +5962,7 @@ pub const VelvetUi = struct {
                 microCaps(app.effectiveAudioOutput().label(), theme.fade(theme.COLOR_STONE, t));
             },
             .style => {
-                microCaps("PROJECTION GLASS", theme.fade(theme.COLOR_ACCENT, t));
+                microCaps("PROJECTION GLASS", self.dyeMuted(t));
                 growX();
                 const live_note: []const u8 = switch (style_status) {
                     .loading => "Checking tracks…",
@@ -5980,7 +5974,7 @@ pub const VelvetUi = struct {
                 text(live_note, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.fade(theme.COLOR_PEWTER, t), 24);
             },
             .picture => {
-                microCaps("PICTURE", theme.fade(theme.COLOR_ACCENT, t));
+                microCaps("PICTURE", self.dyeMuted(t));
                 growX();
                 text(if (app.playback.video_fit == .fill) "Zoomed to fill" else "Whole frame", theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.fade(theme.COLOR_PEWTER, t), 24);
             },
@@ -6494,7 +6488,6 @@ pub const VelvetUi = struct {
     }
 
     fn railStyleNotice(self: *VelvetUi, w: f32, eyebrow: []const u8, body: []const u8, t: f32) void {
-        _ = self;
         open(.{
             .layout = .{
                 .sizing = .{ .width = clay_wrap.sizingFixed(w), .height = clay_wrap.sizingFit() },
@@ -6506,7 +6499,7 @@ pub const VelvetUi = struct {
             .cornerRadius = clay_wrap.cornerRadius(12),
             .border = .{ .color = theme.fade(theme.COLOR_DIVIDER, t), .width = clay_wrap.borderAll(1) },
         });
-        microCaps(eyebrow, theme.fade(theme.COLOR_ACCENT, t));
+        microCaps(eyebrow, self.dyeMuted(t));
         textWrap(
             body,
             theme.FONT_REGULAR,
@@ -6540,9 +6533,9 @@ pub const VelvetUi = struct {
             .cornerRadius = clay_wrap.cornerRadius(12),
             .custom = .{ .customData = if (focused) self.lamp(12, 18, 0.08, t) else null },
         });
-        // Active dot (8px Champagne, identical to left Browse Drawer)
+        // Active dot (8px dyed line, identical to left Browse Drawer)
         if (active) {
-            rect(8, 8, theme.fade(theme.COLOR_ACCENT, t), 4);
+            rect(8, 8, self.dyeLine(t), 4);
         } else {
             space(8, 8);
         }
@@ -6565,13 +6558,13 @@ pub const VelvetUi = struct {
             fitted_name.s,
             name_font,
             fitted_name.size,
-            theme.fade(if (active or focused) theme.COLOR_INK else theme.COLOR_BODY, t),
+            if (focused) self.dyeInk(t) else theme.fade(if (active) theme.COLOR_INK else theme.COLOR_BODY, t),
             30,
         );
         growX();
         if (right_tag.len > 0) {
-            const tag_color = if (active or highlight_tag) theme.COLOR_ACCENT else if (focused) theme.COLOR_STONE else theme.COLOR_PEWTER;
-            text(right_tag, theme.FONT_BOLD, theme.SIZE_OPTICAL, theme.fade(tag_color, t), 24);
+            const tag_color = if (focused) self.dyeInk(t) else if (active or highlight_tag) self.dyeMuted(t) else theme.fade(theme.COLOR_PEWTER, t);
+            text(right_tag, theme.FONT_BOLD, theme.SIZE_OPTICAL, tag_color, 24);
         }
         close();
         // Line 2: quiet detail line
@@ -6581,7 +6574,7 @@ pub const VelvetUi = struct {
                 fitted_det.s,
                 theme.FONT_REGULAR,
                 fitted_det.size,
-                theme.fade(if (focused) theme.COLOR_STONE else theme.COLOR_PEWTER, t),
+                if (focused) self.dyeMuted(t) else theme.fade(theme.COLOR_PEWTER, t),
                 24,
             );
         }
@@ -6620,16 +6613,16 @@ pub const VelvetUi = struct {
             .childGap = 4,
             .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
         } });
-        const title_col = if (accent_primary or focused) theme.COLOR_ACCENT else theme.COLOR_INK;
+        const title_col = if (focused) self.dyeInk(t) else if (accent_primary) self.dyeMuted(t) else theme.fade(theme.COLOR_INK, t);
         const fitted_p = self.fitText(primary, theme.FONT_BOLD, theme.SIZE_BODY, theme.SIZE_OPTICAL, w - 140.0);
-        text(fitted_p.s, theme.FONT_BOLD, fitted_p.size, theme.fade(title_col, t), 28);
+        text(fitted_p.s, theme.FONT_BOLD, fitted_p.size, title_col, 28);
         if (detail.len > 0) {
             const fitted_d = self.fitText(detail, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.SIZE_OPTICAL, w - 140.0);
-            text(fitted_d.s, theme.FONT_REGULAR, fitted_d.size, theme.fade(theme.COLOR_PEWTER, t), 24);
+            text(fitted_d.s, theme.FONT_REGULAR, fitted_d.size, if (focused) self.dyeMuted(t) else theme.fade(theme.COLOR_PEWTER, t), 24);
         }
         close();
         if (right_tag.len > 0) {
-            text(right_tag, theme.FONT_BOLD, theme.SIZE_OPTICAL, theme.fade(if (focused) theme.COLOR_ACCENT else theme.COLOR_STONE, t), 24);
+            text(right_tag, theme.FONT_BOLD, theme.SIZE_OPTICAL, if (focused) self.dyeInk(t) else theme.fade(theme.COLOR_STONE, t), 24);
         }
         close();
     }
@@ -6652,7 +6645,7 @@ pub const VelvetUi = struct {
                 .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             } });
-            rect(2, 24, theme.fade(if (focused) theme.COLOR_ACCENT else theme.COLOR_DIVIDER, t), 1);
+            rect(2, 24, if (focused) self.dyeLine(t) else theme.fade(theme.COLOR_DIVIDER, t), 1);
             open(.{
                 .layout = .{
                     .sizing = fixed(w - 26.0, S.SETTINGS_SUBROW_H),
@@ -6665,11 +6658,11 @@ pub const VelvetUi = struct {
                 .cornerRadius = clay_wrap.cornerRadius(12),
                 .custom = .{ .customData = if (focused) self.lamp(12, 16, 0.08, t) else null },
             });
-            const sub_label_col = if (focused) theme.COLOR_INK else if (applies_live) theme.COLOR_BODY else theme.COLOR_PEWTER;
-            const sub_val_col = if (focused) theme.COLOR_ACCENT else if (applies_live) theme.COLOR_STONE else theme.COLOR_PEWTER;
-            text(label, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(sub_label_col, t), 28);
+            const sub_label_col = if (focused) self.dyeInk(t) else theme.fade(if (applies_live) theme.COLOR_BODY else theme.COLOR_PEWTER, t);
+            const sub_val_col = if (focused) self.dyeMuted(t) else theme.fade(if (applies_live) theme.COLOR_STONE else theme.COLOR_PEWTER, t);
+            text(label, theme.FONT_REGULAR, theme.SIZE_BODY, sub_label_col, 28);
             growX();
-            text(value, theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(sub_val_col, t), 28);
+            text(value, theme.FONT_REGULAR, theme.SIZE_BODY, sub_val_col, 28);
             close();
             close();
             return;
@@ -6686,11 +6679,11 @@ pub const VelvetUi = struct {
             .cornerRadius = clay_wrap.cornerRadius(12),
             .custom = .{ .customData = if (focused) self.lamp(12, 18, 0.08, t) else null },
         });
-        const label_col = if (focused or applies_live) theme.COLOR_INK else theme.COLOR_STONE;
-        const val_col = if (focused) theme.COLOR_ACCENT else if (applies_live) theme.COLOR_STONE else theme.COLOR_PEWTER;
-        text(label, theme.FONT_REGULAR, theme.SIZE_BUTTON, theme.fade(label_col, t), 30);
+        const label_col = if (focused) self.dyeInk(t) else theme.fade(if (applies_live) theme.COLOR_INK else theme.COLOR_STONE, t);
+        const val_col = if (focused) self.dyeInk(t) else theme.fade(if (applies_live) theme.COLOR_STONE else theme.COLOR_PEWTER, t);
+        text(label, theme.FONT_REGULAR, theme.SIZE_BUTTON, label_col, 30);
         growX();
-        text(value, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, theme.fade(val_col, t), 28);
+        text(value, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BODY, val_col, 28);
         close();
     }
 };

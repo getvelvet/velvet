@@ -1149,7 +1149,7 @@ class MainActivity :
         notice.setTextColor(Color.parseColor("#F2EFEA"))
         notice.setTextSize(TypedValue.COMPLEX_UNIT_PX, resources.displayMetrics.heightPixels / 1080f * 24)
         notice.background = GradientDrawable().apply {
-            setColor(Color.parseColor("#F2181310"))
+            setColor(Color.parseColor("#F2131110"))
             setStroke(2, Color.parseColor("#38F2EFEA"))
             cornerRadius = 999f
         }

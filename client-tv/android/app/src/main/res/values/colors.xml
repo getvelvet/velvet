@@ -1,11 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Mirrors assets/brand/BRAND.md section 2. Oxblood tokens are for brand surfaces only (icon, banner, splash). -->
+<!-- Velvet v3 (Nap x Oxblood) tokens mirroring assets/brand/BRAND.md. -->
 <resources>
     <color name="velvet_canvas">#0A0908</color>
-    <color name="velvet_surface">#12100E</color>
-    <color name="velvet_accent">#E9DABB</color>
+    <color name="velvet_surface">#131110</color>
+    <color name="velvet_control">#1C1917</color>
     <color name="velvet_ivory">#F2EFEA</color>
+    <color name="velvet_dye_ink">#F5EFEA</color>
     <color name="velvet_oxblood">#5C1420</color>
-    <color name="velvet_oxblood_deep">#4E121D</color>
-    <color name="velvet_oxblood_shadow">#22080D</color>
+    <color name="velvet_oxblood_sheen">#7A1E2E</color>
+    <color name="velvet_oxblood_against">#3D0C15</color>
+    <color name="velvet_oxblood_deep">#24070D</color>
+    <color name="velvet_oxblood_line">#C45C6C</color>
 </resources>

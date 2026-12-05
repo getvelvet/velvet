@@ -1,4 +1,5 @@
 pub const types = @import("types.zig");
+pub const dye = @import("dye.zig");
 pub const motion = @import("motion.zig");
 pub const clock = @import("clock.zig");
 pub const json_parse = @import("json_parse.zig");
@@ -7,6 +8,8 @@ pub const state = @import("state.zig");
 pub const pointer = @import("pointer.zig");
 
 pub const AppState = state.AppState;
+pub const DyeId = dye.DyeId;
+pub const DyeColors = dye.DyeColors;
 pub const DpadAction = types.DpadAction;
 pub const Section = types.Section;
 pub const FilterTab = types.FilterTab;

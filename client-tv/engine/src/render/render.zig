@@ -37,8 +37,15 @@ const BackdropLocs = struct {
     uRect: gl.GLint = -1,
     uCrossfade: gl.GLint = -1,
     uAmbientRgb: gl.GLint = -1,
+    uLampRgb: gl.GLint = -1,
     uMode: gl.GLint = -1,
     uHeroFrac: gl.GLint = -1,
+};
+const SwatchLocs = struct {
+    uRect: gl.GLint = -1,
+    uWithCol: gl.GLint = -1,
+    uSheenCol: gl.GLint = -1,
+    uAlpha: gl.GLint = -1,
 };
 const LogoLocs = struct {
     uRect: gl.GLint = -1,
@@ -193,6 +200,7 @@ pub const GlesRenderer = struct {
     prog_logo: gl.GLuint = 0,
     prog_hole: gl.GLuint = 0,
     prog_glass: gl.GLuint = 0,
+    prog_swatch: gl.GLuint = 0,
 
     // Cached uniform locations (resolved once at link time)
     loc_blur: BlurLocs = .{},
@@ -204,6 +212,7 @@ pub const GlesRenderer = struct {
     loc_logo: LogoLocs = .{},
     loc_hole: HoleLocs = .{},
     loc_glass: GlassLocs = .{},
+    loc_swatch: SwatchLocs = .{},
 
     // Frame-local draw list and triple-buffered text geometry, uploaded once before submission.
     quad_vao: gl.GLuint = 0,
@@ -328,8 +337,9 @@ pub const GlesRenderer = struct {
         self.prog_logo = try pcache.linkQuad(shaders.CLEARLOGO_FRAG_SRC);
         self.prog_hole = try pcache.linkQuad(shaders.VIDEO_HOLE_FRAG_SRC);
         self.prog_glass = try pcache.linkQuad(shaders.GLASS_FRAG_SRC);
+        self.prog_swatch = try pcache.linkQuad(shaders.BRAND_SWATCH_FRAG_SRC);
         const sh_ns: u64 = @intCast(@max(0, std.time.nanoTimestamp() - sh_t0));
-        std.log.info("Velvet shaders: {d}/12 cached, {d} compiled in {d:.1} ms (cache_enabled={})", .{
+        std.log.info("Velvet shaders: {d}/13 cached, {d} compiled in {d:.1} ms (cache_enabled={})", .{
             pcache.hits,
             pcache.misses,
             nsToMs(sh_ns),
@@ -432,6 +442,7 @@ pub const GlesRenderer = struct {
                 self.prog_card,     self.prog_pie,  self.prog_scrub,
                 self.prog_icon,     self.prog_text, self.prog_scrim,
                 self.prog_logo,     self.prog_hole, self.prog_glass,
+                self.prog_swatch,
             };
             for (progs) |p| {
                 if (p != 0) gl.glDeleteProgram(p);
@@ -749,6 +760,7 @@ pub const GlesRenderer = struct {
             .video_hole => self.drawVideoHole(bb, &elem.payload.video_hole),
             .glass_panel => self.drawGlassPanel(bb, &elem.payload.glass_panel),
             .qr_code => self.drawQrCode(bb, &elem.payload.qr_code),
+            .brand_swatch => self.drawBrandSwatch(bb, &elem.payload.brand_swatch),
             .media_card, .focus_pill, .clearlogo_image, .caption_sample => unreachable,
         }
     }
@@ -832,6 +844,7 @@ pub const GlesRenderer = struct {
             setLoc4f(self.loc_backdrop.uRect, bb.x, bb.y, bb.width, bb.height);
             setLoc1f(self.loc_backdrop.uCrossfade, 1.0);
             setLoc3f(self.loc_backdrop.uAmbientRgb, 0.0, 0.0, 0.0);
+            setLoc3f(self.loc_backdrop.uLampRgb, theme.RGB_OXBLOOD_SHEEN[0], theme.RGB_OXBLOOD_SHEEN[1], theme.RGB_OXBLOOD_SHEEN[2]);
             setLoc1f(self.loc_backdrop.uMode, @floatFromInt(@intFromEnum(bg.mode)));
             setLoc1f(self.loc_backdrop.uHeroFrac, 0.0);
             self.drawTriangles(6);
@@ -853,6 +866,7 @@ pub const GlesRenderer = struct {
         self.bindTexture(3, backdrop.sharp[1]);
         setLoc1f(self.loc_backdrop.uCrossfade, backdrop.fade);
         setLoc3f(self.loc_backdrop.uAmbientRgb, bg.ambient_rgb.r, bg.ambient_rgb.g, bg.ambient_rgb.b);
+        setLoc3f(self.loc_backdrop.uLampRgb, bg.focus_rgb.r, bg.focus_rgb.g, bg.focus_rgb.b);
         setLoc1f(self.loc_backdrop.uMode, @floatFromInt(@intFromEnum(bg.mode)));
         setLoc1f(self.loc_backdrop.uHeroFrac, bg.hero_height / theme.VIRTUAL_HEIGHT);
         self.drawTriangles(6);
@@ -1240,6 +1254,16 @@ pub const GlesRenderer = struct {
         self.drawTriangles(6);
     }
 
+    fn drawBrandSwatch(self: *GlesRenderer, bb: clay.Clay_BoundingBox, sw: *const custom.BrandSwatch) void {
+        self.useProgram(self.prog_swatch);
+        self.bindVao(self.quad_vao);
+        setLoc4f(self.loc_swatch.uRect, bb.x, bb.y, bb.width, bb.height);
+        setLoc4f(self.loc_swatch.uWithCol, sw.with_col[0], sw.with_col[1], sw.with_col[2], sw.with_col[3]);
+        setLoc4f(self.loc_swatch.uSheenCol, sw.sheen_col[0], sw.sheen_col[1], sw.sheen_col[2], sw.sheen_col[3]);
+        setLoc1f(self.loc_swatch.uAlpha, sw.alpha);
+        self.drawTriangles(6);
+    }
+
     fn drawScrimGradient(self: *GlesRenderer, bb: clay.Clay_BoundingBox, sg: *const custom.ScrimGradient) void {
         self.useProgram(self.prog_scrim);
         self.bindVao(self.quad_vao);
@@ -1488,9 +1512,9 @@ pub const GlesRenderer = struct {
             if (s.tile_label.len > 0) {
                 const label_font = theme.tracked(theme.FONT_BOLD, 16, 0.11);
                 const label_col: [4]f32 = if (s.selected)
-                    .{ theme.N_ACCENT[0], theme.N_ACCENT[1], theme.N_ACCENT[2], a }
+                    .{ theme.N_INK[0], theme.N_INK[1], theme.N_INK[2], a }
                 else
-                    .{ theme.N_INK[0], theme.N_INK[1], theme.N_INK[2], 0.80 * a };
+                    .{ theme.N_INK[0], theme.N_INK[1], theme.N_INK[2], 0.72 * a };
                 self.drawText(s.tile_label, bb.x + 12.0, bb.y + 6.0, 20.0, label_font, 16, 0, label_col);
             }
             if (s.tile_note.len > 0) {
@@ -1499,14 +1523,14 @@ pub const GlesRenderer = struct {
                 self.drawText(s.tile_note, bb.x + bb.width - 12.0 - note_w, bb.y + 5.0, 20.0, text_mod.FONT_ID_REGULAR, 18, 0, note_col);
             }
 
-            // Outer selection ring / quiet hairline border drawn last so scrim never bleeds over it.
+            // Outer Warm Ivory selection ring / quiet hairline border drawn last so scrim never bleeds over it.
             if (s.selected) {
                 self.drawSdfRect(bb, .{
-                    .border_col = .{ theme.N_ACCENT[0], theme.N_ACCENT[1], theme.N_ACCENT[2], 0.86 * a },
-                    .border_w = 1.5,
-                    .glow_col = theme.RGB_ACCENT,
-                    .glow_str = 0.12 * a,
-                    .glow_spread = 8.0,
+                    .border_col = .{ theme.N_FOCUS_RING[0], theme.N_FOCUS_RING[1], theme.N_FOCUS_RING[2], 0.96 * a },
+                    .border_w = 2.0,
+                    .glow_col = theme.RGB_OXBLOOD_SHEEN,
+                    .glow_str = 0.16 * a,
+                    .glow_spread = 10.0,
                     .radii = tile_rad,
                 });
             } else {
@@ -1667,10 +1691,11 @@ pub const GlesRenderer = struct {
         self.loc_scrub = resolveLocs(ScrubLocs, self.prog_scrub);
         self.loc_icon = resolveLocs(IconLocs, self.prog_icon);
         self.loc_scrim = resolveLocs(ScrimLocs, self.prog_scrim);
+        self.loc_swatch = resolveLocs(SwatchLocs, self.prog_swatch);
         for ([_]gl.GLuint{
             self.prog_sdf_rect, self.prog_backdrop, self.prog_card,  self.prog_pie,
             self.prog_scrub,    self.prog_icon,     self.prog_text,  self.prog_scrim,
-            self.prog_logo,     self.prog_hole,     self.prog_glass,
+            self.prog_logo,     self.prog_hole,     self.prog_glass, self.prog_swatch,
         }) |program| {
             gl.glUseProgram(program);
             setLoc2f(gl.glGetUniformLocation(program, "uVirtualRes"), theme.VIRTUAL_WIDTH, theme.VIRTUAL_HEIGHT);

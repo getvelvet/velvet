@@ -1,21 +1,37 @@
-/* Velvet for LG webOS — Path A2 (1:1 Android TV `ui.zig` / `theme.zig` Parity)
- * Mineral Obsidian #0A0908 · Warm Ivory #F2EFEA · Quiet Champagne #E9DABB
+/* Velvet for LG webOS — Velvet v3 (Nap x Oxblood, 1:1 Android TV Parity)
+ * Mineral Obsidian #0A0908 · Warm Ivory #F2EFEA · Velvet Oxblood #5C1420 (+ 5-Dye Swatch Book)
  * PowerVR BXE-4-32 budget: compositor-only transform/opacity, ZERO backdrop-filter,
  * ZERO filter animations, ZERO box-shadow animations, >= 20px ten-foot type floor.
  */
 
 @font-face {
-  font-family: "Newsreader Display";
-  src: url("fonts/newsreader-display.ttf") format("truetype");
+  font-family: "Plus Jakarta Sans";
+  src: url("fonts/plus-jakarta-sans-regular.woff2") format("woff2");
   font-weight: 400;
   font-style: normal;
   font-display: block;
 }
 
 @font-face {
-  font-family: "Newsreader";
-  src: url("fonts/newsreader-regular.woff2") format("woff2");
-  font-weight: 400;
+  font-family: "Plus Jakarta Sans";
+  src: url("fonts/plus-jakarta-sans-semibold.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: block;
+}
+
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  src: url("fonts/plus-jakarta-sans-bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: block;
+}
+
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("fonts/jetbrains-mono-medium.woff2") format("woff2");
+  font-weight: 500;
   font-style: normal;
   font-display: block;
 }
@@ -46,21 +62,30 @@
 
 :root {
   --obsidian: #0a0908;
-  --basalt: #1c1815;
+  --espresso: #131110;
+  --basalt: #1c1917;
   --drawer-bg: rgba(14, 12, 10, 0.96);
   --plate: rgba(242, 239, 234, 0.065);
   --plate-strong: rgba(242, 239, 234, 0.12);
   --ink: #f2efea;
-  --body: #dcd6cc;
-  --stone: #bdb6ab;
-  --pewter: #8e877d;
+  --focus-ring: #f2efea;
+  --body: #ddd8d0;
+  --stone: #b8b1a7;
+  --pewter: #888178;
   --divider: rgba(242, 239, 234, 0.14);
   --hairline: rgba(242, 239, 234, 0.09);
-  --accent: #e9dabb;
-  --on-accent: #12100e;
   --online: #9ac8a2;
   --warn: #e6c184;
   --error: #e5a09a;
+
+  /* Canonical 5-Dye Swatch Book default: Velvet Oxblood (matches dye.zig & web-remote/styles.css) */
+  --dye-with: #5c1420;
+  --dye-against: #3d0c15;
+  --dye-sheen: #7a1e2e;
+  --dye-deep: #24070d;
+  --dye-ink: #f5efea;
+  --dye-muted: #dec6ca;
+  --dye-line: #c45c6c;
 
   --pad-x: 88px;
   --poster-w: 256px;
@@ -71,6 +96,46 @@
   --land-h: 310px;
   --land-gap-x: 44px;
   --land-gap-y: 44px;
+}
+
+:root[data-dye="bottle"] {
+  --dye-with: #245940;
+  --dye-against: #184332;
+  --dye-sheen: #337958;
+  --dye-deep: #0f2b1f;
+  --dye-ink: #f2f5f2;
+  --dye-muted: #b9d4c6;
+  --dye-line: #52a87e;
+}
+
+:root[data-dye="ochre"] {
+  --dye-with: #8f5614;
+  --dye-against: #673c0d;
+  --dye-sheen: #b36e1e;
+  --dye-deep: #3e2206;
+  --dye-ink: #faf5ec;
+  --dye-muted: #e5d0b4;
+  --dye-line: #cf8a36;
+}
+
+:root[data-dye="rust"] {
+  --dye-with: #8a321c;
+  --dye-against: #602011;
+  --dye-sheen: #ae4328;
+  --dye-deep: #381108;
+  --dye-ink: #faf2ee;
+  --dye-muted: #e2c0b6;
+  --dye-line: #d4694e;
+}
+
+:root[data-dye="teal"] {
+  --dye-with: #1a5263;
+  --dye-against: #113946;
+  --dye-sheen: #266e83;
+  --dye-deep: #0a232c;
+  --dye-ink: #eff5f7;
+  --dye-muted: #b3d0d9;
+  --dye-line: #499eb8;
 }
 
 * {
@@ -86,7 +151,7 @@ html, body {
   overflow: hidden;
   background: var(--obsidian);
   color: var(--ink);
-  font-family: "Noto Sans", sans-serif;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
   font-size: 22px;
   line-height: 1.35;
   -webkit-font-smoothing: antialiased;
@@ -197,12 +262,25 @@ body.playing .app {
 }
 
 .wordmark {
-  font-family: "Newsreader Display", "Newsreader", Georgia, serif;
-  font-size: 44px;
-  font-weight: 400;
-  letter-spacing: -0.022em;
-  color: var(--ink);
+  display: inline-flex;
+  align-items: center;
   line-height: 1;
+}
+
+.brand-lockup-svg {
+  display: block;
+}
+
+.brand-lockup-svg .swatch-against {
+  fill: var(--dye-against);
+}
+
+.brand-lockup-svg .swatch-sheen {
+  fill: var(--dye-sheen);
+}
+
+.brand-lockup-svg .wordmark-ink {
+  fill: var(--dye-ink);
 }
 
 .brand-sep {
@@ -219,7 +297,7 @@ body.playing .app {
   background: transparent;
   border: none;
   color: var(--stone);
-  font-family: "Noto Sans", sans-serif;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
   font-size: 26px;
   font-weight: 500;
   cursor: pointer;
@@ -229,14 +307,15 @@ body.playing .app {
 
 .crumb-bars {
   margin-right: 12px;
-  color: var(--accent);
+  color: var(--dye-muted);
   font-size: 28px;
 }
 
 .top-clock {
-  font-size: 26px;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 24px;
   font-weight: 500;
-  color: var(--stone);
+  color: var(--ink);
   letter-spacing: 0.01em;
 }
 
@@ -288,11 +367,11 @@ body.playing .app {
 }
 
 .hero-title {
-  font-family: "Newsreader Display", "Newsreader", Georgia, serif;
-  font-size: 72px;
-  font-weight: 400;
-  line-height: 1.04;
-  letter-spacing: -0.02em;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-size: 64px;
+  font-weight: 600;
+  line-height: 1.06;
+  letter-spacing: -0.025em;
   color: var(--ink);
   margin-bottom: 14px;
   white-space: nowrap;
@@ -315,8 +394,10 @@ body.playing .app {
 }
 
 .hero-ends-at {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 22px;
   color: var(--ink);
-  font-weight: 700;
+  font-weight: 500;
 }
 
 .hero-overview {
@@ -330,7 +411,7 @@ body.playing .app {
   overflow: hidden;
 }
 
-/* 6-Tab Filter Bar at y=432 (no pill fill — text + quiet champagne underline) */
+/* 6-Tab Filter Bar at y=432 (no pill fill — text + dyed active / ivory focus underline) */
 .tab-bar {
   position: absolute;
   top: 432px;
@@ -371,10 +452,14 @@ body.playing .app {
   right: 24px;
   bottom: -1px;
   height: 2px;
-  background: var(--accent);
+  background: var(--dye-line);
 }
 
-/* Optional 34px Serif Category Strip */
+.tab-item.focused::after {
+  background: var(--focus-ring);
+}
+
+/* Optional 30px Jakarta Category Strip */
 .category-strip {
   position: absolute;
   top: 500px;
@@ -392,8 +477,10 @@ body.playing .app {
   align-items: center;
   height: 58px;
   padding-right: 34px;
-  font-family: "Newsreader", Georgia, serif;
-  font-size: 34px;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-size: 30px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
   color: var(--pewter);
   cursor: pointer;
 }
@@ -403,7 +490,10 @@ body.playing .app {
 }
 
 .strip-word.focused {
-  color: var(--accent);
+  color: var(--ink);
+  text-decoration: underline;
+  text-decoration-color: var(--focus-ring);
+  text-underline-offset: 8px;
 }
 
 /* Wall Viewport & Single-Transform Track */
@@ -434,12 +524,13 @@ body.playing .app {
   flex-wrap: wrap;
 }
 
-/* Single translated 2px Quiet Champagne outer focus lamp (4px outside art) */
+/* Single translated Warm Ivory outer focus ring with 3px Obsidian keyline (never dyed on artwork) */
 .focus-lamp {
   position: absolute;
   top: 0;
   left: 0;
-  border: 2px solid var(--accent);
+  border: 3px solid var(--focus-ring);
+  box-shadow: inset 0 0 0 3px var(--obsidian);
   border-radius: 14px;
   pointer-events: none;
   z-index: 6;
@@ -542,20 +633,21 @@ body.playing .app {
 
 .card-progress-fill {
   height: 100%;
-  background: var(--accent);
+  background: var(--focus-ring);
   transform-origin: left center;
 }
 
-/* Empty State (Newsreader 56 + one quiet sentence) */
+/* Empty State (Jakarta SemiBold 48 + one quiet sentence) */
 .empty-state {
   padding-top: 84px;
   max-width: 760px;
 }
 
 .empty-title {
-  font-family: "Newsreader Display", "Newsreader", Georgia, serif;
-  font-size: 56px;
-  font-weight: 400;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-size: 48px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   color: var(--ink);
   margin-bottom: 14px;
 }
@@ -580,10 +672,8 @@ body.playing .app {
 }
 
 .drawer-brand {
-  font-family: "Newsreader Display", "Newsreader", Georgia, serif;
-  font-size: 44px;
-  letter-spacing: -0.022em;
-  color: var(--ink);
+  display: flex;
+  align-items: center;
   margin-bottom: 52px;
 }
 
@@ -594,16 +684,20 @@ body.playing .app {
   padding: 0 20px;
   margin-bottom: 8px;
   border-radius: 10px;
-  font-family: "Newsreader Display", "Newsreader", Georgia, serif;
-  font-size: 44px;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-size: 38px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
   color: var(--pewter);
   border: 2px solid transparent;
   cursor: pointer;
 }
 
 .drawer-item.minor {
-  font-family: "Noto Sans", sans-serif;
-  font-size: 30px;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-size: 28px;
+  font-weight: 400;
+  letter-spacing: 0;
   height: 66px;
 }
 
@@ -612,9 +706,9 @@ body.playing .app {
 }
 
 .drawer-item.focused {
-  color: var(--ink);
-  background: var(--plate);
-  border-color: var(--accent);
+  color: var(--dye-ink);
+  background: var(--dye-against);
+  border-color: var(--focus-ring);
 }
 
 /* ---------------- Detail View (540px left + 1080x608 stage) ---------------- */
@@ -643,10 +737,11 @@ body.playing .app {
 }
 
 .detail-title {
-  font-family: "Newsreader Display", "Newsreader", Georgia, serif;
-  font-size: 64px;
-  font-weight: 400;
-  line-height: 1.06;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-size: 56px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.08;
   color: var(--ink);
   margin-bottom: 14px;
 }
@@ -690,10 +785,18 @@ body.playing .app {
   cursor: pointer;
 }
 
+.action-btn:first-child {
+  background: var(--dye-against);
+  border-color: var(--dye-sheen);
+  color: var(--dye-ink);
+  font-weight: 700;
+}
+
 .action-btn.focused {
-  background: var(--ink);
-  color: var(--on-accent);
-  border-color: var(--accent);
+  background: linear-gradient(180deg, var(--dye-with), var(--dye-against));
+  color: var(--dye-ink);
+  border-color: var(--focus-ring);
+  font-weight: 700;
 }
 
 .detail-connections {
@@ -714,7 +817,8 @@ body.playing .app {
 }
 
 .conn-chip.focused {
-  border-color: var(--accent);
+  background: var(--dye-against);
+  border-color: var(--focus-ring);
 }
 
 .conn-role {
@@ -724,9 +828,17 @@ body.playing .app {
   text-transform: uppercase;
 }
 
+.conn-chip.focused .conn-role {
+  color: var(--dye-muted);
+}
+
 .conn-name {
   font-size: 22px;
   color: var(--ink);
+}
+
+.conn-chip.focused .conn-name {
+  color: var(--dye-ink);
 }
 
 .detail-stage {
@@ -758,9 +870,10 @@ body.playing .app {
 }
 
 .series-title {
-  font-family: "Newsreader Display", "Newsreader", Georgia, serif;
-  font-size: 56px;
-  font-weight: 400;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-size: 52px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
   line-height: 1.08;
   margin-bottom: 12px;
 }
@@ -791,22 +904,29 @@ body.playing .app {
 
 .season-row.active {
   background: var(--plate-strong);
+  border-bottom-color: var(--dye-line);
 }
 
 .season-row.focused {
-  background: var(--ink);
-  color: var(--on-accent);
-  border-color: var(--accent);
+  background: var(--dye-against);
+  color: var(--dye-ink);
+  border-color: var(--focus-ring);
 }
 
 .season-name {
-  font-family: "Newsreader", Georgia, serif;
-  font-size: 36px;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-size: 32px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
 }
 
 .season-count {
   font-size: 22px;
-  opacity: 0.78;
+  color: var(--stone);
+}
+
+.season-row.focused .season-count {
+  color: var(--dye-muted);
 }
 
 .series-right {
@@ -835,8 +955,8 @@ body.playing .app {
 
 .episode-row.focused {
   min-height: 196px;
-  background: var(--plate-strong);
-  border-color: var(--accent);
+  background: var(--dye-against);
+  border-color: var(--focus-ring);
 }
 
 .ep-still {
@@ -856,17 +976,23 @@ body.playing .app {
 
 .ep-num {
   font-size: 20px;
-  color: var(--accent);
-  letter-spacing: 0.05em;
+  color: var(--dye-muted);
+  letter-spacing: 0.08em;
   text-transform: uppercase;
   margin-bottom: 4px;
 }
 
 .ep-title {
-  font-family: "Newsreader", Georgia, serif;
-  font-size: 34px;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-size: 30px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
   color: var(--ink);
   margin-bottom: 8px;
+}
+
+.episode-row.focused .ep-title {
+  color: var(--dye-ink);
 }
 
 .ep-overview {
@@ -898,13 +1024,13 @@ body.playing .app {
   background: var(--basalt);
   color: var(--ink);
   font-size: 26px;
-  font-family: "Noto Sans", sans-serif;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
   margin-bottom: 18px;
 }
 
 .search-input:focus {
   outline: none;
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
 }
 
 .search-filters {
@@ -925,12 +1051,14 @@ body.playing .app {
 
 .filter-pill.active {
   color: var(--ink);
+  border-bottom-color: var(--dye-line);
 }
 
 .filter-pill.focused {
-  background: var(--ink);
-  color: var(--on-accent);
-  border-color: var(--accent);
+  background: linear-gradient(180deg, var(--dye-with), var(--dye-against));
+  color: var(--dye-ink);
+  border-color: var(--focus-ring);
+  font-weight: 700;
 }
 
 .search-keyboard {
@@ -959,9 +1087,10 @@ body.playing .app {
 }
 
 .kb-key.focused {
-  background: var(--ink);
-  color: var(--on-accent);
-  border-color: var(--accent);
+  background: linear-gradient(180deg, var(--dye-with), var(--dye-against));
+  color: var(--dye-ink);
+  border-color: var(--focus-ring);
+  font-weight: 700;
 }
 
 .search-right {
@@ -989,7 +1118,8 @@ body.playing .app {
 
 .search-card.focused {
   opacity: 1;
-  border-color: var(--accent);
+  border: 3px solid var(--focus-ring);
+  box-shadow: inset 0 0 0 3px var(--obsidian);
 }
 
 /* ---------------- Settings View (5 Canonical Tabs + Rows + Inspector) ---------------- */
@@ -1037,9 +1167,9 @@ body.playing .app {
 }
 
 .settings-row.focused {
-  background: var(--ink);
-  color: var(--on-accent);
-  border-color: var(--accent);
+  background: var(--dye-against);
+  color: var(--dye-ink);
+  border-color: var(--focus-ring);
 }
 
 .settings-val {
@@ -1048,7 +1178,7 @@ body.playing .app {
 }
 
 .settings-row.focused .settings-val {
-  color: var(--on-accent);
+  color: var(--dye-muted);
 }
 
 .settings-inspector {
@@ -1060,9 +1190,10 @@ body.playing .app {
 }
 
 .inspector-title {
-  font-family: "Newsreader Display", "Newsreader", Georgia, serif;
-  font-size: 40px;
-  font-weight: 400;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-size: 36px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   margin-bottom: 12px;
 }
 
@@ -1089,12 +1220,12 @@ body.playing .app {
   border: 2px solid var(--divider);
   color: var(--ink);
   font-size: 23px;
-  font-family: "Noto Sans", sans-serif;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
 }
 
 .text-field:focus {
   outline: none;
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
 }
 
 .field-actions {
@@ -1108,14 +1239,15 @@ body.playing .app {
   margin-right: 14px;
   border-radius: 8px;
   font-size: 22px;
-  font-weight: 500;
+  font-weight: 600;
   cursor: pointer;
   border: 2px solid transparent;
 }
 
 .btn-ivory {
-  background: var(--ink);
-  color: var(--on-accent);
+  background: linear-gradient(180deg, var(--dye-with), var(--dye-against));
+  color: var(--dye-ink);
+  border-color: var(--dye-sheen);
 }
 
 .btn-subtle {
@@ -1125,7 +1257,7 @@ body.playing .app {
 
 .btn-ivory:focus, .btn-subtle:focus {
   outline: none;
-  border-color: var(--accent);
+  border-color: var(--focus-ring);
 }
 
 .inspector-status {
@@ -1140,9 +1272,10 @@ body.playing .app {
 }
 
 .wall-view-title {
-  font-family: "Newsreader Display", "Newsreader", Georgia, serif;
-  font-size: 52px;
-  font-weight: 400;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-size: 48px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   margin-bottom: 28px;
 }
 
@@ -1170,7 +1303,7 @@ body.playing .app {
   max-height: 880px;
   padding: 44px 48px;
   border-radius: 14px;
-  background: #14110f;
+  background: var(--espresso);
   border: 1px solid var(--divider);
   display: flex;
   flex-direction: column;
@@ -1182,15 +1315,17 @@ body.playing .app {
 
 .modal-eyebrow {
   font-size: 20px;
-  letter-spacing: 0.1em;
-  color: var(--accent);
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  color: var(--dye-muted);
   margin-bottom: 8px;
 }
 
 .modal-title {
-  font-family: "Newsreader Display", "Newsreader", Georgia, serif;
-  font-size: 48px;
-  font-weight: 400;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-size: 44px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   color: var(--ink);
   margin-bottom: 10px;
 }
@@ -1220,15 +1355,21 @@ body.playing .app {
 }
 
 .picker-row.focused {
-  background: var(--plate-strong);
-  border-color: var(--accent);
+  background: var(--dye-against);
+  border-color: var(--focus-ring);
 }
 
 .picker-res {
-  font-family: "Newsreader Display", "Newsreader", Georgia, serif;
-  font-size: 38px;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-size: 36px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   color: var(--ink);
   width: 120px;
+}
+
+.picker-row.focused .picker-res {
+  color: var(--dye-ink);
 }
 
 .picker-specs {
@@ -1239,6 +1380,10 @@ body.playing .app {
   overflow: hidden;
   text-overflow: ellipsis;
   padding-right: 20px;
+}
+
+.picker-row.focused .picker-specs {
+  color: var(--dye-ink);
 }
 
 .picker-truth {
@@ -1255,12 +1400,16 @@ body.playing .app {
   color: var(--stone);
 }
 
+.picker-row.focused .picker-truth-sub {
+  color: var(--dye-muted);
+}
+
 .picker-print {
   margin-top: 18px;
   padding-top: 16px;
   border-top: 1px solid var(--hairline);
   font-size: 22px;
-  color: var(--accent);
+  color: var(--dye-muted);
 }
 
 .resume-actions {
@@ -1269,10 +1418,11 @@ body.playing .app {
 }
 
 .pairing-code {
-  font-family: "Newsreader Display", "Newsreader", Georgia, serif;
-  font-size: 72px;
-  letter-spacing: 0.14em;
-  color: var(--accent);
+  font-family: "JetBrains Mono", monospace;
+  font-size: 64px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+  color: var(--ink);
   margin: 18px 0;
 }
 
@@ -1330,8 +1480,10 @@ body.playing .app {
 
 .captions-layer[data-size="small"] .caption-slot { font-size: 38px; }
 .captions-layer[data-size="large"] .caption-slot { font-size: 56px; }
-.captions-layer[data-color="warm"] .caption-slot { color: #f6ead4; }
-.captions-layer[data-color="yellow"] .caption-slot { color: #f4df8a; }
+.captions-layer[data-color="ivory"] .caption-slot,
+.captions-layer[data-color="warm"] .caption-slot { color: #ece6dc; }
+.captions-layer[data-color="gold"] .caption-slot,
+.captions-layer[data-color="yellow"] .caption-slot { color: #f4d87b; }
 
 .captions-layer[data-style="glass"] .caption-slot {
   background: rgba(10, 9, 8, 0.72);
@@ -1379,9 +1531,10 @@ body.playing .app {
 }
 
 .osd-title {
-  font-family: "Newsreader Display", "Newsreader", Georgia, serif;
-  font-size: 46px;
-  font-weight: 400;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-size: 44px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
   color: var(--ink);
 }
 
@@ -1396,20 +1549,26 @@ body.playing .app {
 }
 
 .osd-clock {
-  font-size: 28px;
+  font-family: "JetBrains Mono", monospace;
+  font-size: 24px;
+  font-weight: 500;
   color: var(--ink);
 }
 
 .osd-ends-at {
+  font-family: "JetBrains Mono", monospace;
   font-size: 22px;
-  color: var(--accent);
+  font-weight: 500;
+  color: var(--dye-muted);
   margin-top: 4px;
 }
 
 .osd-times {
   display: flex;
   justify-content: space-between;
+  font-family: "JetBrains Mono", monospace;
   font-size: 22px;
+  font-weight: 500;
   color: var(--stone);
   margin-bottom: 10px;
 }
@@ -1417,9 +1576,10 @@ body.playing .app {
 .osd-scrub-track {
   position: relative;
   width: 100%;
-  height: 6px;
-  border-radius: 3px;
-  background: rgba(242, 239, 234, 0.24);
+  height: 12px;
+  border-radius: 6px;
+  background: rgba(10, 9, 8, 0.80);
+  border: 1px solid var(--hairline);
   overflow: hidden;
   margin-bottom: 24px;
 }
@@ -1427,7 +1587,7 @@ body.playing .app {
 .osd-scrub-fill {
   width: 100%;
   height: 100%;
-  background: var(--accent);
+  background: var(--dye-line);
   transform-origin: left center;
   transform: scaleX(0);
   will-change: transform;
@@ -1442,7 +1602,7 @@ body.playing .app {
   height: 54px;
   padding: 0 24px;
   margin-right: 14px;
-  border-radius: 27px;
+  border-radius: 12px;
   background: var(--plate);
   border: 2px solid transparent;
   color: var(--ink);
@@ -1454,9 +1614,10 @@ body.playing .app {
 }
 
 .osd-pill.focused {
-  background: var(--ink);
-  color: var(--on-accent);
-  border-color: var(--accent);
+  background: linear-gradient(180deg, var(--dye-with), var(--dye-against));
+  color: var(--dye-ink);
+  border-color: var(--focus-ring);
+  font-weight: 700;
 }
 
 /* 600px Projectionist Rail */
@@ -1480,6 +1641,7 @@ body.playing .app {
 }
 
 .rail-tab {
+  position: relative;
   padding: 0 22px 16px 0;
   font-size: 24px;
   color: var(--pewter);
@@ -1488,10 +1650,25 @@ body.playing .app {
 
 .rail-tab.active {
   color: var(--ink);
+  font-weight: 600;
+}
+
+.rail-tab.active::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 22px;
+  bottom: -1px;
+  height: 2px;
+  background: var(--dye-line);
 }
 
 .rail-tab.focused {
-  color: var(--accent);
+  color: var(--ink);
+}
+
+.rail-tab.focused::after {
+  background: var(--focus-ring);
 }
 
 .rail-list {
@@ -1513,9 +1690,9 @@ body.playing .app {
 }
 
 .rail-row.focused {
-  background: var(--ink);
-  color: var(--on-accent);
-  border-color: var(--accent);
+  background: var(--dye-against);
+  color: var(--dye-ink);
+  border-color: var(--focus-ring);
 }
 
 .rail-row-label {
@@ -1529,7 +1706,7 @@ body.playing .app {
 }
 
 .rail-row.focused .rail-row-detail {
-  color: var(--on-accent);
+  color: var(--dye-muted);
 }
 
 .skip-chip {
@@ -1537,10 +1714,10 @@ body.playing .app {
   right: 88px;
   bottom: 230px;
   padding: 14px 28px;
-  border-radius: 10px;
-  background: var(--ink);
-  color: var(--on-accent);
-  border: 2px solid var(--accent);
+  border-radius: 12px;
+  background: linear-gradient(180deg, var(--dye-with), var(--dye-against));
+  color: var(--dye-ink);
+  border: 2px solid var(--focus-ring);
   font-size: 24px;
   font-weight: 700;
 }
@@ -1553,18 +1730,20 @@ body.playing .app {
   padding: 26px 30px;
   border-radius: 12px;
   background: var(--drawer-bg);
-  border: 2px solid var(--accent);
+  border: 2px solid var(--dye-line);
 }
 
 .up-next-title {
-  font-family: "Newsreader", Georgia, serif;
-  font-size: 32px;
+  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-size: 30px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
   margin: 6px 0 8px 0;
 }
 
 .up-next-countdown {
   font-size: 22px;
-  color: var(--accent);
+  color: var(--dye-muted);
 }
 
 /* ---------------- 10-foot Bottom Hints Line & Quiet Toast ---------------- */
@@ -1599,8 +1778,8 @@ body.playing .app {
   transform: translate3d(-50%, 0, 0);
   padding: 14px 28px;
   border-radius: 10px;
-  background: #1c1815;
-  border: 1px solid var(--accent);
+  background: var(--basalt);
+  border: 1px solid var(--dye-line);
   color: var(--ink);
   font-size: 23px;
   z-index: 80;

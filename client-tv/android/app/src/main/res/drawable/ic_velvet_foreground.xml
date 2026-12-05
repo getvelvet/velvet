@@ -1,69 +1,41 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Velvet v3 Notched Swatch foreground inside the 66dp adaptive safe zone. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Quiet central aperture hair-beam -->
-    <path android:pathData="M53.87,22.15h0.26v63.28h-0.26z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:endX="54"
-                android:endY="85.43"
-                android:startX="54"
-                android:startY="22.15"
-                android:type="linear">
-                <item android:offset="0.0" android:color="#00E9DABB" />
-                <item android:offset="0.5" android:color="#38E9DABB" />
-                <item android:offset="1.0" android:color="#00E9DABB" />
-            </gradient>
-        </aapt:attr>
-    </path>
-    <!-- Grounded drop shadow behind parted curtain folds -->
+    <!-- Subtle cast shadow -->
     <group
-        android:scaleX="0.645"
-        android:scaleY="0.645"
-        android:translateX="21.75"
-        android:translateY="24.95">
+        android:scaleX="0.53"
+        android:scaleY="0.53"
+        android:translateX="27.5"
+        android:translateY="28.8">
         <path
-            android:fillColor="#42000000"
-            android:pathData="M 14.5 17.0 L 37.5 17.0 C 38.2 38.5, 42.2 60.5, 47.5 83.0 L 44.4 83.0 C 31.0 62.0, 20.0 41.0, 14.5 17.0 Z" />
-        <path
-            android:fillColor="#42000000"
-            android:pathData="M 72.2 17.0 L 85.5 17.0 C 80.0 41.0, 69.0 62.0, 55.6 83.0 L 52.5 83.0 C 60.5 60.5, 68.0 38.5, 72.2 17.0 Z" />
+            android:fillAlpha="0.38"
+            android:fillColor="#FF24070D"
+            android:pathData="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V81.25 C93.75 88.15 88.15 93.75 81.25 93.75 H59.375 L50 81.25 L40.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" />
     </group>
-    <!-- Standalone Parted Curtain V mark inside 66dp adaptive safe zone -->
+    <!-- Two-nap Notched Swatch -->
     <group
-        android:scaleX="0.645"
-        android:scaleY="0.645"
-        android:translateX="21.75"
-        android:translateY="23.35">
-        <path android:pathData="M 14.5 17.0 L 37.5 17.0 C 38.2 38.5, 42.2 60.5, 47.5 83.0 L 44.4 83.0 C 31.0 62.0, 20.0 41.0, 14.5 17.0 Z">
+        android:scaleX="0.53"
+        android:scaleY="0.53"
+        android:translateX="27.5"
+        android:translateY="27.5">
+        <path
+            android:fillColor="#FF350A12"
+            android:pathData="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V81.25 C93.75 88.15 88.15 93.75 81.25 93.75 H59.375 L50 81.25 L40.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" />
+        <path android:pathData="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V21.875 L15.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z">
             <aapt:attr name="android:fillColor">
                 <gradient
-                    android:endX="40.9"
-                    android:endY="83.0"
-                    android:startX="21.1"
-                    android:startY="17.0"
+                    android:startX="6.25"
+                    android:startY="6.25"
+                    android:endX="93.75"
+                    android:endY="93.75"
                     android:type="linear">
-                    <item android:offset="0.0" android:color="#FFFAF7F2" />
-                    <item android:offset="0.58" android:color="#FFF2EFEA" />
-                    <item android:offset="1.0" android:color="#FFDCD5C9" />
-                </gradient>
-            </aapt:attr>
-        </path>
-        <path android:pathData="M 72.2 17.0 L 85.5 17.0 C 80.0 41.0, 69.0 62.0, 55.6 83.0 L 52.5 83.0 C 60.5 60.5, 68.0 38.5, 72.2 17.0 Z">
-            <aapt:attr name="android:fillColor">
-                <gradient
-                    android:endX="59.1"
-                    android:endY="83.0"
-                    android:startX="78.9"
-                    android:startY="17.0"
-                    android:type="linear">
-                    <item android:offset="0.0" android:color="#FFF5E9D0" />
-                    <item android:offset="0.52" android:color="#FFE9DABB" />
-                    <item android:offset="1.0" android:color="#FFC6AC7D" />
+                    <item android:offset="0.0" android:color="#FFFAF6F2" />
+                    <item android:offset="1.0" android:color="#FFE7DDD6" />
                 </gradient>
             </aapt:attr>
         </path>

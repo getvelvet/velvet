@@ -11,7 +11,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
-/** Verifies the Parted Curtain brand drawables, launcher banner, and Projection Room tokens. */
+/** Verifies the Velvet v3 Notched Swatch drawables, launcher banner, and lockup resources. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28], qualifiers = "w960dp-h540dp-land-xhdpi")
 class BrandResourcesTest {
@@ -19,7 +19,7 @@ class BrandResourcesTest {
         get() = RuntimeEnvironment.getApplication()
 
     @Test
-    fun launcherIconIsAdaptiveWithPartedCurtainLayers() {
+    fun launcherIconIsAdaptiveWithNotchedSwatchLayers() {
         val launcher = context.getDrawable(R.mipmap.ic_launcher)
         assertNotNull(launcher)
         assertTrue(launcher is AdaptiveIconDrawable)
@@ -30,6 +30,7 @@ class BrandResourcesTest {
         assertNotNull(context.getDrawable(R.drawable.ic_velvet_background))
         assertNotNull(context.getDrawable(R.drawable.ic_velvet_foreground))
         assertNotNull(context.getDrawable(R.drawable.ic_velvet_monochrome))
+        assertNotNull(context.getDrawable(R.drawable.velvet_lockup))
     }
 
     @Test

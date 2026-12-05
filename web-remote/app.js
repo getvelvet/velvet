@@ -1310,43 +1310,103 @@
     );
   }
 
-  /** Lightens a poster colour until it reads at 4.5:1 or better on the canvas. */
-  function legibleAccent(rgb) {
+  /* ---------- 5-Dye Film-Adaptive Swatch Book (Velvet v3 Nap x Oxblood) ---------- */
+
+  const SWATCH_BOOK = Object.freeze({
+    oxblood: Object.freeze({ with: "#5c1420", against: "#3d0c15", sheen: "#7a1e2e", deep: "#24070d", ink: "#f5efea", muted: "#dec6ca", line: "#c45c6c", hue: 16.0 }),
+    rust:    Object.freeze({ with: "#8a321c", against: "#602011", sheen: "#ae4328", deep: "#381108", ink: "#faf2ee", muted: "#e2c0b6", line: "#d4694e", hue: 35.1 }),
+    ochre:   Object.freeze({ with: "#8f5614", against: "#673c0d", sheen: "#b36e1e", deep: "#3e2206", ink: "#faf5ec", muted: "#e5d0b4", line: "#cf8a36", hue: 63.6 }),
+    bottle:  Object.freeze({ with: "#245940", against: "#184332", sheen: "#337958", deep: "#0f2b1f", ink: "#f2f5f2", muted: "#b9d4c6", line: "#52a87e", hue: 160.5 }),
+    teal:    Object.freeze({ with: "#1a5263", against: "#113946", sheen: "#266e83", deep: "#0a232c", ink: "#eff5f7", muted: "#b3d0d9", line: "#499eb8", hue: 221.9 }),
+  });
+
+  function oklchOf(rgb) {
     if (!Array.isArray(rgb) || rgb.length !== 3 || !rgb.every((v) => Number.isFinite(v))) return null;
-    const luminance = (c) => {
-      const [r, g, b] = c.map((v) => {
-        const s = v / 255;
-        return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-      });
-      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    };
-    const canvas = luminance([10, 9, 8]);
-    let colour = rgb.map((v) => Math.min(255, Math.max(0, v)));
-    for (let i = 0; i < 20 && (luminance(colour) + 0.05) / (canvas + 0.05) < 4.5; i++) {
-      colour = colour.map((v) => v + (255 - v) * 0.12);
+    const lin = rgb.map((v) => {
+      const s = Math.min(255, Math.max(0, v)) / 255;
+      return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+    });
+    const [r, g, b] = lin;
+    const l = Math.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    const m = Math.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    const s = Math.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    const L = 0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s;
+    const a = 1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s;
+    const bLab = 0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s;
+    const C = Math.hypot(a, bLab);
+    const h = (Math.atan2(bLab, a) * (180 / Math.PI) + 360) % 360;
+    return { L, C, h };
+  }
+
+  /** Quantize a poster's focus_rgb into one of the five calibrated Velvet dyes. */
+  function swatchFor(rgb) {
+    if (!Array.isArray(rgb) || rgb.length !== 3 || !rgb.every((v) => Number.isFinite(v))) return "oxblood";
+    const [r, g, b] = rgb.map(Math.round);
+    // AdaptivePalette::default() champagne and legacy iris both resolve to Velvet Oxblood.
+    if ((r === 233 && g === 218 && b === 187) || (r === 139 && g === 124 && b === 255)) return "oxblood";
+    const lch = oklchOf([r, g, b]);
+    if (!lch || lch.C < 0.06) return "oxblood";
+    // Deep crimsons and violet/plum hues resolve cleanly to Velvet Oxblood rather than drifting to Rust or Teal.
+    if (lch.h >= 265 || lch.h <= 28.5) return "oxblood";
+    let best = "oxblood";
+    let bestDist = Infinity;
+    for (const [name, spec] of Object.entries(SWATCH_BOOK)) {
+      const diff = Math.abs(lch.h - spec.hue);
+      const dist = Math.min(diff, 360 - diff);
+      if (dist < bestDist) {
+        bestDist = dist;
+        best = name;
+      }
     }
-    return `rgb(${colour.map(Math.round).join(" ")})`;
+    return best;
+  }
+
+  let activeDye = "oxblood";
+  let dyeFallbackTimer = 0;
+
+  function applyDye(dye) {
+    const next = Object.prototype.hasOwnProperty.call(SWATCH_BOOK, dye) ? dye : "oxblood";
+    activeDye = next;
+    const root = document.documentElement;
+    if (root?.dataset) root.dataset.dye = next;
   }
 
   function showArtwork(mediaId) {
     if (artworkFor === mediaId) return;
     artworkFor = mediaId;
+    clearTimeout(dyeFallbackTimer);
+    dyeFallbackTimer = 0;
     const art = $("now-art");
+    const readyArt = $("watch-ready-art");
     art.hidden = true;
+    if (readyArt) readyArt.hidden = true;
     app.style.removeProperty("--media-accent");
-    if (!mediaId) return;
+    if (!mediaId) {
+      applyDye("oxblood");
+      return;
+    }
 
     const apply = (item) => {
-      if (artworkFor !== mediaId || !item) return;
+      if (artworkFor !== mediaId) return;
+      clearTimeout(dyeFallbackTimer);
+      dyeFallbackTimer = 0;
+      if (!item) {
+        applyDye("oxblood");
+        return;
+      }
       const url = artworkUrl(item.poster_path);
       if (url) {
-        art.onload = () => { if (artworkFor === mediaId) art.hidden = false; };
+        art.onload = () => {
+          if (artworkFor !== mediaId) return;
+          art.hidden = false;
+          if (readyArt) {
+            readyArt.src = url;
+            readyArt.hidden = false;
+          }
+        };
         art.src = url;
       }
-      const rawFocus = item.palette?.focus_rgb;
-      const isLegacyIris = Array.isArray(rawFocus) && rawFocus[0] === 139 && rawFocus[1] === 124 && rawFocus[2] === 255;
-      const accent = isLegacyIris ? null : legibleAccent(rawFocus);
-      if (accent) app.style.setProperty("--media-accent", accent);
+      applyDye(swatchFor(item.palette?.focus_rgb));
     };
 
     const cached = cachedMedia(mediaId);
@@ -1354,13 +1414,20 @@
       apply(cached);
       return;
     }
+    // Hold the previous dye while the next title's palette resolves to prevent an Oxblood flash.
+    dyeFallbackTimer = setTimeout(() => {
+      dyeFallbackTimer = 0;
+      if (artworkFor === mediaId) applyDye("oxblood");
+    }, 1200);
     getJson(`/api/v1/media/${encodeURIComponent(mediaId)}`)
       .then((body) => {
         const item = body?.id ? body : body?.item || body?.media;
         if (item) cacheMedia(mediaId, item);
         apply(item);
       })
-      .catch(() => { /* artwork is decoration; the controls do not depend on it */ });
+      .catch(() => {
+        if (artworkFor === mediaId) apply(null);
+      });
   }
 
   function skipSegmentFields(offer) {
@@ -1383,21 +1450,36 @@
   function renderNowPlaying() {
     const device = activeDevice();
     if (watchActive()) {
+      herePreview = false;
       $("now").dataset.active = "true";
       $("now-live").hidden = true;
       $("now-idle").hidden = true;
+      $("watch-ready").hidden = true;
       $("watch").hidden = false;
       renderWatch();
+      syncModebar();
       return;
     }
     $("watch").hidden = true;
     app.dataset.here = "false";
     const playing = device?.online ? device.nowPlaying : null;
     $("now").dataset.active = String(Boolean(playing));
-    $("now-live").hidden = !playing;
-    $("now-idle").hidden = Boolean(playing);
     renderContextualAction(playing);
     renderCatchRow(device, playing);
+
+    const canStageHere = Boolean(playing && !$("catch-here").hidden);
+    const readyPane = $("watch-ready");
+    const readyHadFocus = Boolean(document.activeElement) && readyPane?.contains?.(document.activeElement) === true;
+    if (!canStageHere && herePreview) herePreview = false;
+    const showReady = Boolean(herePreview && canStageHere && app.dataset.mode !== "browse");
+
+    readyPane.hidden = !showReady;
+    $("now-live").hidden = !playing || showReady;
+    $("now-idle").hidden = Boolean(playing);
+    $("panel-remote").hidden = app.dataset.mode !== "remote" || showReady;
+    if (!showReady && readyHadFocus) {
+      $(app.dataset.mode === "browse" ? "mode-browse" : "mode-remote").focus?.();
+    }
 
     if (!playing) {
       scrubbing = false;
@@ -1424,6 +1506,7 @@
       if (idleBrowse) idleBrowse.hidden = !(isLive() && !device?.online);
       timeDom.key = "";
       syncTimesTimer();
+      syncModebar();
       return;
     }
 
@@ -1445,8 +1528,41 @@
     showArtwork(playing.media_id || null);
     setAttr(playPauseIcon, "href", playing.paused ? "#i-play" : "#i-pause");
     setAttr(playPauseButton, "aria-label", playing.paused ? "Play" : "Pause");
+    renderWatchReady(device, playing);
     renderTimes();
     syncTimesTimer();
+    syncModebar();
+  }
+
+  function renderWatchReady(device, playing) {
+    if (!playing) return;
+    const noun = hereNoun(hereScreen.form);
+    setText($("watch-ready-kicker"), `Watch on ${noun}`);
+    setText($("watch-ready-title"), playing.title || "Untitled");
+    setText($("watch-ready-subtitle"), playing.subtitle || "");
+    const plan = watch.catchPlan?.key === catchKey(device, playing) ? watch.catchPlan : null;
+    const view = catchRowFor(device, plan);
+    const truth = view?.truth || "Checking what plays here…";
+    setText($("watch-ready-truth"), truth);
+    setText($("watch-ready-note"), `Pauses ${device?.name || "the TV"} and picks up right where you are.`);
+    const commitLabel = $("watch-ready-commit-label");
+    const rawTitle = view?.title || "Watch here";
+    const splitAt = rawTitle.indexOf(" · ");
+    if (splitAt > 0 && commitLabel?.replaceChildren) {
+      commitLabel.replaceChildren(
+        element("span", "", rawTitle.slice(0, splitAt)),
+        element("span", "watch-ready-commit-time", rawTitle.slice(splitAt)),
+      );
+    } else {
+      setText(commitLabel, rawTitle);
+    }
+    $("watch-ready-commit").disabled = watch.busy;
+    const art = $("now-art");
+    const readyArt = $("watch-ready-art");
+    if (readyArt && art && !art.hidden && art.src) {
+      readyArt.src = art.src;
+      readyArt.hidden = false;
+    }
   }
 
   function render() {
@@ -1650,6 +1766,158 @@
       sendDpad(action);
     });
   }
+
+  /* ---------- Pad Switch (D-Pad | Velvet Pad) & Velvet Pad Gestures ---------- */
+
+  let padMode = readPreference("velvet.pad") === "velvet" ? "velvet" : "dpad";
+
+  function applyPadMode(next, { persist = false } = {}) {
+    padMode = next === "velvet" ? "velvet" : "dpad";
+    if (persist) writePreference("velvet.pad", padMode);
+    stopAllHolds();
+    $("dpad").hidden = padMode !== "dpad";
+    $("velvet-pad").hidden = padMode !== "velvet";
+    setText($("ok-hint"), padMode === "velvet" ? "Swipe · tap OK · hold sources" : "Hold OK for sources");
+    const switcher = $("pad-switch");
+    for (const radio of switcher?.children || []) {
+      const checked = radio.dataset?.pad === padMode;
+      radio.setAttribute?.("aria-checked", String(checked));
+      radio.tabIndex = checked ? 0 : -1;
+    }
+  }
+
+  (() => {
+    const switcher = $("pad-switch");
+    for (const radio of switcher?.children || []) {
+      radio.addEventListener("click", () => {
+        haptic();
+        applyPadMode(radio.dataset?.pad, { persist: true });
+      });
+    }
+    radioKeys(switcher);
+    applyPadMode(padMode);
+  })();
+
+  (() => {
+    const pad = $("velvet-pad");
+    const SWIPE_FIRST_PX = 24;
+    const SWIPE_STEP_PX = 44;
+    let activeId = null;
+    let lastX = 0;
+    let lastY = 0;
+    let moved = false;
+    let longFired = false;
+    let dir = "";
+    let longTimer = 0;
+    let dirTimer = 0;
+
+    const flashDir = (nextDir) => {
+      clearTimeout(dirTimer);
+      pad.dataset.dir = nextDir;
+      dirTimer = setTimeout(() => { delete pad.dataset.dir; }, 160);
+    };
+
+    const setSheen = (event) => {
+      const box = pad.getBoundingClientRect?.();
+      if (!box || !box.width || !box.height) return;
+      const x = Math.max(0, Math.min(box.width, event.clientX - box.left));
+      const y = Math.max(0, Math.min(box.height, event.clientY - box.top));
+      pad.style?.setProperty?.("--pad-x", `${x.toFixed(1)}px`);
+      pad.style?.setProperty?.("--pad-y", `${y.toFixed(1)}px`);
+    };
+
+    const cancel = () => {
+      clearTimeout(longTimer);
+      longTimer = 0;
+      activeId = null;
+      moved = false;
+      longFired = false;
+      dir = "";
+      pad.classList.remove("touching", "long-fired");
+      holds.delete(cancel);
+    };
+
+    pad.addEventListener("pointerdown", (event) => {
+      if (!isPrimaryPress(event)) return;
+      stopAllHolds();
+      activeId = event.pointerId ?? 1;
+      lastX = Number(event.clientX) || 0;
+      lastY = Number(event.clientY) || 0;
+      moved = false;
+      longFired = false;
+      dir = "";
+      holds.add(cancel);
+      try { pad.setPointerCapture?.(event.pointerId); } catch { /* synthetic or released pointer */ }
+      pad.classList.add("touching");
+      setSheen(event);
+      longTimer = setTimeout(() => {
+        longTimer = 0;
+        if (moved || activeId === null) return;
+        moved = true;
+        longFired = true;
+        pad.classList.add("long-fired");
+        haptic(20);
+        if (sendDpad("long_select")) toast("Opening sources on the TV");
+        else cancel();
+      }, LONG_PRESS_MS);
+    });
+
+    pad.addEventListener("pointermove", (event) => {
+      if (activeId === null || (event.pointerId !== undefined && event.pointerId !== activeId)) return;
+      setSheen(event);
+      if (longFired) return;
+      const cx = Number(event.clientX) || 0;
+      const cy = Number(event.clientY) || 0;
+      const dx = cx - lastX;
+      const dy = cy - lastY;
+      const threshold = moved ? SWIPE_STEP_PX : SWIPE_FIRST_PX;
+      if (Math.hypot(dx, dy) < threshold) return;
+      clearTimeout(longTimer);
+      longTimer = 0;
+      const nextDir = Math.abs(dx) >= Math.abs(dy) ? (dx > 0 ? "right" : "left") : (dy > 0 ? "down" : "up");
+      const repeat = moved && nextDir === dir;
+      moved = true;
+      dir = nextDir;
+      lastX = cx;
+      lastY = cy;
+      haptic();
+      if (!sendDpad(nextDir, repeat)) {
+        cancel();
+        return;
+      }
+      flashDir(nextDir);
+    });
+
+    pad.addEventListener("pointerup", (event) => {
+      if (activeId === null || (event.pointerId !== undefined && event.pointerId !== activeId)) return;
+      const wasTap = !moved && !longFired && longTimer !== 0;
+      cancel();
+      if (wasTap) {
+        haptic();
+        sendDpad("select");
+      }
+    });
+
+    pad.addEventListener("keydown", (event) => {
+      const action = {
+        ArrowUp: "up",
+        ArrowDown: "down",
+        ArrowLeft: "left",
+        ArrowRight: "right",
+        Enter: "select",
+        " ": "select",
+      }[event.key];
+      if (!action) return;
+      event.preventDefault?.();
+      haptic();
+      if (sendDpad(action, Boolean(event.repeat)) && action !== "select") flashDir(action);
+    });
+
+    for (const type of ["pointercancel", "lostpointercapture"]) {
+      pad.addEventListener(type, cancel);
+    }
+    pad.addEventListener("contextmenu", (event) => event.preventDefault());
+  })();
 
   $("idle-browse")?.addEventListener("click", () => {
     haptic();
@@ -4563,25 +4831,97 @@
     scrollY: 0,
   };
 
+  let herePreview = false;
+  let hereTabExpanded = false;
+  let hereCollapseTimer = 0;
+
+  function canOfferWatchHere() {
+    if (watchActive()) return true;
+    const device = activeDevice();
+    return Boolean(device?.online && device.nowPlaying && !$("catch-here").hidden);
+  }
+
+  function syncModebarThumb() {
+    const bar = $("modebar");
+    const tabs = [...(bar?.children || [])].filter((t) => !t.hidden);
+    const active = tabs.find((t) => t.getAttribute?.("aria-selected") === "true") || tabs[0];
+    const barBox = bar?.getBoundingClientRect?.();
+    const tabBox = active?.getBoundingClientRect?.();
+    if (!barBox || !tabBox || !tabBox.width) {
+      if (bar?.dataset) bar.dataset.thumbMeasured = "false";
+      return;
+    }
+    if (bar.dataset) bar.dataset.thumbMeasured = "true";
+    bar.style?.setProperty?.("--thumb-x", `${(tabBox.left - barBox.left).toFixed(1)}px`);
+    bar.style?.setProperty?.("--thumb-w", `${tabBox.width.toFixed(1)}px`);
+    bar.style?.setProperty?.("--thumb-o", "1");
+  }
+
+  function syncModebar({ immediateCollapse = false } = {}) {
+    const bar = $("modebar");
+    const hereTab = $("mode-here");
+    const wantExpanded = canOfferWatchHere();
+    if (wantExpanded) {
+      clearTimeout(hereCollapseTimer);
+      hereCollapseTimer = 0;
+      hereTabExpanded = true;
+    } else if (immediateCollapse || !hereTabExpanded) {
+      clearTimeout(hereCollapseTimer);
+      hereCollapseTimer = 0;
+      hereTabExpanded = false;
+    } else if (!hereCollapseTimer) {
+      hereCollapseTimer = setTimeout(() => {
+        hereCollapseTimer = 0;
+        syncModebar({ immediateCollapse: true });
+      }, 1200);
+    }
+
+    if (!hereTabExpanded && herePreview) herePreview = false;
+    if (bar?.dataset) bar.dataset.hereTab = String(hereTabExpanded);
+    if (hereTab) {
+      hereTab.hidden = !hereTabExpanded;
+      if (!hereTabExpanded && document.activeElement === hereTab) {
+        $(app.dataset.mode === "browse" ? "mode-browse" : "mode-remote").focus?.();
+      }
+    }
+
+    const selectedMode = app.dataset.mode === "browse"
+      ? "browse"
+      : (watchActive() || herePreview) ? "here" : "remote";
+    for (const tab of bar?.children || []) {
+      const selected = tab.dataset?.mode === selectedMode;
+      tab.setAttribute?.("aria-selected", String(selected));
+      tab.tabIndex = selected ? 0 : -1;
+    }
+    syncModebarThumb();
+  }
+
+  if (typeof ResizeObserver === "function") {
+    try {
+      const bar = $("modebar");
+      if (bar && typeof bar.getBoundingClientRect === "function") {
+        new ResizeObserver(() => syncModebarThumb()).observe(bar);
+      }
+    } catch { /* ignore unsupported observer target */ }
+  }
+
   function setMode(mode) {
     const next = mode === "browse" ? "browse" : "remote";
     cancelReturnToRemote();
+    if (next === "browse") herePreview = false;
     if (app.dataset.mode === next) {
       // Re-tapping Browse heads back up to the switcher.
       if (next === "browse") window.scrollTo?.({ top: 0, behavior: reducedMotion() ? "auto" : "smooth" });
+      syncModebar();
       return;
     }
     if (app.dataset.mode === "browse") browse.scrollY = window.scrollY || 0;
     stopAllHolds();
     app.dataset.mode = next;
-    for (const tab of $("modebar").children) {
-      const selected = tab.dataset.mode === next;
-      tab.setAttribute("aria-selected", String(selected));
-      tab.tabIndex = selected ? 0 : -1;
-    }
     $("browse").hidden = next !== "browse";
-    $("panel-remote").hidden = next !== "remote";
+    $("panel-remote").hidden = next !== "remote" || herePreview;
     $("now").hidden = next !== "remote";
+    syncModebar();
     if (next === "browse") {
       // A hop to the remote to pause shouldn't lose your place in the grid.
       window.scrollTo?.(0, browse.scrollY || 0);
@@ -4590,19 +4930,47 @@
     } else window.scrollTo?.(0, 0);
   }
 
-  for (const tab of $("modebar").children) {
-    tab.addEventListener("click", () => {
-      haptic();
-      setMode(tab.dataset.mode);
-    });
-  }
+  $("mode-remote").addEventListener("click", () => {
+    haptic();
+    herePreview = false;
+    setMode("remote");
+    renderNowPlaying();
+  });
+  $("mode-here").addEventListener("click", () => {
+    haptic();
+    if (watchActive()) {
+      herePreview = false;
+      setMode("remote");
+      renderNowPlaying();
+      return;
+    }
+    if (!canOfferWatchHere()) return;
+    herePreview = true;
+    setMode("remote");
+    renderNowPlaying();
+    $("watch-ready-commit").focus?.();
+  });
+  $("mode-browse").addEventListener("click", () => {
+    haptic();
+    herePreview = false;
+    setMode("browse");
+  });
   $("modebar").addEventListener("keydown", (event) => {
     const step = { ArrowRight: 1, ArrowLeft: -1 }[event.key];
     if (!step) return;
+    const tabs = [...($("modebar").children || [])].filter((tab) => !tab.hidden);
+    if (tabs.length < 2) return;
     event.preventDefault();
-    const next = app.dataset.mode === "browse" ? "remote" : "browse";
-    setMode(next);
-    $(`mode-${next}`).focus();
+    const cur = tabs.indexOf(document.activeElement);
+    const idx = cur >= 0 ? (cur + step + tabs.length) % tabs.length : 0;
+    const target = tabs[idx];
+    target.focus?.();
+    // Manual activation on Watch Here prevents accidental tab-bar focus from changing panes.
+    if (target.dataset?.mode !== "here") {
+      herePreview = false;
+      setMode(target.dataset?.mode);
+      if (target.dataset?.mode === "remote") renderNowPlaying();
+    }
   });
 
   async function loadBrowse() {
@@ -9642,7 +10010,10 @@
     if (!view) return;
     setText($("catch-title"), view.title);
     setText($("catch-truth"), view.truth);
-    const kicker = `Continue on ${hereNoun(hereScreen.form)}`;
+    const noun = hereNoun(hereScreen.form);
+    const pillLabel = noun.charAt(0).toUpperCase() + noun.slice(1);
+    setText($("catch-pill-label"), pillLabel);
+    const kicker = `Continue on ${noun}`;
     setText($("catch-kicker"), kicker);
     setAttr(row, "aria-label", `${kicker}. ${view.title}. ${view.truth}`);
     row.disabled = watch.busy;
@@ -10156,20 +10527,25 @@
 
   /* Chips: Sleep · Subs · Audio · Rotate. */
 
-  function cycleSleep() {
+  function setSleep(step) {
     if (!watch.session) return;
+    const target = SLEEP_STEPS.includes(step) ? step : "off";
     clearTimeout(watch.sleep.timer);
-    const step = sleepNext(watch.sleep.step);
-    watch.sleep = { step, until: 0, bookmark: null, timer: 0 };
-    if (step !== "off") {
+    watch.sleep = { step: target, until: 0, bookmark: null, timer: 0 };
+    if (target !== "off") {
       watch.sleep.bookmark = titleTime();
-      if (typeof step === "number") {
-        watch.sleep.until = Date.now() + step * 60000;
-        watch.sleep.timer = setTimeout(() => checkSleep(false), step * 60000);
+      if (typeof target === "number") {
+        watch.sleep.until = Date.now() + target * 60000;
+        watch.sleep.timer = setTimeout(() => checkSleep(false), target * 60000);
       }
     }
     haptic();
     renderWatch();
+  }
+
+  function cycleSleep() {
+    if (!watch.session) return;
+    setSleep(sleepNext(watch.sleep.step));
   }
 
   function checkSleep(ended) {
@@ -10447,9 +10823,19 @@
     const night = $("watch-night");
     setAttr(night, "aria-checked", String(Boolean(session?.night_mix)));
     night.disabled = watch.audioBusy;
+    syncWatchNightInline(session);
     const note = $("watch-audio-note");
     note.hidden = nightOk;
     if (!nightOk) setText(note, nightMixNote(session));
+  }
+
+  function syncWatchNightInline(session) {
+    const btn = $("watch-night-inline");
+    if (!btn) return;
+    const nightOk = Boolean(session?.night_mix_available);
+    btn.hidden = !nightOk;
+    setAttr(btn, "aria-checked", String(Boolean(session?.night_mix)));
+    btn.disabled = watch.audioBusy;
   }
 
   function openAudioSheet() {
@@ -10681,7 +11067,9 @@
     setText($("watch-fs-dur"), duration > 0 ? clock(duration) : "");
     const playing = watchVideo.paused === false;
     setText($("watch-ends"), playing && duration > position ? `Ends at ${timeFmt.format(new Date(Date.now() + (duration - position) * 1000))}` : "");
-    setText($("watch-sleep-value"), sleepChipValue(watch.sleep, Date.now(), isMovieSession(watch.session)));
+    const sleepLabel = sleepChipValue(watch.sleep, Date.now(), isMovieSession(watch.session));
+    setText($("watch-sleep-value"), sleepLabel);
+    setText($("watch-sleep-live"), sleepLabel !== "Off" ? sleepLabel : "");
     const media = navigator.mediaSession;
     if (media && typeof media.setPositionState === "function" && duration > 0) {
       try {
@@ -10695,8 +11083,12 @@
     const active = watchActive();
     app.dataset.here = String(active);
     syncRotatedRoot(active && watch.rotate !== 0);
-    if (!active) return;
+    if (!active) {
+      syncModebar({ immediateCollapse: true });
+      return;
+    }
     const session = watch.session;
+    if (session?.media_id && artworkFor !== session.media_id) showArtwork(session.media_id);
     const handoff = watch.lane?.kind === "handoff";
     const paused = watchVideo.paused !== false;
     node.dataset.rotate = String(watch.rotate);
@@ -10734,7 +11126,16 @@
 
     const sleepValue = sleepChipValue(watch.sleep, Date.now(), isMovieSession(session));
     setText($("watch-sleep-value"), sleepValue);
+    setText($("watch-sleep-live"), sleepValue !== "Off" ? sleepValue : "");
     setAttr($("watch-sleep"), "aria-label", `Sleep timer: ${sleepValue}`);
+    const sleepStepKey = String(watch.sleep.step);
+    for (const pill of $("watch-sleep-pills")?.children || []) {
+      const checked = pill.dataset?.sleep === sleepStepKey;
+      pill.setAttribute?.("aria-checked", String(checked));
+      pill.tabIndex = checked ? 0 : -1;
+    }
+    setAttr($("watch-sleep-end-pill"), "aria-label", isMovieSession(session) ? "End of film" : "End of episode");
+    syncWatchNightInline(session);
     const subs = session?.subtitles || [];
     const sub = subs.find((t) => t.id === watch.subId);
     const subsValue = sub ? sub.label : subs.length ? "Off" : "None";
@@ -10777,6 +11178,7 @@
     $("watch-open").disabled = !session;
     $("watch-open-more").hidden = !remembered || players.length < 2;
     renderWatchTimes();
+    syncModebar();
   }
 
   /* Tonight's audience: the room bar and its sheet. */
@@ -10905,6 +11307,20 @@
   });
 
   $("catch-here").addEventListener("click", () => catchHere());
+  $("watch-ready-commit").addEventListener("click", () => {
+    herePreview = false;
+    catchHere();
+    if (!watchActive()) {
+      renderNowPlaying();
+      $("mode-remote").focus?.();
+    }
+  });
+  $("watch-ready-cancel").addEventListener("click", () => {
+    haptic();
+    herePreview = false;
+    renderNowPlaying();
+    $("mode-remote").focus?.();
+  });
   const togglePlay = () => {
     if (!watch.session || watch.lane?.kind === "handoff") return;
     haptic();
@@ -10946,6 +11362,17 @@
   $("watch-fs-subs").addEventListener("click", (event) => { event?.stopPropagation?.(); openSubsSheet(); });
   $("watch-fs-audio").addEventListener("click", (event) => { event?.stopPropagation?.(); openAudioSheet(); });
   $("watch-night").addEventListener("click", (event) => { event?.stopPropagation?.(); toggleNightMix(); });
+  $("watch-night-inline").addEventListener("click", (event) => { event?.stopPropagation?.(); toggleNightMix(); });
+  (() => {
+    const pills = $("watch-sleep-pills");
+    for (const pill of pills?.children || []) {
+      pill.addEventListener("click", () => {
+        const raw = pill.dataset?.sleep;
+        setSleep(raw === "off" || raw === "episode" ? raw : Number(raw));
+      });
+    }
+    radioKeys(pills);
+  })();
   // Arrows move focus through audio and subtitle track lists; Enter/Space commits (WCAG 2.1.1).
   radioKeys($("watch-subs-list"), { select: false });
   radioKeys($("watch-audio-tracks"), { select: false });
@@ -11170,6 +11597,12 @@
       loadFeed,
       ...phoneTestHooks,
       renderShelfGroups,
+      SWATCH_BOOK,
+      oklchOf,
+      swatchFor,
+      setSleep,
+      applyPadMode,
+      get dyeView() { return { dye: activeDye, swatch: SWATCH_BOOK[activeDye], herePreview, hereTabExpanded, padMode }; },
       get wallView() { return { name: wall.conn?.name ?? null, ids: wall.items.map((i) => i.id), strip: wall.strip.map((c) => c.name), active: wall.active, origin: wall.origin.title, originKeys: [...wall.origin.keys] }; },
     });
     return;

@@ -1906,17 +1906,17 @@ test("polish: the copy and players follow the platform, the sleep chip knows fil
   assert.equal(row.disabled, false);
 });
 
-test("the watch-here styles: a quiet champagne, no card glow, the turned stage's insets, and dimming that never reaches the player", () => {
+test("the watch-here styles: quiet dyed hairline, no card glow, the turned stage's insets, and dimming that never reaches Search or the player", () => {
   const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
-  assert.ok(css.includes('.app[data-here="true"] { --media-accent: rgba(216, 184, 120, 0.62) !important; }'));
+  assert.ok(css.includes('.app[data-here="true"] { --media-accent: color-mix(in srgb, var(--dye-line) 68%, transparent) !important; }'));
   assert.match(css, /\.app\[data-here="true"\] \.now,\s*\.app\[data-here="true"\] \.now\[data-active="true"\] \{ border-color: transparent; box-shadow: none; \}/);
-  assert.match(css, /\.app\[data-here="true"\] #watch-scrub::-webkit-slider-thumb \{ box-shadow: 0 0 0 3px rgb\(216 184 120 \/ 0\.16\); \}/);
+  assert.match(css, /\.app\[data-here="true"\] #watch-scrub::-webkit-slider-thumb \{ box-shadow: 0 0 0 3px color-mix\(in srgb, var\(--dye-line\) 22%, transparent\); \}/);
   assert.ok(css.includes("html.watch-rotated, body.watch-rotated { overflow: hidden; }"));
   assert.match(css, /\.watch\[data-rotate="90"\] \.watch-upright \{\s*top: calc\(env\(safe-area-inset-right, 0px\) \+ 10px\);\s*right: calc\(env\(safe-area-inset-bottom, 0px\) \+ 10px\);/);
   assert.match(css, /\.watch\[data-rotate="270"\] \.watch-upright \{\s*top: calc\(env\(safe-area-inset-left, 0px\) \+ 10px\);\s*right: calc\(env\(safe-area-inset-top, 0px\) \+ 10px\);/);
-  // Dimming for a sleeping TV is scoped to the TV's controls; the phone's own player stays lit.
+  // Dimming for a sleeping TV is scoped to TV-bound controls; Search and the phone's own player stay lit.
   const dims = [...css.matchAll(/\.app\[data-ready="false"\] ([^,{]+)/g)].map((m) => m[1].trim());
-  assert.deepEqual(dims, [".dpad", ".cluster", "#now-live .transport", "#now-live .scrub", "#now-live .now-next", ".dpad"]);
+  assert.deepEqual(dims, [".dpad", ".velvet-pad", ".cluster [data-dpad]", "#now-live .transport", "#now-live .scrub", "#now-live .now-next", ".dpad"]);
 });
 
 /* ---------- Wave 3A: local-first recall, connections, Tonight ---------- */
@@ -3887,13 +3887,18 @@ test("Stage 2 (#77): brand, motion, desktop theater stage, and PR #70 pull-to-re
   const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
   const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
 
-  // Brand lock: Obsidian + Champagne, zero oxblood or iris accents.
+  // Brand lock: Velvet v3 Nap x Oxblood (5-dye Swatch Book + Warm Ivory focus ring, zero retired champagne/v1/iris).
   assert.match(css, /--canvas:\s*#0a0908;/i);
-  assert.match(css, /--accent:\s*#e9dabb;/i);
-  assert.match(css, /rgb\(233 218 187 \/ 0\.06\)/);
-  assert.ok(!/#48101a|#7b1e2e|#8f88e8/i.test(css), "no oxblood or iris regression in styles.css");
+  assert.match(css, /--dye-with:\s*#5c1420;/i);
+  assert.match(css, /--focus-ring:\s*#f2efea;/i);
+  for (const dyeHex of ["#5c1420", "#245940", "#8f5614", "#8a321c", "#1a5263"]) {
+    assert.ok(css.toLowerCase().includes(dyeHex), `missing v3 swatch dye ${dyeHex} in styles.css`);
+  }
+  assert.ok(!/#48101a|#7b1e2e|#8f88e8|#8b7cff|#06050c|#e9dabb/i.test(css), "no retired champagne, iris, or v1 oxblood regression in styles.css");
   assert.ok(html.includes("wordmark-svg"), "wordmark-svg present in index.html");
   assert.ok(html.includes('id="idle-browse"'), "idle-browse CTA present inside now-idle");
+  assert.ok(html.includes("fonts/plus-jakarta-sans-variable.woff2"), "Plus Jakarta Sans preloaded in index.html");
+  assert.ok(!html.includes("newsreader-regular.woff2"), "retired Newsreader preload removed from index.html");
 
   // Emil motion discipline: zero filter: brightness(), consolidated reduced-motion, keyboard-never-animates.
   assert.ok(!/filter:\s*brightness\(/i.test(css), "no filter: brightness() hovers");
@@ -4410,6 +4415,158 @@ test("embedded MKV subtitles render 'In this file' tag, obey Brain auto_subtitle
   assert.equal(vttFetches.length, fetchesBeforeOffset, "no refetch on offset rebase");
   assert.equal(scriptTrack.cues[0].startTime, 6);
   assert.equal(scriptTrack.cues[0].endTime, 8);
+
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+test("v3 Stage 2: swatchFor quantizes poster focus_rgb into the 5-dye Swatch Book with Oxblood fallbacks", () => {
+  const { api } = loadRemoteHelpers();
+  assert.equal(api.swatchFor(null), "oxblood");
+  assert.equal(api.swatchFor([233, 218, 187]), "oxblood", "AdaptivePalette::default() champagne resolves to oxblood");
+  assert.equal(api.swatchFor([139, 124, 255]), "oxblood", "legacy iris resolves to oxblood");
+  assert.equal(api.swatchFor([128, 128, 128]), "oxblood", "neutral grey resolves to oxblood");
+  assert.equal(api.swatchFor([160, 28, 52]), "oxblood");
+  assert.equal(api.swatchFor([220, 30, 30]), "oxblood", "deep crimson stays in oxblood");
+  assert.equal(api.swatchFor([196, 78, 42]), "rust");
+  assert.equal(api.swatchFor([218, 140, 32]), "ochre");
+  assert.equal(api.swatchFor([40, 152, 92]), "bottle");
+  assert.equal(api.swatchFor([28, 126, 178]), "teal");
+  assert.equal(api.swatchFor([110, 60, 200]), "oxblood", "violet stays in oxblood instead of drifting to teal");
+  assert.equal(api.swatchFor([180, 56, 190]), "oxblood");
+  assert.equal(Object.keys(api.SWATCH_BOOK).length, 5);
+});
+
+test("v3 Stage 2: Watch Here bottom tab stages confirmation without pausing the TV until Watch here is tapped", async () => {
+  let commits = 0;
+  const { remote } = watchRemote(catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => {
+      commits++;
+      return [200, { state: "confirmed", watch: WATCH_VOD }];
+    },
+  }));
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: null }] });
+  await settle();
+  assert.equal(remote.elementById("mode-here").hidden, true, "Watch Here tab stays collapsed while idle");
+
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: PLAYING }] });
+  await settle();
+  assert.equal(remote.elementById("mode-here").hidden, false, "Watch Here tab expands when a catchable stream plays");
+
+  // Tapping the Watch Here tab opens the staged commit pane and does NOT pause/commit the TV.
+  remote.elementById("mode-here").dispatch("click");
+  await settle();
+  assert.equal(commits, 0, "tab tap never commits or pauses the TV");
+  assert.equal(remote.elementById("watch-ready").hidden, false, "staged Watch Here confirmation pane is shown");
+  assert.equal(remote.elementById("now-live").hidden, true);
+  assert.equal(remote.elementById("panel-remote").hidden, true);
+  assert.equal(remote.api.dyeView.herePreview, true);
+
+  // Arrowing left from Watch Here back to Remote closes the staged pane and restores the remote controls.
+  const modebar = remote.elementById("modebar");
+  const modeRemote = remote.elementById("mode-remote");
+  const modeHere = remote.elementById("mode-here");
+  const modeBrowse = remote.elementById("mode-browse");
+  modeRemote.dataset.mode = "remote";
+  modeHere.dataset.mode = "here";
+  modeBrowse.dataset.mode = "browse";
+  modebar.children = [modeRemote, modeHere, modeBrowse];
+  remote.sandbox.document.activeElement = modeHere;
+  modebar.dispatch("keydown", { key: "ArrowLeft", preventDefault() {} });
+  await settle();
+  assert.equal(remote.api.dyeView.herePreview, false);
+  assert.equal(remote.elementById("watch-ready").hidden, true, "ArrowLeft back to Remote closes #watch-ready");
+  assert.equal(remote.elementById("panel-remote").hidden, false);
+
+  // Re-opening and tapping Back to remote returns cleanly without touching the TV.
+  remote.elementById("mode-here").dispatch("click");
+  await settle();
+  remote.elementById("watch-ready-cancel").dispatch("click");
+  await settle();
+  assert.equal(commits, 0);
+  assert.equal(remote.elementById("watch-ready").hidden, true);
+  assert.equal(remote.elementById("now-live").hidden, false);
+
+  // Opening the staged pane again and tapping the explicit Watch here commit button starts playback.
+  remote.elementById("mode-here").dispatch("click");
+  remote.elementById("watch-ready-commit").dispatch("click");
+  await settle();
+  assert.equal(commits, 1, "explicit commit button triggers catch");
+  assert.equal(remote.elementById("watch-ready").hidden, true);
+
+  remote.elementById("watch-stop").dispatch("click");
+  await settle();
+});
+
+test("v3 Stage 2: Velvet Pad gestures (tap, swipe, offline single-toast, long-press drag lock) and bedside HTML placement", async () => {
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  const stageIdx = html.indexOf('id="watch-stage"');
+  const bodyIdx = html.indexOf('class="watch-body"');
+  const bedsideIdx = html.indexOf('id="watch-bedside"');
+  assert.ok(stageIdx > 0 && bodyIdx > stageIdx && bedsideIdx > bodyIdx, "bedside controls stay inside .watch-body outside #watch-stage");
+
+  const { remote } = watchRemote(catchRoutes());
+  await remote.api.connect();
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: null }] });
+  await settle();
+
+  const pad = remote.elementById("velvet-pad");
+  const sentActions = () => remote.socket.sent.filter((m) => m?.type === "dpad").map((m) => m.action);
+
+  // 1. Tap sends select.
+  pad.dispatch("pointerdown", { isPrimary: true, button: 0, pointerId: 1, clientX: 100, clientY: 100 });
+  pad.dispatch("pointerup", { isPrimary: true, button: 0, pointerId: 1, clientX: 102, clientY: 101 });
+  assert.deepEqual(sentActions(), ["select"]);
+
+  // 2. Swipe sends directional move; dragging after long-press is ignored until lift.
+  pad.dispatch("pointerdown", { isPrimary: true, button: 0, pointerId: 2, clientX: 100, clientY: 100 });
+  pad.dispatch("pointermove", { isPrimary: true, button: 0, pointerId: 2, clientX: 140, clientY: 100 });
+  pad.dispatch("pointerup", { isPrimary: true, button: 0, pointerId: 2, clientX: 140, clientY: 100 });
+  assert.deepEqual(sentActions(), ["select", "right"]);
+
+  pad.dispatch("pointerdown", { isPrimary: true, button: 0, pointerId: 3, clientX: 100, clientY: 100 });
+  await new Promise((r) => setTimeout(r, 540));
+  pad.dispatch("pointermove", { isPrimary: true, button: 0, pointerId: 3, clientX: 200, clientY: 100 });
+  pad.dispatch("pointerup", { isPrimary: true, button: 0, pointerId: 3, clientX: 200, clientY: 100 });
+  assert.deepEqual(sentActions(), ["select", "right", "long_select"], "dragging after long-press never sends stray directions");
+
+  // 3. Offline swipe cancels on first failure without spamming extra commands.
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, online: false, now_playing: null }] });
+  await settle();
+  const beforeOffline = sentActions().length;
+  pad.dispatch("pointerdown", { isPrimary: true, button: 0, pointerId: 4, clientX: 100, clientY: 100 });
+  pad.dispatch("pointermove", { isPrimary: true, button: 0, pointerId: 4, clientX: 140, clientY: 100 });
+  pad.dispatch("pointermove", { isPrimary: true, button: 0, pointerId: 4, clientX: 200, clientY: 100 });
+  pad.dispatch("pointerup", { isPrimary: true, button: 0, pointerId: 4, clientX: 200, clientY: 100 });
+  assert.equal(sentActions().length, beforeOffline, "offline swipe never sends dpad commands");
+});
+
+test("v3 Stage 2: Velvet Pad switch toggles surfaces and inline bedside controls stay synced", async () => {
+  const { remote } = await caught();
+  const { api } = remote;
+
+  // Pad switch toggles D-Pad and Velvet Pad surfaces cleanly.
+  assert.equal(api.dyeView.padMode, "dpad");
+  assert.equal(remote.elementById("dpad").hidden, false);
+  assert.equal(remote.elementById("velvet-pad").hidden, true);
+  api.applyPadMode("velvet", { persist: true });
+  assert.equal(api.dyeView.padMode, "velvet");
+  assert.equal(remote.elementById("dpad").hidden, true);
+  assert.equal(remote.elementById("velvet-pad").hidden, false);
+  assert.match(remote.elementById("ok-hint").textContent, /Swipe/);
+
+  // Direct setSleep syncs both #watch-sleep-value and inline #watch-sleep-live.
+  api.setSleep(30);
+  assert.equal(api.watchState.sleep.step, 30);
+  assert.equal(remote.elementById("watch-sleep-value").textContent, "30 min");
+  assert.equal(remote.elementById("watch-sleep-live").textContent, "30 min");
+  api.setSleep("off");
+  assert.equal(remote.elementById("watch-sleep-live").textContent, "");
+
+  // Inline Late-night audio switch stays synced with session.night_mix.
+  const inlineNight = remote.elementById("watch-night-inline");
+  assert.equal(inlineNight.getAttribute("aria-checked"), "false");
 
   remote.elementById("watch-stop").dispatch("click");
   await settle();

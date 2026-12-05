@@ -1,11 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="432" height="432">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 108 108" width="108" height="108">
   <defs>
-    <radialGradient id="abg" cx="50%" cy="78%" r="78%">
-      <stop offset="0%" stop-color="#4A111B"/>
-      <stop offset="46%" stop-color="#22080D"/>
-      <stop offset="88%" stop-color="#0B0908"/>
-      <stop offset="100%" stop-color="#080706"/>
-    </radialGradient>
+    <linearGradient id="abg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#7A1E2E"/>
+      <stop offset="50%" stop-color="#5C1420"/>
+      <stop offset="100%" stop-color="#2D0810"/>
+    </linearGradient>
   </defs>
   <rect width="108" height="108" fill="url(#abg)"/>
 </svg>

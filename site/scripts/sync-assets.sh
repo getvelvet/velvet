@@ -4,10 +4,9 @@
 #   scripts/sync-assets.sh           copy masters into public/assets and regenerate src/cla/text.ts
 #   scripts/sync-assets.sh --check   verify every bundled copy still matches its master (exit 1 on drift)
 #
-# Byte copies: brand SVGs (assets/brand), fonts (web-remote/fonts), captures (docs/images).
-# Derived: fonts/newsreader-display.woff2, a Latin subset of the engine's display cut (needs
-# pyftsubset: fonttools + brotli), and brand/og-titlecard.png, a 1200x675 render of the title
-# card for link previews (needs rsvg-convert). --check verifies the master each was made from.
+# Byte copies: brand SVGs (assets/brand), Velvet v3 OFL fonts (web-remote/fonts), captures (docs/images).
+# Derived: brand/og-titlecard.png, a 1200x675 render of the title card for link previews
+# (needs rsvg-convert). --check verifies the master it was rendered from.
 set -euo pipefail
 
 SITE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,23 +18,27 @@ MODE="sync"
 # master (repo-relative) : bundled copy (relative to public/assets)
 COPIES=(
   "assets/brand/velvet-wordmark-dark.svg:brand/velvet-wordmark-dark.svg"
+  "assets/brand/velvet-lockup-dark.svg:brand/velvet-lockup-dark.svg"
   "assets/brand/velvet-mark-color.svg:brand/velvet-mark-color.svg"
   "assets/brand/velvet-favicon-32.svg:brand/velvet-favicon-32.svg"
-  "web-remote/fonts/inter-variable.woff2:fonts/inter-variable.woff2"
-  "web-remote/fonts/Inter-OFL.txt:fonts/Inter-OFL.txt"
-  "web-remote/fonts/newsreader-regular.woff2:fonts/newsreader-regular.woff2"
+  "web-remote/fonts/syne-variable.woff2:fonts/syne-variable.woff2"
+  "web-remote/fonts/Syne-OFL.txt:fonts/Syne-OFL.txt"
+  "web-remote/fonts/plus-jakarta-sans-variable.woff2:fonts/plus-jakarta-sans-variable.woff2"
+  "web-remote/fonts/PlusJakartaSans-OFL.txt:fonts/PlusJakartaSans-OFL.txt"
+  "web-remote/fonts/jetbrains-mono-variable.woff2:fonts/jetbrains-mono-variable.woff2"
+  "web-remote/fonts/JetBrainsMono-OFL.txt:fonts/JetBrainsMono-OFL.txt"
   "docs/images/browse.webp:screens/browse.webp"
   "docs/images/detail-trailer.webp:screens/detail-trailer.webp"
   "docs/images/playback-osd.webp:screens/playback-osd.webp"
   "docs/images/source-picker.webp:screens/source-picker.webp"
   "docs/images/settings-subtitles.webp:screens/settings-subtitles.webp"
   "docs/images/web-remote-compact.webp:screens/web-remote-compact.webp"
+  "docs/images/remote-oxblood.webp:screens/remote-oxblood.webp"
+  "docs/images/remote-bottle.webp:screens/remote-bottle.webp"
+  "docs/images/remote-ochre.webp:screens/remote-ochre.webp"
+  "docs/images/remote-rust.webp:screens/remote-rust.webp"
+  "docs/images/remote-teal.webp:screens/remote-teal.webp"
 )
-
-DISPLAY_MASTER="client-tv/engine/assets/Newsreader-Display.ttf"
-DISPLAY_OUT="fonts/newsreader-display.woff2"
-DISPLAY_STAMP="$SITE/scripts/newsreader-display.master.sha256"
-DISPLAY_UNICODES="U+0020-007E,U+00A0-00FF,U+0100-017F,U+2000-206F,U+2212"
 
 OG_MASTER="assets/brand/velvet-titlecard-16x9.svg"
 OG_OUT="brand/og-titlecard.png"
@@ -62,25 +65,6 @@ for pair in "${COPIES[@]}"; do
     cp "$src" "$dst"
   fi
 done
-
-master_sum="$(sha256 "$ROOT/$DISPLAY_MASTER")"
-if [[ "$MODE" == "check" ]]; then
-  if [[ ! -f "$OUT/$DISPLAY_OUT" ]]; then
-    echo "missing: public/assets/$DISPLAY_OUT" >&2
-    status=1
-  elif [[ "$(cat "$DISPLAY_STAMP" 2>/dev/null)" != "$master_sum" ]]; then
-    echo "drift: $DISPLAY_MASTER changed since public/assets/$DISPLAY_OUT was cut; run scripts/sync-assets.sh" >&2
-    status=1
-  fi
-elif command -v pyftsubset >/dev/null 2>&1; then
-  pyftsubset "$ROOT/$DISPLAY_MASTER" --unicodes="$DISPLAY_UNICODES" \
-    --layout-features='kern,liga,calt,ccmp,locl,mark,mkmk,lnum,onum,pnum,tnum' \
-    --flavor=woff2 --no-hinting --desubroutinize --output-file="$OUT/$DISPLAY_OUT"
-  printf '%s\n' "$master_sum" > "$DISPLAY_STAMP"
-elif [[ ! -f "$OUT/$DISPLAY_OUT" || "$(cat "$DISPLAY_STAMP" 2>/dev/null)" != "$master_sum" ]]; then
-  echo "public/assets/$DISPLAY_OUT is missing or stale and pyftsubset is not installed (pip install fonttools brotli)" >&2
-  status=1
-fi
 
 og_sum="$(sha256 "$ROOT/$OG_MASTER")"
 if [[ "$MODE" == "check" ]]; then

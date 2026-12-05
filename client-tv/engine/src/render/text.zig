@@ -7,15 +7,13 @@ const clay = @import("../ui/clay_c.zig").c;
 // The glyph atlas is rasterized at build time on the host by `src/bake_atlas.zig` (stb_truetype) and
 // embedded as the `baked_atlas` module: no .ttf bytes and no rasterizer run on the TV.
 
-pub const FONT_ID_REGULAR: u16 = 0;
-pub const FONT_ID_BOLD: u16 = 1;
-pub const FONT_ID_SERIF: u16 = 2; // Newsreader (16pt text cut <= 30px, opsz=72 display cut >= 34px)
-/// Internal: Newsreader static `opsz=72` display instance, auto-selected for serif text >= 34px.
-pub const FONT_ID_DISPLAY: u16 = 3;
-pub const FONT_COUNT: usize = 4;
-
-/// Serif sizes at or above this use the high-contrast opsz=72 display cut.
-pub const DISPLAY_MIN_PX: u16 = 34;
+pub const FONT_ID_REGULAR: u16 = 0; // Plus Jakarta Sans Regular 400 (body, metadata, synopsis)
+pub const FONT_ID_BOLD: u16 = 1; // Plus Jakarta Sans Bold 700 (buttons, active tabs, emphasis)
+pub const FONT_ID_TITLE: u16 = 2; // Plus Jakarta Sans SemiBold 600 (titles, headers, drawer, episodes)
+pub const FONT_ID_MONO: u16 = 3; // JetBrains Mono Medium 500 (clock, timecodes, specs, optical, pair code)
+pub const FONT_ID_BRAND: u16 = 4; // Syne ExtraBold 800 (lowercase "velvet" wordmark ONLY)
+pub const FONT_ID_SERIF: u16 = FONT_ID_TITLE; // compatibility alias while migrating call sites
+pub const FONT_COUNT: usize = 5;
 
 // 2048x2048 R8 (4 MB): ASCII + Latin-1 + Latin Extended-A + typographic punctuation for every bake.
 pub const ATLAS_W: usize = 2048;
@@ -54,10 +52,14 @@ pub fn decodeFont(fid: u16) DecodedFont {
     return .{ .base = base, .tracking_px = @as(f32, @floatFromInt(q)) * 0.25 };
 }
 
-/// Automatic optical tracking: display serif tightens to about -0.022em (editorial titles).
+/// Automatic optical tracking: Title SemiBold tightens at large sizes; Syne brand locks at -0.04em.
 fn autoTrackingPx(base: u16, size: u16) f32 {
-    if ((base == FONT_ID_SERIF or base == FONT_ID_DISPLAY) and size >= 40) {
-        return -0.022 * @as(f32, @floatFromInt(size));
+    if (base == FONT_ID_BRAND) {
+        return -0.04 * @as(f32, @floatFromInt(size));
+    }
+    if (base == FONT_ID_TITLE) {
+        if (size >= 40) return -0.02 * @as(f32, @floatFromInt(size));
+        if (size >= 30) return -0.01 * @as(f32, @floatFromInt(size));
     }
     return 0.0;
 }
@@ -126,31 +128,39 @@ pub fn kernClass(gi: usize) ?usize {
     return base - ASCII_FIRST;
 }
 
-// Exact bakes for the v2 10-foot scale so common sizes render 1:1 with zero resample blur.
-// Serif <= 30px uses the 16pt text cut; serif >= 34px is served by the opsz=72 display cut (font 3).
+// Exact bakes for the Velvet v3 10-foot scale so common sizes render 1:1 with zero resample blur.
 pub const BAKED_SPECS = [_]struct { font_id: u16, px: f32 }{
-    .{ .font_id = 0, .px = 18.0 },
-    .{ .font_id = 0, .px = 20.0 },
-    .{ .font_id = 0, .px = 22.0 },
-    .{ .font_id = 0, .px = 23.0 },
-    .{ .font_id = 0, .px = 25.0 },
-    .{ .font_id = 0, .px = 26.0 },
-    .{ .font_id = 0, .px = 30.0 },
-    .{ .font_id = 1, .px = 18.0 },
-    .{ .font_id = 1, .px = 20.0 },
-    .{ .font_id = 1, .px = 22.0 },
-    .{ .font_id = 1, .px = 24.0 },
-    .{ .font_id = 1, .px = 25.0 },
-    .{ .font_id = 1, .px = 26.0 },
-    .{ .font_id = 1, .px = 32.0 },
-    .{ .font_id = 2, .px = 26.0 },
-    .{ .font_id = 2, .px = 30.0 },
-    .{ .font_id = 3, .px = 34.0 },
-    .{ .font_id = 3, .px = 40.0 },
-    .{ .font_id = 3, .px = 44.0 },
-    .{ .font_id = 3, .px = 48.0 },
-    .{ .font_id = 3, .px = 56.0 },
-    .{ .font_id = 3, .px = 72.0 },
+    // Plus Jakarta Sans Regular 400
+    .{ .font_id = FONT_ID_REGULAR, .px = 18.0 },
+    .{ .font_id = FONT_ID_REGULAR, .px = 20.0 },
+    .{ .font_id = FONT_ID_REGULAR, .px = 22.0 },
+    .{ .font_id = FONT_ID_REGULAR, .px = 23.0 },
+    .{ .font_id = FONT_ID_REGULAR, .px = 25.0 },
+    .{ .font_id = FONT_ID_REGULAR, .px = 26.0 },
+    .{ .font_id = FONT_ID_REGULAR, .px = 30.0 },
+    // Plus Jakarta Sans Bold 700
+    .{ .font_id = FONT_ID_BOLD, .px = 18.0 },
+    .{ .font_id = FONT_ID_BOLD, .px = 20.0 },
+    .{ .font_id = FONT_ID_BOLD, .px = 22.0 },
+    .{ .font_id = FONT_ID_BOLD, .px = 24.0 },
+    .{ .font_id = FONT_ID_BOLD, .px = 25.0 },
+    .{ .font_id = FONT_ID_BOLD, .px = 26.0 },
+    .{ .font_id = FONT_ID_BOLD, .px = 32.0 },
+    // Plus Jakarta Sans SemiBold 600 (titles, headers, episodes)
+    .{ .font_id = FONT_ID_TITLE, .px = 26.0 },
+    .{ .font_id = FONT_ID_TITLE, .px = 30.0 },
+    .{ .font_id = FONT_ID_TITLE, .px = 36.0 },
+    .{ .font_id = FONT_ID_TITLE, .px = 40.0 },
+    .{ .font_id = FONT_ID_TITLE, .px = 44.0 },
+    .{ .font_id = FONT_ID_TITLE, .px = 48.0 },
+    .{ .font_id = FONT_ID_TITLE, .px = 64.0 },
+    // JetBrains Mono Medium 500 (clock, timecodes, specs, optical, 64px pair code)
+    .{ .font_id = FONT_ID_MONO, .px = 20.0 },
+    .{ .font_id = FONT_ID_MONO, .px = 22.0 },
+    .{ .font_id = FONT_ID_MONO, .px = 24.0 },
+    .{ .font_id = FONT_ID_MONO, .px = 64.0 },
+    // Syne ExtraBold 800 (wordmark "velvet" only, glyphs v/e/l/t)
+    .{ .font_id = FONT_ID_BRAND, .px = 32.0 },
 };
 
 const FACE_LOOKUP_MAX = blk: {
@@ -531,9 +541,7 @@ pub const TextAtlas = struct {
         const dec = decodeFont(font_id);
         const size = @max(font_size, 10);
         const target_px: f32 = @floatFromInt(size);
-        var want_fid: u16 = if (dec.base < FONT_COUNT) dec.base else FONT_ID_REGULAR;
-        if (want_fid == FONT_ID_SERIF and size >= DISPLAY_MIN_PX) want_fid = FONT_ID_DISPLAY;
-        if (want_fid == FONT_ID_DISPLAY and size < DISPLAY_MIN_PX) want_fid = FONT_ID_SERIF;
+        const want_fid: u16 = if (dec.base < FONT_COUNT) dec.base else FONT_ID_REGULAR;
         const idx = self.face_indices[want_fid][@min(size, self.face_indices[0].len - 1)];
         const chosen = &self.faces[idx];
         return .{

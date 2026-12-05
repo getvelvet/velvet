@@ -34,7 +34,7 @@ Contributor guide for coding agents working in `0xBreadguy/velvet`.
 - **Zero-GMS Android:** `client-tv/android` must never add Google Play Services or Firebase dependencies; it targets Fire TV and de-Googled Android TV as first-class devices.
 - **Native OS parity:** `velvet-brain` ships natively on Linux, macOS (`aarch64`/`x86_64`), and Windows (`x86_64-pc-windows-msvc`). Keep local library filesystem safety, service integration (`systemd` / `launchd` / Task Scheduler), and file-permission handling cross-platform.
 - **Cross-layer contracts & pins:** Any change to Kotlin/Zig JNI bindings, shared wire enums, Goose ranker sources, discovery catalogs, web-remote font budgets, or toolchain pins (`RUST_VERSION`, `ZIG_VERSION`, MoonBit, `wasm-tools`, `wit-bindgen`, Android NDK in [.github/workflows/ci.yml](.github/workflows/ci.yml)) must pass `python3 scripts/check-contracts.py`.
-- **Brand & TV aesthetic:** Follow the Projection Room × Monolith / Parted Curtain visual language (`#0A0908` Mineral Obsidian ground, `#E9DABB` Quiet Champagne accent, Newsreader + Noto Sans on TV / Inter on Web Remote; reserve `#5C1420` Theatrical Oxblood strictly for external brand surfaces; never purple/neon). See [docs/BRAND-LANGUAGE.md](docs/BRAND-LANGUAGE.md).
+- **Brand & TV aesthetic:** Follow the Velvet v3 **Nap × Oxblood** visual language (`#0A0908` Mineral Obsidian ground, `#131110` Espresso / `#1C1917` Basalt surfaces, `#F2EFEA` Warm Ivory focus rings, 5-dye OKLCH Swatch Book anchored in `#5C1420` Velvet Oxblood, `Syne 800` for the lowercase `velvet` lockup only, `Plus Jakarta Sans` for UI & film titles, `JetBrains Mono` for telemetry & CLI; never retired `#E9DABB` Quiet Champagne or neon). See [docs/BRAND-LANGUAGE.md](docs/BRAND-LANGUAGE.md).
 - **Repo hygiene:** Never commit local scratch directories, personal home paths, personal hostnames, secrets, or database files; `bash scripts/check-hygiene.sh` enforces this.
 
 ## Verification
@@ -72,4 +72,4 @@ While the repository is private, [.github/workflows/ci.yml](.github/workflows/ci
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — system architecture and crate boundaries
 - [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md) — CLI, MCP, and HTTP setup/diagnostics contract
 - [docs/MULTI-OS-CLIENTS.md](docs/MULTI-OS-CLIENTS.md) — Android TV, Fire TV, and LG webOS client architecture
-- [docs/BRAND-LANGUAGE.md](docs/BRAND-LANGUAGE.md) — Parted Curtain visual design system
+- [docs/BRAND-LANGUAGE.md](docs/BRAND-LANGUAGE.md) — Velvet v3 Nap × Oxblood visual design system

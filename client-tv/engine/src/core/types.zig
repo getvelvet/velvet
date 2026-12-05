@@ -69,9 +69,9 @@ pub const Rgb = struct {
 };
 
 pub const AdaptivePalette = struct {
-    focus_rgb: [3]u8 = .{ 233, 218, 187 }, // Quiet Champagne (#E9DABB)
-    ambient_rgb: [3]u8 = .{ 24, 19, 16 }, // Smoked Espresso
-    on_focus_rgb: [3]u8 = .{ 18, 16, 14 }, // On-Accent (#12100E)
+    focus_rgb: [3]u8 = .{ 0x7A, 0x1E, 0x2E }, // Velvet Oxblood Sheen (#7A1E2E)
+    ambient_rgb: [3]u8 = .{ 0x5C, 0x14, 0x20 }, // Velvet Oxblood With-Nap (#5C1420)
+    on_focus_rgb: [3]u8 = .{ 0xF5, 0xEF, 0xEA }, // Velvet Dye Ink (#F5EFEA)
 
     pub const default = AdaptivePalette{};
 };
