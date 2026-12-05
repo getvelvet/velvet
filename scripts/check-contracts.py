@@ -439,6 +439,25 @@ def check_art_container_parity() -> None:
     print("  [ok] VET2 art container parity: magic, version, format, header, bitmask, edge limit, and GL_COMPRESSED_RGB8_ETC2 match Rust <-> Zig <-> Kotlin")
 
 
+def check_android_signing_contract() -> None:
+    release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    required = [
+        "secrets.ANDROID_KEYSTORE_BASE64",
+        "secrets.ANDROID_KEYSTORE_PASSWORD",
+        "secrets.ANDROID_KEY_ALIAS",
+        "secrets.ANDROID_KEY_PASSWORD",
+        "vars.ANDROID_RELEASE_CERT_SHA256",
+        "--ks-pass env:KS_PASS",
+        "--key-pass env:KEY_PASS",
+        'zipalign" -P 16 -f 4',
+        'zipalign" -c -P 16 4',
+    ]
+    missing = [tok for tok in required if tok not in release]
+    if missing:
+        raise AssertionError(f".github/workflows/release.yml missing Android signing contract tokens: {missing}")
+    print("  [ok] Android release signing contract: secrets, env-based passwords, cert pin, and 16KB zipalign intact")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--so", action="append", default=[], help="Built libvelvet_engine.so to verify with nm -D")
@@ -449,6 +468,7 @@ def main() -> int:
     check_art_container_parity()
     check_toolchain_pins()
     check_plugin_distribution()
+    check_android_signing_contract()
     check_web_font_budgets()
     check_goose_freshness()
     check_discovery_catalog_parity()

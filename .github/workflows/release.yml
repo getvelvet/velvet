@@ -19,14 +19,20 @@
 #   THIRD_PARTY_NOTICES.md         third-party attributions and licenses (also inside the APK)
 #   SHA256SUMS.txt                 checksums for every asset above
 #
-# Android signing (optional repository secrets):
-#   ANDROID_KEYSTORE_BASE64    base64 of a .jks/.keystore (base64 -w0 release.jks)
+# Android signing (repository secrets + optional cert pin variable):
+#   ANDROID_KEYSTORE_BASE64    base64 of a PKCS12 (.p12) or JKS (.jks) keystore
+#                              (base64 -w0 release.p12; whitespace is stripped on decode)
 #   ANDROID_KEYSTORE_PASSWORD  keystore password
 #   ANDROID_KEY_ALIAS          key alias
-#   ANDROID_KEY_PASSWORD       key password (defaults to the keystore password)
-# Without them the APK is signed with a throwaway per-run key: it installs fine, but
-# upgrading to a later release then needs an uninstall first (Android rejects a
-# changed signature). The release notes say which signing mode was used.
+#   ANDROID_KEY_PASSWORD       key password (defaults to the keystore password for PKCS12;
+#                              required if a JKS keystore uses a distinct key password)
+#   ANDROID_RELEASE_CERT_SHA256 (optional repo variable, non-secret)
+#                              expected SHA-256 cert fingerprint; when set, ephemeral
+#                              fallback is refused and the signed APK cert must match.
+# Without secrets (and without ANDROID_RELEASE_CERT_SHA256) the APK is signed with a
+# throwaway per-run key: it installs fine, but upgrading to a later release then needs an
+# uninstall first (Android rejects a changed signature). The release notes say which
+# signing mode was used.
 #
 # Supply chain: every `uses:` is pinned to a full commit SHA (release tag in the trailing
 # comment), and every downloaded toolchain archive is fetched to a file and SHA-256-verified
@@ -50,6 +56,10 @@ on:
         default: true
       verify_source_docker:
         description: "Also run the full from-scratch Docker source build smoke (slow; skipped by default to save CI minutes)"
+        type: boolean
+        default: false
+      apk_only:
+        description: "Dry run only: build and verify only the Android APK (+ webOS .ipk), skipping brain/Docker jobs"
         type: boolean
         default: false
 
@@ -98,6 +108,7 @@ jobs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
       image: ${{ steps.meta.outputs.image }}
       verify_source_docker: ${{ steps.meta.outputs.verify_source_docker }}
+      run_full: ${{ steps.meta.outputs.run_full }}
     steps:
       - id: meta
         shell: bash
@@ -107,6 +118,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PUBLISH_IMAGE: ${{ inputs.publish_image }}
           INPUT_VERIFY_SOURCE_DOCKER: ${{ inputs.verify_source_docker }}
+          INPUT_APK_ONLY: ${{ inputs.apk_only }}
         run: |
           set -euo pipefail
           tag=""
@@ -141,6 +153,14 @@ jobs:
 
           verify_source_docker=false
           [[ "${INPUT_VERIFY_SOURCE_DOCKER:-false}" == "true" ]] && verify_source_docker=true
+          apk_only=false
+          [[ "${INPUT_APK_ONLY:-false}" == "true" ]] && apk_only=true
+          if [[ "$apk_only" == "true" && -n "$tag" ]]; then
+            echo "::error::apk_only is only valid for dry runs (leave tag empty)"
+            exit 1
+          fi
+          run_full=true
+          [[ "$apk_only" == "true" ]] && run_full=false
           owner_lc="$(tr '[:upper:]' '[:lower:]' <<<"$GITHUB_REPOSITORY_OWNER")"
           {
             echo "ref=$ref"
@@ -153,11 +173,13 @@ jobs:
             echo "prerelease=$prerelease"
             echo "image=ghcr.io/$owner_lc/velvet-brain"
             echo "verify_source_docker=$verify_source_docker"
+            echo "run_full=$run_full"
           } | tee -a "$GITHUB_OUTPUT"
 
   plugins:
     name: MoonBit provider plugins
     needs: meta
+    if: needs.meta.outputs.run_full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -237,6 +259,7 @@ jobs:
   brain:
     name: velvet-brain (${{ matrix.target }})
     needs: [meta, plugins]
+    if: needs.meta.outputs.run_full == 'true'
     runs-on: ${{ matrix.runner }}
     # Linux binaries build inside Debian bookworm so they run on glibc >= 2.36
     # (Debian 12, Ubuntu 22.10+, Raspberry Pi OS bookworm) and inside the image.
@@ -549,41 +572,87 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_RELEASE_CERT_SHA256: ${{ vars.ANDROID_RELEASE_CERT_SHA256 }}
         run: |
           set -euo pipefail
+          trap 'rm -f "$RUNNER_TEMP/release.keystore" "$RUNNER_TEMP/ephemeral.p12" "$RUNNER_TEMP/aligned.apk"' EXIT
+
           bt="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
           out=client-tv/android/app/build/outputs/apk/release
-          unsigned="$(find "$out" -maxdepth 1 -name '*.apk' | head -n1)"
-          [[ -n "$unsigned" ]] || { echo "::error::no APK in $out"; exit 1; }
-          echo "Gradle output: $unsigned"
-          "$bt/zipalign" -P 16 -f 4 "$unsigned" "$RUNNER_TEMP/aligned.apk"
+          # AGP signs assembleRelease with a runner-local debug key; zipalign + apksigner replace it cleanly.
+          gradle_apk="$(find "$out" -maxdepth 1 -name '*.apk' | head -n1)"
+          [[ -n "$gradle_apk" ]] || { echo "::error::no APK in $out"; exit 1; }
+          echo "Gradle output: $gradle_apk"
+          "$bt/zipalign" -P 16 -f 4 "$gradle_apk" "$RUNNER_TEMP/aligned.apk"
+
+          any_secret=false
+          if [[ -n "$ANDROID_KEYSTORE_BASE64" || -n "$ANDROID_KEYSTORE_PASSWORD" || -n "$ANDROID_KEY_ALIAS" || -n "$ANDROID_KEY_PASSWORD" ]]; then
+            any_secret=true
+          fi
+
+          (
+            umask 077
+            if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$ANDROID_KEYSTORE_PASSWORD" && -n "$ANDROID_KEY_ALIAS" ]]; then
+              tr -d '[:space:]' <<<"$ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            fi
+          )
 
           if [[ -n "$ANDROID_KEYSTORE_BASE64" && -n "$ANDROID_KEYSTORE_PASSWORD" && -n "$ANDROID_KEY_ALIAS" ]]; then
-            base64 -d <<<"$ANDROID_KEYSTORE_BASE64" > "$RUNNER_TEMP/release.jks"
-            ks="$RUNNER_TEMP/release.jks"
+            ks="$RUNNER_TEMP/release.keystore"
+            [[ -s "$ks" ]] || { echo "::error::decoded ANDROID_KEYSTORE_BASE64 is empty"; exit 1; }
             alias="$ANDROID_KEY_ALIAS"
             export KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
             export KEY_PASS="${ANDROID_KEY_PASSWORD:-$ANDROID_KEYSTORE_PASSWORD}"
+            keytool -list -keystore "$ks" -storepass:env KS_PASS -alias "$alias" >/dev/null
             signing=release
+          elif [[ "$any_secret" == "true" ]]; then
+            echo "::error::Incomplete Android release signing secrets: set ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS together."
+            exit 1
+          elif [[ -n "$ANDROID_RELEASE_CERT_SHA256" ]]; then
+            echo "::error::ANDROID_RELEASE_CERT_SHA256 is set but Android release signing secrets are missing; refusing ephemeral fallback."
+            exit 1
           else
             echo "::warning title=APK signed with a throwaway key::Set ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD and ANDROID_KEY_ALIAS to sign with a stable release key."
-            ks="$RUNNER_TEMP/ephemeral.jks"
+            ks="$RUNNER_TEMP/ephemeral.p12"
             alias=velvet-ci
             KS_PASS="$(openssl rand -hex 24)"
             export KS_PASS KEY_PASS="$KS_PASS"
-            keytool -genkeypair -noprompt -keystore "$ks" -storetype PKCS12 \
-              -storepass "$KS_PASS" -keypass "$KEY_PASS" -alias "$alias" \
-              -keyalg RSA -keysize 4096 -validity 10000 \
-              -dname "CN=Velvet CI ephemeral, O=Velvet" >/dev/null
+            (
+              umask 077
+              keytool -genkeypair -noprompt -keystore "$ks" -storetype PKCS12 \
+                -storepass:env KS_PASS -keypass:env KEY_PASS -alias "$alias" \
+                -keyalg RSA -keysize 4096 -sigalg SHA256withRSA -validity 10000 \
+                -dname "CN=Velvet CI ephemeral, O=Velvet" >/dev/null
+            )
             signing=ephemeral
           fi
 
           mkdir -p dist/release
-          "$bt/apksigner" sign --ks "$ks" --ks-key-alias "$alias" \
+          "$bt/apksigner" sign --v2-signing-enabled true --v3-signing-enabled true \
+            --ks "$ks" --ks-key-alias "$alias" \
             --ks-pass env:KS_PASS --key-pass env:KEY_PASS \
             --out dist/release/velvet-tv.apk "$RUNNER_TEMP/aligned.apk"
           rm -f "$ks"
-          "$bt/apksigner" verify --print-certs dist/release/velvet-tv.apk
+
+          # Verify with --min-sdk-version 24 so apksigner checks both v2 and v3 blocks
+          # (with manifest minSdk=28, default verify only exercises v3).
+          verify_out="$("$bt/apksigner" verify --min-sdk-version 24 --verbose --print-certs dist/release/velvet-tv.apk)"
+          printf '%s\n' "$verify_out"
+          grep -qE '^Verified using v2 scheme \(APK Signature Scheme v2\): true$' <<<"$verify_out" \
+            || { echo "::error::APK is not verified with APK Signature Scheme v2"; exit 1; }
+          grep -qE '^Verified using v3 scheme \(APK Signature Scheme v3\): true$' <<<"$verify_out" \
+            || { echo "::error::APK is not verified with APK Signature Scheme v3"; exit 1; }
+          "$bt/zipalign" -c -P 16 4 dist/release/velvet-tv.apk
+
+          if [[ "$signing" == "release" && -n "$ANDROID_RELEASE_CERT_SHA256" ]]; then
+            expected_fp="$(tr -d '[:space:]:' <<<"$ANDROID_RELEASE_CERT_SHA256" | tr '[:upper:]' '[:lower:]')"
+            [[ "$expected_fp" =~ ^[0-9a-f]{64}$ ]] \
+              || { echo "::error::ANDROID_RELEASE_CERT_SHA256 must be a 64-hex SHA-256 fingerprint"; exit 1; }
+            actual_fp="$(awk -F': ' '/^Signer #1 certificate SHA-256 digest:/ {print tolower($2)}' <<<"$verify_out" | tr -d '[:space:]:')"
+            [[ "$actual_fp" =~ ^[0-9a-f]{64}$ && "$actual_fp" == "$expected_fp" ]] \
+              || { echo "::error::Signed APK cert SHA-256 ($actual_fp) does not match ANDROID_RELEASE_CERT_SHA256 ($expected_fp)"; exit 1; }
+            echo "Verified permanent release certificate SHA-256: $actual_fp"
+          fi
 
           # Both ABIs must be present: Fire TV AFTDCT31 is 32-bit only.
           abis="$(unzip -l dist/release/velvet-tv.apk | grep -cE 'lib/(armeabi-v7a|arm64-v8a)/libvelvet_engine\.so$' || true)"
@@ -597,7 +666,7 @@ jobs:
               || { echo "::error::$notice is empty in dist/release/velvet-tv.apk"; exit 1; }
           done
           cp docs/legal/THIRD_PARTY_NOTICES.md dist/release/THIRD_PARTY_NOTICES.md
-          echo "signing=$signing" >> "$GITHUB_OUTPUT"
+          echo "signing=$signing" | tee -a "$GITHUB_OUTPUT"
           ls -l dist/release
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -619,7 +688,7 @@ jobs:
   docker-source:
     name: Container image (default source build, amd64 smoke)
     needs: meta
-    if: needs.meta.outputs.verify_source_docker == 'true'
+    if: needs.meta.outputs.run_full == 'true' && needs.meta.outputs.verify_source_docker == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -704,6 +773,7 @@ jobs:
   docker-smoke:
     name: Container image (prebuilt, amd64 smoke)
     needs: [meta, plugins, brain]
+    if: needs.meta.outputs.run_full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
