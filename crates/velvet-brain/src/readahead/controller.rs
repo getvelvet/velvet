@@ -1,5 +1,6 @@
 //! Adaptive parallel HTTP Range worker controller, stall watchdog/hedging, and zero-copy body stream.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use futures::{Stream, StreamExt};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
+use super::clock;
 use super::ring::{BodyLease, Generation, PopOutcome, PushOutcome, Slot};
 use super::{
     FallbackReason, PlaybackLane, ReadAheadMetrics, ReadAheadMode, ReadAheadService,
@@ -21,8 +23,15 @@ const SPECULATIVE_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
 const FRONTIER_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const SPECULATIVE_CHUNK_IDLE: Duration = Duration::from_secs(8);
 const FRONTIER_CHUNK_IDLE: Duration = Duration::from_secs(12);
-const CONTROL_TICK: Duration = Duration::from_millis(200);
+const SEEK_SETTLE: Duration = Duration::from_millis(250);
+const CONTROL_TICK: Duration = Duration::from_millis(50);
 const SCALE_DOWN_HOLD: Duration = Duration::from_secs(5);
+const RUNWAY_LOW: f64 = 0.25;
+const RUNWAY_HIGH: f64 = 0.75;
+const DRAIN_EWMA_ALPHA: f64 = 0.15;
+const AUTO_WINDOW_S: f64 = 1.25;
+const HEDGE_COOLDOWN_MULTIPLIER: f64 = 4.0;
+const CRITICAL_RUNWAY_S: f64 = 0.2;
 
 /// Zero-copy async stream of bytes yielded directly to Axum's HTTP response body.
 /// Owns [`BodyLease`], so dropping the response body cancels all workers and frees all RAM instantly.
@@ -62,7 +71,7 @@ impl ReadAheadStream {
     /// Pulls the next zero-copy `Bytes` fragment at the current cursor.
     pub async fn next_chunk(&mut self) -> Option<Result<Bytes, std::io::Error>> {
         self.generation.note_consumer_poll();
-        let mut waited_since: Option<Instant> = None;
+        let mut wait: Option<FrontierWait<'_>> = None;
         loop {
             let cur = self.generation.cursor();
             if cur > self.generation.end_offset {
@@ -90,10 +99,13 @@ impl ReadAheadStream {
                     slot_finished,
                 } => {
                     let len = data.len() as u64;
-                    if let Some(since) = waited_since.take() {
+                    if let Some(wait) = wait.take() {
                         self.metrics.cache_misses.fetch_add(1, Ordering::Relaxed);
                         self.metrics.frontier_wait_us.fetch_add(
-                            since.elapsed().as_micros().min(u64::MAX as u128) as u64,
+                            clock::now()
+                                .saturating_duration_since(wait.started_at)
+                                .as_micros()
+                                .min(u64::MAX as u128) as u64,
                             Ordering::Relaxed,
                         );
                     } else {
@@ -118,9 +130,12 @@ impl ReadAheadStream {
                     ))));
                 }
                 PopOutcome::Wait => {
-                    if waited_since.is_none() {
-                        waited_since = Some(Instant::now());
+                    if wait.is_none() {
                         self.generation.note_consumer_waiting();
+                        wait = Some(FrontierWait {
+                            generation: &self.generation,
+                            started_at: clock::now(),
+                        });
                     }
                     if *self.stop_rx.borrow() {
                         if let Some(fault) = self.generation.terminal_error() {
@@ -159,6 +174,18 @@ impl ReadAheadStream {
         Box::pin(futures::stream::unfold(self, |mut reader| async move {
             reader.next_chunk().await.map(|item| (item, reader))
         }))
+    }
+}
+
+// A caller may cancel next_chunk without dropping the whole response body.
+struct FrontierWait<'a> {
+    generation: &'a Generation,
+    started_at: Instant,
+}
+
+impl Drop for FrontierWait<'_> {
+    fn drop(&mut self) {
+        self.generation.clear_consumer_waiting();
     }
 }
 
@@ -218,20 +245,46 @@ pub(crate) fn spawn_generation_controller(
     service: Arc<ReadAheadService>,
     lane: Arc<PlaybackLane>,
     generation: Arc<Generation>,
+    is_reanchor: bool,
 ) {
+    // Acquire the fair-share slot synchronously before spawning so concurrent stream
+    // admissions immediately observe the true active-lane count at t=0.
+    let share_guard = PrefetchShareGuard::acquire(lane.clone());
     tokio::spawn(async move {
-        run_controller(service, lane, generation).await;
+        run_controller(service, lane, generation, is_reanchor, share_guard).await;
     });
+}
+
+struct PrefetchShareGuard {
+    lane: Arc<PlaybackLane>,
+}
+
+impl PrefetchShareGuard {
+    fn acquire(lane: Arc<PlaybackLane>) -> Self {
+        lane.stream_budget.add_active_stream();
+        lane.provider_limiter.acquire_active_lane();
+        Self { lane }
+    }
+}
+
+impl Drop for PrefetchShareGuard {
+    fn drop(&mut self) {
+        self.lane.stream_budget.remove_active_stream();
+        self.lane.provider_limiter.release_active_lane();
+    }
 }
 
 async fn run_controller(
     service: Arc<ReadAheadService>,
     lane: Arc<PlaybackLane>,
     generation: Arc<Generation>,
+    is_reanchor: bool,
+    initial_share: PrefetchShareGuard,
 ) {
     let _exit_guard = ControllerExitGuard {
         generation: generation.clone(),
     };
+    let mut share_guard = Some(initial_share);
     let cfg = service.config().clone();
     let metrics = service.metrics().clone();
     let mut stop_rx = generation.subscribe_stop();
@@ -241,26 +294,27 @@ async fn run_controller(
     let mut workers: JoinSet<WorkerOutcome> = JoinSet::new();
     let mut active_meta: HashMap<u64, WorkerMeta> = HashMap::new();
     let mut completed_chunks: u64 = 0;
-    let mut retry_count: u64 = 0;
     let mut target_workers: usize = 1;
     let mut hedge_in_flight = false;
     let mut last_hedge_at: Option<Instant> = None;
     let mut high_runway_since: Option<Instant> = None;
     let mut pinned_gone_retried = false;
 
-    let started_at = Instant::now();
+    let started_at = clock::now();
+    let mut next_scale_up_at = started_at + CONTROL_TICK;
     let mut last_sample_at = started_at;
     let mut last_sample_cursor = generation.cursor();
     let mut drain_bps_ewma: f64 = 0.0;
 
     let hedge_delay = Duration::from_millis(cfg.hedge_delay_ms);
-    let hedge_cooldown = (hedge_delay.saturating_mul(4))
+    let hedge_cooldown = hedge_delay
+        .mul_f64(HEDGE_COOLDOWN_MULTIPLIER)
         .clamp(Duration::from_millis(500), Duration::from_secs(30));
     let pause_after = Duration::from_secs(cfg.pause_after_secs);
     let evict_after = Duration::from_secs(cfg.evict_after_secs);
     let auto_threshold_bps = (cfg.auto_bitrate_mbps as u64) * 1_000_000;
     let auto_size_threshold = (cfg.auto_min_size_gib as u64) * 1024 * 1024 * 1024;
-    let stream_window = cfg.max_stream_bytes();
+    let max_stream_window = cfg.max_stream_bytes();
 
     let mut tick = tokio::time::interval(CONTROL_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -276,7 +330,7 @@ async fn run_controller(
             }
             break;
         }
-        let now = Instant::now();
+        let now = clock::now();
         let cur = generation.cursor();
         if cur > generation.end_offset {
             break;
@@ -289,6 +343,15 @@ async fn run_controller(
             break;
         }
         let consumer_paused = idle >= pause_after;
+        if consumer_paused {
+            if share_guard.take().is_some() {
+                target_workers = 1;
+            }
+        } else if share_guard.is_none() {
+            share_guard = Some(PrefetchShareGuard::acquire(lane.clone()));
+            target_workers = 1;
+            next_scale_up_at = now + CONTROL_TICK;
+        }
 
         // Effective concurrency ceiling considering provider policy, 429 cooldowns, and session clamp.
         let effective_cap = if lane.is_clamped_to_one()
@@ -297,11 +360,27 @@ async fn run_controller(
         {
             1
         } else {
-            lane.effective_max_workers.min(cfg.max_workers).max(1)
+            lane.effective_max_workers
+                .min(cfg.max_workers)
+                .min(lane.provider_limiter.worker_share())
+                .max(1)
         };
         target_workers = target_workers.min(effective_cap).max(1);
 
         let runway = generation.contiguous_runway_bytes();
+        let estimated_bps =
+            drain_bps_ewma.max(lane.avg_bitrate_bps.unwrap_or(auto_threshold_bps) as f64);
+        let runway_seconds = runway as f64 * 8.0 / estimated_bps.max(1.0);
+        // Bound speculative reads by expected playback time while leaving
+        // enough distinct chunks to keep the available workers useful.
+        let stream_window = if cfg.mode == ReadAheadMode::Auto {
+            ((estimated_bps * AUTO_WINDOW_S / 8.0) as u64)
+                .max(generation.chunk_size * effective_cap as u64)
+                .min(max_stream_window)
+        } else {
+            max_stream_window
+        };
+        let window_seconds = stream_window as f64 * 8.0 / estimated_bps.max(1.0);
         metrics
             .buffered_bytes_ahead
             .store(generation.total_buffered_bytes(), Ordering::Relaxed);
@@ -311,7 +390,10 @@ async fn run_controller(
                 .frontier_slot()
                 .is_some_and(|s| s.next_publish() > s.start);
 
-        if !consumer_paused && effective_cap > 1 && first_byte_ready {
+        let speculation_allowed = !consumer_paused
+            && first_byte_ready
+            && (!is_reanchor || now.saturating_duration_since(started_at) >= SEEK_SETTLE);
+        if speculation_allowed && effective_cap > 1 {
             match cfg.mode {
                 ReadAheadMode::On => {
                     target_workers = effective_cap;
@@ -329,11 +411,14 @@ async fn run_controller(
                             && completed_chunks >= 1);
 
                     if (qualified_by_prior || qualified_by_drain || qualified_by_starvation)
-                        && runway < stream_window / 2
+                        && runway_seconds < window_seconds * RUNWAY_LOW
                     {
-                        target_workers = (target_workers + 1).min(effective_cap);
+                        if target_workers < effective_cap && now >= next_scale_up_at {
+                            target_workers += 1;
+                            next_scale_up_at = now + CONTROL_TICK;
+                        }
                         high_runway_since = None;
-                    } else if runway > (stream_window * 3) / 4 {
+                    } else if runway_seconds > window_seconds * RUNWAY_HIGH {
                         match high_runway_since {
                             Some(since)
                                 if now.saturating_duration_since(since) >= SCALE_DOWN_HOLD =>
@@ -352,10 +437,13 @@ async fn run_controller(
             }
         }
 
-        let provider_retry_paused = lane.provider_limiter.retry_after_remaining(now).is_some();
+        let provider_retry_wait = lane.provider_limiter.retry_after_remaining(now);
+        let provider_retry_paused = provider_retry_wait.is_some();
 
         // Stall watchdog & bounded frontier hedging.
-        let can_hedge = !hedge_in_flight
+        let can_hedge = effective_cap > 1
+            && !hedge_in_flight
+            && !consumer_paused
             && !provider_retry_paused
             && !lane.is_clamped_to_one()
             && lane.fallback_reason().is_none()
@@ -363,20 +451,44 @@ async fn run_controller(
             && last_hedge_at
                 .is_none_or(|last| now.saturating_duration_since(last) >= hedge_cooldown);
 
-        if can_hedge
-            && let Some(frontier) = generation.frontier_slot()
-        {
+        if can_hedge && let Some(frontier) = generation.frontier_slot() {
+            // Never use the shortened urgent hedge delay on a cold seek before any bytes
+            // have arrived. Once playback is underway, use an urgent mid-body delay after
+            // 206 headers arrive or a TTFB-floored delay (4x observed TTFB) so slow real-world
+            // debrid TTFBs never trigger false hedges while true mid-stream stragglers still
+            // hedge promptly.
+            let urgent = generation.is_consumer_waiting() || runway_seconds < CRITICAL_RUNWAY_S;
+            let delay = if urgent && frontier.headers_received() {
+                (hedge_delay / 4)
+                    .max(Duration::from_millis(150))
+                    .min(hedge_delay)
+            } else if urgent && first_byte_ready {
+                if let Some(ttfb) = lane.ttfb_ewma() {
+                    ttfb.saturating_mul(4)
+                        .max(Duration::from_millis(150))
+                        .min(hedge_delay)
+                } else {
+                    hedge_delay
+                }
+            } else {
+                hedge_delay
+            };
             let attempt = generation.next_attempt_id();
-            if let Some(resume_off) = frontier.try_claim_hedge(attempt, now, hedge_delay) {
+            if let Some(resume_off) = frontier.try_claim_hedge(attempt, now, delay) {
                 if active_meta.len() >= effective_cap
-                    && let Some((&furthest_attempt, _)) = active_meta
+                    && let Some((&displaced_attempt, _)) = active_meta
                         .iter()
                         .filter(|(_, m)| m.slot_index != frontier.index && !m.is_hedge)
-                        .max_by_key(|(_, m)| m.slot_index)
-                    && let Some(meta) = active_meta.remove(&furthest_attempt)
+                        .max_by_key(|(_, m)| {
+                            (
+                                m.slot_index,
+                                Reverse(m.slot.next_publish().saturating_sub(m.slot.start)),
+                            )
+                        })
+                    && let Some(meta) = active_meta.remove(&displaced_attempt)
                 {
                     meta.abort.abort();
-                    let _ = meta.slot.release_for_retry(furthest_attempt, None, false);
+                    let _ = meta.slot.release_for_retry(displaced_attempt, None, false);
                 }
 
                 hedge_in_flight = true;
@@ -396,8 +508,8 @@ async fn run_controller(
                 active_meta.insert(
                     attempt,
                     WorkerMeta {
+                        slot_index: frontier.index,
                         slot: frontier,
-                        slot_index: generation.slot_index_for(cur),
                         is_hedge: true,
                         abort,
                     },
@@ -408,9 +520,8 @@ async fn run_controller(
         // Schedule new workers up to `target_workers` (respecting provider-wide Retry-After!).
         if !provider_retry_paused {
             while active_meta.len() < target_workers {
-                let allow_speculative = !consumer_paused && first_byte_ready;
                 let Some((slot, is_frontier)) =
-                    generation.pick_next_work(stream_window, allow_speculative)
+                    generation.pick_next_work(stream_window, speculation_allowed)
                 else {
                     break;
                 };
@@ -447,6 +558,13 @@ async fn run_controller(
             }
         }
 
+        let retry_at = generation
+            .frontier_slot()
+            .and_then(|slot| slot.retry_deadline())
+            .filter(|deadline| *deadline > now)
+            .into_iter()
+            .chain(provider_retry_wait.map(|wait| now + wait))
+            .max();
         tokio::select! {
             biased;
             _ = stop_rx.wait_for(|s| *s) => break,
@@ -493,7 +611,7 @@ async fn run_controller(
                                 }
                                 let _ = slot.release_for_retry(
                                     attempt,
-                                    Some(Instant::now() + Duration::from_millis(50)),
+                                    Some(clock::now() + Duration::from_millis(50)),
                                     false,
                                 );
                             }
@@ -526,7 +644,7 @@ async fn run_controller(
                                 if is_hedge {
                                     hedge_in_flight = false;
                                 }
-                                let now = Instant::now();
+                                let now = clock::now();
                                 let cur_frontier_idx = generation.slot_index_for(generation.cursor());
                                 match fault {
                                     UpstreamFault::Cancelled => {
@@ -614,53 +732,41 @@ async fn run_controller(
                                             break;
                                         }
                                     }
-                                    UpstreamFault::ServiceUnavailable { retry_after_secs } => {
-                                        let max_retries = (completed_chunks / 10).saturating_add(3);
-                                        retry_count += 1;
-                                        metrics.retries.fetch_add(1, Ordering::Relaxed);
-                                        cancel_speculative(&mut active_meta, cur_frontier_idx, &mut hedge_in_flight);
-                                        target_workers = 1;
-                                        if retry_count > max_retries {
-                                            let _ = slot.release_for_retry(attempt, None, false);
-                                            lane.trip_fallback(FallbackReason::RetryBudgetExhausted);
-                                            metrics.single_stream_fallbacks.fetch_add(1, Ordering::Relaxed);
-                                            generation.fail_generation(fault);
-                                            break;
-                                        }
-                                        let wait = if let Some(secs) = retry_after_secs {
-                                            let d = Duration::from_secs(secs);
-                                            let _ = lane.provider_limiter.record_rate_limit(Some(d), now);
-                                            d
-                                        } else {
-                                            backoff_for_attempt(retry_count)
-                                        };
-                                        let _ = slot.release_for_retry(attempt, Some(now + wait), false);
-                                    }
                                     UpstreamFault::RangeNotSatisfiable => {
                                         let _ = slot.release_for_retry(attempt, None, false);
                                         generation.fail_generation(fault);
                                         break;
                                     }
-                                    UpstreamFault::Timeout
+                                    UpstreamFault::ServiceUnavailable { .. }
+                                    | UpstreamFault::Timeout
                                     | UpstreamFault::Connect
                                     | UpstreamFault::BodyIo
                                     | UpstreamFault::UnexpectedStatus(_)
                                     | UpstreamFault::Refused
                                     | UpstreamFault::TruncatedBody => {
-                                        let max_retries = (completed_chunks / 10).saturating_add(3);
-                                        retry_count += 1;
-                                        metrics.retries.fetch_add(1, Ordering::Relaxed);
-                                        if retry_count > max_retries {
-                                            let _ = slot.release_for_retry(attempt, None, false);
-                                            lane.trip_fallback(FallbackReason::RetryBudgetExhausted);
-                                            metrics.single_stream_fallbacks.fetch_add(1, Ordering::Relaxed);
-                                            generation.fail_generation(fault);
-                                            break;
-                                        }
-                                        let backoff = backoff_for_attempt(retry_count);
-                                        let _ = slot.release_for_retry(attempt, Some(now + backoff), false);
-                                        if slot.index == cur_frontier_idx {
-                                            generation.notify();
+                                        let retry_after = match fault {
+                                            UpstreamFault::ServiceUnavailable { retry_after_secs } => {
+                                                cancel_speculative(&mut active_meta, cur_frontier_idx, &mut hedge_in_flight);
+                                                target_workers = 1;
+                                                if let Some(seconds) = retry_after_secs {
+                                                    let wait = Duration::from_secs(seconds);
+                                                    lane.provider_limiter.record_rate_limit(Some(wait), now);
+                                                    Some(wait)
+                                                } else {
+                                                    None
+                                                }
+                                            }
+                                            _ => None,
+                                        };
+                                        let is_frontier_slot = slot.index == cur_frontier_idx;
+                                        if let Some(exhausted) = slot.retry_transient(attempt, now, retry_after, is_frontier_slot) {
+                                            metrics.retries.fetch_add(1, Ordering::Relaxed);
+                                            if exhausted && is_frontier_slot {
+                                                lane.trip_fallback(FallbackReason::RetryBudgetExhausted);
+                                                metrics.single_stream_fallbacks.fetch_add(1, Ordering::Relaxed);
+                                                generation.fail_generation(fault);
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -677,8 +783,13 @@ async fn run_controller(
                 }
             }
             _ = wake_rx.changed() => {}
+            _ = async {
+                if let Some(deadline) = retry_at {
+                    tokio::time::sleep_until(deadline.into()).await;
+                }
+            }, if retry_at.is_some() => {}
             _ = tick.tick() => {
-                let now = Instant::now();
+                let now = clock::now();
                 let elapsed = now.saturating_duration_since(last_sample_at).as_secs_f64();
                 if elapsed >= 0.15 {
                     let cur = generation.cursor();
@@ -687,7 +798,8 @@ async fn run_controller(
                     if drain_bps_ewma == 0.0 {
                         drain_bps_ewma = inst_bps;
                     } else {
-                        drain_bps_ewma = drain_bps_ewma * 0.7 + inst_bps * 0.3;
+                        drain_bps_ewma = drain_bps_ewma * (1.0 - DRAIN_EWMA_ALPHA)
+                            + inst_bps * DRAIN_EWMA_ALPHA;
                     }
                     metrics
                         .sustained_bps_x10
@@ -728,12 +840,6 @@ fn cancel_speculative(
     }
 }
 
-fn backoff_for_attempt(attempt: u64) -> Duration {
-    let shift = attempt.saturating_sub(1).min(4);
-    let base_ms = 150u64.saturating_mul(1u64 << shift);
-    Duration::from_millis(base_ms.min(2500))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn spawn_worker(
     workers: &mut JoinSet<WorkerOutcome>,
@@ -763,7 +869,7 @@ fn spawn_worker(
 
         // Acquire per-provider concurrency permit (reserving 1 permit for frontiers when multiple
         // concurrent streams share this provider; a single stream uses 100% of its worker cap).
-        let multi_stream = metrics.active_streams.load(Ordering::Relaxed) > 1;
+        let multi_stream = lane.provider_limiter.active_lane_count() > 1;
         let _provider_permit = tokio::select! {
             biased;
             _ = stop_rx.wait_for(|s| *s) => {
@@ -796,8 +902,8 @@ fn spawn_worker(
             }
         };
 
-        // Re-check provider-wide `Retry-After` deadline AFTER acquiring permit.
-        if let Some(wait) = lane.provider_limiter.retry_after_remaining(Instant::now()) {
+        // Recheck after acquiring the permit and after any deadline extension.
+        while let Some(wait) = lane.provider_limiter.retry_after_remaining(clock::now()) {
             let cancelled = tokio::select! {
                 biased;
                 _ = stop_rx.wait_for(|s| *s) => true,
@@ -828,6 +934,8 @@ fn spawn_worker(
             SPECULATIVE_CHUNK_IDLE
         };
 
+        let fetch_started = clock::now();
+        slot.note_fetch_started(attempt, fetch_started);
         let fetch_res = tokio::select! {
             biased;
             _ = stop_rx.wait_for(|s| *s) => Err(UpstreamFault::Cancelled),
@@ -871,6 +979,10 @@ fn spawn_worker(
             };
         }
 
+        let headers_at = clock::now();
+        slot.note_headers_received(attempt, headers_at);
+        lane.record_ttfb(headers_at.saturating_duration_since(fetch_started));
+
         // Pin final URL ONLY after `verify_and_record_partial` succeeded!
         if used_pin_epoch.is_none()
             && let Some(final_url) = resp.final_url.as_deref()
@@ -913,7 +1025,7 @@ fn spawn_worker(
                     }
                     let raw_len = bytes.len() as u64;
                     metrics.origin_bytes.fetch_add(raw_len, Ordering::Relaxed);
-                    let outcome = slot.push_fragment(attempt, stream_offset, bytes, Instant::now());
+                    let outcome = slot.push_fragment(attempt, stream_offset, bytes, clock::now());
                     stream_offset = stream_offset.saturating_add(raw_len);
                     match outcome {
                         PushOutcome::Accepted {

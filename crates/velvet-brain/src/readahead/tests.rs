@@ -641,35 +641,48 @@ async fn eof_cues_probe_bypasses_without_thrashing_active_ring() {
     )
     .await;
     assert_eq!(main_resp.status(), StatusCode::PARTIAL_CONTENT);
-    assert_eq!(svc.readahead().metrics().active_streams.load(Ordering::Acquire), 1);
-
-    // Now fire a near-EOF Cues tail probe while main stream is open!
-    let cues_start = total_size - 512 * 1024;
-    let mut cues_headers = HeaderMap::new();
-    cues_headers.insert(
-        header::RANGE,
-        HeaderValue::from_str(&format!("bytes={cues_start}-")).unwrap(),
+    assert_eq!(
+        svc.readahead()
+            .metrics()
+            .active_streams
+            .load(Ordering::Acquire),
+        1
     );
-    let cues_resp = crate::lan_ignition::serve_lan_stream(
-        axum::extract::State(state),
-        lan_peer,
-        axum::extract::Path((token, "ProbeTest.mkv".into())),
-        axum::http::Method::GET,
-        cues_headers,
-    )
-    .await;
-    assert_eq!(cues_resp.status(), StatusCode::PARTIAL_CONTENT);
-    let cues_body = axum::body::to_bytes(cues_resp.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    assert_eq!(cues_body.len() as u64, 512 * 1024);
-    verify_synth(&cues_body, cues_start);
+
+    for (len, bounded) in [(1536 * 1024, true), (2 * 1024 * 1024, false)] {
+        let cues_start = total_size - len;
+        let range = if bounded {
+            format!("bytes={cues_start}-{}", total_size - 1)
+        } else {
+            format!("bytes={cues_start}-")
+        };
+        let mut cues_headers = HeaderMap::new();
+        cues_headers.insert(header::RANGE, HeaderValue::from_str(&range).unwrap());
+        let cues_resp = crate::lan_ignition::serve_lan_stream(
+            axum::extract::State(state.clone()),
+            lan_peer,
+            axum::extract::Path((token.clone(), "ProbeTest.mkv".into())),
+            axum::http::Method::GET,
+            cues_headers,
+        )
+        .await;
+        assert_eq!(cues_resp.status(), StatusCode::PARTIAL_CONTENT);
+        let cues_body = axum::body::to_bytes(cues_resp.into_body(), len as usize)
+            .await
+            .unwrap();
+        assert_eq!(cues_body.len() as u64, len);
+        verify_synth(&cues_body, cues_start);
+    }
 
     // Main generation was NOT cancelled or re-anchored!
     assert_eq!(svc.readahead().metrics().reanchors.load(Ordering::Relaxed), 0);
     assert!(
-        svc.readahead().metrics().probe_bypasses.load(Ordering::Relaxed) >= 1,
-        "near-EOF probe while main body active must be counted as probe_bypass"
+        svc.readahead()
+            .metrics()
+            .probe_bypasses
+            .load(Ordering::Relaxed)
+            >= 2,
+        "both near-EOF probes must bypass the active ring"
     );
 
     // Main stream still finishes cleanly with exact bytes.
@@ -1348,12 +1361,27 @@ async fn seek_transfers_stream_permit_at_max_streams_one() {
     let _ = s1.next_chunk().await.unwrap().unwrap();
     assert_eq!(svc.metrics().active_streams.load(Ordering::Acquire), 1);
 
+    let buffered = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let buffered = s1.generation().total_buffered_bytes();
+            if buffered != 0 {
+                break buffered;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("first generation must have bytes to discard");
+
     // Seek on the SAME lane while s1 is still open MUST reuse its permit (never fail admission!).
     let seek_off = 8 * 1024 * 1024u64;
     let mut s2 = svc
         .start_stream(lane.clone(), seek_off, seek_off + 512 * 1024 - 1, total_size, true)
         .expect("seek on already-admitted lane must transfer its max_streams permit");
     assert_eq!(svc.metrics().active_streams.load(Ordering::Acquire), 1);
+
+    let discarded = svc.metrics().discarded_bytes.load(Ordering::Relaxed);
+    assert!(discarded >= buffered);
 
     let mut got = 0u64;
     while let Some(res) = s2.next_chunk().await {
@@ -1365,6 +1393,11 @@ async fn seek_transfers_stream_permit_at_max_streams_one() {
 
     // Dropping superseded s1 must NOT release s2's permit; dropping both drops active_streams to 0.
     drop(s1);
+    assert_eq!(svc.metrics().active_streams.load(Ordering::Acquire), 1);
+    assert_eq!(
+        svc.metrics().discarded_bytes.load(Ordering::Relaxed),
+        discarded
+    );
     drop(s2);
     assert_eq!(svc.metrics().active_streams.load(Ordering::Acquire), 0);
     assert_eq!(svc.global_budget().used_bytes(), 0);
@@ -1381,10 +1414,11 @@ fn hedge_publishes_prefix_then_fails_releases_slot_cleanly_without_stranding() {
     let t0 = Instant::now();
 
     assert_eq!(slot.try_claim(1, t0, &stream, true), Some(0));
-    assert_eq!(
-        slot.try_claim_hedge(2, t0 + Duration::from_secs(3), Duration::from_secs(2)),
-        Some(0)
-    );
+    let stalled_at = t0 + Duration::from_secs(3);
+    let hedge_delay = Duration::from_secs(2);
+    assert_eq!(slot.try_claim_hedge(2, stalled_at, hedge_delay), None);
+    slot.note_fetch_started(1, t0);
+    assert_eq!(slot.try_claim_hedge(2, stalled_at, hedge_delay), Some(0));
 
     // Hedge attempt 2 publishes a 64 KiB prefix, then exits with a fault!
     let res = slot.push_fragment(2, 0, axum::body::Bytes::from(vec![0xAA; 64 * 1024]), t0);
@@ -1403,6 +1437,71 @@ fn hedge_publishes_prefix_then_fails_releases_slot_cleanly_without_stranding() {
     assert_eq!(slot.try_claim(3, t0, &stream, true), Some(64 * 1024));
     let _ = slot.clear_and_release();
     assert_eq!(global.used_bytes(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn speculative_backoff_does_not_block_later_slots_or_evict_waiting_consumer() {
+    use super::clock;
+    use super::ring::{Generation, MemoryBudget, Slot, StreamBudget};
+
+    const CHUNK: u64 = 64 * 1024;
+    let global = Arc::new(MemoryBudget::new(8 * CHUNK));
+    let budget = Arc::new(StreamBudget::new(global, 8 * CHUNK, CHUNK));
+    let generation = Generation::new(0, 4 * CHUNK - 1, 4 * CHUNK, CHUNK, budget.clone());
+    let start = clock::now();
+
+    let (frontier, true) = generation.pick_next_work(4 * CHUNK, true).unwrap() else {
+        panic!("first claim must be the frontier");
+    };
+    assert_eq!(frontier.try_claim(1, start, &budget, true), Some(0));
+    let (speculative, false) = generation.pick_next_work(4 * CHUNK, true).unwrap() else {
+        panic!("second claim must be speculative");
+    };
+    assert_eq!(speculative.try_claim(2, start, &budget, false), Some(CHUNK));
+    assert_eq!(speculative.retry_transient(2, start, None, false), Some(false));
+    assert_eq!(
+        generation.pick_next_work(4 * CHUNK, true).unwrap().0.index,
+        2
+    );
+    tokio::time::advance(Duration::from_millis(150)).await;
+    assert_eq!(
+        generation.pick_next_work(4 * CHUNK, true).unwrap().0.index,
+        1
+    );
+
+    // Frontier gets 5 transient retries before exhausting; speculative stays at 3.
+    let f_slot = Slot::new(0, 0, CHUNK - 1);
+    let mut now = clock::now();
+    for attempt in 1..=5u64 {
+        assert_eq!(f_slot.try_claim(attempt, now, &budget, true), Some(0));
+        assert_eq!(
+            f_slot.retry_transient(attempt, now, Some(Duration::from_millis(10)), true),
+            Some(false)
+        );
+        now += Duration::from_millis(10);
+    }
+    assert_eq!(f_slot.try_claim(6, now, &budget, true), Some(0));
+    assert_eq!(
+        f_slot.retry_transient(6, now, Some(Duration::from_millis(10)), true),
+        Some(true)
+    );
+    f_slot.mark_failed(UpstreamFault::Connect);
+
+    generation.note_consumer_poll();
+    generation.note_consumer_waiting();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert_eq!(
+        generation.consumer_idle_duration(clock::now()),
+        Duration::ZERO
+    );
+    generation.clear_consumer_waiting();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    assert_eq!(
+        generation.consumer_idle_duration(clock::now()),
+        Duration::from_secs(2)
+    );
+    generation.cancel_and_drain();
+    assert_eq!(budget.used_bytes(), 0);
 }
 
 #[tokio::test]
@@ -1475,6 +1574,118 @@ async fn cross_origin_pin_refuses_custom_headers_and_pin_epoch_coalesces() {
     let epoch = pinned.epoch;
     assert!(spec_auth.clear_pinned_if_epoch(epoch));
     assert!(!spec_auth.clear_pinned_if_epoch(epoch), "second clear for same epoch must return false");
+}
+
+#[tokio::test]
+async fn slow_cold_start_ttfb_does_not_fire_premature_seek_hedge() {
+    let total_size: u64 = 1024 * 1024;
+    let (url, _stats, srv) = start_throttled_http_server(
+        total_size,
+        SyntheticFaultPlan {
+            // 350 ms cold TTFB (typical Real-Debrid) must NOT fire a premature hedge
+            // with default 1200 ms hedge_delay_ms.
+            ttfb_delay: Duration::from_millis(350),
+            ..Default::default()
+        },
+    )
+    .await;
+    let upstream = Arc::new(Upstream::new().unwrap());
+    let cfg = ReadAheadConfig {
+        mode: ReadAheadMode::On,
+        max_workers: 2,
+        chunk_kib: 256,
+        max_stream_mib: 8,
+        max_total_mib: 16,
+        ..Default::default()
+    };
+    assert_eq!(cfg.hedge_delay_ms, 1200);
+    let svc = Arc::new(ReadAheadService::new(cfg, upstream));
+    let spec = Arc::new(UpstreamSpec::new(url, Vec::new(), true, Some("torbox".into())));
+    let lane = svc.create_lane(spec, None);
+    let mut stream = svc
+        .start_stream(lane, 0, total_size - 1, total_size, true)
+        .unwrap();
+
+    let mut got = 0u64;
+    while let Some(res) = stream.next_chunk().await {
+        let c = res.unwrap();
+        verify_synth(&c, got);
+        got += c.len() as u64;
+    }
+    assert_eq!(got, total_size);
+    assert_eq!(
+        svc.metrics().hedges.load(Ordering::Relaxed),
+        0,
+        "350 ms cold TTFB must not trigger premature seek hedges"
+    );
+    drop(stream);
+    assert_eq!(svc.global_budget().used_bytes(), 0);
+    srv.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn paused_lane_releases_provider_worker_share_for_active_tv() {
+    let total_size: u64 = 8 * 1024 * 1024;
+    let (url, _stats, srv) =
+        start_throttled_http_server(total_size, SyntheticFaultPlan::default()).await;
+    let upstream = Arc::new(Upstream::new().unwrap());
+    let cfg = ReadAheadConfig {
+        mode: ReadAheadMode::On,
+        max_workers: 2,
+        chunk_kib: 256,
+        max_stream_mib: 8,
+        max_total_mib: 16,
+        max_streams: 2,
+        pause_after_secs: 2,
+        evict_after_secs: 30,
+        ..Default::default()
+    };
+    let svc = Arc::new(ReadAheadService::new(cfg, upstream));
+    let spec_a = Arc::new(UpstreamSpec::new(
+        url.clone(),
+        Vec::new(),
+        true,
+        Some("realdebrid".into()),
+    ));
+    let spec_b = Arc::new(UpstreamSpec::new(
+        url,
+        Vec::new(),
+        true,
+        Some("realdebrid".into()),
+    ));
+    let lane_a = svc.create_lane(spec_a, None);
+    let lane_b = svc.create_lane(spec_b, None);
+    assert!(Arc::ptr_eq(&lane_a.provider_limiter, &lane_b.provider_limiter));
+
+    let mut stream_a = svc
+        .start_stream(lane_a.clone(), 0, total_size - 1, total_size, false)
+        .unwrap();
+    let stream_b = svc
+        .start_stream(lane_b.clone(), 0, total_size - 1, total_size, false)
+        .unwrap();
+    assert_eq!(lane_b.provider_limiter.worker_share(), 1);
+
+    // Read one fragment on A so idle tracking starts, then pause A beyond pause_after_secs.
+    let _ = stream_a.next_chunk().await.unwrap().unwrap();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    tokio::task::yield_now().await;
+    for _ in 0..10 {
+        tokio::time::advance(Duration::from_millis(60)).await;
+        tokio::task::yield_now().await;
+        if lane_b.provider_limiter.worker_share() == 2 {
+            break;
+        }
+    }
+    assert_eq!(
+        lane_b.provider_limiter.worker_share(),
+        2,
+        "paused TV A must release its Real-Debrid worker share back to playing TV B"
+    );
+
+    drop(stream_a);
+    drop(stream_b);
+    assert_eq!(svc.global_budget().used_bytes(), 0);
+    srv.abort();
 }
 
 // --- Test harness helpers (isolated temp dirs, never touching live velvet.db!) ---

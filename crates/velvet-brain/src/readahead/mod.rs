@@ -19,6 +19,7 @@
 //!   gated by `direct_lan_peer`, per-provider concurrency caps, `429`/`Retry-After` circuit
 //!   breaking, and atomic `206`/`Content-Range`/validator verification.
 
+mod clock;
 pub mod controller;
 pub mod ring;
 
@@ -107,7 +108,7 @@ pub struct ReadAheadConfig {
     pub pause_after_secs: u64,
     /// Evict idle ring buffers after this many seconds with no client reads (default `30`).
     pub evict_after_secs: u64,
-    /// Milliseconds before hedging a stalled frontier chunk (clamped `50..=10_000`; default `2500`).
+    /// Base stalled-frontier hedge delay in milliseconds (clamped `50..=10_000`; default `400`).
     pub hedge_delay_ms: u64,
     /// Optional per-provider concurrency overrides from `[debrid.<provider>] readahead_workers`.
     #[serde(default)]
@@ -128,7 +129,7 @@ impl Default for ReadAheadConfig {
             auto_min_size_gib: 12,
             pause_after_secs: 5,
             evict_after_secs: 30,
-            hedge_delay_ms: 2500,
+            hedge_delay_ms: 1200,
             provider_max_workers: HashMap::new(),
         }
     }
@@ -742,6 +743,7 @@ impl RangeTransport for ReqwestRangeTransport {
 pub struct ProviderLimiter {
     pub provider: String,
     pub max_concurrency: usize,
+    active_lanes: AtomicUsize,
     sem: Arc<Semaphore>,
     state: Mutex<ProviderBreakerState>,
 }
@@ -766,6 +768,7 @@ impl ProviderLimiter {
         Self {
             provider,
             max_concurrency: cap,
+            active_lanes: AtomicUsize::new(0),
             sem: Arc::new(Semaphore::new(cap)),
             state: Mutex::new(ProviderBreakerState {
                 retry_after_until: None,
@@ -775,6 +778,34 @@ impl ProviderLimiter {
                 disabled_until: None,
             }),
         }
+    }
+
+    pub(super) fn acquire_active_lane(&self) {
+        self.active_lanes.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn release_active_lane(&self) {
+        let mut cur = self.active_lanes.load(Ordering::Acquire);
+        loop {
+            let next = cur.saturating_sub(1);
+            match self.active_lanes.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    fn active_lane_count(&self) -> usize {
+        self.active_lanes.load(Ordering::Acquire).max(1)
+    }
+
+    fn worker_share(&self) -> usize {
+        self.max_concurrency.div_ceil(self.active_lane_count())
     }
 
     pub fn parallel_allowed_now(&self, now: Instant) -> bool {
@@ -791,7 +822,14 @@ impl ProviderLimiter {
     /// Remaining global `Retry-After` wait before any request may be dispatched to this provider.
     pub fn retry_after_remaining(&self, now: Instant) -> Option<Duration> {
         let g = self.state.lock().expect("provider limiter lock");
-        g.retry_after_until?.checked_duration_since(now)
+        g.retry_after_until?
+            .checked_duration_since(now)
+            .filter(|wait| !wait.is_zero())
+    }
+
+    /// Remaining global `Retry-After` wait evaluated against the read-ahead clock.
+    pub fn retry_after_remaining_now(&self) -> Option<Duration> {
+        self.retry_after_remaining(clock::now())
     }
 
     /// Records a `429` for this provider, coalescing simultaneous burst responses within 1 s
@@ -972,6 +1010,7 @@ pub struct PlaybackLane {
     pub effective_max_workers: usize,
     pub avg_bitrate_bps: Option<u64>,
     pub baseline: Mutex<EntityBaseline>,
+    ttfb_ewma_ms: AtomicU64,
     metrics: Arc<ReadAheadMetrics>,
     state: Mutex<LaneState>,
 }
@@ -1018,6 +1057,7 @@ impl PlaybackLane {
             effective_max_workers: effective_max_workers.max(1),
             avg_bitrate_bps,
             baseline: Mutex::new(EntityBaseline::default()),
+            ttfb_ewma_ms: AtomicU64::new(0),
             metrics,
             state: Mutex::new(LaneState {
                 main_seq: 0,
@@ -1032,6 +1072,32 @@ impl PlaybackLane {
                 circuit_fallback: None,
             }),
         }
+    }
+
+    pub(super) fn record_ttfb(&self, elapsed: Duration) {
+        let sample_ms = (elapsed.as_millis() as u64).clamp(1, 5_000);
+        let mut cur = self.ttfb_ewma_ms.load(Ordering::Acquire);
+        loop {
+            let next = if cur == 0 {
+                sample_ms
+            } else {
+                ((cur * 3 + sample_ms) / 4).max(1)
+            };
+            match self.ttfb_ewma_ms.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    pub(super) fn ttfb_ewma(&self) -> Option<Duration> {
+        let ms = self.ttfb_ewma_ms.load(Ordering::Acquire);
+        (ms > 0).then(|| Duration::from_millis(ms))
     }
 
     /// Atomically verifies `headers` against the lane's representation baseline and records any
@@ -1154,7 +1220,7 @@ impl PlaybackLane {
     where
         F: FnOnce() -> Option<OwnedSemaphorePermit>,
     {
-        let (id, prev, acquired_new_slot) = {
+        let (id, prev) = {
             let mut g = self.state.lock().expect("lane state lock");
             if let Some(seq) = expected_seq
                 && g.main_seq != seq
@@ -1164,26 +1230,22 @@ impl PlaybackLane {
             if let Some(reason) = g.circuit_fallback {
                 return Err(reason);
             }
-            let acquired_new_slot = if g.stream_permit.is_none() {
+            if g.stream_permit.is_none() {
                 let Some(permit) = admit() else {
                     return Err(FallbackReason::MaxStreamsReached);
                 };
                 g.stream_permit = Some(permit);
-                true
-            } else {
-                // Seek/re-anchor on an already-admitted lane transfers its existing permit!
-                false
-            };
+                self.metrics.active_streams.fetch_add(1, Ordering::AcqRel);
+            }
             let id = g.next_gen_id;
             g.next_gen_id += 1;
             let prev = g.active_gen.replace((id, generation));
-            (id, prev, acquired_new_slot)
+            (id, prev)
         };
-        if acquired_new_slot {
-            self.metrics.active_streams.fetch_add(1, Ordering::AcqRel);
-        }
         let had_prev = if let Some((_, prev_gen)) = prev {
-            prev_gen.cancel_and_drain();
+            self.metrics
+                .discarded_bytes
+                .fetch_add(prev_gen.cancel_and_drain(), Ordering::Relaxed);
             true
         } else {
             false
@@ -1194,31 +1256,29 @@ impl PlaybackLane {
     /// Detaches the generation if `gen_id` still matches the active slot, releasing the lane's
     /// `max_streams` permit back to the pool so other streams can use it immediately.
     pub fn detach_generation(&self, gen_id: u64) {
-        let released_permit = {
-            let mut g = self.state.lock().expect("lane state lock");
-            if g.active_gen.as_ref().is_some_and(|(id, _)| *id == gen_id) {
-                g.active_gen = None;
-                g.stream_permit.take().is_some()
-            } else {
-                false
-            }
-        };
-        if released_permit {
+        let mut g = self.state.lock().expect("lane state lock");
+        if g.active_gen.as_ref().is_some_and(|(id, _)| *id == gen_id) {
+            g.active_gen = None;
+            self.release_admission(&mut g.stream_permit);
+        }
+    }
+
+    fn release_admission(&self, permit: &mut Option<OwnedSemaphorePermit>) {
+        if let Some(permit) = permit.take() {
             self.metrics.dec_active_streams();
+            drop(permit);
         }
     }
 
     /// Cancels and drains any active generation immediately (called on shutdown).
     pub fn cancel_active(&self) {
-        let (prev, released_permit) = {
+        let prev = {
             let mut g = self.state.lock().expect("lane state lock");
-            (g.active_gen.take(), g.stream_permit.take().is_some())
+            self.release_admission(&mut g.stream_permit);
+            g.active_gen.take()
         };
         if let Some((_, generation)) = prev {
             generation.cancel_and_drain();
-        }
-        if released_permit {
-            self.metrics.dec_active_streams();
         }
     }
 }
@@ -1255,8 +1315,8 @@ pub fn classify_request(
         }
     }
     if main_active
-        && bounded_end.is_none()
         && let Some(total) = total_size
+        && start < total
         && total > EOF_TAIL_PROBE_WINDOW
         && start >= total.saturating_sub(EOF_TAIL_PROBE_WINDOW)
     {
@@ -1431,7 +1491,7 @@ impl ReadAheadService {
         if start_offset > end_offset || end_offset >= total_size {
             return Err(FallbackReason::ProtocolViolation);
         }
-        if is_reanchor && lane.note_reanchor(Instant::now()) {
+        if is_reanchor && lane.note_reanchor(clock::now()) {
             self.metrics
                 .single_stream_fallbacks
                 .fetch_add(1, Ordering::Relaxed);
@@ -1446,11 +1506,10 @@ impl ReadAheadService {
             chunk_bytes,
             lane.stream_budget.clone(),
         ));
-        let (gen_id, had_prev) = lane.install_generation_with_admission(
-            generation.clone(),
-            expected_seq,
-            || self.try_admit_stream(),
-        )?;
+        let (gen_id, had_prev) =
+            lane.install_generation_with_admission(generation.clone(), expected_seq, || {
+                self.try_admit_stream()
+            })?;
 
         // Double-check shutdown AFTER installing so a concurrent `begin_shutdown()` sweep can
         // never miss a newly installed generation.
@@ -1472,7 +1531,12 @@ impl ReadAheadService {
             self.metrics.clone(),
         );
 
-        controller::spawn_generation_controller(self.clone(), lane, generation.clone());
+        controller::spawn_generation_controller(
+            self.clone(),
+            lane,
+            generation.clone(),
+            is_reanchor,
+        );
 
         Ok(controller::ReadAheadStream::new(
             generation,

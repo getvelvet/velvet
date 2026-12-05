@@ -1311,7 +1311,7 @@ async fn relay_direct_single(
     if let Some(wait) = session
         .lane
         .provider_limiter
-        .retry_after_remaining(Instant::now())
+        .retry_after_remaining_now()
     {
         let bounded = wait.min(HEADER_WAIT);
         tokio::select! {
@@ -1432,7 +1432,7 @@ async fn stream_upstream_into(
     if let Some(wait) = session
         .lane
         .provider_limiter
-        .retry_after_remaining(Instant::now())
+        .retry_after_remaining_now()
     {
         let bounded = wait.min(HEADER_WAIT);
         let stopped = tokio::select! {

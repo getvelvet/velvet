@@ -14,14 +14,19 @@
 //! - Lock ordering: `Generation::inner` is NEVER held while locking any `Slot::state`.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
+use super::clock;
 use super::{PlaybackLane, ReadAheadMetrics, UpstreamFault};
+
+const MAX_TRANSIENT_RETRIES: u8 = 3;
+const MAX_FRONTIER_TRANSIENT_RETRIES: u8 = 5;
+const RETRY_BUDGET_RECOVERY: Duration = Duration::from_secs(30);
 
 const PAGE_BYTES: u64 = 4096;
 /// Bound fragment metadata per slot when an upstream drips tiny TCP segments.
@@ -36,6 +41,8 @@ fn bytes_to_pages(bytes: u64) -> u32 {
 pub struct MemoryBudget {
     max_bytes: u64,
     general_sem: Arc<Semaphore>,
+    general_pages: usize,
+    active_streams: AtomicUsize,
     frontier_sem: Arc<Semaphore>,
     used_bytes: AtomicU64,
     peak_bytes: AtomicU64,
@@ -58,6 +65,8 @@ impl MemoryBudget {
         Self {
             max_bytes,
             general_sem: Arc::new(Semaphore::new(general_pages)),
+            general_pages,
+            active_streams: AtomicUsize::new(0),
             frontier_sem: Arc::new(Semaphore::new(frontier_pages)),
             used_bytes: AtomicU64::new(0),
             peak_bytes: AtomicU64::new(0),
@@ -100,6 +109,11 @@ impl MemoryBudget {
         saturating_sub_u64(&self.used_bytes, bytes);
     }
 
+    fn allows_speculation(&self, lane_pages: usize) -> bool {
+        let streams = self.active_streams.load(Ordering::Acquire).max(1);
+        lane_pages <= self.general_pages.div_ceil(streams)
+    }
+
     fn try_acquire_pages(&self, pages: u32, is_frontier: bool) -> Option<OwnedSemaphorePermit> {
         if let Ok(p) = self.general_sem.clone().try_acquire_many_owned(pages) {
             return Some(p);
@@ -118,6 +132,7 @@ pub struct StreamBudget {
     global: Arc<MemoryBudget>,
     max_bytes: u64,
     speculative_sem: Arc<Semaphore>,
+    speculative_pages: usize,
     frontier_sem: Arc<Semaphore>,
     used_bytes: AtomicU64,
     peak_bytes: AtomicU64,
@@ -134,6 +149,7 @@ impl StreamBudget {
             global,
             max_bytes,
             speculative_sem: Arc::new(Semaphore::new(speculative_pages)),
+            speculative_pages,
             frontier_sem: Arc::new(Semaphore::new(frontier_pages)),
             used_bytes: AtomicU64::new(0),
             peak_bytes: AtomicU64::new(0),
@@ -152,25 +168,37 @@ impl StreamBudget {
         self.peak_bytes.load(Ordering::Acquire)
     }
 
+    pub(super) fn add_active_stream(&self) {
+        self.global.active_streams.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn remove_active_stream(&self) {
+        self.global.active_streams.fetch_sub(1, Ordering::AcqRel);
+    }
+
     /// Non-blocking pre-fetch reservation for `bytes`.
     pub fn try_reserve(self: &Arc<Self>, bytes: u64, is_frontier: bool) -> Option<Arc<MemoryPermit>> {
         let pages = bytes_to_pages(bytes);
         let rounded = (pages as u64) * PAGE_BYTES;
 
-        let stream_permit = if let Ok(p) = self
-            .speculative_sem
-            .clone()
-            .try_acquire_many_owned(pages)
-        {
-            p
-        } else if is_frontier {
-            self.frontier_sem
-                .clone()
-                .try_acquire_many_owned(pages)
-                .ok()?
-        } else {
+        let stream_permit =
+            if let Ok(p) = self.speculative_sem.clone().try_acquire_many_owned(pages) {
+                p
+            } else if is_frontier {
+                self.frontier_sem
+                    .clone()
+                    .try_acquire_many_owned(pages)
+                    .ok()?
+            } else {
+                return None;
+            };
+
+        // Existing reservations remain valid when another lane joins. Fresh
+        // speculative reservations wait for the lane to drain into its share.
+        let lane_pages = self.speculative_pages - self.speculative_sem.available_permits();
+        if !is_frontier && !self.global.allows_speculation(lane_pages) {
             return None;
-        };
+        }
 
         let Some(global_permit) = self.global.try_acquire_pages(pages, is_frontier) else {
             drop(stream_permit);
@@ -251,11 +279,13 @@ struct SlotState {
     status: SlotStatus,
     /// Distinct currently live worker attempts on this slot (at most 2: primary + hedge).
     live_attempts: Vec<u64>,
-    started_at: Option<Instant>,
+    headers_received: bool,
     last_progress: Option<Instant>,
     retry_at: Option<Instant>,
     attempts: u8,
     short_reads: u8,
+    retry_failures: u8,
+    last_retry_failure: Option<Instant>,
     retired: bool,
     permit: Option<Arc<MemoryPermit>>,
 }
@@ -303,11 +333,13 @@ impl Slot {
                 pieces: VecDeque::new(),
                 status: SlotStatus::Pending,
                 live_attempts: Vec::with_capacity(2),
-                started_at: None,
+                headers_received: false,
                 last_progress: None,
                 retry_at: None,
                 attempts: 0,
                 short_reads: 0,
+                retry_failures: 0,
+                last_retry_failure: None,
                 retired: false,
                 permit: None,
             }),
@@ -335,6 +367,25 @@ impl Slot {
         g.next_publish.saturating_sub(g.next_consume)
     }
 
+    fn pending_for_worker(&self, now: Instant, is_frontier: bool) -> bool {
+        let g = self.state.lock().expect("slot lock");
+        if g.status != SlotStatus::Pending {
+            return false;
+        }
+        // The controller waits on the frontier deadline itself. Speculative
+        // work can pass over cooling slots and leave exhausted slots for playback.
+        is_frontier
+            || (g.retry_at.is_none_or(|until| now >= until)
+                && (g.retry_failures <= MAX_TRANSIENT_RETRIES
+                    || g.last_retry_failure.is_some_and(|last| {
+                        now.saturating_duration_since(last) >= RETRY_BUDGET_RECOVERY
+                    })))
+    }
+
+    pub(super) fn retry_deadline(&self) -> Option<Instant> {
+        self.state.lock().expect("slot lock").retry_at
+    }
+
     /// Claims ownership of a `Pending` (and non-retired) slot for worker `attempt`.
     pub fn try_claim(
         &self,
@@ -359,11 +410,30 @@ impl Slot {
         g.status = SlotStatus::InFlight;
         g.live_attempts.clear();
         g.live_attempts.push(attempt);
-        g.started_at = Some(now);
-        g.last_progress = Some(now);
+        g.headers_received = false;
+        g.last_progress = None;
         g.retry_at = None;
         g.attempts = g.attempts.saturating_add(1);
         Some(g.next_publish)
+    }
+
+    pub(super) fn note_fetch_started(&self, attempt: u64, now: Instant) {
+        let mut g = self.state.lock().expect("slot lock");
+        if g.live_attempts.contains(&attempt) && g.last_progress.is_none() {
+            g.last_progress = Some(now);
+        }
+    }
+
+    pub(super) fn note_headers_received(&self, attempt: u64, now: Instant) {
+        let mut g = self.state.lock().expect("slot lock");
+        if g.live_attempts.contains(&attempt) {
+            g.headers_received = true;
+            g.last_progress = Some(now);
+        }
+    }
+
+    pub(super) fn headers_received(&self) -> bool {
+        self.state.lock().expect("slot lock").headers_received
     }
 
     /// Claims a bounded hedge attempt on an `InFlight` frontier slot that has stalled for
@@ -378,11 +448,11 @@ impl Slot {
         if g.retired || g.status != SlotStatus::InFlight || g.live_attempts.len() != 1 {
             return None;
         }
-        let last = g.last_progress.or(g.started_at)?;
+        let last = g.last_progress?;
         if now.saturating_duration_since(last) < hedge_delay {
             return None;
         }
-        if g.next_publish > self.end {
+        if (self.end + 1).saturating_sub(g.next_publish) < 128 * 1024 {
             return None;
         }
         g.live_attempts.push(hedge_attempt);
@@ -481,28 +551,64 @@ impl Slot {
         is_short_read: bool,
     ) -> (bool, u8, u8) {
         let mut g = self.state.lock().expect("slot lock");
-        if g.retired || g.status != SlotStatus::InFlight {
+        if !Self::release_last_attempt(&mut g, attempt) {
             return (false, g.short_reads, g.attempts);
         }
-        let before = g.live_attempts.len();
-        g.live_attempts.retain(|&id| id != attempt);
-        if g.live_attempts.len() == before {
-            return (false, g.short_reads, g.attempts);
-        }
-        if !g.live_attempts.is_empty() {
-            // Another distinct attempt (primary or hedge) is still actively running.
-            return (false, g.short_reads, g.attempts);
-        }
-
         if is_short_read {
             g.short_reads = g.short_reads.saturating_add(1);
+        }
+        g.retry_at = retry_at;
+        (true, g.short_reads, g.attempts)
+    }
+
+    /// Releases a failed worker and applies retry backoff to its slot only.
+    /// Returns whether that slot's retry budget has run out.
+    pub(super) fn retry_transient(
+        &self,
+        attempt: u64,
+        now: Instant,
+        retry_after: Option<Duration>,
+        is_frontier: bool,
+    ) -> Option<bool> {
+        let mut g = self.state.lock().expect("slot lock");
+        if !Self::release_last_attempt(&mut g, attempt) {
+            return None;
+        }
+        if g.last_retry_failure
+            .is_none_or(|last| now.saturating_duration_since(last) >= RETRY_BUDGET_RECOVERY)
+        {
+            g.retry_failures = 0;
+        }
+        g.last_retry_failure = Some(now);
+        g.retry_failures = g.retry_failures.saturating_add(1);
+        let shift = g.retry_failures.saturating_sub(1).min(4);
+        let wait = retry_after.unwrap_or_else(|| Duration::from_millis(150 << shift));
+        g.retry_at = Some(now + wait);
+        let max_retries = if is_frontier {
+            MAX_FRONTIER_TRANSIENT_RETRIES
+        } else {
+            MAX_TRANSIENT_RETRIES
+        };
+        Some(g.retry_failures > max_retries)
+    }
+
+    fn release_last_attempt(g: &mut SlotState, attempt: u64) -> bool {
+        if g.retired || g.status != SlotStatus::InFlight {
+            return false;
+        }
+        let Some(index) = g.live_attempts.iter().position(|&id| id == attempt) else {
+            return false;
+        };
+        g.live_attempts.swap_remove(index);
+        if !g.live_attempts.is_empty() {
+            return false;
         }
         if g.pieces.is_empty() && g.next_publish == g.next_consume {
             g.permit = None;
         }
+        g.headers_received = false;
         g.status = SlotStatus::Pending;
-        g.retry_at = retry_at;
-        (true, g.short_reads, g.attempts)
+        true
     }
 
     /// Marks the slot permanently failed and releases its RAM immediately.
@@ -624,7 +730,7 @@ impl Generation {
 
     pub fn note_consumer_poll(&self) {
         let mut g = self.inner.lock().expect("ring inner lock");
-        g.last_consumer_activity = Some(Instant::now());
+        g.last_consumer_activity = Some(clock::now());
     }
 
     pub fn advance_cursor(&self, bytes: u64) -> u64 {
@@ -632,7 +738,7 @@ impl Generation {
         self.first_byte_delivered.store(true, Ordering::Release);
         {
             let mut g = self.inner.lock().expect("ring inner lock");
-            g.last_consumer_activity = Some(Instant::now());
+            g.last_consumer_activity = Some(clock::now());
             g.consumer_waiting_since = None;
         }
         self.notify();
@@ -646,7 +752,7 @@ impl Generation {
     pub fn note_consumer_waiting(&self) {
         let mut g = self.inner.lock().expect("ring inner lock");
         if g.consumer_waiting_since.is_none() {
-            g.consumer_waiting_since = Some(Instant::now());
+            g.consumer_waiting_since = Some(clock::now());
         }
     }
 
@@ -658,16 +764,20 @@ impl Generation {
             .is_some()
     }
 
-    pub fn consumer_idle_duration(&self, now: Instant) -> Duration {
-        let last = self
-            .inner
-            .lock()
-            .expect("ring inner lock")
-            .last_consumer_activity;
-        match last {
-            Some(ts) => now.saturating_duration_since(ts),
-            None => Duration::ZERO,
+    pub(super) fn clear_consumer_waiting(&self) {
+        let mut g = self.inner.lock().expect("ring inner lock");
+        if g.consumer_waiting_since.take().is_some() {
+            g.last_consumer_activity = Some(clock::now());
         }
+    }
+
+    pub fn consumer_idle_duration(&self, now: Instant) -> Duration {
+        let g = self.inner.lock().expect("ring inner lock");
+        if g.consumer_waiting_since.is_some() {
+            return Duration::ZERO;
+        }
+        g.last_consumer_activity
+            .map_or(Duration::ZERO, |last| now.saturating_duration_since(last))
     }
 
     pub fn subscribe_stop(&self) -> watch::Receiver<bool> {
@@ -864,15 +974,18 @@ impl Generation {
         }
         let frontier_idx = self.slot_index_for(cur);
         let slots = self.snapshot_slots();
+        let now = clock::now();
         for slot in slots {
             if slot.end < cur {
                 continue;
             }
             let is_frontier = slot.index == frontier_idx;
-            if !is_frontier && !allow_speculative {
+            if !is_frontier
+                && (!allow_speculative || slot.start >= cur.saturating_add(window_bytes))
+            {
                 break;
             }
-            if slot.status() == SlotStatus::Pending {
+            if slot.pending_for_worker(now, is_frontier) {
                 return Some((slot, is_frontier));
             }
         }
