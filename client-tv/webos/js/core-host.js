@@ -1,6 +1,9 @@
 // Velvet Path A2 Wasm32 Core Host (classic script + CommonJS export for Node tests).
 // Owns the Wasm instance, linear memory views, input arena, FrameBlock reads,
 // dirty-region snapshots, and command draining. Zero i64 across JS boundary.
+//
+// Typed views are re-synced once after every export call that can grow linear memory, so
+// the per-frame FrameBlock reads (`u32` / `f32` / `f32At`) are plain indexed loads.
 (function (root) {
   "use strict";
 
@@ -41,6 +44,8 @@
     });
   }
 
+  var NO_COMMANDS = [];
+
   function CoreHost(abi, options) {
     this.abi = abi;
     this.opts = options || {};
@@ -52,6 +57,8 @@
     this._u32 = null;
     this._f32 = null;
     this._fbPtr = 0;
+    this._idx = {};
+    this._revIdx = 0;
     this._lastRevs = new Uint32Array(abi.REGION_COUNT);
     this._enc = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
     this._dec = typeof TextDecoder !== "undefined" ? new TextDecoder("utf-8") : null;
@@ -122,8 +129,16 @@
       var rc = self.exports.velvet_init(1920, 1080, flags || 0);
       if (rc !== 0) throw new Error("velvet_init failed: " + rc);
       self._fbPtr = self.exports.velvet_frame_block() >>> 0;
+      // FrameBlock lives inside the heap-allocated core, so its word indices never move.
+      self._idx = {};
+      for (var field in self.abi.OFF) {
+        if (Object.prototype.hasOwnProperty.call(self.abi.OFF, field)) {
+          self._idx[field] = (self._fbPtr + self.abi.OFF[field]) >>> 2;
+        }
+      }
+      self._revIdx = self._idx.region_rev;
       self._syncViews();
-      self._lastRevs.fill(0);
+      for (var r = 0; r < self._lastRevs.length; r++) self._lastRevs[r] = 0;
       return self;
     });
   };
@@ -155,6 +170,7 @@
 
   CoreHost.prototype.feedFailed = function (kind) {
     this.exports.velvet_feed_failed(kind >>> 0);
+    this._syncViews();
   };
 
   CoreHost.prototype.setPlaybackMeta = function (title, badge) {
@@ -164,18 +180,23 @@
   CoreHost.prototype.setPlaybackClock = function (playing, paused, pos, dur) {
     var flags = (playing ? 1 : 0) | (paused ? 2 : 0);
     this.exports.velvet_playback_clock(flags, pos || 0, dur || 0);
+    this._syncViews();
   };
 
   CoreHost.prototype.dpad = function (code, repeat) {
     this.exports.velvet_dpad(code | 0, repeat ? 1 : 0);
+    this._syncViews();
   };
 
   CoreHost.prototype.seekInput = function (dir, repeat) {
     this.exports.velvet_seek_input(dir | 0, repeat ? 1 : 0);
+    this._syncViews();
   };
 
   CoreHost.prototype.pointer = function (kind, zone, index) {
-    return (this.exports.velvet_pointer(kind >>> 0, zone >>> 0, index >>> 0) >>> 0) === 1;
+    var handled = (this.exports.velvet_pointer(kind >>> 0, zone >>> 0, index >>> 0) >>> 0) === 1;
+    this._syncViews();
+    return handled;
   };
 
   CoreHost.prototype.tick = function (dt) {
@@ -185,28 +206,26 @@
   };
 
   CoreHost.prototype.u32 = function (field) {
-    this._syncViews();
-    return this._u32[(this._fbPtr + this.abi.OFF[field]) >>> 2];
+    return this._u32[this._idx[field]];
   };
 
   CoreHost.prototype.f32 = function (field) {
-    this._syncViews();
-    return this._f32[(this._fbPtr + this.abi.OFF[field]) >>> 2];
+    return this._f32[this._idx[field]];
   };
 
   CoreHost.prototype.f32At = function (field, index) {
-    this._syncViews();
-    return this._f32[((this._fbPtr + this.abi.OFF[field]) >>> 2) + index];
+    return this._f32[this._idx[field] + index];
   };
 
   CoreHost.prototype.dirtyRegionMask = function () {
-    this._syncViews();
-    var baseIdx = (this._fbPtr + this.abi.OFF.region_rev) >>> 2;
+    var u32 = this._u32;
+    var revs = this._lastRevs;
+    var baseIdx = this._revIdx;
     var mask = 0;
-    for (var i = 0; i < this.abi.REGION_COUNT; i++) {
-      var rev = this._u32[baseIdx + i];
-      if (rev !== this._lastRevs[i]) {
-        this._lastRevs[i] = rev;
+    for (var i = 0; i < revs.length; i++) {
+      var rev = u32[baseIdx + i];
+      if (rev !== revs[i]) {
+        revs[i] = rev;
         mask |= (1 << i);
       }
     }
@@ -227,9 +246,9 @@
   CoreHost.prototype.drainCommands = function () {
     var ptr = this.exports.velvet_drain_commands() >>> 0;
     this._syncViews();
-    if (!ptr) return [];
+    if (!ptr) return NO_COMMANDS;
     var len = this._u32[ptr >>> 2];
-    if (!len) return [];
+    if (!len) return NO_COMMANDS;
     var raw = this._decodeUtf8(ptr + 4, len);
     var parts = raw.split("\0");
     var cmds = [];

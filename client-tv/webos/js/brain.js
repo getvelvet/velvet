@@ -375,9 +375,10 @@
     return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId)) + "/season/" + encodeURIComponent(String(season)));
   };
 
-  BrainClient.prototype.searchRaw = function (query) {
+  // `signal` (optional AbortSignal) lets the caller drop a superseded query mid-flight.
+  BrainClient.prototype.searchRaw = function (query, signal) {
     var self = this;
-    return this.requestRaw("/api/v1/search?q=" + encodeURIComponent(query)).then(function (txt) {
+    return this.requestRaw("/api/v1/search?q=" + encodeURIComponent(query), { signal: signal }).then(function (txt) {
       self._indexMediaFromRaw(txt);
       return txt;
     });

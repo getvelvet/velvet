@@ -5,7 +5,10 @@ const std = @import("std");
 const state_mod = @import("../core/state.zig");
 const AppState = state_mod.AppState;
 
-pub const REGION_COUNT: usize = 10;
+/// Bumped whenever the FrameBlock layout, the region list, or a region's JSON shape changes.
+/// v2: `hero` and `grid` split out of `browse`; `prev_backdrop` dropped from `chrome`.
+pub const ABI_VERSION: u32 = 2;
+pub const REGION_COUNT: usize = 12;
 
 pub const Region = enum(u5) {
     chrome = 0,
@@ -18,6 +21,10 @@ pub const Region = enum(u5) {
     settings = 7,
     search = 8,
     wall = 9,
+    /// Focused title (full item + "Ends at"); the only content region a wall focus move dirties.
+    hero = 10,
+    /// Slim poster-wall cards; null outside browsable sections.
+    grid = 11,
 
     pub fn bit(self: Region) u32 {
         return @as(u32, 1) << @intFromEnum(self);
@@ -38,7 +45,7 @@ pub const OVERLAY_HOUSE_LIGHTS: u32 = 1 << 10;
 pub const OVERLAY_TRANSPARENT: u32 = 1 << 11;
 
 pub const FrameBlock = extern struct {
-    abi_version: u32 = 1,
+    abi_version: u32 = ABI_VERSION,
     screen_mode: u32 = 0,
     section: u32 = 0,
     tab: u32 = 0,
@@ -105,8 +112,8 @@ pub const FrameBlock = extern struct {
 
     pub fn syncFromState(self: *FrameBlock, s: *const AppState) void {
         self.screen_mode = @intFromEnum(s.screen_mode);
-        self.section = @intFromEnum(s.section);
-        self.tab = @intFromEnum(s.tab);
+        self.section = @intCast(@intFromEnum(s.section));
+        self.tab = @intCast(@intFromEnum(s.tab));
         self.focus_zone = @intFromEnum(s.focus_zone);
         self.focused_index = @intCast(s.focused_item_idx);
         self.drawer_idx = @intCast(s.drawer_idx);
@@ -135,7 +142,7 @@ pub const FrameBlock = extern struct {
         if (s.osd_alpha.value > 0.01) pflags |= 4;
         if (s.playback_rail.open) pflags |= 8;
         self.playback_flags = pflags;
-        self.osd_control = @intFromEnum(s.playback.osd_control);
+        self.osd_control = @intCast(@intFromEnum(s.playback.osd_control));
 
         self.grid_count = @intCast(s.gridCount());
         self.grid_cols = @intCast(s.gridColumns());

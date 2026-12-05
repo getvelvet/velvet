@@ -225,3 +225,464 @@ test("buildStreamResolvePayload populates required ids, kind, title, and year fo
     device_id: "webos-test-1",
   });
 });
+
+// ---------------- ABI v2: split hero / grid regions (the D-pad scroll contract) ----------------
+const bit = (region) => 1 << region;
+
+function trendingFeed(key, count, hasMore) {
+  const items = [];
+  for (let i = 0; i < count; i++) {
+    items.push({
+      id: "movie:" + (100 + i),
+      kind: "movie",
+      title: "Feature " + i,
+      year: 1990 + (i % 30),
+      overview: "A quiet story about wall number " + i + ", told in one unbroken evening.",
+      runtime_mins: 90 + (i % 60),
+      rating: 7 + (i % 10) / 10,
+      genres: ["Drama"],
+      poster_path: "/api/v1/artwork/poster/p" + i + ".jpg",
+      backdrop_path: "/api/v1/artwork/backdrop/b" + i + ".jpg",
+      clearlogo_path: "/api/v1/artwork/clearlogo/l" + i + ".svg",
+    });
+  }
+  return JSON.stringify({ feed: key, title: "Trending Movies", section: "movies", page: 1, has_more: hasMore, items });
+}
+
+// Core parked on card 0 of a Trending wall of `count` posters, loaded the way the shell does
+// it: drain the core's `load_feed` command and feed the page back.
+async function wallHost(wasmName, count, hasMore) {
+  const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => -28800 });
+  await host.loadFromBytes(fs.readFileSync(path.join(webosDir, "wasm", wasmName)), 0);
+  const homeJson = fs.readFileSync(path.join(repoRoot, "testdata/contract/home.json"), "utf8");
+  assert.equal(host.feed(ABI.FeedKind.home, homeJson, 0), 0);
+  host.tick(0.016);
+  host.drainCommands();
+  if (host.u32("focus_zone") === ABI.FocusZone.content_grid) host.dpad(ABI.DpadAction.up, false);
+  host.dpad(ABI.DpadAction.right, false);
+  host.tick(0.016);
+  const load = host.drainCommands().find((c) => c.cmd === "load_feed");
+  assert.ok(load && load.feed, "entering Trending must request its feed");
+  // `page` is 1-based and the first page replaces the wall: the shell must not treat a
+  // non-zero page as an append (the core drops an append that has nothing to extend).
+  assert.equal(load.page, 1);
+  assert.equal(load.append, false);
+  assert.equal(host.feed(ABI.FeedKind.feed, trendingFeed(load.feed, count, hasMore), load.append ? 1 : 0), 0);
+  host.tick(0.016);
+  host.dpad(ABI.DpadAction.down, false);
+  host.tick(0.016);
+  assert.equal(host.u32("focus_zone"), ABI.FocusZone.content_grid);
+  assert.equal(host.u32("grid_count"), count);
+  host.dirtyRegionMask();
+  return host;
+}
+
+function snapshotBytes(host, mask) {
+  const ptr = host.exports.velvet_snapshot(mask >>> 0) >>> 0;
+  return new Uint32Array(host.memory.buffer)[ptr >>> 2];
+}
+
+test("ABI v2 appends the hero and grid regions without renumbering the original ten", () => {
+  assert.equal(ABI.ABI_VERSION, 2);
+  assert.equal(ABI.REGION_COUNT, 12);
+  assert.deepEqual(
+    Object.keys(ABI.Region).sort((a, b) => ABI.Region[a] - ABI.Region[b]),
+    ["chrome", "browse", "detail", "series", "picker", "overlays", "playback", "settings", "search", "wall", "hero", "grid"],
+  );
+  assert.equal(ABI.Region.hero, 10);
+  assert.equal(ABI.Region.grid, 11);
+  assert.equal(ABI.OFF.region_rev % 4, 0);
+  assert.ok(ABI.OFF.region_rev + ABI.REGION_COUNT * 4 <= ABI.FRAME_BLOCK_BYTES);
+});
+
+for (const wasmName of ["velvet_core.wasm", "velvet_core_simd.wasm"]) {
+  test(`Wasm32 core (${wasmName}) wall focus move dirties only hero + chrome, with a small hero payload`, async () => {
+    const host = await wallHost(wasmName, 120, false);
+    assert.equal(host.exports.velvet_abi_version() >>> 0, 2);
+
+    host.dpad(ABI.DpadAction.right, false);
+    host.tick(0.016);
+    const mask = host.dirtyRegionMask();
+    assert.equal(mask, bit(ABI.Region.hero) | bit(ABI.Region.chrome), "a focus move must not dirty browse or grid");
+    const bytes = snapshotBytes(host, mask);
+    assert.ok(bytes < 2048, `focus-move snapshot is ${bytes} bytes, want < 2 KB`);
+
+    const snap = host.readSnapshot(mask);
+    assert.deepEqual(Object.keys(snap).sort(), ["chrome", "hero"]);
+    assert.equal(snap.hero.item.id, "movie:101");
+    assert.equal(snap.hero.item.title, "Feature 1");
+    assert.ok(snap.hero.item.overview.length > 0, "the hero carries the full focused title");
+    assert.ok(typeof snap.hero.ends_at === "string" && snap.hero.ends_at.length > 0);
+    assert.equal(snap.chrome.backdrop, "/api/v1/artwork/backdrop/b1.jpg");
+    assert.ok(!("prev_backdrop" in snap.chrome), "the shell owns the outgoing backdrop layer");
+
+    // The wall is its own region of slim cards; browse keeps only tabs / strip / status.
+    const grid = host.readSnapshot(bit(ABI.Region.grid)).grid;
+    assert.equal(grid.landscape, false);
+    assert.equal(grid.items.length, 120);
+    assert.deepEqual(Object.keys(grid.items[0]).sort(), ["backdrop", "id", "landscape", "poster", "poster_has_title", "progress", "title"]);
+    assert.equal(grid.items[0].id, "movie:100");
+    const browse = host.readSnapshot(bit(ABI.Region.browse)).browse;
+    assert.equal(browse.tabs.length, 6);
+    for (const moved of ["items", "hero", "ends_at"]) assert.ok(!(moved in browse), `browse must not carry ${moved}`);
+  });
+
+  test(`Wasm32 core (${wasmName}) feed loading flip dirties browse, never the grid`, async () => {
+    // A short page that reports more: the first move inside the wall asks for page 2.
+    const host = await wallHost(wasmName, 12, true);
+    host.dpad(ABI.DpadAction.right, false);
+    host.tick(0.016);
+    const more = host.drainCommands().find((c) => c.cmd === "load_feed");
+    assert.ok(more && more.append === true && more.page === 2, "paging must request an explicit append");
+    host.dirtyRegionMask();
+    assert.equal(host.readSnapshot(bit(ABI.Region.browse)).browse.loading, true);
+
+    host.feedFailed(ABI.FeedKind.feed);
+    host.tick(0.016);
+    const mask = host.dirtyRegionMask();
+    assert.ok((mask & bit(ABI.Region.browse)) !== 0, "the loading flip must dirty browse");
+    assert.equal(mask & (bit(ABI.Region.grid) | bit(ABI.Region.hero)), 0, "a loading flip must not rebuild the wall or hero");
+    const browse = host.readSnapshot(bit(ABI.Region.browse)).browse;
+    assert.equal(browse.loading, false);
+    assert.equal(browse.failed, true);
+  });
+
+  test(`Wasm32 core (${wasmName}) reports a null grid and hero in Search and Settings`, async () => {
+    const host = await wallHost(wasmName, 12, false);
+    for (const [row, section] of [[3, ABI.Section.search], [4, ABI.Section.settings]]) {
+      host.dpad(ABI.DpadAction.left, false);
+      if (host.u32("focus_zone") !== ABI.FocusZone.drawer) host.dpad(ABI.DpadAction.left, false);
+      for (let guard = 0; guard < 8 && host.u32("drawer_idx") > 0; guard++) host.dpad(ABI.DpadAction.up, false);
+      for (let i = 0; i < row; i++) host.dpad(ABI.DpadAction.down, false);
+      host.dpad(ABI.DpadAction.select, false);
+      host.tick(0.016);
+      assert.equal(host.u32("section"), section);
+      assert.deepEqual(host.readSnapshot(bit(ABI.Region.grid) | bit(ABI.Region.hero)), { hero: null, grid: null });
+    }
+  });
+}
+
+// ---------------- Wasm binary contract: i64-free JS boundary, strict MVP baseline ----------------
+const VALTYPE = { 0x7f: "i32", 0x7e: "i64", 0x7d: "f32", 0x7c: "f64" };
+
+function wasmReader(bytes) {
+  let pos = 0;
+  const r = {
+    get pos() { return pos; },
+    set pos(v) { pos = v; },
+    byte() { return bytes[pos++]; },
+    // LEB128 of any width; only the low 32 bits are kept (enough for every index and size here).
+    leb() {
+      let result = 0;
+      let shift = 0;
+      for (;;) {
+        const b = bytes[pos++];
+        if (shift < 32) result |= (b & 0x7f) << shift;
+        shift += 7;
+        if ((b & 0x80) === 0) break;
+      }
+      return result >>> 0;
+    },
+    name() {
+      const len = r.leb();
+      const s = Buffer.from(bytes.subarray(pos, pos + len)).toString("utf8");
+      pos += len;
+      return s;
+    },
+    limits() {
+      const flags = r.byte();
+      r.leb();
+      if (flags & 1) r.leb();
+      return flags;
+    },
+  };
+  return r;
+}
+
+function parseWasm(bytes) {
+  assert.deepEqual(Array.from(bytes.subarray(0, 8)), [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00], "wasm magic + version 1");
+  const r = wasmReader(bytes);
+  r.pos = 8;
+  const mod = { types: [], importedFuncs: [], importedOther: [], funcTypes: [], exports: [], code: null, sectionIds: [] };
+  while (r.pos < bytes.length) {
+    const id = r.byte();
+    const size = r.leb();
+    const end = r.pos + size;
+    mod.sectionIds.push(id);
+    if (id === 1) {
+      for (let n = r.leb(); n > 0; n--) {
+        assert.equal(r.byte(), 0x60, "only function types are expected");
+        const params = [];
+        for (let p = r.leb(); p > 0; p--) params.push(r.byte());
+        const results = [];
+        for (let q = r.leb(); q > 0; q--) results.push(r.byte());
+        mod.types.push({ params, results });
+      }
+    } else if (id === 2) {
+      for (let n = r.leb(); n > 0; n--) {
+        const module = r.name();
+        const field = r.name();
+        const kind = r.byte();
+        if (kind === 0) {
+          mod.importedFuncs.push({ name: module + "." + field, type: r.leb() });
+        } else {
+          mod.importedOther.push({ name: module + "." + field, kind });
+          if (kind === 1) { r.byte(); r.limits(); } else if (kind === 2) { r.limits(); } else { r.byte(); r.byte(); }
+        }
+      }
+    } else if (id === 3) {
+      for (let n = r.leb(); n > 0; n--) mod.funcTypes.push(r.leb());
+    } else if (id === 7) {
+      for (let n = r.leb(); n > 0; n--) {
+        const name = r.name();
+        const kind = r.byte();
+        mod.exports.push({ name, kind, index: r.leb() });
+      }
+    } else if (id === 10) {
+      mod.code = { start: r.pos, end };
+    }
+    r.pos = end;
+  }
+  return mod;
+}
+
+// Scans every function body and returns the first opcode outside the WebAssembly 1.0 (MVP)
+// instruction set, or null. MVP immediates are simple enough to walk without validating.
+function firstNonMvpOpcode(bytes, mod) {
+  const r = wasmReader(bytes);
+  r.pos = mod.code.start;
+  const count = r.leb();
+  for (let f = 0; f < count; f++) {
+    const size = r.leb();
+    const end = r.pos + size;
+    for (let groups = r.leb(); groups > 0; groups--) {
+      r.leb();
+      const vt = r.byte();
+      if (!VALTYPE[vt]) return { func: f, what: "local type 0x" + vt.toString(16) };
+    }
+    while (r.pos < end) {
+      const at = r.pos;
+      const op = r.byte();
+      const bad = () => ({ func: f, offset: at, what: "opcode 0x" + op.toString(16) });
+      if (op === 0x02 || op === 0x03 || op === 0x04) {
+        const bt = r.byte();
+        if (bt !== 0x40 && !VALTYPE[bt]) return { func: f, offset: at, what: "multi-value block type" };
+      } else if (op === 0x0c || op === 0x0d || op === 0x10 || (op >= 0x20 && op <= 0x24)) {
+        r.leb();
+      } else if (op === 0x0e) {
+        for (let n = r.leb(); n >= 0; n--) r.leb();
+      } else if (op === 0x11) {
+        r.leb();
+        if (r.byte() !== 0x00) return { func: f, offset: at, what: "call_indirect on a non-zero table" };
+      } else if (op >= 0x28 && op <= 0x3e) {
+        r.leb();
+        r.leb();
+      } else if (op === 0x3f || op === 0x40) {
+        if (r.byte() !== 0x00) return { func: f, offset: at, what: "multi-memory" };
+      } else if (op === 0x41 || op === 0x42) {
+        r.leb();
+      } else if (op === 0x43) {
+        r.pos += 4;
+      } else if (op === 0x44) {
+        r.pos += 8;
+      } else if (op <= 0x01 || op === 0x05 || op === 0x0b || op === 0x0f || op === 0x1a || op === 0x1b || (op >= 0x45 && op <= 0xbf)) {
+        // no immediates
+      } else {
+        // 0xc0-0xc4 sign-extension, 0xfc saturating-trunc / bulk-memory, 0xfd SIMD,
+        // 0xfe threads, 0xd0-0xd2 reference types, 0x12/0x13 tail calls, ...
+        return bad();
+      }
+    }
+    assert.equal(r.pos, end, "function body decode must land on the body end");
+  }
+  return null;
+}
+
+for (const wasmName of ["velvet_core.wasm", "velvet_core_simd.wasm"]) {
+  test(`${wasmName} keeps i64 out of every JS import and export signature`, () => {
+    const bytes = new Uint8Array(fs.readFileSync(path.join(webosDir, "wasm", wasmName)));
+    assert.ok(WebAssembly.validate(bytes));
+    const mod = parseWasm(bytes);
+    const sig = (typeIdx) => {
+      const t = mod.types[typeIdx];
+      assert.ok(t, "type index in range");
+      return t.params.concat(t.results);
+    };
+    assert.deepEqual(mod.importedOther, [], "the core imports functions only (it owns and exports its memory)");
+    assert.ok(mod.importedFuncs.some((imp) => imp.name === "env.velvet_host_now_unix"), "host clock import present");
+    for (const imp of mod.importedFuncs) {
+      assert.ok(!sig(imp.type).includes(0x7e), `import ${imp.name} has an i64 in its signature`);
+    }
+    const exportedFuncs = mod.exports.filter((e) => e.kind === 0);
+    assert.ok(exportedFuncs.some((e) => e.name === "velvet_tick") && exportedFuncs.some((e) => e.name === "velvet_snapshot"));
+    for (const exp of exportedFuncs) {
+      const local = exp.index - mod.importedFuncs.length;
+      const typeIdx = local < 0 ? mod.importedFuncs[exp.index].type : mod.funcTypes[local];
+      assert.ok(!sig(typeIdx).includes(0x7e), `export ${exp.name} has an i64 in its signature`);
+    }
+    // Besides functions the only export is linear memory: no i64 (or any) globals cross the boundary.
+    assert.deepEqual(mod.exports.filter((e) => e.kind !== 0).map((e) => e.name + ":" + e.kind), ["memory:2"]);
+    // Same boundary through the engine's own reflection.
+    const m = new WebAssembly.Module(bytes);
+    for (const d of WebAssembly.Module.imports(m)) assert.equal(d.kind, "function");
+    for (const d of WebAssembly.Module.exports(m)) assert.ok(d.kind === "function" || d.kind === "memory");
+  });
+}
+
+test("velvet_core.wasm is strict WebAssembly MVP (webOS 5 / Chromium 68 baseline), SIMD build is not", () => {
+  const mvpBytes = new Uint8Array(fs.readFileSync(path.join(webosDir, "wasm", "velvet_core.wasm")));
+  const mvp = parseWasm(mvpBytes);
+  assert.ok(mvp.code, "code section present");
+  assert.ok(!mvp.sectionIds.includes(12), "no DataCount section (bulk-memory)");
+  assert.ok(!mvp.sectionIds.includes(13), "no Tag section (exception handling)");
+  for (const t of mvp.types) {
+    assert.ok(t.results.length <= 1, "no multi-value results");
+    for (const vt of t.params.concat(t.results)) assert.ok(VALTYPE[vt], "only i32/i64/f32/f64 value types");
+  }
+  assert.equal(firstNonMvpOpcode(mvpBytes, mvp), null, "velvet_core.wasm must not use post-MVP instructions");
+
+  // The scanner is not vacuous: the SIMD build trips it.
+  const simdBytes = new Uint8Array(fs.readFileSync(path.join(webosDir, "wasm", "velvet_core_simd.wasm")));
+  assert.notEqual(firstNonMvpOpcode(simdBytes, parseWasm(simdBytes)), null);
+});
+
+// ---------------- Shell JS stays ES5 / Chromium 68 safe ----------------
+// A small tokenizer (comments, strings, regex literals) followed by a deny-list of ES2015+
+// syntax. It checks syntax only; runtime APIs are feature-detected in the shell.
+function es5Violations(source) {
+  const out = [];
+  const banned = new Set(["let", "const", "class", "extends", "super", "async", "await", "yield", "import", "export", "of"]);
+  const regexAfterWord = new Set(["return", "typeof", "instanceof", "in", "of", "new", "delete", "void", "throw", "case", "do", "else"]);
+  let i = 0;
+  let line = 1;
+  let prev = ""; // last significant token
+  const n = source.length;
+  const flag = (what) => out.push(what + " (line " + line + ")");
+  while (i < n) {
+    const c = source[i];
+    if (c === "\n") { line++; i++; continue; }
+    if (c === " " || c === "\t" || c === "\r") { i++; continue; }
+    if (c === "/" && source[i + 1] === "/") {
+      while (i < n && source[i] !== "\n") i++;
+      continue;
+    }
+    if (c === "/" && source[i + 1] === "*") {
+      const end = source.indexOf("*/", i + 2);
+      const stop = end < 0 ? n : end + 2;
+      for (; i < stop; i++) if (source[i] === "\n") line++;
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      i++;
+      while (i < n && source[i] !== c) {
+        if (source[i] === "\\") i++;
+        if (source[i] === "\n") line++;
+        i++;
+      }
+      i++;
+      prev = "str";
+      continue;
+    }
+    if (c === "`") {
+      flag("template literal");
+      i++;
+      while (i < n && source[i] !== "`") {
+        if (source[i] === "\\") i++;
+        if (source[i] === "\n") line++;
+        i++;
+      }
+      i++;
+      prev = "str";
+      continue;
+    }
+    if (c === "/") {
+      const valueBefore = prev === "str" || prev === "num" || prev === ")" || prev === "]" || prev === "}" ||
+        (/^[A-Za-z_$]/.test(prev) && !regexAfterWord.has(prev));
+      if (!valueBefore) {
+        i++;
+        let inClass = false;
+        while (i < n && (inClass || source[i] !== "/")) {
+          if (source[i] === "\\") i++;
+          else if (source[i] === "[") inClass = true;
+          else if (source[i] === "]") inClass = false;
+          i++;
+        }
+        i++;
+        const flagsStart = i;
+        while (i < n && /[a-z]/.test(source[i])) i++;
+        if (/[suy]/.test(source.slice(flagsStart, i))) flag("ES2015+ regex flag");
+        prev = "str";
+        continue;
+      }
+    }
+    if (/[A-Za-z_$]/.test(c)) {
+      let j = i + 1;
+      while (j < n && /[A-Za-z0-9_$]/.test(source[j])) j++;
+      const word = source.slice(i, j);
+      let k = j;
+      while (k < n && /\s/.test(source[k])) k++;
+      const isProperty = prev === "." || (source[k] === ":" && prev !== "?" && prev !== "case");
+      if (banned.has(word) && !isProperty) flag("`" + word + "`");
+      if (word === "catch" && prev !== "." && source[k] === "{") flag("optional catch binding");
+      prev = word;
+      i = j;
+      continue;
+    }
+    if (/[0-9]/.test(c)) {
+      let j = i + 1;
+      while (j < n && /[0-9A-Za-z_.]/.test(source[j])) j++;
+      const num = source.slice(i, j);
+      if (/^0[bBoO]/.test(num) || /_/.test(num) || /n$/.test(num)) flag("ES2015+ numeric literal " + num);
+      prev = "num";
+      i = j;
+      continue;
+    }
+    const three = source.slice(i, i + 3);
+    const two = source.slice(i, i + 2);
+    if (three === "...") { flag("spread / rest `...`"); prev = "..."; i += 3; continue; }
+    if (two === "=>") { flag("arrow function"); prev = "=>"; i += 2; continue; }
+    if (two === "??") { flag("nullish coalescing `??`"); prev = "??"; i += 2; continue; }
+    if (two === "?." && !/[0-9]/.test(source[i + 2] || "")) { flag("optional chaining `?.`"); prev = "?."; i += 2; continue; }
+    if (two === "**") { flag("exponent operator `**`"); prev = "**"; i += 2; continue; }
+    prev = c;
+    i++;
+  }
+  return out;
+}
+
+test("ES5 lint catches the syntax Chromium 68 era shells must avoid", () => {
+  assert.deepEqual(es5Violations('var a = b ? c : d; var re = /[/"]=>/g; x.catch(function () {}); var o = { of: 1, class: 2 }; // let => `'), []);
+  for (const [code, what] of [
+    ["let a = 1;", "`let`"],
+    ["const a = 1;", "`const`"],
+    ["var f = (a) => a;", "arrow function"],
+    ["var s = `t`;", "template literal"],
+    ["var v = a?.b;", "optional chaining `?.`"],
+    ["var v = a ?? b;", "nullish coalescing `??`"],
+    ["f(...args);", "spread / rest `...`"],
+    ["async function f() { await g(); }", "`async`"],
+    ["for (var x of xs) {}", "`of`"],
+    ["class A {}", "`class`"],
+    ["try { f(); } catch { g(); }", "optional catch binding"],
+  ]) {
+    assert.ok(es5Violations(code).some((v) => v.indexOf(what) === 0), `${code} should be flagged as ${what}`);
+  }
+});
+
+for (const file of ["app.js", "brain.js", "core-host.js", "abi_layout.js"]) {
+  test(`js/${file} is ES5 / Chromium 68 safe (no let/const/arrows/?./??/spread/async)`, () => {
+    const source = fs.readFileSync(path.join(webosDir, "js", file), "utf8");
+    assert.deepEqual(es5Violations(source), []);
+  });
+}
+
+test("styles.css avoids flexbox `gap` (unsupported before Chromium 84)", () => {
+  const css = fs.readFileSync(path.join(webosDir, "styles.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
+  const rule = /([^{}]+)\{([^{}]*)\}/g;
+  let m;
+  while ((m = rule.exec(css)) !== null) {
+    if (/(^|[;\s])(row-|column-)?gap\s*:/.test(m[2]) && !/display\s*:\s*(inline-)?grid/.test(m[2])) {
+      assert.fail("`gap` outside a grid container in rule: " + m[1].trim());
+    }
+  }
+});

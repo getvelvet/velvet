@@ -13,10 +13,10 @@
 
   <!-- 1920x1080 fixed living-room stage -->
   <div id="stage" class="stage">
-    <!-- Backdrop crossfade (compositor-only opacity, zero filter / backdrop-filter) -->
+    <!-- Backdrop crossfade: two alternating layers (compositor-only opacity, zero filter / backdrop-filter) -->
     <div id="backdrop-layer" class="backdrop-layer">
-      <img id="backdrop-prev" class="backdrop-img" alt="">
-      <img id="backdrop-curr" class="backdrop-img" alt="">
+      <img id="backdrop-a" class="backdrop-img" alt="">
+      <img id="backdrop-b" class="backdrop-img" alt="">
       <div class="backdrop-scrim"></div>
       <div id="ambient-floor" class="ambient-floor"></div>
     </div>

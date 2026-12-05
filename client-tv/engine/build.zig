@@ -191,7 +191,7 @@ pub fn build(b: *std.Build) void {
     core_tests.root_module.addAnonymousImport("contract_streams", .{ .root_source_file = b.path("../../testdata/contract/streams.json") });
     core_tests.root_module.addAnonymousImport("contract_pairing", .{ .root_source_file = b.path("../../testdata/contract/pairing.json") });
     const run_core_tests = b.addRunArtifact(core_tests);
-    const test_step = b.step("test", "Run Velvet core, LZ4, and text/UI unit tests");
+    const test_step = b.step("test", "Run Velvet core, LZ4, text/UI, and web ABI unit tests");
     test_step.dependOn(&run_core_tests.step);
 
     const pointer_tests = b.addTest(.{
@@ -217,6 +217,15 @@ pub fn build(b: *std.Build) void {
     text_tests.linkLibC();
     const run_text_tests = b.addRunArtifact(text_tests);
     test_step.dependOn(&run_text_tests.step);
+
+    // webOS/Tizen Wasm ABI layer (dirty-region snapshots, hero/grid split) on the host.
+    const web_tests = b.addTest(.{
+        .root_source_file = b.path("src/web_tests.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const run_web_tests = b.addRunArtifact(web_tests);
+    test_step.dependOn(&run_web_tests.step);
 
     // -------------------------------------------------------------------------
     // 2. `zig build` — Linux headless EGL + GLES 3.2 simulator (`velvet-sim`)
@@ -290,6 +299,20 @@ pub fn build(b: *std.Build) void {
     // -------------------------------------------------------------------------
     const wasm_step = b.step("wasm", "Build Wasm32 TV core (MVP + SIMD) and abi_layout.js");
     addWasmCore(b, wasm_step);
+
+    // -------------------------------------------------------------------------
+    // 6. `zig build webos-bench -Doptimize=ReleaseFast` — host microbench of the webOS core's
+    //    D-pad hot path (dpad + tick + dirty-region snapshot + command drain). No libc/EGL/NDK.
+    // -------------------------------------------------------------------------
+    const webos_bench = b.addExecutable(.{
+        .name = "velvet-webos-bench",
+        .root_source_file = b.path("src/webos_bench.zig"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const run_webos_bench = b.addRunArtifact(webos_bench);
+    const webos_bench_step = b.step("webos-bench", "Run the webOS Wasm core snapshot/tick microbench");
+    webos_bench_step.dependOn(&run_webos_bench.step);
 }
 
 fn addWasmCore(b: *std.Build, step: *std.Build.Step) void {

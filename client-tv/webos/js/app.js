@@ -2,6 +2,11 @@
 // `state.zig` (compiled to velvet_core{_simd}.wasm) is the single source of truth for
 // focus, navigation, springs, WallClock Ends-at, Source Picker, OSD, Rail, and commands.
 // Zero innerHTML on Brain/metadata strings; modality-latched Magic Remote + D-pad hybrid.
+//
+// 60 fps contract for the D-pad hot path: a key frame never reads layout (the focus lamp is
+// placed from ABI.LAYOUT math), never rebuilds the wall (cards are reconciled per index),
+// writes each DOM sink only when its value changed, and keeps focused artwork (backdrop,
+// clearlogo) debounced and decoded off-screen ahead of the bounded poster prefetch queue.
 (function (root) {
   "use strict";
 
@@ -12,7 +17,66 @@
   var StarfishPlayer = root.VelvetStarfishPlayer;
   var NavSounds = root.VelvetNavSounds;
 
-  function $(id) { return document.getElementById(id); }
+  // Every id below is a static node from index.html, so lookups are memoized for the frame loop.
+  var elCache = {};
+  function $(id) {
+    var el = elCache[id];
+    if (!el) {
+      el = document.getElementById(id);
+      if (el) elCache[id] = el;
+    }
+    return el;
+  }
+
+  // Tunables for the scroll pipeline (swept with tests/scroll-burst.mjs; see README).
+  var TUNE = {
+    backdropDebounceMs: 160,
+    backdropFadeMs: 280,
+    artPrefetchConcurrency: 2,
+    posterRowsAhead: 2,
+    posterRowsBehind: 1,
+    searchDebounceMs: 280,
+    settleEpsilonPx: 0.15
+  };
+
+  // `.wall-track` content width (1920 - 2 * 88 px gutters); column pitch derives from it.
+  var WALL_TRACK_W = 1744;
+  var LAMP_PAD = 4;
+
+  // Write-through memos: a sink owned by one of these helpers is only ever written through
+  // it, so an unchanged value costs a property compare instead of a style/DOM write.
+  var textMemo = {};
+  var hiddenMemo = {};
+  var transformMemo = {};
+  var opacityMemo = {};
+
+  function setText(id, text) {
+    if (textMemo[id] !== text) {
+      textMemo[id] = text;
+      $(id).textContent = text;
+    }
+  }
+
+  function setHidden(id, hidden) {
+    if (hiddenMemo[id] !== hidden) {
+      hiddenMemo[id] = hidden;
+      $(id).hidden = hidden;
+    }
+  }
+
+  function setTransform(id, value) {
+    if (transformMemo[id] !== value) {
+      transformMemo[id] = value;
+      $(id).style.transform = value;
+    }
+  }
+
+  function setOpacity(id, value) {
+    if (opacityMemo[id] !== value) {
+      opacityMemo[id] = value;
+      $(id).style.opacity = value;
+    }
+  }
 
   function fmtTime(secs) {
     var s = Math.max(0, Math.floor(isFinite(secs) ? secs : 0));
@@ -46,8 +110,6 @@
     lastFrameMs: 0,
     lowRateTimer: 0,
     snapshots: {},
-    backdropCurrUrl: "",
-    backdropPrevUrl: "",
     okHoldTimer: 0,
     okHoldFired: false,
     cursorVisible: false,
@@ -59,12 +121,27 @@
     toastTimer: 0,
     activeSeriesTmdb: 0,
     _drawerKey: "",
+    _drawerActiveKey: "",
     _browseTabKey: "",
     _browseStripKey: "",
-    _browseGridKey: "",
     _hintsKey: "",
-    _prevFocusedIdx: -1,
-    _lampCache: { gridKey: "", idx: -1, w: 0, h: 0, l: 0, t: 0 }
+    _searchResKey: "",
+    // Retained wall: index -> card element / content signature / poster activation record.
+    gridCards: [],
+    gridSigs: [],
+    gridArt: [],
+    gridLandscape: false,
+    focusCard: null,
+    focusIdx: -1,
+    focusScale: -1,
+    focusScaleStr: "",
+    lampPos: "",
+    lampSize: "",
+    scrollY: NaN,
+    settingsRowEls: [],
+    searchSeq: 0,
+    searchTimer: 0,
+    searchAbort: null
   };
 
   function showToast(msg) {
@@ -87,7 +164,7 @@
     state.lastFrameMs = nowMs;
 
     var status = state.core.tick(dt);
-    drainAndExecuteCommands();
+    if (status & 2) drainAndExecuteCommands();
 
     var navSound = state.core.pollNavSound();
     if (navSound > 0 && NavSounds) NavSounds.play(navSound);
@@ -97,7 +174,7 @@
       var patch = state.core.readSnapshot(dirty);
       if (patch) applySnapshots(patch);
     }
-    applyFrameBlock();
+    applyFrameBlock((status & 1) === 0);
 
     if (status & 1) {
       requestFrame();
@@ -128,9 +205,10 @@
     switch (cmd.cmd) {
       case "load_feed":
         if (!brain.connected) return;
+        // `page` is 1-based; only an explicit `append` extends the wall (page 1 replaces it).
         brain.getFeedRaw(cmd.feed, cmd.page || 0)
           .then(function (raw) {
-            core.feed(FK.feed, raw, (cmd.page || 0) > 0 ? 1 : 0);
+            core.feed(FK.feed, raw, cmd.append ? 1 : 0);
             requestFrame();
           })
           .catch(function () {
@@ -175,9 +253,7 @@
         if (!brain.connected) return;
         var q = String(cmd.query || "").trim();
         if (!q) return;
-        brain.searchRaw(q)
-          .then(function (raw) { core.feed(FK.home, raw, 0); requestFrame(); })
-          .catch(function () {});
+        runSearch(q);
         break;
 
       case "load_connections":
@@ -332,6 +408,35 @@
     }
   }
 
+  // ---------------- Search (latest query wins) ----------------
+  // A newer query aborts the in-flight request where AbortController exists; the sequence
+  // guard drops any stale response that still arrives (or on runtimes without abort).
+  function cancelSearch() {
+    state.searchSeq += 1;
+    var ctl = state.searchAbort;
+    state.searchAbort = null;
+    if (ctl) {
+      try { ctl.abort(); } catch (_) {}
+    }
+  }
+
+  function runSearch(q) {
+    cancelSearch();
+    var seq = state.searchSeq;
+    var ctl = typeof AbortController === "function" ? new AbortController() : null;
+    state.searchAbort = ctl;
+    state.brain.searchRaw(q, ctl ? ctl.signal : undefined)
+      .then(function (raw) {
+        if (seq !== state.searchSeq) return;
+        state.searchAbort = null;
+        state.core.feed(ABI.FeedKind.home, raw, 0);
+        requestFrame();
+      })
+      .catch(function () {
+        if (seq === state.searchSeq) state.searchAbort = null;
+      });
+  }
+
   function launchStreamCandidate(opts) {
     var brain = state.brain;
     var cand = opts.candidate || null;
@@ -386,6 +491,8 @@
     }
     if (patch.chrome !== undefined) renderChrome(patch.chrome);
     if (patch.browse !== undefined) renderBrowse(patch.browse);
+    if (patch.grid !== undefined) renderGrid(patch.grid);
+    if (patch.hero !== undefined) renderHero(patch.hero);
     if (patch.detail !== undefined) renderDetail(patch.detail);
     if (patch.series !== undefined) renderSeries(patch.series);
     if (patch.picker !== undefined) renderPicker(patch.picker);
@@ -397,48 +504,317 @@
     renderHints();
   }
 
-  function swapBackdrop(url) {
-    var next = url ? state.brain.resolveArtUrl(url, "backdrop") : "";
-    if (next === state.backdropCurrUrl) return;
-    var prevEl = $("backdrop-prev");
-    var currEl = $("backdrop-curr");
-    state.backdropPrevUrl = state.backdropCurrUrl;
-    state.backdropCurrUrl = next;
-    if (state.backdropPrevUrl) {
-      prevEl.src = state.backdropPrevUrl;
-      prevEl.style.opacity = "1";
-    } else {
-      prevEl.style.opacity = "0";
+  // ---------------- Artwork pipeline (focused art first, posters windowed) ----------------
+  var art = {
+    bdSlots: null,
+    bdLive: -1,
+    bdShown: "",
+    bdWant: null,
+    bdGen: 0,
+    bdTimer: 0,
+    bdSettleTimer: 0,
+    bdFadeUntil: 0,
+    logoSlot: null,
+    logoLoaded: "",
+    logoWant: null,
+    logoGen: 0,
+    logoTimer: 0,
+    seen: {},
+    seenCount: 0,
+    queue: [],
+    inflight: 0,
+    holds: 0,
+    holdUntil: 0,
+    holdTimer: 0,
+    row: -1,
+    reducedMotion: false
+  };
+
+  function artSlots() {
+    if (!art.bdSlots) {
+      art.bdSlots = [
+        { el: $("backdrop-a"), token: 0, done: null },
+        { el: $("backdrop-b"), token: 0, done: null }
+      ];
+      art.logoSlot = { el: $("hero-clearlogo"), token: 0, done: null };
     }
-    if (!next) {
-      currEl.removeAttribute("src");
-      currEl.style.opacity = "0";
+    return art.bdSlots;
+  }
+
+  function markSeen(url) {
+    if (art.seen[url]) return;
+    if (art.seenCount >= 256) {
+      art.seen = {};
+      art.seenCount = 0;
+    }
+    art.seen[url] = true;
+    art.seenCount += 1;
+  }
+
+  // Load `url` into the (currently invisible) `slot.el` and call `done(ok)` once it can be
+  // shown without a decode hitch. A newer call on the same slot supersedes the pending one,
+  // whose `done(false)` fires first so callers always see exactly one completion.
+  function decodeArt(slot, url, done) {
+    var img = slot.el;
+    var token = ++slot.token;
+    var stale = slot.done;
+    slot.done = done;
+    if (stale) stale(false);
+
+    function finish(ok) {
+      if (slot.token !== token || !slot.done) return;
+      var cb = slot.done;
+      slot.done = null;
+      img.onload = img.onerror = null;
+      cb(ok);
+    }
+
+    try { img.decoding = "async"; } catch (_) {}
+    img.onload = img.onerror = null;
+    if (typeof img.decode === "function") {
+      img.src = url;
+      var pending = null;
+      try { pending = img.decode(); } catch (_) { pending = null; }
+      if (pending && typeof pending.then === "function") {
+        pending.then(function () { finish(true); }, function () {
+          // Rejects for a superseded src (ignored by token) or a broken image.
+          finish(img.complete && img.naturalWidth > 0);
+        });
+        return;
+      }
+    }
+    img.onload = function () { finish(true); };
+    img.onerror = function () { finish(false); };
+    img.src = url;
+  }
+
+  // While focused artwork is decoding, speculative poster loads wait their turn. The
+  // deadline keeps a hung request from starving the queue forever.
+  function holdPrefetch() {
+    art.holds += 1;
+    art.holdUntil = Date.now() + 1500;
+  }
+
+  function releasePrefetch() {
+    if (art.holds > 0) art.holds -= 1;
+    pumpArtQueue();
+  }
+
+  function backdropFadeMs() {
+    return art.reducedMotion ? 0 : TUNE.backdropFadeMs;
+  }
+
+  function settleBackdropLayers() {
+    if (art.bdSettleTimer) {
+      clearTimeout(art.bdSettleTimer);
+      art.bdSettleTimer = 0;
+    }
+    var slots = artSlots();
+    for (var i = 0; i < slots.length; i++) {
+      if (i !== art.bdLive) slots[i].el.classList.remove("leaving");
+    }
+  }
+
+  // Debounced: a D-pad burst only pays for the backdrop the viewer lands on.
+  function requestBackdrop(path) {
+    var url = path ? state.brain.resolveArtUrl(path, "backdrop") : "";
+    if (url === art.bdWant) return;
+    art.bdWant = url;
+    art.bdGen += 1;
+    if (art.bdTimer) {
+      clearTimeout(art.bdTimer);
+      art.bdTimer = 0;
+    }
+    if (url === art.bdShown) return;
+    var gen = art.bdGen;
+    // Nothing on screen yet: paint the first backdrop as soon as it decodes. Otherwise wait
+    // out the debounce and any crossfade still using the idle layer.
+    var delay = art.bdShown ? Math.max(TUNE.backdropDebounceMs, art.bdFadeUntil - Date.now()) : 0;
+    art.bdTimer = setTimeout(function () {
+      art.bdTimer = 0;
+      commitBackdrop(url, gen);
+    }, delay);
+  }
+
+  function commitBackdrop(url, gen) {
+    if (gen !== art.bdGen) return;
+    var slots = artSlots();
+    settleBackdropLayers();
+    if (!url) {
+      if (art.bdLive >= 0) slots[art.bdLive].el.classList.remove("live");
+      art.bdLive = -1;
+      art.bdShown = "";
       return;
     }
-    var loader = new Image();
-    loader.onload = function () {
-      if (state.backdropCurrUrl !== next) return;
-      currEl.src = next;
-      currEl.style.opacity = "1";
-    };
-    loader.src = next;
+    var idx = art.bdLive === 0 ? 1 : 0;
+    var slot = slots[idx];
+    holdPrefetch();
+    decodeArt(slot, url, function (ok) {
+      releasePrefetch();
+      // Stale generation, or the art failed: keep what is on screen rather than flash empty.
+      if (gen !== art.bdGen || !ok) return;
+      var prev = art.bdLive;
+      if (prev >= 0) {
+        var out = slots[prev].el;
+        out.classList.remove("live");
+        out.classList.add("leaving");
+      }
+      slot.el.classList.add("live");
+      art.bdLive = idx;
+      art.bdShown = url;
+      markSeen(url);
+      var fade = backdropFadeMs();
+      art.bdFadeUntil = Date.now() + fade;
+      art.bdSettleTimer = setTimeout(settleBackdropLayers, fade + 40);
+    });
+  }
+
+  // The hero shows the title text until the focused title's own clearlogo has decoded, so a
+  // burst never flashes the previous title's logo.
+  function requestHeroLogo(path) {
+    var url = path ? state.brain.resolveArtUrl(path, "clearlogo") : "";
+    if (url === art.logoWant) return;
+    artSlots();
+    art.logoWant = url;
+    art.logoGen += 1;
+    if (art.logoTimer) {
+      clearTimeout(art.logoTimer);
+      art.logoTimer = 0;
+    }
+    if (url && url === art.logoLoaded) {
+      setHidden("hero-logo-wrap", false);
+      setHidden("hero-title", true);
+      return;
+    }
+    setHidden("hero-logo-wrap", true);
+    setHidden("hero-title", false);
+    if (!url) return;
+    var gen = art.logoGen;
+    art.logoTimer = setTimeout(function () {
+      art.logoTimer = 0;
+      if (gen !== art.logoGen) return;
+      art.logoLoaded = "";
+      holdPrefetch();
+      decodeArt(art.logoSlot, url, function (ok) {
+        releasePrefetch();
+        if (gen !== art.logoGen || !ok) return;
+        art.logoLoaded = url;
+        markSeen(url);
+        setHidden("hero-logo-wrap", false);
+        setHidden("hero-title", true);
+      });
+    }, art.seen[url] ? 0 : TUNE.backdropDebounceMs);
+  }
+
+  function startPoster(rec, counted) {
+    var img = rec.img;
+    rec.state = 2;
+    if (counted) {
+      // A prefetch slot is released on load, on error, or by the watchdog, whichever is
+      // first, so one hung request can never stall the queue.
+      var open = true;
+      var release = function () {
+        if (!open) return;
+        open = false;
+        clearTimeout(watchdog);
+        img.onload = img.onerror = null;
+        art.inflight -= 1;
+        pumpArtQueue();
+      };
+      var watchdog = setTimeout(release, 8000);
+      art.inflight += 1;
+      img.onload = img.onerror = release;
+    }
+    img.src = rec.url;
+  }
+
+  function pumpArtQueue() {
+    if (art.holds > 0) {
+      var wait = art.holdUntil - Date.now();
+      if (wait > 0) {
+        if (!art.holdTimer) {
+          art.holdTimer = setTimeout(function () {
+            art.holdTimer = 0;
+            pumpArtQueue();
+          }, wait);
+        }
+        return;
+      }
+      art.holds = 0;
+    }
+    while (art.inflight < TUNE.artPrefetchConcurrency && art.queue.length) {
+      var rec = art.queue.shift();
+      if (rec.state === 1) startPoster(rec, true);
+    }
+  }
+
+  // Posters only start loading inside a window around the focused row: on-screen rows at
+  // once, the rows about to scroll in through the bounded queue (nearest first). A wall of
+  // 120 cards therefore never queues ~120 requests ahead of the focused backdrop.
+  function updateArtWindow(focusIdx, force) {
+    var recs = state.gridArt;
+    var n = recs.length;
+    var cols = state.gridLandscape ? 3 : 6;
+    var row = Math.floor(Math.max(0, focusIdx) / cols);
+    if (!force && row === art.row) return;
+    var down = row >= art.row;
+    art.row = row;
+    var i;
+    var rec;
+    for (i = 0; i < art.queue.length; i++) {
+      if (art.queue[i].state === 1) art.queue[i].state = 0;
+    }
+    art.queue.length = 0;
+    if (!n) return;
+
+    var from = Math.max(0, (row - 1) * cols);
+    var to = Math.min(n, (row + 2) * cols);
+    for (i = from; i < to; i++) {
+      rec = recs[i];
+      if (rec && rec.img && rec.state !== 2) startPoster(rec, false);
+    }
+    var below = Math.min(n, to + (down ? TUNE.posterRowsAhead : TUNE.posterRowsBehind) * cols);
+    var above = Math.max(0, from - (down ? TUNE.posterRowsBehind : TUNE.posterRowsAhead) * cols);
+    var lead = [];
+    var trail = [];
+    for (i = to; i < below; i++) {
+      rec = recs[i];
+      if (rec && rec.img && rec.state === 0) lead.push(rec);
+    }
+    for (i = from - 1; i >= above; i--) {
+      rec = recs[i];
+      if (rec && rec.img && rec.state === 0) trail.push(rec);
+    }
+    var ordered = down ? lead.concat(trail) : trail.concat(lead);
+    for (i = 0; i < ordered.length; i++) {
+      ordered[i].state = 1;
+      art.queue.push(ordered[i]);
+    }
+    pumpArtQueue();
   }
 
   function renderChrome(c) {
     if (!c) return;
-    $("section-label").textContent = c.section_label || "Movies";
-    $("clock-label").textContent = c.clock || "";
-    $("osd-clock").textContent = c.clock || "";
-    swapBackdrop(c.backdrop);
+    setText("section-label", c.section_label || "Movies");
+    setText("clock-label", c.clock || "");
+    setText("osd-clock", c.clock || "");
+    requestBackdrop(c.backdrop);
+
+    var items = c.drawer_items || [];
+    var structKey = "";
+    var activeKey = "";
+    var i;
+    for (i = 0; i < items.length; i++) {
+      structKey += items[i].id + ":" + items[i].label + "|";
+      if (items[i].active) activeKey += i + ",";
+    }
+    if (structKey === state._drawerKey && activeKey === state._drawerActiveKey) return;
 
     var nav = $("drawer-nav");
-    var items = c.drawer_items || [];
     var FZ = ABI.FocusZone;
-    var drawerKey = items.map(function (d) { return d.id + ":" + d.label; }).join("|");
-    if (drawerKey !== state._drawerKey) {
-      state._drawerKey = drawerKey;
+    if (structKey !== state._drawerKey) {
       clearEl(nav);
-      for (var i = 0; i < items.length; i++) {
+      for (i = 0; i < items.length; i++) {
         var d = items[i];
         var minor = d.id === ABI.Section.search || d.id === ABI.Section.settings;
         var el = makeEl("div", "drawer-item" + (minor ? " minor" : "") + (d.active ? " active" : ""), d.label);
@@ -448,84 +824,93 @@
       }
     } else {
       var navKids = nav.children;
-      for (var j = 0; j < items.length && j < navKids.length; j++) {
-        navKids[j].classList.toggle("active", !!items[j].active);
+      for (i = 0; i < items.length && i < navKids.length; i++) {
+        navKids[i].classList.toggle("active", !!items[i].active);
+      }
+    }
+    state._drawerKey = structKey;
+    state._drawerActiveKey = activeKey;
+  }
+
+  // Hero meta is five retained value slots (each with its own "·" separator) instead of a
+  // rebuilt span list, so a focus move changes text nodes and nothing else.
+  var heroMetaSlots = null;
+
+  function fillHeroMeta(parts, endsAt) {
+    var i;
+    if (!heroMetaSlots) {
+      heroMetaSlots = [];
+      var metaEl = $("hero-meta");
+      clearEl(metaEl);
+      for (i = 0; i < 5; i++) {
+        var sep = makeEl("span", "hero-meta-sep", "·");
+        var val = makeEl("span", "");
+        sep.hidden = true;
+        val.hidden = true;
+        metaEl.appendChild(sep);
+        metaEl.appendChild(val);
+        heroMetaSlots.push({ sep: sep, val: val, text: "", shown: false, sepShown: false, ends: false });
+      }
+    }
+    var n = parts.length;
+    for (i = 0; i < heroMetaSlots.length; i++) {
+      var slot = heroMetaSlots[i];
+      var isEnds = !!endsAt && i === n;
+      var show = i < n || isEnds;
+      var text = i < n ? parts[i] : (isEnds ? "Ends at " + endsAt : "");
+      var sepShow = show && i > 0;
+      if (slot.ends !== isEnds) {
+        slot.ends = isEnds;
+        slot.val.className = isEnds ? "hero-ends-at" : "";
+      }
+      if (slot.text !== text) {
+        slot.text = text;
+        slot.val.textContent = text;
+      }
+      if (slot.shown !== show) {
+        slot.shown = show;
+        slot.val.hidden = !show;
+      }
+      if (slot.sepShown !== sepShow) {
+        slot.sepShown = sepShow;
+        slot.sep.hidden = !sepShow;
       }
     }
   }
 
-  function browseItemsSignature(b) {
-    var items = b.items || [];
-    var parts = [
-      b.landscape ? "L" : "P",
-      b.loading ? "1" : "0",
-      b.initial_loaded ? "1" : "0",
-      b.failed ? "1" : "0",
-      String(b.tab),
-      String(items.length)
-    ];
-    for (var i = 0; i < items.length; i++) {
-      var it = items[i];
-      if (!it) { parts.push("-"); continue; }
-      var p = it.progress;
-      var pSig = p ? ((p.season || 0) + ":" + (p.episode || 0) + ":" + Math.round(p.percent || 0) + ":" + Math.round((p.dur || 0) - (p.pos || 0))) : "";
-      parts.push((it.id || it.title || "") + "~" + (it.poster || "") + "~" + (it.landscape || it.backdrop || "") + "~" + (it.poster_has_title ? "1" : "0") + "~" + pSig);
+  // Region.hero: the focused title. This (plus chrome's backdrop key) is all a wall focus
+  // move delivers, so it must stay a handful of text writes.
+  function renderHero(h) {
+    if (!h) return;
+    var hero = h.item;
+    if (!hero) {
+      requestHeroLogo(null);
+      setText("hero-title", "");
+      setText("hero-overview", "");
+      fillHeroMeta([], null);
+      return;
     }
-    return parts.join("|");
+    setText("hero-title", hero.title || "");
+    requestHeroLogo(hero.clearlogo);
+    var metaParts = [];
+    if (hero.year) metaParts.push(String(hero.year));
+    if (hero.certification) metaParts.push(hero.certification);
+    if (hero.runtime_mins) {
+      var hrs = Math.floor(hero.runtime_mins / 60);
+      var mins = hero.runtime_mins % 60;
+      metaParts.push(hrs > 0 ? (hrs + "h " + mins + "m") : (mins + "m"));
+    }
+    if (hero.rating && hero.rating > 0.1) metaParts.push(hero.rating.toFixed(1));
+    fillHeroMeta(metaParts, h.ends_at);
+    setText("hero-overview", hero.overview || "");
   }
 
+  // Region.browse: tab bar, category strip and feed status. Never touches the cards.
   function renderBrowse(b) {
     if (!b) return;
     var FZ = ABI.FocusZone;
 
-    // Hero
-    var hero = b.hero;
-    var logoWrap = $("hero-logo-wrap");
-    var logoImg = $("hero-clearlogo");
-    var titleEl = $("hero-title");
-    var metaEl = $("hero-meta");
-    var ovEl = $("hero-overview");
-    clearEl(metaEl);
-
-    if (hero) {
-      if (hero.clearlogo) {
-        var lu = state.brain.resolveArtUrl(hero.clearlogo, "clearlogo");
-        if (lu) {
-          if (logoImg.src !== lu) logoImg.src = lu;
-          logoWrap.hidden = false;
-          titleEl.hidden = true;
-        }
-      } else {
-        logoWrap.hidden = true;
-        titleEl.hidden = false;
-        titleEl.textContent = hero.title || "";
-      }
-      var metaParts = [];
-      if (hero.year) metaParts.push(String(hero.year));
-      if (hero.certification) metaParts.push(hero.certification);
-      if (hero.runtime_mins) {
-        var h = Math.floor(hero.runtime_mins / 60);
-        var m = hero.runtime_mins % 60;
-        metaParts.push(h > 0 ? (h + "h " + m + "m") : (m + "m"));
-      }
-      if (hero.rating && hero.rating > 0.1) metaParts.push(hero.rating.toFixed(1));
-      for (var mp = 0; mp < metaParts.length; mp++) {
-        if (mp > 0) metaEl.appendChild(makeEl("span", "hero-meta-sep", "·"));
-        metaEl.appendChild(makeEl("span", "", metaParts[mp]));
-      }
-      if (b.ends_at) {
-        if (metaParts.length > 0) metaEl.appendChild(makeEl("span", "hero-meta-sep", "·"));
-        metaEl.appendChild(makeEl("span", "hero-ends-at", "Ends at " + b.ends_at));
-      }
-      ovEl.textContent = hero.overview || "";
-    } else {
-      logoWrap.hidden = true;
-      titleEl.hidden = false;
-      titleEl.textContent = "";
-      ovEl.textContent = "";
-    }
-
-    // 6-Tab Bar (retained across focus moves; only rebuilt when tab list changes)
+    // 6-Tab Bar (only rebuilt when the tab list changes)
     var tabBar = $("tab-bar");
     var tabs = b.tabs || [];
     var tabKey = tabs.map(function (t) { return t.id + ":" + t.label; }).join("|");
@@ -546,7 +931,7 @@
       }
     }
 
-    // Category Strip (retained across focus moves; only rebuilt when strip labels change)
+    // Category Strip (only rebuilt when strip labels change)
     var stripEl = $("category-strip");
     var vpEl = $("wall-viewport");
     var strip = b.strip || [];
@@ -574,73 +959,117 @@
       }
     }
 
-    // Wall Grid (retained across hero/focus changes so D-pad scrolling never tears down cards)
-    var gridKey = browseItemsSignature(b);
-    if (gridKey === state._browseGridKey) return;
-    state._browseGridKey = gridKey;
-    state._prevFocusedIdx = -1;
-    state._lampCache.idx = -1;
+    updateWallEmpty();
+  }
 
-    var grid = $("wall-grid");
-    var empty = $("wall-empty");
-    clearEl(grid);
-    var items = b.items || [];
-    if (!items.length) {
-      empty.hidden = false;
-      if (b.loading || !b.initial_loaded) {
-        $("empty-title").textContent = "Loading…";
-        $("empty-body").textContent = "Fetching titles from your Velvet Brain.";
-      } else if (b.failed) {
-        $("empty-title").textContent = "Nothing came back";
-        $("empty-body").textContent = "Press OK to try again or check your Brain connection in Settings.";
-      } else {
-        $("empty-title").textContent = b.tab === ABI.FilterTab.continue_watching ? "Nothing in progress" : "Nothing here yet";
-        $("empty-body").textContent = b.tab === ABI.FilterTab.continue_watching
-          ? "Start a film or episode and it will wait for you right here."
-          : "Try another tab or section from the drawer.";
-      }
+  // Empty / loading copy depends on both the feed status (browse) and the card count (grid).
+  function updateWallEmpty() {
+    var b = state.snapshots.browse;
+    if (!b) return;
+    if (state.gridCards.length > 0) {
+      setHidden("wall-empty", true);
       return;
     }
-    empty.hidden = true;
+    var title;
+    var body;
+    if (b.loading || !b.initial_loaded) {
+      title = "Loading…";
+      body = "Fetching titles from your Velvet Brain.";
+    } else if (b.failed) {
+      title = "Nothing came back";
+      body = "Press OK to try again or check your Brain connection in Settings.";
+    } else if (b.tab === ABI.FilterTab.continue_watching) {
+      title = "Nothing in progress";
+      body = "Start a film or episode and it will wait for you right here.";
+    } else {
+      title = "Nothing here yet";
+      body = "Try another tab or section from the drawer.";
+    }
+    setText("empty-title", title);
+    setText("empty-body", body);
+    setHidden("wall-empty", false);
+  }
 
+  function fillCard(card, idx, it, landscape) {
+    var FZ = ABI.FocusZone;
+    card.className = (landscape ? "card-landscape" : "card-poster") + (card === state.focusCard ? " focused" : "");
+    clearEl(card);
+
+    var artPath = landscape ? (it.landscape || it.backdrop || it.poster) : (it.poster || it.backdrop);
+    var artUrl = state.brain.resolveArtUrl(artPath, landscape ? "backdrop" : "poster");
+    // state: 0 = not requested, 1 = queued for prefetch, 2 = src assigned
+    var rec = { url: artUrl, img: null, state: 0 };
+    if (artUrl) {
+      var img = makeEl("img", "card-img");
+      img.alt = "";
+      try { img.decoding = "async"; } catch (_) {}
+      card.appendChild(img);
+      rec.img = img;
+    }
+    if (landscape || !it.poster_has_title || !artUrl) {
+      var scrim = makeEl("div", "card-title-scrim");
+      scrim.appendChild(makeEl("div", "card-title", it.title));
+      if (landscape && it.progress) {
+        var sub = [];
+        if (it.progress.season && it.progress.episode) sub.push("S" + it.progress.season + " · E" + it.progress.episode);
+        if (it.progress.dur && it.progress.pos) {
+          var leftMins = Math.max(1, Math.round((it.progress.dur - it.progress.pos) / 60));
+          sub.push(leftMins + "m left");
+        }
+        if (sub.length) scrim.appendChild(makeEl("div", "card-sub", sub.join(" · ")));
+      }
+      card.appendChild(scrim);
+    }
+    if (it.progress && it.progress.percent > 1 && it.progress.percent < 98) {
+      var pill = makeEl("div", "card-progress-pill");
+      var fill = makeEl("div", "card-progress-fill");
+      fill.style.transform = "scaleX(" + Math.min(1, Math.max(0, it.progress.percent / 100)).toFixed(3) + ")";
+      pill.appendChild(fill);
+      card.appendChild(pill);
+    }
+    card.dataset.z = String(FZ.content_grid);
+    card.dataset.i = String(idx);
+    state.gridArt[idx] = rec;
+  }
+
+  // Region.grid: reconcile the wall per index. A card whose slim payload is unchanged keeps
+  // its DOM node (and its decoded poster); paging only appends; nothing is torn down for
+  // focus moves or loading flips because those never dirty this region.
+  function renderGrid(g) {
+    if (!g) return; // Search / Settings: the wall is off screen, leave it as it was
+    var items = g.items || [];
+    var landscape = !!g.landscape;
+    var grid = $("wall-grid");
+    var cards = state.gridCards;
+    var sigs = state.gridSigs;
+    var mode = landscape ? "L" : "P";
+    var fresh = null;
     for (var i = 0; i < items.length; i++) {
       var it = items[i];
-      if (!it) continue;
-      var card = makeEl("div", b.landscape ? "card-landscape" : "card-poster");
-      card.dataset.z = String(FZ.content_grid);
-      card.dataset.i = String(i);
-
-      var artPath = b.landscape ? (it.landscape || it.backdrop || it.poster) : (it.poster || it.backdrop);
-      var artUrl = state.brain.resolveArtUrl(artPath, b.landscape ? "backdrop" : "poster");
-      if (artUrl) {
-        var img = makeEl("img", "card-img");
-        img.alt = "";
-        img.src = artUrl;
-        card.appendChild(img);
+      var sig = mode + JSON.stringify(it);
+      var card = cards[i];
+      if (card && sigs[i] === sig) continue;
+      if (!card) {
+        card = document.createElement("div");
+        cards[i] = card;
+        if (!fresh) fresh = document.createDocumentFragment();
+        fresh.appendChild(card);
       }
-      if (b.landscape || !it.poster_has_title || !artUrl) {
-        var scrim = makeEl("div", "card-title-scrim");
-        scrim.appendChild(makeEl("div", "card-title", it.title));
-        if (b.landscape && it.progress) {
-          var sub = [];
-          if (it.progress.season && it.progress.episode) sub.push("S" + it.progress.season + " · E" + it.progress.episode);
-          if (it.progress.dur && it.progress.pos) {
-            var leftMins = Math.max(1, Math.round((it.progress.dur - it.progress.pos) / 60));
-            sub.push(leftMins + "m left");
-          }
-          if (sub.length) scrim.appendChild(makeEl("div", "card-sub", sub.join(" · ")));
-        }
-        card.appendChild(scrim);
-      }
-      if (it.progress && it.progress.percent > 1 && it.progress.percent < 98) {
-        var pill = makeEl("div", "card-progress-pill");
-        var fill = makeEl("div", "card-progress-fill");
-        fill.style.transform = "scaleX(" + Math.min(1, Math.max(0, it.progress.percent / 100)).toFixed(3) + ")";
-        pill.appendChild(fill);
-        card.appendChild(pill);
-      }
-      grid.appendChild(card);
+      fillCard(card, i, it, landscape);
+      sigs[i] = sig;
     }
+    if (fresh) grid.appendChild(fresh);
+    while (cards.length > items.length) {
+      var dead = cards.pop();
+      sigs.pop();
+      state.gridArt.pop();
+      if (dead === state.focusCard) state.focusCard = null;
+      grid.removeChild(dead);
+    }
+    state.gridLandscape = landscape;
+    state.focusIdx = -1; // re-place the lamp against the new geometry on the next frame
+    updateWallEmpty();
+    updateArtWindow(state.core.u32("focused_index"), true);
   }
 
   function renderDetail(d) {
@@ -931,6 +1360,7 @@
     var rowsEl = $("settings-rows");
     clearEl(rowsEl);
     var rows = st.rows || [];
+    var rowEls = [];
     var lastGroup = "";
     for (var r = 0; r < rows.length; r++) {
       if (rows[r].group && rows[r].group !== lastGroup) {
@@ -943,7 +1373,10 @@
       rowEl.appendChild(makeEl("span", "", rows[r].label));
       rowEl.appendChild(makeEl("span", "settings-val", rows[r].value || ""));
       rowsEl.appendChild(rowEl);
+      rowEls.push(rowEl);
     }
+    // Group headers sit between rows, so focus is resolved by row index, not child index.
+    state.settingsRowEls = rowEls;
     var urlInput = $("brain-url-input");
     if (urlInput && !urlInput.value && state.brain.baseUrl) urlInput.value = state.brain.baseUrl;
     var bu = st.brain_update || {};
@@ -969,13 +1402,19 @@
     if (document.activeElement !== inp) inp.value = sr.query || "";
 
     var filtEl = $("search-filters");
-    clearEl(filtEl);
-    var fLabels = ["All", "Movies", "TV Shows", "Anime"];
-    for (var f = 0; f < fLabels.length; f++) {
-      var fp = makeEl("div", "filter-pill" + (sr.filter === f ? " active" : ""), fLabels[f]);
-      fp.dataset.z = String(FZ.search_filters);
-      fp.dataset.i = String(f);
-      filtEl.appendChild(fp);
+    var f;
+    if (!filtEl.childNodes.length) {
+      var fLabels = ["All", "Movies", "TV Shows", "Anime"];
+      for (f = 0; f < fLabels.length; f++) {
+        var fp = makeEl("div", "filter-pill", fLabels[f]);
+        fp.dataset.z = String(FZ.search_filters);
+        fp.dataset.i = String(f);
+        filtEl.appendChild(fp);
+      }
+    }
+    var pills = filtEl.children;
+    for (f = 0; f < pills.length; f++) {
+      pills[f].classList.toggle("active", sr.filter === f);
     }
 
     var kbEl = $("search-keyboard");
@@ -996,10 +1435,20 @@
       }
     }
 
+    // This region also carries the keyboard cursor, so the result cards are only rebuilt
+    // when the results themselves change, not on every key move.
+    var results = sr.results || [];
+    var i;
+    var resKey = "";
+    for (i = 0; i < results.length; i++) {
+      var r = results[i];
+      resKey += (r ? (r.id + "\u0001" + (r.poster || r.backdrop || "")) : "") + "\u0002";
+    }
+    if (resKey === state._searchResKey) return;
+    state._searchResKey = resKey;
     var grid = $("search-grid");
     clearEl(grid);
-    var results = sr.results || [];
-    for (var i = 0; i < results.length; i++) {
+    for (i = 0; i < results.length; i++) {
       var it = results[i];
       if (!it) continue;
       var sc = makeEl("div", "search-card");
@@ -1009,6 +1458,7 @@
       if (url) {
         var img = makeEl("img", "card-img");
         img.alt = "";
+        try { img.decoding = "async"; } catch (_) {}
         img.src = url;
         sc.appendChild(img);
       }
@@ -1111,7 +1561,10 @@
   var lastFloorColor = "";
 
   // ---------------- FrameBlock Fast Path (Composite-Only Transforms/Opacity) ----------------
-  function applyFrameBlock() {
+  // Runs every animation frame. It reads the FrameBlock (plain typed-array loads) and never
+  // reads layout: the focus lamp is placed from the same grid constants the CSS is built on.
+  // `settled` is the last frame of an animation, where sub-epsilon springs snap to rest.
+  function applyFrameBlock(settled) {
     var c = state.core;
     var sm = c.u32("screen_mode");
     var sec = c.u32("section");
@@ -1121,6 +1574,7 @@
     var SM = ABI.ScreenMode;
     var SEC = ABI.Section;
     var FZ = ABI.FocusZone;
+    var snaps = state.snapshots;
 
     // Sync Velvet v3 Swatch Book dye from Wasm core
     var uiDyeIdx = c.u32("ui_dye");
@@ -1137,119 +1591,149 @@
       var floor = $("ambient-floor");
       if (floor) floor.style.backgroundColor = floorColor;
     }
+    var reducedMotion = c.u32("reduced_motion") !== 0;
+    if (reducedMotion !== art.reducedMotion) {
+      art.reducedMotion = reducedMotion;
+      document.documentElement.classList.toggle("reduced-motion", reducedMotion);
+    }
 
     // View visibility
-    $("view-browse").hidden = !(sm === SM.browse && sec !== SEC.settings && sec !== SEC.search);
-    $("view-detail").hidden = sm !== SM.detail;
-    $("view-series").hidden = sm !== SM.series_detail;
-    $("view-wall").hidden = sm !== SM.connection_wall;
-    $("view-settings").hidden = !(sm === SM.browse && sec === SEC.settings);
-    $("view-search").hidden = !(sm === SM.browse && sec === SEC.search);
+    var browsing = sm === SM.browse;
+    var browseVisible = browsing && sec !== SEC.settings && sec !== SEC.search;
+    setHidden("view-browse", !browseVisible);
+    setHidden("view-detail", sm !== SM.detail);
+    setHidden("view-series", sm !== SM.series_detail);
+    setHidden("view-wall", sm !== SM.connection_wall);
+    setHidden("view-settings", !(browsing && sec === SEC.settings));
+    setHidden("view-search", !(browsing && sec === SEC.search));
 
     // Drawer slide transform
     var dt = c.f32("drawer_t");
-    var drawerEl = $("drawer");
-    drawerEl.hidden = dt <= 0.002;
-    if (!drawerEl.hidden) {
-      drawerEl.style.transform = "translate3d(" + (-450 * (1 - dt)).toFixed(1) + "px, 0, 0)";
+    var drawerHidden = dt <= 0.002;
+    setHidden("drawer", drawerHidden);
+    if (!drawerHidden) {
+      setTransform("drawer", "translate3d(" + (-450 * (1 - dt)).toFixed(1) + "px, 0, 0)");
     }
 
-    // Wall scroll transform + single translated Quiet Champagne lamplight focus ring
+    // Wall scroll transform. Spring tails below the settle epsilon are invisible, so they
+    // are not committed until the final frame.
+    var eps = TUNE.settleEpsilonPx;
     var scrollY = c.f32("grid_scroll_y");
-    $("wall-track").style.transform = "translate3d(0, " + (-scrollY).toFixed(1) + "px, 0)";
-
-    var grid = $("wall-grid");
-    var lamp = $("wall-focus-lamp");
-    var inGrid = fz === FZ.content_grid && !$("view-browse").hidden;
-    var cards = grid.children;
-    var nextFocus = inGrid && fIdx < cards.length ? fIdx : -1;
-    if (state._prevFocusedIdx !== nextFocus) {
-      if (state._prevFocusedIdx >= 0 && state._prevFocusedIdx < cards.length) {
-        cards[state._prevFocusedIdx].classList.remove("focused");
-        cards[state._prevFocusedIdx].style.transform = "";
-      }
-      if (nextFocus >= 0) {
-        cards[nextFocus].classList.add("focused");
-      }
-      state._prevFocusedIdx = nextFocus;
+    if (settled || !(Math.abs(scrollY - state.scrollY) < eps)) {
+      state.scrollY = scrollY;
+      setTransform("wall-track", "translate3d(0, " + (-scrollY).toFixed(1) + "px, 0)");
     }
-    if (nextFocus >= 0) {
-      var fc = cards[nextFocus];
+
+    // Focused card + single translated Quiet Champagne lamplight focus ring
+    var cards = state.gridCards;
+    var nextFocus = fz === FZ.content_grid && browseVisible && fIdx < cards.length ? fIdx : -1;
+    var card = nextFocus >= 0 ? cards[nextFocus] : null;
+    var prevCard = state.focusCard;
+    if (card !== prevCard) {
+      if (prevCard) {
+        prevCard.classList.remove("focused");
+        prevCard.style.transform = "";
+      }
+      if (card) card.classList.add("focused");
+      state.focusCard = card;
+      state.focusScale = -1;
+    }
+    if (card) {
+      var L = ABI.LAYOUT;
+      var land = state.gridLandscape;
+      var cardW = land ? L.LANDSCAPE_W : L.POSTER_W;
+      if (nextFocus !== state.focusIdx) {
+        state.focusIdx = nextFocus;
+        state.focusScale = -1;
+        var cols = land ? 3 : 6;
+        var cardH = land ? L.LANDSCAPE_H : L.POSTER_H;
+        var pitchX = cardW + (WALL_TRACK_W - cols * cardW) / (cols - 1);
+        var pitchY = land ? L.LANDSCAPE_ROW_PITCH : L.POSTER_ROW_PITCH;
+        state.lampPos = "translate3d(" + ((nextFocus % cols) * pitchX - LAMP_PAD).toFixed(1) + "px, " +
+          (Math.floor(nextFocus / cols) * pitchY - LAMP_PAD) + "px, 0) scale(";
+        var lampSize = land ? "L" : "P";
+        if (lampSize !== state.lampSize) {
+          state.lampSize = lampSize;
+          var lamp = $("wall-focus-lamp");
+          lamp.style.width = (cardW + LAMP_PAD * 2) + "px";
+          lamp.style.height = (cardH + LAMP_PAD * 2) + "px";
+        }
+      }
       var sc = c.f32At("card_scale", nextFocus % ABI.MAX_CARD_ANIM);
-      fc.style.transform = "scale(" + sc.toFixed(4) + ")";
-      var pad = 4;
-      var lc = state._lampCache;
-      if (lc.gridKey !== state._browseGridKey || lc.idx !== nextFocus || lc.w === 0 || lc.h === 0) {
-        lc.gridKey = state._browseGridKey;
-        lc.idx = nextFocus;
-        lc.w = fc.offsetWidth;
-        lc.h = fc.offsetHeight;
-        lc.l = fc.offsetLeft;
-        lc.t = fc.offsetTop;
-        lamp.style.width = (lc.w + pad * 2) + "px";
-        lamp.style.height = (lc.h + pad * 2) + "px";
+      if (settled || !(Math.abs(sc - state.focusScale) * cardW < eps)) {
+        state.focusScale = sc;
+        var scStr = sc.toFixed(4);
+        if (scStr !== state.focusScaleStr || card !== prevCard) {
+          state.focusScaleStr = scStr;
+          card.style.transform = "scale(" + scStr + ")";
+        }
+        setTransform("wall-focus-lamp", state.lampPos + scStr + ")");
       }
-      lamp.hidden = false;
-      lamp.style.transform = "translate3d(" + (lc.l - pad) + "px, " + (lc.t - pad) + "px, 0) scale(" + sc.toFixed(4) + ")";
+      setHidden("wall-focus-lamp", false);
+      updateArtWindow(nextFocus, false);
     } else {
-      lamp.hidden = true;
+      state.focusIdx = -1;
+      setHidden("wall-focus-lamp", true);
     }
 
-    // Update focus classes on non-grid zones
-    syncZoneFocus($("drawer-nav"), fz === FZ.drawer, dIdx);
-    syncZoneFocus($("tab-bar"), fz === FZ.top_tabs, c.u32("tab"));
-    if (state.snapshots.browse) syncZoneFocus($("category-strip"), fz === FZ.category_strip, state.snapshots.browse.strip_idx);
-    if (state.snapshots.detail) {
-      syncZoneFocus($("detail-actions"), fz === FZ.detail_actions, state.snapshots.detail.action_idx);
-      syncZoneFocus($("detail-connections"), fz === FZ.detail_connections, state.snapshots.detail.conn_idx);
+    // Update focus classes on non-grid zones (one class flip per zone, only when it moves)
+    syncZoneFocus("drawer-nav", fz === FZ.drawer, dIdx);
+    syncZoneFocus("tab-bar", fz === FZ.top_tabs, c.u32("tab"));
+    if (snaps.browse) syncZoneFocus("category-strip", fz === FZ.category_strip, snaps.browse.strip_idx);
+    if (snaps.detail) {
+      syncZoneFocus("detail-actions", fz === FZ.detail_actions, snaps.detail.action_idx);
+      syncZoneFocus("detail-connections", fz === FZ.detail_connections, snaps.detail.conn_idx);
     }
-    if (state.snapshots.series) {
-      syncZoneFocus($("series-seasons"), fz === FZ.series_seasons, state.snapshots.series.season_idx);
-      syncZoneFocus($("series-episodes"), fz === FZ.series_episodes, state.snapshots.series.episode_idx);
-      $("series-episodes").style.transform = "translate3d(0, " + (-c.f32("episode_scroll_y")).toFixed(1) + "px, 0)";
+    if (snaps.series) {
+      syncZoneFocus("series-seasons", fz === FZ.series_seasons, snaps.series.season_idx);
+      syncZoneFocus("series-episodes", fz === FZ.series_episodes, snaps.series.episode_idx);
+      setTransform("series-episodes", "translate3d(0, " + (-c.f32("episode_scroll_y")).toFixed(1) + "px, 0)");
     }
-    if (state.snapshots.settings) {
-      syncZoneFocus($("settings-tabs"), fz === FZ.settings_tabs, state.snapshots.settings.tab);
-      syncDataIndexFocus($("settings-rows"), fz === FZ.settings_options, state.snapshots.settings.row_idx);
+    if (snaps.settings) {
+      syncZoneFocus("settings-tabs", fz === FZ.settings_tabs, snaps.settings.tab);
+      // Settings rows are the section's content grid; `settings_options` is the focused
+      // row's own choice list, so the row stays lit in both zones.
+      var rowLit = sec === SEC.settings && (fz === FZ.content_grid || fz === FZ.settings_options);
+      setZoneFocus("settings-rows", rowLit ? (state.settingsRowEls[snaps.settings.row_idx] || null) : null);
     }
-    if (state.snapshots.search) {
-      syncZoneFocus($("search-filters"), fz === FZ.search_filters, state.snapshots.search.filter);
-      syncZoneFocus($("search-keyboard"), fz === FZ.search_keyboard, state.snapshots.search.key_idx);
-      syncZoneFocus($("search-grid"), fz === FZ.search_results, fIdx);
+    if (snaps.search) {
+      syncZoneFocus("search-filters", fz === FZ.search_filters, snaps.search.filter);
+      syncZoneFocus("search-keyboard", fz === FZ.search_keyboard, snaps.search.key_idx);
+      syncZoneFocus("search-grid", fz === FZ.search_results, fIdx);
     }
 
     // Playback OSD alpha + scrub scaleX + Projectionist Rail slide
     if (state.player && state.player.active) {
       var osdA = c.f32("osd_alpha");
-      $("osd").style.opacity = osdA.toFixed(3);
+      setOpacity("osd", osdA.toFixed(3));
       if (state.captions) state.captions.setOsdLift(osdA > 0.15);
       var pos = c.f32("playback_pos");
       var dur = c.f32("playback_dur");
-      $("osd-pos").textContent = fmtTime(pos);
-      $("osd-dur").textContent = fmtTime(dur);
+      setText("osd-pos", fmtTime(pos));
+      setText("osd-dur", fmtTime(dur));
       var frac = dur > 0 ? Math.min(1, Math.max(0, pos / dur)) : 0;
-      $("osd-scrub-fill").style.transform = "scaleX(" + frac.toFixed(4) + ")";
+      setTransform("osd-scrub-fill", "scaleX(" + frac.toFixed(4) + ")");
       var rt = c.f32("rail_t");
-      $("rail").style.transform = "translate3d(" + (600 * (1 - rt)).toFixed(1) + "px, 0, 0)";
+      setTransform("rail", "translate3d(" + (600 * (1 - rt)).toFixed(1) + "px, 0, 0)");
     }
   }
 
-  function syncZoneFocus(parent, active, idx) {
-    if (!parent) return;
-    var kids = parent.children;
-    for (var i = 0; i < kids.length; i++) {
-      kids[i].classList.toggle("focused", active && i === idx);
-    }
+  // Focus classes for the non-grid zones: each zone remembers its focused element, so a
+  // frame costs one identity compare per zone instead of a class toggle per child.
+  var zoneFocus = {};
+
+  function setZoneFocus(id, next) {
+    var prev = zoneFocus[id] || null;
+    if (prev === next) return;
+    if (prev) prev.classList.remove("focused");
+    if (next) next.classList.add("focused");
+    zoneFocus[id] = next;
   }
 
-  function syncDataIndexFocus(parent, active, idx) {
+  function syncZoneFocus(id, active, idx) {
+    var parent = $(id);
     if (!parent) return;
-    var kids = parent.children;
-    for (var i = 0; i < kids.length; i++) {
-      var di = kids[i].dataset.i;
-      if (di === undefined) continue;
-      kids[i].classList.toggle("focused", active && parseInt(di, 10) === idx);
-    }
+    setZoneFocus(id, active ? (parent.children[idx] || null) : null);
   }
 
   // ---------------- D-Pad + Hold-OK + Media Keys + Modality-Latched Magic Remote ----------------
@@ -1376,16 +1860,36 @@
     });
 
     // Search system IME input bridge
-    $("search-input").addEventListener("input", function (ev) {
-      var q = String(ev.target.value || "").trim();
+    // Typed search (IME / Magic Remote keyboard). The core's query text follows every
+    // committed keystroke; the Brain round-trip waits for a pause in typing.
+    var searchInput = $("search-input");
+    var composing = false;
+    function onSearchInput() {
+      var q = String(searchInput.value || "").trim();
       state.core.feed(ABI.FeedKind.search_query, q, 0);
-      if (q.length >= 2 && state.brain.connected) {
-        state.brain.searchRaw(q).then(function (raw) {
-          state.core.feed(ABI.FeedKind.home, raw, 0);
-          requestFrame();
-        }).catch(function () {});
-      }
       requestFrame();
+      if (state.searchTimer) {
+        clearTimeout(state.searchTimer);
+        state.searchTimer = 0;
+      }
+      if (q.length < 2 || !state.brain.connected) {
+        cancelSearch();
+        return;
+      }
+      state.searchTimer = setTimeout(function () {
+        state.searchTimer = 0;
+        if (state.brain.connected) runSearch(q);
+      }, TUNE.searchDebounceMs);
+    }
+    searchInput.addEventListener("compositionstart", function () { composing = true; });
+    searchInput.addEventListener("compositionend", function () {
+      composing = false;
+      onSearchInput();
+    });
+    searchInput.addEventListener("input", function (ev) {
+      // Mid-composition text (pinyin, kana, hangul jamo) is not a query yet.
+      if (composing || ev.isComposing) return;
+      onSearchInput();
     });
 
     // Settings & Setup Brain connection buttons

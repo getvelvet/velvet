@@ -1,12 +1,18 @@
 //! Wasm32 core ABI adapter: single growable input arena, FeedKind dispatch,
 //! zero-copy FrameBlock, dirty-region JSON snapshots, and NUL-delimited command drain.
+//!
+//! Inputs mark the regions they can change in `dirty_mask`; `tick` re-serializes only those
+//! (plus everything once per `PERIODIC_REFRESH_SECS` for timer-driven changes).
 
 const std = @import("std");
 const core = @import("../core/core.zig");
 const fb = @import("frame_block.zig");
 const snap = @import("snapshot.zig");
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = fb.ABI_VERSION;
+pub const ALL_REGIONS: u32 = (@as(u32, 1) << fb.REGION_COUNT) - 1;
+/// Timer-driven state (clock minute, countdowns, load timeouts) reaches the shell within this.
+pub const PERIODIC_REFRESH_SECS: f32 = 0.25;
 pub const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 
 pub const FeedKind = enum(u32) {
@@ -50,9 +56,11 @@ pub const WasmCore = struct {
     pb_title_len: usize = 0,
     pb_badge_buf: [160]u8 = .{0} ** 160,
     pb_badge_len: usize = 0,
-    dirty_regions: bool = true,
+    /// Regions an input may have changed since the last refresh.
+    dirty_mask: u32 = ALL_REGIONS,
     was_low_rate: bool = false,
     tick_accum: f32 = 0.0,
+    refresh_interval: f32 = PERIODIC_REFRESH_SECS,
 
     pub fn init(allocator: std.mem.Allocator, flags: u32) !*WasmCore {
         const self = try allocator.create(WasmCore);
@@ -63,8 +71,8 @@ pub const WasmCore = struct {
         };
         if ((flags & 1) != 0) self.state.reduced_motion = true;
         self.frame.syncFromState(&self.state);
-        _ = self.snapshots.refreshRevs(&self.state, &self.frame);
-        self.dirty_regions = false;
+        _ = self.snapshots.refresh(&self.state, &self.frame, ALL_REGIONS);
+        self.dirty_mask = 0;
         return self;
     }
 
@@ -142,7 +150,7 @@ pub const WasmCore = struct {
             },
         };
         res catch return -2;
-        self.dirty_regions = true;
+        self.dirty_mask = ALL_REGIONS;
         return 0;
     }
 
@@ -152,12 +160,15 @@ pub const WasmCore = struct {
             .series => self.state.onSeriesFailed(),
             else => {},
         }
-        self.dirty_regions = true;
+        self.dirty_mask = ALL_REGIONS;
     }
 
     pub fn setPlaybackClock(self: *WasmCore, flags: u32, pos: f32, dur: f32) void {
         const playing = (flags & 1) != 0;
         const paused = (flags & 2) != 0;
+        // A position-only clock update (the player's ~4 Hz timeupdate) can only move the
+        // playback region; anything it trips on a timer is caught by the periodic refresh.
+        const transport_changed = playing != self.state.playback.active or paused != self.state.playback.paused;
         self.state.setPlaybackState(
             playing,
             paused,
@@ -166,33 +177,33 @@ pub const WasmCore = struct {
             self.pb_title_buf[0..self.pb_title_len],
             self.pb_badge_buf[0..self.pb_badge_len],
         );
-        self.dirty_regions = true;
+        self.dirty_mask |= if (transport_changed) ALL_REGIONS else fb.Region.playback.bit();
     }
 
     pub fn onDpad(self: *WasmCore, code: i32, repeat: bool) void {
         if (core.DpadAction.fromCode(code)) |act| {
             self.state.onDpadRepeat(act, repeat);
-            self.dirty_regions = true;
+            self.dirty_mask = ALL_REGIONS;
         }
     }
 
     pub fn onSeekInput(self: *WasmCore, dir: i32, repeat: bool) void {
         if (dir == 0) return;
         self.state.onSeekInput(if (dir < 0) -1 else 1, repeat);
-        self.dirty_regions = true;
+        self.dirty_mask = ALL_REGIONS;
     }
 
     pub fn onPointer(self: *WasmCore, kind_code: u32, zone_code: u32, index: u32) u32 {
         const kind = core.pointer.PointerKind.fromCode(kind_code) orelse return 0;
         const zone = core.pointer.zoneFromCode(zone_code) orelse return 0;
         if (core.pointer.handle(&self.state, kind, zone, index)) {
-            self.dirty_regions = true;
+            self.dirty_mask = ALL_REGIONS;
             return 1;
         }
         return 0;
     }
 
-    /// Advance springs & timers, refresh FrameBlock and dirty region hashes.
+    /// Advance springs & timers, refresh FrameBlock and the dirty regions' cached JSON.
     /// Status bits match Android `frame_status`:
     ///   bit 0 (1): needsNextFrame
     ///   bit 1 (2): commands pending
@@ -206,11 +217,13 @@ pub const WasmCore = struct {
         self.frame.syncFromState(&self.state);
 
         self.tick_accum += safe_dt;
+        var mask = self.dirty_mask;
+        if (self.tick_accum >= self.refresh_interval) mask = ALL_REGIONS;
         var rev_bumped = false;
-        if (self.dirty_regions or self.tick_accum >= 0.25) {
-            self.tick_accum = 0.0;
-            self.dirty_regions = false;
-            rev_bumped = self.snapshots.refreshRevs(&self.state, &self.frame);
+        if (mask != 0) {
+            if (mask == ALL_REGIONS) self.tick_accum = 0.0;
+            self.dirty_mask = 0;
+            rev_bumped = self.snapshots.refresh(&self.state, &self.frame, mask) != 0;
         }
 
         var status: u32 = if (self.state.needsNextFrame()) 1 else 0;
@@ -220,6 +233,19 @@ pub const WasmCore = struct {
         if (rev_bumped) status |= 16;
         self.was_low_rate = ((status & 1) == 0) and ((status & 8) != 0);
         return status;
+    }
+
+    /// Length-prefixed JSON for the regions in `mask`, served from the per-region cache. A
+    /// region an input dirtied since the last `tick` is refreshed first so an on-demand read
+    /// never returns stale bytes.
+    pub fn snapshot(self: *WasmCore, mask: u32) [*]const u8 {
+        const stale = self.dirty_mask & mask;
+        if (stale != 0) {
+            self.frame.syncFromState(&self.state);
+            _ = self.snapshots.refresh(&self.state, &self.frame, stale);
+            self.dirty_mask &= ~stale;
+        }
+        return self.snapshots.buildSnapshot(mask);
     }
 
     /// Drain all pending commands into `{u32 byte_len, cmd1\0cmd2\0...}`.

@@ -75,7 +75,7 @@ pub export fn velvet_frame_block() u32 {
 
 pub export fn velvet_snapshot(region_mask: u32) u32 {
     const c = global_core orelse return 0;
-    return @intFromPtr(c.snapshots.buildSnapshot(&c.state, region_mask));
+    return @intFromPtr(c.snapshot(region_mask));
 }
 
 pub export fn velvet_drain_commands() u32 {

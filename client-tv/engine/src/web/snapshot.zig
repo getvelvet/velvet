@@ -1,8 +1,12 @@
-//! Region-partitioned JSON snapshot serializer + FNV-1a change detection.
+//! Region-partitioned JSON snapshot serializer with per-region cached bytes.
 //!
-//! Only serializes regions whose structural content changed, keeping steady-state
-//! frames at zero JSON allocations while ensuring `AppState` stays the single
-//! source of truth for copy, badges, focus, menus, settings, and QR codes.
+//! Each region is serialized at most once per refresh into its own cached buffer and compared
+//! against the previous bytes; `buildSnapshot` then copies cached bytes verbatim, so a region
+//! is never serialized twice and steady-state frames allocate nothing. `AppState` stays the
+//! single source of truth for copy, badges, focus, menus, settings, and QR codes.
+//!
+//! The poster wall (`grid`) is keyed structurally: a focus move hashes the cards' raw fields
+//! and skips JSON formatting entirely when the wall itself did not change.
 
 const std = @import("std");
 const types = @import("../core/types.zig");
@@ -10,9 +14,17 @@ const state_mod = @import("../core/state.zig");
 const fb = @import("frame_block.zig");
 const AppState = state_mod.AppState;
 
+/// Cards the shell mounts for one wall; `FrameBlock.grid_count` still reports the full count.
+pub const GRID_CARD_LIMIT: usize = 120;
+pub const SEARCH_CARD_LIMIT: usize = 60;
+
+const EMPTY_SNAPSHOT = [4]u8{ 0, 0, 0, 0 };
+
 pub const SnapshotTracker = struct {
     allocator: std.mem.Allocator,
-    hashes: [fb.REGION_COUNT]u64 = [_]u64{0} ** fb.REGION_COUNT,
+    /// Last serialized JSON per region (empty until the first refresh).
+    cache: [fb.REGION_COUNT]std.ArrayListUnmanaged(u8) = [_]std.ArrayListUnmanaged(u8){.{}} ** fb.REGION_COUNT,
+    grid_key: ?u64 = null,
     scratch: std.ArrayListUnmanaged(u8) = .{},
     out: std.ArrayListUnmanaged(u8) = .{},
 
@@ -21,59 +33,67 @@ pub const SnapshotTracker = struct {
     }
 
     pub fn deinit(self: *SnapshotTracker) void {
+        for (&self.cache) |*slot| slot.deinit(self.allocator);
         self.scratch.deinit(self.allocator);
         self.out.deinit(self.allocator);
     }
 
-    fn fnv1a(bytes: []const u8) u64 {
-        var h: u64 = 0xcbf29ce484222325;
-        for (bytes) |b| {
-            h ^= b;
-            h *%= 0x100000001b3;
-        }
-        return h;
-    }
-
-    /// Re-hash active regions and bump `block.region_rev[r]` for any that changed.
-    /// Returns true if at least one region revision changed.
-    pub fn refreshRevs(self: *SnapshotTracker, s: *const AppState, block: *fb.FrameBlock) bool {
-        var any_changed = false;
-        for (0..fb.REGION_COUNT) |r_idx| {
+    /// Re-serialize the regions in `mask` and bump `block.region_rev[r]` for each whose bytes
+    /// changed. Returns the mask of bumped regions.
+    pub fn refresh(self: *SnapshotTracker, s: *const AppState, block: *fb.FrameBlock, mask: u32) u32 {
+        var bumped: u32 = 0;
+        inline for (0..fb.REGION_COUNT) |r_idx| {
             const region: fb.Region = @enumFromInt(r_idx);
-            self.scratch.clearRetainingCapacity();
-            writeRegion(region, s, self.scratch.writer(self.allocator)) catch continue;
-            const h = fnv1a(self.scratch.items);
-            if (h != self.hashes[r_idx]) {
-                self.hashes[r_idx] = h;
+            if ((mask & region.bit()) != 0 and self.refreshRegion(region, s)) {
                 block.region_rev[r_idx] +%= 1;
-                any_changed = true;
+                bumped |= region.bit();
             }
         }
-        return any_changed;
+        return bumped;
     }
 
-    /// Build length-prefixed JSON `{"chrome":...,"browse":...}` for all bits in `mask`.
-    /// First 4 bytes are little-endian `u32` byte length of the JSON payload.
-    pub fn buildSnapshot(self: *SnapshotTracker, s: *const AppState, mask: u32) [*]const u8 {
+    fn refreshRegion(self: *SnapshotTracker, comptime region: fb.Region, s: *const AppState) bool {
+        var next_grid_key: u64 = 0;
+        if (region == .grid) {
+            next_grid_key = gridKey(s);
+            if (self.grid_key) |prev| {
+                if (prev == next_grid_key) return false;
+            }
+        }
+        self.scratch.clearRetainingCapacity();
+        // Out of memory keeps the previous bytes (and grid key) so the next refresh retries.
+        writeRegion(region, s, self.scratch.writer(self.allocator)) catch return false;
+        if (region == .grid) self.grid_key = next_grid_key;
+        const slot = &self.cache[@intFromEnum(region)];
+        if (std.mem.eql(u8, slot.items, self.scratch.items)) return false;
+        std.mem.swap(std.ArrayListUnmanaged(u8), slot, &self.scratch);
+        return true;
+    }
+
+    /// Build length-prefixed JSON `{"chrome":...,"hero":...}` for all bits in `mask` by copying
+    /// the cached region bytes. First 4 bytes are the little-endian `u32` payload length.
+    pub fn buildSnapshot(self: *SnapshotTracker, mask: u32) [*]const u8 {
+        var total: usize = 4 + 2;
+        inline for (0..fb.REGION_COUNT) |r_idx| {
+            const region: fb.Region = @enumFromInt(r_idx);
+            if ((mask & region.bit()) != 0) total += @tagName(region).len + 4 + @max(self.cache[r_idx].items.len, 4);
+        }
         self.out.clearRetainingCapacity();
-        self.out.appendNTimes(self.allocator, 0, 4) catch return self.out.items.ptr;
-        const w = self.out.writer(self.allocator);
-        w.writeByte('{') catch {};
+        self.out.ensureTotalCapacity(self.allocator, total) catch return &EMPTY_SNAPSHOT;
+        self.out.appendNTimesAssumeCapacity(0, 4);
+        self.out.appendAssumeCapacity('{');
         var first = true;
         inline for (0..fb.REGION_COUNT) |r_idx| {
             const region: fb.Region = @enumFromInt(r_idx);
             if ((mask & region.bit()) != 0) {
-                if (!first) w.writeByte(',') catch {};
+                if (!first) self.out.appendAssumeCapacity(',');
                 first = false;
-                w.writeByte('"') catch {};
-                w.writeAll(@tagName(region)) catch {};
-                w.writeAll("\":") catch {};
-                writeRegion(region, s, w) catch {
-                    w.writeAll("null") catch {};
-                };
+                self.out.appendSliceAssumeCapacity("\"" ++ @tagName(region) ++ "\":");
+                const bytes = self.cache[r_idx].items;
+                self.out.appendSliceAssumeCapacity(if (bytes.len > 0) bytes else "null");
             }
         }
-        w.writeByte('}') catch {};
+        self.out.appendAssumeCapacity('}');
         const payload_len: u32 = @intCast(self.out.items.len - 4);
         std.mem.writeInt(u32, self.out.items[0..4], payload_len, .little);
         return self.out.items.ptr;
@@ -129,20 +149,131 @@ fn writeMediaItem(w: anytype, it: *const types.MediaItem) !void {
         try jstr(w, g);
     }
     try w.writeAll("],\"progress\":");
-    if (it.progress) |p| {
-        try w.print("{{\"percent\":{d:.1},\"pos\":{d:.0},\"dur\":", .{ p.percent, p.position_secs });
-        if (p.duration_secs) |d| try w.print("{d:.0}", .{d}) else try w.writeAll("null");
-        try w.writeAll(",\"season\":");
-        if (p.season) |sn| try w.print("{d}", .{sn}) else try w.writeAll("null");
-        try w.writeAll(",\"episode\":");
-        if (p.episode) |ep| try w.print("{d}", .{ep}) else try w.writeAll("null");
-        try w.writeAll(",\"watched\":");
-        try w.writeAll(if (p.watched) "true" else "false");
-        try w.writeByte('}');
-    } else {
-        try w.writeAll("null");
-    }
+    try writeProgress(w, it.progress);
     try w.writeByte('}');
+}
+
+fn writeProgress(w: anytype, progress: ?types.WatchProgress) !void {
+    const p = progress orelse return w.writeAll("null");
+    try w.print("{{\"percent\":{d:.1},\"pos\":{d:.0},\"dur\":", .{ p.percent, p.position_secs });
+    if (p.duration_secs) |d| try w.print("{d:.0}", .{d}) else try w.writeAll("null");
+    try w.writeAll(",\"season\":");
+    if (p.season) |sn| try w.print("{d}", .{sn}) else try w.writeAll("null");
+    try w.writeAll(",\"episode\":");
+    if (p.episode) |ep| try w.print("{d}", .{ep}) else try w.writeAll("null");
+    try w.writeAll(",\"watched\":");
+    try w.writeAll(if (p.watched) "true" else "false");
+    try w.writeByte('}');
+}
+
+/// One field list for wall cards, shared by the JSON formatter and the structural key so the
+/// two can never disagree about what makes a card "the same".
+fn emitCard(sink: anytype, it: *const types.MediaItem) !void {
+    try sink.text("id", it.id);
+    try sink.text("title", it.title);
+    try sink.optText("poster", it.poster_path);
+    try sink.optText("landscape", it.landscape_path);
+    try sink.optText("backdrop", it.backdrop_path);
+    try sink.flag("poster_has_title", it.poster_has_title);
+    try sink.progress(it.progress);
+}
+
+fn JsonCardSink(comptime W: type) type {
+    return struct {
+        w: W,
+        first: bool = true,
+
+        const Self = @This();
+
+        fn key(self: *Self, comptime name: []const u8) !void {
+            try self.w.writeAll((if (self.first) "{\"" else ",\"") ++ name ++ "\":");
+            self.first = false;
+        }
+        fn text(self: *Self, comptime name: []const u8, value: []const u8) !void {
+            try self.key(name);
+            try jstr(self.w, value);
+        }
+        fn optText(self: *Self, comptime name: []const u8, value: ?[]const u8) !void {
+            try self.key(name);
+            try jopt(self.w, value);
+        }
+        fn flag(self: *Self, comptime name: []const u8, value: bool) !void {
+            try self.key(name);
+            try self.w.writeAll(if (value) "true" else "false");
+        }
+        fn progress(self: *Self, value: ?types.WatchProgress) !void {
+            try self.key("progress");
+            try writeProgress(self.w, value);
+        }
+    };
+}
+
+/// Structural key sink: mixes raw field bytes a 64-bit word at a time (FNV-1a style xor then
+/// multiply, with a rotate so high bits keep moving) instead of formatting JSON. Each step
+/// is a bijection of the incoming word, so any single-field change always changes the key.
+const KeyCardSink = struct {
+    h: u64 = 0xcbf29ce484222325,
+
+    fn word(self: *KeyCardSink, v: u64) void {
+        self.h = (std.math.rotl(u64, self.h, 27) ^ v) *% 0x100000001b3;
+    }
+    fn bytes(self: *KeyCardSink, b: []const u8) void {
+        if (b.len >= 8) {
+            var i: usize = 0;
+            while (i + 8 < b.len) : (i += 8) self.word(std.mem.readInt(u64, b[i..][0..8], .little));
+            // Overlapping last word covers the tail without a per-byte loop.
+            self.word(std.mem.readInt(u64, b[b.len - 8 ..][0..8], .little));
+        } else {
+            var tail: u64 = 0;
+            for (b, 0..) |c, k| tail |= @as(u64, c) << @intCast(8 * k);
+            self.word(tail);
+        }
+        // The length frames the field so "ab","c" and "a","bc" never mix to the same key.
+        self.word(b.len);
+    }
+    fn final(self: *const KeyCardSink) u64 {
+        var x = self.h;
+        x ^= x >> 32;
+        x *%= 0xd6e8feb86659fd93;
+        x ^= x >> 32;
+        return x;
+    }
+    fn text(self: *KeyCardSink, comptime _: []const u8, value: []const u8) !void {
+        self.bytes(value);
+    }
+    fn optText(self: *KeyCardSink, comptime _: []const u8, value: ?[]const u8) !void {
+        if (value) |v| self.bytes(v) else self.word(std.math.maxInt(u64));
+    }
+    fn flag(self: *KeyCardSink, comptime _: []const u8, value: bool) !void {
+        self.word(@intFromBool(value));
+    }
+    fn progress(self: *KeyCardSink, value: ?types.WatchProgress) !void {
+        const p = value orelse return self.word(std.math.maxInt(u64));
+        self.word(@as(u64, @bitCast(p.position_secs)));
+        self.word(if (p.duration_secs) |d| @as(u64, @bitCast(d)) else std.math.maxInt(u64));
+        self.word(@as(u32, @bitCast(p.percent)));
+        self.word((@as(u64, p.season orelse 0xffff) << 16) | (p.episode orelse 0xffff));
+        self.word(@intFromBool(p.watched));
+    }
+};
+
+fn writeCard(w: anytype, it: *const types.MediaItem) !void {
+    var sink = JsonCardSink(@TypeOf(w)){ .w = w };
+    try emitCard(&sink, it);
+    try w.writeByte('}');
+}
+
+fn gridKey(s: *const AppState) u64 {
+    var sink = KeyCardSink{};
+    if (!s.section.isBrowsable()) return sink.final();
+    const rail = s.activeRail();
+    sink.word(1 + @as(u64, @intFromBool(s.usesLandscapeRail(rail))));
+    if (rail) |r| {
+        const limit = @min(r.items.len, GRID_CARD_LIMIT);
+        sink.word(limit);
+        for (r.items[0..limit]) |*it| emitCard(&sink, it) catch unreachable;
+    }
+    return sink.final();
 }
 
 fn writeRegion(region: fb.Region, s: *const AppState, w: anytype) !void {
@@ -157,6 +288,8 @@ fn writeRegion(region: fb.Region, s: *const AppState, w: anytype) !void {
         .settings => try writeSettings(s, w),
         .search => try writeSearch(s, w),
         .wall => try writeWall(s, w),
+        .hero => try writeHero(s, w),
+        .grid => try writeGrid(s, w),
     }
 }
 
@@ -176,10 +309,7 @@ fn writeChrome(s: *const AppState, w: anytype) !void {
     try w.writeAll(if (s.wrestling_enabled) "true" else "false");
     try w.writeAll(",\"backdrop\":");
     const curr_bd = s.curr_backdrop_key_buf[0..s.curr_backdrop_key_len];
-    const prev_bd = s.prev_backdrop_key_buf[0..s.prev_backdrop_key_len];
     try jopt(w, if (curr_bd.len > 0) curr_bd else null);
-    try w.writeAll(",\"prev_backdrop\":");
-    try jopt(w, if (prev_bd.len > 0) prev_bd else null);
     try w.writeAll(",\"drawer_items\":[");
     for (sections, 0..) |sec, i| {
         if (i > 0) try w.writeByte(',');
@@ -235,34 +365,36 @@ fn writeBrowse(s: *const AppState, w: anytype) !void {
             try w.writeAll("{\"id\":\"\",\"label\":\"\"}");
         }
     }
-    try w.writeAll("],\"hero\":");
-    if (s.focusedItem()) |hero| {
-        try writeMediaItem(w, hero);
-    } else {
-        try w.writeAll("null");
-    }
-    // Ends-at string computed from core WallClock + hero runtime
+    try w.writeAll("]}");
+}
+
+/// Focused title for the browse hero plus its WallClock "Ends at" string. Null outside
+/// browsable sections, where the hero is not on screen.
+fn writeHero(s: *const AppState, w: anytype) !void {
+    if (!s.section.isBrowsable()) return w.writeAll("null");
+    const hero = s.focusedItem();
+    try w.writeAll("{\"item\":");
+    if (hero) |it| try writeMediaItem(w, it) else try w.writeAll("null");
     try w.writeAll(",\"ends_at\":");
-    if (s.focusedItem()) |hero| {
-        if (hero.runtime_mins) |mins| {
-            var eb: [24]u8 = undefined;
-            const ends = s.clock.formatEndsAt12(mins, &eb);
-            try jopt(w, if (ends.len > 0) ends else null);
-        } else {
-            try w.writeAll("null");
-        }
-    } else {
-        try w.writeAll("null");
-    }
+    var eb: [24]u8 = undefined;
+    const ends: []const u8 = if (hero) |it| (if (it.runtime_mins) |mins| s.clock.formatEndsAt12(mins, &eb) else "") else "";
+    try jopt(w, if (ends.len > 0) ends else null);
+    try w.writeByte('}');
+}
+
+/// Slim cards for the poster wall. Null outside browsable sections so Search results (which
+/// share `gridItem`) never rebuild the hidden wall.
+fn writeGrid(s: *const AppState, w: anytype) !void {
+    if (!s.section.isBrowsable()) return w.writeAll("null");
+    const rail = s.activeRail();
+    try w.writeAll("{\"landscape\":");
+    try w.writeAll(if (s.usesLandscapeRail(rail)) "true" else "false");
     try w.writeAll(",\"items\":[");
-    const count = s.gridCount();
-    const limit = @min(count, 120);
-    for (0..limit) |i| {
-        if (i > 0) try w.writeByte(',');
-        if (s.gridItem(i)) |it| {
-            try writeMediaItem(w, it);
-        } else {
-            try w.writeAll("null");
+    if (rail) |r| {
+        const limit = @min(r.items.len, GRID_CARD_LIMIT);
+        for (r.items[0..limit], 0..) |*it, i| {
+            if (i > 0) try w.writeByte(',');
+            try writeCard(w, it);
         }
     }
     try w.writeAll("]}");
@@ -637,13 +769,14 @@ fn writeSearch(s: *const AppState, w: anytype) !void {
     try w.writeAll("{\"query\":");
     try jstr(w, s.search_query_buf[0..s.search_query_len]);
     try w.print(",\"key_idx\":{d},\"filter\":{d},\"results\":[", .{ s.search_key_idx, @intFromEnum(s.search_filter) });
-    const count = @min(s.gridCount(), 60);
-    for (0..count) |i| {
-        if (i > 0) try w.writeByte(',');
-        if (s.gridItem(i)) |it| {
-            try writeMediaItem(w, it);
-        } else {
-            try w.writeAll("null");
+    if (s.activeRail()) |rail| {
+        var n: usize = 0;
+        for (rail.items) |*it| {
+            if (!s.search_filter.matches(it.kind)) continue;
+            if (n == SEARCH_CARD_LIMIT) break;
+            if (n > 0) try w.writeByte(',');
+            try writeCard(w, it);
+            n += 1;
         }
     }
     try w.writeAll("]}");
@@ -659,7 +792,7 @@ fn writeWall(s: *const AppState, w: anytype) !void {
     try w.print(",\"focus_idx\":{d},\"items\":[", .{s.wall.focus_idx});
     for (s.wall.items(), 0..) |*it, i| {
         if (i > 0) try w.writeByte(',');
-        try writeMediaItem(w, it);
+        try writeCard(w, it);
     }
     try w.writeAll("]}");
 }

@@ -34,3 +34,32 @@ No `ares-cli` or Node SDK required:
 | `js/captions.js` | Projection Glass SRT/WebVTT parser & synced caption renderer |
 | `js/player.js` | Starfish 4K `<video>` controller, live `audioTracks` switcher, Cinema OSD, fenced progress & Up Next |
 | `js/app.js` | Unified 5-way D-pad + Magic Remote focus engine, Home/Movies/TV/Anime/Search/Settings views, Detail & Source picker |
+| `js/core-host.js`, `js/abi_layout.js`, `wasm/` | Wasm32 core host (FrameBlock reads, dirty-region snapshots, command drain), the generated ABI table, and the MVP + SIMD core builds (all three are outputs of `zig build wasm`) |
+
+## D-pad scroll pipeline (ABI v2)
+
+The Zig core tells the shell what changed through per-region revisions. A focus move on the wall dirties two small regions, `hero` (the focused title) and `chrome` (its backdrop key), about 1 KB of JSON in total. The wall itself is the `grid` region of slim cards and only changes when the cards do, so loading flips and focus moves never rebuild it.
+
+The shell holds up its end of that:
+
+- A key frame never reads layout. The focus lamp is placed from `ABI.LAYOUT` and the track width, and every DOM sink is written only when its value changed.
+- `renderGrid` reconciles per index. An unchanged card keeps its node and its decoded poster; paging only appends.
+- The backdrop and hero clearlogo are debounced and decoded on an idle layer before a 280 ms crossfade, so a held D-pad pays for one backdrop, the one you land on. The title text shows immediately.
+- Posters load in a window around the focused row; rows about to scroll in go through a bounded prefetch queue that yields to focused artwork.
+- Typed search waits for a pause, skips IME composition, and aborts the superseded request.
+
+The knobs live in `TUNE` at the top of `js/app.js`. `backdropDebounceMs` is 160 because that is the lowest value that starts zero wasted backdrop decodes at a held remote's ~110 ms key repeat; 60 and 100 both start 30+.
+
+### Benchmarks
+
+```bash
+# Core: tick cost and snapshot bytes per focus move on a 120-poster wall
+(cd client-tv/engine && zig build webos-bench -Doptimize=ReleaseFast)
+
+# Shell: 72-key lawnmower sweep in headless Chromium, 4x and 1x CPU, 16/32/50 ms cadence,
+# plus a short Detail / Search / Settings tour. Needs Playwright and a Chromium binary.
+node client-tv/webos/tests/scroll-burst.mjs
+node client-tv/webos/tests/scroll-burst.mjs --quick   # 4x CPU, 32 ms only
+```
+
+Both print `METRIC name=value` lines. The scroll harness exits non-zero when a functional check fails (lost keys, rebuilt cards, lamp off the card, wrong backdrop or hero after the dwell). Frame pacing under 4x throttling is sensitive to whatever else the host is doing, so compare runs with similar `host_spin_ms`; `SCROLL_BURST_TUNE="backdropDebounceMs=220"` re-runs a sweep point without editing the shell.

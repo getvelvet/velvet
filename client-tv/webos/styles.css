@@ -212,6 +212,8 @@ body.playing .app {
   background: var(--obsidian);
 }
 
+/* Two alternating layers: the idle one decodes the next backdrop while it is invisible,
+   then fades in over the outgoing one (280ms `backdrop_crossfade`). */
 .backdrop-img {
   position: absolute;
   top: 0;
@@ -220,7 +222,22 @@ body.playing .app {
   height: 720px;
   object-fit: cover;
   opacity: 0;
+  z-index: 0;
   will-change: opacity;
+}
+
+.backdrop-img.leaving {
+  opacity: 1;
+}
+
+.backdrop-img.live {
+  opacity: 1;
+  z-index: 1;
+  transition: opacity 280ms linear;
+}
+
+.reduced-motion .backdrop-img.live {
+  transition: none;
 }
 
 .backdrop-scrim {
@@ -232,6 +249,7 @@ body.playing .app {
   background:
     linear-gradient(90deg, #0a0908 0%, #0a0908 38%, rgba(10, 9, 8, 0.72) 56%, rgba(10, 9, 8, 0.14) 76%, rgba(10, 9, 8, 0.08) 100%),
     linear-gradient(180deg, rgba(10, 9, 8, 0.25) 0%, rgba(10, 9, 8, 0.0) 24%, rgba(10, 9, 8, 0.72) 56%, #0a0908 66%, #0a0908 100%);
+  z-index: 2;
 }
 
 .ambient-floor {
@@ -242,6 +260,7 @@ body.playing .app {
   height: 1080px;
   opacity: 0.08;
   background: #181310;
+  z-index: 2;
   will-change: opacity;
 }
 
