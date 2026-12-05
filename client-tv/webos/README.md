@@ -28,7 +28,7 @@ No `ares-cli` or Node SDK required:
 | File | Role |
 | :--- | :--- |
 | `appinfo.json` | webOS package manifest (`dev.bread.velvet`, `1920x1080`, `#0A0908` obsidian ground, `#5C1420` oxblood icon tile) |
-| `index.html`, `styles.css` | Fixed 1080p Velvet v3 (Nap × Oxblood + 5-Dye Swatch Book) layout, bundled Plus Jakarta Sans + JetBrains Mono + Noto Sans WOFF2 |
+| `index.html`, `styles.css` | Fixed 1080p Velvet v3 (Nap × Oxblood + 5-Dye Swatch Book) layout, bundled Fraunces Soft SemiBold + Plus Jakarta Sans + JetBrains Mono + Noto Sans WOFF2 |
 | `js/luna.js` | `PalmServiceBridge` hardware & live sound output probe + `platformBack` / `keepScreenOn` |
 | `js/brain.js` | Velvet Brain HTTP API, bounded offline `HomeSnapshot` cache, LAN `/24` discovery, pairing & `/ws/remote` client |
 | `js/captions.js` | Projection Glass SRT/WebVTT parser & synced caption renderer |

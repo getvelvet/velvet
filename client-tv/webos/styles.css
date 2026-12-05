@@ -1,8 +1,16 @@
-/* Velvet for LG webOS — Velvet v3 (Nap x Oxblood, 1:1 Android TV Parity)
- * Mineral Obsidian #0A0908 · Warm Ivory #F2EFEA · Velvet Oxblood #5C1420 (+ 5-Dye Swatch Book)
+/* Velvet for LG webOS — Velvet v3 (Nap x Oxblood + Quiet Champagne Lamplight, 1:1 Android TV Parity)
+ * Mineral Obsidian #0A0908 · Quiet Champagne #E9DABB lamplight focus/scrub · Velvet Oxblood #5C1420 (+ 5-Dye Swatch Book)
  * PowerVR BXE-4-32 budget: compositor-only transform/opacity, ZERO backdrop-filter,
  * ZERO filter animations, ZERO box-shadow animations, >= 20px ten-foot type floor.
  */
+
+@font-face {
+  font-family: "Fraunces";
+  src: url("fonts/fraunces-soft-semibold.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: block;
+}
 
 @font-face {
   font-family: "Plus Jakarta Sans";
@@ -68,7 +76,8 @@
   --plate: rgba(242, 239, 234, 0.065);
   --plate-strong: rgba(242, 239, 234, 0.12);
   --ink: #f2efea;
-  --focus-ring: #f2efea;
+  --lamp: #e9dabb;
+  --focus-ring: var(--lamp);
   --body: #ddd8d0;
   --stone: #b8b1a7;
   --pewter: #888178;
@@ -367,7 +376,7 @@ body.playing .app {
 }
 
 .hero-title {
-  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-family: "Fraunces", Georgia, "Times New Roman", serif;
   font-size: 64px;
   font-weight: 600;
   line-height: 1.06;
@@ -644,7 +653,7 @@ body.playing .app {
 }
 
 .empty-title {
-  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-family: "Fraunces", Georgia, "Times New Roman", serif;
   font-size: 48px;
   font-weight: 600;
   letter-spacing: -0.02em;
@@ -684,7 +693,7 @@ body.playing .app {
   padding: 0 20px;
   margin-bottom: 8px;
   border-radius: 10px;
-  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-family: "Fraunces", Georgia, "Times New Roman", serif;
   font-size: 38px;
   font-weight: 600;
   letter-spacing: -0.015em;
@@ -737,7 +746,7 @@ body.playing .app {
 }
 
 .detail-title {
-  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-family: "Fraunces", Georgia, "Times New Roman", serif;
   font-size: 56px;
   font-weight: 600;
   letter-spacing: -0.025em;
@@ -870,7 +879,7 @@ body.playing .app {
 }
 
 .series-title {
-  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-family: "Fraunces", Georgia, "Times New Roman", serif;
   font-size: 52px;
   font-weight: 600;
   letter-spacing: -0.025em;
@@ -914,7 +923,7 @@ body.playing .app {
 }
 
 .season-name {
-  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-family: "Fraunces", Georgia, "Times New Roman", serif;
   font-size: 32px;
   font-weight: 600;
   letter-spacing: -0.015em;
@@ -983,7 +992,7 @@ body.playing .app {
 }
 
 .ep-title {
-  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-family: "Fraunces", Georgia, "Times New Roman", serif;
   font-size: 30px;
   font-weight: 600;
   letter-spacing: -0.015em;
@@ -1190,7 +1199,7 @@ body.playing .app {
 }
 
 .inspector-title {
-  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-family: "Fraunces", Georgia, "Times New Roman", serif;
   font-size: 36px;
   font-weight: 600;
   letter-spacing: -0.02em;
@@ -1315,7 +1324,7 @@ body.playing .app {
 }
 
 .wall-view-title {
-  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-family: "Fraunces", Georgia, "Times New Roman", serif;
   font-size: 48px;
   font-weight: 600;
   letter-spacing: -0.02em;
@@ -1365,7 +1374,7 @@ body.playing .app {
 }
 
 .modal-title {
-  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-family: "Fraunces", Georgia, "Times New Roman", serif;
   font-size: 44px;
   font-weight: 600;
   letter-spacing: -0.02em;
@@ -1403,7 +1412,7 @@ body.playing .app {
 }
 
 .picker-res {
-  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-family: "Fraunces", Georgia, "Times New Roman", serif;
   font-size: 36px;
   font-weight: 600;
   letter-spacing: -0.02em;
@@ -1574,7 +1583,7 @@ body.playing .app {
 }
 
 .osd-title {
-  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-family: "Fraunces", Georgia, "Times New Roman", serif;
   font-size: 44px;
   font-weight: 600;
   letter-spacing: -0.02em;
@@ -1630,7 +1639,7 @@ body.playing .app {
 .osd-scrub-fill {
   width: 100%;
   height: 100%;
-  background: var(--dye-line);
+  background: var(--lamp);
   transform-origin: left center;
   transform: scaleX(0);
   will-change: transform;
@@ -1777,7 +1786,7 @@ body.playing .app {
 }
 
 .up-next-title {
-  font-family: "Plus Jakarta Sans", "Noto Sans", sans-serif;
+  font-family: "Fraunces", Georgia, "Times New Roman", serif;
   font-size: 30px;
   font-weight: 600;
   letter-spacing: -0.015em;

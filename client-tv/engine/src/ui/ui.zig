@@ -362,7 +362,7 @@ pub const VelvetUi = struct {
         return theme.rgbColor(self.ui_dye.line, 255.0 * a);
     }
 
-    /// Velvet v3 horizontal lockup (Notched Swatch 32x32 / 28px visible + Syne 800 lowercase "velvet" at 32px).
+    /// Velvet v3 horizontal lockup (Notched Swatch 32x32 / 28px visible + Fraunces Soft SemiBold lowercase "velvet" at 36px).
     /// Always anchored in Velvet Oxblood against-nap (#3D0C15) + sheen (#7A1E2E) matching velvet-lockup-dark.svg.
     /// This is the sole call site of `FONT_BRAND` across the TV engine.
     fn brandLockup(self: *VelvetUi, a: f32) void {
@@ -378,20 +378,21 @@ pub const VelvetUi = struct {
             .sheen_col = theme.rgbNorm(ox.sheen, 1.0),
             .alpha = a,
         } } });
-        text("velvet", theme.FONT_BRAND, theme.SIZE_WORDMARK, theme.fade(theme.rgba(245, 239, 234, 255), a), 36);
+        text("velvet", theme.FONT_BRAND, theme.SIZE_WORDMARK, theme.fade(theme.rgba(245, 239, 234, 255), a), 40);
         close();
     }
 
-    /// Velvet v3 focused button/chip/key fill: With-Nap top to soft against-nap bottom, 2px inset Warm Ivory ring.
+    /// Velvet felt focused button/chip/key fill: With-Nap top to soft against-nap bottom,
+    /// grazed by a 2px Quiet Champagne (#E9DABB) lamplight rim and subtle warm halo.
     fn focusedButtonPill(self: *VelvetUi, radius: f32, spread: f32, a: f32) ?*anyopaque {
         const bot = core.Rgb.lerp(self.ui_dye.with, self.ui_dye.against, 0.35);
         return self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
             .fill_top = theme.rgbNorm(self.ui_dye.with, a),
             .fill_bottom = theme.rgbNorm(bot, a),
-            .border_color = .{ theme.N_FOCUS_RING[0], theme.N_FOCUS_RING[1], theme.N_FOCUS_RING[2], 0.96 * a },
+            .border_color = .{ theme.N_LAMP[0], theme.N_LAMP[1], theme.N_LAMP[2], 0.94 * a },
             .border_width = 2.0,
-            .glow_color = theme.rgb3(self.ui_dye.sheen),
-            .glow_strength = 0.18 * a,
+            .glow_color = theme.RGB_LAMP,
+            .glow_strength = 0.16 * a,
             .glow_spread = spread,
             .corner_radius = radius,
             .fill_fraction = 0.0,
@@ -399,17 +400,18 @@ pub const VelvetUi = struct {
         } } });
     }
 
-    /// Velvet v3 focused row ground: against-nap brushed with 35% with-nap at top, 2px inset Warm Ivory ring.
+    /// Velvet felt focused row ground: against-nap brushed with 35% with-nap at top,
+    /// grazed by a 2px Quiet Champagne (#E9DABB) lamplight rim and subtle warm glow.
     fn lamp(self: *VelvetUi, radius: f32, spread: f32, fill_alpha: f32, a: f32) ?*anyopaque {
+        _ = fill_alpha;
         const top = core.Rgb.lerp(self.ui_dye.against, self.ui_dye.with, 0.35);
-        const fill_a = if (fill_alpha < 0.05) 0.55 * a else 0.92 * a;
         return self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
-            .fill_top = theme.rgbNorm(top, fill_a),
-            .fill_bottom = theme.rgbNorm(self.ui_dye.against, fill_a),
-            .border_color = .{ theme.N_FOCUS_RING[0], theme.N_FOCUS_RING[1], theme.N_FOCUS_RING[2], a },
+            .fill_top = theme.rgbNorm(top, 0.94 * a),
+            .fill_bottom = theme.rgbNorm(self.ui_dye.against, 0.96 * a),
+            .border_color = .{ theme.N_LAMP[0], theme.N_LAMP[1], theme.N_LAMP[2], 0.92 * a },
             .border_width = 2.0,
-            .glow_color = theme.rgb3(self.ui_dye.sheen),
-            .glow_strength = 0.16 * a,
+            .glow_color = theme.RGB_LAMP,
+            .glow_strength = 0.14 * a,
             .glow_spread = spread,
             .corner_radius = radius,
             .fill_fraction = 0.0,
@@ -688,8 +690,8 @@ pub const VelvetUi = struct {
             .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else theme.withAlpha(theme.COLOR_INK, if (done) 72 else 40), .width = clay_wrap.borderAll(1) },
             .custom = .{ .customData = glow },
         });
-        const fg = if (focused) self.dyeInk(1.0) else if (done) theme.COLOR_INK else theme.COLOR_STONE;
-        self.icon(.check, 18, theme.norm(if (focused) self.dyeInk(1.0) else if (done) self.dyeLine(1.0) else theme.COLOR_STONE));
+        const fg = if (focused or done) theme.COLOR_INK else theme.COLOR_STONE;
+        self.icon(.check, 18, theme.norm(if (focused or done) theme.COLOR_LAMP else theme.COLOR_STONE));
         text(label, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_HINT, fg, @intFromFloat(h));
         close();
     }
@@ -1594,9 +1596,9 @@ pub const VelvetUi = struct {
         });
         if (size <= theme.SIZE_HINT and label.len > 1) {
             // Action keys read as micro-caps with generous tracking
-            text(label, theme.tracked(if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, size, 0.08), size - 2, if (focused) self.dyeInk(1.0) else theme.COLOR_STONE, 30);
+            text(label, theme.tracked(if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, size, 0.08), size - 2, if (focused) theme.COLOR_INK else theme.COLOR_STONE, 30);
         } else {
-            text(label, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, size, if (focused) self.dyeInk(1.0) else theme.COLOR_STONE, 34);
+            text(label, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, size, if (focused) theme.COLOR_INK else theme.COLOR_STONE, 34);
         }
         close();
     }
@@ -3269,7 +3271,7 @@ pub const VelvetUi = struct {
             .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else theme.withAlpha(theme.COLOR_INK, 44.0 * a), .width = clay_wrap.borderAll(1) },
             .custom = .{ .customData = glow },
         });
-        const fg = if (focused) self.dyeInk(a) else theme.fade(theme.COLOR_INK, a);
+        const fg = theme.fade(theme.COLOR_INK, a);
         self.icon(ic, if (ic == .restart) 24 else 20, theme.norm(fg));
         text(label, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BUTTON, fg, 34);
         close();
@@ -3822,13 +3824,13 @@ pub const VelvetUi = struct {
                 .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             },
-            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else if (primary) self.dyeAgainst(1.0) else theme.rgba(242, 239, 234, 20),
+            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else if (primary) theme.rgbColor(self.ui_dye.with, 238) else theme.rgba(242, 239, 234, 20),
             .cornerRadius = clay_wrap.cornerRadius(12),
-            .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else if (primary) self.dyeSheen(0.55) else theme.withAlpha(theme.COLOR_INK, 40), .width = clay_wrap.borderAll(1) },
+            .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else if (primary) theme.withAlpha(theme.COLOR_LAMP, 110) else theme.withAlpha(theme.COLOR_INK, 40), .width = clay_wrap.borderAll(1) },
             .clip = .{ .horizontal = true },
             .custom = .{ .customData = glow },
         });
-        const fg = if (focused or primary) self.dyeInk(1.0) else theme.COLOR_INK;
+        const fg = theme.COLOR_INK;
         const icon_sz: f32 = if (ic == .restart) 24 else if (ic == .remove or ic == .undo) 22 else 20;
         const font = if (focused or primary) theme.FONT_BOLD else theme.FONT_REGULAR;
         const fitted = self.fitText(label, font, theme.SIZE_BUTTON, 18, @max(64.0, width - 40.0 - icon_sz - 12.0));
@@ -4361,17 +4363,17 @@ pub const VelvetUi = struct {
         open(.{
             .layout = .{ .sizing = fixed(saved_w, 4) },
             .floating = .{ .offset = .{ .x = 0, .y = 10 }, .zIndex = 62, .attachTo = clay.CLAY_ATTACH_TO_PARENT },
-            .backgroundColor = self.dyeLine(0.32 * a),
+            .backgroundColor = theme.withAlpha(theme.COLOR_LAMP, 82.0 * a),
             .cornerRadius = clay_wrap.cornerRadius(2),
         });
         close();
-        // Live dyed fill
+        // Live Quiet Champagne lamplight filament
         if (lamp_frac > 0.005) {
             const fill_w = @min(track_w, @max(4.0, track_w * lamp_frac));
             open(.{
                 .layout = .{ .sizing = fixed(fill_w, 4) },
                 .floating = .{ .offset = .{ .x = 0, .y = 10 }, .zIndex = 63, .attachTo = clay.CLAY_ATTACH_TO_PARENT },
-                .backgroundColor = self.dyeLine(a),
+                .backgroundColor = theme.fade(theme.COLOR_LAMP, a),
                 .cornerRadius = clay_wrap.cornerRadius(2),
             });
             close();
@@ -4412,14 +4414,14 @@ pub const VelvetUi = struct {
     fn cueStopDot(self: *VelvetUi, cx: f32, cy: f32, lit: bool, dye_ring: bool, a: f32, z: i16, attach_parent: bool) void {
         const size: f32 = if (lit) 18.0 else 14.0;
         const rad: f32 = size * 0.5;
-        const line_n = theme.rgbNorm(self.ui_dye.line, a);
+        const lamp_n = [4]f32{ theme.N_LAMP[0], theme.N_LAMP[1], theme.N_LAMP[2], a };
         const pill = custom.CustomElement{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
-            .fill_top = if (lit) line_n else .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], a },
-            .fill_bottom = if (lit) line_n else .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], a },
-            .border_color = if (lit) .{ 0, 0, 0, 0 } else if (dye_ring) theme.rgbNorm(self.ui_dye.line, 0.90 * a) else .{ theme.N_PEWTER[0], theme.N_PEWTER[1], theme.N_PEWTER[2], 0.85 * a },
+            .fill_top = if (lit) lamp_n else .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], a },
+            .fill_bottom = if (lit) lamp_n else .{ theme.N_CANVAS[0], theme.N_CANVAS[1], theme.N_CANVAS[2], a },
+            .border_color = if (lit) .{ 0, 0, 0, 0 } else if (dye_ring) .{ theme.N_LAMP[0], theme.N_LAMP[1], theme.N_LAMP[2], 0.85 * a } else .{ theme.N_PEWTER[0], theme.N_PEWTER[1], theme.N_PEWTER[2], 0.85 * a },
             .border_width = if (lit) 0.0 else 2.0,
-            .glow_color = theme.rgb3(self.ui_dye.sheen),
-            .glow_strength = if (lit) 0.22 * a else 0.0,
+            .glow_color = theme.RGB_LAMP,
+            .glow_strength = if (lit) 0.20 * a else 0.0,
             .glow_spread = 14.0,
             .corner_radius = rad,
             .fill_fraction = 0.0,
@@ -4540,17 +4542,17 @@ pub const VelvetUi = struct {
         open(.{
             .layout = .{ .sizing = fixed(saved_w, 4.0) },
             .floating = rootFloat(track_x, track_y, 71),
-            .backgroundColor = self.dyeLine(0.30 * a),
+            .backgroundColor = theme.withAlpha(theme.COLOR_LAMP, 78.0 * a),
             .cornerRadius = clay_wrap.cornerRadius(2),
         });
         close();
-        // Active dyed fill tracking lamp_frac spring
+        // Active Quiet Champagne lamplight fill tracking lamp_frac spring
         if (lamp_frac > 0.005) {
             const fill_w = @min(track_w, @max(4.0, track_w * lamp_frac));
             open(.{
                 .layout = .{ .sizing = fixed(fill_w, 4.0) },
                 .floating = rootFloat(track_x, track_y, 72),
-                .backgroundColor = self.dyeLine(a),
+                .backgroundColor = theme.fade(theme.COLOR_LAMP, a),
                 .cornerRadius = clay_wrap.cornerRadius(2),
             });
             close();
@@ -4948,7 +4950,7 @@ pub const VelvetUi = struct {
             .custom = .{ .customData = self.allocCustom(.{ .kind = .scrub_bar, .payload = .{ .scrub_bar = .{
                 .fraction = app.playback.displayProgressFraction(app.seek_step),
                 .focused = app.playback.osd_control == .scrub,
-                .accent_rgb = self.ui_dye.line,
+                .accent_rgb = .{ .r = theme.RGB_LAMP[0], .g = theme.RGB_LAMP[1], .b = theme.RGB_LAMP[2] },
                 .alpha = a,
                 .thin = false,
                 .skip_spans = skip_spans,
@@ -5246,7 +5248,7 @@ pub const VelvetUi = struct {
             .cornerRadius = clay_wrap.cornerRadius(12),
             .custom = .{ .customData = glow },
         });
-        const btn_fg = self.dyeInk(a);
+        const btn_fg = theme.fade(theme.COLOR_INK, a);
         self.icon(.play, 16, theme.norm(btn_fg));
         text(btn_label, theme.FONT_BOLD, theme.SIZE_BODY, btn_fg, 28);
         close();
@@ -5277,7 +5279,7 @@ pub const VelvetUi = struct {
                 .cornerRadius = clay_wrap.cornerRadius(2),
             });
             const fill_w = @max(4.0, bar_w * fill_up);
-            rect(fill_w, 4.0, self.dyeLine(a), 2.0);
+            rect(fill_w, 4.0, theme.fade(theme.COLOR_LAMP, a), 2.0);
             close();
         }
         close();
@@ -5319,7 +5321,7 @@ pub const VelvetUi = struct {
             .custom = .{ .customData = pill_bg },
         });
         const is_anime = if (app.playback_queue.payload) |*q| (q.active and q.is_anime) else false;
-        const ink = self.dyeInk(a);
+        const ink = theme.fade(theme.COLOR_INK, a);
         text(kind.skipLabelFor(is_anime), theme.FONT_BOLD, theme.SIZE_BUTTON, ink, 30);
         close();
         close();
@@ -5846,12 +5848,12 @@ pub const VelvetUi = struct {
             .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
             .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
         } });
-        const fg_c = if (focused) self.dyeInk(a) else theme.fade(theme.COLOR_INK, a);
+        const fg_c = theme.fade(theme.COLOR_INK, a);
         self.icon(ic, 20, theme.norm(fg_c));
         text(label, if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BUTTON, fg_c, 34);
         close();
         growY();
-        // Crisp 4px bottom progress bar filling 0->100% inside the focused dyed pill
+        // Crisp 4px Quiet Champagne lamplight progress bar filling 0->100% inside the focused velvet pill
         if (countdown and focused) {
             const bar_w: f32 = if (fixed_w > 48.0) fixed_w - 44.0 else 220.0;
             open(.{
@@ -5859,18 +5861,18 @@ pub const VelvetUi = struct {
                     .sizing = fixed(bar_w, 4),
                     .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
                 },
-                .backgroundColor = theme.rgba(245, 239, 234, 52.0 * a),
+                .backgroundColor = theme.rgba(242, 239, 234, 46.0 * a),
                 .cornerRadius = clay_wrap.cornerRadius(2),
             });
             const fill_w = @max(4.0, bar_w * std.math.clamp(fill_up, 0.0, 1.0));
-            rect(fill_w, 4.0, self.dyeInk(a), 2.0);
+            rect(fill_w, 4.0, theme.fade(theme.COLOR_LAMP, a), 2.0);
             close();
             space(1, 5);
         }
         close();
     }
 
-    /// OSD pill: dyed With-Nap + 2px inset Warm Ivory ring when focused, quiet translucent plate when resting.
+    /// OSD pill: dyed With-Nap velvet + 2px Quiet Champagne lamplight rim when focused, quiet translucent plate when resting.
     fn osdButton(self: *VelvetUi, label: []const u8, value: []const u8, ic: custom.IconKind, focused: bool, a: f32) void {
         self.osdButtonW(label, value, ic, focused, a, 220.0);
     }
@@ -5890,8 +5892,8 @@ pub const VelvetUi = struct {
             .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else theme.withAlpha(theme.COLOR_INK, 34.0 * a), .width = clay_wrap.borderAll(1) },
             .custom = .{ .customData = glow },
         });
-        const fg_primary = if (focused) self.dyeInk(a) else theme.fade(theme.COLOR_INK, a);
-        const fg_secondary = if (focused) self.dyeInk(a) else theme.fade(theme.COLOR_STONE, a);
+        const fg_primary = theme.fade(theme.COLOR_INK, a);
+        const fg_secondary = if (focused) theme.fade(theme.COLOR_LAMP, a) else theme.fade(theme.COLOR_STONE, a);
         self.icon(ic, 18, theme.norm(fg_primary));
         if (value.len > 0) {
             const val_font = if (focused) theme.FONT_BOLD else theme.FONT_REGULAR;

@@ -10,7 +10,7 @@ disagree, **the code wins**. Fix whichever one is wrong, and log anything left u
 
 | Document | Owns |
 | :--- | :--- |
-| [`assets/brand/BRAND.md`](../assets/brand/BRAND.md) | The approved **Nap × Oxblood** (v3) identity: Notched Swatch mark, `Syne` wordmark, 5-dye Swatch Book, and master asset inventory |
+| [`assets/brand/BRAND.md`](../assets/brand/BRAND.md) | The approved **Nap × Oxblood** (v3) identity: Notched Swatch mark, `Fraunces` Soft wordmark, 5-dye Swatch Book, and master asset inventory |
 | [`docs/images/`](images/) | Curated simulator & web-remote showcase captures |
 | [`docs/ARCHITECTURE.md`](ARCHITECTURE.md) | System design: why the TV UI floats over a hardware `SurfaceView` |
 | **This document** | The unified rules: tokens, Swatch Book, type, materials, motion, surface playbooks, voice |
@@ -49,12 +49,12 @@ FILM-ADAPTIVE SWATCH BOOK (5 OKLCH-BALANCED DYES)
   Terracotta Rust #8A321C · Deep Teal #1A5263
 
 UNIFIED OFL TYPE STACK (TV · WEB REMOTE · SITE)
-  Syne 800            Brand display & lowercase "velvet" wordmark ONLY (never film titles)
-  Plus Jakarta Sans   All app UI, 10-ft & phone film titles, body copy (400–700)
-  JetBrains Mono      Hardware-truth telemetry, timestamps, CLI & install blocks (400–500)
+  Fraunces Soft 600   Brand display, lowercase "velvet" wordmark, site headlines & editorial titles (SOFT=100, opsz=72)
+  Plus Jakarta Sans   All app UI, buttons, controls, synopses & body copy (400–700)
+  JetBrains Mono      Hardware-truth telemetry, timestamps, pair codes, CLI & install blocks (400–500)
   Noto Sans JP        CJK anime title fallback (400–700)
 
-MARKS: Notched Swatch (pinking-shears V-notch, diagonal nap split) + Syne "velvet" wordmark.
+MARKS: Notched Swatch (pinking-shears V-notch, diagonal nap split) + Fraunces Soft "velvet" wordmark.
        Standalone swatch on icons/favicons; standalone wordmark on debossed supergraphics;
        clean horizontal lockup in navbars, banners, and documentation.
 ```
@@ -90,8 +90,8 @@ MARKS: Notched Swatch (pinking-shears V-notch, diagonal nap split) + Syne "velve
 | Mark | What it is | Master files |
 | :--- | :--- | :--- |
 | **Notched Swatch** | A soft rounded upholstery square (`rx = 12.5` on `100×100`) with a crisp pinking-shears `V`-notch cut from the bottom center (`x 40.625 → 50 → 59.375`), split diagonally into a lighter with-nap plane and darker against-nap plane | `velvet-mark-color.svg`, `velvet-mark-mono-light.svg`, `velvet-mark-mono-dark.svg`, `velvet-favicon-32.svg` (micro-cut) |
-| **`velvet` wordmark** | Lowercase `velvet` set in `Syne 800` at `-0.04em` tracking, outlined to font-independent SVG paths (`viewBox 0 0 498.7 110.5`) | `velvet-wordmark-dark.svg` (`#F5EFEA`), `velvet-wordmark-light.svg` (`#0A0908`) |
-| **Horizontal lockup** | Notched Swatch paired to the left of the outlined `Syne 800` `velvet` wordmark | `velvet-lockup-dark.svg`, `velvet-lockup-light.svg` |
+| **`velvet` wordmark** | Lowercase `velvet` set in `Fraunces` Soft SemiBold (`wght: 600`, `SOFT: 100`, `opsz: 72`) at `-0.028em` tracking, outlined to font-independent SVG paths (`viewBox 0 0 308 112`) | `velvet-wordmark-dark.svg` (`#F5EFEA`), `velvet-wordmark-light.svg` (`#0A0908`) |
+| **Horizontal lockup** | Notched Swatch paired to the left of the outlined `Fraunces` Soft SemiBold `velvet` wordmark (`viewBox 0 0 414 128`) | `velvet-lockup-dark.svg`, `velvet-lockup-light.svg` |
 
 ### 2.2 Pairing & reduction rules
 
@@ -115,7 +115,7 @@ MARKS: Notched Swatch (pinking-shears V-notch, diagonal nap split) + Syne "velve
 ### 2.4 Misuse
 
 - ✗ Swapping the initial `v` of `velvet` for the Notched Swatch
-- ✗ Using `Syne` for movie titles, episode titles, synopses, or dense UI copy
+- ✗ Using `Fraunces` for dense body paragraphs, buttons, or hardware-truth telemetry (keep those in `Plus Jakarta Sans` and `JetBrains Mono`)
 - ✗ Neon strokes, outer glow halos, gold-on-black private-club gradients, film reels, or play-button triangles as the mark
 - ✗ Mid-tone or bright upholstery fills flooding the 2AM OLED TV browse/playback canvas
 
@@ -162,6 +162,7 @@ On 10-foot TV surfaces and dark in-app shells, the ground stays deep warm minera
 | Stone | `#B8B1A7` | Secondary text, icons |
 | Pewter | `#888178` | Tertiary hints, micro-caps labels |
 | Divider | `rgba(242,239,234,0.12)` | Hairlines and card borders |
+| **Quiet Champagne** (`--lamp`) | `#E9DABB` | Subtle lamplight highlights only — focus rims, ambient lamp bloom, bevel top-sheen, thin scrub/countdown filaments, active tab icon, hero kicker. Never replaces velvet felt surfaces as a solid fill. |
 
 ### 3.4 Functional state colors
 
@@ -186,16 +187,16 @@ Every face is SIL OFL-licensed and bundled locally (zero remote font requests at
 
 | Role | Family | Files | Strict Rule |
 | :--- | :--- | :--- | :--- |
-| **Brand Display ONLY** | **Syne 800** | `web-remote/fonts/syne-variable.woff2`, `site/public/assets/fonts/syne-variable.woff2` | Lowercase `velvet` wordmark, debossed hero supergraphics, short display headlines, TV banner. **Never** used on movie/show titles or dense UI. |
-| **All App UI & Film Titles** | **Plus Jakarta Sans** (`400–700`) | `web-remote/fonts/plus-jakarta-sans-variable.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | Every movie/episode title, section heading, button, sheet, and body paragraph across web, `/remote`, and TV. |
-| **Hardware Telemetry & CLI** | **JetBrains Mono** (`400–500`) | `web-remote/fonts/jetbrains-mono-variable.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | Codec lines, timestamps (`Ends at 9:42 PM`), bitrate specs, and copyable install commands. |
+| **Brand Display & Editorial Titles** | **Fraunces** (`SOFT 100`, `opsz 72`, `400–700`, SemiBold `600` lead) | `web-remote/fonts/fraunces-variable.woff2`, `site/public/assets/fonts/fraunces-variable.woff2`, `client-tv/webos/fonts/fraunces-soft-semibold.woff2` | Lowercase `velvet` wordmark, debossed hero supergraphics, site headlines, TV banner, and 10-ft / phone film & section titles. |
+| **App UI & Body Copy** | **Plus Jakarta Sans** (`400–700`) | `web-remote/fonts/plus-jakarta-sans-variable.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | Every button, label, metadata line, synopsis, and body paragraph across web, `/remote`, and TV. |
+| **Hardware Telemetry & CLI** | **JetBrains Mono** (`400–500`) | `web-remote/fonts/jetbrains-mono-variable.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | Codec lines, timestamps (`Ends at 9:42 PM`), pair codes, bitrate specs, and copyable install commands. |
 | **CJK Anime Fallback** | **Noto Sans JP** (`400–700`) | System / bundled CJK fallback | Native AniList & SeaDex anime titles (`葬送のフリーレン`). |
 
 **TV font atlas** (`render/text.zig` / `bake_atlas.zig`): five baked static OFL cuts — Plus Jakarta Sans
-Regular, SemiBold, Bold, JetBrains Mono Medium, and Syne ExtraBold (`FONT_BRAND`, restricted to the
-lowercase `velvet` lockup). Titles at ≥40px get automatic `-0.025em` tracking. The baked atlas covers
-ASCII, Latin-1, Latin Extended-A and typographic punctuation, so curly quotes, `…`, `–`, `·` and
-accented titles render correctly.
+Regular and Bold, Fraunces Soft SemiBold (`FONT_TITLE` for titles/headers/drawer/episodes and `FONT_BRAND`
+at 36px / `-0.028em` for the lowercase `velvet` lockup), and JetBrains Mono Medium. Titles at ≥40px get
+automatic `-0.025em` tracking. The baked atlas covers ASCII, Latin-1, Latin Extended-A and typographic
+punctuation, so curly quotes, `…`, `–`, `·` and accented titles render correctly.
 
 ### 4.2 10-foot TV type scale
 
@@ -203,14 +204,14 @@ Pixels at the `1920×1080` virtual canvas (`client-tv/engine/src/ui/theme.zig`, 
 
 | Token | px | Face | Use |
 | :--- | ---: | :--- | :--- |
-| `SIZE_HERO_SERIF` | 64 | Plus Jakarta Sans SemiBold (600) | Hero title fallback (`-0.025em`); pair code uses `FONT_MONO` 64 (`+0.06em`) |
-| `SIZE_OSD_TITLE` | 44 | Plus Jakarta Sans SemiBold (600) | Playback OSD title |
-| `SIZE_DRAWER_MAJOR` | 40 | Plus Jakarta Sans SemiBold (600) | Drawer: Movies · TV Shows · Anime |
-| `SIZE_SEASON` | 36 | Plus Jakarta Sans SemiBold (600) | Season names, modal titles ("Phone Pairing") |
-| `SIZE_EPISODE_TITLE_FOCUS` | 36 | Plus Jakarta Sans SemiBold (600) | Focused episode row |
-| `SIZE_WORDMARK` | 32 | **Syne ExtraBold (800)** (`FONT_BRAND`) | `velvet` lockup beside the 32×32 (28px visible) Oxblood Notched Swatch (sole `FONT_BRAND` call site) |
-| `SIZE_EPISODE_TITLE` | 30 | Plus Jakarta Sans SemiBold (600) | Episode rows |
-| `SIZE_STRIP` | 30 | Plus Jakarta Sans SemiBold (600) | Genre / List word strip |
+| `SIZE_HERO_SERIF` | 64 | **Fraunces Soft SemiBold (600)** | Hero title fallback (`-0.025em`); pair code uses `FONT_MONO` 64 (`+0.06em`) |
+| `SIZE_OSD_TITLE` | 44 | **Fraunces Soft SemiBold (600)** | Playback OSD title |
+| `SIZE_DRAWER_MAJOR` | 40 | **Fraunces Soft SemiBold (600)** | Drawer: Movies · TV Shows · Anime |
+| `SIZE_SEASON` | 36 | **Fraunces Soft SemiBold (600)** | Season names, modal titles ("Phone Pairing") |
+| `SIZE_EPISODE_TITLE_FOCUS` | 36 | **Fraunces Soft SemiBold (600)** | Focused episode row |
+| `SIZE_WORDMARK` | 36 | **Fraunces Soft SemiBold (600)** (`FONT_BRAND`) | `velvet` lockup beside the 32×32 (28px visible) Oxblood Notched Swatch (sole `FONT_BRAND` call site) |
+| `SIZE_EPISODE_TITLE` | 30 | **Fraunces Soft SemiBold (600)** | Episode rows |
+| `SIZE_STRIP` | 30 | **Fraunces Soft SemiBold (600)** | Genre / List word strip |
 | `SIZE_DRAWER_MINOR` | 26 | Plus Jakarta Sans Regular (400) | Drawer: Search · Settings |
 | `SIZE_NAV` / `SIZE_TAB` | 26 | Plus Jakarta Sans Regular / Bold | Top-bar section label, tab bar |
 | `SIZE_CLOCK` | 24 | **JetBrains Mono Medium (500)** | Living-room clock, OSD timecodes (tabular figures, zero jitter) |
@@ -260,9 +261,10 @@ From `web-remote/styles.css` (Velvet v3 Nap × Oxblood):
 
 | Element | Spec |
 | :--- | :--- |
-| Brand wordmark | Inline outlined Notched Swatch + `Syne 800` lowercase `velvet` lockup SVG (`22px` tall) |
-| Body & headings | `Plus Jakarta Sans` (`400–700`, variable WOFF2 preloaded). `Noto Sans` stays as glyph fallback. Movie/episode titles and sheet headings use `Plus Jakarta Sans 600` — never `Syne` |
-| Pair code | `Plus Jakarta Sans 600` `36px`, `+0.08em`, tabular numerals |
+| Brand wordmark | Inline outlined Notched Swatch + `Fraunces` Soft SemiBold lowercase `velvet` lockup SVG (`22px` tall) |
+| Editorial titles & sheets | `Fraunces` (`SOFT 100`, `opsz 72`, `400–700`, variable WOFF2 preloaded) for Now Playing, idle, detail, rail, and sheet titles |
+| Body & controls | `Plus Jakarta Sans` (`400–700`, variable WOFF2 preloaded). `Noto Sans` stays as glyph fallback |
+| Pair code | `JetBrains Mono` `36px`, `+0.08em`, tabular numerals |
 | OK key label | `Plus Jakarta Sans 600` `14.5px`, `+0.14em` |
 | Panel labels | `Plus Jakarta Sans 600` `13px`, active dye muted ink (`--accent-text`) |
 | Badges, timecode, pair input, sleep pills | `JetBrains Mono` (`400–600`, preloaded, `11–18px`). The pair input uses `+0.14em` |
@@ -446,12 +448,12 @@ parallax: it moves one text block on a paused screen, never layers against each 
 
 **Do**
 - Keep **one** metadata line (`Year · Cert · Runtime · Ends at`) and **two** synopsis lines on Browse.
-- Use real Clearlogos. Fall back to Plus Jakarta Sans SemiBold set in Warm Ivory (`-0.025em`), never to Syne.
+- Use real Clearlogos. Fall back to Fraunces Soft SemiBold set in Warm Ivory (`-0.025em`).
 - Show a Stone star and one decimal place in the right metadata column of each rated anime
   spine entry when at least two entries have AniList scores. Keep TV scores free of provider names, badges, and
   color coding. Phone Remote Title Detail can add one Stone provenance word, as in
   `★ 8.6 · AniList`.
-- Show progress as slim bars (`4px`, Warm Ivory on cards, active `dye.line` on detail/OSD) or radial rings. Show watched as a quiet check.
+- Show progress as slim bars (`4px`, Quiet Champagne `#E9DABB` lamplight filaments on OSD, start-time tracks, and countdowns) or radial rings. Show watched as a quiet check.
 - State hardware truth plainly in source rows: optical badge, cached state, remux, size.
 - Put remote hints at the bottom in 22px Stone, with the key name (`OK`, `Back`) in Bold ivory:
   on Browse the left hint names where Back steps out to (`Back  A24` / `Back  HBO` /
@@ -461,7 +463,7 @@ parallax: it moves one text block on a paused screen, never layers against each 
   does an empty shelf (`Nothing here yet` · `Try another studio.`).
 
 **Don't**
-- No neon, saturated badges, pill clusters, or retired Quiet Champagne (`#E9DABB`) accents.
+- No neon, saturated badges, pill clusters, retired iris hexes, or solid cream/champagne surface fills replacing dyed velvet controls.
 - No hover states or cursor assumptions. Everything is D-pad.
 - No text smaller than 20px. Don't put text over art without a scrim.
 - Don't cover the center of the picture during playback.
@@ -495,7 +497,7 @@ scale, not brackets in other colors.
 
 - **Banner** (`velvet_banner.xml`, `320×180dp`): Mineral Obsidian `#0A0908` ground with a deep
   Oxblood radial glow (`#5C1420 → #3D0C15 → #0A0908`), centered Velvet v3 horizontal lockup
-  (Oxblood Notched Swatch + Syne 800 lowercase `velvet` in `#F5EFEA`), and a quiet inset hairline
+  (Oxblood Notched Swatch + Fraunces Soft SemiBold lowercase `velvet` in `#F5EFEA`), and a quiet inset hairline
   border.
 - **Adaptive background** (`ic_velvet_background.xml`): obsidian-to-espresso radial gradient
   (`#181112 → #0A0908`) with a subtle Oxblood vignette. No mark lives in the background layer.
@@ -509,16 +511,16 @@ scale, not brackets in other colors.
 
 ### 6.4 Mobile Web Remote PWA (`web-remote/`)
 
-- **Identity:** inline Notched Swatch + `Syne 800` `velvet` lockup header (`22px` outlined SVG, `aria-label="Velvet"`), Notched Swatch favicon and PWA icons. Manifest `name` is "Velvet Remote", `short_name` is "Velvet", and `theme_color` / `background_color` are `#0A0908`, so splash and status bar match the canvas.
+- **Identity:** inline Notched Swatch + `Fraunces` Soft SemiBold `velvet` lockup header (`22px` outlined SVG, `aria-label="Velvet"`), Notched Swatch favicon and PWA icons. Manifest `name` is "Velvet Remote", `short_name` is "Velvet", and `theme_color` / `background_color` are `#0A0908`, so splash and status bar match the canvas.
 - **Layout:** single column, `max-width 460px`, 16px gutters plus safe-area insets. A flex `.nav-deck` (`132–248px`, `container-type: size`) switches between the classic circular **D-Pad** and the dyed upholstery **Velvet Pad**, keeping the 4-key thumb row (`Back · Home · Trailer · Search`) clear of the bottom bar at `390×844` and `375×667`. Every touch target is **≥44px**.
-- **Color (5-Dye Film-Adaptive Swatch Book):** Obsidian `#0A0908` canvas, Espresso `#131110` surfaces, Basalt `#1C1917` controls, and Warm Ivory `#F2EFEA` focus rings (Quiet Champagne is retired). Idle/neutral states default to **Velvet Oxblood** (`#5C1420`); active films quantize `AdaptivePalette.focus_rgb` via OKLCH hue into Oxblood, Bottle Green, Warm Ochre, Terracotta Rust, or Deep Teal.
+- **Color (5-Dye Felt Swatch Book + Quiet Champagne Lamplight):** Obsidian `#0A0908` canvas, Espresso `#131110` surfaces, Basalt `#1C1917` resting controls, dyed velvet felt for all physical controls (Velvet Pad, Pause, active pills/tabs), and Quiet Champagne `#E9DABB` reserved strictly for subtle lamplight highlights (hairline bevel rims, slim scrub filament, active tab icon, focus rings). Idle/neutral states default to **Velvet Oxblood** (`#5C1420`); active films quantize `AdaptivePalette.focus_rgb` via OKLCH hue into Oxblood, Bottle Green, Warm Ochre, Terracotta Rust, or Deep Teal.
 - **Dynamic Watch Here tab:** the bottom mode bar runs 2 tabs (`Remote · Browse`) while idle and expands a center `Watch Here` tab when a stream is catchable or playing on this phone. Tapping `Watch Here` while the TV plays opens a staged confirmation pane with an explicit **`Watch here`** commit button so brushing the tab bar never pauses the living room.
 - **Bedside controls:** active Watch Here surfaces an inline `Late-night audio` switch and 5-step Sleep timer pills (`Off · 15m · 30m · 45m · End`) beneath the player while stepping the active dye down to a low-glare hairline.
 - **Icons:** 24-unit line icons, `22px`, `stroke-width 1.9`, round caps and joins. Only play, pause and stop are solid.
 - **Connections & Tonight:** Browse keeps its 3-column poster grid, retyped in `Plus Jakarta Sans` + `JetBrains Mono`. Tonight shelves keep one muted reason line (`Ends at 10:43 PM`), never two.
 
 **Do:** keep the pad deck in the thumb zone, mirror TV state honestly ("Connecting…", "No TV connected"), and keep diagnostics behind "Brain details".
-**Don't:** put text on Warm Ochre sheen (`#B36E1E`), reintroduce retired Quiet Champagne or iris hexes, or add marketing copy.
+**Don't:** put text on Warm Ochre sheen (`#B36E1E`), flood solid cream/champagne fills onto felt buttons, reintroduce retired iris hexes, or add marketing copy.
 
 ### 6.5 Fallback & recovery states
 
@@ -527,13 +529,13 @@ what to do next.
 
 - **TV fallback** (`VelvetFallbackView.kt`): shown when `libvelvet_engine.so` is missing or fails.
   Obsidian canvas with an Oxblood sheen radial halo (`#7A1E2E → #5E1220 → 0`), the **`velvet_lockup`**
-  VectorDrawable (Notched Swatch + Syne 800 `velvet`), and two Espresso `#131110` cards (radius `28`):
+  VectorDrawable (Notched Swatch + Fraunces Soft SemiBold `velvet`), and two Espresso `#131110` cards (radius `28`):
   **Brain** (Oxblood muted heading, status dots in sage or pewter, "Press OK to reconnect") and
   **Pair your phone** (80px JetBrains Mono code grouped `XXX XXX`). During playback it collapses to
   a scrimmed OSD with an Oxblood `#C45C6C` scrub fill and Mono timecodes, or a small Espresso "Trailer" pill.
 - **Brain "remote unavailable" page** (`remote_fallback()` in `http.rs`): espresso card with an
   Oxblood muted eyebrow micro-caps (`Companion Remote`), the inline outlined Notched Swatch +
-  `Syne 800` `velvet` lockup SVG, and the message in Stone. Test-locked colors.
+  `Fraunces` Soft SemiBold `velvet` lockup SVG, and the message in Stone. Test-locked colors.
 - **In-engine empty and error states:** a serif headline plus one plain sentence that names the fix
   ("Couldn’t reach your Velvet Brain", "Check brain connection and refresh").
 
@@ -670,4 +672,4 @@ canonical.
 | 3 | CSS listed `"Inter"` first but bundled only Noto Sans | **Fixed.** Inter 4.1 variable is bundled and preloaded (§4.4), per BRAND.md §3 |
 | 4 | `icon-maskable-512.png` was a flat composite with no SVG master | **Fixed.** Re-rendered from `velvet-icon-1024.svg`, which already sits inside the maskable safe circle (§2) |
 | 5 | README technology badges used ecosystem colors (`#E89B4F`, `#6C5CE7`, `#F7A41D`). `#6C5CE7` echoed the retired iris | **Fixed.** Re-tinted to brand tokens, as recommended by the Parted Curtain identity author (§6.6) |
-| 6 | **v3 Nap × Oxblood rollout** | **Complete across all 4 stages.** Stage 1 (brand masters in `assets/brand/`, OFL fonts `Syne` / `Plus Jakarta Sans` / `JetBrains Mono`, icons, OG card, and docs), Stage 2 (`web-remote/` 5-dye Swatch Book, Velvet Pad, dynamic Watch Here tab + staged commit, inline bedside controls, and `http.rs` fallback/locks), Stage 3 (`site/` `getvelvet.tv` Nap × Oxblood consumer landing page, live 5-dye Swatch Book + real Stage 2 phone captures, and Oxblood `/cla` masthead), and Stage 4 (`client-tv/` Zig/GLES engine, Android TV launcher/fallback/captions, and LG webOS Wasm/DOM shell) are all landed and verified |
+| 6 | **v3 Nap × Oxblood rollout** | **Complete across all 4 stages (updated to Fraunces Soft SemiBold display).** Stage 1 (brand masters in `assets/brand/`, OFL fonts `Fraunces` Soft SemiBold / `Plus Jakarta Sans` / `JetBrains Mono`, icons, OG card, and docs), Stage 2 (`web-remote/` 5-dye Swatch Book, Velvet Pad, dynamic Watch Here tab + staged commit, inline bedside controls, and `http.rs` fallback/locks), Stage 3 (`site/` `getvelvet.tv` Nap × Oxblood consumer landing page, live 5-dye Swatch Book + real Stage 2 phone captures, and Oxblood `/cla` masthead), and Stage 4 (`client-tv/` Zig/GLES engine, Android TV launcher/fallback/captions, and LG webOS Wasm/DOM shell) are all landed and verified |

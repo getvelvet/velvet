@@ -3,9 +3,9 @@
  */
 
 @font-face {
-  font-family: "Syne";
-  src: url("fonts/syne-variable.woff2") format("woff2");
-  font-weight: 400 800;
+  font-family: "Fraunces";
+  src: url("fonts/fraunces-variable.woff2") format("woff2");
+  font-weight: 400 700;
   font-style: normal;
   font-display: swap;
 }
@@ -64,14 +64,15 @@
   --dye-muted: #dec6ca;
   --dye-line: #c45c6c;
 
-  /* Functional signals & focus */
-  --focus: #f2efea;
+  /* Functional signals & Quiet Champagne lamplight highlight */
+  --lamp: #e9dabb;
+  --focus: #e9dabb;
   --ok: #9ac8a2;
   --warn: #e6c184;
   --error: #e5a09a;
 
   /* Type stack */
-  --display: "Syne", "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --display: "Fraunces", Georgia, "Times New Roman", serif;
   --sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
@@ -309,11 +310,11 @@ strong {
 }
 
 .wordmark-swatch-against {
-  fill: var(--dye-against);
+  fill: var(--dye-with);
 }
 
 .wordmark-swatch-sheen {
-  fill: var(--dye-sheen);
+  fill: var(--dye-line);
 }
 
 .wordmark-letters {
@@ -370,11 +371,14 @@ strong {
   padding: 0 24px;
 }
 
-/* Flat --dye-with fill ensures >= 5.5:1 contrast with --dye-ink across all five dyes (incl. Ochre). */
+/* Velvet Oxblood felt CTA kissed with a Quiet Champagne lamplight rim. */
 .button-primary {
-  background: var(--dye-with);
-  border: 1px solid color-mix(in srgb, var(--dye-sheen) 55%, transparent);
+  background: linear-gradient(155deg, var(--dye-with), var(--dye-against));
+  border: 1px solid rgb(233 218 187 / 0.44);
   color: var(--dye-ink);
+  box-shadow:
+    inset 0 1px 0 rgb(233 218 187 / 0.24),
+    0 0 22px rgb(233 218 187 / 0.08);
 }
 
 .button-block {
@@ -409,9 +413,12 @@ strong {
     border-color: var(--stone);
   }
   .button-primary:hover {
-    background: color-mix(in srgb, var(--dye-with) 84%, var(--dye-sheen));
-    border-color: var(--dye-line);
+    background: linear-gradient(155deg, var(--dye-sheen), var(--dye-with));
+    border-color: rgb(233 218 187 / 0.72);
     color: var(--dye-ink);
+    box-shadow:
+      inset 0 1px 0 rgb(233 218 187 / 0.36),
+      0 0 28px rgb(233 218 187 / 0.14);
   }
   .link-button:hover {
     color: var(--ink);
@@ -422,19 +429,19 @@ strong {
 
 h1 {
   font-family: var(--display);
-  font-weight: 800;
-  font-size: clamp(30px, 9.4vw, 68px);
-  line-height: 1.0;
-  letter-spacing: -0.04em;
+  font-weight: 600;
+  font-size: clamp(34px, 8.2vw, 72px);
+  line-height: 1.04;
+  letter-spacing: -0.025em;
   color: var(--ink);
 }
 
 h2 {
   font-family: var(--display);
-  font-weight: 800;
-  font-size: clamp(24px, 6.6vw, 42px);
-  line-height: 1.08;
-  letter-spacing: -0.03em;
+  font-weight: 600;
+  font-size: clamp(26px, 5.6vw, 44px);
+  line-height: 1.1;
+  letter-spacing: -0.022em;
   color: var(--ink);
   text-wrap: balance;
 }
@@ -452,6 +459,9 @@ h3 {
 
 .hero {
   padding: 64px 0 120px;
+  background:
+    radial-gradient(ellipse 64% 46% at 50% 0%, color-mix(in srgb, var(--dye-sheen) 26%, transparent) 0%, transparent 72%),
+    radial-gradient(ellipse 36% 24% at 50% 8%, rgb(233 218 187 / 0.06) 0%, transparent 70%);
 }
 
 .hero-copy {
@@ -461,7 +471,7 @@ h3 {
 }
 
 .hero-kicker {
-  color: var(--dye-line);
+  color: var(--lamp);
   margin-bottom: 18px;
 }
 
@@ -613,13 +623,13 @@ h3 {
 
 .deboss-bg {
   position: absolute;
-  right: -0.04em;
-  bottom: -0.18em;
+  right: -0.02em;
+  bottom: -0.14em;
   font-family: var(--display);
-  font-weight: 800;
-  font-size: clamp(96px, 16vw, 210px);
-  line-height: 0.85;
-  letter-spacing: -0.05em;
+  font-weight: 600;
+  font-size: clamp(110px, 18vw, 240px);
+  line-height: 0.88;
+  letter-spacing: -0.03em;
   color: var(--dye-deep);
   pointer-events: none;
   user-select: none;
@@ -749,8 +759,9 @@ h3 {
 /* Inset ring avoids border-width layout shift and stays distinct from the outer focus ring. */
 .swatch-radio:checked + .swatch-chip {
   box-shadow:
-    inset 0 0 0 2px #f5efea,
-    inset 0 0 0 4px rgb(10 9 8 / 0.55);
+    inset 0 0 0 2px var(--lamp),
+    inset 0 0 0 4px rgb(10 9 8 / 0.55),
+    0 0 14px rgb(233 218 187 / 0.14);
 }
 
 .swatch-radio:focus-visible + .swatch-chip {
@@ -1495,9 +1506,9 @@ input[type="email"]:focus-visible {
 
 .footer-name {
   font-family: var(--display);
-  font-weight: 800;
-  font-size: 16px;
-  letter-spacing: -0.04em;
+  font-weight: 600;
+  font-size: 18px;
+  letter-spacing: -0.028em;
   color: var(--ink);
 }
 

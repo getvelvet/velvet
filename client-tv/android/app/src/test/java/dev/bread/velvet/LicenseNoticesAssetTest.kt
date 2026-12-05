@@ -51,7 +51,7 @@ class LicenseNoticesAssetTest {
                 noticesText.contains("SIL OPEN FONT LICENSE Version 1.1"),
         )
         assertTrue("Expected Plus Jakarta Sans font attribution", noticesText.contains("Plus Jakarta Sans"))
-        assertTrue("Expected Syne font attribution", noticesText.contains("Syne"))
+        assertTrue("Expected Fraunces font attribution", noticesText.contains("Fraunces"))
         assertTrue("Expected JetBrains Mono font attribution", noticesText.contains("JetBrains Mono"))
         assertTrue("Expected Newsreader font attribution", noticesText.contains("Newsreader"))
         assertTrue("Expected Noto Sans font attribution", noticesText.contains("Noto Sans"))

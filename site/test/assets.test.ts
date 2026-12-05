@@ -31,8 +31,8 @@ test("copied brand assets are byte-identical to their masters", () => {
     ["assets/brand/velvet-lockup-dark.svg", "assets/brand/velvet-lockup-dark.svg"],
     ["assets/brand/velvet-mark-color.svg", "assets/brand/velvet-mark-color.svg"],
     ["assets/brand/velvet-favicon-32.svg", "assets/brand/velvet-favicon-32.svg"],
-    ["web-remote/fonts/syne-variable.woff2", "assets/fonts/syne-variable.woff2"],
-    ["web-remote/fonts/Syne-OFL.txt", "assets/fonts/Syne-OFL.txt"],
+    ["web-remote/fonts/fraunces-variable.woff2", "assets/fonts/fraunces-variable.woff2"],
+    ["web-remote/fonts/Fraunces-OFL.txt", "assets/fonts/Fraunces-OFL.txt"],
     ["web-remote/fonts/plus-jakarta-sans-variable.woff2", "assets/fonts/plus-jakarta-sans-variable.woff2"],
     ["web-remote/fonts/PlusJakartaSans-OFL.txt", "assets/fonts/PlusJakartaSans-OFL.txt"],
     ["web-remote/fonts/jetbrains-mono-variable.woff2", "assets/fonts/jetbrains-mono-variable.woff2"],
@@ -100,8 +100,8 @@ test("stylesheet and script stay inside the brand and CSP rules", () => {
   // Progressive enhancement: tab bar stays hidden without JS and opens only under html.js.
   assert.match(cssNoComments, /\.tablist\s*\{\s*display:\s*none;/, "no-JS hides dead install tab bar");
   assert.match(cssNoComments, /html\.js\s+\.tablist\s*\{/, "html.js enables the install tab bar");
-  // Retired palettes (Quiet Champagne, v1 burgundy, iris) and pure #fff are banned.
-  assert.ok(!/#(?:e9dabb|4e121d|22080d|836ee5|8f7df0|ffffff)\b|#fff(?![0-9a-f])|rgb\(\s*233\s+218\s+187/i.test(cssNoComments), "no retired palette hexes or pure white");
+  // Retired v1 burgundy / iris and pure #fff remain banned (Quiet Champagne #E9DABB is the approved lamp token).
+  assert.ok(!/#(?:4e121d|22080d|836ee5|8f7df0|ffffff)\b|#fff(?![0-9a-f])/i.test(cssNoComments), "no retired v1 hexes or pure white");
   assert.ok(!/@import|https?:\/\//i.test(cssNoComments), "no remote stylesheets or fonts");
   assert.ok(!/\beval\(|new Function|innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(js), "no script-injection sinks");
 });

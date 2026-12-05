@@ -103,7 +103,7 @@ fn bake(allocator: std.mem.Allocator) !*Baked {
         for (0..GLYPHS_PER_FACE) |gi| {
             const cp = text.codepointForIndex(gi);
             const allowed = switch (spec.font_id) {
-                // Brand display (Syne 800) is strictly limited to the lowercase "velvet" wordmark glyphs.
+                // Brand display (Fraunces Soft SemiBold) is strictly limited to the lowercase "velvet" wordmark glyphs.
                 text.FONT_ID_BRAND => (cp == 'v' or cp == 'e' or cp == 'l' or cp == 't' or cp == '?'),
                 // Large 64px Mono is used exclusively for pair codes ("482 913").
                 text.FONT_ID_MONO => if (spec.px >= 48.0) ((cp >= '0' and cp <= '9') or cp == ' ' or cp == '-' or cp == '?') else true,

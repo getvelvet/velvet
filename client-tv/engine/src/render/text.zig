@@ -9,9 +9,9 @@ const clay = @import("../ui/clay_c.zig").c;
 
 pub const FONT_ID_REGULAR: u16 = 0; // Plus Jakarta Sans Regular 400 (body, metadata, synopsis)
 pub const FONT_ID_BOLD: u16 = 1; // Plus Jakarta Sans Bold 700 (buttons, active tabs, emphasis)
-pub const FONT_ID_TITLE: u16 = 2; // Plus Jakarta Sans SemiBold 600 (titles, headers, drawer, episodes)
+pub const FONT_ID_TITLE: u16 = 2; // Fraunces Soft SemiBold 600 (SOFT=100, opsz=72; titles, headers, drawer, episodes)
 pub const FONT_ID_MONO: u16 = 3; // JetBrains Mono Medium 500 (clock, timecodes, specs, optical, pair code)
-pub const FONT_ID_BRAND: u16 = 4; // Syne ExtraBold 800 (lowercase "velvet" wordmark ONLY)
+pub const FONT_ID_BRAND: u16 = 4; // Fraunces Soft SemiBold 600 (lowercase "velvet" wordmark ONLY)
 pub const FONT_ID_SERIF: u16 = FONT_ID_TITLE; // compatibility alias while migrating call sites
 pub const FONT_COUNT: usize = 5;
 
@@ -52,14 +52,14 @@ pub fn decodeFont(fid: u16) DecodedFont {
     return .{ .base = base, .tracking_px = @as(f32, @floatFromInt(q)) * 0.25 };
 }
 
-/// Automatic optical tracking: Title SemiBold tightens at large sizes; Syne brand locks at -0.04em.
+/// Automatic optical tracking: Fraunces Title tightens at large sizes; brand wordmark locks at -0.028em.
 fn autoTrackingPx(base: u16, size: u16) f32 {
     if (base == FONT_ID_BRAND) {
-        return -0.04 * @as(f32, @floatFromInt(size));
+        return -0.028 * @as(f32, @floatFromInt(size));
     }
     if (base == FONT_ID_TITLE) {
-        if (size >= 40) return -0.02 * @as(f32, @floatFromInt(size));
-        if (size >= 30) return -0.01 * @as(f32, @floatFromInt(size));
+        if (size >= 40) return -0.025 * @as(f32, @floatFromInt(size));
+        if (size >= 30) return -0.015 * @as(f32, @floatFromInt(size));
     }
     return 0.0;
 }
@@ -146,7 +146,7 @@ pub const BAKED_SPECS = [_]struct { font_id: u16, px: f32 }{
     .{ .font_id = FONT_ID_BOLD, .px = 25.0 },
     .{ .font_id = FONT_ID_BOLD, .px = 26.0 },
     .{ .font_id = FONT_ID_BOLD, .px = 32.0 },
-    // Plus Jakarta Sans SemiBold 600 (titles, headers, episodes)
+    // Fraunces Soft SemiBold 600 (titles, headers, episodes)
     .{ .font_id = FONT_ID_TITLE, .px = 26.0 },
     .{ .font_id = FONT_ID_TITLE, .px = 30.0 },
     .{ .font_id = FONT_ID_TITLE, .px = 36.0 },
@@ -159,8 +159,8 @@ pub const BAKED_SPECS = [_]struct { font_id: u16, px: f32 }{
     .{ .font_id = FONT_ID_MONO, .px = 22.0 },
     .{ .font_id = FONT_ID_MONO, .px = 24.0 },
     .{ .font_id = FONT_ID_MONO, .px = 64.0 },
-    // Syne ExtraBold 800 (wordmark "velvet" only, glyphs v/e/l/t)
-    .{ .font_id = FONT_ID_BRAND, .px = 32.0 },
+    // Fraunces Soft SemiBold 600 (wordmark "velvet" only, glyphs v/e/l/t)
+    .{ .font_id = FONT_ID_BRAND, .px = 36.0 },
 };
 
 const FACE_LOOKUP_MAX = blk: {

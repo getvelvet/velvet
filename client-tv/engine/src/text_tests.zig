@@ -92,13 +92,13 @@ test "tracking encodes through the font id and title/brand faces tighten automat
     try std.testing.expectEqual(@as(f32, -1.5), d.tracking_px.?);
     try std.testing.expectEqual(text.FONT_ID_TITLE, a.pickFace(text.FONT_ID_TITLE, 44).face.font_id);
     try std.testing.expectEqual(text.FONT_ID_MONO, a.pickFace(text.FONT_ID_MONO, 22).face.font_id);
-    try std.testing.expectEqual(text.FONT_ID_BRAND, a.pickFace(text.FONT_ID_BRAND, 32).face.font_id);
-    // Syne 800 wordmark width guard (32px at -0.04em tracking).
-    const wm_w = a.measureText("velvet", text.FONT_ID_BRAND, 32, 0).width;
-    try std.testing.expect(wm_w >= 136.0 and wm_w <= 156.0);
+    try std.testing.expectEqual(text.FONT_ID_BRAND, a.pickFace(text.FONT_ID_BRAND, 36).face.font_id);
+    // Fraunces Soft SemiBold wordmark width guard (36px at -0.028em tracking).
+    const wm_w = a.measureText("velvet", text.FONT_ID_BRAND, 36, 0).width;
+    try std.testing.expect(wm_w >= 82.0 and wm_w <= 106.0);
     // Non-wordmark characters in FONT_ID_BRAND intentionally render as '?'.
-    const stray = a.measureText("A", text.FONT_ID_BRAND, 32, 0).width;
-    const qmark = a.measureText("?", text.FONT_ID_BRAND, 32, 0).width;
+    const stray = a.measureText("A", text.FONT_ID_BRAND, 36, 0).width;
+    const qmark = a.measureText("?", text.FONT_ID_BRAND, 36, 0).width;
     try std.testing.expectEqual(qmark, stray);
 }
 

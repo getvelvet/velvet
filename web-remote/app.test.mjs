@@ -3936,7 +3936,7 @@ test("Stage 2 (#77): brand, motion, desktop theater stage, and PR #70 pull-to-re
   for (const dyeHex of ["#5c1420", "#245940", "#8f5614", "#8a321c", "#1a5263"]) {
     assert.ok(css.toLowerCase().includes(dyeHex), `missing v3 swatch dye ${dyeHex} in styles.css`);
   }
-  assert.ok(!/#48101a|#7b1e2e|#8f88e8|#8b7cff|#06050c|#e9dabb/i.test(css), "no retired champagne, iris, or v1 oxblood regression in styles.css");
+  assert.ok(!/#48101a|#7b1e2e|#8f88e8|#8b7cff|#06050c/i.test(css), "no retired iris or v1 oxblood regression in styles.css");
   assert.ok(html.includes("wordmark-svg"), "wordmark-svg present in index.html");
   assert.ok(html.includes('id="idle-browse"'), "idle-browse CTA present inside now-idle");
   assert.ok(html.includes("fonts/plus-jakarta-sans-variable.woff2"), "Plus Jakarta Sans preloaded in index.html");

@@ -9,7 +9,7 @@ Approved brand system for **Velvet**, evolving our living-room identity from the
 ## 1. Mark System: Notched Swatch + `velvet` Wordmark
 
 - **Notched Swatch symbol:** A soft rounded upholstery swatch with a pinking-shears `V`-notch cut from its bottom edge, split diagonally across the nap (with-nap sheen vs against-nap shadow). Below `20px` and in 1-color monochrome, drop the diagonal split and render the solid notched square.
-- **`velvet` wordmark:** Lowercase `velvet` set in `Syne 800` (`letter-spacing: -0.04em`), outlined to font-independent SVG paths across master brand assets.
+- **`velvet` wordmark:** Lowercase `velvet` set in `Fraunces` Soft SemiBold (`wght: 600`, `SOFT: 100`, `opsz: 72`, `letter-spacing: -0.028em`), outlined to font-independent SVG paths across master brand assets.
 
 | Surface | Approved Mark | Rule |
 | :--- | :--- | :--- |
@@ -57,8 +57,8 @@ Every face is SIL OFL-licensed and bundleable across Web, Web Remote, webOS, and
 
 | Role | Family | Use |
 | :--- | :--- | :--- |
-| **Brand Display ONLY** | **Syne 800** | Lowercase `velvet` wordmark, debossed hero supergraphics, short display headlines, TV banner. **Never** used for movie/show titles or dense UI. |
-| **All UI & Film Titles** | **Plus Jakarta Sans** (`400–700`) | Every in-app heading, movie/episode title, body copy, button, and 10-ft label. |
+| **Brand Display & Editorial Titles** | **Fraunces** (`SOFT 100`, `opsz 72`, `400–700`, SemiBold `600` lead) | Lowercase `velvet` wordmark, debossed hero supergraphics, site headlines, TV banner, and 10-ft / phone film & section titles. |
+| **App UI & Body Copy** | **Plus Jakarta Sans** (`400–700`) | Every in-app button, label, control, metadata line, synopsis, and body paragraph. |
 | **Hardware Telemetry & CLI** | **JetBrains Mono** (`400–500`) | Codecs, bitrates, timestamps (`Ends at 9:42 PM`), and install commands. |
 | **CJK Anime Fallback** | **Noto Sans JP** (`400–700`) | Native AniList / SeaDex anime titles (`葬送のフリーレン`). |
 
@@ -75,8 +75,8 @@ Every face is SIL OFL-licensed and bundleable across Web, Web Remote, webOS, and
 | `velvet-mark-color.svg` | `100×100` two-tone Oxblood Notched Swatch | `site/public/assets/brand/velvet-mark-color.svg`, transparent badges |
 | `velvet-mark-mono-light.svg` | `100×100` single-color ivory Notched Swatch | Light-on-dark badges & CLI stamps |
 | `velvet-mark-mono-dark.svg` | `100×100` single-color obsidian Notched Swatch | Dark-on-light print & stamps |
-| `velvet-wordmark-dark.svg` | Outlined ivory `Syne 800` `velvet` wordmark | `site/public/assets/brand/velvet-wordmark-dark.svg`, wide dark-ground headers |
-| `velvet-wordmark-light.svg` | Outlined obsidian `Syne 800` `velvet` wordmark | Light-ground headers |
-| `velvet-lockup-dark.svg` | Outlined Notched Swatch + `Syne 800` `velvet` (dark ground) | `site/public/assets/brand/velvet-lockup-dark.svg`, `README.md` dark mode |
-| `velvet-lockup-light.svg` | Outlined Notched Swatch + `Syne 800` `velvet` (light ground) | `README.md` light mode |
+| `velvet-wordmark-dark.svg` | Outlined ivory `Fraunces` Soft SemiBold `velvet` wordmark | `site/public/assets/brand/velvet-wordmark-dark.svg`, wide dark-ground headers |
+| `velvet-wordmark-light.svg` | Outlined obsidian `Fraunces` Soft SemiBold `velvet` wordmark | Light-ground headers |
+| `velvet-lockup-dark.svg` | Outlined Notched Swatch + `Fraunces` Soft SemiBold `velvet` (dark ground) | `site/public/assets/brand/velvet-lockup-dark.svg`, `README.md` dark mode |
+| `velvet-lockup-light.svg` | Outlined Notched Swatch + `Fraunces` Soft SemiBold `velvet` (light ground) | `README.md` light mode |
 | `velvet-titlecard-16x9.svg` | `1920×1080` (`16:9`) boot / Open Graph card | `site/public/assets/brand/og-titlecard.png` (`1200×675` via `sync-assets.sh`) |

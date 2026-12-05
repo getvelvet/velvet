@@ -1154,7 +1154,7 @@
       drawerEl.style.transform = "translate3d(" + (-450 * (1 - dt)).toFixed(1) + "px, 0, 0)";
     }
 
-    // Wall scroll transform + single translated Warm Ivory focus ring
+    // Wall scroll transform + single translated Quiet Champagne lamplight focus ring
     var scrollY = c.f32("grid_scroll_y");
     $("wall-track").style.transform = "translate3d(0, " + (-scrollY).toFixed(1) + "px, 0)";
 
