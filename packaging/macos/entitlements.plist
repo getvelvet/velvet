@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <!-- Wasmtime 51 maps Cranelift JIT code and cached .cwasm files as private
+       pages and transitions them with mprotect(PROT_READ|PROT_EXEC) without
+       MAP_JIT (wasmtime sys/unix/mmap.rs). Hardened Runtime requires this
+       minimal entitlement on both arm64 and x86_64; do not add allow-jit,
+       disable-executable-page-protection, or get-task-allow. -->
+  <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+  <true/>
+</dict>
+</plist>

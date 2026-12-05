@@ -34,8 +34,8 @@ Release assets (stable names, so `releases/latest/download/<asset>` always works
 
 | Asset | Contents |
 | --- | --- |
-| `velvet-brain-x86_64-unknown-linux-gnu.tar.gz` | Linux x86_64 (glibc ≥ 2.36) |
-| `velvet-brain-aarch64-unknown-linux-gnu.tar.gz` | Linux arm64: Raspberry Pi 4/5, ARM servers (glibc ≥ 2.36) |
+| `velvet-brain-x86_64-unknown-linux-gnu.tar.gz` | Linux x86_64 (glibc ≥ 2.28) |
+| `velvet-brain-aarch64-unknown-linux-gnu.tar.gz` | Linux arm64: Raspberry Pi 4/5, ARM servers (glibc ≥ 2.28) |
 | `velvet-brain-aarch64-apple-darwin.tar.gz` | macOS on Apple silicon |
 | `velvet-brain-x86_64-apple-darwin.tar.gz` | macOS on Intel x86_64 |
 | `velvet-brain-x86_64-pc-windows-msvc.zip` | Windows 10 / 11 x64 (`velvet-brain.exe` + windowless `velvet-brainw.exe`) |

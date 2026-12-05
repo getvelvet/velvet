@@ -9,15 +9,32 @@
 #
 # Release assets use stable names so install docs can link to
 # https://github.com/<owner>/<repo>/releases/latest/download/<asset>:
-#   velvet-brain-x86_64-unknown-linux-gnu.tar.gz
-#   velvet-brain-aarch64-unknown-linux-gnu.tar.gz
+#   velvet-brain-x86_64-unknown-linux-gnu.tar.gz   (glibc >= 2.28 via manylinux_2_28)
+#   velvet-brain-aarch64-unknown-linux-gnu.tar.gz  (glibc >= 2.28 via manylinux_2_28)
 #   velvet-brain-aarch64-apple-darwin.tar.gz
 #   velvet-brain-x86_64-apple-darwin.tar.gz
 #   velvet-brain-x86_64-pc-windows-msvc.zip
 #   velvet-plugins.tar.gz          core catalog and metadata components
 #   velvet-tv.apk                  multi-ABI (armeabi-v7a + arm64-v8a) Android TV / Fire TV
+#   velvet-webos.ipk               LG webOS TV client (Path A2 Wasm32)
 #   THIRD_PARTY_NOTICES.md         third-party attributions and licenses (also inside the APK)
 #   SHA256SUMS.txt                 checksums for every asset above
+#
+# Conditional signing & distribution (all fail loudly on partial configuration;
+# see docs/RELEASE-SIGNING.md for setup):
+#   macOS Developer ID + Notarization:
+#     Secrets: APPLE_CERT_P12_BASE64, APPLE_CERT_P12_PASSWORD,
+#              APPLE_NOTARY_KEY_BASE64, APPLE_NOTARY_KEY_ID, APPLE_NOTARY_ISSUER_ID
+#     Var (optional pin): APPLE_TEAM_ID (refuses ad-hoc fallback when set)
+#   Windows Authenticode (Azure Artifact Signing OIDC OR legacy PFX; mutually exclusive):
+#     Azure secrets/vars: AZURE_CLIENT_ID, AZURE_TENANT_ID (secrets);
+#                         ARTIFACT_SIGNING_ENDPOINT, ARTIFACT_SIGNING_ACCOUNT,
+#                         ARTIFACT_SIGNING_PROFILE (vars)
+#     PFX secrets: WINDOWS_CERT_BASE64, WINDOWS_CERT_PASSWORD
+#     Vars (optional): WINDOWS_SIGNER_SUBJECT (pin; refuses unsigned fallback),
+#                      WINDOWS_TIMESTAMP_URL (RFC 3161 TSA override)
+#   Homebrew tap auto-bump (stable published tags only):
+#     Secret: HOMEBREW_TAP_TOKEN (fine-grained PAT for 0xBreadguy/homebrew-tap)
 #
 # Android signing (repository secrets + optional cert pin variable):
 #   ANDROID_KEYSTORE_BASE64    base64 of a PKCS12 (.p12) or JKS (.jks) keystore
@@ -58,6 +75,10 @@ on:
         description: "Also run the full from-scratch Docker source build smoke (slow; skipped by default to save CI minutes)"
         type: boolean
         default: false
+      verify_musl:
+        description: "Also run static musl qualification builds (x86_64 + aarch64) and Alpine smoke tests"
+        type: boolean
+        default: false
       apk_only:
         description: "Dry run only: build and verify only the Android APK (+ webOS .ipk), skipping brain/Docker jobs"
         type: boolean
@@ -75,6 +96,16 @@ env:
   CARGO_PROFILE_RELEASE_STRIP: symbols
   # wasmtime 51 needs rustc >= 1.97. Keep in sync with the Dockerfile's RUST_VERSION.
   RUST_VERSION: "1.99"
+  # Linux glibc floor enforced by packaging/check-elf-abi.py on release binaries.
+  LINUX_GLIBC_FLOOR: "2.28"
+  # Official static rustup-init binaries (https://static.rust-lang.org/rustup/archive/<ver>/<triple>/rustup-init.sha256)
+  # used inside the digest-pinned manylinux_2_28 Linux build containers.
+  RUSTUP_VERSION: "1.29.3"
+  RUSTUP_SHA256_X86_64: "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
+  RUSTUP_SHA256_AARCH64: "9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282"
+  # Azure Artifact Signing client dlib (NuGet Microsoft.Trusted.Signing.Client) for optional Windows OIDC signing.
+  TRUSTED_SIGNING_CLIENT_VERSION: "1.0.95"
+  TRUSTED_SIGNING_CLIENT_SHA256: "3bfcf1e0a3cb42af1692f0a8ed45c15de070c2de86f28a59b2795d904d8a920f"
   # Plugin toolchain (keep in sync with the Dockerfile plugin stage). Digests are for the
   # linux x86_64 archives the ubuntu-24.04 plugins job downloads.
   MOONBIT_VERSION: "1.0.0-rc1+3c0520448"
@@ -108,6 +139,7 @@ jobs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
       image: ${{ steps.meta.outputs.image }}
       verify_source_docker: ${{ steps.meta.outputs.verify_source_docker }}
+      verify_musl: ${{ steps.meta.outputs.verify_musl }}
       run_full: ${{ steps.meta.outputs.run_full }}
     steps:
       - id: meta
@@ -118,6 +150,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PUBLISH_IMAGE: ${{ inputs.publish_image }}
           INPUT_VERIFY_SOURCE_DOCKER: ${{ inputs.verify_source_docker }}
+          INPUT_VERIFY_MUSL: ${{ inputs.verify_musl }}
           INPUT_APK_ONLY: ${{ inputs.apk_only }}
         run: |
           set -euo pipefail
@@ -132,8 +165,10 @@ jobs:
           fi
 
           if [[ -n "$tag" ]]; then
-            [[ "$tag" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)([-.+][0-9A-Za-z.-]+)?$ ]] \
-              || { echo "::error::tag '$tag' is not vMAJOR.MINOR.PATCH[-pre]"; exit 1; }
+            # Canonical SemVer tag grammar (must match packaging/generate-manifests.py CANONICAL_TAG_PATTERN).
+            tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?$'
+            [[ "$tag" =~ $tag_re ]] \
+              || { echo "::error::tag '$tag' is not canonical vMAJOR.MINOR.PATCH[-prerelease]"; exit 1; }
             major="${BASH_REMATCH[1]}"
             minor="${BASH_REMATCH[2]}"
             patch="${BASH_REMATCH[3]}"
@@ -153,6 +188,8 @@ jobs:
 
           verify_source_docker=false
           [[ "${INPUT_VERIFY_SOURCE_DOCKER:-false}" == "true" ]] && verify_source_docker=true
+          verify_musl=false
+          [[ "${INPUT_VERIFY_MUSL:-false}" == "true" ]] && verify_musl=true
           apk_only=false
           [[ "${INPUT_APK_ONLY:-false}" == "true" ]] && apk_only=true
           if [[ "$apk_only" == "true" && -n "$tag" ]]; then
@@ -173,6 +210,7 @@ jobs:
             echo "prerelease=$prerelease"
             echo "image=ghcr.io/$owner_lc/velvet-brain"
             echo "verify_source_docker=$verify_source_docker"
+            echo "verify_musl=$verify_musl"
             echo "run_full=$run_full"
           } | tee -a "$GITHUB_OUTPUT"
 
@@ -261,8 +299,13 @@ jobs:
     needs: [meta, plugins]
     if: needs.meta.outputs.run_full == 'true'
     runs-on: ${{ matrix.runner }}
-    # Linux binaries build inside Debian bookworm so they run on glibc >= 2.36
-    # (Debian 12, Ubuntu 22.10+, Raspberry Pi OS bookworm) and inside the image.
+    permissions:
+      contents: read
+    # Linux binaries build inside digest-pinned PyPA manylinux_2_28 (AlmaLinux 8, glibc 2.28,
+    # GCC 14) containers so they run on glibc >= 2.28 (Ubuntu 20.04/22.04/24.04, Debian 10+,
+    # RHEL/Alma/Rocky 8+, Raspberry Pi OS Bullseye/Bookworm, modern NAS) and inside Docker.
+    # macOS and Windows binaries are built here without any signing secrets or OIDC tokens,
+    # then handed off to isolated sign-macos / sign-windows jobs in `environment: release-signing`.
     container: ${{ matrix.container }}
     timeout-minutes: 75
     strategy:
@@ -271,12 +314,11 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
-            # `env` isn't available here; keep in sync with RUST_VERSION.
-            container: rust:1.99-bookworm
+            container: quay.io/pypa/manylinux_2_28_x86_64@sha256:d9d8d09287b28dfe379b4398704f96753344924da416bbabacbdbf953993a05a
             docker_arch: amd64
           - target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
-            container: rust:1.99-bookworm
+            container: quay.io/pypa/manylinux_2_28_aarch64@sha256:cb1598d0a8474ca62933a8c28b46e187bd09a56dc3795e688e1ef0f03750b3b7
             docker_arch: arm64
           - target: aarch64-apple-darwin
             runner: macos-15
@@ -307,6 +349,28 @@ jobs:
         with:
           ref: ${{ needs.meta.outputs.ref }}
 
+      - name: Install Rust ${{ env.RUST_VERSION }} (Linux manylinux_2_28, SHA-256 verified)
+        if: matrix.container != ''
+        run: |
+          set -euo pipefail
+          case "$TARGET" in
+            x86_64-unknown-linux-gnu)  rustup_sha="$RUSTUP_SHA256_X86_64" ;;
+            aarch64-unknown-linux-gnu) rustup_sha="$RUSTUP_SHA256_AARCH64" ;;
+            *) echo "::error::unsupported Linux container target $TARGET"; exit 1 ;;
+          esac
+          dl="$RUNNER_TEMP/rustup"
+          mkdir -p "$dl"
+          trap 'rm -rf "$dl"' EXIT
+          url="https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$TARGET/rustup-init"
+          curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$dl/rustup-init" "$url"
+          if ! printf '%s  %s\n' "$rustup_sha" "$dl/rustup-init" | sha256sum --check --strict --status -; then
+            echo "::error::SHA-256 mismatch for $url (expected $rustup_sha, got $(sha256sum "$dl/rustup-init" | cut -d' ' -f1))"
+            exit 1
+          fi
+          chmod +x "$dl/rustup-init"
+          "$dl/rustup-init" -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
       - name: Install Rust ${{ env.RUST_VERSION }} (macOS / Windows)
         if: matrix.container == ''
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -326,7 +390,10 @@ jobs:
               || { echo "::error::runner host does not match $TARGET"; rustc -vV; exit 1; }
           fi
 
+      # Skip restored build caches on published releases so release binaries
+      # always compile from clean source + crates.io lockfile.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: needs.meta.outputs.publish != 'true'
         with:
           key: release-${{ matrix.target }}
 
@@ -338,45 +405,37 @@ jobs:
           else
             cargo build --release --locked -p velvet-brain --bin velvet-brain --target "$TARGET"
           fi
-          if [[ "$TARGET" == *-apple-darwin ]]; then
-            # Apple's linker ad-hoc signs arm64 automatically, but not x86_64; sign both
-            # explicitly before smoke testing and packaging so codesign --verify always passes.
-            codesign --force --sign - "target/$TARGET/release/velvet-brain"
-            codesign --verify --strict "target/$TARGET/release/velvet-brain"
-          fi
+
+      - name: Verify Linux ELF ABI (glibc <= ${{ env.LINUX_GLIBC_FLOOR }})
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          py="$(command -v python3 || command -v python || ls /opt/python/cp3*/bin/python3 2>/dev/null | tail -n1 || true)"
+          [[ -n "$py" ]] || { echo "::error::python3 not found for ELF ABI check"; exit 1; }
+          "$py" -I packaging/check-elf-abi.py \
+            --target "$TARGET" \
+            --max-glibc "$LINUX_GLIBC_FLOOR" \
+            "target/$TARGET/release/velvet-brain"
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: runner.os == 'Linux'
         with:
           name: plugins
           path: dist/plugins
 
-      - name: Smoke test (boot + /health)
+      - name: Smoke test Linux (boot + /health, clean LD_LIBRARY_PATH)
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          ext=""
-          [[ "$TARGET" == *windows* ]] && ext=".exe"
-          bin="target/$TARGET/release/velvet-brain$ext"
-          run_cmd=("$bin")
-          if [[ "$TARGET" == "x86_64-apple-darwin" && "$(uname -m)" == "arm64" ]]; then
-            if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
-              softwareupdate --install-rosetta --agree-to-license || true
-            fi
-            if arch -x86_64 /usr/bin/true 2>/dev/null; then
-              run_cmd=(arch -x86_64 "$bin")
-            else
-              echo "::notice::Rosetta unavailable on runner; verifying binary arch and signature only"
-              [[ "$(lipo -archs "$bin")" == "x86_64" ]]
-              codesign --verify --strict "$bin"
-              exit 0
-            fi
-          fi
+          bin="target/$TARGET/release/velvet-brain"
           data="$(mktemp -d)"
           log="$(mktemp)"
-          py="python3"
-          if ! "$py" --version >/dev/null 2>&1; then py="python"; fi
-          # Unset VELVET_* so nothing from the runner leaks in; flags-only form = serve.
+          trap 'rm -rf "$data" "$log"' EXIT
+          py="$(command -v python3 || command -v python || ls /opt/python/cp3*/bin/python3 2>/dev/null | tail -n1 || true)"
+          [[ -n "$py" ]] || { echo "::error::python3 not found for smoke test"; exit 1; }
+          # Clear VELVET_* and LD_LIBRARY_PATH so manylinux toolchain libs cannot mask missing runtime deps.
           while read -r v; do unset "$v"; done < <(compgen -v | grep '^VELVET_' || true)
-          "${run_cmd[@]}" --bind 127.0.0.1:17420 --data-dir "$data" --plugins-dir dist/plugins \
+          env -u LD_LIBRARY_PATH "$bin" --bind 127.0.0.1:17420 --data-dir "$data" --plugins-dir dist/plugins \
             >"$log" 2>&1 &
           pid=$!
           ok=0
@@ -401,71 +460,68 @@ jobs:
           assert loaded == expected, f"expected plugins {expected}, got {loaded}"
           PY
           curl -fsS http://127.0.0.1:17420/remote | grep -q '<html'
-          if [[ "$TARGET" == *windows* && -r "/proc/$pid/winpid" ]]; then
-            winpid="$(cat "/proc/$pid/winpid")"
-            taskkill //F //T //PID "$winpid" >/dev/null 2>&1 || true
-          else
-            kill "$pid" 2>/dev/null || true
-          fi
+          kill "$pid" 2>/dev/null || true
           wait "$pid" 2>/dev/null || true
 
-      - name: Package
-        id: package
+      - name: Package Linux tarball
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          sha256() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 256 "$@"; fi; }
           name="velvet-brain-$TARGET"
           stage="dist/pkg/$name"
-          mkdir -p "$stage/plugins" dist/release
-          if [[ "$TARGET" == *windows* ]]; then
-            cp "target/$TARGET/release/velvet-brain.exe" "$stage/velvet-brain.exe"
-            cp "target/$TARGET/release/velvet-brainw.exe" "$stage/velvet-brainw.exe"
-          else
-            cp "target/$TARGET/release/velvet-brain" "$stage/velvet-brain"
-            chmod 0755 "$stage/velvet-brain"
-            if [[ "$TARGET" == *-apple-darwin ]]; then
-              expected_arch="${TARGET%%-*}"
-              [[ "$expected_arch" == "aarch64" ]] && expected_arch="arm64"
-              actual_arch="$(lipo -archs "$stage/velvet-brain")"
-              [[ "$actual_arch" == "$expected_arch" ]] \
-                || { echo "::error::expected Mach-O arch $expected_arch, got $actual_arch"; exit 1; }
-              codesign --verify --strict "$stage/velvet-brain"
-            fi
-            ln -s velvet-brain "$stage/velvet"
-          fi
+          mkdir -p "$stage/plugins" dist/release dist/meta
+          cp "target/$TARGET/release/velvet-brain" "$stage/velvet-brain"
+          chmod 0755 "$stage/velvet-brain"
+          ln -s velvet-brain "$stage/velvet"
           cp dist/plugins/*.component.wasm "$stage/plugins/"
           cp docs/velvet.example.toml README.md LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE "$stage/"
           printf '%s\n' "$VERSION" > "$stage/VERSION"
           (cd "$stage" && find . -type f | LC_ALL=C sort | sed 's|^\./||' \
-            | while read -r f; do sha256 "$f"; done > ../SHA256SUMS.tmp)
+            | while read -r f; do sha256sum "$f"; done > ../SHA256SUMS.tmp)
           mv "dist/pkg/SHA256SUMS.tmp" "$stage/SHA256SUMS.txt"
           cat "$stage/SHA256SUMS.txt"
-          if [[ "$TARGET" == *windows* ]]; then
-            py="python3"
-            if ! "$py" --version >/dev/null 2>&1; then py="python"; fi
-            "$py" - "dist/pkg" "$name" "dist/release/$name.zip" <<'PY'
-          import pathlib, sys, zipfile
-          pkg_root = pathlib.Path(sys.argv[1])
-          name = sys.argv[2]
-          out_zip = pathlib.Path(sys.argv[3])
-          files = sorted(p for p in (pkg_root / name).rglob("*") if p.is_file())
-          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-              for f in files:
-                  zf.write(f, f.relative_to(pkg_root).as_posix())
+          tar -C dist/pkg -czf "dist/release/$name.tar.gz" "$name"
+          py="$(command -v python3 || command -v python || ls /opt/python/cp3*/bin/python3 2>/dev/null | tail -n1 || true)"
+          "$py" -I - "dist/meta/signing-$TARGET.json" <<'PY'
+          import json, os, sys
+          payload = {
+              "target": os.environ["TARGET"],
+              "signing": "n/a",
+              "glibc_floor": os.environ.get("LINUX_GLIBC_FLOOR"),
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              json.dump(payload, f, indent=2, sort_keys=True)
+              f.write("\n")
           PY
-          else
-            tar -C dist/pkg -czf "dist/release/$name.tar.gz" "$name"
-          fi
           ls -l dist/release
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: runner.os == 'Linux'
         with:
           name: release-${{ matrix.target }}
-          path: |
-            dist/release/*.tar.gz
-            dist/release/*.zip
+          path: dist/release/*.tar.gz
           if-no-files-found: error
           retention-days: 7
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: runner.os == 'Linux'
+        with:
+          name: signing-${{ matrix.target }}
+          path: dist/meta/signing-${{ matrix.target }}.json
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload unsigned macOS / Windows binaries for isolated signing
+        if: runner.os != 'Linux'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/velvet-brain
+            target/${{ matrix.target }}/release/velvet-brain.exe
+            target/${{ matrix.target }}/release/velvet-brainw.exe
+          if-no-files-found: error
+          retention-days: 1
 
       - name: Stage binary for the container image
         if: matrix.docker_arch != ''
@@ -478,6 +534,768 @@ jobs:
         with:
           name: docker-${{ matrix.docker_arch }}
           path: dist/docker/${{ matrix.docker_arch }}/velvet-brain
+          if-no-files-found: error
+          retention-days: 7
+
+  # Isolated macOS signing, Hardened-Runtime smoke test, notarization, and packaging job.
+  # Never compiles third-party build scripts; runs in the `release-signing` GitHub Environment.
+  sign-macos:
+    name: Sign & notarize (${{ matrix.target }})
+    needs: [meta, plugins, brain]
+    if: needs.meta.outputs.run_full == 'true'
+    runs-on: ${{ matrix.runner }}
+    environment: release-signing
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: dist/unsigned
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: plugins
+          path: dist/plugins
+
+      - name: Sign (macOS)
+        id: sign_macos
+        shell: bash
+        env:
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_P12_PASSWORD: ${{ secrets.APPLE_CERT_P12_PASSWORD }}
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          bin="dist/unsigned/velvet-brain"
+          chmod 0755 "$bin"
+          ent="packaging/macos/entitlements.plist"
+          ident="dev.bread.velvet.brain"
+          work="$RUNNER_TEMP/macsign"
+          kc="$work/velvet-signing.keychain-db"
+
+          orig_kcs=()
+          while IFS= read -r l; do
+            l="${l#"${l%%[![:space:]]*}"}"
+            l="${l//\"/}"
+            [[ -n "$l" ]] && orig_kcs+=("$l")
+          done < <(security list-keychains -d user)
+
+          cleanup() {
+            if (( ${#orig_kcs[@]} > 0 )); then
+              security list-keychains -d user -s "${orig_kcs[@]}" 2>/dev/null || true
+            fi
+            security delete-keychain "$kc" 2>/dev/null || true
+            rm -rf "$work"
+          }
+          trap cleanup EXIT
+          ( umask 077; mkdir -p "$work" )
+
+          n=0
+          for v in APPLE_CERT_P12_BASE64 APPLE_CERT_P12_PASSWORD APPLE_NOTARY_KEY_BASE64 APPLE_NOTARY_KEY_ID APPLE_NOTARY_ISSUER_ID; do
+            [[ -n "${!v}" ]] && n=$((n + 1))
+          done
+
+          if (( n == 5 )); then
+            signing="developer-id"
+          elif (( n > 0 )); then
+            echo "::error::Incomplete macOS signing/notarization secrets: set APPLE_CERT_P12_BASE64, APPLE_CERT_P12_PASSWORD, APPLE_NOTARY_KEY_BASE64, APPLE_NOTARY_KEY_ID, and APPLE_NOTARY_ISSUER_ID together."
+            exit 1
+          elif [[ -n "$APPLE_TEAM_ID" ]]; then
+            echo "::error::APPLE_TEAM_ID is set but macOS signing secrets are missing; refusing ad-hoc fallback."
+            exit 1
+          else
+            signing="ad-hoc"
+            echo "::warning title=macOS binary ad-hoc signed::Set APPLE_CERT_P12_* and APPLE_NOTARY_KEY_* secrets for Developer ID signing and notarization; browser downloads will hit Gatekeeper."
+          fi
+
+          team_id=""
+          if [[ "$signing" == "developer-id" ]]; then
+            if [[ -n "$APPLE_TEAM_ID" && ! "$APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+              echo "::error::APPLE_TEAM_ID must be a 10-character uppercase alphanumeric Apple Team ID"
+              exit 1
+            fi
+            kc_pass="$(openssl rand -hex 24)"
+            echo "::add-mask::$kc_pass"
+            ( umask 077; tr -d '[:space:]' <<<"$APPLE_CERT_P12_BASE64" | base64 --decode > "$work/cert.p12" )
+            [[ -s "$work/cert.p12" ]] || { echo "::error::decoded APPLE_CERT_P12_BASE64 is empty"; exit 1; }
+            security create-keychain -p "$kc_pass" "$kc"
+            security set-keychain-settings -lut 21600 "$kc"
+            security unlock-keychain -p "$kc_pass" "$kc"
+            security import "$work/cert.p12" -k "$kc" -f pkcs12 -P "$APPLE_CERT_P12_PASSWORD" \
+              -T /usr/bin/codesign -T /usr/bin/security
+            rm -f "$work/cert.p12"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$kc_pass" "$kc" >/dev/null
+            security list-keychains -d user -s "$kc" "${orig_kcs[@]}"
+            id_sha1="$(security find-identity -v -p codesigning "$kc" | awk '/"Developer ID Application: /{print $2}')"
+            [[ "$id_sha1" =~ ^[0-9A-F]{40}$ ]] \
+              || { echo "::error::expected exactly one Developer ID Application identity in the imported .p12"; exit 1; }
+            codesign --force --sign "$id_sha1" --keychain "$kc" --options runtime --timestamp \
+              --entitlements "$ent" --identifier "$ident" "$bin"
+          else
+            # Ad-hoc sign with the exact same Hardened Runtime + entitlements profile so
+            # every dry run exercises Wasmtime JIT under Hardened Runtime during smoke tests.
+            codesign --force --sign - --options runtime \
+              --entitlements "$ent" --identifier "$ident" "$bin"
+          fi
+
+          codesign --verify --strict --verbose=2 "$bin"
+          info="$(codesign -dvvv "$bin" 2>&1)"
+          printf '%s\n' "$info"
+          grep -Eq 'flags=0x[0-9a-f]+\([^)]*runtime' <<<"$info" \
+            || { echo "::error::Hardened Runtime flag missing from signed macOS binary"; exit 1; }
+          codesign -d --entitlements - --xml "$bin" > "$work/actual.plist"
+          python3 -I - "$ent" "$work/actual.plist" <<'PY'
+          import plistlib, sys
+          with open(sys.argv[1], "rb") as f1, open(sys.argv[2], "rb") as f2:
+              expected = plistlib.load(f1)
+              actual = plistlib.load(f2)
+          assert actual == expected, f"entitlements mismatch: expected {expected}, got {actual}"
+          PY
+
+          if [[ "$signing" == "developer-id" ]]; then
+            grep -Eq '^Authority=Developer ID Application: .*\([A-Z0-9]{10}\)$' <<<"$info" \
+              || { echo "::error::missing Developer ID Application authority"; exit 1; }
+            grep -Eq '^Authority=Developer ID Certification Authority$' <<<"$info" \
+              || { echo "::error::missing Developer ID Certification Authority chain"; exit 1; }
+            grep -Eq '^Authority=Apple Root CA$' <<<"$info" \
+              || { echo "::error::missing Apple Root CA chain"; exit 1; }
+            grep -Eq '^Timestamp=' <<<"$info" \
+              || { echo "::error::missing secure timestamp on Developer ID signature"; exit 1; }
+            team_id="$(awk -F= '/^TeamIdentifier=/ {print $2; exit}' <<<"$info")"
+            [[ "$team_id" =~ ^[A-Z0-9]{10}$ ]] \
+              || { echo "::error::unexpected TeamIdentifier '$team_id'"; exit 1; }
+            if [[ -n "$APPLE_TEAM_ID" && "$team_id" != "$APPLE_TEAM_ID" ]]; then
+              echo "::error::Signed binary TeamIdentifier ($team_id) does not match APPLE_TEAM_ID ($APPLE_TEAM_ID)"
+              exit 1
+            fi
+          fi
+
+          {
+            echo "signing=$signing"
+            echo "team_id=$team_id"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Smoke test (boot + /health)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="dist/unsigned/velvet-brain"
+          run_cmd=("$bin")
+          if [[ "$TARGET" == "x86_64-apple-darwin" && "$(uname -m)" == "arm64" ]]; then
+            if ! arch -x86_64 /usr/bin/true 2>/dev/null; then
+              softwareupdate --install-rosetta --agree-to-license || true
+            fi
+            if arch -x86_64 /usr/bin/true 2>/dev/null; then
+              run_cmd=(arch -x86_64 "$bin")
+            else
+              echo "::notice::Rosetta unavailable on runner; verifying binary arch and signature only"
+              [[ "$(lipo -archs "$bin")" == "x86_64" ]]
+              codesign --verify --strict "$bin"
+              exit 0
+            fi
+          fi
+          data="$(mktemp -d)"
+          log="$(mktemp)"
+          trap 'rm -rf "$data" "$log"' EXIT
+          while read -r v; do unset "$v"; done < <(compgen -v | grep '^VELVET_' || true)
+          "${run_cmd[@]}" --bind 127.0.0.1:17420 --data-dir "$data" --plugins-dir dist/plugins \
+            >"$log" 2>&1 &
+          pid=$!
+          ok=0
+          for _ in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:17420/health >"$data/health.json" 2>/dev/null; then ok=1; break; fi
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+          done
+          if [[ "$ok" != 1 ]]; then
+            echo "::error::velvet-brain did not become healthy"
+            cat "$log"
+            exit 1
+          fi
+          cat "$data/health.json"; echo
+          python3 -I - "$data/health.json" $SHIPPED_PLUGINS <<'PY'
+          import json, sys
+          health = json.load(open(sys.argv[1]))
+          expected = sorted(sys.argv[2:])
+          loaded = sorted(p["id"] for p in health.get("plugins", []))
+          assert health.get("status") == "ok", health
+          assert health.get("ranker") == "goose-c", health
+          assert loaded == expected, f"expected plugins {expected}, got {loaded}"
+          PY
+          curl -fsS http://127.0.0.1:17420/remote | grep -q '<html'
+          kill "$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
+
+      - name: Notarize (macOS)
+        id: notarize_macos
+        if: steps.sign_macos.outputs.signing == 'developer-id'
+        shell: bash
+        env:
+          APPLE_NOTARY_KEY_BASE64: ${{ secrets.APPLE_NOTARY_KEY_BASE64 }}
+          APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          bin="dist/unsigned/velvet-brain"
+          work="$RUNNER_TEMP/notary"
+          trap 'rm -rf "$work"' EXIT
+          ( umask 077; mkdir -p "$work"; tr -d '[:space:]' <<<"$APPLE_NOTARY_KEY_BASE64" | base64 --decode > "$work/AuthKey.p8" )
+          [[ -s "$work/AuthKey.p8" ]] || { echo "::error::decoded APPLE_NOTARY_KEY_BASE64 is empty"; exit 1; }
+          zip="$work/velvet-brain-$TARGET.zip"
+          ditto -c -k --keepParent "$bin" "$zip"
+          set +e
+          xcrun notarytool submit "$zip" \
+            --key "$work/AuthKey.p8" \
+            --key-id "$APPLE_NOTARY_KEY_ID" \
+            --issuer "$APPLE_NOTARY_ISSUER_ID" \
+            --wait --timeout 15m \
+            --output-format json > "$work/submit.json"
+          rc=$?
+          set -e
+          read -r status sub_id < <(python3 -I - "$work/submit.json" <<'PY'
+          import json, sys
+          try:
+              d = json.load(open(sys.argv[1], encoding="utf-8"))
+          except Exception:
+              d = {}
+          print(d.get("status", "unknown"), d.get("id", "none"))
+          PY
+          )
+          if [[ "$status" != "Accepted" ]]; then
+            echo "::error::Apple notarization did not reach Accepted (status=$status rc=$rc id=$sub_id)"
+            if [[ "$sub_id" != "none" ]]; then
+              xcrun notarytool log "$sub_id" \
+                --key "$work/AuthKey.p8" \
+                --key-id "$APPLE_NOTARY_KEY_ID" \
+                --issuer "$APPLE_NOTARY_ISSUER_ID" \
+                "$work/log.json" || true
+              [[ -f "$work/log.json" ]] && cat "$work/log.json"
+            fi
+            exit 1
+          fi
+          echo "notarized=true" >> "$GITHUB_OUTPUT"
+          if ! spctl --assess --type open --context context:primary-signature -vv "$bin" 2>&1; then
+            echo "::notice::spctl ticket lookup lagged or returned non-zero (notarization submission $sub_id was Accepted)"
+          fi
+
+      - name: Package
+        shell: bash
+        env:
+          MACOS_SIGNING: ${{ steps.sign_macos.outputs.signing }}
+          MACOS_TEAM_ID: ${{ steps.sign_macos.outputs.team_id }}
+          MACOS_NOTARIZED: ${{ steps.notarize_macos.outputs.notarized }}
+        run: |
+          set -euo pipefail
+          name="velvet-brain-$TARGET"
+          stage="dist/pkg/$name"
+          mkdir -p "$stage/plugins" dist/release dist/meta
+          cp "dist/unsigned/velvet-brain" "$stage/velvet-brain"
+          chmod 0755 "$stage/velvet-brain"
+          expected_arch="${TARGET%%-*}"
+          [[ "$expected_arch" == "aarch64" ]] && expected_arch="arm64"
+          actual_arch="$(lipo -archs "$stage/velvet-brain")"
+          [[ "$actual_arch" == "$expected_arch" ]] \
+            || { echo "::error::expected Mach-O arch $expected_arch, got $actual_arch"; exit 1; }
+          codesign --verify --strict "$stage/velvet-brain"
+          ln -s velvet-brain "$stage/velvet"
+          cp dist/plugins/*.component.wasm "$stage/plugins/"
+          cp docs/velvet.example.toml README.md LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE "$stage/"
+          printf '%s\n' "$VERSION" > "$stage/VERSION"
+          (cd "$stage" && find . -type f | LC_ALL=C sort | sed 's|^\./||' \
+            | while read -r f; do shasum -a 256 "$f"; done > ../SHA256SUMS.tmp)
+          mv "dist/pkg/SHA256SUMS.tmp" "$stage/SHA256SUMS.txt"
+          cat "$stage/SHA256SUMS.txt"
+          tar -C dist/pkg -czf "dist/release/$name.tar.gz" "$name"
+          python3 -I - "dist/meta/signing-$TARGET.json" <<'PY'
+          import json, os, sys
+          payload = {
+              "target": os.environ["TARGET"],
+              "signing": os.environ.get("MACOS_SIGNING") or "ad-hoc",
+              "notarized": os.environ.get("MACOS_NOTARIZED") == "true",
+              "team_id": os.environ.get("MACOS_TEAM_ID") or None,
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              json.dump(payload, f, indent=2, sort_keys=True)
+              f.write("\n")
+          PY
+          ls -l dist/release
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/release/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signing-${{ matrix.target }}
+          path: dist/meta/signing-${{ matrix.target }}.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # Isolated Windows Authenticode signing, smoke test, and packaging job.
+  # Never compiles third-party build scripts; runs in `environment: release-signing` so
+  # Azure Entra ID OIDC has a single stable subject:
+  #   repo:0xBreadguy/velvet:environment:release-signing
+  sign-windows:
+    name: Sign & package (x86_64-pc-windows-msvc)
+    needs: [meta, plugins, brain]
+    if: needs.meta.outputs.run_full == 'true'
+    runs-on: windows-latest
+    environment: release-signing
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TARGET: x86_64-pc-windows-msvc
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Disable Git CRLF conversion (Windows)
+        shell: bash
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: unsigned-x86_64-pc-windows-msvc
+          path: dist/unsigned
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: plugins
+          path: dist/plugins
+
+      - name: Sign (Windows)
+        id: sign_windows
+        shell: pwsh
+        env:
+          WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CERT_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          ARTIFACT_SIGNING_ENDPOINT: ${{ vars.ARTIFACT_SIGNING_ENDPOINT }}
+          ARTIFACT_SIGNING_ACCOUNT: ${{ vars.ARTIFACT_SIGNING_ACCOUNT }}
+          ARTIFACT_SIGNING_PROFILE: ${{ vars.ARTIFACT_SIGNING_PROFILE }}
+          WINDOWS_SIGNER_SUBJECT: ${{ vars.WINDOWS_SIGNER_SUBJECT }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-StrictMode -Version Latest
+
+          $pin = $env:WINDOWS_SIGNER_SUBJECT
+          $pfxCount = @($env:WINDOWS_CERT_BASE64, $env:WINDOWS_CERT_PASSWORD | Where-Object { $_ }).Count
+          $azureCount = @(
+            $env:AZURE_CLIENT_ID,
+            $env:AZURE_TENANT_ID,
+            $env:ARTIFACT_SIGNING_ENDPOINT,
+            $env:ARTIFACT_SIGNING_ACCOUNT,
+            $env:ARTIFACT_SIGNING_PROFILE | Where-Object { $_ }
+          ).Count
+
+          if ($pfxCount -gt 0 -and $azureCount -gt 0) {
+            Write-Output '::error::Both Windows PFX secrets and Azure Artifact Signing config are set; configure only one signing backend.'
+            exit 1
+          }
+          if ($pfxCount -eq 1) {
+            Write-Output '::error::Incomplete Windows PFX signing secrets: set WINDOWS_CERT_BASE64 and WINDOWS_CERT_PASSWORD together.'
+            exit 1
+          }
+          if ($azureCount -gt 0 -and $azureCount -lt 5) {
+            Write-Output '::error::Incomplete Azure Artifact Signing configuration: set AZURE_CLIENT_ID, AZURE_TENANT_ID, ARTIFACT_SIGNING_ENDPOINT, ARTIFACT_SIGNING_ACCOUNT, and ARTIFACT_SIGNING_PROFILE together.'
+            exit 1
+          }
+          if ($pfxCount -eq 0 -and $azureCount -eq 0) {
+            if ($pin) {
+              Write-Output '::error::WINDOWS_SIGNER_SUBJECT is set but Windows signing is not configured; refusing unsigned fallback.'
+              exit 1
+            }
+            Write-Output '::warning title=Windows binaries unsigned::Configure Azure Artifact Signing or Windows PFX secrets for Authenticode signing; SmartScreen may warn.'
+            'signing=unsigned' >> $env:GITHUB_OUTPUT
+            'backend=none' >> $env:GITHUB_OUTPUT
+            'signer_subject=' >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+
+          $signtool = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\10.*\x64\signtool.exe" |
+            Sort-Object { [version]$_.Directory.Parent.Name } -Descending |
+            Select-Object -First 1
+          if (-not $signtool) { throw 'signtool.exe not found in Windows Kits' }
+
+          $work = Join-Path $env:RUNNER_TEMP 'winsign'
+          New-Item -ItemType Directory -Force -Path $work | Out-Null
+          $thumbs = @()
+          $azLoggedIn = $false
+          $backend = if ($azureCount -eq 5) { 'azure-artifact-signing' } else { 'pfx' }
+          $targets = @(
+            'dist\unsigned\velvet-brain.exe',
+            'dist\unsigned\velvet-brainw.exe'
+          )
+
+          try {
+            if ($backend -eq 'pfx') {
+              $pfx = Join-Path $work 'cert.pfx'
+              [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String(($env:WINDOWS_CERT_BASE64 -replace '\s', '')))
+              $sec = ConvertTo-SecureString -String $env:WINDOWS_CERT_PASSWORD -AsPlainText -Force
+              $imported = @(Import-PfxCertificate -FilePath $pfx -CertStoreLocation Cert:\CurrentUser\My -Password $sec)
+              $thumbs = @($imported | ForEach-Object { $_.Thumbprint })
+              Remove-Item -LiteralPath $pfx -Force
+              $keyCerts = @($imported | Where-Object { $_.HasPrivateKey })
+              if ($keyCerts.Count -ne 1) {
+                throw "Expected exactly one private-key certificate in PFX, found $($keyCerts.Count)"
+              }
+              $cert = $keyCerts[0]
+              $thumb = $cert.Thumbprint
+              $ekuExt = @($cert.Extensions | Where-Object { $_ -is [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension] })
+              $hasCodeSignEku = @($ekuExt | ForEach-Object { $_.EnhancedKeyUsages } | Where-Object { $_.Value -eq '1.3.6.1.5.5.7.3.3' }).Count -gt 0
+              if (-not $hasCodeSignEku) {
+                throw 'Imported PFX leaf certificate lacks Code Signing EKU (1.3.6.1.5.5.7.3.3)'
+              }
+              $tsa = if ($env:WINDOWS_TIMESTAMP_URL) { $env:WINDOWS_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }
+              foreach ($f in $targets) {
+                $ok = $false
+                foreach ($attempt in 1..3) {
+                  & $signtool.FullName sign /fd SHA256 /tr $tsa /td SHA256 /s My /sha1 $thumb $f
+                  if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+                  Start-Sleep -Seconds (10 * $attempt)
+                }
+                if (-not $ok) { throw "signtool sign failed for $f" }
+              }
+            } else {
+              if (-not $env:ACTIONS_ID_TOKEN_REQUEST_URL -or -not $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
+                throw 'GitHub OIDC token environment missing (permissions: id-token: write required)'
+              }
+              $audience = [uri]::EscapeDataString('api://AzureADTokenExchange')
+              $oidcUrl = "$($env:ACTIONS_ID_TOKEN_REQUEST_URL)&audience=$audience"
+              $oidc = (Invoke-RestMethod -Uri $oidcUrl -Headers @{ Authorization = "Bearer $($env:ACTIONS_ID_TOKEN_REQUEST_TOKEN)" }).value
+              if (-not $oidc) { throw 'Failed to mint GitHub OIDC token for Azure Artifact Signing' }
+              Write-Output "::add-mask::$oidc"
+              & az login --service-principal -u $env:AZURE_CLIENT_ID -t $env:AZURE_TENANT_ID --federated-token $oidc --allow-no-subscriptions | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw 'az login via GitHub OIDC failed' }
+              $azLoggedIn = $true
+
+              $ver = $env:TRUSTED_SIGNING_CLIENT_VERSION
+              $expectedSha = $env:TRUSTED_SIGNING_CLIENT_SHA256.ToLowerInvariant()
+              $nupkg = Join-Path $work "microsoft.trusted.signing.client.$ver.nupkg"
+              $nupkgUrl = "https://api.nuget.org/v3-flatcontainer/microsoft.trusted.signing.client/$ver/microsoft.trusted.signing.client.$ver.nupkg"
+              Invoke-WebRequest -Uri $nupkgUrl -OutFile $nupkg -UseBasicParsing
+              $actualSha = (Get-FileHash -LiteralPath $nupkg -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actualSha -ne $expectedSha) {
+                throw "SHA-256 mismatch for $nupkgUrl (expected $expectedSha, got $actualSha)"
+              }
+              $clientDir = Join-Path $work 'trusted-signing'
+              Add-Type -AssemblyName System.IO.Compression.FileSystem
+              [System.IO.Compression.ZipFile]::ExtractToDirectory($nupkg, $clientDir)
+              $dlib = Join-Path $clientDir 'bin\x64\Azure.CodeSigning.Dlib.dll'
+              if (-not (Test-Path -LiteralPath $dlib)) { throw "missing $dlib after NuGet extract" }
+
+              $metaPath = Join-Path $work 'metadata.json'
+              @{
+                Endpoint = $env:ARTIFACT_SIGNING_ENDPOINT
+                CodeSigningAccountName = $env:ARTIFACT_SIGNING_ACCOUNT
+                CertificateProfileName = $env:ARTIFACT_SIGNING_PROFILE
+                ExcludeEnvironmentCredential = $true
+                ExcludeWorkloadIdentityCredential = $true
+                ExcludeManagedIdentityCredential = $true
+                ExcludeSharedTokenCacheCredential = $true
+                ExcludeVisualStudioCredential = $true
+                ExcludeVisualStudioCodeCredential = $true
+                ExcludeAzurePowerShellCredential = $true
+                ExcludeAzureDeveloperCliCredential = $true
+                ExcludeInteractiveBrowserCredential = $true
+              } | ConvertTo-Json | Set-Content -LiteralPath $metaPath -Encoding utf8
+
+              $tsa = if ($env:WINDOWS_TIMESTAMP_URL) { $env:WINDOWS_TIMESTAMP_URL } else { 'http://timestamp.acs.microsoft.com' }
+              foreach ($f in $targets) {
+                $ok = $false
+                foreach ($attempt in 1..3) {
+                  & $signtool.FullName sign /fd SHA256 /tr $tsa /td SHA256 /dlib $dlib /dmdf $metaPath $f
+                  if ($LASTEXITCODE -eq 0) { $ok = $true; break }
+                  Start-Sleep -Seconds (10 * $attempt)
+                }
+                if (-not $ok) { throw "signtool sign (Azure Artifact Signing) failed for $f" }
+              }
+            }
+
+            $observedSubject = ''
+            foreach ($f in $targets) {
+              & $signtool.FullName verify /pa /v $f
+              if ($LASTEXITCODE -ne 0) { throw "signtool verify /pa failed for $f" }
+              $sig = Get-AuthenticodeSignature -FilePath $f
+              if ($sig.Status -ne 'Valid' -or -not $sig.TimeStamperCertificate) {
+                throw "invalid or untimestamped Authenticode signature on $f (status=$($sig.Status))"
+              }
+              $observedSubject = [string]$sig.SignerCertificate.Subject
+              if ($observedSubject -match '[\r\n]') {
+                throw 'Signer subject contains unexpected control characters'
+              }
+              if ($pin -and $observedSubject -ne $pin) {
+                throw "Signer subject '$observedSubject' does not match WINDOWS_SIGNER_SUBJECT '$pin'"
+              }
+            }
+
+            'signing=authenticode' >> $env:GITHUB_OUTPUT
+            "backend=$backend" >> $env:GITHUB_OUTPUT
+            "signer_subject=$observedSubject" >> $env:GITHUB_OUTPUT
+          } finally {
+            foreach ($t in $thumbs) {
+              if ($t) {
+                Remove-Item -LiteralPath "Cert:\CurrentUser\My\$t" -DeleteKey -ErrorAction SilentlyContinue
+              }
+            }
+            if ($azLoggedIn) {
+              & az logout 2>$null | Out-Null
+            }
+            Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          $global:LASTEXITCODE = 0
+
+      - name: Smoke test (boot + /health)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="dist/unsigned/velvet-brain.exe"
+          data="$(mktemp -d)"
+          log="$(mktemp)"
+          trap 'rm -rf "$data" "$log"' EXIT
+          py="$(command -v python3 || command -v python)"
+          while read -r v; do unset "$v"; done < <(compgen -v | grep '^VELVET_' || true)
+          "$bin" --bind 127.0.0.1:17420 --data-dir "$data" --plugins-dir dist/plugins \
+            >"$log" 2>&1 &
+          pid=$!
+          ok=0
+          for _ in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:17420/health >"$data/health.json" 2>/dev/null; then ok=1; break; fi
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+          done
+          if [[ "$ok" != 1 ]]; then
+            echo "::error::velvet-brain.exe did not become healthy"
+            cat "$log"
+            exit 1
+          fi
+          cat "$data/health.json"; echo
+          "$py" - "$data/health.json" $SHIPPED_PLUGINS <<'PY'
+          import json, sys
+          health = json.load(open(sys.argv[1]))
+          expected = sorted(sys.argv[2:])
+          loaded = sorted(p["id"] for p in health.get("plugins", []))
+          assert health.get("status") == "ok", health
+          assert health.get("ranker") == "goose-c", health
+          assert loaded == expected, f"expected plugins {expected}, got {loaded}"
+          PY
+          curl -fsS http://127.0.0.1:17420/remote | grep -q '<html'
+          if [[ -r "/proc/$pid/winpid" ]]; then
+            winpid="$(cat "/proc/$pid/winpid")"
+            taskkill //F //T //PID "$winpid" >/dev/null 2>&1 || true
+          else
+            kill "$pid" 2>/dev/null || true
+          fi
+          wait "$pid" 2>/dev/null || true
+
+      - name: Package
+        shell: bash
+        env:
+          WIN_SIGNING: ${{ steps.sign_windows.outputs.signing }}
+          WIN_BACKEND: ${{ steps.sign_windows.outputs.backend }}
+          WIN_SUBJECT: ${{ steps.sign_windows.outputs.signer_subject }}
+        run: |
+          set -euo pipefail
+          name="velvet-brain-$TARGET"
+          stage="dist/pkg/$name"
+          mkdir -p "$stage/plugins" dist/release dist/meta
+          cp "dist/unsigned/velvet-brain.exe" "$stage/velvet-brain.exe"
+          cp "dist/unsigned/velvet-brainw.exe" "$stage/velvet-brainw.exe"
+          cp dist/plugins/*.component.wasm "$stage/plugins/"
+          cp docs/velvet.example.toml README.md LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE "$stage/"
+          printf '%s\n' "$VERSION" > "$stage/VERSION"
+          (cd "$stage" && find . -type f | LC_ALL=C sort | sed 's|^\./||' \
+            | while read -r f; do sha256sum "$f"; done > ../SHA256SUMS.tmp)
+          mv "dist/pkg/SHA256SUMS.tmp" "$stage/SHA256SUMS.txt"
+          cat "$stage/SHA256SUMS.txt"
+          py="$(command -v python3 || command -v python)"
+          "$py" - "dist/pkg" "$name" "dist/release/$name.zip" <<'PY'
+          import pathlib, sys, zipfile
+          pkg_root = pathlib.Path(sys.argv[1])
+          name = sys.argv[2]
+          out_zip = pathlib.Path(sys.argv[3])
+          files = sorted(p for p in (pkg_root / name).rglob("*") if p.is_file())
+          with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+              for f in files:
+                  zf.write(f, f.relative_to(pkg_root).as_posix())
+          PY
+          "$py" -I - "dist/meta/signing-$TARGET.json" <<'PY'
+          import json, os, sys
+          payload = {
+              "target": os.environ["TARGET"],
+              "signing": os.environ.get("WIN_SIGNING") or "unsigned",
+              "backend": os.environ.get("WIN_BACKEND") or "none",
+              "signer_subject": os.environ.get("WIN_SUBJECT") or None,
+          }
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              json.dump(payload, f, indent=2, sort_keys=True)
+              f.write("\n")
+          PY
+          ls -l dist/release
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-x86_64-pc-windows-msvc
+          path: dist/release/*.zip
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signing-x86_64-pc-windows-msvc
+          path: dist/meta/signing-x86_64-pc-windows-msvc.json
+          if-no-files-found: error
+          retention-days: 7
+
+  # Opt-in static musl qualification lane (workflow_dispatch verify_musl=true).
+  # Builds fully static ELF binaries (+crt-static), enforces 0 PT_INTERP / 0 DT_NEEDED,
+  # and boots them natively on Alpine Linux with all shipped Wasm plugins before
+  # promoting musl targets to default release assets.
+  brain-musl:
+    name: velvet-brain static musl qualification (${{ matrix.target }})
+    needs: [meta, plugins]
+    if: needs.meta.outputs.run_full == 'true' && needs.meta.outputs.verify_musl == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            cc_env: CC_x86_64_unknown_linux_musl
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            cc_env: CC_aarch64_unknown_linux_musl
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      VELVET_BUILD_VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          targets: ${{ matrix.target }}
+
+      - name: Install musl-tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-musl-${{ matrix.target }}
+
+      - name: Build static musl binary
+        run: |
+          set -euo pipefail
+          export "${{ matrix.cc_env }}=musl-gcc"
+          export RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --release --locked -p velvet-brain --bin velvet-brain --target "$TARGET"
+
+      - name: Verify static musl ELF ABI (0 PT_INTERP, 0 DT_NEEDED)
+        run: |
+          set -euo pipefail
+          python3 -I packaging/check-elf-abi.py \
+            --target "$TARGET" \
+            --static-musl \
+            "target/$TARGET/release/velvet-brain"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: plugins
+          path: dist/plugins
+
+      - name: Native Alpine Linux smoke test
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/alpine-smoke"
+          mkdir -p "$stage/plugins" "$stage/data"
+          cp "target/$TARGET/release/velvet-brain" "$stage/velvet-brain"
+          chmod 0755 "$stage/velvet-brain"
+          cp dist/plugins/*.component.wasm "$stage/plugins/"
+          docker run -d --name velvet-musl-smoke \
+            -p 127.0.0.1:17422:17422 \
+            -v "$stage:/opt/velvet" \
+            alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab \
+            /opt/velvet/velvet-brain --bind 0.0.0.0:17422 --data-dir /opt/velvet/data --plugins-dir /opt/velvet/plugins
+          trap 'docker rm -f velvet-musl-smoke >/dev/null 2>&1 || true' EXIT
+          ok=0
+          for _ in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:17422/health >"$stage/health.json" 2>/dev/null; then ok=1; break; fi
+            [[ "$(docker inspect -f '{{.State.Running}}' velvet-musl-smoke)" == true ]] || break
+            sleep 1
+          done
+          if [[ "$ok" != 1 ]]; then
+            echo "::error::static musl velvet-brain did not become healthy on Alpine"
+            docker logs velvet-musl-smoke
+            exit 1
+          fi
+          cat "$stage/health.json"; echo
+          python3 -I - "$stage/health.json" $SHIPPED_PLUGINS <<'PY'
+          import json, sys
+          health = json.load(open(sys.argv[1], encoding="utf-8"))
+          expected = sorted(sys.argv[2:])
+          loaded = sorted(p["id"] for p in health.get("plugins", []))
+          assert health.get("status") == "ok", health
+          assert health.get("ranker") == "goose-c", health
+          assert loaded == expected, f"expected plugins {expected}, got {loaded}"
+          PY
+
+      - name: Package static musl tarball
+        run: |
+          set -euo pipefail
+          name="velvet-brain-$TARGET"
+          stage="dist/pkg/$name"
+          mkdir -p "$stage/plugins" dist/musl
+          cp "target/$TARGET/release/velvet-brain" "$stage/velvet-brain"
+          chmod 0755 "$stage/velvet-brain"
+          ln -s velvet-brain "$stage/velvet"
+          cp dist/plugins/*.component.wasm "$stage/plugins/"
+          cp docs/velvet.example.toml README.md LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE "$stage/"
+          printf '%s\n' "$VERSION" > "$stage/VERSION"
+          tar -C dist/pkg -czf "dist/musl/$name.tar.gz" "$name"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: musl-${{ matrix.target }}
+          path: dist/musl/*.tar.gz
           if-no-files-found: error
           retention-days: 7
 
@@ -935,7 +1753,7 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    needs: [meta, plugins, brain, apk, docker-source, docker-smoke, docker-publish]
+    needs: [meta, plugins, brain, sign-macos, sign-windows, apk, docker-source, docker-smoke, docker-publish]
     # docker-publish may only be skipped when this run was never meant to push an image;
     # a tag whose multi-arch image fails to build or push gets no GitHub Release.
     if: >-
@@ -943,6 +1761,8 @@ jobs:
       && needs.meta.outputs.publish == 'true'
       && needs.plugins.result == 'success'
       && needs.brain.result == 'success'
+      && needs.sign-macos.result == 'success'
+      && needs.sign-windows.result == 'success'
       && needs.apk.result == 'success'
       && (needs.docker-source.result == 'success'
           || (needs.docker-source.result == 'skipped' && needs.meta.outputs.verify_source_docker != 'true'))
@@ -957,14 +1777,21 @@ jobs:
       TAG: ${{ needs.meta.outputs.tag }}
       VERSION: ${{ needs.meta.outputs.version }}
       IMAGE: ${{ needs.meta.outputs.image }}
-      SIGNING: ${{ needs.apk.outputs.signing }}
+      APK_SIGNING: ${{ needs.apk.outputs.signing }}
       PUBLISH_IMAGE: ${{ needs.meta.outputs.publish_image }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: release-*
           path: dist
+          merge-multiple: true
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: signing-*
+          path: signing-meta
           merge-multiple: true
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -985,17 +1812,80 @@ jobs:
           (cd dist && sha256sum -- * | LC_ALL=C sort -k2 > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
 
+      - name: Generate & validate package manifests (Homebrew, Scoop, WinGet)
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_date="$(date -u +%Y-%m-%d)"
+          python3 -I packaging/generate-manifests.py \
+            --tag "$TAG" \
+            --checksums dist/SHA256SUMS.txt \
+            --out dist-manifests \
+            --repo "$GITHUB_REPOSITORY" \
+            --release-date "$release_date"
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c dist-manifests/homebrew/Formula/velvet.rb
+          fi
+          python3 -I - dist-manifests/scoop/bucket/velvet.json <<'PY'
+          import json, sys
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          assert data["version"], data
+          assert data["architecture"]["64bit"]["hash"], data
+          PY
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: package-manifests
+          path: dist-manifests
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Release notes
         shell: bash
         run: |
           set -euo pipefail
           repo="https://github.com/$GITHUB_REPOSITORY"
           dl="$repo/releases/download/$TAG"
-          if [[ "$SIGNING" == release ]]; then
+          if [[ "$APK_SIGNING" == release ]]; then
             apk_note="Signed with the project release key; installs over earlier releases."
           else
             apk_note="Signed with a one-off CI key (no release keystore configured). If an earlier Velvet build is installed, uninstall it first."
           fi
+
+          # Read per-target signing metadata emitted by each brain/sign job.
+          signing_vars="$(python3 -I - signing-meta <<'PY'
+          import json, pathlib, shlex, sys
+          meta_dir = pathlib.Path(sys.argv[1])
+          required = [
+              "aarch64-apple-darwin",
+              "x86_64-apple-darwin",
+              "x86_64-pc-windows-msvc",
+          ]
+          records = {}
+          for target in required:
+              p = meta_dir / f"signing-{target}.json"
+              if not p.is_file():
+                  raise SystemExit(f"::error::missing signing metadata artifact: {p}")
+              records[target] = json.loads(p.read_text(encoding="utf-8"))
+
+          mac_modes = {(records[t].get("signing"), bool(records[t].get("notarized"))) for t in ("aarch64-apple-darwin", "x86_64-apple-darwin")}
+          if mac_modes == {("developer-id", True)}:
+              mac_note = "Signed with Developer ID and notarized by Apple (`signing=developer-id`, notarized)."
+          else:
+              mac_note = "Ad-hoc signed, not notarized (`signing=ad-hoc`). If macOS blocks a browser download, use `install.sh` or `xattr -d com.apple.quarantine velvet-brain`."
+
+          win_mode = records["x86_64-pc-windows-msvc"].get("signing")
+          if win_mode == "authenticode":
+              win_note = "Authenticode-signed and RFC 3161 timestamped (`signing=authenticode`)."
+          else:
+              win_note = "Not code-signed (`signing=unsigned`); Windows SmartScreen may warn on first launch."
+
+          print(f"mac_note={shlex.quote(mac_note)}")
+          print(f"win_note={shlex.quote(win_note)}")
+          PY
+          )"
+          eval "$signing_vars"
+
           image_note=""
           if [[ "$PUBLISH_IMAGE" == true ]]; then
             image_note="- **Docker:** \`docker pull $IMAGE:$VERSION\` (linux/amd64 + linux/arm64), or \`docker compose up -d\` from the repo."
@@ -1008,11 +1898,12 @@ jobs:
 
           **Or by hand:**
           $image_note
-          - **Linux x86_64:** [velvet-brain-x86_64-unknown-linux-gnu.tar.gz]($dl/velvet-brain-x86_64-unknown-linux-gnu.tar.gz)
-          - **Linux arm64 (Pi 4/5, ARM servers):** [velvet-brain-aarch64-unknown-linux-gnu.tar.gz]($dl/velvet-brain-aarch64-unknown-linux-gnu.tar.gz)
+          - **Linux x86_64 (glibc ≥ $LINUX_GLIBC_FLOOR):** [velvet-brain-x86_64-unknown-linux-gnu.tar.gz]($dl/velvet-brain-x86_64-unknown-linux-gnu.tar.gz)
+          - **Linux arm64 (Pi 4/5, ARM servers, glibc ≥ $LINUX_GLIBC_FLOOR):** [velvet-brain-aarch64-unknown-linux-gnu.tar.gz]($dl/velvet-brain-aarch64-unknown-linux-gnu.tar.gz)
           - **macOS Apple silicon:** [velvet-brain-aarch64-apple-darwin.tar.gz]($dl/velvet-brain-aarch64-apple-darwin.tar.gz)
           - **macOS Intel:** [velvet-brain-x86_64-apple-darwin.tar.gz]($dl/velvet-brain-x86_64-apple-darwin.tar.gz)
-          - **Windows 10/11 x64:** [velvet-brain-x86_64-pc-windows-msvc.zip]($dl/velvet-brain-x86_64-pc-windows-msvc.zip) (or PowerShell: \`irm https://getvelvet.tv/install.ps1 | iex\`)
+            $mac_note
+          - **Windows 10/11 x64:** [velvet-brain-x86_64-pc-windows-msvc.zip]($dl/velvet-brain-x86_64-pc-windows-msvc.zip) (or PowerShell: \`irm https://getvelvet.tv/install.ps1 | iex\`). $win_note
           - **Android TV / Fire TV:** [velvet-tv.apk]($dl/velvet-tv.apk) (armeabi-v7a + arm64-v8a). $apk_note
             On Fire TV, the Downloader app can fetch \`$repo/releases/latest/download/velvet-tv.apk\` directly.
           - **LG webOS (Preview):** [velvet-webos.ipk]($dl/velvet-webos.ipk) (webOS 6+, Wasm32 Path A2). Install over Developer Mode or rooted SSH with \`scripts/sideload-webos.sh\`.
@@ -1044,3 +1935,124 @@ jobs:
             dist/velvet-webos.ipk
             dist/THIRD_PARTY_NOTICES.md
             dist/SHA256SUMS.txt
+
+  # Optional Homebrew tap auto-bump for stable published releases only.
+  # Stays cleanly dormant until secrets.HOMEBREW_TAP_TOKEN is configured (and both
+  # velvet + homebrew-tap are public so Homebrew can fetch release tarballs).
+  homebrew-tap:
+    name: Bump Homebrew tap
+    needs: [meta, release]
+    if: needs.meta.outputs.publish == 'true' && needs.meta.outputs.prerelease == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    concurrency:
+      group: homebrew-tap
+      cancel-in-progress: false
+    env:
+      TAG: ${{ needs.meta.outputs.tag }}
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - name: Check HOMEBREW_TAP_TOKEN
+        id: gate
+        shell: bash
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [[ -n "$TAP_TOKEN" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap bump."
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout velvet source
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+          path: src
+          persist-credentials: false
+
+      - name: Checkout Homebrew tap
+        if: steps.gate.outputs.enabled == 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: 0xBreadguy/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Download release tarballs, verify SHA-256, and update Formula/velvet.rb
+        if: steps.gate.outputs.enabled == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p dl out
+          expected_tarballs=(
+            velvet-brain-aarch64-apple-darwin.tar.gz
+            velvet-brain-x86_64-apple-darwin.tar.gz
+            velvet-brain-aarch64-unknown-linux-gnu.tar.gz
+            velvet-brain-x86_64-unknown-linux-gnu.tar.gz
+          )
+          gh release download "$TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --dir dl \
+            --pattern 'SHA256SUMS.txt' \
+            --pattern "${expected_tarballs[0]}" \
+            --pattern "${expected_tarballs[1]}" \
+            --pattern "${expected_tarballs[2]}" \
+            --pattern "${expected_tarballs[3]}"
+          for f in "${expected_tarballs[@]}"; do
+            test -s "dl/$f" || { echo "::error::missing downloaded tarball dl/$f"; exit 1; }
+          done
+          python3 -I - dl/SHA256SUMS.txt dl/HOMEBREW_SUMS.txt "${expected_tarballs[@]}" <<'PY'
+          import pathlib, sys
+          src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+          want = set(sys.argv[3:])
+          rows = []
+          found = set()
+          for line in src:
+              parts = line.split()
+              if len(parts) == 2 and parts[1].lstrip("*") in want:
+                  name = parts[1].lstrip("*")
+                  rows.append(f"{parts[0]}  {name}")
+                  found.add(name)
+          if found != want:
+              raise SystemExit(f"::error::SHA256SUMS.txt missing tarballs: {sorted(want - found)}")
+          pathlib.Path(sys.argv[2]).write_text("\n".join(sorted(rows)) + "\n", encoding="utf-8")
+          PY
+          (cd dl && sha256sum --check --strict HOMEBREW_SUMS.txt)
+          set +e
+          python3 -I src/packaging/generate-manifests.py \
+            --tag "$TAG" \
+            --checksums dl/SHA256SUMS.txt \
+            --out out \
+            --repo "$GITHUB_REPOSITORY" \
+            --targets homebrew \
+            --verify-no-downgrade tap/Formula/velvet.rb
+          gen_rc=$?
+          set -e
+          if [[ "$gen_rc" -eq 2 ]]; then
+            echo "::notice::Skipping Homebrew tap bump: $TAG is older than existing tap/Formula/velvet.rb."
+            exit 0
+          elif [[ "$gen_rc" -ne 0 ]]; then
+            exit "$gen_rc"
+          fi
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c out/homebrew/Formula/velvet.rb
+          fi
+          mkdir -p tap/Formula
+          cp out/homebrew/Formula/velvet.rb tap/Formula/velvet.rb
+          cd tap
+          if git diff --quiet -- Formula/velvet.rb && [[ -n "$(git ls-files -- Formula/velvet.rb)" ]]; then
+            echo "Formula/velvet.rb already up to date for $TAG."
+            exit 0
+          fi
+          git config user.name "velvet-release-bot[bot]"
+          git config user.email "velvet-release-bot[bot]@users.noreply.github.com"
+          git add Formula/velvet.rb
+          git commit -m "velvet $VERSION"
+          git push

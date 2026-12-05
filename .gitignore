@@ -32,6 +32,8 @@ cache/
 .DS_Store
 *.swp
 *~
+__pycache__/
+*.pyc
 
 # Companion provider build and package outputs
 /provider-pack/_build/

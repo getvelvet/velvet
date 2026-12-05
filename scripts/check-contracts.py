@@ -19,10 +19,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import pathlib
+import plistlib
 import re
 import subprocess
 import sys
+import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -247,9 +250,16 @@ def check_toolchain_pins() -> None:
     eq("RUST_VERSION", {
         "Dockerfile": extract_one(dockerfile, r"ARG\s+RUST_VERSION=([^\s]+)", "Dockerfile RUST_VERSION"),
         "release.yml env": extract_one(release_yml, r'RUST_VERSION:\s*"([^"]+)"', "release.yml RUST_VERSION"),
-        "release.yml containers": extract_one(release_yml, r"container:\s*rust:([0-9.]+)-bookworm", "release.yml container"),
         "ci.yml": extract_one(ci_yml, r'RUST_VERSION:\s*"([^"]+)"', "ci.yml RUST_VERSION"),
     })
+    # Verify release.yml passes RUST_VERSION into both Linux rustup-init and macOS/Windows rust-toolchain.
+    for required_rust_ref in ('--default-toolchain "$RUST_VERSION"', "toolchain: ${{ env.RUST_VERSION }}"):
+        if required_rust_ref not in release_yml:
+            raise AssertionError(f"release.yml missing Rust version pin usage: {required_rust_ref!r}")
+    for sha_var in ("RUSTUP_SHA256_X86_64", "RUSTUP_SHA256_AARCH64", "TRUSTED_SIGNING_CLIENT_SHA256"):
+        digest = extract_one(release_yml, rf'{sha_var}:\s*"([^"]+)"', f"release.yml {sha_var}")
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise AssertionError(f"release.yml {sha_var} must be a 64-char lowercase hex SHA-256, got {digest!r}")
     for key, df_key in [
         ("MOONBIT_VERSION", "MOONBIT_VERSION"),
         ("MOONBIT_SHA256", "MOONBIT_SHA256_X86_64"),
@@ -458,6 +468,291 @@ def check_android_signing_contract() -> None:
     print("  [ok] Android release signing contract: secrets, env-based passwords, cert pin, and 16KB zipalign intact")
 
 
+def _load_release_yaml() -> dict | None:
+    try:
+        import yaml  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+
+
+def _step_by_name(job: dict, name: str) -> dict:
+    for step in job.get("steps", []):
+        if step.get("name") == name:
+            return step
+    raise AssertionError(f"step {name!r} not found in job")
+
+
+def check_macos_signing_contract() -> None:
+    release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    wf = _load_release_yaml()
+    assert wf is not None, "PyYAML is required to structurally verify .github/workflows/release.yml"
+    jobs = wf["jobs"]
+
+    # Signing must be isolated from cargo build (`brain`) inside `environment: release-signing`.
+    brain_job = jobs["brain"]
+    brain_text = json.dumps(brain_job)
+    for leaked in ("APPLE_CERT_P12", "APPLE_NOTARY_KEY", "WINDOWS_CERT", "AZURE_CLIENT_ID"):
+        if leaked in brain_text:
+            raise AssertionError(f"build job 'brain' must not reference signing secret {leaked!r}")
+    if "id-token" in (brain_job.get("permissions") or {}):
+        raise AssertionError("build job 'brain' must not request id-token permission")
+
+    mac_job = jobs["sign-macos"]
+    if mac_job.get("environment") != "release-signing":
+        raise AssertionError(f"sign-macos must use environment 'release-signing', got {mac_job.get('environment')!r}")
+    if mac_job.get("if") != "needs.meta.outputs.run_full == 'true'":
+        raise AssertionError(f"unexpected sign-macos condition: {mac_job.get('if')!r}")
+
+    sign_step = _step_by_name(mac_job, "Sign (macOS)")
+    smoke_step = _step_by_name(mac_job, "Smoke test (boot + /health)")
+    notary_step = _step_by_name(mac_job, "Notarize (macOS)")
+    pkg_step = _step_by_name(mac_job, "Package")
+    steps_list = mac_job["steps"]
+    order = [steps_list.index(s) for s in (sign_step, smoke_step, notary_step, pkg_step)]
+    if order != sorted(order):
+        raise AssertionError("sign-macos step ordering must be Sign (macOS) < Smoke test < Notarize (macOS) < Package")
+
+    sign_blob = json.dumps(sign_step) + "\n" + (sign_step.get("run") or "")
+    notary_blob = json.dumps(notary_step) + "\n" + (notary_step.get("run") or "")
+    for tok in (
+        "secrets.APPLE_CERT_P12_BASE64",
+        "secrets.APPLE_CERT_P12_PASSWORD",
+        "secrets.APPLE_NOTARY_KEY_BASE64",
+        "secrets.APPLE_NOTARY_KEY_ID",
+        "secrets.APPLE_NOTARY_ISSUER_ID",
+        "vars.APPLE_TEAM_ID",
+        "--options runtime",
+        "--timestamp",
+        "packaging/macos/entitlements.plist",
+        "set-key-partition-list",
+        "delete-keychain",
+    ):
+        if tok not in sign_blob:
+            raise AssertionError(f"sign-macos 'Sign (macOS)' step missing contract token: {tok!r}")
+    for tok in ("xcrun notarytool submit", '--key "$work/AuthKey.p8"', '"Accepted"'):
+        if tok not in notary_blob:
+            raise AssertionError(f"sign-macos 'Notarize (macOS)' step missing contract token: {tok!r}")
+
+    if re.search(r"\b(?:set\s+-[a-z]*x|bash\s+-[a-z]*x|set\s+-o\s+xtrace)\b", release):
+        raise AssertionError(".github/workflows/release.yml must never enable shell xtrace (set -x)")
+    for forbidden in ("--apple-id", "codesign --deep"):
+        if forbidden in release:
+            raise AssertionError(f".github/workflows/release.yml contains forbidden macOS signing token: {forbidden!r}")
+    if re.search(r"notarytool[^\n]*--password", release):
+        raise AssertionError(".github/workflows/release.yml must use App Store Connect API key, never notarytool --password")
+
+    sign_run = sign_step.get("run") or ""
+    for m in re.finditer(r"codesign\s+--force[^\n]*(?:\\\n[^\n]*)*", sign_run):
+        cmd = m.group(0)
+        if "--options runtime" not in cmd:
+            raise AssertionError(f"macOS codesign --force without --options runtime: {cmd!r}")
+
+    ent_path = ROOT / "packaging/macos/entitlements.plist"
+    actual_ent = plistlib.loads(ent_path.read_bytes())
+    expected_ent = {"com.apple.security.cs.allow-unsigned-executable-memory": True}
+    if actual_ent != expected_ent:
+        raise AssertionError(f"{ent_path} must contain exactly {expected_ent}, got {actual_ent}")
+    print("  [ok] macOS release signing contract: isolated release-signing job, Developer ID + notarytool API key, minimal Wasmtime entitlements intact")
+
+
+def check_windows_signing_contract() -> None:
+    wf = _load_release_yaml()
+    assert wf is not None, "PyYAML is required to structurally verify .github/workflows/release.yml"
+    win_job = wf["jobs"]["sign-windows"]
+    if win_job.get("environment") != "release-signing":
+        raise AssertionError(f"sign-windows must use environment 'release-signing', got {win_job.get('environment')!r}")
+    if (win_job.get("permissions") or {}).get("id-token") != "write":
+        raise AssertionError("sign-windows must set permissions.id-token: write for Azure OIDC")
+    if win_job.get("if") != "needs.meta.outputs.run_full == 'true'":
+        raise AssertionError(f"unexpected sign-windows condition: {win_job.get('if')!r}")
+
+    sign_step = _step_by_name(win_job, "Sign (Windows)")
+    smoke_step = _step_by_name(win_job, "Smoke test (boot + /health)")
+    pkg_step = _step_by_name(win_job, "Package")
+    steps_list = win_job["steps"]
+    order = [steps_list.index(s) for s in (sign_step, smoke_step, pkg_step)]
+    if order != sorted(order):
+        raise AssertionError("sign-windows step ordering must be Sign (Windows) < Smoke test < Package")
+
+    sign_run = sign_step.get("run") or ""
+    sign_blob = json.dumps(sign_step) + "\n" + sign_run
+    required = [
+        "secrets.WINDOWS_CERT_BASE64",
+        "secrets.WINDOWS_CERT_PASSWORD",
+        "secrets.AZURE_CLIENT_ID",
+        "secrets.AZURE_TENANT_ID",
+        "vars.ARTIFACT_SIGNING_ENDPOINT",
+        "vars.ARTIFACT_SIGNING_ACCOUNT",
+        "vars.ARTIFACT_SIGNING_PROFILE",
+        "vars.WINDOWS_SIGNER_SUBJECT",
+        "vars.WINDOWS_TIMESTAMP_URL",
+        "/fd SHA256",
+        "/td SHA256",
+        "/tr ",
+        "/sha1 ",
+        "/dlib ",
+        "verify /pa /v",
+        "Get-AuthenticodeSignature",
+        "TimeStamperCertificate",
+        "-DeleteKey",
+        "ZipFile]::ExtractToDirectory",
+        "velvet-brain.exe",
+        "velvet-brainw.exe",
+    ]
+    missing = [tok for tok in required if tok not in sign_blob]
+    if missing:
+        raise AssertionError(f"sign-windows 'Sign (Windows)' step missing contract tokens: {missing}")
+    if "Expand-Archive" in sign_run:
+        raise AssertionError("sign-windows must not call Expand-Archive on .nupkg (use ZipFile::ExtractToDirectory)")
+    for line in sign_run.splitlines():
+        if "signtool" in line.lower() and re.search(r"\s/(?:p|f)\s", line, re.I):
+            raise AssertionError(f"signtool command must never pass /p or /f on argv: {line.strip()!r}")
+    print("  [ok] Windows release signing contract: isolated release-signing OIDC job, ZipFile .nupkg extract, multi-cert PFX + Azure signing intact")
+
+
+def check_linux_abi_and_packaging_contract() -> None:
+    release = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    wf = _load_release_yaml()
+    assert wf is not None, "PyYAML is required to structurally verify .github/workflows/release.yml"
+    jobs = wf["jobs"]
+    install_sh = (ROOT / "site/src/install-sh.ts").read_text(encoding="utf-8")
+    install_ps1 = (ROOT / "site/src/install-ps1.ts").read_text(encoding="utf-8")
+    update_rs = (ROOT / "crates/velvet-brain/src/cli/update.rs").read_text(encoding="utf-8")
+    agent_setup = (ROOT / "docs/AGENT-SETUP.md").read_text(encoding="utf-8")
+    gen_py = (ROOT / "packaging/generate-manifests.py").read_text(encoding="utf-8")
+
+    # Meta tag regex must agree with packaging/generate-manifests.py CANONICAL_TAG_PATTERN.
+    meta_run = jobs["meta"]["steps"][0]["run"]
+    meta_tag_re = extract_one(meta_run, r"tag_re='([^']+)'", "release.yml meta tag_re")
+    gen_tag_block = re.search(r"CANONICAL_TAG_PATTERN\s*=\s*\((.*?)\n\)", gen_py, re.S)
+    assert gen_tag_block, "Could not extract generate-manifests.py CANONICAL_TAG_PATTERN"
+    gen_tag_re = "".join(re.findall(r'r"([^"]+)"', gen_tag_block.group(1)))
+    if meta_tag_re != gen_tag_re:
+        raise AssertionError(f"Tag regex drift: meta={meta_tag_re!r} vs generate-manifests.py={gen_tag_re!r}")
+
+    glibc_floor = extract_one(release, r'LINUX_GLIBC_FLOOR:\s*"([^"]+)"', "release.yml LINUX_GLIBC_FLOOR")
+    if glibc_floor != "2.28":
+        raise AssertionError(f"Expected LINUX_GLIBC_FLOOR '2.28', got {glibc_floor!r}")
+    for arch in ("x86_64", "aarch64"):
+        pat = rf"container:\s*quay\.io/pypa/manylinux_2_28_{arch}@sha256:[0-9a-f]{{64}}"
+        if not re.search(pat, release):
+            raise AssertionError(f"release.yml missing digest-pinned manylinux_2_28_{arch} container")
+
+    elf_step = _step_by_name(jobs["brain"], "Verify Linux ELF ABI (glibc <= ${{ env.LINUX_GLIBC_FLOOR }})")
+    if elf_step.get("if") != "runner.os == 'Linux'":
+        raise AssertionError(f"unexpected ELF ABI check condition: {elf_step.get('if')!r}")
+    if "packaging/check-elf-abi.py" not in (elf_step.get("run") or ""):
+        raise AssertionError("Linux ELF ABI step must invoke packaging/check-elf-abi.py")
+    if not re.search(r"alpine:3\.21@sha256:[0-9a-f]{64}", json.dumps(jobs["brain-musl"])):
+        raise AssertionError("brain-musl Alpine smoke image must be digest-pinned")
+
+    doc_glibc = set(re.findall(r"glibc\s*(?:>=|≥)\s*([0-9]+\.[0-9]+)", agent_setup))
+    if doc_glibc != {glibc_floor}:
+        raise AssertionError(f"docs/AGENT-SETUP.md glibc floor {sorted(doc_glibc)} != release.yml {glibc_floor}")
+
+    # Homebrew tap-push safety guards on the actual job node.
+    tap_job = jobs["homebrew-tap"]
+    if tap_job.get("if") != "needs.meta.outputs.publish == 'true' && needs.meta.outputs.prerelease == 'false'":
+        raise AssertionError(f"unexpected homebrew-tap job condition: {tap_job.get('if')!r}")
+    tap_blob = json.dumps(tap_job)
+    for tok in ("secrets.HOMEBREW_TAP_TOKEN", "--verify-no-downgrade", "sha256sum --check --strict HOMEBREW_SUMS.txt"):
+        if tok not in tap_blob:
+            raise AssertionError(f"homebrew-tap job missing safety token: {tok!r}")
+    if "--ignore-missing" in tap_blob:
+        raise AssertionError("homebrew-tap must not use sha256sum --ignore-missing")
+    if re.search(r"git\s+push\b[^\n]*(?:\s-f\b|--force|\s\+\S)", release):
+        raise AssertionError("release.yml must never force-push to the Homebrew tap")
+    if re.search(r"https://[^\s\"'/]*@", release):
+        raise AssertionError("release.yml must never embed credentials/tokens in HTTPS URLs")
+
+    # Release job must gate on isolated signing jobs.
+    rel_needs = set(jobs["release"].get("needs", []))
+    for req_need in ("brain", "sign-macos", "sign-windows", "apk"):
+        if req_need not in rel_needs:
+            raise AssertionError(f"release job missing required dependency {req_need!r}")
+
+    # Release asset parity across release.yml, installers, updater, and packaging/generate-manifests.py.
+    expected_brain_assets = {
+        "velvet-brain-x86_64-unknown-linux-gnu.tar.gz",
+        "velvet-brain-aarch64-unknown-linux-gnu.tar.gz",
+        "velvet-brain-aarch64-apple-darwin.tar.gz",
+        "velvet-brain-x86_64-apple-darwin.tar.gz",
+        "velvet-brain-x86_64-pc-windows-msvc.zip",
+    }
+    files_block = re.search(r"files:\s*\|\n((?:\s+dist/[^\n]+\n)+)", release)
+    assert files_block, "files: block not found in release.yml"
+    published_assets = {
+        line.strip().removeprefix("dist/")
+        for line in files_block.group(1).splitlines()
+        if line.strip()
+    }
+    missing_pub = expected_brain_assets - published_assets
+    if missing_pub:
+        raise AssertionError(f"release.yml files: missing expected brain assets: {sorted(missing_pub)}")
+    for target in (
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin",
+        "x86_64-apple-darwin",
+    ):
+        if target not in install_sh or target not in update_rs:
+            raise AssertionError(f"Unix target {target!r} missing from install-sh.ts or update.rs")
+    if "x86_64-pc-windows-msvc" not in install_ps1 or "x86_64-pc-windows-msvc" not in update_rs:
+        raise AssertionError("Windows target x86_64-pc-windows-msvc missing from install-ps1.ts or update.rs")
+
+    # Dry-run packaging/generate-manifests.py against synthetic SHA256SUMS.txt and verify outputs.
+    with tempfile.TemporaryDirectory() as tmp:
+        root_tmp = pathlib.Path(tmp)
+        sums_file = root_tmp / "SHA256SUMS.txt"
+        digests = {a: hashlib.sha256(a.encode("utf-8")).hexdigest() for a in sorted(published_assets) if a != "SHA256SUMS.txt"}
+        sums_file.write_text("".join(f"{h}  {a}\n" for a, h in digests.items()), encoding="utf-8")
+        out_dir = root_tmp / "out"
+        try:
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    str(ROOT / "packaging/generate-manifests.py"),
+                    "--tag",
+                    "v0.0.0-contract.1",
+                    "--checksums",
+                    str(sums_file),
+                    "--out",
+                    str(out_dir),
+                    "--release-date",
+                    "2026-12-04",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        except subprocess.CalledProcessError as exc:
+            raise AssertionError(f"packaging/generate-manifests.py failed: {exc.stderr}") from exc
+
+        formula = (out_dir / "homebrew/Formula/velvet.rb").read_text(encoding="utf-8")
+        scoop = json.loads((out_dir / "scoop/bucket/velvet.json").read_text(encoding="utf-8"))
+        wg_inst = (out_dir / "winget/manifests/0/0xBreadguy/Velvet/0.0.0-contract.1/0xBreadguy.Velvet.installer.yaml").read_text(encoding="utf-8")
+
+        for url in re.findall(r"https://github\.com/0xBreadguy/velvet/releases/download/v0\.0\.0-contract\.1/([^\s\"']+)", formula + "\n" + json.dumps(scoop) + "\n" + wg_inst):
+            if url not in published_assets:
+                raise AssertionError(f"packaging/generate-manifests.py emitted unpublished asset URL: {url!r}")
+        for unix_asset in (
+            "velvet-brain-aarch64-apple-darwin.tar.gz",
+            "velvet-brain-x86_64-apple-darwin.tar.gz",
+            "velvet-brain-aarch64-unknown-linux-gnu.tar.gz",
+            "velvet-brain-x86_64-unknown-linux-gnu.tar.gz",
+        ):
+            if digests[unix_asset] not in formula:
+                raise AssertionError(f"Homebrew formula missing expected digest for {unix_asset}")
+        win_sha = digests["velvet-brain-x86_64-pc-windows-msvc.zip"]
+        if scoop["architecture"]["64bit"]["hash"] != win_sha:
+            raise AssertionError("Scoop manifest SHA-256 mismatch")
+        if win_sha.upper() not in wg_inst:
+            raise AssertionError("WinGet installer manifest missing uppercase SHA-256")
+    print(f"  [ok] Linux glibc {glibc_floor} floor, canonical tag regex parity, Homebrew tap guards, and packaging manifest parity verified")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--so", action="append", default=[], help="Built libvelvet_engine.so to verify with nm -D")
@@ -469,6 +764,9 @@ def main() -> int:
     check_toolchain_pins()
     check_plugin_distribution()
     check_android_signing_contract()
+    check_macos_signing_contract()
+    check_windows_signing_contract()
+    check_linux_abi_and_packaging_contract()
     check_web_font_budgets()
     check_goose_freshness()
     check_discovery_catalog_parity()
