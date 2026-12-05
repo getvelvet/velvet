@@ -121,6 +121,7 @@ pub(crate) fn is_private_handle(file: &File) -> io::Result<bool> {
 }
 
 /// Return whether `path` is a symlink (Unix) or symlink / NTFS reparse point (Windows).
+#[allow(clippy::needless_bool)] // Windows compiles an extra reparse-point branch below.
 pub(crate) fn is_reparse_point_or_symlink(path: &Path) -> io::Result<bool> {
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {

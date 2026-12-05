@@ -1164,7 +1164,15 @@ mod tests {
             std::os::unix::fs::symlink("velvet-brain", bin_dir.join("velvet")).unwrap();
         }
 
+        // Bind and immediately release an ephemeral port so this test never probes a live
+        // velvet-brain instance listening on default port 7420.
+        let unused_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let brain = BrainConfig {
+            bind_addr: format!("127.0.0.1:{unused_port}"),
             data_dir: data_dir.clone(),
             plugins_dir: plugins_dir.clone(),
             secrets_path: secrets_file.clone(),
@@ -1221,7 +1229,15 @@ mod tests {
         fs::write(plugins_dir.join("tmdb.component.wasm"), b"\0asm").unwrap();
         fs::write(plugins_dir.join("README.txt"), b"keep me too").unwrap();
 
+        // Bind and immediately release an ephemeral port so this test never probes a live
+        // velvet-brain instance listening on default port 7420.
+        let unused_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
         let brain = BrainConfig {
+            bind_addr: format!("127.0.0.1:{unused_port}"),
             data_dir: data_dir.clone(),
             plugins_dir: plugins_dir.clone(),
             secrets_path: secrets_file.clone(),

@@ -2730,6 +2730,11 @@ async fn playback_outcome(
     let attempt = attempt_id.map(str::to_owned);
     let written = tokio::spawn(async move {
         let result = write_state.db.record_release_outcome(&report).await;
+        if result.is_ok() {
+            write_state
+                .prefetch
+                .invalidate_for_info_hash(&report.info_hash);
+        }
         if result.is_err()
             && let Some(id) = attempt.as_deref()
         {

@@ -325,8 +325,8 @@ async fn hostile_plugin_is_contained() {
         ("localhost", "local host 'localhost' denied"),
         ("plain-http", "only https is permitted"),
         ("userinfo-trick", "userinfo in url denied"),
-        ("slot-wrong-domain", "auth slot 'tmdb' is not permitted for host 'probe.velvet.test'"),
-        ("slot-wrong-role", "auth slot 'realdebrid' requires one of roles"),
+        ("slot-wrong-domain", "auth slot 'tmdb' is only granted to the plugin with id 'tmdb'"),
+        ("slot-wrong-role", "auth slot 'realdebrid' is only granted to the plugin with id 'realdebrid'"),
         ("unknown-slot", "unknown auth slot 'vault'"),
     ] {
         let got = outcome(label);

@@ -230,6 +230,23 @@ impl PrefetchCoordinator {
         );
     }
 
+    /// Evict cached resolves containing `info_hash` so fresh byte-truth / playback
+    /// outcomes feed immediately into the next resolve instead of waiting out the TTL.
+    pub fn invalidate_for_info_hash(&self, info_hash: &str) {
+        let needle = info_hash.trim();
+        if needle.is_empty() {
+            return;
+        }
+        let mut cache = self.resolve_cache.lock().unwrap();
+        cache.retain(|_, entry| {
+            !entry.response.candidates.iter().any(|c| {
+                c.info_hash
+                    .as_deref()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(needle))
+            })
+        });
+    }
+
     pub fn clear_resolve_cache(&self) {
         self.resolve_cache.lock().unwrap().clear();
     }

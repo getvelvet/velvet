@@ -773,10 +773,11 @@ async fn closed_loop_play_probes_bytes_and_outcomes_feed_the_next_rank_with(pack
     assert_eq!(play["direct_url"], cdn_url.as_str());
     let playback_id = play["playback_id"].as_str().expect("playback id").to_string();
 
-    // The background probe stores byte truth for (hash, file_idx 0).
+    // The background probe is deferred 4 s after /play so it never competes with first-frame WAN
+    // bandwidth; poll up to 7 s for stored byte truth on (hash, file_idx 0).
     let key = (HASH_OPTICAL.to_string(), 0i64);
     let mut facts = None;
-    for _ in 0..60 {
+    for _ in 0..140 {
         let rows = state.db.release_facts(std::slice::from_ref(&key)).await.unwrap();
         if let Some(row) = rows.get(&key) {
             facts = Some(row.clone());
