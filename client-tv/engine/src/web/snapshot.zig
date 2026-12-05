@@ -557,7 +557,13 @@ fn writeSettings(s: *const AppState, w: anytype) !void {
         try jstr(w, settingsRowValue(s, row));
         try w.writeByte('}');
     }
-    try w.writeAll("]}");
+    // Brain release status for the About inspector; `latest` is non-null only when the Brain
+    // reports a newer release (same rule as the Clay About row).
+    try w.writeAll("],\"brain_update\":{\"current\":");
+    try jopt(w, if (s.brain_update.current().len > 0) s.brain_update.current() else null);
+    try w.writeAll(",\"latest\":");
+    try jopt(w, s.brain_update.notice());
+    try w.writeAll("}}");
 }
 
 fn settingsRowLabel(row: types.SettingsRowId) []const u8 {
@@ -618,6 +624,7 @@ fn settingsRowValue(s: *const AppState, row: types.SettingsRowId) []const u8 {
         .default_felt => s.default_felt_dye.label(),
         .adaptive_color => if (s.adaptive_color) "On" else "Off",
         .wrestling_section => if (s.wrestling_enabled) "On" else "Off",
+        .about_velvet => if (s.brain_update.notice() != null) "Update available" else "",
         else => "",
     };
 }

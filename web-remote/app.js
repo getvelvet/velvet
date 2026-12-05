@@ -8343,6 +8343,53 @@
     updateDeviceAudioSegmentInPlace(segment, nextAudio, false);
   }
 
+  /**
+   * Quiet Brain release notice from `DiagnosticsReport.update` (same cache-only snapshot as
+   * `GET /api/v1/system/update`). Null unless the Brain itself says a newer release exists;
+   * pending, disabled, stale-without-update, uncomparable, and older brains stay silent.
+   */
+  function brainUpdateNotice(update) {
+    if (!update || typeof update !== "object" || update.update_available !== true) return null;
+    const clean = (v) => (typeof v === "string" ? v.trim().replace(/^v/i, "") : "");
+    const latest = clean(update.latest_version);
+    if (!/^[0-9A-Za-z.+-]{1,32}$/.test(latest) || latest === clean(update.current_version)) return null;
+    return {
+      latest,
+      release: safeExternalUrl(update.release_url),
+      command: "velvet-brain update",
+    };
+  }
+
+  function diagUpdateNote(notice) {
+    const note = element("div", "diag-update");
+    note.setAttribute("role", "note");
+    const head = element("div", "diag-update-head");
+    const dot = element("span", "diag-update-dot");
+    dot.setAttribute("aria-hidden", "true");
+    head.append(dot, element("span", "diag-update-title", "Update available"), element("span", "version-tag", `v${notice.latest}`));
+    if (notice.release) {
+      const link = element("a", "ext-link diag-update-link");
+      link.href = notice.release.href;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.append(element("span", "", "Release notes"), svgIcon("i-external"));
+      head.append(link);
+    }
+    const cmdRow = element("div", "diag-update-cmd");
+    const code = element("code", "", notice.command);
+    code.dataset.raw = notice.command;
+    const copy = element("button", "text-button compact-link", "Copy");
+    copy.type = "button";
+    copy.setAttribute("aria-label", `Copy ${notice.command}`);
+    copy.addEventListener("click", async () => {
+      haptic();
+      toast((await copyText(code)) ? "Copied" : "Selected. Use your phone’s copy action.");
+    });
+    cmdRow.append(code, copy);
+    note.append(head, element("p", "diag-update-hint", "Run on the Brain host to install it."), cmdRow);
+    return note;
+  }
+
   function renderDiagnostics() {
     const container = $("diag-content");
     const copyBtn = $("diag-copy");
@@ -8393,14 +8440,6 @@
     summaryHead.append(titleWrap, overallPill);
     summaryCard.append(summaryHead);
 
-    if (d.update?.update_available && d.update?.latest_version) {
-      const upd = element("div", "slot-feedback");
-      upd.dataset.state = "warn";
-      upd.append(element("span", "", `Update available: v${d.update.latest_version}`));
-      upd.append(element("span", "slot-feedback-hint", "Run velvet-brain update on your Brain host to upgrade."));
-      summaryCard.append(upd);
-    }
-
     const facts = element("dl", "facts");
     if (Number.isFinite(d.uptime_secs)) fact(facts, "Uptime", uptime(d.uptime_secs));
     if (d.ranker) fact(facts, "Ranker", d.ranker);
@@ -8418,6 +8457,8 @@
       fact(facts, "LAN Ignition", `${active} active${hits ? ` · ${hits} prefetch hits` : ""}`);
     }
     summaryCard.append(facts);
+    const updateNotice = brainUpdateNotice(d.update);
+    if (updateNotice) summaryCard.append(diagUpdateNote(updateNotice));
 
     if (plugins.length > 0) {
       const pluginDetails = element("details", "panel setup-optional");
@@ -13138,6 +13179,7 @@
       parseLocationIntent,
       getJson,
       safeExternalUrl,
+      brainUpdateNotice,
       clock,
       exchangePairCode,
       connect,

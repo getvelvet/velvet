@@ -1377,6 +1377,14 @@ pub fn main() !void {
     sim.dpad(.right); // row 0 (Device & codecs)
     sim.settle(25);
     try sim.shot("v2-settings-system.png", .none, null);
+    // About with a newer Brain release cached (GET /api/v1/system/update): quiet row pip + plate.
+    eng.setBrainUpdateJson(
+        \\{"current_version":"0.2.0","latest_version":"0.3.0","update_available":true,"status":"ok","release_url":"https://github.com/0xBreadguy/velvet/releases/tag/v0.3.0","enabled":true,"install_kind":"tarball"}
+    );
+    while (eng.state.focusedSettingsRow() != .about_velvet) sim.dpad(.down);
+    sim.settle(25);
+    try sim.shot("v2-settings-about-update.png", .none, null);
+    while (eng.state.focusedSettingsRow() != .device_codecs) sim.dpad(.up);
 
     // 11. Playback OSD + Projectionist Rail captures (hydrated labels, 30-track Remux, Chinese-only + Online Search, Live Style)
     const SIM_REMUX_TRACKS_JSON =

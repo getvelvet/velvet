@@ -305,6 +305,20 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetSettingsJson(
     }.call);
 }
 
+/// `GET /api/v1/system/update` body, verbatim (empty string clears the About notice).
+pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetBrainUpdateJson(
+    env: [*c]jni.JNIEnv,
+    _: jni.jobject,
+    json: jni.jstring,
+) callconv(.C) void {
+    const eng = engine.getGlobal() orelse return;
+    withJString(env, json, eng, struct {
+        fn call(e: *engine.VelvetEngine, s: []const u8) void {
+            e.setBrainUpdateJson(s);
+        }
+    }.call);
+}
+
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackTracksJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,

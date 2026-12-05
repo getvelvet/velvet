@@ -304,6 +304,31 @@
     return this.requestRaw("/api/v1/pairing");
   };
 
+  // Lazy Brain release status (`GET /api/v1/system/update`, a cache-only read on the Brain).
+  // Strict timeout, and deliberately NOT routed through requestRaw: a 401/404/offline answer
+  // must never flip requireAuth or emit status, so failures stay invisible.
+  BrainClient.prototype.getUpdateStatusRaw = function (timeoutMs) {
+    if (!this.baseUrl || !this.connected) return Promise.reject(new Error("Brain not connected"));
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, timeoutMs || 4000) : null;
+    function done() { if (timer) clearTimeout(timer); }
+    return fetch(this.baseUrl + "/api/v1/system/update", {
+      method: "GET",
+      headers: this._headers(),
+      cache: "no-store",
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(function (r) {
+      if (!r.ok) {
+        done();
+        throw new Error("HTTP " + r.status);
+      }
+      return r.text().then(function (txt) { done(); return txt; });
+    }, function (err) {
+      done();
+      throw err;
+    });
+  };
+
   BrainClient.prototype.resolveStreamsRaw = function (req) {
     var payload = Object.assign({}, req, {
       device_id: this.deviceProfile ? this.deviceProfile.device_id : undefined

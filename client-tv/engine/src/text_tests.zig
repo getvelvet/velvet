@@ -641,3 +641,71 @@ test "chapter-title atlas check matches the baked glyph set exactly" {
     // The sub-sync escape row relies on U+2019 being baked.
     try std.testing.expect(text.glyphIndexForCodepoint(0x2019) != null);
 }
+
+fn layoutTexts(cmds: clay.Clay_RenderCommandArray, buf: [][]const u8) [][]const u8 {
+    var arr = cmds;
+    var n: usize = 0;
+    var i: i32 = 0;
+    while (i < cmds.length and n < buf.len) : (i += 1) {
+        const c = clay.Clay_RenderCommandArray_Get(&arr, i);
+        if (c.*.commandType != clay.CLAY_RENDER_COMMAND_TYPE_TEXT) continue;
+        const t = c.*.renderData.text.stringContents;
+        buf[n] = t.chars[0..@intCast(t.length)];
+        n += 1;
+    }
+    return buf[0..n];
+}
+
+fn hasText(texts: []const []const u8, needle: []const u8) bool {
+    for (texts) |t| if (std.mem.eql(u8, t, needle)) return true;
+    return false;
+}
+
+test "Settings › About shows a quiet Brain update plate only when a newer release exists" {
+    const alloc = std.testing.allocator;
+    const a = try atlas();
+    defer a.deinit();
+    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
+    defer ui.deinit();
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+
+    app.onDpad(.left);
+    while (app.drawer_idx < 4) app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(core.types.Section.settings, app.section);
+    app.onDpad(.left); // rows -> category rail
+    try std.testing.expectEqual(core.types.FocusZone.settings_tabs, app.focus_zone);
+    var guard: usize = 0;
+    while (app.settings_tab != .system and guard < 12) : (guard += 1) app.onDpad(.down);
+    try std.testing.expectEqual(core.types.SettingsTab.system, app.settings_tab);
+    app.onDpad(.right);
+    guard = 0;
+    while (app.focusedSettingsRow() != .about_velvet and guard < 12) : (guard += 1) app.onDpad(.down);
+    try std.testing.expectEqual(core.types.SettingsRowId.about_velvet, app.focusedSettingsRow());
+    for (0..10) |_| app.update(0.05);
+
+    var buf: [512][]const u8 = undefined;
+    // Pending / offline: no notice, no Brain version row.
+    try app.setBrainUpdateJson("{\"current_version\":\"0.2.0\",\"update_available\":false,\"status\":\"pending\",\"enabled\":true,\"install_kind\":\"tarball\"}");
+    var texts = layoutTexts(ui.layout(&app), &buf);
+    try std.testing.expect(!hasText(texts, "UPDATE AVAILABLE"));
+    try std.testing.expect(!hasText(texts, "Update available"));
+    try std.testing.expect(!hasText(texts, "velvet-brain update"));
+    try std.testing.expect(hasText(texts, "v0.2.0")); // Brain version spec row
+
+    try app.setBrainUpdateJson("{\"current_version\":\"0.2.0\",\"latest_version\":\"9.9.0\",\"update_available\":true,\"status\":\"ok\",\"release_url\":\"https://github.com/0xBreadguy/velvet/releases/tag/v9.9.0\",\"enabled\":true,\"install_kind\":\"tarball\"}");
+    for (0..4) |_| app.update(0.05);
+    texts = layoutTexts(ui.layout(&app), &buf);
+    try std.testing.expect(hasText(texts, "Update available"));
+    try std.testing.expect(hasText(texts, "UPDATE AVAILABLE"));
+    try std.testing.expect(hasText(texts, "v9.9.0"));
+    try std.testing.expect(hasText(texts, "velvet-brain update"));
+
+    // Leaving About keeps the row pip but folds the plate away.
+    app.onDpad(.up);
+    texts = layoutTexts(ui.layout(&app), &buf);
+    try std.testing.expect(hasText(texts, "Update available"));
+    try std.testing.expect(!hasText(texts, "UPDATE AVAILABLE"));
+    while (app.popCommand()) |c| alloc.free(c);
+}

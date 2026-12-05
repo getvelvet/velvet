@@ -239,6 +239,47 @@ test("parseLocationIntent extracts fragment setup tokens and scrubs legacy query
   assert.equal(pair.shouldReplace, true);
 });
 
+test("brainUpdateNotice surfaces only a Brain-confirmed newer release with a safe link", () => {
+  const { api } = loadRemoteHelpers();
+  const plain = (v) => (v ? { ...v, release: v.release ? { ...v.release } : null } : v);
+  const update = {
+    current_version: "0.2.0",
+    latest_version: "9.9.0",
+    update_available: true,
+    status: "ok",
+    release_url: "https://github.com/0xBreadguy/velvet/releases/tag/v9.9.0",
+    checked_at: "2026-12-01T00:00:00Z",
+    enabled: true,
+    install_kind: "tarball",
+  };
+  assert.deepEqual(plain(api.brainUpdateNotice(update)), {
+    latest: "9.9.0",
+    release: { href: update.release_url, display: "github.com/0xBreadguy/velvet/releases/tag/v9.9.0" },
+    command: "velvet-brain update",
+  });
+
+  // Silent: older brains (no field), pending, disabled, up to date, uncomparable, junk versions.
+  for (const quiet of [
+    undefined,
+    null,
+    { current_version: "0.2.0", update_available: false, status: "pending", enabled: true, install_kind: "tarball" },
+    { current_version: "0.2.0", update_available: false, status: "disabled", enabled: false, install_kind: "tarball" },
+    { ...update, update_available: false },
+    { ...update, update_available: "true" },
+    { ...update, latest_version: undefined },
+    { ...update, latest_version: "v0.2.0" },
+    { ...update, latest_version: "9.9.0 <img src=x>" },
+  ]) {
+    assert.equal(api.brainUpdateNotice(quiet), null);
+  }
+
+  // A non-http(s) release link is dropped, but the notice and copyable command remain.
+  const noLink = api.brainUpdateNotice({ ...update, release_url: "javascript:alert(1)" });
+  assert.equal(noLink.release, null);
+  assert.equal(noLink.latest, "9.9.0");
+  assert.equal(noLink.command, "velvet-brain update");
+});
+
 test("safeExternalUrl allows only http/https and rejects script/file schemes", () => {
   const { api } = loadRemoteHelpers();
   assert.deepEqual({ ...api.safeExternalUrl("https://www.themoviedb.org/movie/693134/") }, {

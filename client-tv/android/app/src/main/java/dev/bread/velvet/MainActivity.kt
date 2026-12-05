@@ -124,6 +124,19 @@ class MainActivity :
 
     /** The current brain has failed to answer since [connect], and has not answered since. */
     private var brainFailed = false
+
+    /** Last `GET /api/v1/system/update` body handed to the engine (`""` = no About notice). */
+    private var brainUpdateJson = ""
+
+    /** Deferred, silent Brain release check (see [BrainUpdateCheck]); never on the cold-start path. */
+    private val brainUpdateCheck = Runnable {
+        if (isDestroyed) return@Runnable
+        brain.fetchUpdateStatus { body ->
+            if (isDestroyed) return@fetchUpdateStatus
+            brainUpdateJson = BrainUpdateCheck.engineJson(body)
+            engine?.setBrainUpdateJson(brainUpdateJson)
+        }
+    }
     private var lookingNoticeShown = false
 
     /** Bumped by [stopBrainDiscovery]; orphans `/health` probes still in flight. */
@@ -910,6 +923,13 @@ class MainActivity :
         target?.setSubtitleSettings(saved.style.wire, saved.size.wire, saved.streamStyling.wire)
         target?.setNavSound(loadNavSound().wire)
         target?.setSettingsJson(buildSettingsJson())
+        target?.setBrainUpdateJson(brainUpdateJson)
+    }
+
+    /** One check per verified (re)connect, coalesced, and well after the first home is on screen. */
+    private fun scheduleBrainUpdateCheck() {
+        main.removeCallbacks(brainUpdateCheck)
+        main.postDelayed(brainUpdateCheck, BrainUpdateCheck.DELAY_MS)
     }
 
     /**
@@ -1244,6 +1264,10 @@ class MainActivity :
         if (artworkBase != brainUrl) {
             artworkBase = brainUrl
             artwork.reset(brainUrl)
+            // A different Brain: never carry the previous Brain's release notice across.
+            main.removeCallbacks(brainUpdateCheck)
+            brainUpdateJson = ""
+            engine?.setBrainUpdateJson(brainUpdateJson)
         }
         updateFallback { it.copy(brainUrl = brainUrl) }
         brainReachable = false
@@ -2335,6 +2359,7 @@ class MainActivity :
         }
         // Every verified (re)connect revalidates; loadDiscovery() applies only a changed catalog.
         loadDiscovery()
+        scheduleBrainUpdateCheck()
     }
 
     // ---- Manual Brain address (Settings › Remote & Brain › Brain address) ----------------

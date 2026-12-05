@@ -104,6 +104,9 @@ interface EngineLink {
 
     fun setSettingsJson(json: String) = Unit
 
+    /** `GET /api/v1/system/update` body (`""` clears the About notice); see [BrainUpdateCheck]. */
+    fun setBrainUpdateJson(json: String) = Unit
+
     fun setPlaybackTracksJson(json: String) = Unit
 
     /** Playing item's chapters + Print; `PlaybackInfoPayloads.RESET_JSON` at every start/stop/item change. */
@@ -192,6 +195,8 @@ class VelvetEngineView(
     @Volatile private var navSoundDirty = false
     @Volatile private var settingsJson: String? = null
     @Volatile private var settingsDirty = false
+    @Volatile private var brainUpdateJson: String? = null
+    @Volatile private var brainUpdateDirty = false
     @Volatile private var playbackQueueJson: String? = null
     @Volatile private var playbackQueueDirty = false
     @Volatile private var playbackOverlayNeedsArt = false
@@ -356,6 +361,13 @@ class VelvetEngineView(
         scheduleRender()
     }
 
+    override fun setBrainUpdateJson(json: String) {
+        if (json == brainUpdateJson) return
+        brainUpdateJson = json
+        brainUpdateDirty = true
+        scheduleRender()
+    }
+
     override fun setPlaybackTracksJson(json: String) {
         if (json == playbackTracksJson) return
         playbackTracksJson = json
@@ -502,6 +514,7 @@ class VelvetEngineView(
             subtitleSettingsDirty = subtitleSettings != null
             navSoundDirty = navSound != null
             settingsDirty = settingsJson != null
+            brainUpdateDirty = brainUpdateJson != null
             playbackTracksDirty = playbackTracksJson != null
             playbackInfoDirty = playbackInfoJson != null
             videoGeometryDirty = videoGeometryJson != null
@@ -553,6 +566,10 @@ class VelvetEngineView(
             if (settingsDirty) {
                 settingsDirty = false
                 settingsJson?.let { VelvetNativeBridge.nativeSetSettingsJson(it) }
+            }
+            if (brainUpdateDirty) {
+                brainUpdateDirty = false
+                brainUpdateJson?.let { VelvetNativeBridge.setBrainUpdateJson(it) }
             }
             if (playbackTracksDirty) {
                 playbackTracksDirty = false

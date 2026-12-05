@@ -988,6 +988,24 @@ fn getBoolOpt(obj: std.json.ObjectMap, key: []const u8) ?bool {
     };
 }
 
+/// Parses the Brain's `GET /api/v1/system/update` body (`velvet_proto::UpdateStatus`) verbatim.
+/// Only `current_version`, `latest_version` and `update_available` matter to the TV; `status`,
+/// `enabled`, `release_url`, `checked_at` and `install_kind` are deliberately ignored (the TV has
+/// no browser to open a release page, and the Brain already folds every state into
+/// `update_available`). An empty body clears the notice.
+pub fn parseBrainUpdate(allocator: std.mem.Allocator, json_bytes: []const u8) !types.BrainUpdate {
+    var out = types.BrainUpdate{};
+    if (std.mem.trim(u8, json_bytes, " \t\r\n").len == 0) return out;
+    var parsed = try parseDocument(allocator, json_bytes);
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidBrainUpdatePayload;
+    const o = parsed.value.object;
+    out.setCurrent(getStrRaw(o, "current_version"));
+    out.setLatest(getStrRaw(o, "latest_version"));
+    out.update_available = getBoolOpt(o, "update_available") orelse false;
+    return out;
+}
+
 pub const VideoGeometry = struct {
     aspect: ?f32 = null,
     fit: ?types.VideoFit = null,

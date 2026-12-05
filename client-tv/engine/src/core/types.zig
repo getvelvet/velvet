@@ -2228,6 +2228,57 @@ pub const RuntimeInfo = struct {
     }
 };
 
+/// Brain release status mirrored from `GET /api/v1/system/update` (`velvet_proto::UpdateStatus`).
+///
+/// Kept apart from `RuntimeInfo` (which each settings push replaces wholesale) so a later
+/// settings sync never erases it. Fixed buffers, no allocation; every field is sanitized to a
+/// version-safe charset so nothing odd ever reaches the atlas or the webOS snapshot.
+pub const BrainUpdate = struct {
+    pub const VERSION_CAP = 32;
+
+    current_buf: [VERSION_CAP]u8 = undefined,
+    current_len: usize = 0,
+    latest_buf: [VERSION_CAP]u8 = undefined,
+    latest_len: usize = 0,
+    /// The Brain's own verdict (`update_available`). The engine never compares versions itself.
+    update_available: bool = false,
+
+    /// Copies `s` keeping only `[0-9A-Za-z.+-]`, dropping one leading `v`/`V`. Anything else
+    /// (spaces, slashes, control bytes, non-ASCII) rejects the whole value as untrustworthy.
+    fn setVersion(buf: []u8, len_ptr: *usize, s: []const u8) void {
+        len_ptr.* = 0;
+        const body = if (s.len > 0 and (s[0] == 'v' or s[0] == 'V')) s[1..] else s;
+        if (body.len == 0 or body.len > buf.len) return;
+        for (body) |c| {
+            const ok = std.ascii.isAlphanumeric(c) or c == '.' or c == '-' or c == '+';
+            if (!ok) return;
+        }
+        @memcpy(buf[0..body.len], body);
+        len_ptr.* = body.len;
+    }
+
+    pub fn setCurrent(self: *BrainUpdate, s: []const u8) void {
+        setVersion(&self.current_buf, &self.current_len, s);
+    }
+    pub fn setLatest(self: *BrainUpdate, s: []const u8) void {
+        setVersion(&self.latest_buf, &self.latest_len, s);
+    }
+
+    /// The Brain's running version (no `v`), or empty when unknown.
+    pub fn current(self: *const BrainUpdate) []const u8 {
+        return self.current_buf[0..self.current_len];
+    }
+
+    /// The newer release to surface, or null. Quiet by construction: only when the Brain says an
+    /// update exists, names a valid version, and that version differs from the running one.
+    pub fn notice(self: *const BrainUpdate) ?[]const u8 {
+        if (!self.update_available or self.latest_len == 0) return null;
+        const latest = self.latest_buf[0..self.latest_len];
+        if (std.mem.eql(u8, latest, self.current())) return null;
+        return latest;
+    }
+};
+
 pub const NextEpisodeInfo = struct {
     season: u16 = 1,
     episode: u16 = 1,

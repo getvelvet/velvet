@@ -1203,6 +1203,8 @@ pub const AppState = struct {
     /// chosen subtitle track; Off shows only the chosen track.
     sub_translate_foreign: bool = true,
     runtime: types.RuntimeInfo = .{},
+    /// Brain release status (Settings › System › About). Survives settings pushes.
+    brain_update: types.BrainUpdate = .{},
     last_caption_safe_state: u8 = 0,
     last_caption_safe_bottom: i32 = 980,
     /// Latched key whose subsequent auto-repeats are ignored until a fresh (non-repeat) press arrives.
@@ -1428,6 +1430,13 @@ pub const AppState = struct {
             },
         ) catch return;
         self.pushCommand(msg);
+    }
+
+    /// Mirrors `GET /api/v1/system/update` from the shell. Fails silent: any malformed body
+    /// clears the notice instead of keeping a stale one, and the error only reaches the log.
+    pub fn setBrainUpdateJson(self: *AppState, json_bytes: []const u8) !void {
+        self.brain_update = .{};
+        self.brain_update = try json_parse.parseBrainUpdate(self.allocator, json_bytes);
     }
 
     pub fn setPlaybackTracksJson(self: *AppState, json_bytes: []const u8) !void {

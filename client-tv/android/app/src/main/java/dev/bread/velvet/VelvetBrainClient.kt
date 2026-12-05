@@ -664,6 +664,31 @@ class VelvetBrainClient(
         }
     }
 
+    /** Quick-to-give-up client for [fetchUpdateStatus]: a slow Brain never holds a socket for long. */
+    private val updateClient: OkHttpClient by lazy {
+        api.newBuilder()
+            .connectTimeout(BrainUpdateCheck.CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(BrainUpdateCheck.READ_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .callTimeout(BrainUpdateCheck.CALL_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
+    /**
+     * `GET /api/v1/system/update` on the verified Brain, handing the main thread the raw body or
+     * null on any failure. Deliberately outside the status path (`toBrain = false`): a timeout,
+     * 401 or 404 here never marks the Brain unreachable or surfaces an error.
+     */
+    fun fetchUpdateStatus(done: (String?) -> Unit) {
+        val url = BrainUrls.resolve(baseUrl, BrainUpdateCheck.PATH)
+        if (!verified || url == null) {
+            main.post { done(null) }
+            return
+        }
+        val request = Request.Builder().url(url).header("Cache-Control", "no-store")
+        bearer?.let { request.header("Authorization", "Bearer $it") }
+        executeRequest(updateClient, request.build(), toBrain = false, parse = { it }) { done(it.getOrNull()) }
+    }
+
     /** Re-registers the active profile on the verified Brain, carrying the enrolled TV bearer if any. */
     private fun registerDevice() {
         if (!verified) return

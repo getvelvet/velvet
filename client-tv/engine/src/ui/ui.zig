@@ -1748,7 +1748,7 @@ pub const VelvetUi = struct {
             .clear_cache => "Clear",
             .reset_settings => if (app.settings_reset_armed) "Confirm reset" else "Restore",
             .device_codecs => app.runtime.deviceModel(),
-            .about_velvet => self.fmt("v{s}", .{app.runtime.appVersion()}),
+            .about_velvet => if (app.brain_update.notice() != null) "Update available" else self.fmt("v{s}", .{app.runtime.appVersion()}),
             .volume_leveling, .instant_trailer, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .wrestling_section => "",
         };
     }
@@ -2084,7 +2084,21 @@ pub const VelvetUi = struct {
         }
         const value = self.settingsRowValue(app, row);
         if (row.isReadOnly()) {
-            text(value, theme.FONT_REGULAR, theme.SIZE_BODY, if (focused) self.dyeMuted(1.0) else theme.COLOR_PEWTER, 28);
+            const value_col = if (focused) self.dyeMuted(1.0) else theme.COLOR_PEWTER;
+            if (row == .about_velvet and app.brain_update.notice() != null) {
+                // A single quiet ivory pip: present, never shouting (no dye, no amber, no motion).
+                open(.{ .layout = .{
+                    .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFit() },
+                    .childGap = 10,
+                    .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                    .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+                } });
+                rect(6, 6, if (focused) self.dyeInk(1.0) else theme.withAlpha(theme.COLOR_INK, 200), 3);
+                text(value, theme.FONT_REGULAR, theme.SIZE_BODY, if (focused) self.dyeMuted(1.0) else theme.COLOR_STONE, 28);
+                close();
+                return;
+            }
+            text(value, theme.FONT_REGULAR, theme.SIZE_BODY, value_col, 28);
             return;
         }
         open(.{ .layout = .{
@@ -2178,6 +2192,51 @@ pub const VelvetUi = struct {
         growY();
         settingsInspectorInsetOpen();
         textWrap(msg, theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.COLOR_PEWTER, 26);
+        close();
+    }
+
+    /// Settings › System › About, only while the Brain reports a newer release: one smoked
+    /// hairline plate with a micro-caps kicker, the release in JetBrains Mono, and the host
+    /// command. No dye, no amber, no motion, no modal: it waits until someone looks.
+    fn brainUpdatePlate(self: *VelvetUi, latest: []const u8) void {
+        const pad: u16 = @intFromFloat(SET_INSP_OUTSET);
+        space(1, 14);
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
+            .padding = .{ .left = pad, .right = pad },
+        } });
+        open(.{
+            .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
+                .padding = .{ .left = 20, .right = 20, .top = 16, .bottom = 16 },
+                .childGap = 8,
+                .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+            },
+            .backgroundColor = theme.COLOR_PLATE,
+            .cornerRadius = clay_wrap.cornerRadius(10),
+            .border = .{ .color = theme.COLOR_DIVIDER, .width = clay_wrap.borderAll(1) },
+        });
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
+            .childGap = 12,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        microCaps("UPDATE AVAILABLE", theme.COLOR_STONE);
+        growX();
+        const ver = self.fitText(self.fmt("v{s}", .{latest}), theme.FONT_MONO, theme.SIZE_TELEMETRY, theme.SIZE_OPTICAL, 260.0);
+        text(ver.s, theme.FONT_MONO, ver.size, theme.COLOR_INK, 28);
+        close();
+        open(.{ .layout = .{
+            .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFit() },
+            .childGap = 10,
+            .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+            .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+        } });
+        text("On the Brain host, run", theme.FONT_REGULAR, theme.SIZE_OPTICAL, theme.COLOR_PEWTER, 26);
+        text("velvet-brain update", theme.FONT_MONO, theme.SIZE_OPTICAL, theme.COLOR_BODY, 26);
+        close();
+        close();
         close();
     }
 
@@ -3023,6 +3082,12 @@ pub const VelvetUi = struct {
             self.settingsSpecRow("Device ID", app.runtime.deviceId(), false, null);
         }
         self.settingsSpecRow("Version", self.fmt("Velvet {s}", .{app.runtime.appVersion()}), false, null);
+        if (app.brain_update.current().len > 0) {
+            self.settingsSpecRow("Velvet Brain", self.fmt("v{s}", .{app.brain_update.current()}), false, null);
+        }
+        if (focused_row == .about_velvet) {
+            if (app.brain_update.notice()) |latest| self.brainUpdatePlate(latest);
+        }
 
         const foot: []const u8 = if (focused_row == .clear_cache or focused_row == .reset_settings)
             "Local to this TV only · Watch history and Brain settings remain untouched."

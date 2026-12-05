@@ -282,6 +282,13 @@ pub const VelvetEngine = struct {
         self.frame_status |= 1;
     }
 
+    pub fn setBrainUpdateJson(self: *VelvetEngine, json: []const u8) void {
+        self.mutableState().setBrainUpdateJson(json) catch |err| {
+            std.log.debug("Velvet setBrainUpdateJson ignored: {}", .{err});
+        };
+        self.frame_status |= 1;
+    }
+
     pub fn setPlaybackTracksJson(self: *VelvetEngine, json: []const u8) void {
         self.mutableState().setPlaybackTracksJson(json) catch |err| {
             std.log.warn("Velvet setPlaybackTracksJson failed: {}", .{err});

@@ -875,11 +875,19 @@
     }
     var urlInput = $("brain-url-input");
     if (urlInput && !urlInput.value && state.brain.baseUrl) urlInput.value = state.brain.baseUrl;
+    var bu = st.brain_update || {};
     var statusEl = $("inspector-status");
     if (statusEl) {
       statusEl.textContent = state.brain.connected
-        ? ("Connected to " + state.brain.brainName + (state.hwMeta ? (" · " + state.hwMeta.model) : ""))
+        ? ("Connected to " + state.brain.brainName + (bu.current ? (" v" + bu.current) : "") + (state.hwMeta ? (" · " + state.hwMeta.model) : ""))
         : "Not connected";
+    }
+    // Quiet About notice: shown only when the core reports a newer Brain release.
+    var updEl = $("inspector-update");
+    if (updEl) {
+      var latest = typeof bu.latest === "string" ? bu.latest : "";
+      updEl.hidden = !latest;
+      if (latest) $("inspector-update-version").textContent = "v" + latest;
     }
   }
 
@@ -1327,6 +1335,25 @@
     return null;
   }
 
+  // ---------------- Brain release status (Settings › About) ----------------
+  // Deferred well past first paint and fed straight into the core; any failure clears the
+  // notice silently. Never on the startup critical path, never a toast.
+  var BRAIN_UPDATE_DELAY_MS = 12000;
+  var BRAIN_UPDATE_TIMEOUT_MS = 4000;
+  var brainUpdateTimer = null;
+  function scheduleBrainUpdateCheck() {
+    var kind = ABI.FeedKind.brain_update;
+    if (kind === undefined || typeof state.brain.getUpdateStatusRaw !== "function") return;
+    if (brainUpdateTimer) clearTimeout(brainUpdateTimer);
+    brainUpdateTimer = setTimeout(function () {
+      brainUpdateTimer = null;
+      state.brain.getUpdateStatusRaw(BRAIN_UPDATE_TIMEOUT_MS)
+        .then(function (raw) { state.core.feed(kind, raw, 0); },
+          function () { state.core.feed(kind, "", 0); })
+        .then(requestFrame, function () {});
+    }, BRAIN_UPDATE_DELAY_MS);
+  }
+
   // ---------------- Brain Connection & Startup ----------------
   function connectBrain(url) {
     var msgEl = $("setup-message");
@@ -1347,6 +1374,7 @@
           state.brain.getHomeRaw().then(function (r) { state.core.feed(ABI.FeedKind.home, r, 0); })
         ]).then(function () {
           requestFrame();
+          scheduleBrainUpdateCheck();
         });
       })
       .catch(function () {

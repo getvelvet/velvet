@@ -85,6 +85,47 @@ for (const wasmName of ["velvet_core.wasm", "velvet_core_simd.wasm"]) {
   });
 }
 
+test("Wasm32 core mirrors GET /api/v1/system/update into Settings › About, quiet unless newer", async () => {
+  const bytes = fs.readFileSync(path.join(webosDir, "wasm", "velvet_core.wasm"));
+  const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
+  await host.loadFromBytes(bytes, 0);
+  const homeJson = fs.readFileSync(path.join(repoRoot, "testdata/contract/home.json"), "utf8");
+  assert.equal(host.feed(ABI.FeedKind.home, homeJson, 0), 0);
+  assert.equal(ABI.FeedKind.brain_update, 20);
+
+  // Drawer -> Settings (drawer row 4).
+  host.dpad(ABI.DpadAction.left, false);
+  for (let i = 0; i < 4; i++) host.dpad(ABI.DpadAction.down, false);
+  host.dpad(ABI.DpadAction.select, false);
+  host.tick(0.016);
+  assert.equal(host.u32("section"), ABI.Section.settings);
+  const settings = () => host.readSnapshot(1 << ABI.Region.settings).settings;
+  assert.deepEqual(settings().brain_update, { current: null, latest: null });
+
+  const pending = { current_version: "0.2.0", update_available: false, status: "pending", enabled: true, install_kind: "tarball" };
+  assert.equal(host.feed(ABI.FeedKind.brain_update, JSON.stringify(pending), 0), 0);
+  host.tick(0.016);
+  assert.deepEqual(settings().brain_update, { current: "0.2.0", latest: null });
+
+  const available = {
+    current_version: "0.2.0", latest_version: "9.9.0", update_available: true, status: "ok",
+    release_url: "https://github.com/0xBreadguy/velvet/releases/tag/v9.9.0", enabled: true, install_kind: "tarball",
+  };
+  assert.equal(host.feed(ABI.FeedKind.brain_update, JSON.stringify(available), 0), 0);
+  host.tick(0.016);
+  assert.ok((host.dirtyRegionMask() & (1 << ABI.Region.settings)) !== 0, "update must dirty the settings region");
+  assert.deepEqual(settings().brain_update, { current: "0.2.0", latest: "9.9.0" });
+
+  // Failures (offline/404 -> empty body) and malformed bodies clear silently, never error.
+  assert.equal(host.feed(ABI.FeedKind.brain_update, "{not json", 0), 0);
+  host.tick(0.016);
+  assert.deepEqual(settings().brain_update, { current: null, latest: null });
+  assert.equal(host.feed(ABI.FeedKind.brain_update, JSON.stringify(available), 0), 0);
+  assert.equal(host.feed(ABI.FeedKind.brain_update, "", 0), 0);
+  host.tick(0.016);
+  assert.deepEqual(settings().brain_update, { current: null, latest: null });
+});
+
 test("CaptionsEngine honors auto_subtitle=0, explicit Off, overlapping top+bottom signs, and rejects stale replies", async () => {
   const vttWin0 = [
     "WEBVTT",

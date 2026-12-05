@@ -29,6 +29,7 @@ pub const FeedKind = enum(u32) {
     nav_sound = 17,
     playback_meta = 18,
     search_query = 19,
+    brain_update = 20,
 
     pub fn fromCode(code: u32) ?FeedKind {
         inline for (@typeInfo(FeedKind).@"enum".fields) |f| {
@@ -126,6 +127,11 @@ pub const WasmCore = struct {
                 const bn = @min(b.len, self.pb_badge_buf.len);
                 @memcpy(self.pb_badge_buf[0..bn], b[0..bn]);
                 self.pb_badge_len = bn;
+                break :blk {};
+            },
+            // Fails silent: a malformed body clears the notice and still counts as fed.
+            .brain_update => blk: {
+                self.state.setBrainUpdateJson(payload) catch {};
                 break :blk {};
             },
             .search_query => blk: {

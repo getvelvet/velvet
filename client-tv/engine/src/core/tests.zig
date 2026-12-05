@@ -6899,3 +6899,70 @@ test "focus-dwell emits prefetch_focus once after threshold and resets on fast D
     for (0..20) |_| app.update(0.05);
     try std.testing.expect(app.popCommand() == null);
 }
+
+test "brain update: parses system/update verbatim and stays quiet unless a newer release exists" {
+    const a = std.testing.allocator;
+    // Newer release reported by the Brain (exact `velvet_proto::UpdateStatus` shape).
+    const avail = try json_parse.parseBrainUpdate(a,
+        \\{"current_version":"0.2.0","latest_version":"9.9.0","update_available":true,"status":"ok",
+        \\"release_url":"https://github.com/0xBreadguy/velvet/releases/tag/v9.9.0",
+        \\"checked_at":"2026-12-01T00:00:00Z","enabled":true,"install_kind":"tarball"}
+    );
+    try std.testing.expectEqualStrings("0.2.0", avail.current());
+    try std.testing.expectEqualStrings("9.9.0", avail.notice().?);
+
+    // Pending / disabled / up-to-date / uncomparable all fold to update_available=false: silent.
+    const quiet = [_][]const u8{
+        \\{"current_version":"0.2.0","update_available":false,"status":"pending","enabled":true,"install_kind":"tarball"}
+        ,
+        \\{"current_version":"0.2.0","update_available":false,"status":"disabled","enabled":false,"install_kind":"tarball"}
+        ,
+        \\{"current_version":"0.2.0","latest_version":"0.2.0","update_available":false,"status":"ok","enabled":true,"install_kind":"tarball"}
+        ,
+        \\{"current_version":"dev","latest_version":"9.9.0","update_available":false,"status":"uncomparable","enabled":true,"install_kind":"source"}
+        ,
+        // Defensive: a claimed update that names no version, the same version, or junk.
+        \\{"current_version":"0.2.0","update_available":true}
+        ,
+        \\{"current_version":"0.2.0","latest_version":"v0.2.0","update_available":true}
+        ,
+        \\{"current_version":"0.2.0","latest_version":"9.9.0 <script>","update_available":true}
+        ,
+        \\{"current_version":"0.2.0","latest_version":"9.9.0","update_available":"yes"}
+        ,
+        "",
+    };
+    for (quiet) |body| {
+        const u = try json_parse.parseBrainUpdate(a, body);
+        try std.testing.expect(u.notice() == null);
+    }
+
+    // A leading `v` is dropped once; oversize versions are rejected rather than truncated.
+    const tagged = try json_parse.parseBrainUpdate(a, "{\"current_version\":\"v0.2.0\",\"latest_version\":\"v1.0.0-rc.1+build.7\",\"update_available\":true}");
+    try std.testing.expectEqualStrings("0.2.0", tagged.current());
+    try std.testing.expectEqualStrings("1.0.0-rc.1+build.7", tagged.notice().?);
+    const huge = try json_parse.parseBrainUpdate(a, "{\"latest_version\":\"1.0.0-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"update_available\":true}");
+    try std.testing.expect(huge.notice() == null);
+
+    try std.testing.expectError(error.InvalidBrainUpdatePayload, json_parse.parseBrainUpdate(a, "[]"));
+}
+
+test "brain update: survives settings pushes, and a bad body clears instead of going stale" {
+    var app = state.AppState.init(std.testing.allocator);
+    defer app.deinit();
+    try std.testing.expect(app.brain_update.notice() == null);
+
+    try app.setBrainUpdateJson("{\"current_version\":\"0.2.0\",\"latest_version\":\"0.3.0\",\"update_available\":true}");
+    try std.testing.expectEqualStrings("0.3.0", app.brain_update.notice().?);
+
+    // RuntimeInfo is replaced wholesale by settings pushes; the update notice is not.
+    try app.setSettingsJson("{\"brain_url\":\"http://192.168.1.50:7420\",\"brain_reachable\":true,\"app_version\":\"0.2.0\"}");
+    try std.testing.expectEqualStrings("0.3.0", app.brain_update.notice().?);
+
+    try std.testing.expectError(error.SyntaxError, app.setBrainUpdateJson("{not json"));
+    try std.testing.expect(app.brain_update.notice() == null);
+
+    try app.setBrainUpdateJson("{\"current_version\":\"0.3.0\",\"latest_version\":\"0.3.0\",\"update_available\":false}");
+    try std.testing.expect(app.brain_update.notice() == null);
+    try std.testing.expectEqualStrings("0.3.0", app.brain_update.current());
+}
