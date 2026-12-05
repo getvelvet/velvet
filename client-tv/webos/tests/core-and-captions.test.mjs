@@ -686,3 +686,46 @@ test("styles.css avoids flexbox `gap` (unsupported before Chromium 84)", () => {
     }
   }
 });
+
+test("styles.css never leaves unfocused .action-btn:first-child highlighted and core defaults adaptive_color Off", async () => {
+  const css = fs.readFileSync(path.join(webosDir, "styles.css"), "utf8");
+  assert.ok(!/\.action-btn:first-child\b/.test(css), "unfocused first action button must not keep a dyed highlight");
+  assert.ok(/\.brand-lockup-svg\s+\.swatch-against\s*\{[^}]*var\(--dye-against\)/.test(css));
+  assert.ok(/\.brand-lockup-svg\s+\.swatch-sheen\s*\{[^}]*var\(--dye-sheen\)/.test(css));
+
+  const bytes = fs.readFileSync(path.join(webosDir, "wasm", "velvet_core.wasm"));
+  const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
+  await host.loadFromBytes(bytes, 0);
+  try {
+    host.feed(ABI.FeedKind.settings, JSON.stringify({ default_felt: "bottle" }), 0);
+    host.feed(ABI.FeedKind.home, JSON.stringify({
+      brain_name: "Test Brain",
+      rails: [{
+        id: "continue-movies",
+        section: "movies",
+        title: "Continue Watching",
+        card_style: "landscape",
+        items: [{
+          id: "movie:99",
+          kind: "movie",
+          title: "Teal Film",
+          year: 2026,
+          palette: { focus_rgb: [28, 126, 178], ambient_rgb: [10, 16, 24], on_focus_rgb: [242, 239, 234] }
+        }]
+      }]
+    }), 0);
+    host.tick(0.016);
+    host.dpad(ABI.DpadAction.long_select, false); // open Detail
+    host.tick(0.016);
+    assert.equal(host.u32("screen_mode"), ABI.ScreenMode.detail);
+    // Adaptive color defaults Off: ui_dye and focus_dye stay locked to Bottle Green, not Teal.
+    assert.equal(host.u32("ui_dye"), ABI.DyeId.bottle);
+    assert.equal(host.u32("focus_dye"), ABI.DyeId.bottle);
+    // Turning Adaptive Color On switches Detail's ui_dye (and therefore brand-lockup-svg) to Teal.
+    host.feed(ABI.FeedKind.settings, JSON.stringify({ default_felt: "oxblood", adaptive_color: true }), 0);
+    host.tick(0.016);
+    assert.equal(host.u32("ui_dye"), ABI.DyeId.teal);
+  } finally {
+    if (typeof host.destroy === "function") host.destroy();
+  }
+});

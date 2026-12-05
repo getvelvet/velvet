@@ -363,10 +363,9 @@ pub const VelvetUi = struct {
     }
 
     /// Velvet v3 horizontal lockup (Notched Swatch 32x32 / 28px visible + Fraunces Soft SemiBold lowercase "velvet" at 36px).
-    /// Always anchored in Velvet Oxblood against-nap (#3D0C15) + sheen (#7A1E2E) matching velvet-lockup-dark.svg.
+    /// Unified with the active felt dye (matching `client-tv/webos/styles.css`).
     /// This is the sole call site of `FONT_BRAND` across the TV engine.
-    fn brandLockup(self: *VelvetUi, a: f32) void {
-        const ox = core.DyeColors.fromId(.oxblood);
+    fn brandLockup(self: *VelvetUi, dye_cols: core.DyeColors, a: f32) void {
         open(.{ .layout = .{
             .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(TOPBAR_H) },
             .childGap = 8,
@@ -374,11 +373,11 @@ pub const VelvetUi = struct {
             .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
         } });
         self.customBox(32, 32, .{ .kind = .brand_swatch, .payload = .{ .brand_swatch = .{
-            .with_col = theme.rgbNorm(ox.against, 1.0),
-            .sheen_col = theme.rgbNorm(ox.sheen, 1.0),
+            .with_col = theme.rgbNorm(dye_cols.against, 1.0),
+            .sheen_col = theme.rgbNorm(dye_cols.sheen, 1.0),
             .alpha = a,
         } } });
-        text("velvet", theme.FONT_BRAND, theme.SIZE_WORDMARK, theme.fade(theme.rgba(245, 239, 234, 255), a), 40);
+        text("velvet", theme.FONT_BRAND, theme.SIZE_WORDMARK, theme.rgbColor(dye_cols.ink, 255.0 * a), 40);
         close();
     }
 
@@ -609,7 +608,8 @@ pub const VelvetUi = struct {
             },
             .floating = rootFloat(PAD_X, TOPBAR_Y, z),
         });
-        self.brandLockup(1.0);
+        const lockup_dye = if (app.source_picker.open or app.resume_prompt.open) app.ui_dye.current() else self.ui_dye;
+        self.brandLockup(lockup_dye, 1.0);
         rect(1, 30, theme.withAlpha(theme.COLOR_INK, 64), 0);
         open(.{ .layout = .{
             .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(TOPBAR_H) },
@@ -1402,7 +1402,7 @@ pub const VelvetUi = struct {
             },
             .floating = rootFloat(PAD_X, TOPBAR_Y, 47),
         });
-        self.brandLockup(1.0);
+        self.brandLockup(self.ui_dye, 1.0);
         close();
     }
 
@@ -1673,6 +1673,7 @@ pub const VelvetUi = struct {
             .nav_sound => "Navigation sound",
             .seek_step => "Seek step",
             .instant_trailer => "Instant trailer previews",
+            .trailer_sound => "Trailer sound",
             .auto_play_next => "Auto-play next episode",
             .skip_segments => "Skip intros & recaps",
             .chapters => "Chapters",
@@ -1708,6 +1709,7 @@ pub const VelvetUi = struct {
             .volume_leveling => app.volume_leveling_enabled,
             .match_frame_rate => app.match_frame_rate,
             .instant_trailer => app.instant_trailer_enabled,
+            .trailer_sound => app.trailer_sound_enabled,
             .auto_play_next => app.auto_play_next_enabled,
             .chapters => app.chapters_enabled,
             .reduced_motion => app.reduced_motion,
@@ -1751,7 +1753,7 @@ pub const VelvetUi = struct {
             .reset_settings => if (app.settings_reset_armed) "Confirm reset" else "Restore",
             .device_codecs => app.runtime.deviceModel(),
             .about_velvet => if (app.brain_update.notice() != null) "Update available" else self.fmt("v{s}", .{app.runtime.appVersion()}),
-            .volume_leveling, .instant_trailer, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .wrestling_section => "",
+            .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .wrestling_section => "",
         };
     }
 
@@ -2572,6 +2574,23 @@ pub const VelvetUi = struct {
                 self.settingsSpecRow("On-demand trailers", "Always available from Details", false, null);
                 settingsInspectorFooter("Keeping this off preserves instant poster browsing on older streaming sticks.");
             },
+            .trailer_sound => {
+                self.settingsInspectorHeader(
+                    "DETAIL STAGE",
+                    "Trailer Sound",
+                    "Starts the theater trailer on Details with sound on when you hold OK on a title.",
+                    false,
+                );
+                self.settingsSpecRow("Detail trailers", if (app.trailer_sound_enabled) "Sound on" else "Muted", app.trailer_sound_enabled, null);
+                self.settingsSpecRow("Browse previews", "Always muted", false, null);
+                self.settingsSpecRow("In-sheet control", "Mute or unmute anytime", false, null);
+                settingsInspectorFooter(
+                    if (app.trailer_sound_enabled)
+                        "Turn off to start Detail trailers muted by default."
+                    else
+                        "Turn on to start Detail trailers with sound on automatically.",
+                );
+            },
             .match_frame_rate => {
                 self.settingsInspectorHeader(
                     "DISPLAY REFRESH",
@@ -2992,7 +3011,7 @@ pub const VelvetUi = struct {
             self.settingsInspectorHeader(
                 "SWATCH BOOK",
                 "Default Felt",
-                "Sets the resting upholstery dye for Velvet's chrome, drawer, Settings, and neutral titles.",
+                "Sets the upholstery dye for Velvet's logo, chrome, drawer, Settings, and neutral titles.",
                 false,
             );
             const dyes = [_]core.dye.DyeId{ .oxblood, .bottle, .ochre, .rust, .teal };
@@ -3031,7 +3050,12 @@ pub const VelvetUi = struct {
                 null,
             );
             self.settingsSpecRow("Resting chrome", app.default_felt_dye.label(), false, feltDyeSwatch(app.default_felt_dye));
-            settingsInspectorFooter("Turn off to lock every screen, poster halo, and playback bar to your chosen Default Felt color.");
+            settingsInspectorFooter(
+                if (app.adaptive_color)
+                    "Turn off to lock every screen, poster halo, and playback bar to your chosen Default Felt color."
+                else
+                    "Turn on to shift title pages, poster halos, and playback bars toward each film's palette.",
+            );
             close();
             return;
         }
@@ -3786,7 +3810,6 @@ pub const VelvetUi = struct {
     }
 
     fn detailButton(self: *VelvetUi, app: *const core.AppState, item: *const core.MediaItem, act: core.types.DetailAction, focused: bool, width: f32) void {
-        const primary = act == .play;
         const label: []const u8 = switch (act) {
             .play => if (item.up_next) |next| self.fmt("Play S{d} · E{d}", .{ next.season, next.episode }) else if (item.hasResume()) "Resume" else "Play",
             .choose_source => "Choose Source",
@@ -3813,8 +3836,8 @@ pub const VelvetUi = struct {
                 .removed, .restoring => .undo,
             },
         };
-        // Velvet v3: focused button wears dyed With-Nap fill + 2px inset Warm Ivory ring + dye.ink;
-        // resting primary CTA (Play / Resume) wears Against-Nap + 1px sheen rim; resting secondary is smoked basalt.
+        // Velvet v3: only the focused action wears dyed With-Nap felt + 2px Quiet Champagne rim;
+        // every unfocused button (including Play when focus moves elsewhere) rests in a quiet plate.
         const glow: ?*anyopaque = if (focused) self.focusedButtonPill(12.0, 22.0, 1.0) else null;
         open(.{
             .layout = .{
@@ -3824,15 +3847,15 @@ pub const VelvetUi = struct {
                 .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
                 .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
             },
-            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else if (primary) theme.rgbColor(self.ui_dye.with, 238) else theme.rgba(242, 239, 234, 20),
+            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.rgba(242, 239, 234, 20),
             .cornerRadius = clay_wrap.cornerRadius(12),
-            .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else if (primary) theme.withAlpha(theme.COLOR_LAMP, 110) else theme.withAlpha(theme.COLOR_INK, 40), .width = clay_wrap.borderAll(1) },
+            .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else theme.withAlpha(theme.COLOR_INK, 40), .width = clay_wrap.borderAll(1) },
             .clip = .{ .horizontal = true },
             .custom = .{ .customData = glow },
         });
         const fg = theme.COLOR_INK;
         const icon_sz: f32 = if (ic == .restart) 24 else if (ic == .remove or ic == .undo) 22 else 20;
-        const font = if (focused or primary) theme.FONT_BOLD else theme.FONT_REGULAR;
+        const font = if (focused) theme.FONT_BOLD else theme.FONT_REGULAR;
         const fitted = self.fitText(label, font, theme.SIZE_BUTTON, 18, @max(64.0, width - 40.0 - icon_sz - 12.0));
         self.icon(ic, icon_sz, theme.norm(fg));
         text(fitted.s, font, fitted.size, fg, 34);

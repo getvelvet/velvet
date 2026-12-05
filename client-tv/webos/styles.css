@@ -813,13 +813,6 @@ body.playing .app {
   cursor: pointer;
 }
 
-.action-btn:first-child {
-  background: var(--dye-against);
-  border-color: var(--dye-sheen);
-  color: var(--dye-ink);
-  font-weight: 700;
-}
-
 .action-btn.focused {
   background: linear-gradient(180deg, var(--dye-with), var(--dye-against));
   color: var(--dye-ink);

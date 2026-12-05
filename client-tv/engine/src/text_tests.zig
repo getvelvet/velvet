@@ -709,3 +709,119 @@ test "Settings › About shows a quiet Brain update plate only when a newer rele
     try std.testing.expect(!hasText(texts, "UPDATE AVAILABLE"));
     while (app.popCommand()) |c| alloc.free(c);
 }
+
+test "brand lockup swatch follows Default Felt and Adaptive Color, and detail Play drops highlight when unfocused" {
+    const theme_mod = @import("ui/theme.zig");
+    const alloc = std.testing.allocator;
+    const a = try atlas();
+    defer a.deinit();
+    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
+    defer ui.deinit();
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+
+    // Adaptive color defaults Off, so switching Default Felt to Bottle Green unifies chrome + brand swatch.
+    try std.testing.expect(!app.adaptive_color);
+    app.setDefaultFeltDye(.bottle, true);
+    try app.setHomeJson(
+        \\{"brain_name":"b","rails":[{"id":"continue-movies","section":"movies","title":"Continue Watching","card_style":"landscape","items":[
+        \\ {"id":"movie:1","kind":"movie","title":"Arrival","year":2016,"overview":"First contact.","palette":{"focus_rgb":[28,126,178],"ambient_rgb":[10,16,24],"on_focus_rgb":[242,239,234]}}
+        \\]}]}
+    );
+    try std.testing.expectEqual(core.types.FocusZone.content_grid, app.focus_zone);
+
+    const bottle = core.DyeColors.fromId(.bottle);
+    const expect_against = theme_mod.rgbNorm(bottle.against, 1.0);
+    const expect_sheen = theme_mod.rgbNorm(bottle.sheen, 1.0);
+
+    // Browse top bar brand_swatch renders Bottle Green (never hardcoded Oxblood).
+    var browse_cmds = ui.layout(&app);
+    var saw_swatch = false;
+    var bi: i32 = 0;
+    while (bi < browse_cmds.length) : (bi += 1) {
+        const c = clay.Clay_RenderCommandArray_Get(&browse_cmds, bi);
+        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM and c.*.renderData.custom.customData != null) {
+            const elem: *const custom_mod.CustomElement = @ptrCast(@alignCast(c.*.renderData.custom.customData));
+            if (elem.kind == .brand_swatch) {
+                saw_swatch = true;
+                try std.testing.expectApproxEqAbs(expect_against[0], elem.payload.brand_swatch.with_col[0], 0.002);
+                try std.testing.expectApproxEqAbs(expect_against[1], elem.payload.brand_swatch.with_col[1], 0.002);
+                try std.testing.expectApproxEqAbs(expect_against[2], elem.payload.brand_swatch.with_col[2], 0.002);
+                try std.testing.expectApproxEqAbs(expect_sheen[0], elem.payload.brand_swatch.sheen_col[0], 0.002);
+                try std.testing.expectApproxEqAbs(expect_sheen[1], elem.payload.brand_swatch.sheen_col[1], 0.002);
+                try std.testing.expectApproxEqAbs(expect_sheen[2], elem.payload.brand_swatch.sheen_col[2], 0.002);
+            }
+        }
+    }
+    try std.testing.expect(saw_swatch);
+
+    // Long-press into Detail sheet, then move focus off Play onto Choose Source.
+    app.onDpad(.long_select);
+    try std.testing.expectEqual(core.types.ScreenMode.detail, app.screen_mode);
+    try std.testing.expectEqual(@as(usize, 0), app.detail_action_idx);
+    app.onDpad(.right); // move from Play (idx 0) to Choose Source (idx 1)
+    try std.testing.expectEqual(@as(usize, 1), app.detail_action_idx);
+
+    var det_cmds = ui.layout(&app);
+    var focus_pills: usize = 0;
+    var dyed_rects: usize = 0;
+    var lamp_borders: usize = 0;
+    var det_swatch = false;
+    const bottle_with = theme_mod.rgbColor(bottle.with, 238);
+    var di: i32 = 0;
+    while (di < det_cmds.length) : (di += 1) {
+        const c = clay.Clay_RenderCommandArray_Get(&det_cmds, di);
+        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM and c.*.renderData.custom.customData != null) {
+            const elem: *const custom_mod.CustomElement = @ptrCast(@alignCast(c.*.renderData.custom.customData));
+            if (elem.kind == .focus_pill) focus_pills += 1;
+            if (elem.kind == .brand_swatch) {
+                det_swatch = true;
+                // Adaptive color is Off, so Detail top-bar swatch stays Bottle Green (not Teal from poster).
+                try std.testing.expectApproxEqAbs(expect_against[0], elem.payload.brand_swatch.with_col[0], 0.002);
+                try std.testing.expectApproxEqAbs(expect_sheen[1], elem.payload.brand_swatch.sheen_col[1], 0.002);
+            }
+        } else if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_RECTANGLE) {
+            const bg = c.*.renderData.rectangle.backgroundColor;
+            if (@abs(bg.r - bottle_with.r) < 1.0 and @abs(bg.g - bottle_with.g) < 1.0 and @abs(bg.b - bottle_with.b) < 1.0 and bg.a > 200.0) {
+                dyed_rects += 1;
+            }
+        } else if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_BORDER) {
+            const bc = c.*.renderData.border.color;
+            if (@abs(bc.r - theme_mod.COLOR_LAMP.r) < 1.0 and @abs(bc.g - theme_mod.COLOR_LAMP.g) < 1.0 and @abs(bc.b - theme_mod.COLOR_LAMP.b) < 1.0) {
+                lamp_borders += 1;
+            }
+        }
+    }
+    try std.testing.expect(det_swatch);
+    // Exactly one focused action pill (Choose Source); unfocused Play has neither a dyed rect nor a champagne lamp border.
+    try std.testing.expectEqual(@as(usize, 1), focus_pills);
+    try std.testing.expectEqual(@as(usize, 0), dyed_rects);
+    try std.testing.expectEqual(@as(usize, 0), lamp_borders);
+
+    // Turning Adaptive Color ON syncs the Detail top-bar brand swatch to the focused film's Teal dye (never stuck in Oxblood/Bottle).
+    app.setDefaultFeltDye(.oxblood, true);
+    app.setAdaptiveColor(true, true);
+    const teal = core.DyeColors.fromId(.teal);
+    const teal_against = theme_mod.rgbNorm(teal.against, 1.0);
+    const teal_sheen = theme_mod.rgbNorm(teal.sheen, 1.0);
+    var adaptive_cmds = ui.layout(&app);
+    var adaptive_swatch = false;
+    var ai: i32 = 0;
+    while (ai < adaptive_cmds.length) : (ai += 1) {
+        const c = clay.Clay_RenderCommandArray_Get(&adaptive_cmds, ai);
+        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM and c.*.renderData.custom.customData != null) {
+            const elem: *const custom_mod.CustomElement = @ptrCast(@alignCast(c.*.renderData.custom.customData));
+            if (elem.kind == .brand_swatch) {
+                adaptive_swatch = true;
+                try std.testing.expectApproxEqAbs(teal_against[0], elem.payload.brand_swatch.with_col[0], 0.002);
+                try std.testing.expectApproxEqAbs(teal_against[1], elem.payload.brand_swatch.with_col[1], 0.002);
+                try std.testing.expectApproxEqAbs(teal_against[2], elem.payload.brand_swatch.with_col[2], 0.002);
+                try std.testing.expectApproxEqAbs(teal_sheen[0], elem.payload.brand_swatch.sheen_col[0], 0.002);
+                try std.testing.expectApproxEqAbs(teal_sheen[1], elem.payload.brand_swatch.sheen_col[1], 0.002);
+                try std.testing.expectApproxEqAbs(teal_sheen[2], elem.payload.brand_swatch.sheen_col[2], 0.002);
+            }
+        }
+    }
+    try std.testing.expect(adaptive_swatch);
+    while (app.popCommand()) |c| alloc.free(c);
+}

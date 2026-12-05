@@ -135,6 +135,8 @@ data class PlaybackSettings(
     val audioLang: AudioLanguagePref = AudioLanguagePref.ORIGINAL,
     val seekStep: SeekStep = SeekStep.DEFAULT,
     val instantTrailer: Boolean = false,
+    /** Settings › Playback › Trailer sound: start Detail theater trailers unmuted (default On). */
+    val trailerSound: Boolean = true,
     val autoPlayNext: Boolean = true,
     val reducedMotion: Boolean = false,
     val skipSegments: SkipSegmentsMode = SkipSegmentsMode.ASK,
@@ -143,6 +145,6 @@ data class PlaybackSettings(
     val chaptersEnabled: Boolean = false,
     /** Settings › System › Default felt: resting Swatch Book dye (default Velvet Oxblood). */
     val defaultFelt: FeltDye = FeltDye.DEFAULT,
-    /** Settings › System › Adaptive color: shift title/playback accents toward focused artwork (default On). */
-    val adaptiveColor: Boolean = true,
+    /** Settings › System › Adaptive color: shift title/playback accents toward focused artwork (default Off). */
+    val adaptiveColor: Boolean = false,
 )

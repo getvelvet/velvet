@@ -728,6 +728,15 @@ class MainActivity :
         } else {
             AudioLanguagePref.fromWire(storedAudioLang) ?: AudioLanguagePref.ORIGINAL
         }
+        val adaptiveColor = if (!prefs.getBoolean(PREF_ADAPTIVE_COLOR_DEFAULT_V2, false)) {
+            prefs.edit()
+                .putBoolean(PREF_ADAPTIVE_COLOR, false)
+                .putBoolean(PREF_ADAPTIVE_COLOR_DEFAULT_V2, true)
+                .apply()
+            false
+        } else {
+            prefs.getBoolean(PREF_ADAPTIVE_COLOR, false)
+        }
         return PlaybackSettings(
             audioOutput = AudioOutputSetting.fromWire(prefs.getString(PREF_AUDIO_OUTPUT, null))
                 ?: AudioOutputSetting.AUTO,
@@ -736,13 +745,14 @@ class MainActivity :
             seekStep = SeekStep.fromSecs(prefs.getInt(PREF_SEEK_STEP, SeekStep.DEFAULT.secs))
                 ?: SeekStep.DEFAULT,
             instantTrailer = prefs.getBoolean(PREF_INSTANT_TRAILER, false),
+            trailerSound = prefs.getBoolean(PREF_TRAILER_SOUND, true),
             autoPlayNext = prefs.getBoolean(PREF_AUTO_PLAY_NEXT, true),
             reducedMotion = prefs.getBoolean(PREF_REDUCED_MOTION, false),
             skipSegments = SkipSegmentsMode.fromWire(prefs.getString(PREF_SKIP_SEGMENTS, null)),
             matchFrameRate = prefs.getBoolean(PREF_MATCH_FRAME_RATE, false),
             chaptersEnabled = prefs.getBoolean(PREF_CHAPTERS_ENABLED, false),
             defaultFelt = FeltDye.fromWire(prefs.getString(PREF_DEFAULT_FELT, null)),
-            adaptiveColor = prefs.getBoolean(PREF_ADAPTIVE_COLOR, true),
+            adaptiveColor = adaptiveColor,
         )
     }
 
@@ -753,6 +763,7 @@ class MainActivity :
             .putBoolean(PREF_AUDIO_LANG_DEFAULT_V2, true)
             .putInt(PREF_SEEK_STEP, settings.seekStep.secs)
             .putBoolean(PREF_INSTANT_TRAILER, settings.instantTrailer)
+            .putBoolean(PREF_TRAILER_SOUND, settings.trailerSound)
             .putBoolean(PREF_AUTO_PLAY_NEXT, settings.autoPlayNext)
             .putBoolean(PREF_REDUCED_MOTION, settings.reducedMotion)
             .putString(PREF_SKIP_SEGMENTS, settings.skipSegments.wire)
@@ -760,6 +771,7 @@ class MainActivity :
             .putBoolean(PREF_CHAPTERS_ENABLED, settings.chaptersEnabled)
             .putString(PREF_DEFAULT_FELT, settings.defaultFelt.wire)
             .putBoolean(PREF_ADAPTIVE_COLOR, settings.adaptiveColor)
+            .putBoolean(PREF_ADAPTIVE_COLOR_DEFAULT_V2, true)
         val audioOverride = settings.audioOutput.toOverrideWire()
         if (audioOverride == null) {
             editor.remove(PREF_AUDIO_OUTPUT)
@@ -882,6 +894,7 @@ class MainActivity :
             .put("nav_sound", nav.wire)
             .put("seek_step_secs", pb.seekStep.secs)
             .put("instant_trailer", pb.instantTrailer)
+            .put("trailer_sound", pb.trailerSound)
             .put("auto_play_next", pb.autoPlayNext)
             .put("skip_segments", pb.skipSegments.wire)
             .put("match_frame_rate", pb.matchFrameRate)
@@ -2103,6 +2116,7 @@ class MainActivity :
                         audioLang = command.audioLang,
                         seekStep = command.seekStep,
                         instantTrailer = command.instantTrailer,
+                        trailerSound = command.trailerSound ?: existing.trailerSound,
                         autoPlayNext = command.autoPlayNext,
                         reducedMotion = command.reducedMotion,
                         skipSegments = command.skipSegments,
@@ -5101,7 +5115,8 @@ class MainActivity :
             )
             if (!playing) {
                 endTrailer()
-                if (!muted) showNotice("No trailer available")
+                val explicitKey = SystemClock.elapsedRealtime() - trailerKeyAt <= TRAILER_KEY_WINDOW_MS
+                if (explicitKey || (!muted && command.rect == null)) showNotice("No trailer available")
             }
         }
 
@@ -5976,6 +5991,7 @@ class MainActivity :
         internal const val PREF_AUDIO_LANG_DEFAULT_V2 = "audio_lang_default_v2"
         private const val PREF_SEEK_STEP = "seek_step_secs"
         private const val PREF_INSTANT_TRAILER = "instant_trailer"
+        private const val PREF_TRAILER_SOUND = "trailer_sound"
         private const val PREF_AUTO_PLAY_NEXT = "auto_play_next"
         private const val PREF_DEVICE_ID = "device_id"
         private const val PREF_CODEC_CACHE_FP = "codec_cache_fingerprint"
@@ -5996,6 +6012,7 @@ class MainActivity :
         private const val PREF_CHAPTERS_ENABLED = "chapters_enabled"
         private const val PREF_DEFAULT_FELT = "default_felt"
         private const val PREF_ADAPTIVE_COLOR = "adaptive_color"
+        internal const val PREF_ADAPTIVE_COLOR_DEFAULT_V2 = "adaptive_color_default_v2"
         private const val PREF_NAV_SOUND = "nav_sound"
         private const val PREF_LIGHTS_OUT = "lights_out_mins"
         private const val PREF_LIGHTS_OUT_REV = "lights_out_rev"

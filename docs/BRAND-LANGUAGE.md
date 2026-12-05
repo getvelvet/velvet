@@ -209,7 +209,7 @@ Pixels at the `1920×1080` virtual canvas (`client-tv/engine/src/ui/theme.zig`, 
 | `SIZE_DRAWER_MAJOR` | 40 | **Fraunces Soft SemiBold (600)** | Drawer: Movies · TV Shows · Anime |
 | `SIZE_SEASON` | 36 | **Fraunces Soft SemiBold (600)** | Season names, modal titles ("Phone Pairing") |
 | `SIZE_EPISODE_TITLE_FOCUS` | 36 | **Fraunces Soft SemiBold (600)** | Focused episode row |
-| `SIZE_WORDMARK` | 36 | **Fraunces Soft SemiBold (600)** (`FONT_BRAND`) | `velvet` lockup beside the 32×32 (28px visible) Oxblood Notched Swatch (sole `FONT_BRAND` call site) |
+| `SIZE_WORDMARK` | 36 | **Fraunces Soft SemiBold (600)** (`FONT_BRAND`) | `velvet` lockup beside the 32×32 (28px visible) active-dye Notched Swatch (sole `FONT_BRAND` call site) |
 | `SIZE_EPISODE_TITLE` | 30 | **Fraunces Soft SemiBold (600)** | Episode rows |
 | `SIZE_STRIP` | 30 | **Fraunces Soft SemiBold (600)** | Genre / List word strip |
 | `SIZE_DRAWER_MINOR` | 26 | Plus Jakarta Sans Regular (400) | Drawer: Search · Settings |
@@ -337,15 +337,16 @@ and it is never neon.
   grid rests at 86%. It reads like a screening-room gallery wall, where the lit work is the one
   you're looking at.
 - **Buttons, where fill follows focus:** the focused button wears dyed **With-Nap** fill (`with`
-  top → `mix(with, against, 0.35)` bottom), a **2px Warm Ivory inset ring**, and `dye.ink` Bold
-  (radius `12`, height `64`). The resting primary CTA (`Play` / `Resume`) uses Against-Nap fill
-  with a 1px `sheen` rim (α0.55) and `dye.ink` Bold; secondary buttons rest in smoked plate with
-  a hairline rim. OK's target is never ambiguous.
-- **5-Dye Swatch Book scope on TV:** Browse, Search, Settings, Drawer, Pairing, and Connection
-  Wall stay anchored in **Velvet Oxblood** (`ui_dye`); title-scoped screens (Detail, Series,
-  Source Picker, Resume prompt, Playback OSD/Rail/UpNext/Episode Tray/House Lights/Post-Episode
-  Slate) adopt the active title's OKLCH-quantized dye (Velvet Oxblood, Bottle Green, Warm Ochre,
-  Terracotta Rust, Deep Teal).
+  top → `mix(with, against, 0.35)` bottom), a **2px Quiet Champagne (`#E9DABB`) inset ring**, and `dye.ink` Bold
+  (radius `12`, height `64`). Every unfocused button — including resting `Play` / `Resume` once focus
+  moves elsewhere — rests in smoked plate with a hairline rim so OK's target is never ambiguous.
+- **5-Dye Swatch Book scope on TV:** Adaptive Color defaults **Off**, locking the Notched Swatch
+  logo, chrome, poster halos, detail buttons, and playback controls to the chosen Default Felt
+  (Velvet Oxblood by default). When Adaptive Color is turned **On**, Browse, Search, Settings,
+  Drawer, Pairing, and Connection Wall stay anchored in Default Felt while title-scoped screens
+  (Detail, Series, Source Picker, Resume prompt, Playback OSD/Rail/UpNext/Episode Tray/House
+  Lights/Post-Episode Slate) adopt the active title's OKLCH-quantized dye (Velvet Oxblood, Bottle
+  Green, Warm Ochre, Terracotta Rust, Deep Teal).
 - **Active vs focused:** active drawer/settings/rail items show an 8px `dye.line` dot; focused
   rows get the lamp; focused tab underlines use Warm Ivory while active unfocused underlines use
   `dye.line`.

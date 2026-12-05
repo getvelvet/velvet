@@ -1056,7 +1056,7 @@ pub const AppState = struct {
     // Motion & physics
     reduced_motion: bool = false,
     default_felt_dye: dye.DyeId = .oxblood,
-    adaptive_color: bool = true,
+    adaptive_color: bool = false,
     elapsed_secs: f32 = 0.0,
     card_anims: [MAX_CARD_ANIM]CardAnim = [_]CardAnim{.{}} ** MAX_CARD_ANIM,
     palette: motion.AnimatedPalette = motion.AnimatedPalette.init(types.AdaptivePalette.default),
@@ -1133,6 +1133,7 @@ pub const AppState = struct {
     audio_lang: types.AudioLanguagePref = .original,
     seek_step: types.SeekStep = .s15,
     instant_trailer_enabled: bool = false,
+    trailer_sound_enabled: bool = true,
     /// Household opt-in wrestling section (Brain `GET/POST /api/v1/wrestling/settings`).
     /// Off: the drawer is exactly the five pre-wrestling sections.
     wrestling_enabled: bool = false,
@@ -1276,6 +1277,7 @@ pub const AppState = struct {
         if (patch.nav_sound) |v| self.nav_sound = v;
         if (patch.seek_step) |v| self.seek_step = v;
         if (patch.instant_trailer) |v| self.instant_trailer_enabled = v;
+        if (patch.trailer_sound) |v| self.trailer_sound_enabled = v;
         if (patch.auto_play_next) |v| self.auto_play_next_enabled = v;
         if (patch.skip_segments) |v| self.skip_segments_mode = v;
         if (patch.chapters_enabled) |v| self.setChaptersEnabled(v);
@@ -1335,13 +1337,14 @@ pub const AppState = struct {
         var buf: [512]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"auto_play_next\":{s},\"skip_segments\":\"{s}\",\"reduced_motion\":{s},\"match_frame_rate\":{s},\"chapters_enabled\":{s},\"default_felt\":\"{s}\",\"adaptive_color\":{s}}}",
+            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"trailer_sound\":{s},\"auto_play_next\":{s},\"skip_segments\":\"{s}\",\"reduced_motion\":{s},\"match_frame_rate\":{s},\"chapters_enabled\":{s},\"default_felt\":\"{s}\",\"adaptive_color\":{s}}}",
             .{
                 self.audio_output.wire(),
                 if (self.volume_leveling_enabled) "true" else "false",
                 self.audio_lang.wire(),
                 self.seek_step.secs(),
                 if (self.instant_trailer_enabled) "true" else "false",
+                if (self.trailer_sound_enabled) "true" else "false",
                 if (self.auto_play_next_enabled) "true" else "false",
                 self.skip_segments_mode.wire(),
                 if (self.reduced_motion) "true" else "false",
@@ -4877,6 +4880,8 @@ pub const AppState = struct {
                 n += 1;
                 buf[n] = .instant_trailer;
                 n += 1;
+                buf[n] = .trailer_sound;
+                n += 1;
                 buf[n] = .reduced_motion;
                 n += 1;
                 buf[n] = .lights_out;
@@ -5293,6 +5298,10 @@ pub const AppState = struct {
                 self.instant_trailer_enabled = !self.instant_trailer_enabled;
                 self.emitPlaybackSettings();
             },
+            .trailer_sound => {
+                self.trailer_sound_enabled = !self.trailer_sound_enabled;
+                self.emitPlaybackSettings();
+            },
             .default_felt => {
                 self.setDefaultFeltDye(self.default_felt_dye.next(), false);
                 self.emitPlaybackSettings();
@@ -5391,13 +5400,14 @@ pub const AppState = struct {
         self.nav_sound = .velvet_felt;
         self.seek_step = .s15;
         self.instant_trailer_enabled = false;
+        self.trailer_sound_enabled = true;
         self.auto_play_next_enabled = true;
         self.skip_segments_mode = .ask;
         self.setChaptersEnabled(false);
         self.tray_hint_uses = 0;
         self.setReducedMotion(false);
         self.setDefaultFeltDye(.oxblood, false);
-        self.setAdaptiveColor(true, false);
+        self.setAdaptiveColor(false, false);
         self.setLightsOut(.default, false);
         self.subtitle_default = .on;
         self.subtitle_lang = .device_default;
@@ -5686,7 +5696,7 @@ pub const AppState = struct {
 
     // ---------------------------------------------------------------- Detail & Trailer sheet
     pub fn openDetail(self: *AppState, item: *const types.MediaItem) void {
-        self.openDetailEx(item, .browse, true);
+        self.openDetailEx(item, .browse, !self.trailer_sound_enabled);
     }
 
     pub fn openDetailForTrailer(self: *AppState, item: *const types.MediaItem, return_mode: types.ScreenMode) void {
@@ -6205,9 +6215,10 @@ pub const AppState = struct {
         self.screen_mode = .detail;
         self.focus_zone = .detail_actions;
         self.detail_action_idx = 0;
-        self.trailer_muted = true;
+        const muted = !self.trailer_sound_enabled;
+        self.trailer_muted = muted;
         self.beginDetailConnections();
-        if (self.detail_item.?.hasTrailer()) self.emitPlayTrailer(&self.detail_item.?, true, true);
+        if (self.detail_item.?.hasTrailer()) self.emitPlayTrailer(&self.detail_item.?, muted, true);
         self.syncFocusTargets(false);
     }
 

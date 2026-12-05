@@ -721,6 +721,7 @@ pub const SettingsRowId = enum {
     chapters,
     match_frame_rate,
     instant_trailer,
+    trailer_sound,
     reduced_motion,
     lights_out,
     // Subtitles
@@ -778,7 +779,7 @@ pub const SettingsRowId = enum {
 
     pub fn isToggle(self: SettingsRowId) bool {
         return switch (self) {
-            .volume_leveling, .instant_trailer, .auto_play_next, .chapters, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .wrestling_section => true,
+            .volume_leveling, .instant_trailer, .trailer_sound, .auto_play_next, .chapters, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .wrestling_section => true,
             else => false,
         };
     }

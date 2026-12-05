@@ -383,7 +383,9 @@
       case "set_playback_settings":
         saveLocalTvPrefs({
           default_felt: cmd.default_felt || "oxblood",
-          adaptive_color: cmd.adaptive_color !== false,
+          adaptive_color: cmd.adaptive_color === true,
+          adaptive_color_v2: true,
+          trailer_sound: cmd.trailer_sound !== false,
           reduced_motion: !!cmd.reduced_motion
         });
         break;
@@ -1523,7 +1525,13 @@
       var raw = localStorage.getItem(LOCAL_TV_PREFS_KEY);
       if (!raw) return {};
       var parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" ? parsed : {};
+      if (!parsed || typeof parsed !== "object") return {};
+      if (parsed.adaptive_color === true && !parsed.adaptive_color_v2) {
+        parsed.adaptive_color = false;
+        parsed.adaptive_color_v2 = true;
+        try { localStorage.setItem(LOCAL_TV_PREFS_KEY, JSON.stringify(parsed)); } catch (_) {}
+      }
+      return parsed;
     } catch (_) {
       return {};
     }

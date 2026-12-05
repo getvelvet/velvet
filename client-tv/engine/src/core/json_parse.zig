@@ -955,6 +955,7 @@ pub const SettingsPatch = struct {
     nav_sound: ?types.NavSound = null,
     seek_step: ?types.SeekStep = null,
     instant_trailer: ?bool = null,
+    trailer_sound: ?bool = null,
     auto_play_next: ?bool = null,
     skip_segments: ?types.SkipSegmentsMode = null,
     chapters_enabled: ?bool = null,
@@ -1050,6 +1051,7 @@ pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) 
     if (getStr(o, "nav_sound")) |s| patch.nav_sound = types.NavSound.fromWire(s);
     if (getU64(o, "seek_step_secs")) |n| patch.seek_step = types.SeekStep.fromSecs(n);
     patch.instant_trailer = getBoolOpt(o, "instant_trailer");
+    patch.trailer_sound = getBoolOpt(o, "trailer_sound");
     patch.auto_play_next = getBoolOpt(o, "auto_play_next");
     if (getStr(o, "skip_segments")) |s| patch.skip_segments = types.SkipSegmentsMode.fromWire(s);
     patch.chapters_enabled = getBoolOpt(o, "chapters_enabled");

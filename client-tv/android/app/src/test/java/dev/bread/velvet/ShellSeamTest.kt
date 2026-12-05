@@ -861,17 +861,18 @@ class ShellSeamTest {
 
         // Changing audio_output updates profile, re-registers with Brain, and persists all playback toggles.
         command(
-            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","volume_leveling":true,"audio_lang":"device_default","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true,"default_felt":"bottle","adaptive_color":false}""",
+            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","volume_leveling":true,"audio_lang":"device_default","seek_step_secs":30,"instant_trailer":true,"trailer_sound":false,"auto_play_next":false,"reduced_motion":true,"default_felt":"bottle","adaptive_color":true}""",
         )
         assertEquals(AudioOutput.HDMI_EARC, activity.currentProfile.audioOutput)
         assertEquals(true, activity.currentPlaybackSettings.volumeLeveling)
         assertEquals(AudioLanguagePref.DEVICE_DEFAULT, activity.currentPlaybackSettings.audioLang)
         assertEquals(SeekStep.S30, activity.currentPlaybackSettings.seekStep)
         assertEquals(true, activity.currentPlaybackSettings.instantTrailer)
+        assertEquals(false, activity.currentPlaybackSettings.trailerSound)
         assertEquals(false, activity.currentPlaybackSettings.autoPlayNext)
         assertEquals(true, activity.currentPlaybackSettings.reducedMotion)
         assertEquals(FeltDye.BOTTLE, activity.currentPlaybackSettings.defaultFelt)
-        assertEquals(false, activity.currentPlaybackSettings.adaptiveColor)
+        assertEquals(true, activity.currentPlaybackSettings.adaptiveColor)
         assertEquals(true, activity.subtitleView.currentSettings.reducedMotion)
 
         await("device re-register") {
@@ -885,11 +886,12 @@ class ShellSeamTest {
         assertEquals(true, hydrated.getBoolean("volume_leveling"))
         assertEquals(true, hydrated.getBoolean("reduced_motion"))
         assertEquals(true, hydrated.getBoolean("instant_trailer"))
+        assertEquals(false, hydrated.getBoolean("trailer_sound"))
         assertEquals(false, hydrated.getBoolean("auto_play_next"))
         assertEquals(30, hydrated.getInt("seek_step_secs"))
         assertEquals(false, hydrated.getBoolean("chapters_enabled"))
         assertEquals("bottle", hydrated.getString("default_felt"))
-        assertEquals(false, hydrated.getBoolean("adaptive_color"))
+        assertEquals(true, hydrated.getBoolean("adaptive_color"))
 
         // EGL recreate replays full settings JSON including volume_leveling, reduced_motion & instant_trailer.
         engine.settingsJsons.clear()
@@ -897,9 +899,10 @@ class ShellSeamTest {
         assertEquals(true, engine.settingsJsons.last().getBoolean("volume_leveling"))
         assertEquals(true, engine.settingsJsons.last().getBoolean("reduced_motion"))
         assertEquals(true, engine.settingsJsons.last().getBoolean("instant_trailer"))
+        assertEquals(false, engine.settingsJsons.last().getBoolean("trailer_sound"))
         assertEquals(false, engine.settingsJsons.last().getBoolean("auto_play_next"))
         assertEquals("bottle", engine.settingsJsons.last().getString("default_felt"))
-        assertEquals(false, engine.settingsJsons.last().getBoolean("adaptive_color"))
+        assertEquals(true, engine.settingsJsons.last().getBoolean("adaptive_color"))
 
         // Cold restart restores persisted audio_output, volume_leveling, audio_lang, seek_step, instant_trailer, reduced_motion, felt & adaptive color.
         val rebooted = Robolectric.buildActivity(
@@ -914,23 +917,25 @@ class ShellSeamTest {
             assertEquals(AudioLanguagePref.DEVICE_DEFAULT, prefs.audioLang)
             assertEquals(SeekStep.S30, prefs.seekStep)
             assertEquals(true, prefs.instantTrailer)
+            assertEquals(false, prefs.trailerSound)
             assertEquals(false, prefs.autoPlayNext)
             assertEquals(true, prefs.reducedMotion)
             assertEquals(FeltDye.BOTTLE, prefs.defaultFelt)
-            assertEquals(false, prefs.adaptiveColor)
+            assertEquals(true, prefs.adaptiveColor)
         } finally {
             runCatching { rebooted.pause().stop().destroy() }
         }
 
-        // Reset restores all defaults cleanly (native Original audio language).
+        // Reset restores all defaults cleanly (native Original audio language, Adaptive Color Off, Trailer Sound On).
         command("""{"cmd":"reset_settings"}""")
         assertEquals(AudioOutputSetting.AUTO, activity.currentPlaybackSettings.audioOutput)
         assertEquals(false, activity.currentPlaybackSettings.volumeLeveling)
         assertEquals(FeltDye.OXBLOOD, activity.currentPlaybackSettings.defaultFelt)
-        assertEquals(true, activity.currentPlaybackSettings.adaptiveColor)
+        assertEquals(false, activity.currentPlaybackSettings.adaptiveColor)
         assertEquals(AudioLanguagePref.ORIGINAL, activity.currentPlaybackSettings.audioLang)
         assertEquals(SeekStep.S15, activity.currentPlaybackSettings.seekStep)
         assertEquals(false, activity.currentPlaybackSettings.instantTrailer)
+        assertEquals(true, activity.currentPlaybackSettings.trailerSound)
         assertEquals(true, activity.currentPlaybackSettings.autoPlayNext)
         assertEquals(false, activity.currentPlaybackSettings.reducedMotion)
         assertEquals(NavSound.VELVET_FELT, activity.currentNavSound)
@@ -954,6 +959,27 @@ class ShellSeamTest {
         ).setup()
         try {
             assertEquals(AudioLanguagePref.ORIGINAL, upgraded.get().currentPlaybackSettings.audioLang)
+        } finally {
+            runCatching { upgraded.pause().stop().destroy() }
+        }
+    }
+
+    @Test
+    fun legacyAdaptiveColorMigratesOnceToOff() {
+        val prefs = RuntimeEnvironment.getApplication()
+            .getSharedPreferences(MainActivity.PREFS, android.content.Context.MODE_PRIVATE)
+        prefs.edit()
+            .putBoolean("adaptive_color", true)
+            .remove(MainActivity.PREF_ADAPTIVE_COLOR_DEFAULT_V2)
+            .commit()
+
+        val upgraded = Robolectric.buildActivity(
+            MainActivity::class.java,
+            Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
+                .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
+        ).setup()
+        try {
+            assertEquals(false, upgraded.get().currentPlaybackSettings.adaptiveColor)
         } finally {
             runCatching { upgraded.pause().stop().destroy() }
         }

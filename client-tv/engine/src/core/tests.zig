@@ -602,11 +602,12 @@ test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watchin
     try std.testing.expect(!app.resume_prompt.open);
     drainCmds(&app);
 
-    // Long-press opens the Detail & Trailer sheet with a framed, muted auto-trailer
+    // Long-press opens the Detail & Trailer sheet with sound on by default (`trailer_sound_enabled == true`)
     app.onDpad(.long_select);
     try std.testing.expectEqual(types.ScreenMode.detail, app.screen_mode);
     try std.testing.expectEqual(types.FocusZone.detail_actions, app.focus_zone);
-    try expectCmd(&app, "{\"cmd\":\"play_trailer\",\"media_id\":\"movie:1\",\"muted\":true,\"rect\":[750,150,1080,608]}");
+    try std.testing.expect(!app.trailer_muted);
+    try expectCmd(&app, "{\"cmd\":\"play_trailer\",\"media_id\":\"movie:1\",\"muted\":false,\"rect\":[750,150,1080,608]}");
     try expectCmd(&app, "{\"cmd\":\"prepare_play\",\"media_id\":\"movie:1\"}");
 
     var abuf: [6]types.DetailAction = undefined;
@@ -621,13 +622,13 @@ test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watchin
     app.setPlaybackState(false, false, 12.0, 138.0, "", "TRAILER");
     try std.testing.expect(app.trailer_surface_ready);
 
-    // Down-right -> Trailer Audio toggles mute
+    // Down-right -> Trailer Audio toggles mute (On -> Off)
     app.onDpad(.down);
     app.onDpad(.right);
     try std.testing.expectEqual(@as(usize, 3), app.detail_action_idx);
     app.onDpad(.select);
-    try std.testing.expect(!app.trailer_muted);
-    try expectCmd(&app, "{\"cmd\":\"set_trailer_muted\",\"muted\":false}");
+    try std.testing.expect(app.trailer_muted);
+    try expectCmd(&app, "{\"cmd\":\"set_trailer_muted\",\"muted\":true}");
 
     // Play from Beginning stops the trailer and starts at 0.0
     app.onDpad(.left);
@@ -636,7 +637,15 @@ test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watchin
     try expectCmd(&app, "\"start_from_beginning\":true");
     try std.testing.expect(!app.trailer_surface_ready);
 
-    // Back returns to Browse
+    // Back returns to Browse; turning trailer_sound off starts subsequent long-press trailers muted
+    app.onDpad(.back);
+    drainCmds(&app);
+    try app.setSettingsJson("{\"trailer_sound\":false}");
+    try std.testing.expect(!app.trailer_sound_enabled);
+    app.onDpad(.long_select);
+    try std.testing.expect(app.trailer_muted);
+    try expectCmd(&app, "{\"cmd\":\"play_trailer\",\"media_id\":\"movie:1\",\"muted\":true,\"rect\":[750,150,1080,608]}");
+    drainCmds(&app);
     app.onDpad(.back);
     try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
@@ -1410,6 +1419,13 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expect(app.instant_trailer_enabled);
     try expectCmd(&app, "\"instant_trailer\":true");
 
+    app.onDpad(.down); // trailer_sound (default On -> Off)
+    try std.testing.expectEqual(types.SettingsRowId.trailer_sound, app.focusedSettingsRow());
+    try std.testing.expect(app.trailer_sound_enabled);
+    app.onDpad(.select);
+    try std.testing.expect(!app.trailer_sound_enabled);
+    try expectCmd(&app, "\"trailer_sound\":false");
+
     app.onDpad(.down); // reduced_motion
     try std.testing.expectEqual(types.SettingsRowId.reduced_motion, app.focusedSettingsRow());
     app.onDpad(.select);
@@ -1471,25 +1487,27 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     app.onDpad(.left);
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
 
-    // Adaptive color toggle: On -> Off locks dye resolution to default_felt_dye.
+    // Adaptive color toggle: defaults Off (locks dye resolution to default_felt_dye).
     app.onDpad(.down);
     try std.testing.expectEqual(types.SettingsRowId.adaptive_color, app.focusedSettingsRow());
-    try std.testing.expect(app.adaptive_color);
-    app.onDpad(.select);
     try std.testing.expect(!app.adaptive_color);
-    try expectCmd(&app, "\"adaptive_color\":false");
-    // Chromatic emerald poster resolves to default_felt_dye (ochre) when adaptive color is off.
+    // Chromatic emerald poster resolves to default_felt_dye (ochre) while adaptive color is off.
     try std.testing.expectEqual(dye.DyeId.ochre, app.resolveDyeForRgb(.{ 40, 152, 92 }));
-    // Turning adaptive color back on restores film-adaptive quantization.
+    // Turning adaptive color on enables film-adaptive quantization.
     app.onDpad(.select);
     try std.testing.expect(app.adaptive_color);
     try expectCmd(&app, "\"adaptive_color\":true");
     try std.testing.expectEqual(dye.DyeId.bottle, app.resolveDyeForRgb(.{ 40, 152, 92 }));
     // Neutral posters still fall back to default_felt_dye (ochre).
     try std.testing.expectEqual(dye.DyeId.ochre, app.resolveDyeForRgb(.{ 120, 120, 120 }));
-    // Turn off again before reset to verify resetAllSettings restores both.
+    // Turning adaptive color back off restores default_felt_dye lock.
     app.onDpad(.select);
     try std.testing.expect(!app.adaptive_color);
+    try expectCmd(&app, "\"adaptive_color\":false");
+    try std.testing.expectEqual(dye.DyeId.ochre, app.resolveDyeForRgb(.{ 40, 152, 92 }));
+    // Turn back on before reset to verify resetAllSettings restores adaptive_color to Off.
+    app.onDpad(.select);
+    try std.testing.expect(app.adaptive_color);
     drainCmds(&app);
 
     // LIBRARY: the household Wrestling opt-in toggles and asks the shell to store it.
@@ -1528,8 +1546,9 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expect(!app.match_frame_rate);
     try std.testing.expect(!app.reduced_motion);
     try std.testing.expectEqual(dye.DyeId.oxblood, app.default_felt_dye);
-    try std.testing.expect(app.adaptive_color);
+    try std.testing.expect(!app.adaptive_color);
     try std.testing.expect(!app.instant_trailer_enabled);
+    try std.testing.expect(app.trailer_sound_enabled);
     try std.testing.expect(app.auto_play_next_enabled);
     try std.testing.expectEqual(types.SeekStep.s15, app.seek_step);
     try expectCmd(&app, "{\"cmd\":\"reset_settings\"}");
