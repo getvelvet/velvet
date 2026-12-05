@@ -5880,6 +5880,112 @@
     return days ? `${days}d ${hours}h` : hours ? `${hours}h ${minutes}m` : `${minutes}m`;
   }
 
+  let pairingInfoCache = null;
+  let pairShareTarget = "mdns";
+  let pairQrObjectUrl = null;
+  let pairQrRequest = 0;
+
+  function revokePairQrUrl() {
+    if (pairQrObjectUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try { URL.revokeObjectURL(pairQrObjectUrl); } catch { /* ignore */ }
+    }
+    pairQrObjectUrl = null;
+  }
+
+  function cleanRootUrl(raw) {
+    if (typeof raw !== "string") return "";
+    return raw.trim().replace(/\/remote\/?$/i, "").replace(/\/+$/, "");
+  }
+
+  function mdnsLabelFor(rawUrl) {
+    try {
+      return new URL(rawUrl).hostname || "velvet.local";
+    } catch {
+      return "velvet.local";
+    }
+  }
+
+  function resolvePairShare(info, target) {
+    const mdnsUrl = cleanRootUrl(info?.mdns_url || "");
+    const lanUrl = cleanRootUrl(info?.lan_url || info?.remote_url || "");
+    const effectiveTarget = target === "lan" || !mdnsUrl ? "lan" : "mdns";
+    const displayUrl = effectiveTarget === "mdns" ? mdnsUrl : lanUrl;
+    const rawCode = typeof info?.pair_code === "string" ? info.pair_code.trim() : "";
+    const appendCode = Boolean(setupStatus?.require_auth && /^\d{6}$/.test(rawCode));
+    const shareUrl = displayUrl && appendCode ? `${displayUrl}#pair=${rawCode}` : displayUrl;
+    return {
+      hasMdns: Boolean(mdnsUrl),
+      mdnsLabel: mdnsUrl ? mdnsLabelFor(mdnsUrl) : "velvet.local",
+      target: effectiveTarget,
+      displayUrl,
+      shareUrl,
+    };
+  }
+
+  async function refreshPairQr(target) {
+    const frame = $("pair-qr-frame");
+    const img = $("pair-qr-img");
+    if (!frame || !img) return;
+    const token = ++pairQrRequest;
+    const qrPath = `/api/v1/pairing/qr.svg?target=${encodeURIComponent(target)}`;
+    try {
+      const response = await fetch(qrPath, {
+        headers: authHeaders({ Accept: "image/svg+xml" }),
+        redirect: "error",
+      });
+      if (token !== pairQrRequest) return;
+      if (!response.ok) {
+        frame.hidden = true;
+        return;
+      }
+      if (typeof response.blob === "function" && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+        const blob = await response.blob();
+        if (token !== pairQrRequest) return;
+        revokePairQrUrl();
+        pairQrObjectUrl = URL.createObjectURL(blob);
+        img.src = pairQrObjectUrl;
+      } else {
+        img.src = qrPath;
+      }
+      frame.hidden = false;
+    } catch {
+      if (token !== pairQrRequest) return;
+      frame.hidden = true;
+    }
+  }
+
+  function renderPairAddPhone(info) {
+    const section = $("pair-add-phone");
+    if (!section) return;
+    const share = resolvePairShare(info, pairShareTarget);
+    if (!share.displayUrl) {
+      section.hidden = true;
+      revokePairQrUrl();
+      return;
+    }
+    pairShareTarget = share.target;
+    section.hidden = false;
+    const switcher = $("pair-target-switch");
+    const mdnsBtn = $("pair-target-mdns");
+    const lanBtn = $("pair-target-lan");
+    if (switcher && mdnsBtn && lanBtn) {
+      switcher.hidden = !share.hasMdns;
+      setText(mdnsBtn, share.mdnsLabel);
+      mdnsBtn.setAttribute("aria-selected", String(share.target === "mdns"));
+      lanBtn.setAttribute("aria-selected", String(share.target === "lan"));
+    }
+    const urlNode = $("pair-share-url");
+    if (urlNode) {
+      urlNode.dataset.raw = share.shareUrl;
+      setText(urlNode, share.displayUrl);
+    }
+    const nativeShare = $("pair-native-share");
+    if (nativeShare) {
+      nativeShare.hidden = typeof navigator?.share !== "function";
+    }
+    refreshPairQr(share.target);
+  }
+
   async function loadPairing() {
     const request = ++pairingRequest;
     const [pairing, health] = await Promise.allSettled([getJson("/api/v1/pairing"), getJson("/health")]);
@@ -5897,6 +6003,7 @@
     const pairCodeNode = $("pair-code");
     if (pairing.status === "fulfilled") {
       const info = pairing.value || {};
+      pairingInfoCache = info;
       const rawCode = typeof info.pair_code === "string" ? info.pair_code.trim() : "";
       const spacedCode = /^\d{6}$/.test(rawCode) ? `${rawCode.slice(0, 3)} ${rawCode.slice(3)}` : (rawCode || "······");
       pairCodeNode.dataset.raw = rawCode;
@@ -5909,22 +6016,27 @@
         pairShare.hidden = false;
         pairShare.open = false;
         pairManual.open = false;
+        renderPairAddPhone(info);
       } else {
         pairStatus.hidden = true;
         pairShare.hidden = true;
         pairShare.open = false;
         pairManual.open = true;
+        renderPairAddPhone(null);
       }
       fact(list, "Name", info.brain_name);
+      if (info.mdns_url) fact(list, "Local name", info.mdns_url);
       fact(list, "LAN", info.lan_url);
       fact(list, "Tailscale", info.tailscale_url);
       fact(list, "Remote", info.remote_url);
     } else {
+      pairingInfoCache = null;
       pairCodeNode.dataset.raw = "";
       pairStatus.hidden = true;
       pairShare.hidden = true;
       pairShare.open = false;
       pairManual.open = true;
+      renderPairAddPhone(null);
     }
     if (health.status === "fulfilled" && health.value && typeof health.value === "object") {
       for (const [key, value] of Object.entries(health.value)) {
@@ -5956,6 +6068,45 @@
     updatePairSubmit();
     openSheet($("pairing-sheet"));
     loadPairing();
+  });
+
+  $("pairing-sheet")?.addEventListener("close", () => {
+    pairQrRequest += 1;
+    revokePairQrUrl();
+  });
+
+  for (const btn of [$("pair-target-mdns"), $("pair-target-lan")].filter(Boolean)) {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.pairTarget === "lan" ? "lan" : "mdns";
+      if (next === pairShareTarget || !pairingInfoCache) return;
+      haptic(6);
+      pairShareTarget = next;
+      renderPairAddPhone(pairingInfoCache);
+    });
+  }
+
+  $("pair-copy-link")?.addEventListener("click", async () => {
+    haptic(6);
+    const node = $("pair-share-url");
+    if (!node) return;
+    toast((await copyText(node)) ? "Remote link copied" : "Selected. Use your phone’s copy action.");
+  });
+
+  $("pair-native-share")?.addEventListener("click", async () => {
+    haptic(6);
+    if (!pairingInfoCache || typeof navigator?.share !== "function") return;
+    const share = resolvePairShare(pairingInfoCache, pairShareTarget);
+    if (!share.shareUrl) return;
+    try {
+      await navigator.share({
+        title: pairingInfoCache.brain_name || "Velvet Remote",
+        url: share.shareUrl,
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      const node = $("pair-share-url");
+      if (node && await copyText(node)) toast("Remote link copied");
+    }
   });
 
   for (const summary of document.querySelectorAll("details > summary")) {
@@ -14732,6 +14883,8 @@
       openSetupSheet,
       setActiveSetupTab,
       loadSetupStatus,
+      loadPairing,
+      resolvePairShare,
       loadPlaybackPrefs,
       applyPlaybackPrefs,
       patchPlaybackPrefs,

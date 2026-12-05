@@ -1,12 +1,33 @@
 #[cfg(target_os = "macos")]
 use std::net::IpAddr;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
-use mdns_sd::{DaemonEvent, IfKind, ServiceDaemon, ServiceInfo};
+use mdns_sd::{DaemonEvent, IfKind, RRType, ServiceDaemon, ServiceInfo};
 
 use crate::config::BrainConfig;
 
 pub const SERVICE_TYPE: &str = "_velvet._tcp.local.";
+/// Friendly mDNS hostname advertised for human-readable LAN remote access
+/// (`http://velvet.local:7420`). RFC 6762 conflict resolution automatically
+/// renames to `velvet-2.local`, `velvet-3.local`, etc. if another host on the
+/// same LAN already claims `velvet.local`.
+pub const FRIENDLY_HOST: &str = "velvet.local";
+
+/// Normalize and validate a Velvet friendly mDNS hostname (`velvet.local` or
+/// RFC 6762 conflict suffix `velvet-<digits>.local`). Rejects unrelated names.
+pub(crate) fn normalize_friendly_host(raw: &str) -> Option<String> {
+    let host = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    let label = host.strip_suffix(".local")?;
+    if label == "velvet" {
+        return Some(host);
+    }
+    let suffix = label.strip_prefix("velvet-")?;
+    if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(host);
+    }
+    None
+}
 
 pub(crate) struct Advertisement {
     daemon: ServiceDaemon,
@@ -35,6 +56,7 @@ pub(crate) fn advertise(
     config: &BrainConfig,
     addr: SocketAddr,
     brain_id: &str,
+    on_host_change: Arc<dyn Fn(&str) + Send + Sync>,
 ) -> Option<Advertisement> {
     if !config
         .enable_mdns
@@ -42,7 +64,7 @@ pub(crate) fn advertise(
     {
         return None;
     }
-    match register(config, addr, brain_id) {
+    match register(config, addr, brain_id, on_host_change) {
         Ok(advertisement) => Some(advertisement),
         Err(err) => {
             tracing::warn!(error = %err, "mDNS advertisement unavailable");
@@ -80,6 +102,7 @@ fn register(
     config: &BrainConfig,
     addr: SocketAddr,
     brain_id: &str,
+    on_host_change: Arc<dyn Fn(&str) + Send + Sync>,
 ) -> mdns_sd::Result<Advertisement> {
     let info = service(config, addr, brain_id)?;
     let daemon = ServiceDaemon::new()?;
@@ -93,6 +116,7 @@ fn register(
     daemon.register(info.clone())?;
     #[cfg(not(target_os = "macos"))]
     daemon.register(info)?;
+    on_host_change(FRIENDLY_HOST);
     #[cfg(target_os = "macos")]
     let monitor_daemon = daemon.clone();
     tokio::spawn(async move {
@@ -100,6 +124,19 @@ fn register(
             match event {
                 DaemonEvent::Error(err) => {
                     tracing::warn!(error = %err, "mDNS advertisement error");
+                }
+                DaemonEvent::NameChange(change)
+                    if matches!(change.rr_type, RRType::A | RRType::AAAA) =>
+                {
+                    if let Some(new_host) = normalize_friendly_host(&change.new_name) {
+                        tracing::info!(
+                            original = %change.original,
+                            new_host = %new_host,
+                            interface = %change.intf_name,
+                            "mDNS host renamed after LAN name conflict"
+                        );
+                        on_host_change(&new_host);
+                    }
                 }
                 #[cfg(target_os = "macos")]
                 DaemonEvent::IpAdd(ip) => {
@@ -117,7 +154,7 @@ fn register(
 }
 
 fn service(config: &BrainConfig, addr: SocketAddr, id: &str) -> mdns_sd::Result<ServiceInfo> {
-    let hostname = format!("velvet-{id}.local.");
+    let hostname = format!("{FRIENDLY_HOST}.");
     let auth = if config.require_auth { "true" } else { "false" };
     let name = config.name.replace(['.', '\\'], " ");
     // Leave space for a DNS-SD conflict suffix, and truncate on a UTF-8 boundary.
@@ -162,7 +199,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dns_sd_uses_the_bound_port_and_expected_txt_records() {
+    fn dns_sd_uses_friendly_host_bound_port_and_expected_txt_records() {
         let config = BrainConfig {
             name: "Velvet Upstairs".into(),
             require_auth: true,
@@ -171,6 +208,7 @@ mod tests {
         let addr = "192.168.0.42:42042".parse().unwrap();
         let info = service(&config, addr, "test").unwrap();
         assert_eq!(info.get_fullname(), "Velvet Upstairs._velvet._tcp.local.");
+        assert_eq!(info.get_hostname(), "velvet.local.");
         assert_eq!(info.get_port(), 42042);
         assert_eq!(info.get_property_val_str("id"), Some("test"));
         assert_eq!(info.get_property_val_str("name"), Some("Velvet Upstairs"));
@@ -180,6 +218,32 @@ mod tests {
         );
         assert_eq!(info.get_property_val_str("auth"), Some("true"));
         assert_eq!(info.get_property_val_str("path"), Some("/"));
-        assert!(advertise(&config, "127.0.0.1:42042".parse().unwrap(), "test").is_none());
+        assert!(
+            advertise(
+                &config,
+                "127.0.0.1:42042".parse().unwrap(),
+                "test",
+                Arc::new(|_| {}),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn normalize_friendly_host_accepts_velvet_and_conflict_suffixes_only() {
+        assert_eq!(normalize_friendly_host("velvet.local."), Some("velvet.local".into()));
+        assert_eq!(normalize_friendly_host("VELVET.LOCAL"), Some("velvet.local".into()));
+        assert_eq!(normalize_friendly_host("velvet-2.local."), Some("velvet-2.local".into()));
+        assert_eq!(normalize_friendly_host("velvet-12.local"), Some("velvet-12.local".into()));
+        for bad in [
+            "",
+            "attacker.local",
+            "velvet-abc.local",
+            "velvet-.local",
+            "velvet.local.evil.com",
+            "velvet",
+        ] {
+            assert_eq!(normalize_friendly_host(bad), None, "{bad} must be rejected");
+        }
     }
 }

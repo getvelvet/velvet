@@ -831,6 +831,8 @@ pub struct PairingInfo {
     pub tailscale_url: Option<String>,
     pub pair_code: String,
     pub remote_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mdns_url: Option<String>,
 }
 
 pub use timeline::{EpisodeSegmentsResponse, SegmentKind, SegmentSource, SkipSegment};

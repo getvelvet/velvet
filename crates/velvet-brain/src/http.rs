@@ -118,9 +118,10 @@ fn compression() -> CompressionLayer<impl Predicate> {
 const WS_PING_INTERVAL: std::time::Duration = std::time::Duration::from_secs(25);
 
 pub fn create_router(state: Arc<BrainState>) -> Router {
-    let extra_origins = Arc::new(tv_api_origins(&state));
+    let cors_state = state.clone();
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(move |origin: &HeaderValue, _| {
+            let extra_origins = tv_api_origins(&cors_state);
             origin
                 .to_str()
                 .is_ok_and(|o| is_trusted_origin(o, &extra_origins))
@@ -140,7 +141,10 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         ]);
     // The phone remote shell is public static content (auth-exempt): served
     // outside CORS, compressed, from an in-memory cache with ETags.
+    // Mounted at `/` as well as `/remote` so `http://velvet.local:7420` and
+    // `http://192.168.x.x:7420` open the remote directly without a `/remote` suffix.
     let remote = Router::new()
+        .route("/", get(remote_index))
         .route("/remote", get(remote_index))
         .route("/remote/", get(remote_index))
         .route("/remote/{*path}", get(remote_static))
@@ -148,6 +152,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/api/v1/pairing", get(pairing))
+        .route("/api/v1/pairing/qr.svg", get(pairing_qr))
         .route("/api/v1/pairing/exchange", post(pairing_exchange))
         .route("/api/v1/identity/challenge", post(identity_challenge))
         .route("/api/v1/ws/ticket", post(ws_ticket))
@@ -350,7 +355,7 @@ fn configured_origins(state: &BrainState) -> Vec<String> {
         .into_iter()
         .flatten()
         .filter_map(origin_of)
-        .chain(mdns_origin(state))
+        .chain(mdns_origins(state))
         .collect()
 }
 
@@ -377,31 +382,43 @@ fn single_origin_header(headers: &HeaderMap) -> Result<Option<String>, ()> {
     Ok(Some(s.to_owned()))
 }
 
-/// The exact browser origin of this brain under its advertised mDNS name
-/// (see `mdns::service`): `http://velvet-<brain_id>.local:<port>`, using the
-/// port the listener actually bound (the one mDNS advertises). Before the
-/// listener is up, the configured port stands in; port 0 is never trusted.
-/// Only that one origin tuple is trusted, not other services on the same name.
-fn mdns_origin(state: &BrainState) -> Option<String> {
-    let port = state
-        .bound_addr
-        .get()
-        .map(SocketAddr::port)
-        .or_else(|| state.config.bind_addr.parse::<SocketAddr>().ok().map(|addr| addr.port()))
-        .filter(|&port| port != 0)?;
-    let host = format!("velvet-{}.local", state.brain_id()).to_ascii_lowercase();
-    Some(if port == 80 { format!("http://{host}") } else { format!("http://{host}:{port}") })
+/// Exact browser origins of this brain under its mDNS names: the active
+/// friendly name (`http://velvet.local:<port>`, or `velvet-2.local` after
+/// RFC 6762 conflict rename) when mDNS advertisement is running, plus the
+/// stable `http://velvet-<brain_id>.local:<port>` fallback. Port 0 is never
+/// trusted, and only these exact origin tuples are trusted.
+fn mdns_origins(state: &BrainState) -> Vec<String> {
+    let Some(port) = state.effective_port() else {
+        return Vec::new();
+    };
+    let mut origins = Vec::with_capacity(2);
+    if let Some(url) = state.mdns_url() {
+        origins.push(url);
+    }
+    let stable_host = format!("velvet-{}.local", state.brain_id()).to_ascii_lowercase();
+    let stable_origin = if port == 80 {
+        format!("http://{stable_host}")
+    } else {
+        format!("http://{stable_host}:{port}")
+    };
+    if !origins.iter().any(|o| o.eq_ignore_ascii_case(&stable_origin)) {
+        origins.push(stable_origin);
+    }
+    origins
 }
 
 /// Routes reachable without a bearer token when `require_auth` is on. The
 /// remote shell and content-addressed artwork carry no private data (image
-/// loaders on the TV cannot attach headers); `/api/v1/pairing` redacts the
-/// code for callers without an admin or bearer token when auth is required.
+/// loaders on the TV cannot attach headers); `/api/v1/pairing` and
+/// `/api/v1/pairing/qr.svg` redact the code for callers without an admin or
+/// bearer token when auth is required.
 fn auth_exempt(path: &str) -> bool {
-    path == "/health"
+    path == "/"
+        || path == "/health"
         || path == "/api/v1"
         || path == "/api/v1/setup/status"
         || path == "/api/v1/pairing"
+        || path == "/api/v1/pairing/qr.svg"
         || path == "/api/v1/pairing/exchange"
         || path == "/api/v1/identity/challenge"
         || path == "/api/v1/ws/ticket"
@@ -556,6 +573,15 @@ async fn require_trusted_host(
             .authority()
             .is_some_and(|authority| !admin::host_allowed(authority.as_str(), &state))
     {
+        let rejected_host = host
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| request.uri().authority().map(|a| a.as_str()))
+            .unwrap_or("<missing>");
+        tracing::warn!(
+            host = %rejected_host,
+            path = %request.uri().path(),
+            "rejected HTTP request with untrusted Host header"
+        );
         return api_error(StatusCode::FORBIDDEN, "untrusted host").into_response();
     }
     next.run(request).await
@@ -597,21 +623,90 @@ async fn system_update(
     ))
 }
 
-async fn pairing(State(state): State<Arc<BrainState>>, request: Request) -> impl IntoResponse {
+async fn pairing_code_visible(
+    state: &BrainState,
+    headers: &HeaderMap,
+    uri: &axum::http::Uri,
+) -> bool {
+    if !state.config.require_auth {
+        return true;
+    }
+    // The host middleware checks both the Host header and URI authority.
+    // Any enrolled bearer (phone remote or TV) may read the phone pairing code.
+    let host = uri
+        .authority()
+        .map(|authority| authority.as_str())
+        .or_else(|| headers.get(header::HOST)?.to_str().ok());
+    !admin::forwarded(headers)
+        && admin::scoped_origin_allowed(state, headers, host)
+        && (admin::admin_token_matches(state, headers)
+            || bearer_role(state, headers).await.is_some())
+}
+
+async fn pairing(
+    State(state): State<Arc<BrainState>>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> impl IntoResponse {
     let mut info = state.pairing_info();
-    if state.config.require_auth {
-        // The host middleware checks both the Host header and URI authority.
-        // Any enrolled bearer (phone remote or TV) may read the phone pairing code.
-        let headers = request.headers();
-        if admin::forwarded(headers)
-            || !admin::scoped_origin_allowed(&state, headers, request_host(&request))
-            || !(admin::admin_token_matches(&state, headers)
-                || bearer_role(&state, headers).await.is_some())
-        {
-            info.pair_code = String::new();
-        }
+    if !pairing_code_visible(&state, &headers, &uri).await {
+        info.pair_code = String::new();
     }
     ([(header::CACHE_CONTROL, "no-store")], Json(info))
+}
+
+#[derive(Deserialize)]
+struct PairingQrQuery {
+    #[serde(default)]
+    target: Option<String>,
+}
+
+async fn pairing_qr(
+    State(state): State<Arc<BrainState>>,
+    Query(query): Query<PairingQrQuery>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
+) -> Response {
+    let info = state.pairing_info();
+    let base_url = match query.target.as_deref() {
+        None | Some("mdns") => info
+            .mdns_url
+            .as_deref()
+            .unwrap_or_else(|| info.lan_url.trim_end_matches('/'))
+            .trim_end_matches('/'),
+        Some("lan") => info.lan_url.trim_end_matches('/'),
+        Some(_) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "target must be 'mdns' or 'lan'",
+            )
+            .into_response();
+        }
+    };
+    let include_code = state.config.require_auth
+        && !info.pair_code.is_empty()
+        && pairing_code_visible(&state, &headers, &uri).await;
+    let payload = if include_code {
+        format!("{base_url}#pair={}", info.pair_code)
+    } else {
+        base_url.to_string()
+    };
+    match crate::cli::qr::render_svg_qr(&payload) {
+        Ok(svg) => (
+            [
+                (header::CONTENT_TYPE, "image/svg+xml; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    "default-src 'none'; style-src 'none'; sandbox",
+                ),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            svg,
+        )
+            .into_response(),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -3076,9 +3171,14 @@ async fn remote_ws(
     ws: WsUpgrade,
 ) -> Response {
     let Ok(request_origin) = single_origin_header(&headers) else {
+        tracing::warn!("rejected WebSocket upgrade with invalid or duplicate Origin header");
         return api_error(StatusCode::FORBIDDEN, "untrusted WebSocket origin").into_response();
     };
     if !ws_origin_allowed(&headers, &tv_api_origins(&state)) {
+        tracing::warn!(
+            origin = %request_origin.as_deref().unwrap_or("<missing>"),
+            "rejected WebSocket upgrade with untrusted Origin header"
+        );
         return api_error(StatusCode::FORBIDDEN, "untrusted WebSocket origin").into_response();
     }
     if state.hub.connection_count() >= crate::remote::MAX_CONNECTIONS {
@@ -3470,7 +3570,17 @@ pub async fn serve_until(
 
     let addr = listener.local_addr()?;
     state.note_bound_addr(addr);
-    let advertisement = crate::mdns::advertise(&state.config, addr, state.brain_id()).map(Arc::new);
+    let mdns_state = state.clone();
+    let advertisement = crate::mdns::advertise(
+        &state.config,
+        addr,
+        state.brain_id(),
+        Arc::new(move |host| mdns_state.note_mdns_host(host)),
+    )
+    .map(Arc::new);
+    if let Some(mdns_url) = state.mdns_url() {
+        tracing::info!(%mdns_url, "mDNS friendly remote URL advertised");
+    }
     // Probed once at boot: diagnostics only.
     if let Some(version) = state.watch.probe().await {
         tracing::info!(%version, "ffmpeg found for Watch Here remux");
@@ -5419,6 +5529,210 @@ mod tests {
                 .get("access-control-allow-origin")
                 .is_none()
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn root_route_friendly_mdns_and_pairing_qr_work_end_to_end() {
+        let (base, state, dir) = test_server_with(|c| {
+            c.bind_addr = "0.0.0.0:7420".into();
+            c.lan_url = Some("http://192.168.1.50:7420".into());
+        })
+        .await;
+        let bound = reqwest::Url::parse(&base).unwrap().port().unwrap();
+        let client = reqwest::Client::new();
+
+        // `/` serves the same remote HTML shell as `/remote`, with no-store & no-referrer.
+        let root = client.get(format!("{base}/")).send().await.unwrap();
+        assert_eq!(root.status(), StatusCode::OK);
+        assert!(
+            root.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|ct| ct.starts_with("text/html"))
+        );
+        assert_eq!(root.headers().get("referrer-policy").unwrap(), "no-referrer");
+        assert_eq!(root.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+        let root_body = root.text().await.unwrap();
+        let remote_body = client.get(format!("{base}/remote")).send().await.unwrap().text().await.unwrap();
+        assert_eq!(root_body, remote_body);
+
+        // Before mDNS activates, `velvet.local` is neither advertised nor trusted.
+        let before: serde_json::Value = client
+            .get(format!("{base}/api/v1/pairing"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(before.get("mdns_url").is_none());
+        let rejected_host = client
+            .get(format!("{base}/health"))
+            .header(header::HOST, format!("velvet.local:{bound}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected_host.status(), StatusCode::FORBIDDEN);
+
+        // Once mDNS claims `velvet.local`, Host + CORS + WS origin + pairing mdns_url all trust it.
+        state.note_mdns_host("velvet.local");
+        let friendly_origin = format!("http://velvet.local:{bound}");
+        let pairing: serde_json::Value = client
+            .get(format!("{base}/api/v1/pairing"))
+            .header(header::HOST, format!("velvet.local:{bound}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pairing["mdns_url"], friendly_origin);
+
+        let preflight = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/api/v1/home"))
+            .header(header::ORIGIN, &friendly_origin)
+            .header("Access-Control-Request-Method", "GET")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            preflight.headers().get("access-control-allow-origin").unwrap(),
+            friendly_origin.as_str()
+        );
+
+        let ws_ok = client
+            .get(format!("{base}/ws/remote"))
+            .header(header::ORIGIN, &friendly_origin)
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ws_ok.status(), StatusCode::SWITCHING_PROTOCOLS);
+
+        // Wrong port on `velvet.local` is still rejected.
+        let ws_bad_port = client
+            .get(format!("{base}/ws/remote"))
+            .header(header::ORIGIN, "http://velvet.local:8080")
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ws_bad_port.status(), StatusCode::FORBIDDEN);
+
+        // Conflict rename to `velvet-2.local` dynamically updates Host/CORS/pairing.
+        state.note_mdns_host("velvet-2.local.");
+        let renamed_origin = format!("http://velvet-2.local:{bound}");
+        let pairing_renamed: serde_json::Value = client
+            .get(format!("{base}/api/v1/pairing"))
+            .header(header::HOST, format!("velvet-2.local:{bound}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(pairing_renamed["mdns_url"], renamed_origin);
+        let old_host = client
+            .get(format!("{base}/health"))
+            .header(header::HOST, format!("velvet.local:{bound}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(old_host.status(), StatusCode::FORBIDDEN);
+
+        // QR endpoint serves crisp SVG for `mdns` and `lan` targets and rejects invalid targets.
+        let qr_mdns = client
+            .get(format!("{base}/api/v1/pairing/qr.svg?target=mdns"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(qr_mdns.status(), StatusCode::OK);
+        assert_eq!(
+            qr_mdns.headers().get(header::CONTENT_TYPE).unwrap(),
+            "image/svg+xml; charset=utf-8"
+        );
+        assert_eq!(qr_mdns.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert!(qr_mdns.headers().get(header::CONTENT_SECURITY_POLICY).is_some());
+        let svg_mdns = qr_mdns.text().await.unwrap();
+        assert_eq!(svg_mdns, crate::cli::qr::render_svg_qr(&renamed_origin).unwrap());
+
+        let svg_lan = client
+            .get(format!("{base}/api/v1/pairing/qr.svg?target=lan"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(svg_lan, crate::cli::qr::render_svg_qr("http://192.168.1.50:7420").unwrap());
+        assert_ne!(svg_mdns, svg_lan);
+
+        let qr_bad = client
+            .get(format!("{base}/api/v1/pairing/qr.svg?target=https://evil.com"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(qr_bad.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn pairing_qr_redacts_pair_code_for_unauthenticated_callers_when_auth_required() {
+        let (base, state, dir) = test_server_with(|c| {
+            c.require_auth = true;
+            c.lan_url = Some("http://192.168.1.50:7420".into());
+        })
+        .await;
+        let client = reqwest::Client::new();
+
+        // Root `/` remains reachable without a bearer token when require_auth is on.
+        assert_eq!(client.get(format!("{base}/")).send().await.unwrap().status(), StatusCode::OK);
+
+        // Unauthenticated caller gets a QR for the bare LAN URL without `#pair=<code>`.
+        let unauth_svg = client
+            .get(format!("{base}/api/v1/pairing/qr.svg?target=lan"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(unauth_svg, crate::cli::qr::render_svg_qr("http://192.168.1.50:7420").unwrap());
+
+        // Enrolled caller gets `#pair=<code>` embedded so scanning pairs in one step.
+        let code = state.pairing_info().pair_code;
+        let token = state
+            .exchange_pairing(
+                "127.0.0.1".parse().unwrap(),
+                &code,
+                "Test Phone",
+                EnrolledRole::Remote,
+            )
+            .await
+            .unwrap();
+        let next_code = state.pairing_info().pair_code;
+        let auth_svg = client
+            .get(format!("{base}/api/v1/pairing/qr.svg?target=lan"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(
+            auth_svg,
+            crate::cli::qr::render_svg_qr(&format!("http://192.168.1.50:7420#pair={next_code}")).unwrap()
+        );
+
         let _ = std::fs::remove_dir_all(dir);
     }
 

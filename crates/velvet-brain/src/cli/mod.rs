@@ -9,7 +9,7 @@ mod import;
 mod init;
 mod library;
 mod plugin;
-mod qr;
+pub(crate) mod qr;
 mod service;
 mod setup_cmd;
 mod tv;

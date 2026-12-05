@@ -138,6 +138,10 @@ pub struct BrainState {
     /// LAN URL resolved at startup and again once the listener is bound
     /// (the UDP routing probe is not free, so it never runs per request).
     lan_url: RwLock<String>,
+    /// Active friendly mDNS hostname claimed on the LAN (e.g. `velvet.local`
+    /// or `velvet-2.local` after RFC 6762 conflict resolution); `None` when
+    /// mDNS advertisement is inactive (loopback or disabled).
+    mdns_host: RwLock<Option<String>>,
     /// Set once the catalog has rails; rails are only ever replaced, never
     /// all removed, so warm stays warm and skips the count query.
     catalog_warm: AtomicBool,
@@ -465,6 +469,7 @@ impl BrainState {
             prefetch: prefetch::PrefetchCoordinator::new(),
             crosswalk_write: tokio::sync::Mutex::new(()),
             lan_url: RwLock::new(lan_url),
+            mdns_host: RwLock::new(None),
             catalog_warm: AtomicBool::new(false),
             feed_pages: Mutex::new(HashMap::new()),
             remote_root: RwLock::new(remote_root),
@@ -1068,6 +1073,40 @@ impl BrainState {
         }
     }
 
+    pub fn note_mdns_host(&self, host: &str) {
+        if let Some(normalized) = crate::mdns::normalize_friendly_host(host) {
+            *self.mdns_host.write().unwrap() = Some(normalized);
+        }
+    }
+
+    pub fn mdns_host(&self) -> Option<String> {
+        self.mdns_host.read().unwrap().clone()
+    }
+
+    pub(crate) fn effective_port(&self) -> Option<u16> {
+        self.bound_addr
+            .get()
+            .map(SocketAddr::port)
+            .or_else(|| {
+                self.config
+                    .bind_addr
+                    .parse::<SocketAddr>()
+                    .ok()
+                    .map(|addr| addr.port())
+            })
+            .filter(|&port| port != 0)
+    }
+
+    pub fn mdns_url(&self) -> Option<String> {
+        let host = self.mdns_host()?;
+        let port = self.effective_port()?;
+        Some(if port == 80 {
+            format!("http://{host}")
+        } else {
+            format!("http://{host}:{port}")
+        })
+    }
+
     pub fn identity_fingerprint(&self) -> String {
         self.identity.fingerprint()
     }
@@ -1080,6 +1119,7 @@ impl BrainState {
             lan_url,
             tailscale_url: self.config.tailscale_url.clone(),
             pair_code: self.pair_code.read().unwrap().clone(),
+            mdns_url: self.mdns_url(),
         }
     }
 

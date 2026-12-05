@@ -5475,3 +5475,88 @@ test("setup sources styles stay on Nap × Oxblood tokens with 44px targets and n
   assert.match(block, /\.source-mono \{[^}]*var\(--font-mono\)/);
   assert.match(block, /\.source-seg-btn:focus-visible \{ outline: 2px solid var\(--focus-ring\)/);
 });
+
+test("root path / parses pair, setup, and throw intents cleanly without a /remote prefix", () => {
+  const { api } = loadRemoteHelpers({ href: "http://velvet.local:7420/" });
+  const pair = api.parseLocationIntent("/", "", "#pair=482913");
+  assert.equal(pair.pairCode, "482913");
+  assert.equal(pair.cleanUrl, "/");
+  assert.equal(pair.shouldReplace, true);
+
+  const setup = api.parseLocationIntent("/", "", "#setup?token=abcdef0123456789");
+  assert.equal(setup.openSetup, true);
+  assert.equal(setup.setupToken, "abcdef0123456789");
+  assert.equal(setup.cleanUrl, "/#setup");
+
+  const thrown = api.parseLocationIntent("/", "?throw=https%3A%2F%2Fwww.imdb.com%2Ftitle%2Ftt0133093%2F", "");
+  assert.equal(thrown.throwInput, "https://www.imdb.com/title/tt0133093/");
+  assert.equal(thrown.cleanUrl, "/");
+});
+
+test("Add another phone card prefers clean mDNS URL, toggles to LAN IP, and never shares Tailscale", async () => {
+  const requested = [];
+  const pairingPayload = {
+    brain_name: "Velvet Brain (Linux Host)",
+    lan_url: "http://192.168.1.50:7420",
+    tailscale_url: "http://100.64.10.20:7420",
+    mdns_url: "http://velvet.local:7420",
+    remote_url: "http://192.168.1.50:7420/remote",
+    pair_code: "482913",
+  };
+  const remote = loadRemoteHelpers({
+    href: "http://100.64.10.20:7420/remote",
+    dom: true,
+    fetchImpl: async (url) => {
+      requested.push(String(url));
+      if (String(url) === "/api/v1/pairing") {
+        return { ok: true, status: 200, json: async () => pairingPayload };
+      }
+      if (String(url) === "/health") {
+        return { ok: true, status: 200, json: async () => ({ status: "ok", uptime_secs: 90 }) };
+      }
+      if (String(url).startsWith("/api/v1/pairing/qr.svg")) {
+        return { ok: true, status: 200, text: async () => "<svg/>" };
+      }
+      return { ok: false, status: 404, json: async () => ({ error: "not found" }) };
+    },
+  });
+
+  const mdnsBtn = remote.elementById("pair-target-mdns");
+  const lanBtn = remote.elementById("pair-target-lan");
+  mdnsBtn.dataset.pairTarget = "mdns";
+  lanBtn.dataset.pairTarget = "lan";
+
+  await remote.api.loadPairing();
+  await new Promise((r) => setTimeout(r, 0));
+
+  const card = remote.elementById("pair-add-phone");
+  const urlNode = remote.elementById("pair-share-url");
+  const qrImg = remote.elementById("pair-qr-img");
+  const switcher = remote.elementById("pair-target-switch");
+
+  assert.equal(card.hidden, false);
+  assert.equal(switcher.hidden, false);
+  assert.equal(mdnsBtn.textContent, "velvet.local");
+  assert.equal(urlNode.textContent, "http://velvet.local:7420");
+  assert.equal(urlNode.dataset.raw, "http://velvet.local:7420");
+  assert.ok(!urlNode.dataset.raw.includes("100.64.10.20"));
+  assert.equal(qrImg.src, "/api/v1/pairing/qr.svg?target=mdns");
+
+  // Switch to LAN IP fallback (clean root URL without /remote).
+  lanBtn.dispatch("click");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(urlNode.textContent, "http://192.168.1.50:7420");
+  assert.equal(urlNode.dataset.raw, "http://192.168.1.50:7420");
+  assert.equal(qrImg.src, "/api/v1/pairing/qr.svg?target=lan");
+  assert.ok(requested.includes("/api/v1/pairing/qr.svg?target=mdns"));
+  assert.ok(requested.includes("/api/v1/pairing/qr.svg?target=lan"));
+
+  // When mDNS is absent, falls back directly to LAN root URL and hides the toggle.
+  const lanOnly = remote.api.resolvePairShare(
+    { lan_url: "http://192.168.1.50:7420", remote_url: "http://192.168.1.50:7420/remote", pair_code: "482913" },
+    "mdns",
+  );
+  assert.equal(lanOnly.hasMdns, false);
+  assert.equal(lanOnly.target, "lan");
+  assert.equal(lanOnly.displayUrl, "http://192.168.1.50:7420");
+});

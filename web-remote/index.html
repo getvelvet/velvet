@@ -660,6 +660,35 @@
         <p class="pair-hint" id="pair-status-detail"></p>
       </section>
 
+      <section class="panel pair-add-phone" id="pair-add-phone" hidden>
+        <div class="pair-add-head">
+          <h3>Add another phone</h3>
+          <div class="pair-target-switch" id="pair-target-switch" role="tablist" aria-label="Remote link format" hidden>
+            <button type="button" role="tab" class="pair-target-btn" id="pair-target-mdns" data-pair-target="mdns" aria-selected="true">velvet.local</button>
+            <button type="button" role="tab" class="pair-target-btn" id="pair-target-lan" data-pair-target="lan" aria-selected="false">LAN IP</button>
+          </div>
+        </div>
+        <div class="pair-qr-row">
+          <div class="pair-qr-frame" id="pair-qr-frame" hidden>
+            <img class="pair-qr-img" id="pair-qr-img" width="152" height="152" alt="QR code to open Velvet Remote" decoding="async">
+          </div>
+          <div class="pair-share-meta">
+            <p class="pair-share-url mono wrap" id="pair-share-url"></p>
+            <div class="pair-share-actions">
+              <button type="button" class="btn-primary pair-share-btn" id="pair-copy-link">
+                <svg class="icon btn-icon" aria-hidden="true"><use href="#i-copy"/></svg>
+                <span>Copy link</span>
+              </button>
+              <button type="button" class="btn-secondary pair-share-btn" id="pair-native-share" hidden>
+                <svg class="icon btn-icon" aria-hidden="true"><use href="#i-external"/></svg>
+                <span>Share</span>
+              </button>
+            </div>
+          </div>
+        </div>
+        <p class="pair-hint pair-share-note" id="pair-share-note">Scan on the same Wi-Fi, tap Allow if asked for Local Network access, then Add to Home Screen for a full-screen remote.</p>
+      </section>
+
       <details class="panel pair-manual" id="pair-manual">
         <summary class="pair-manual-summary">Enter a TV code</summary>
         <p class="pair-hint">Open Settings &#8250; Remote &amp; Brain &#8250; Phone Remote &amp; Pairing on your TV and enter the 6-digit code.</p>

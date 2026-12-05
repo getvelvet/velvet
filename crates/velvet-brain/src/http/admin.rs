@@ -57,6 +57,7 @@ async fn index() -> Json<serde_json::Value> {
         ("GET", "/health", "Liveness and loaded plugins"),
         ("GET", "/api/v1", "API discovery"),
         ("GET", "/api/v1/pairing", "Pairing metadata"),
+        ("GET", "/api/v1/pairing/qr.svg", "Web remote pairing QR code (SVG)"),
         (
             "POST",
             "/api/v1/pairing/exchange",
@@ -282,6 +283,7 @@ async fn index() -> Json<serde_json::Value> {
             "Reload credentials, plugins (?plugins=1), or local libraries (?libraries=1) from disk",
         ),
         ("GET", "/ws/remote", "Remote control WebSocket"),
+        ("GET", "/", "Web remote"),
         ("GET", "/remote", "Web remote"),
         ("GET", "/remote/{path}", "Web remote asset"),
     ];
@@ -488,6 +490,9 @@ pub(super) fn host_allowed(raw: &str, state: &BrainState) -> bool {
         .to_ascii_lowercase();
     if req_host == "localhost"
         || req_host.ends_with(".localhost")
+        || state
+            .mdns_host()
+            .is_some_and(|active| active.eq_ignore_ascii_case(&req_host))
         || req_host
             .strip_prefix("velvet-")
             .and_then(|host| host.strip_suffix(".local"))

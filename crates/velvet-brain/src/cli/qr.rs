@@ -24,6 +24,42 @@ pub(super) fn render_terminal_qr(text: &str, use_ansi: bool) -> Result<String> {
     Ok(render_matrix(&qr, use_ansi))
 }
 
+/// Render `text` as a crisp, self-contained SVG QR code using Velvet's
+/// Warm Ivory (`#F2EFEA`) quiet zone and Mineral Obsidian (`#0A0908`) modules.
+pub(crate) fn render_svg_qr(text: &str) -> Result<String> {
+    let qr = QrCode::encode_text(text, QrCodeEcc::Medium)
+        .context("could not encode URL as a QR code")?;
+    let size = qr.size();
+    let total = size + QUIET_ZONE * 2;
+    let mut path = String::with_capacity((size * size) as usize * 6);
+    for y in 0..size {
+        let mut x = 0;
+        while x < size {
+            if !qr.get_module(x, y) {
+                x += 1;
+                continue;
+            }
+            let start = x;
+            while x < size && qr.get_module(x, y) {
+                x += 1;
+            }
+            let run = x - start;
+            use std::fmt::Write;
+            let _ = write!(
+                path,
+                "M{},{}h{}v1h-{}z",
+                start + QUIET_ZONE,
+                y + QUIET_ZONE,
+                run,
+                run
+            );
+        }
+    }
+    Ok(format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {total} {total}" shape-rendering="crispEdges" role="img" aria-label="QR code"><rect width="100%" height="100%" fill="#F2EFEA"/><path d="{path}" fill="#0A0908"/></svg>"##
+    ))
+}
+
 fn render_matrix(qr: &QrCode, use_ansi: bool) -> String {
     let size = qr.size();
     let total = size + QUIET_ZONE * 2;
@@ -149,5 +185,20 @@ mod tests {
             })
             .collect();
         assert_eq!(ansi_stripped.join("\n"), plain);
+    }
+
+    #[test]
+    fn renders_valid_svg_qr_with_velvet_palette_and_quiet_zone() {
+        let svg = render_svg_qr("http://velvet.local:7420").unwrap();
+        assert!(svg.starts_with(r#"<svg xmlns="http://www.w3.org/2000/svg""#));
+        assert!(svg.contains(r##"fill="#F2EFEA""##));
+        assert!(svg.contains(r##"fill="#0A0908""##));
+        assert!(svg.contains("M4,4h7v1h-7z"), "top-left finder bar starts after 4-module quiet zone");
+        assert!(svg.ends_with("</svg>"));
+        assert_ne!(
+            svg,
+            render_svg_qr("http://192.168.1.50:7420").unwrap(),
+            "different URLs must encode distinct QR paths"
+        );
     }
 }
