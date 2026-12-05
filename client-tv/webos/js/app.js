@@ -57,7 +57,14 @@
     lastWheelMs: 0,
     lastClickMs: 0,
     toastTimer: 0,
-    activeSeriesTmdb: 0
+    activeSeriesTmdb: 0,
+    _drawerKey: "",
+    _browseTabKey: "",
+    _browseStripKey: "",
+    _browseGridKey: "",
+    _hintsKey: "",
+    _prevFocusedIdx: -1,
+    _lampCache: { gridKey: "", idx: -1, w: 0, h: 0, l: 0, t: 0 }
   };
 
   function showToast(msg) {
@@ -327,12 +334,23 @@
 
   function launchStreamCandidate(opts) {
     var brain = state.brain;
+    var cand = opts.candidate || null;
     var req = {
       media_id: opts.mediaId,
       season: opts.season,
       episode: opts.episode,
-      stream_id: opts.candidate ? opts.candidate.id : opts.streamId
+      stream_id: cand ? cand.id : opts.streamId
     };
+    if (cand) {
+      req.candidate = cand;
+      if (cand.info_hash) req.info_hash = cand.info_hash;
+      if (cand.file_idx != null) req.file_idx = cand.file_idx;
+      if (cand.debrid_provider) req.debrid_provider = cand.debrid_provider;
+      if (cand.direct_url) req.direct_url = cand.direct_url;
+    } else if (opts.directUrl) {
+      req.direct_url = opts.directUrl;
+    }
+    if (opts.startSecs > 0) req.start_secs = opts.startSecs;
     return brain.playStream(req)
       .then(function (reply) {
         var url = (reply && (reply.url || reply.stream_url)) || opts.directUrl || (opts.candidate && opts.candidate.direct_url);
@@ -414,17 +432,46 @@
     swapBackdrop(c.backdrop);
 
     var nav = $("drawer-nav");
-    clearEl(nav);
     var items = c.drawer_items || [];
     var FZ = ABI.FocusZone;
-    for (var i = 0; i < items.length; i++) {
-      var d = items[i];
-      var minor = d.id === ABI.Section.search || d.id === ABI.Section.settings;
-      var el = makeEl("div", "drawer-item" + (minor ? " minor" : "") + (d.active ? " active" : ""), d.label);
-      el.dataset.z = String(FZ.drawer);
-      el.dataset.i = String(i);
-      nav.appendChild(el);
+    var drawerKey = items.map(function (d) { return d.id + ":" + d.label; }).join("|");
+    if (drawerKey !== state._drawerKey) {
+      state._drawerKey = drawerKey;
+      clearEl(nav);
+      for (var i = 0; i < items.length; i++) {
+        var d = items[i];
+        var minor = d.id === ABI.Section.search || d.id === ABI.Section.settings;
+        var el = makeEl("div", "drawer-item" + (minor ? " minor" : "") + (d.active ? " active" : ""), d.label);
+        el.dataset.z = String(FZ.drawer);
+        el.dataset.i = String(i);
+        nav.appendChild(el);
+      }
+    } else {
+      var navKids = nav.children;
+      for (var j = 0; j < items.length && j < navKids.length; j++) {
+        navKids[j].classList.toggle("active", !!items[j].active);
+      }
     }
+  }
+
+  function browseItemsSignature(b) {
+    var items = b.items || [];
+    var parts = [
+      b.landscape ? "L" : "P",
+      b.loading ? "1" : "0",
+      b.initial_loaded ? "1" : "0",
+      b.failed ? "1" : "0",
+      String(b.tab),
+      String(items.length)
+    ];
+    for (var i = 0; i < items.length; i++) {
+      var it = items[i];
+      if (!it) { parts.push("-"); continue; }
+      var p = it.progress;
+      var pSig = p ? ((p.season || 0) + ":" + (p.episode || 0) + ":" + Math.round(p.percent || 0) + ":" + Math.round((p.dur || 0) - (p.pos || 0))) : "";
+      parts.push((it.id || it.title || "") + "~" + (it.poster || "") + "~" + (it.landscape || it.backdrop || "") + "~" + (it.poster_has_title ? "1" : "0") + "~" + pSig);
+    }
+    return parts.join("|");
   }
 
   function renderBrowse(b) {
@@ -444,7 +491,7 @@
       if (hero.clearlogo) {
         var lu = state.brain.resolveArtUrl(hero.clearlogo, "clearlogo");
         if (lu) {
-          logoImg.src = lu;
+          if (logoImg.src !== lu) logoImg.src = lu;
           logoWrap.hidden = false;
           titleEl.hidden = true;
         }
@@ -478,38 +525,62 @@
       ovEl.textContent = "";
     }
 
-    // 6-Tab Bar
+    // 6-Tab Bar (retained across focus moves; only rebuilt when tab list changes)
     var tabBar = $("tab-bar");
-    clearEl(tabBar);
     var tabs = b.tabs || [];
-    for (var ti = 0; ti < tabs.length; ti++) {
-      var t = tabs[ti];
-      var tEl = makeEl("div", "tab-item" + (t.id === b.tab ? " active" : ""), t.label);
-      tEl.dataset.z = String(FZ.top_tabs);
-      tEl.dataset.i = String(ti);
-      tabBar.appendChild(tEl);
+    var tabKey = tabs.map(function (t) { return t.id + ":" + t.label; }).join("|");
+    if (tabKey !== state._browseTabKey) {
+      state._browseTabKey = tabKey;
+      clearEl(tabBar);
+      for (var ti = 0; ti < tabs.length; ti++) {
+        var t = tabs[ti];
+        var tEl = makeEl("div", "tab-item" + (t.id === b.tab ? " active" : ""), t.label);
+        tEl.dataset.z = String(FZ.top_tabs);
+        tEl.dataset.i = String(ti);
+        tabBar.appendChild(tEl);
+      }
+    } else {
+      var tabKids = tabBar.children;
+      for (var tj = 0; tj < tabs.length && tj < tabKids.length; tj++) {
+        tabKids[tj].classList.toggle("active", tabs[tj].id === b.tab);
+      }
     }
 
-    // Category Strip
+    // Category Strip (retained across focus moves; only rebuilt when strip labels change)
     var stripEl = $("category-strip");
     var vpEl = $("wall-viewport");
     var strip = b.strip || [];
-    clearEl(stripEl);
-    if (strip.length > 0) {
-      stripEl.hidden = false;
-      vpEl.classList.add("has-strip");
-      for (var si = 0; si < strip.length; si++) {
-        var sw = makeEl("div", "strip-word" + (si === b.strip_idx ? " active" : ""), strip[si].label);
-        sw.dataset.z = String(FZ.category_strip);
-        sw.dataset.i = String(si);
-        stripEl.appendChild(sw);
+    var stripKey = strip.map(function (sw) { return sw.label; }).join("|");
+    if (stripKey !== state._browseStripKey) {
+      state._browseStripKey = stripKey;
+      clearEl(stripEl);
+      if (strip.length > 0) {
+        stripEl.hidden = false;
+        vpEl.classList.add("has-strip");
+        for (var si = 0; si < strip.length; si++) {
+          var sw = makeEl("div", "strip-word" + (si === b.strip_idx ? " active" : ""), strip[si].label);
+          sw.dataset.z = String(FZ.category_strip);
+          sw.dataset.i = String(si);
+          stripEl.appendChild(sw);
+        }
+      } else {
+        stripEl.hidden = true;
+        vpEl.classList.remove("has-strip");
       }
-    } else {
-      stripEl.hidden = true;
-      vpEl.classList.remove("has-strip");
+    } else if (strip.length > 0) {
+      var stripKids = stripEl.children;
+      for (var sj = 0; sj < strip.length && sj < stripKids.length; sj++) {
+        stripKids[sj].classList.toggle("active", sj === b.strip_idx);
+      }
     }
 
-    // Wall Grid
+    // Wall Grid (retained across hero/focus changes so D-pad scrolling never tears down cards)
+    var gridKey = browseItemsSignature(b);
+    if (gridKey === state._browseGridKey) return;
+    state._browseGridKey = gridKey;
+    state._prevFocusedIdx = -1;
+    state._lampCache.idx = -1;
+
     var grid = $("wall-grid");
     var empty = $("wall-empty");
     clearEl(grid);
@@ -968,12 +1039,17 @@
   }
 
   function renderHints() {
-    var bar = $("hints-bar");
-    clearEl(bar);
     var fz = state.core.u32("focus_zone");
     var FZ = ABI.FocusZone;
+    var playing = !!(state.player && state.player.active);
+    var modeKey = playing ? "play" : (fz === FZ.content_grid ? "grid" : (fz === FZ.drawer ? "drawer" : "other"));
+    if (modeKey === state._hintsKey) return;
+    state._hintsKey = modeKey;
+
+    var bar = $("hints-bar");
+    clearEl(bar);
     var hints = [];
-    if (state.player && state.player.active) {
+    if (playing) {
       hints = [["OK", "Pause / OSD"], ["Left / Right", "Seek"], ["Up", "Subtitles & Audio"], ["Back", "Stop"]];
     } else if (fz === FZ.content_grid) {
       hints = [["OK", "Play / Episodes"], ["Hold OK", "Details"], ["Left", "Sections"], ["Back", "Tabs"]];
@@ -1086,20 +1162,35 @@
     var lamp = $("wall-focus-lamp");
     var inGrid = fz === FZ.content_grid && !$("view-browse").hidden;
     var cards = grid.children;
-    for (var i = 0; i < cards.length; i++) {
-      var isF = inGrid && i === fIdx;
-      cards[i].classList.toggle("focused", isF);
-      var slot = i % ABI.MAX_CARD_ANIM;
-      var sc = c.f32At("card_scale", slot);
-      cards[i].style.transform = isF ? ("scale(" + sc.toFixed(4) + ")") : "";
+    var nextFocus = inGrid && fIdx < cards.length ? fIdx : -1;
+    if (state._prevFocusedIdx !== nextFocus) {
+      if (state._prevFocusedIdx >= 0 && state._prevFocusedIdx < cards.length) {
+        cards[state._prevFocusedIdx].classList.remove("focused");
+        cards[state._prevFocusedIdx].style.transform = "";
+      }
+      if (nextFocus >= 0) {
+        cards[nextFocus].classList.add("focused");
+      }
+      state._prevFocusedIdx = nextFocus;
     }
-    if (inGrid && cards[fIdx]) {
-      var fc = cards[fIdx];
+    if (nextFocus >= 0) {
+      var fc = cards[nextFocus];
+      var sc = c.f32At("card_scale", nextFocus % ABI.MAX_CARD_ANIM);
+      fc.style.transform = "scale(" + sc.toFixed(4) + ")";
       var pad = 4;
+      var lc = state._lampCache;
+      if (lc.gridKey !== state._browseGridKey || lc.idx !== nextFocus || lc.w === 0 || lc.h === 0) {
+        lc.gridKey = state._browseGridKey;
+        lc.idx = nextFocus;
+        lc.w = fc.offsetWidth;
+        lc.h = fc.offsetHeight;
+        lc.l = fc.offsetLeft;
+        lc.t = fc.offsetTop;
+        lamp.style.width = (lc.w + pad * 2) + "px";
+        lamp.style.height = (lc.h + pad * 2) + "px";
+      }
       lamp.hidden = false;
-      lamp.style.width = (fc.offsetWidth + pad * 2) + "px";
-      lamp.style.height = (fc.offsetHeight + pad * 2) + "px";
-      lamp.style.transform = "translate3d(" + (fc.offsetLeft - pad) + "px, " + (fc.offsetTop - pad) + "px, 0) scale(" + c.f32At("card_scale", fIdx % ABI.MAX_CARD_ANIM).toFixed(4) + ")";
+      lamp.style.transform = "translate3d(" + (lc.l - pad) + "px, " + (lc.t - pad) + "px, 0) scale(" + sc.toFixed(4) + ")";
     } else {
       lamp.hidden = true;
     }

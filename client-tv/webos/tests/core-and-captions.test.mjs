@@ -13,7 +13,7 @@ const repoRoot = path.resolve(webosDir, "../..");
 const ABI = require(path.join(webosDir, "js/abi_layout.js"));
 const { CoreHost } = require(path.join(webosDir, "js/core-host.js"));
 const { CaptionsEngine, parseWebVtt, mergeCoveredRanges, activeCuesAt } = require(path.join(webosDir, "js/captions.js"));
-const { normalizeBaseUrl, isSafeHttpUrl } = require(path.join(webosDir, "js/brain.js"));
+const { normalizeBaseUrl, isSafeHttpUrl, buildStreamResolvePayload } = require(path.join(webosDir, "js/brain.js"));
 
 for (const wasmName of ["velvet_core.wasm", "velvet_core_simd.wasm"]) {
   test(`Wasm32 core (${wasmName}) instantiates, replays contract home/series/streams, and enforces pointer rules`, async () => {
@@ -196,4 +196,32 @@ test("Brain URL validation rejects non-HTTP schemes and embedded credentials", (
   assert.equal(normalizeBaseUrl("http://user:pass@192.168.1.2:7420"), "");
   assert.equal(isSafeHttpUrl("file:///etc/passwd"), false);
   assert.equal(isSafeHttpUrl("https://cdn.example/video.mkv"), true);
+});
+
+test("buildStreamResolvePayload populates required ids, kind, title, and year for Brain /api/v1/streams/resolve", () => {
+  const fromIndex = buildStreamResolvePayload(
+    { media_id: "movie:438631" },
+    { id: "movie:438631", ids: { tmdb: 438631, imdb: "tt1160419" }, kind: "movie", title: "Dune", year: 2021 },
+    "webos-test-1"
+  );
+  assert.deepEqual(fromIndex, {
+    media_id: "movie:438631",
+    ids: { tmdb: 438631, imdb: "tt1160419" },
+    kind: "movie",
+    title: "Dune",
+    year: 2021,
+    device_id: "webos-test-1",
+  });
+
+  // Fallback when media item wasn't cached yet: infer tmdb id and series kind safely
+  const inferred = buildStreamResolvePayload({ media_id: "series:1399", season: 1, episode: 2 }, null, "webos-test-1");
+  assert.deepEqual(inferred, {
+    media_id: "series:1399",
+    ids: { tmdb: 1399 },
+    kind: "series",
+    title: "",
+    season: 1,
+    episode: 2,
+    device_id: "webos-test-1",
+  });
 });

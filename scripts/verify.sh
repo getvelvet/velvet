@@ -57,9 +57,12 @@ TIER="${1:---tier1}"
 run_contracts_and_web() {
   echo "==> [contracts] Hygiene, shell syntax, web-remote JS, site, and cross-layer contracts"
   for script in plugins/{build,build-component}.sh \
-                scripts/{build-all,deploy-linux,sideload-tv,verify,check-hygiene}.sh; do
+                scripts/{build-all,deploy-linux,sideload-tv,sideload-webos,verify,check-hygiene}.sh; do
     bash -n "$ROOT/$script"
   done
+  if [[ -f "$ROOT/scripts/test_tv_qa_matrix.py" ]]; then
+    python3 "$ROOT/scripts/test_tv_qa_matrix.py"
+  fi
   if [[ -d "$ROOT/provider-pack" ]]; then
     for script in build build-component package; do
       bash -n "$ROOT/provider-pack/$script.sh"
@@ -73,6 +76,11 @@ run_contracts_and_web() {
     node --check "$ROOT/web-remote/app.js"
     if [[ -f "$ROOT/web-remote/app.test.mjs" ]]; then
       node --test "$ROOT/web-remote/app.test.mjs"
+    fi
+    if [[ -f "$ROOT/client-tv/webos/tests/core-and-captions.test.mjs" ]]; then
+      node --check "$ROOT/client-tv/webos/js/app.js"
+      node --check "$ROOT/client-tv/webos/js/brain.js"
+      node --test "$ROOT/client-tv/webos/tests/core-and-captions.test.mjs"
     fi
     if [[ -d "$ROOT/site" ]]; then
       (

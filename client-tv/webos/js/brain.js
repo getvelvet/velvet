@@ -65,7 +65,84 @@
     this.requireAuth = false;
     this.onEvent = null;
     this.onStatus = null;
+    this._mediaIndex = Object.create(null);
   }
+
+  function inferKindFromMediaId(mediaId, season, episode) {
+    var s = String(mediaId || "");
+    if (s.indexOf("movie:") === 0) return "movie";
+    if (s.indexOf("anime:") === 0 || s.indexOf("al:") === 0 || s.indexOf("work:") === 0) return "anime";
+    if (s.indexOf("series:") === 0 || s.indexOf("tv:") === 0 || season != null || episode != null) return "series";
+    return "movie";
+  }
+
+  function inferIdsFromMediaId(mediaId) {
+    var s = String(mediaId || "");
+    var m = /^(?:movie|series|tv|anime):(\d+)$/.exec(s);
+    if (m) return { tmdb: parseInt(m[1], 10) };
+    if (/^tt\d+$/.test(s)) return { imdb: s };
+    return {};
+  }
+
+  function buildStreamResolvePayload(req, mediaMeta, deviceId) {
+    var meta = mediaMeta || {};
+    var mediaId = req.media_id || meta.id || "";
+    var ids = req.ids || meta.ids || inferIdsFromMediaId(mediaId);
+    var kind = req.kind || meta.kind || inferKindFromMediaId(mediaId, req.season, req.episode);
+    var title = req.title || meta.title || "";
+    var payload = {
+      media_id: mediaId,
+      ids: ids,
+      kind: kind,
+      title: title
+    };
+    var year = req.year != null ? req.year : meta.year;
+    if (year != null) payload.year = year;
+    if (req.season != null) payload.season = req.season;
+    if (req.episode != null) payload.episode = req.episode;
+    if (deviceId) payload.device_id = deviceId;
+    if (req.preferred_audio_lang) payload.preferred_audio_lang = req.preferred_audio_lang;
+    if (req.preferred_subtitle_lang) payload.preferred_subtitle_lang = req.preferred_subtitle_lang;
+    if (req.audio_mode) payload.audio_mode = req.audio_mode;
+    return payload;
+  }
+
+  BrainClient.prototype._indexMediaItem = function (item) {
+    if (!item || typeof item !== "object" || !item.id) return;
+    this._mediaIndex[String(item.id)] = {
+      id: String(item.id),
+      ids: item.ids || inferIdsFromMediaId(item.id),
+      kind: item.kind || inferKindFromMediaId(item.id),
+      title: item.title || "",
+      year: item.year != null ? item.year : undefined
+    };
+  };
+
+  BrainClient.prototype._indexMediaFromRaw = function (rawJson) {
+    if (!rawJson) return;
+    try {
+      var data = JSON.parse(rawJson);
+      if (!data || typeof data !== "object") return;
+      if (Array.isArray(data.rails)) {
+        for (var r = 0; r < data.rails.length; r++) {
+          var railItems = data.rails[r] && data.rails[r].items;
+          if (Array.isArray(railItems)) {
+            for (var i = 0; i < railItems.length; i++) this._indexMediaItem(railItems[i]);
+          }
+        }
+      }
+      if (Array.isArray(data.items)) {
+        for (var j = 0; j < data.items.length; j++) this._indexMediaItem(data.items[j]);
+      }
+      if (Array.isArray(data.results)) {
+        for (var k = 0; k < data.results.length; k++) this._indexMediaItem(data.results[k]);
+      }
+      if (data.show && data.show.id) this._indexMediaItem(data.show);
+      if (data.item && data.item.id) this._indexMediaItem(data.item);
+      if (data.media && data.media.id) this._indexMediaItem(data.media);
+      if (data.id && data.ids) this._indexMediaItem(data);
+    } catch (_) {}
+  };
 
   BrainClient.prototype._tokenMap = function () {
     return readJson(KEY_TOKENS, {});
@@ -96,6 +173,7 @@
     if (!this.brainId) return null;
     var cache = readJson(KEY_HOME_CACHE, null);
     if (!cache || cache.brainId !== this.brainId || !cache.raw) return null;
+    this._indexMediaFromRaw(cache.raw);
     return cache.raw;
   };
 
@@ -265,14 +343,19 @@
   BrainClient.prototype.getHomeRaw = function () {
     var self = this;
     return this.requestRaw("/api/v1/home").then(function (txt) {
+      self._indexMediaFromRaw(txt);
       self.saveCachedHome(txt);
       return txt;
     });
   };
 
   BrainClient.prototype.getFeedRaw = function (feedKey, page) {
+    var self = this;
     var q = page > 0 ? ("?page=" + encodeURIComponent(String(page))) : "";
-    return this.requestRaw("/api/v1/feed/" + encodeURIComponent(feedKey) + q);
+    return this.requestRaw("/api/v1/feed/" + encodeURIComponent(feedKey) + q).then(function (txt) {
+      self._indexMediaFromRaw(txt);
+      return txt;
+    });
   };
 
   BrainClient.prototype.getDiscoveryRaw = function () {
@@ -280,8 +363,12 @@
   };
 
   BrainClient.prototype.getSeriesRaw = function (tmdbId, season) {
+    var self = this;
     var q = season ? ("?season=" + encodeURIComponent(String(season))) : "";
-    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId)) + q);
+    return this.requestRaw("/api/v1/series/" + encodeURIComponent(String(tmdbId)) + q).then(function (txt) {
+      self._indexMediaFromRaw(txt);
+      return txt;
+    });
   };
 
   BrainClient.prototype.getSeasonRaw = function (tmdbId, season) {
@@ -289,7 +376,20 @@
   };
 
   BrainClient.prototype.searchRaw = function (query) {
-    return this.requestRaw("/api/v1/search?q=" + encodeURIComponent(query));
+    var self = this;
+    return this.requestRaw("/api/v1/search?q=" + encodeURIComponent(query)).then(function (txt) {
+      self._indexMediaFromRaw(txt);
+      return txt;
+    });
+  };
+
+  BrainClient.prototype.getMedia = function (mediaId) {
+    var self = this;
+    return this.requestJson("/api/v1/media/" + encodeURIComponent(mediaId)).then(function (data) {
+      var item = (data && (data.item || data.media)) || data;
+      self._indexMediaItem(item);
+      return item;
+    });
   };
 
   BrainClient.prototype.getConnectionsRaw = function (mediaId) {
@@ -330,13 +430,22 @@
   };
 
   BrainClient.prototype.resolveStreamsRaw = function (req) {
-    var payload = Object.assign({}, req, {
-      device_id: this.deviceProfile ? this.deviceProfile.device_id : undefined
-    });
-    return this.requestRaw("/api/v1/streams/resolve", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload)
+    var self = this;
+    var deviceId = this.deviceProfile ? this.deviceProfile.device_id : undefined;
+    var mediaId = req && req.media_id ? String(req.media_id) : "";
+    var cached = mediaId ? this._mediaIndex[mediaId] : null;
+    var hasMeta = Boolean(req && req.ids && req.kind && req.title) || Boolean(cached && cached.ids && cached.title);
+    var metaPromise = hasMeta || !mediaId
+      ? Promise.resolve(cached)
+      : this.getMedia(mediaId).catch(function () { return cached; });
+
+    return metaPromise.then(function (meta) {
+      var payload = buildStreamResolvePayload(req || {}, meta, deviceId);
+      return self.requestRaw("/api/v1/streams/resolve", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload)
+      });
     });
   };
 
@@ -515,6 +624,7 @@
 
   var exported = {
     BrainClient: BrainClient,
+    buildStreamResolvePayload: buildStreamResolvePayload,
     normalizeBaseUrl: normalizeBaseUrl,
     isSafeHttpUrl: isSafeHttpUrl
   };

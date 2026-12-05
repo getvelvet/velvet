@@ -189,11 +189,28 @@ ssh "${SSH_OPTS[@]}" "${SSH_USER}@${TV_IP}" bash -s -- "$APP_ID" "$REMOTE_IPK" <
 set -euo pipefail
 APP_ID="$1"
 REMOTE_IPK="$2"
+# Close any running instance BEFORE replacing files / rescanning so `handlesRelaunch: true`
+# does not keep serving stale JS/CSS/Wasm from an old WebAppMgr renderer in memory.
+# Always bind stdin to /dev/null because `luna-send` can consume stdin inside `bash -s`.
 if command -v luna-send >/dev/null 2>&1; then
-  luna-send -n 1 luna://com.webos.appInstallService/dev/install "{\"id\":\"${APP_ID}\",\"ipkUrl\":\"${REMOTE_IPK}\",\"subscribe\":false}" || true
+  luna-send -n 1 luna://com.webos.applicationManager/closeByAppId "{\"id\":\"${APP_ID}\"}" </dev/null >/dev/null 2>&1 || true
 fi
-# Root fallback: unpack directly into /media/developer/apps if appInstallService is gated
+for _ in 1 2 3 4 5 6 7 8; do
+  still_running=0
+  for f in /proc/[0-9]*/cmdline; do
+    cmdline="$({ cat "$f" 2>/dev/null || true; } | tr '\0' ' ')"
+    case "$cmdline" in
+      *WebAppMgr*"app-id=${APP_ID}"*) still_running=1; break ;;
+    esac
+  done
+  if [[ "$still_running" -eq 0 ]]; then
+    break
+  fi
+  sleep 0.5
+done
 if [[ "$(id -u)" -eq 0 ]]; then
+  # Root SSH: unpack atomically into /media/developer/apps and rescan (avoids async
+  # appInstallService lock races with the immediate launch below).
   APP_DEST="/media/developer/apps/usr/palm/applications/${APP_ID}"
   TMP_DIR="$(mktemp -d)"
   (cd "$TMP_DIR" && ar x "$REMOTE_IPK" data.tar.gz && tar -xzf data.tar.gz)
@@ -201,14 +218,27 @@ if [[ "$(id -u)" -eq 0 ]]; then
   mkdir -p "$(dirname "$APP_DEST")"
   cp -a "$TMP_DIR/usr/palm/applications/${APP_ID}" "$APP_DEST"
   rm -rf "$TMP_DIR"
-  luna-send -n 1 luna://com.webos.applicationManager/rescan '{}' >/dev/null 2>&1 || true
+  luna-send -n 1 luna://com.webos.applicationManager/rescan '{}' </dev/null >/dev/null 2>&1 || true
+elif command -v luna-send >/dev/null 2>&1; then
+  luna-send -n 1 luna://com.webos.appInstallService/dev/install "{\"id\":\"${APP_ID}\",\"ipkUrl\":\"${REMOTE_IPK}\",\"subscribe\":false}" </dev/null || true
 fi
 rm -f "$REMOTE_IPK"
 REMOTE_EOF
 
 if [[ "$NO_LAUNCH" -eq 0 ]]; then
   echo "Launching ${APP_ID}..."
-  LAUNCH_OUT="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${TV_IP}" "luna-send -n 1 luna://com.webos.applicationManager/launch '{\"id\":\"${APP_ID}\"}'")"
+  LAUNCH_OUT=""
+  for attempt in 1 2 3 4 5; do
+    LAUNCH_OUT="$(ssh "${SSH_OPTS[@]}" "${SSH_USER}@${TV_IP}" "luna-send -n 1 luna://com.webos.applicationManager/launch '{\"id\":\"${APP_ID}\"}' </dev/null")"
+    if python3 -c 'import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if d.get("returnValue") else 1)' "$LAUNCH_OUT" 2>/dev/null; then
+      break
+    fi
+    if [[ "$LAUNCH_OUT" == *"locked"* && "$attempt" -lt 5 ]]; then
+      sleep 1
+      continue
+    fi
+    break
+  done
   echo "$LAUNCH_OUT"
   python3 -c 'import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if d.get("returnValue") else 1)' "$LAUNCH_OUT"
 fi
