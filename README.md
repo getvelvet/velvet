@@ -92,17 +92,17 @@ You need one always-on machine for the brain (Linux, Raspberry Pi 4/5, Docker-ca
 Paste this into Claude Code, Codex, Nanocode, Gemini CLI, OpenCode, or Cursor on the brain host:
 
 ```text
-Set up Velvet on this machine by following https://github.com/0xBreadguy/velvet/blob/master/skills/velvet-setup/SKILL.md
+Set up Velvet on this machine by following https://github.com/getvelvet/velvet/blob/master/skills/velvet-setup/SKILL.md
 ```
 
-Or install the skill directly: `npx skills add 0xBreadguy/velvet --skill velvet-setup`.
+Or install the skill directly: `npx skills add getvelvet/velvet --skill velvet-setup`.
 
 The [setup skill](skills/velvet-setup/SKILL.md) chooses Docker or a prebuilt binary for your OS, installs the background service, walks you through provider sign-in, sideloads the TV app, and verifies playback. Your API keys never pass through the agent — Real-Debrid and Trakt use device-code sign-in, and everything else goes into a short-lived setup page served by your own brain. See [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md) for the CLI and MCP reference.
 
 ### Docker
 
 ```bash
-git clone https://github.com/0xBreadguy/velvet.git && cd velvet
+git clone https://github.com/getvelvet/velvet.git && cd velvet
 mkdir -p config data                                   # create these yourself so you own them
 docker compose up -d                                   # pulls multi-arch ghcr.io image (or builds locally)
 docker compose exec velvet velvet doctor               # what's configured, what's missing, what's next
@@ -113,7 +113,7 @@ Config lives in `./config`, and the database and artwork cache live in `./data`.
 
 ### Prebuilt binary
 
-Install with checksum verification via the hosted installer scripts or download directly from [Releases](https://github.com/0xBreadguy/velvet/releases/latest) (Linux `x86_64` / `arm64` glibc 2.36+, macOS Apple silicon & Intel, Windows 10/11 `x64`):
+Install with checksum verification via the hosted installer scripts or download directly from [Releases](https://github.com/getvelvet/velvet/releases/latest) (Linux `x86_64` / `arm64` glibc 2.36+, macOS Apple silicon & Intel, Windows 10/11 `x64`):
 
 ```bash
 # Linux & macOS
@@ -145,7 +145,7 @@ velvet-brain auth realdebrid         # device-code sign-in (same for trakt)
 velvet-brain setup-url               # short-lived /remote#setup link for TMDb, Premiumize, TorBox, AllDebrid, MDBList
 ```
 
-- **TVs:** Install [`velvet-tv.apk`](https://github.com/0xBreadguy/velvet/releases/latest/download/velvet-tv.apk) (on Fire TV, the Downloader app can fetch that URL directly), or sideload over ADB with `velvet-brain tv discover` and `velvet-brain tv sideload <tv-ip> --apk ./velvet-tv.apk`.
+- **TVs:** Install [`velvet-tv.apk`](https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk) (on Fire TV, the Downloader app can fetch that URL directly), or sideload over ADB with `velvet-brain tv discover` and `velvet-brain tv sideload <tv-ip> --apk ./velvet-tv.apk`.
 - **Phone remote:** Open `http://<brain-lan-ip>:7420/remote` (works over Tailscale too), or scan the QR code under **Settings → Remote & Brain → Phone Remote & Pairing** on the TV.
 - **Kodi history:** `velvet-brain import redlight /path/to/watched.db --dry-run`, then drop `--dry-run`.
 - **Custom Stremio addons:** `velvet-brain addon add aiostreams` (hidden prompt) or add them via `/remote#setup` ([details](docs/PLUGINS.md#custom-stremio-addons)).

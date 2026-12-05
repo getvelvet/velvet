@@ -3,7 +3,7 @@
 
 import { handleClaPage, handleOAuthCallback, handleOAuthStart, handleSign, handleSignOut, handleWebhook } from "./cla/routes.ts";
 import { featureCounts, type FeatureCounts } from "./db.ts";
-import { repoOf, repoUrl, siteOrigin, type Deps, type Env } from "./env.ts";
+import { maintainerLogin, repoOf, repoUrl, siteOrigin, type Deps, type Env } from "./env.ts";
 import { htmlResponse, jsonResponse, methodNotAllowed } from "./http.ts";
 import { installPs1 } from "./install-ps1.ts";
 import { installScript } from "./install-sh.ts";
@@ -38,7 +38,7 @@ async function home(request: Request, env: Env): Promise<Response> {
     origin: siteOrigin(env, request),
     repoUrl: repoUrl(env),
     repoSlug: `${repo.owner}/${repo.name}`,
-    sponsorsUrl: `https://github.com/sponsors/${repo.owner}`,
+    sponsorsUrl: `https://github.com/sponsors/${maintainerLogin(env)}`,
     downloaderCode: downloaderCode(env),
     counts,
     turnstileSiteKey: env.TURNSTILE_SECRET_KEY && env.TURNSTILE_SITE_KEY ? env.TURNSTILE_SITE_KEY.trim() : null,

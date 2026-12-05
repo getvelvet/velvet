@@ -26,6 +26,7 @@ export interface Env {
   SITE_ORIGIN?: string;
   GITHUB_OWNER?: string;
   GITHUB_REPO?: string;
+  MAINTAINER_LOGIN?: string;
   CLA_VERSION_SHA?: string;
   /** GitHub App ("Velvet CLA") for webhooks, Check Runs, and PR comments only. */
   GITHUB_APP_ID?: string;
@@ -55,7 +56,11 @@ export interface Repo {
 }
 
 export function repoOf(env: Env): Repo {
-  return { owner: env.GITHUB_OWNER?.trim() || "0xBreadguy", name: env.GITHUB_REPO?.trim() || "velvet" };
+  return { owner: env.GITHUB_OWNER?.trim() || "getvelvet", name: env.GITHUB_REPO?.trim() || "velvet" };
+}
+
+export function maintainerLogin(env: Env): string {
+  return env.MAINTAINER_LOGIN?.trim() || "0xBreadguy";
 }
 
 export function siteOrigin(env: Env, request: Request): string {

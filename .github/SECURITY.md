@@ -4,7 +4,7 @@
 
 Please report security vulnerabilities privately through GitHub Security Advisories:
 
-- **Report privately:** <https://github.com/0xBreadguy/velvet/security/advisories/new>
+- **Report privately:** <https://github.com/getvelvet/velvet/security/advisories/new>
 
 **Do not open a public GitHub issue or pull request for security bugs.** Include affected components/versions, clear reproduction steps (or a proof of concept), and the practical impact so we can verify and fix the issue quickly.
 

@@ -17,10 +17,10 @@ use serde::Deserialize;
 use url::{Host, Url};
 use velvet_proto::{UpdateCheckState, UpdateStatus};
 
-pub const GITHUB_OWNER: &str = "0xBreadguy";
+pub const GITHUB_OWNER: &str = "getvelvet";
 pub const GITHUB_REPO: &str = "velvet";
 pub const GITHUB_LATEST_RELEASE_URL: &str =
-    "https://api.github.com/repos/0xBreadguy/velvet/releases/latest";
+    "https://api.github.com/repos/getvelvet/velvet/releases/latest";
 
 const INITIAL_DELAY: Duration = Duration::from_secs(15);
 const CHECK_TTL: Duration = Duration::from_secs(12 * 60 * 60);
@@ -523,11 +523,11 @@ mod tests {
     fn release_url_is_always_pinned_and_validated() {
         assert_eq!(
             build_release_url("v0.2.0").as_deref(),
-            Some("https://github.com/0xBreadguy/velvet/releases/tag/v0.2.0")
+            Some("https://github.com/getvelvet/velvet/releases/tag/v0.2.0")
         );
         assert_eq!(
             build_release_url("0.2.0-rc.1").as_deref(),
-            Some("https://github.com/0xBreadguy/velvet/releases/tag/v0.2.0-rc.1")
+            Some("https://github.com/getvelvet/velvet/releases/tag/v0.2.0-rc.1")
         );
         assert!(build_release_url("v0.2.0/../../evil").is_none());
         assert!(build_release_url("v0.2.0?foo=bar").is_none());
@@ -548,7 +548,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let calls_clone = calls.clone();
         let app = Router::new().route(
-            "/repos/0xBreadguy/velvet/releases/latest",
+            "/repos/getvelvet/velvet/releases/latest",
             get(move |headers: HeaderMap| {
                 let calls = calls_clone.clone();
                 async move {
@@ -595,7 +595,7 @@ mod tests {
         assert_eq!(snap.latest_version.as_deref(), Some("0.2.0"));
         assert_eq!(
             snap.release_url.as_deref(),
-            Some("https://github.com/0xBreadguy/velvet/releases/tag/v0.2.0")
+            Some("https://github.com/getvelvet/velvet/releases/tag/v0.2.0")
         );
         assert!(snap.checked_at.is_some());
 
@@ -614,7 +614,7 @@ mod tests {
     #[tokio::test]
     async fn dev_build_marks_uncomparable_and_never_claims_update() {
         let app = Router::new().route(
-            "/repos/0xBreadguy/velvet/releases/latest",
+            "/repos/getvelvet/velvet/releases/latest",
             get(|| async {
                 serde_json::json!({
                     "tag_name": "v0.2.0",

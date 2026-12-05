@@ -694,7 +694,7 @@ test "Settings › About shows a quiet Brain update plate only when a newer rele
     try std.testing.expect(!hasText(texts, "velvet-brain update"));
     try std.testing.expect(hasText(texts, "v0.2.0")); // Brain version spec row
 
-    try app.setBrainUpdateJson("{\"current_version\":\"0.2.0\",\"latest_version\":\"9.9.0\",\"update_available\":true,\"status\":\"ok\",\"release_url\":\"https://github.com/0xBreadguy/velvet/releases/tag/v9.9.0\",\"enabled\":true,\"install_kind\":\"tarball\"}");
+    try app.setBrainUpdateJson("{\"current_version\":\"0.2.0\",\"latest_version\":\"9.9.0\",\"update_available\":true,\"status\":\"ok\",\"release_url\":\"https://github.com/getvelvet/velvet/releases/tag/v9.9.0\",\"enabled\":true,\"install_kind\":\"tarball\"}");
     for (0..4) |_| app.update(0.05);
     texts = layoutTexts(ui.layout(&app), &buf);
     try std.testing.expect(hasText(texts, "Update available"));

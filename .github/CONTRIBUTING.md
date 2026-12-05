@@ -22,7 +22,7 @@ A small fix for an obvious bug doesn't need an issue first. For anything bigger,
 
 ### Discussion First, Then Code
 
-Start a [GitHub Discussion](https://github.com/0xBreadguy/velvet/discussions) and wait for a maintainer to approve it before you write code for:
+Start a [GitHub Discussion](https://github.com/getvelvet/velvet/discussions) and wait for a maintainer to approve it before you write code for:
 
 - **New features.**
 - **UI/UX overhauls,** restyles, or new surfaces.

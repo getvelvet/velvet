@@ -104,7 +104,7 @@ class TestGenerateManifests(unittest.TestCase):
             self.assertEqual(scoop["license"], "AGPL-3.0-only")
             self.assertEqual(
                 scoop["architecture"]["64bit"]["url"],
-                f"https://github.com/0xBreadguy/velvet/releases/download/v0.2.0/{gen.ASSET_WINDOWS_X64}",
+                f"https://github.com/getvelvet/velvet/releases/download/v0.2.0/{gen.ASSET_WINDOWS_X64}",
             )
             self.assertEqual(scoop["architecture"]["64bit"]["hash"], digests[gen.ASSET_WINDOWS_X64])
             self.assertEqual(scoop["architecture"]["64bit"]["extract_dir"], gen.WINDOWS_EXTRACT_DIR)
@@ -117,20 +117,20 @@ class TestGenerateManifests(unittest.TestCase):
             self.assertNotIn("persist", scoop)
 
             # 3. WinGet multi-file manifests
-            wg_dir = out / "winget/manifests/0/0xBreadguy/Velvet/0.2.0"
-            ver_doc = yaml.safe_load((wg_dir / "0xBreadguy.Velvet.yaml").read_text(encoding="utf-8"))
-            loc_doc = yaml.safe_load((wg_dir / "0xBreadguy.Velvet.locale.en-US.yaml").read_text(encoding="utf-8"))
-            ins_doc = yaml.safe_load((wg_dir / "0xBreadguy.Velvet.installer.yaml").read_text(encoding="utf-8"))
+            wg_dir = out / "winget/manifests/g/getvelvet/Velvet/0.2.0"
+            ver_doc = yaml.safe_load((wg_dir / "getvelvet.Velvet.yaml").read_text(encoding="utf-8"))
+            loc_doc = yaml.safe_load((wg_dir / "getvelvet.Velvet.locale.en-US.yaml").read_text(encoding="utf-8"))
+            ins_doc = yaml.safe_load((wg_dir / "getvelvet.Velvet.installer.yaml").read_text(encoding="utf-8"))
 
-            self.assertEqual(ver_doc["PackageIdentifier"], "0xBreadguy.Velvet")
+            self.assertEqual(ver_doc["PackageIdentifier"], "getvelvet.Velvet")
             self.assertEqual(ver_doc["PackageVersion"], "0.2.0")
             self.assertEqual(ver_doc["ManifestType"], "version")
             self.assertEqual(ver_doc["ManifestVersion"], "1.6.0")
 
             self.assertEqual(loc_doc["PackageLocale"], "en-US")
             self.assertEqual(loc_doc["License"], "AGPL-3.0-only")
-            self.assertEqual(loc_doc["LicenseUrl"], "https://github.com/0xBreadguy/velvet/blob/v0.2.0/LICENSE")
-            self.assertEqual(loc_doc["ReleaseNotesUrl"], "https://github.com/0xBreadguy/velvet/releases/tag/v0.2.0")
+            self.assertEqual(loc_doc["LicenseUrl"], "https://github.com/getvelvet/velvet/blob/v0.2.0/LICENSE")
+            self.assertEqual(loc_doc["ReleaseNotesUrl"], "https://github.com/getvelvet/velvet/releases/tag/v0.2.0")
 
             self.assertEqual(ins_doc["InstallerType"], "zip")
             self.assertEqual(ins_doc["NestedInstallerType"], "portable")
@@ -158,7 +158,7 @@ class TestGenerateManifests(unittest.TestCase):
             self.assertEqual(inst["Architecture"], "x64")
             self.assertEqual(
                 inst["InstallerUrl"],
-                f"https://github.com/0xBreadguy/velvet/releases/download/v0.2.0/{gen.ASSET_WINDOWS_X64}",
+                f"https://github.com/getvelvet/velvet/releases/download/v0.2.0/{gen.ASSET_WINDOWS_X64}",
             )
             self.assertEqual(inst["InstallerSha256"], digests[gen.ASSET_WINDOWS_X64].upper())
 
@@ -178,8 +178,8 @@ class TestGenerateManifests(unittest.TestCase):
             scoop = json.loads((out / "scoop/bucket/velvet.json").read_text(encoding="utf-8"))
             self.assertEqual(scoop["version"], "1.0.0-rc.2")
 
-            wg_dir = out / "winget/manifests/0/0xBreadguy/Velvet/1.0.0-rc.2"
-            ins_doc = yaml.safe_load((wg_dir / "0xBreadguy.Velvet.installer.yaml").read_text(encoding="utf-8"))
+            wg_dir = out / "winget/manifests/g/getvelvet/Velvet/1.0.0-rc.2"
+            ins_doc = yaml.safe_load((wg_dir / "getvelvet.Velvet.installer.yaml").read_text(encoding="utf-8"))
             self.assertEqual(ins_doc["PackageVersion"], "1.0.0-rc.2")
             self.assertNotIn("ReleaseDate", ins_doc)
 

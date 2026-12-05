@@ -25,7 +25,7 @@ import re
 import sys
 from dataclasses import dataclass
 
-DEFAULT_REPO = "0xBreadguy/velvet"
+DEFAULT_REPO = "getvelvet/velvet"
 HOMEPAGE = "https://getvelvet.tv"
 DESCRIPTION = "Headless media streaming brain with Wasm providers and optical-aware ranking"
 LICENSE_SPDX = "AGPL-3.0-only"

@@ -77,8 +77,8 @@ strictly with zero repository access.
 
 ### 3a. GitHub OAuth App: "Velvet CLA Sign-In" (identity only)
 
-Create it under the `0xBreadguy` account: **Settings → Developer settings → OAuth Apps →
-New OAuth App**.
+Create it under the `getvelvet` organization (**Org Settings → Developer settings → OAuth Apps →
+New OAuth App**).
 
 | Field | Value |
 | :--- | :--- |
@@ -96,8 +96,8 @@ browser.
 
 ### 3b. GitHub App: "Velvet CLA" (webhooks, Check Runs, PR comments)
 
-Create it under the `0xBreadguy` account: **Settings → Developer settings → GitHub Apps →
-New GitHub App**.
+Create it under the `getvelvet` organization (**Org Settings → Developer settings → GitHub Apps →
+New GitHub App**).
 
 | Field | Value |
 | :--- | :--- |
@@ -121,7 +121,7 @@ Then:
 2. **Generate a private key.** GitHub downloads a `.pem` file. Keep it for step 4, outside
    the repository. The Worker accepts the file exactly as GitHub issues it (PKCS#1); no
    conversion is needed.
-3. **Install App** on `0xBreadguy/velvet` only. Choose "Only select repositories".
+3. **Install App** on `getvelvet/velvet` only. Choose "Only select repositories".
 
 ### 3c. Turnstile
 
@@ -173,7 +173,7 @@ Then check each surface:
 ```sh
 curl -sI https://getvelvet.tv/ | head -n 1                    # HTTP/2 200
 curl -sI https://getvelvet.tv/apk | grep -i -E '^(HTTP|location|cache-control)'
-#   302, location: https://github.com/0xBreadguy/velvet/releases/latest/download/velvet-tv.apk,
+#   302, location: https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk,
 #   cache-control: no-store
 curl -fsSL https://getvelvet.tv/install.sh | bash -n && echo "installer parses"
 curl -s https://getvelvet.tv/api/probe/counts                 # {"counts":{"tvos":0,...}}

@@ -8,7 +8,7 @@ For Docker Compose or agent-driven setup, see [`docker-compose.yml`](../docker-c
 
 ### Option A: Prebuilt release archive
 
-Download the latest `velvet-brain-<target>.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/0xBreadguy/velvet/releases), verify the checksum, and install the binary + plugins into `~/.local/bin` and `~/.local/share/velvet/plugins`.
+Download the latest `velvet-brain-<target>.tar.gz` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/getvelvet/velvet/releases), verify the checksum, and install the binary + plugins into `~/.local/bin` and `~/.local/share/velvet/plugins`.
 
 ### Option B: Build locally and sync over SSH
 
@@ -106,7 +106,7 @@ See [Watch History Import](HISTORY-IMPORT.md) for `--dry-run`, `--dump-json`, Be
 
 ## 5. Sideload TVs & Pair Your Phone
 
-On the same LAN, Android TV and Fire TV clients discover `velvet-brain` automatically over mDNS (`_velvet._tcp.local.`). Download [`velvet-tv.apk`](https://github.com/0xBreadguy/velvet/releases/latest/download/velvet-tv.apk) (or build locally with `./scripts/build-all.sh`) and sideload + provision the Brain URL over ADB on both debug and release builds:
+On the same LAN, Android TV and Fire TV clients discover `velvet-brain` automatically over mDNS (`_velvet._tcp.local.`). Download [`velvet-tv.apk`](https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk) (or build locally with `./scripts/build-all.sh`) and sideload + provision the Brain URL over ADB on both debug and release builds:
 
 ```bash
 velvet-brain tv sideload <tv-ip>:5555 --apk ./velvet-tv.apk --brain-url "http://<brain-lan-ip>:7420"

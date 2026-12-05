@@ -1,7 +1,7 @@
 //! `velvet-brain update`: verified, atomic self-update across Linux, macOS, and Windows.
 //!
 //! Security & reliability guarantees:
-//! - Queries GitHub Releases (`0xBreadguy/velvet`) or an explicit HTTPS `VELVET_RELEASE_BASE`
+//! - Queries GitHub Releases (`getvelvet/velvet`) or an explicit HTTPS `VELVET_RELEASE_BASE`
 //!   mirror over public-IP-only HTTPS with a strict host redirect allowlist.
 //! - Streams the platform archive to a private `0700` staging directory while computing
 //!   SHA-256 incrementally, and verifies against a strictly parsed single entry in
@@ -1671,7 +1671,7 @@ mod tests {
         let archive_route = format!("/releases/download/v0.2.0/{}", asset.archive_name);
         let app = Router::new()
             .route(
-                "/repos/0xBreadguy/velvet/releases/latest",
+                "/repos/getvelvet/velvet/releases/latest",
                 get(|| async {
                     serde_json::json!({
                         "tag_name": "v0.2.0",
@@ -1822,7 +1822,7 @@ mod tests {
         let archive_route = format!("/releases/download/v0.2.0/{}", asset.archive_name);
         let app = Router::new()
             .route(
-                "/repos/0xBreadguy/velvet/releases/latest",
+                "/repos/getvelvet/velvet/releases/latest",
                 get(|| async {
                     serde_json::json!({
                         "tag_name": "v0.2.0",
@@ -1898,7 +1898,7 @@ mod tests {
         let archive_route = format!("/releases/download/v0.2.0/{}", asset.archive_name);
         let app = Router::new()
             .route(
-                "/repos/0xBreadguy/velvet/releases/latest",
+                "/repos/getvelvet/velvet/releases/latest",
                 get(|| async {
                     serde_json::json!({
                         "tag_name": "v0.2.0",

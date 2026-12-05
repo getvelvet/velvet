@@ -247,14 +247,14 @@ test("brainUpdateNotice surfaces only a Brain-confirmed newer release with a saf
     latest_version: "9.9.0",
     update_available: true,
     status: "ok",
-    release_url: "https://github.com/0xBreadguy/velvet/releases/tag/v9.9.0",
+    release_url: "https://github.com/getvelvet/velvet/releases/tag/v9.9.0",
     checked_at: "2026-12-01T00:00:00Z",
     enabled: true,
     install_kind: "tarball",
   };
   assert.deepEqual(plain(api.brainUpdateNotice(update)), {
     latest: "9.9.0",
-    release: { href: update.release_url, display: "github.com/0xBreadguy/velvet/releases/tag/v9.9.0" },
+    release: { href: update.release_url, display: "github.com/getvelvet/velvet/releases/tag/v9.9.0" },
     command: "velvet-brain update",
   });
 

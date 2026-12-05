@@ -72,7 +72,7 @@ function inline(text: string, repoUrl: string, sourcePath: string): string {
 /** Renders the small Markdown subset the agreement uses: headings, paragraphs, bullet/ordered lists, links, bold, code. */
 export function renderAgreement(
   markdown: string,
-  repoUrl = "https://github.com/0xBreadguy/velvet",
+  repoUrl = "https://github.com/getvelvet/velvet",
   sourcePath = "",
 ): Markup {
   const out: string[] = [];

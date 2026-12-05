@@ -58,7 +58,7 @@ Since June 2023, publicly trusted OV/EV code-signing keys must reside on hardwar
 **Entra ID Federated Credential configuration:**
 
 - **Issuer:** `https://token.actions.githubusercontent.com`
-- **Subject identifier:** `repo:0xBreadguy/velvet:environment:release-signing`
+- **Subject identifier:** `repo:getvelvet/velvet:environment:release-signing`
 - **Audience:** `api://AzureADTokenExchange`
 
 | Name | Type | Description |
@@ -93,7 +93,7 @@ The PFX is imported into `Cert:\CurrentUser\My` via PowerShell `SecureString`, t
 - On every published tag, `release.yml` runs [`packaging/generate-manifests.py`](../packaging/generate-manifests.py) against the final `SHA256SUMS.txt` and uploads the `package-manifests` workflow artifact containing:
   - `homebrew/Formula/velvet.rb` (installs core plugins into persistent `var/velvet/plugins` on `post_install` so user-installed companion plugins survive `brew upgrade` and `brew cleanup`)
   - `scoop/bucket/velvet.json` (refreshes core plugins into persistent `%LOCALAPPDATA%\Velvet\plugins` on `post_install`)
-  - `winget/manifests/0/0xBreadguy/Velvet/<version>/*.yaml` (`ManifestVersion: 1.6.0`, portable zip)
+  - `winget/manifests/g/getvelvet/Velvet/<version>/*.yaml` (`ManifestVersion: 1.6.0`, portable zip)
 - **Homebrew tap auto-bump (`homebrew-tap` job):**
-  Runs only on **stable** published releases (`prerelease == 'false'`) when `secrets.HOMEBREW_TAP_TOKEN` (a fine-grained PAT with `Contents: Read and write` scoped strictly to `0xBreadguy/homebrew-tap`) is configured. It downloads all four explicit Unix tarballs, verifies all four against `SHA256SUMS.txt` without `--ignore-missing`, skips gracefully if a maintenance tag is older than the existing formula (`--verify-no-downgrade` exit code `2`), checks Ruby syntax (`ruby -c`), and pushes `Formula/velvet.rb` without `--force`.
-  > **Private repo note:** Keep `HOMEBREW_TAP_TOKEN` unset while `0xBreadguy/velvet` is private; Homebrew, Scoop, and WinGet users require anonymously downloadable release assets.
+  Runs only on **stable** published releases (`prerelease == 'false'`) when `secrets.HOMEBREW_TAP_TOKEN` (a fine-grained PAT with `Contents: Read and write` scoped strictly to `getvelvet/homebrew-tap`) is configured. It downloads all four explicit Unix tarballs, verifies all four against `SHA256SUMS.txt` without `--ignore-missing`, skips gracefully if a maintenance tag is older than the existing formula (`--verify-no-downgrade` exit code `2`), checks Ruby syntax (`ruby -c`), and pushes `Formula/velvet.rb` without `--force`.
+  > **Private repo note:** Keep `HOMEBREW_TAP_TOKEN` unset while `getvelvet/velvet` is private; Homebrew, Scoop, and WinGet users require anonymously downloadable release assets.

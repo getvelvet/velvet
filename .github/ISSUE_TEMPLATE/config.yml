@@ -1,14 +1,14 @@
 blank_issues_enabled: false
 contact_links:
   - name: Ideas & feature proposals
-    url: https://github.com/0xBreadguy/velvet/discussions/categories/ideas
+    url: https://github.com/getvelvet/velvet/discussions/categories/ideas
     about: Propose new features, UI changes, plugins, or protocol work before writing code.
   - name: Questions & troubleshooting (Q&A)
-    url: https://github.com/0xBreadguy/velvet/discussions/categories/q-a
+    url: https://github.com/getvelvet/velvet/discussions/categories/q-a
     about: Ask setup, networking, or usage questions in GitHub Discussions.
   - name: Setup guide & AI setup skill
-    url: https://github.com/0xBreadguy/velvet/blob/master/skills/velvet-setup/SKILL.md
+    url: https://github.com/getvelvet/velvet/blob/master/skills/velvet-setup/SKILL.md
     about: Step-by-step installation, provider sign-in, and TV sideloading instructions.
   - name: Report a security vulnerability
-    url: https://github.com/0xBreadguy/velvet/security/advisories/new
+    url: https://github.com/getvelvet/velvet/security/advisories/new
     about: Report security issues privately — never open a public issue or PR for security bugs.

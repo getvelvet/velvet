@@ -212,7 +212,7 @@ export class FakeGitHub {
       return found ? json(found) : json({ message: "Not Found" }, 404);
     }
 
-    const repo = /^\/repos\/0xBreadguy\/velvet(\/.*)$/.exec(path);
+    const repo = /^\/repos\/getvelvet\/velvet(\/.*)$/.exec(path);
     if (!repo) throw new Error(`unexpected GitHub request: ${method} ${input}`);
     const rest = repo[1]!;
     let match: RegExpExecArray | null;
@@ -300,8 +300,9 @@ export function createApp(overrides: Partial<Env> = {}): App {
   const env: Env = {
     DB: db,
     SITE_ORIGIN: ORIGIN,
-    GITHUB_OWNER: "0xBreadguy",
+    GITHUB_OWNER: "getvelvet",
     GITHUB_REPO: "velvet",
+    MAINTAINER_LOGIN: "0xBreadguy",
     CLA_VERSION_SHA: "",
     GITHUB_APP_ID: APP_ID,
     GITHUB_OAUTH_CLIENT_ID: "Ov23li.oauthclient",
@@ -341,7 +342,7 @@ export function pullEvent(app: App, number: number, action = "opened", extra: Re
     action,
     number,
     pull_request: { number, state: pull.state, head: { sha: pull.head.sha }, user: pull.user, commits: pull.commits },
-    repository: { full_name: "0xBreadguy/velvet" },
+    repository: { full_name: "getvelvet/velvet" },
     installation: { id: 77 },
     ...extra,
   };

@@ -215,8 +215,8 @@ ARG VELVET_GID=1000
 
 LABEL org.opencontainers.image.title="velvet-brain" \
       org.opencontainers.image.description="Velvet headless streaming brain: catalogs, sandboxed Wasm providers, optical-aware stream ranking, TV + phone remote control plane." \
-      org.opencontainers.image.source="https://github.com/0xBreadguy/velvet" \
-      org.opencontainers.image.documentation="https://github.com/0xBreadguy/velvet/blob/master/docs/AGENT-SETUP.md" \
+      org.opencontainers.image.source="https://github.com/getvelvet/velvet" \
+      org.opencontainers.image.documentation="https://github.com/getvelvet/velvet/blob/master/docs/AGENT-SETUP.md" \
       org.opencontainers.image.licenses="AGPL-3.0-only AND MIT" \
       org.opencontainers.image.version="${VERSION}"
 

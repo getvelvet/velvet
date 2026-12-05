@@ -732,9 +732,9 @@ def check_linux_abi_and_packaging_contract() -> None:
 
         formula = (out_dir / "homebrew/Formula/velvet.rb").read_text(encoding="utf-8")
         scoop = json.loads((out_dir / "scoop/bucket/velvet.json").read_text(encoding="utf-8"))
-        wg_inst = (out_dir / "winget/manifests/0/0xBreadguy/Velvet/0.0.0-contract.1/0xBreadguy.Velvet.installer.yaml").read_text(encoding="utf-8")
+        wg_inst = (out_dir / "winget/manifests/g/getvelvet/Velvet/0.0.0-contract.1/getvelvet.Velvet.installer.yaml").read_text(encoding="utf-8")
 
-        for url in re.findall(r"https://github\.com/0xBreadguy/velvet/releases/download/v0\.0\.0-contract\.1/([^\s\"']+)", formula + "\n" + json.dumps(scoop) + "\n" + wg_inst):
+        for url in re.findall(r"https://github\.com/getvelvet/velvet/releases/download/v0\.0\.0-contract\.1/([^\s\"']+)", formula + "\n" + json.dumps(scoop) + "\n" + wg_inst):
             if url not in published_assets:
                 raise AssertionError(f"packaging/generate-manifests.py emitted unpublished asset URL: {url!r}")
         for unix_asset in (

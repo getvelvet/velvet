@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { createApp, bodyOf } from "./helpers.ts";
 
-const APK = "https://github.com/0xBreadguy/velvet/releases/latest/download/velvet-tv.apk";
+const APK = "https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk";
 
 test("GET / renders the showcase with the headline, install tabs, and real captures", async () => {
   const app = createApp();
@@ -27,16 +27,16 @@ test("GET / renders the showcase with the headline, install tabs, and real captu
     assert.match(html, new RegExp(`id="tab-${id}" aria-controls="install-${id}"`));
     assert.match(html, new RegExp(`id="install-${id}" aria-labelledby="tab-${id}"`));
   }
-  assert.ok(html.includes("npx skills add 0xBreadguy/velvet --skill velvet-setup"));
+  assert.ok(html.includes("npx skills add getvelvet/velvet --skill velvet-setup"));
   assert.ok(html.includes("docker compose up -d"));
   assert.ok(html.includes("curl -fsSL https://getvelvet.tv/install.sh | bash"));
   assert.ok(html.includes("getvelvet.tv/apk"));
   assert.ok(html.includes("adb install -r velvet-tv.apk"));
   for (const shot of ["browse", "detail-trailer", "playback-osd", "web-remote-compact"]) assert.ok(html.includes(`/assets/screens/${shot}.webp`));
   assert.ok(html.includes("https://github.com/sponsors/0xBreadguy"));
-  assert.ok(html.includes("https://github.com/0xBreadguy/velvet/blob/master/LICENSE"));
-  assert.ok(html.includes("https://github.com/0xBreadguy/velvet/blob/master/docs/legal/TRADEMARK.md"));
-  assert.ok(html.includes("https://github.com/0xBreadguy/velvet/blob/master/.github/SECURITY.md"));
+  assert.ok(html.includes("https://github.com/getvelvet/velvet/blob/master/LICENSE"));
+  assert.ok(html.includes("https://github.com/getvelvet/velvet/blob/master/docs/legal/TRADEMARK.md"));
+  assert.ok(html.includes("https://github.com/getvelvet/velvet/blob/master/.github/SECURITY.md"));
   assert.ok(html.includes('href="/cla"'));
   assert.equal(app.github.calls.length, 0, "the home page makes no outbound request");
 });
@@ -112,7 +112,7 @@ test("GET /install.sh serves a shell script with the documented headers", async 
   assert.equal(response.headers.get("Cache-Control"), "public, max-age=300");
   const script = await response.text();
   assert.ok(script.startsWith("#!/usr/bin/env bash\n"));
-  assert.ok(script.includes("https://github.com/0xBreadguy/velvet/releases/latest/download"));
+  assert.ok(script.includes("https://github.com/getvelvet/velvet/releases/latest/download"));
   for (const target of ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-darwin", "x86_64-apple-darwin"]) assert.ok(script.includes(target));
   assert.ok(script.includes("sha256sum -c -") && script.includes("shasum -a 256 -c -"));
   for (const step of ["velvet-brain init", "velvet-brain service install", "velvet-brain setup-url"]) assert.ok(script.includes(step));
@@ -236,7 +236,7 @@ test("GET /install.ps1 serves a PowerShell script with the documented headers an
   const script = await response.text();
   assert.ok(script.startsWith("# Velvet brain installer for Windows.\n"));
   assert.match(script, /^[\x0A\x20-\x7E]*$/, "ASCII only so Windows PowerShell 5.1 cannot mis-decode it");
-  assert.ok(script.includes("https://github.com/0xBreadguy/velvet/releases/latest/download"));
+  assert.ok(script.includes("https://github.com/getvelvet/velvet/releases/latest/download"));
   assert.ok(script.includes("x86_64-pc-windows-msvc"));
   assert.ok(script.includes("Invoke-WebRequest -Uri $source -OutFile $dest -UseBasicParsing"));
   assert.ok(script.includes("Tls12"));
@@ -450,11 +450,11 @@ test("the home page still renders when the database is unavailable", async () =>
 
 test("commands wrap at slashes, never inside a flag, and copy as written", async () => {
   const html = await (await createApp().request("/")).text();
-  assert.ok(html.includes('data-copy-text="npx skills add 0xBreadguy/velvet --skill velvet-setup"'), "the copied text is the plain command");
+  assert.ok(html.includes('data-copy-text="npx skills add getvelvet/velvet --skill velvet-setup"'), "the copied text is the plain command");
   assert.ok(html.includes('<span class="nowrap">--skill</span>'), "a flag cannot be split across lines");
-  assert.ok(html.includes('https://<wbr>github.com/<wbr>0xBreadguy/<wbr>velvet.git'), "a URL may wrap after a slash");
+  assert.ok(html.includes('https://<wbr>github.com/<wbr>getvelvet/<wbr>velvet.git'), "a URL may wrap after a slash");
   assert.ok(!html.includes("/<wbr>/"), "never between the slashes of a scheme");
   // Stripping the wrap hints gives back exactly the command text.
   const block = /<pre id="cmd-agent"[^>]*><code>([\s\S]*?)<\/code><\/pre>/.exec(html)?.[1] ?? "";
-  assert.equal(block.replace(/<[^>]+>/g, ""), "npx skills add 0xBreadguy/velvet --skill velvet-setup");
+  assert.equal(block.replace(/<[^>]+>/g, ""), "npx skills add getvelvet/velvet --skill velvet-setup");
 });

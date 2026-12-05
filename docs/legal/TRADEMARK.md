@@ -11,7 +11,7 @@ BREAD reserves the following, whether or not any of them is registered:
 - **The Velvet name** as the name of a media, streaming, or living-room software product or service.
 - **The Parted Curtain marks:** the Parted Curtain `V` symbol, the lowercase `velvet` wordmark, the app icons, the TV launcher banner, the title card and poster, and the visual trade dress they define. The masters live in [`assets/brand/`](../../assets/brand/BRAND.md). Copies and renders of them live in `assets/icon.svg`, `web-remote/icons/`, and the Android `ic_velvet_*` and `velvet_banner` drawables.
 - **The official website and domain:** [getvelvet.tv](https://getvelvet.tv).
-- **The official repository and releases:** [github.com/0xBreadguy/velvet](https://github.com/0xBreadguy/velvet), plus the release assets and container images published from it.
+- **The official repository and releases:** [github.com/getvelvet/velvet](https://github.com/getvelvet/velvet), plus the release assets and container images published from it.
 - **Official app store listings:** any Velvet listing on the Apple App Store, Google Play, the Amazon Appstore, or another store that BREAD publishes and links from getvelvet.tv.
 
 ## What you can do without asking
@@ -38,6 +38,6 @@ BREAD may act on misuse, including through platform takedown requests and domain
 
 ## Questions and permission
 
-If you want to do something this page doesn't cover, or you've spotted an impersonation, reach BREAD through the official repository at [github.com/0xBreadguy/velvet](https://github.com/0xBreadguy/velvet) or through [getvelvet.tv](https://getvelvet.tv). Permission isn't granted until you have it in writing.
+If you want to do something this page doesn't cover, or you've spotted an impersonation, reach BREAD through the official repository at [github.com/getvelvet/velvet](https://github.com/getvelvet/velvet) or through [getvelvet.tv](https://getvelvet.tv). Permission isn't granted until you have it in writing.
 
 Contributors: see [CONTRIBUTING.md](../../.github/CONTRIBUTING.md) and [CLA.md](CLA.md). Brand usage rules for official surfaces live in [`assets/brand/BRAND.md`](../../assets/brand/BRAND.md).

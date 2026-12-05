@@ -16,7 +16,7 @@ name: velvet
 
 services:
   velvet:
-    image: ${VELVET_IMAGE:-ghcr.io/0xbreadguy/velvet-brain:latest}
+    image: ${VELVET_IMAGE:-ghcr.io/getvelvet/velvet-brain:latest}
     build:
       context: .
       dockerfile: Dockerfile

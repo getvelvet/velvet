@@ -19,7 +19,7 @@ import {
 } from "../db.ts";
 import { randomToken, sha256Hex } from "../crypto.ts";
 import type { Deps, Env } from "../env.ts";
-import { repoOf } from "../env.ts";
+import { maintainerLogin, repoOf } from "../env.ts";
 import { createInstallationToken, GitHubApi, GitHubError, type PullCommit, type PullInfo } from "../github.ts";
 import { CLA_TEXT_SHA256 } from "./text.ts";
 import { evaluate, type Evaluation } from "./evaluate.ts";
@@ -217,7 +217,7 @@ async function evaluateSha(
 
   const evalOne = async (target: PullInfo, targetCommits: PullCommit[]): Promise<Evaluation> =>
     evaluate({
-      ownerLogin: repo.owner,
+      ownerLogin: maintainerLogin(env),
       opener: target.user,
       commits: targetCommits,
       expectedCommitCount: target.commitCount,

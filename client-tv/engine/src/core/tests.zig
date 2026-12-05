@@ -6924,7 +6924,7 @@ test "brain update: parses system/update verbatim and stays quiet unless a newer
     // Newer release reported by the Brain (exact `velvet_proto::UpdateStatus` shape).
     const avail = try json_parse.parseBrainUpdate(a,
         \\{"current_version":"0.2.0","latest_version":"9.9.0","update_available":true,"status":"ok",
-        \\"release_url":"https://github.com/0xBreadguy/velvet/releases/tag/v9.9.0",
+        \\"release_url":"https://github.com/getvelvet/velvet/releases/tag/v9.9.0",
         \\"checked_at":"2026-12-01T00:00:00Z","enabled":true,"install_kind":"tarball"}
     );
     try std.testing.expectEqualStrings("0.2.0", avail.current());

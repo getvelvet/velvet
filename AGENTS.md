@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Contributor guide for coding agents working in `0xBreadguy/velvet`.
+Contributor guide for coding agents working in `getvelvet/velvet`.
 
 > Looking to install, configure, or troubleshoot a user's Velvet setup instead of developing the repo? Use [skills/velvet-setup/SKILL.md](skills/velvet-setup/SKILL.md) and [docs/AGENT-SETUP.md](docs/AGENT-SETUP.md).
 

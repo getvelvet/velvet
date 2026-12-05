@@ -1,6 +1,6 @@
 # Velvet Individual Contributor License Agreement
 
-This agreement covers anything you intentionally submit for inclusion in Velvet (`github.com/0xBreadguy/velvet`): code, docs, tests, assets, and other material. That's your "contribution." "BREAD" means BREAD (`0xBreadguy`), Velvet's maintainer, and anyone BREAD later hands the project to.
+This agreement covers anything you intentionally submit for inclusion in Velvet (`github.com/getvelvet/velvet`): code, docs, tests, assets, and other material. That's your "contribution." "BREAD" means BREAD (`0xBreadguy`), Velvet's maintainer, and anyone BREAD later hands the project to.
 
 ## What you agree to
 

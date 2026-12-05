@@ -13,9 +13,9 @@ machine on their network, plus a TV app that finds the brain automatically. You'
 3. At least one TV shows up in the device list.
 4. A test resolve returns ranked, playable candidates.
 
-Reference for every command, JSON shape, MCP tool, and error format: [`docs/AGENT-SETUP.md`](https://github.com/0xBreadguy/velvet/blob/master/docs/AGENT-SETUP.md)
+Reference for every command, JSON shape, MCP tool, and error format: [`docs/AGENT-SETUP.md`](https://github.com/getvelvet/velvet/blob/master/docs/AGENT-SETUP.md)
 (also at `docs/AGENT-SETUP.md` in a checkout).
-Repo: https://github.com/0xBreadguy/velvet
+Repo: https://github.com/getvelvet/velvet
 
 ---
 
@@ -71,7 +71,7 @@ Also:
   you add `--brain http://<host>:7420`.
 - If the user's agent host supports MCP, registering `velvet-brain mcp` gives you typed tools for
   steps 3–6 (`velvet_doctor`, `velvet_start_device_auth`, `velvet_test_resolve`, …). See
-  [docs/AGENT-SETUP.md § MCP server](https://github.com/0xBreadguy/velvet/blob/master/docs/AGENT-SETUP.md#mcp-server). The CLI path below works everywhere.
+  [docs/AGENT-SETUP.md § MCP server](https://github.com/getvelvet/velvet/blob/master/docs/AGENT-SETUP.md#mcp-server). The CLI path below works everywhere.
 
 ---
 
@@ -128,7 +128,7 @@ Or run the equivalent steps directly:
     "Darwin x86_64")           target=x86_64-apple-darwin ;;
     *) echo "no prebuilt binary for $os $arch"; exit 1 ;;
   esac
-  base=https://github.com/0xBreadguy/velvet/releases/latest/download
+  base=https://github.com/getvelvet/velvet/releases/latest/download
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' EXIT
   cd "$tmp"
@@ -153,7 +153,7 @@ For browser/phone **Watch Here** remuxing, install `ffmpeg` (`brew install ffmpe
 ### 1b. Docker Compose (Linux)
 
 ```bash
-git clone --depth 1 https://github.com/0xBreadguy/velvet.git ~/velvet   # or just download docker-compose.yml
+git clone --depth 1 https://github.com/getvelvet/velvet.git ~/velvet   # or just download docker-compose.yml
 cd ~/velvet
 mkdir -p config data                      # create them yourself so they're owned by you, not root
 VELVET_UID=$(id -u) VELVET_GID=$(id -g) docker compose up -d
@@ -337,7 +337,7 @@ services needed. Your job is just getting the APK onto the TV.
 - Google TV / Android TV: Settings → System → About → select *Android TV OS build* 7× → Developer options → **USB debugging** (and *Network debugging* if shown) on.
 
 ```bash
-curl -fsSLO https://github.com/0xBreadguy/velvet/releases/latest/download/velvet-tv.apk
+curl -fsSLO https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk
 velvet-brain tv discover --json                                   # finds TVs on the LAN
 velvet-brain tv sideload 192.168.1.40 --apk ./velvet-tv.apk \
   --brain-url http://<brain-lan-ip>:7420 --json                   # user taps "Allow" on the TV the first time
@@ -354,7 +354,7 @@ binary from Step 1a just for this, or use `adb connect <tv-ip>:5555 && adb insta
 *Install unknown apps* for it, and enter:
 
 ```
-https://github.com/0xBreadguy/velvet/releases/latest/download/velvet-tv.apk
+https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk
 ```
 
 Google TV works the same way with Downloader or *Send Files to TV*.

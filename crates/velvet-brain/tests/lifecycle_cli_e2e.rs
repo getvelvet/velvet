@@ -108,7 +108,7 @@ async fn system_update_endpoint_and_diagnostics_cache_and_auth() {
     let gh_calls = Arc::new(AtomicUsize::new(0));
     let gh_calls_clone = gh_calls.clone();
     let mock_gh = Router::new().route(
-        "/repos/0xBreadguy/velvet/releases/latest",
+        "/repos/getvelvet/velvet/releases/latest",
         get(move || {
             let calls = gh_calls_clone.clone();
             async move {
@@ -268,7 +268,7 @@ async fn system_update_endpoint_and_diagnostics_cache_and_auth() {
     assert_eq!(after_tv.latest_version.as_deref(), Some("9.9.0"));
     assert_eq!(
         after_tv.release_url.as_deref(),
-        Some("https://github.com/0xBreadguy/velvet/releases/tag/v9.9.0")
+        Some("https://github.com/getvelvet/velvet/releases/tag/v9.9.0")
     );
 
     // Diagnostics (including ?probe=1) embeds the cached update and NEVER calls GitHub

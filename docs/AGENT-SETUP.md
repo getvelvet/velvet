@@ -50,7 +50,7 @@ Each Unix tarball contains `velvet-brain`, a `velvet` symlink, `plugins/*.compon
 `THIRD_PARTY_NOTICES.md`, `GOOSE-LICENSE`, `VERSION`, and its own `SHA256SUMS.txt`. The Windows zip
 contains `velvet-brain.exe`, `velvet-brainw.exe`, and the same plugins and notices (with no symlink).
 
-Container image: `ghcr.io/0xbreadguy/velvet-brain:<version>` / `:latest`, `linux/amd64` + `linux/arm64`.
+Container image: `ghcr.io/getvelvet/velvet-brain:<version>` / `:latest`, `linux/amd64` + `linux/arm64`.
 Build arguments, volumes, and environment are documented at the top of the [`Dockerfile`](../Dockerfile).
 
 ---
@@ -333,7 +333,7 @@ On Linux, `loginctl enable-linger "$USER"` keeps it running without an active lo
 velvet-brain update [--check] [--version TAG] [--allow-downgrade] [--no-restart] [--config PATH] [--json]
 ```
 
-Checks GitHub Releases (`0xBreadguy/velvet`) and safely self-updates a user-installed binary across
+Checks GitHub Releases (`getvelvet/velvet`) and safely self-updates a user-installed binary across
 Linux, macOS, and Windows:
 
 - `--check` performs a dry-run check (verifying the release checksum manifest when `--version TAG` is

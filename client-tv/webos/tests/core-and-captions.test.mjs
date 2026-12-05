@@ -109,7 +109,7 @@ test("Wasm32 core mirrors GET /api/v1/system/update into Settings › About, qui
 
   const available = {
     current_version: "0.2.0", latest_version: "9.9.0", update_available: true, status: "ok",
-    release_url: "https://github.com/0xBreadguy/velvet/releases/tag/v9.9.0", enabled: true, install_kind: "tarball",
+    release_url: "https://github.com/getvelvet/velvet/releases/tag/v9.9.0", enabled: true, install_kind: "tarball",
   };
   assert.equal(host.feed(ABI.FeedKind.brain_update, JSON.stringify(available), 0), 0);
   host.tick(0.016);

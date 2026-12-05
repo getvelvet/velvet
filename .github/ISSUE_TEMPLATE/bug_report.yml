@@ -6,7 +6,7 @@ body:
     attributes:
       value: >
         **Never paste secrets** (`secrets.toml`, `admin.token`, API keys, or custom Stremio addon URLs).
-        For feature ideas or setup questions, use [GitHub Discussions](https://github.com/0xBreadguy/velvet/discussions) instead.
+        For feature ideas or setup questions, use [GitHub Discussions](https://github.com/getvelvet/velvet/discussions) instead.
 
   - type: dropdown
     id: component

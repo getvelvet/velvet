@@ -34,7 +34,7 @@
 #     Vars (optional): WINDOWS_SIGNER_SUBJECT (pin; refuses unsigned fallback),
 #                      WINDOWS_TIMESTAMP_URL (RFC 3161 TSA override)
 #   Homebrew tap auto-bump (stable published tags only):
-#     Secret: HOMEBREW_TAP_TOKEN (fine-grained PAT for 0xBreadguy/homebrew-tap)
+#     Secret: HOMEBREW_TAP_TOKEN (fine-grained PAT for getvelvet/homebrew-tap)
 #
 # Android signing (repository secrets + optional cert pin variable):
 #   ANDROID_KEYSTORE_BASE64    base64 of a PKCS12 (.p12) or JKS (.jks) keystore
@@ -858,7 +858,7 @@ jobs:
   # Isolated Windows Authenticode signing, smoke test, and packaging job.
   # Never compiles third-party build scripts; runs in `environment: release-signing` so
   # Azure Entra ID OIDC has a single stable subject:
-  #   repo:0xBreadguy/velvet:environment:release-signing
+  #   repo:getvelvet/velvet:environment:release-signing
   sign-windows:
     name: Sign & package (x86_64-pc-windows-msvc)
     needs: [meta, plugins, brain]
@@ -1979,7 +1979,7 @@ jobs:
         if: steps.gate.outputs.enabled == 'true'
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          repository: 0xBreadguy/homebrew-tap
+          repository: getvelvet/homebrew-tap
           token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           path: tap
 
