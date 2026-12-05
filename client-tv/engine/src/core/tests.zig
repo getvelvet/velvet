@@ -1,4 +1,5 @@
 const std = @import("std");
+const dye = @import("dye.zig");
 const types = @import("types.zig");
 const motion = @import("motion.zig");
 const clock = @import("clock.zig");
@@ -1450,14 +1451,47 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     app.onDpad(.select);
     try expectCmd(&app, "{\"cmd\":\"refresh_home\"}");
 
-    // System category: read-only THIS TV rows safely at top; MAINTENANCE (Clear cache + 2-step Reset) below.
+    // System category: APPEARANCE (Default felt + Adaptive color), LIBRARY (Wrestling), THIS TV, MAINTENANCE.
     app.onDpad(.back);
     app.onDpad(.down); // System
     try std.testing.expectEqual(types.SettingsTab.system, app.settings_tab);
     app.onDpad(.right);
-    try std.testing.expectEqual(types.SettingsRowId.device_codecs, app.focusedSettingsRow());
+    try std.testing.expectEqual(types.SettingsRowId.default_felt, app.focusedSettingsRow());
+    try std.testing.expectEqual(dye.DyeId.oxblood, app.default_felt_dye);
+    app.onDpad(.select); // oxblood -> bottle
+    try std.testing.expectEqual(dye.DyeId.bottle, app.default_felt_dye);
+    try std.testing.expectEqual(dye.DyeId.bottle, app.activeUiDyeId());
+    try expectCmd(&app, "\"default_felt\":\"bottle\"");
+    // Column 3 Swatch Book option ladder: Right -> Down -> Left
+    app.onDpad(.right);
+    try std.testing.expectEqual(types.FocusZone.settings_options, app.focus_zone);
+    app.onDpad(.down); // bottle -> ochre
+    try std.testing.expectEqual(dye.DyeId.ochre, app.default_felt_dye);
+    try expectCmd(&app, "\"default_felt\":\"ochre\"");
+    app.onDpad(.left);
+    try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
+
+    // Adaptive color toggle: On -> Off locks dye resolution to default_felt_dye.
     app.onDpad(.down);
-    try std.testing.expectEqual(types.SettingsRowId.about_velvet, app.focusedSettingsRow());
+    try std.testing.expectEqual(types.SettingsRowId.adaptive_color, app.focusedSettingsRow());
+    try std.testing.expect(app.adaptive_color);
+    app.onDpad(.select);
+    try std.testing.expect(!app.adaptive_color);
+    try expectCmd(&app, "\"adaptive_color\":false");
+    // Chromatic emerald poster resolves to default_felt_dye (ochre) when adaptive color is off.
+    try std.testing.expectEqual(dye.DyeId.ochre, app.resolveDyeForRgb(.{ 40, 152, 92 }));
+    // Turning adaptive color back on restores film-adaptive quantization.
+    app.onDpad(.select);
+    try std.testing.expect(app.adaptive_color);
+    try expectCmd(&app, "\"adaptive_color\":true");
+    try std.testing.expectEqual(dye.DyeId.bottle, app.resolveDyeForRgb(.{ 40, 152, 92 }));
+    // Neutral posters still fall back to default_felt_dye (ochre).
+    try std.testing.expectEqual(dye.DyeId.ochre, app.resolveDyeForRgb(.{ 120, 120, 120 }));
+    // Turn off again before reset to verify resetAllSettings restores both.
+    app.onDpad(.select);
+    try std.testing.expect(!app.adaptive_color);
+    drainCmds(&app);
+
     // LIBRARY: the household Wrestling opt-in toggles and asks the shell to store it.
     app.onDpad(.down);
     try std.testing.expectEqual(types.SettingsRowId.wrestling_section, app.focusedSettingsRow());
@@ -1467,6 +1501,13 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     app.onDpad(.select);
     try std.testing.expect(!app.wrestling_enabled);
     try expectCmd(&app, "{\"cmd\":\"set_wrestling_enabled\",\"enabled\":false}");
+
+    // THIS TV read-only rows.
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.device_codecs, app.focusedSettingsRow());
+    app.onDpad(.down);
+    try std.testing.expectEqual(types.SettingsRowId.about_velvet, app.focusedSettingsRow());
+
     app.onDpad(.down); // clear_cache
     try std.testing.expectEqual(types.SettingsRowId.clear_cache, app.focusedSettingsRow());
     app.onDpad(.select);
@@ -1486,6 +1527,8 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     try std.testing.expect(!app.volume_leveling_enabled);
     try std.testing.expect(!app.match_frame_rate);
     try std.testing.expect(!app.reduced_motion);
+    try std.testing.expectEqual(dye.DyeId.oxblood, app.default_felt_dye);
+    try std.testing.expect(app.adaptive_color);
     try std.testing.expect(!app.instant_trailer_enabled);
     try std.testing.expect(app.auto_play_next_enabled);
     try std.testing.expectEqual(types.SeekStep.s15, app.seek_step);
@@ -1728,9 +1771,15 @@ test "navigation sound defaults to velvet_felt, fires only on real focus moves, 
     try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
     try std.testing.expectEqual(@as(?[]u8, null), app.popCommand());
 
+    // Legacy wire aliases map cleanly to their v3 rebranded cues.
+    app.setNavSound("curtain_whisper");
+    try std.testing.expectEqual(types.NavSound.linen_brush, app.nav_sound);
+    app.setNavSound("champagne_pluck");
+    try std.testing.expectEqual(types.NavSound.oxblood_kalimba, app.nav_sound);
+
     // Unknown wire values are ignored cleanly.
     app.setNavSound("bogus_sound");
-    try std.testing.expectEqual(types.NavSound.warm_marimba, app.nav_sound);
+    try std.testing.expectEqual(types.NavSound.oxblood_kalimba, app.nav_sound);
 
     // Reset back to default and navigate to Settings row 4 (Navigation sound).
     app.setNavSound("velvet_felt");
@@ -1749,13 +1798,17 @@ test "navigation sound defaults to velvet_felt, fires only on real focus moves, 
     try std.testing.expectEqual(types.SettingsRowId.nav_sound, app.focusedSettingsRow());
     try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
 
-    // Cycle through all 6 sounds + Off via OK: each audible selection persists AND triggers an audition cue.
+    // Cycle through all 10 audible sounds + Off via OK: each audible selection persists AND triggers an audition cue.
     const expected = [_]types.NavSound{
+        .suede_tap,
+        .linen_brush,
+        .walnut_detent,
         .projection_click,
         .smoked_glass,
         .warm_marimba,
-        .curtain_whisper,
-        .champagne_pluck,
+        .oxblood_kalimba,
+        .felt_piano,
+        .amber_chime,
         .off,
         .velvet_felt,
     };
@@ -1772,11 +1825,11 @@ test "navigation sound defaults to velvet_felt, fires only on real focus moves, 
     app.onDpad(.right);
     try std.testing.expectEqual(types.FocusZone.settings_options, app.focus_zone);
     _ = app.pollNavSound();
-    app.onDpad(.down); // velvet_felt -> projection_click
-    try std.testing.expectEqual(types.NavSound.projection_click, app.nav_sound);
-    try expectCmd(&app, "\"cmd\":\"set_nav_sound\",\"sound\":\"projection_click\"");
-    try std.testing.expectEqual(types.NavSound.projection_click, app.pollNavSound());
-    app.onDpad(.up); // projection_click -> velvet_felt
+    app.onDpad(.down); // velvet_felt -> suede_tap
+    try std.testing.expectEqual(types.NavSound.suede_tap, app.nav_sound);
+    try expectCmd(&app, "\"cmd\":\"set_nav_sound\",\"sound\":\"suede_tap\"");
+    try std.testing.expectEqual(types.NavSound.suede_tap, app.pollNavSound());
+    app.onDpad(.up); // suede_tap -> velvet_felt
     try std.testing.expectEqual(types.NavSound.velvet_felt, app.nav_sound);
     try expectCmd(&app, "\"cmd\":\"set_nav_sound\",\"sound\":\"velvet_felt\"");
     try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());

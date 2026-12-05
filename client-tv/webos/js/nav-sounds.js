@@ -1,24 +1,49 @@
-// Velvet Interface Nav Sounds for LG webOS (decoded Android TV WAV samples).
+// Velvet v3 (Nap × Oxblood) Interface Nav Sounds for LG webOS (48 kHz stereo WAV masters).
+// Numeric IDs match `VELVET_ABI.NavSound` / `client-tv/engine/src/core/types.zig::NavSound` 1:1.
 // Fires only when Zig core emits a non-zero pollNavSound() (D-pad focus changes only;
 // Magic Remote pointer hover stays silent).
 (function (root) {
   "use strict";
 
   var FILES = {
-    1: "audio/nav_projection_click.wav",
-    2: "audio/nav_velvet_felt.wav",
-    3: "audio/nav_champagne_pluck.wav",
-    4: "audio/nav_smoked_glass.wav",
-    5: "audio/nav_warm_marimba.wav",
-    6: "audio/nav_curtain_whisper.wav"
+    1: "audio/nav_velvet_felt.wav",
+    2: "audio/nav_projection_click.wav",
+    3: "audio/nav_smoked_glass.wav",
+    4: "audio/nav_warm_marimba.wav",
+    5: "audio/nav_linen_brush.wav",
+    6: "audio/nav_oxblood_kalimba.wav",
+    7: "audio/nav_suede_tap.wav",
+    8: "audio/nav_walnut_detent.wav",
+    9: "audio/nav_felt_piano.wav",
+    10: "audio/nav_amber_chime.wav"
   };
 
-  var PITCH_CONTOUR = [1.0, 1.022, 1.044, 1.022, 0.99, 1.012];
+  var MASTER_GAIN = 0.46;
+  var ORGANIC_RATES = [1.000, 0.992, 1.008, 0.995, 1.006, 0.991];
+  var ORGANIC_GAINS = [1.00, 0.97, 1.02, 0.98, 0.96, 1.01];
+  var KALIMBA_RATES = [1.0000, 1.1892, 1.3348, 1.4983, 1.3348, 1.1892];
+  var PIANO_RATES = [1.0000, 1.1225, 1.2599, 1.4983, 1.2599, 1.1225];
+  var MELODIC_GAINS = [1.00, 0.98, 1.00, 0.97, 0.99, 0.98];
+
+  function stepFor(soundId, stepIdx) {
+    if (soundId === 6 || soundId === 10) {
+      var k = stepIdx % KALIMBA_RATES.length;
+      return { rate: KALIMBA_RATES[k], gain: MELODIC_GAINS[k] };
+    }
+    if (soundId === 9) {
+      var p = stepIdx % PIANO_RATES.length;
+      return { rate: PIANO_RATES[p], gain: MELODIC_GAINS[p] };
+    }
+    var i = stepIdx % ORGANIC_RATES.length;
+    return { rate: ORGANIC_RATES[i], gain: ORGANIC_GAINS[i] };
+  }
 
   function NavSoundPlayer() {
     this.ctx = null;
     this.buffers = {};
     this.loading = {};
+    this.pendingId = 0;
+    this.lastSoundId = 0;
     this.lastAt = 0;
     this.step = 0;
   }
@@ -35,6 +60,32 @@
     return this.ctx;
   };
 
+  NavSoundPlayer.prototype._playBuffer = function (soundId, buf) {
+    var now = Date.now();
+    if (now - this.lastAt < 35) return;
+    if (this.lastSoundId !== soundId) {
+      this.step = 0;
+      this.lastSoundId = soundId;
+    }
+    var st = stepFor(soundId, this.step++);
+    this.lastAt = now;
+    var ctx = this._ensureCtx();
+    if (!ctx) return;
+    if (ctx.state === "suspended") {
+      try { ctx.resume(); } catch (_) {}
+    }
+    try {
+      var src = ctx.createBufferSource();
+      var gain = ctx.createGain();
+      src.buffer = buf;
+      src.playbackRate.value = st.rate;
+      gain.gain.value = Math.min(1.0, Math.max(0.0, MASTER_GAIN * st.gain));
+      src.connect(gain);
+      gain.connect(ctx.destination);
+      src.start(0);
+    } catch (_) {}
+  };
+
   NavSoundPlayer.prototype._load = function (id) {
     var self = this;
     if (this.buffers[id] || this.loading[id] || !FILES[id]) return;
@@ -49,6 +100,10 @@
         ctx.decodeAudioData(xhr.response, function (buf) {
           self.buffers[id] = buf;
           delete self.loading[id];
+          if (self.pendingId === id) {
+            self.pendingId = 0;
+            self._playBuffer(id, buf);
+          }
         }, function () {
           delete self.loading[id];
         });
@@ -60,32 +115,21 @@
     xhr.send();
   };
 
+  NavSoundPlayer.prototype.preload = function (soundId) {
+    if (!soundId || !FILES[soundId]) return;
+    this._load(soundId);
+  };
+
   NavSoundPlayer.prototype.play = function (soundId) {
     if (!soundId || !FILES[soundId]) return;
-    var now = Date.now();
-    if (now - this.lastAt < 35) return;
-    this.lastAt = now;
-    var ctx = this._ensureCtx();
-    if (!ctx) return;
-    if (ctx.state === "suspended") {
-      try { ctx.resume(); } catch (_) {}
-    }
     var buf = this.buffers[soundId];
     if (!buf) {
+      this.pendingId = soundId;
       this._load(soundId);
       return;
     }
-    try {
-      var src = ctx.createBufferSource();
-      var gain = ctx.createGain();
-      src.buffer = buf;
-      src.playbackRate.value = PITCH_CONTOUR[this.step % PITCH_CONTOUR.length];
-      this.step = (this.step + 1) % PITCH_CONTOUR.length;
-      gain.gain.value = 0.58;
-      src.connect(gain);
-      gain.connect(ctx.destination);
-      src.start(0);
-    } catch (_) {}
+    this.pendingId = 0;
+    this._playBuffer(soundId, buf);
   };
 
   root.VelvetNavSounds = new NavSoundPlayer();

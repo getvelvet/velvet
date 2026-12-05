@@ -219,6 +219,7 @@ pub const CaptionSample = struct {
     speaker_font_size: u16 = 0,
     ink_color: [4]f32,
     speaker_color: [4]f32 = .{ 0, 0, 0, 0 },
+    accent_rgb: [3]f32 = .{ 122.0 / 255.0, 30.0 / 255.0, 46.0 / 255.0 },
     draw_tile: bool = false,
     selected: bool = false,
     alpha: f32 = 1.0,

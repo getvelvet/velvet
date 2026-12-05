@@ -726,6 +726,7 @@
       setLinkState("live");
       if (!setupStatus && !setupUnsupported) loadSetupStatus({ silent: true });
       loadHousehold();
+      loadPlaybackPrefs();
       loadWrestling();
       render();
     });
@@ -895,6 +896,10 @@
       applyHousehold(householdPrefsFrom(event), { fromEvent: true });
       return;
     }
+    if (event.type === "playback_prefs") {
+      applyPlaybackPrefs(event);
+      return;
+    }
     if (event.type === "playback_failed" && event.device_id === activeDevice()?.id) {
       const message = codedPlaybackMessage(event);
       if (message) toast(message);
@@ -961,21 +966,59 @@
 
   const deviceButtons = new Map();
 
+  /**
+   * Collapse stale offline duplicate entries that share the same normalized
+   * `(name, model)` (for example, an older Fire TV / webOS reinstall row sitting
+   * offline beside the live TV). Online TVs are always shown.
+   */
+  function visibleDevices() {
+    const all = [...devices.values()];
+    const byKey = new Map();
+    const keyOf = (d) => `${String(d.name || "").trim().toLowerCase()}|${String(d.model || "").trim().toLowerCase()}`;
+    const out = [];
+    for (const d of all) {
+      if (d.online) {
+        out.push(d);
+        byKey.set(keyOf(d), d);
+      }
+    }
+    for (const d of all) {
+      if (d.online) continue;
+      const key = keyOf(d);
+      const existing = byKey.get(key);
+      if (existing) {
+        // Prefer the currently selected offline device if all duplicates are offline.
+        if (!existing.online && d.id === selectedId) {
+          const idx = out.indexOf(existing);
+          if (idx >= 0) out[idx] = d;
+          byKey.set(key, d);
+        }
+        continue;
+      }
+      out.push(d);
+      byKey.set(key, d);
+    }
+    out.sort((a, b) => (a.name || "").localeCompare(b.name || "") || a.id.localeCompare(b.id));
+    return out;
+  }
+
   function renderDevices() {
     const container = $("devices");
-    const count = String(devices.size);
+    const shown = visibleDevices();
+    const shownIds = new Set(shown.map((d) => d.id));
+    const count = String(shown.length);
     if (container.dataset.count !== count) container.dataset.count = count;
     for (const [id, button] of deviceButtons) {
-      if (!devices.has(id)) {
+      if (!shownIds.has(id)) {
         button.remove();
         deviceButtons.delete(id);
       }
     }
-    const hide = devices.size <= 1;
+    const hide = shown.length <= 1;
     if (container.hidden !== hide) container.hidden = hide;
     if (hide) return;
-    const multiTv = devices.size > 1;
-    for (const device of devices.values()) {
+    const multiTv = shown.length > 1;
+    for (const device of shown) {
       let button = deviceButtons.get(device.id);
       if (!button) {
         button = element("button", "device");
@@ -983,7 +1026,7 @@
         button.setAttribute("role", "radio");
         button.append(element("span", "device-dot"), element("span", "device-name"));
         button.addEventListener("click", () => {
-          if (devices.size > 1) selectDevice(device.id);
+          if (visibleDevices().length > 1) selectDevice(device.id);
         });
         deviceButtons.set(device.id, button);
         container.append(button);
@@ -997,7 +1040,7 @@
       setAttr(button, "aria-checked", String(checked));
       setAttr(button, "aria-label", `${device.name}, ${device.online ? "online" : "offline"}`);
       if (button.tabIndex !== tabIndex) button.tabIndex = tabIndex;
-      setText(button.lastElementChild, device.name);
+      setText(button.lastElementChild || button.children?.[button.children.length - 1], device.name);
     }
   }
 
@@ -1053,13 +1096,24 @@
     position: null, duration: null, ends: null, skipActive: null, aria: null, endMinute: null, endMinuteText: "",
   };
 
+  function currentSeekStepSecs() {
+    const n = Number(playbackPrefs?.seek_step_secs);
+    return n === 10 || n === 15 || n === 30 ? n : 15;
+  }
+
   function skipDeltaSecs(stepIdx) {
     if (!stepIdx) return 0;
     const sign = stepIdx < 0 ? -1 : 1;
     const mag = Math.abs(stepIdx);
-    const absDelta = mag <= SKIP_RUNGS.length
-      ? SKIP_RUNGS[mag - 1]
-      : Math.min((mag - SKIP_RUNGS.length + 1) * SKIP_RUNGS[SKIP_RUNGS.length - 1], 86400);
+    const step = currentSeekStepSecs();
+    const rungs = step === 10
+      ? [10, 30, 60, 180, 300, 600, 1800]
+      : step === 30
+        ? [30, 60, 180, 300, 600, 1200, 1800]
+        : SKIP_RUNGS;
+    const absDelta = mag <= rungs.length
+      ? rungs[mag - 1]
+      : Math.min((mag - rungs.length + 1) * rungs[rungs.length - 1], 86400);
     return sign * absDelta;
   }
 
@@ -1633,7 +1687,7 @@
       button.classList.add("held");
       holds.add(stop);
       const repeat = () => {
-        if (!holdSkipStep(dir, stepAbs)) return stop();
+        if (!holdSkipStep(dir, currentSeekStepSecs())) return stop();
         timer = setTimeout(repeat, REPEAT_EVERY_MS);
       };
       timer = setTimeout(repeat, REPEAT_DELAY_MS);
@@ -1781,6 +1835,12 @@
     const switcher = $("pad-switch");
     for (const radio of switcher?.children || []) {
       const checked = radio.dataset?.pad === padMode;
+      radio.setAttribute?.("aria-checked", String(checked));
+      radio.tabIndex = checked ? 0 : -1;
+    }
+    const prefPad = $("pref-pad-mode");
+    for (const radio of prefPad?.children || []) {
+      const checked = radio.dataset?.prefPad === padMode;
       radio.setAttribute?.("aria-checked", String(checked));
       radio.tabIndex = checked ? 0 : -1;
     }
@@ -2488,6 +2548,7 @@
     if (prefs.lightsOut === household.lightsOut) return false;
     household.lightsOut = prefs.lightsOut;
     refreshLightsOutShelves();
+    renderPreferences();
     return true;
   }
 
@@ -2496,6 +2557,7 @@
     household.lightsOut = mins;
     household.pending = true;
     writeLightsOutCache(mins);
+    renderPreferences();
     return pushLightsOut();
   }
 
@@ -3376,6 +3438,7 @@
       posterSlot.append(progressBar(title.progressPct));
     }
     renderTitleWatched();
+    renderTitleExtraActions(title);
     const backdrop = $("title-backdrop");
     const url = artworkUrl(title.backdrop);
     const hero = $("title-hero");
@@ -3463,12 +3526,198 @@
     setText($("episodes-status"), title.kind === "movie" ? "" : "Gathering episodes…");
     updatePrintsTarget();
     renderTitleConnections([]);
+    renderTitleWorkControls();
     openSheet(titleSheet);
     const body = titleSheet.querySelector(".sheet-body");
     body.scrollTop = 0;
     delete body.dataset.scrolled;
     loadTitleDetail(gen, abort.signal);
     loadTitleConnections(gen, abort.signal);
+  }
+
+  function renderTitleExtraActions(title) {
+    const trailerBtn = $("title-trailer");
+    if (trailerBtn) {
+      const tmdbId = tmdbIdOf(title?.mediaId);
+      trailerBtn.hidden = !tmdbId;
+      trailerBtn.disabled = false;
+    }
+    const removeHistBtn = $("title-remove-history");
+    if (removeHistBtn) {
+      const hasHistory = Boolean(
+        title && (
+          title.watched === true
+          || (Number.isFinite(title.progressPct) && title.progressPct > 0)
+          || (Number.isFinite(title.progressSecs) && title.progressSecs > 0)
+        ),
+      );
+      removeHistBtn.hidden = !hasHistory;
+      removeHistBtn.disabled = false;
+    }
+  }
+
+  function renderTitleWorkControls() {
+    const wrap = $("title-work-controls");
+    const audioRow = $("title-audio-pref-row");
+    const pinRow = $("title-pin-row");
+    if (!wrap || !audioRow || !pinRow) return;
+    const hasAudio = Boolean(detail.workAudioMode && detail.activeWorkId);
+    const hasPin = Boolean(detail.pinnedPack && detail.activeWorkId);
+    audioRow.hidden = !hasAudio;
+    pinRow.hidden = !hasPin;
+    wrap.hidden = !hasAudio && !hasPin;
+    if (hasAudio) {
+      for (const btn of $("title-audio-pref")?.children || []) {
+        const checked = btn.dataset?.audioMode === detail.workAudioMode;
+        btn.setAttribute?.("aria-checked", String(checked));
+        btn.tabIndex = checked ? 0 : -1;
+      }
+    }
+    if (hasPin) {
+      const label = cleanString(detail.pinnedPack.title) || cleanString(detail.pinnedPack.pack_name) || "Pinned source pack";
+      setText($("title-pin-label"), `Pinned: ${label}`);
+    }
+  }
+
+  async function loadWorkControls(workId, gen, signal, { isAnime = false } = {}) {
+    if (!workId) return;
+    detail.activeWorkId = workId;
+    detail.workAudioMode = null;
+    detail.pinnedPack = null;
+    renderTitleWorkControls();
+    const tasks = [];
+    if (isAnime) {
+      tasks.push(
+        getJson(`/api/v1/works/${encodeURIComponent(workId)}/prefs`, signal)
+          .then((res) => {
+            if (gen !== detail.gen) return;
+            const mode = cleanString(res?.audio_mode);
+            detail.workAudioMode = mode || "original";
+          })
+          .catch(() => {}),
+      );
+    }
+    tasks.push(
+      getJson(`/api/v1/pins/${encodeURIComponent(workId)}`, signal)
+        .then((res) => {
+          if (gen !== detail.gen) return;
+          const pin = res?.pin || (res?.pinned === true ? res : null);
+          if (pin && (pin.pack_name || pin.title || pin.info_hash || pin.pinned)) {
+            detail.pinnedPack = pin;
+          }
+        })
+        .catch(() => {}),
+    );
+    await Promise.all(tasks);
+    if (gen === detail.gen) renderTitleWorkControls();
+  }
+
+  async function setWorkAudioMode(mode) {
+    const workId = detail.activeWorkId;
+    if (!workId || detail.workAudioMode === mode) return;
+    const prev = detail.workAudioMode;
+    detail.workAudioMode = mode;
+    renderTitleWorkControls();
+    try {
+      await apiJson(`/api/v1/works/${encodeURIComponent(workId)}/prefs`, {
+        method: "POST",
+        body: { audio_mode: mode },
+        includeSetupToken: false,
+        timeoutMs: 10000,
+      });
+      toast(`Audio preference: ${mode}`);
+    } catch {
+      detail.workAudioMode = prev;
+      renderTitleWorkControls();
+      toast("Couldn’t save audio preference");
+    }
+  }
+
+  async function clearWorkPin() {
+    const workId = detail.activeWorkId;
+    if (!workId) return;
+    const btn = $("title-pin-clear");
+    if (btn) btn.disabled = true;
+    try {
+      await apiJson(`/api/v1/pins/${encodeURIComponent(workId)}/clear`, {
+        method: "POST",
+        body: {},
+        includeSetupToken: false,
+        timeoutMs: 10000,
+      });
+      detail.pinnedPack = null;
+      renderTitleWorkControls();
+      toast("Pinned source cleared");
+    } catch {
+      toast("Couldn’t clear pinned source");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function removeTitleFromHistory() {
+    const title = detail.title;
+    if (!title?.mediaId) return;
+    const btn = $("title-remove-history");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiJson("/api/v1/history/remove", {
+        method: "POST",
+        body: { media_id: title.mediaId },
+        includeSetupToken: false,
+        timeoutMs: 12000,
+      });
+      const removalId = cleanString(res?.removal_id);
+      detail.title = { ...detail.title, watched: false, progressPct: null, progressSecs: null };
+      renderTitleHeader(detail.title);
+      loadContinueWatching();
+      if (browse.feed?.startsWith("history_")) loadFeed(browse.feed);
+      toast("Removed from history", removalId ? {
+        action: "Undo",
+        onAction: async () => {
+          try {
+            await apiJson("/api/v1/history/restore", {
+              method: "POST",
+              body: { removal_id: removalId },
+              includeSetupToken: false,
+              timeoutMs: 12000,
+            });
+            loadContinueWatching();
+            if (browse.feed?.startsWith("history_")) loadFeed(browse.feed);
+            toast("Restored to history");
+          } catch {
+            toast("Couldn’t restore history");
+          }
+        },
+      } : {});
+    } catch {
+      toast("Couldn’t remove from history");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function openTitleTrailer() {
+    const title = detail.title;
+    const tmdbId = tmdbIdOf(title?.mediaId);
+    if (!tmdbId) return;
+    const btn = $("title-trailer");
+    if (btn) btn.disabled = true;
+    const kind = title.kind === "movie" ? "movie" : "tv";
+    try {
+      const res = await getJson(`/api/v1/trailer/${kind}/${encodeURIComponent(tmdbId)}`);
+      const rawUrl = cleanString(res?.url) || cleanString(res?.watch_url) || (cleanString(res?.youtube_key) ? `https://www.youtube.com/watch?v=${encodeURIComponent(res.youtube_key)}` : null);
+      const safe = safeExternalUrl(rawUrl);
+      if (safe) {
+        window.open?.(safe.href, "_blank", "noopener,noreferrer");
+      } else {
+        toast("No trailer available for this title");
+      }
+    } catch {
+      toast("Couldn’t load trailer");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   /** Crew, studio and collection chips: the phone's Connection Strip. */
@@ -3589,6 +3838,8 @@
       );
     }
     renderSeasonPills();
+    const seriesWorkId = detail.title?.workId || res?.item?.work_id || null;
+    if (seriesWorkId) loadWorkControls(seriesWorkId, detail.gen, detail.abort?.signal, { isAnime: false });
     if (!active) {
       setText($("episodes-status"), "No episodes yet.");
       return;
@@ -3616,6 +3867,7 @@
       );
     }
     renderSeasonPills();
+    if (work?.work_id) loadWorkControls(work.work_id, detail.gen, detail.abort?.signal, { isAnime: detail.title?.kind === "anime" });
     if (!active) {
       setText($("episodes-status"), "No episodes yet.");
       return;
@@ -3664,7 +3916,11 @@
     detail.unitsNext = null;
     markSeasonPills();
     $("season-watched").hidden = true;
-    $("episode-list").replaceChildren();
+    const epList = $("episode-list");
+    const prevHeight = epList.offsetHeight || 0;
+    if (prevHeight > 0 && epList.style) epList.style.minHeight = `${prevHeight}px`;
+    if (epList.children.length) epList.dataset.loading = "true";
+    detail.replaceEpisodes = true;
     $("episodes-more").hidden = true;
     $("episodes-retry").hidden = true;
     // The selected episode and its prints belonged to the old season.
@@ -3680,7 +3936,8 @@
     const seasonGen = ++detail.seasonGen;
     const signal = seasonAbort.signal;
     const stillCurrent = () => gen === detail.gen && seasonGen === detail.seasonGen && !signal.aborted;
-    setText($("episodes-status"), "Gathering episodes…");
+    // Keep existing rows in place without injecting a status line that shifts them downward.
+    if (!epList.children.length) setText($("episodes-status"), "Gathering episodes…");
     try {
       if (detail.mode === "series") {
         let episodes = preloaded;
@@ -3699,7 +3956,16 @@
       }
     } catch {
       if (!stillCurrent() || signal.aborted) return;
+      if (detail.replaceEpisodes) {
+        epList.replaceChildren();
+        detail.replaceEpisodes = false;
+      }
       showEpisodesError("Couldn’t load episodes.", () => selectSeason(key));
+    } finally {
+      if (stillCurrent()) {
+        delete epList.dataset.loading;
+        if (epList.style) epList.style.minHeight = "";
+      }
     }
   }
 
@@ -3727,7 +3993,14 @@
   function appendEpisodes(episodes) {
     detail.episodes.push(...episodes);
     const list = $("episode-list");
-    list.append(...episodes.map(episodeRow));
+    if (detail.replaceEpisodes) {
+      list.replaceChildren(...episodes.map(episodeRow));
+      detail.replaceEpisodes = false;
+    } else {
+      list.append(...episodes.map(episodeRow));
+    }
+    delete list.dataset.loading;
+    if (list.style) list.style.minHeight = "";
     setText($("episodes-status"), detail.episodes.length ? "" : "No episodes yet.");
     renderSeasonWatched();
     // A thrown episode link lands selected, ready for Play or a print.
@@ -4379,7 +4652,9 @@
     const gen = ++detail.printsGen;
     const key = printsKeyFor(target);
     detail.printsKey = key;
-    list.replaceChildren();
+    const prevHeight = list.offsetHeight || 0;
+    if (prevHeight > 0 && list.style) list.style.minHeight = `${prevHeight}px`;
+    if (list.children.length) list.dataset.loading = "true";
     setText(status, "Finding the best prints for your setup…");
     try {
       const dest = printsDestMode();
@@ -4401,6 +4676,7 @@
         .filter((c) => c && cleanString(c.id))
         .slice(0, 40);
       if (!candidates.length) {
+        list.replaceChildren();
         setText(status, "No prints found for this one yet.");
         return;
       }
@@ -4411,8 +4687,14 @@
       list.replaceChildren(...candidates.map((c) => printRow(c, target, c.id === autoId, gen, key)));
     } catch (error) {
       if (gen !== detail.printsGen || abort.signal.aborted) return;
+      list.replaceChildren();
       setText(status, codedPlaybackMessage(error) || "Couldn’t find prints. Check your Velvet Brain and try again.");
       $("prints-retry").hidden = false;
+    } finally {
+      if (gen === detail.printsGen) {
+        delete list.dataset.loading;
+        if (list.style) list.style.minHeight = "";
+      }
     }
   }
 
@@ -4514,6 +4796,17 @@
     resumeAsk = null;
   });
   $("title-watched").addEventListener("click", () => toggleTitleWatched());
+  $("title-trailer")?.addEventListener("click", () => { haptic(); openTitleTrailer(); });
+  $("title-remove-history")?.addEventListener("click", () => { haptic(); removeTitleFromHistory(); });
+  $("title-pin-clear")?.addEventListener("click", () => { haptic(); clearWorkPin(); });
+  for (const btn of $("title-audio-pref")?.children || []) {
+    btn.addEventListener("click", () => {
+      haptic();
+      setWorkAudioMode(btn.dataset?.audioMode);
+    });
+  }
+  radioKeys($("title-audio-pref"));
+  radioKeys($("prints-dest"));
   $("season-watched").addEventListener("click", () => toggleSeasonWatched());
   $("title-sources").addEventListener("click", () => {
     haptic();
@@ -4584,7 +4877,15 @@
     setText($("connection-summary"), "Gathering titles…");
     $("connection-retry").hidden = true;
     const grid = $("connection-grid");
-    grid.replaceChildren();
+    if (swap && grid.children.length) {
+      const prevH = grid.offsetHeight || 0;
+      if (prevH > 0 && grid.style) grid.style.minHeight = `${prevH}px`;
+      grid.dataset.loading = "true";
+      wall.pendingSwap = true;
+    } else {
+      wall.pendingSwap = false;
+      grid.replaceChildren();
+    }
     if (swap && !reducedMotion() && document.documentElement?.dataset?.input !== "key") {
       // The switch is in place: composited WAAPI fade without forced layout reflow.
       const body = connectionSheet.querySelector(".sheet-body");
@@ -4682,6 +4983,12 @@
       if (gen !== wall.gen) return;
       const incoming = Array.isArray(res?.items) ? res.items : [];
       const grid = $("connection-grid");
+      if (wall.pendingSwap) {
+        wall.pendingSwap = false;
+        grid.replaceChildren();
+        delete grid.dataset.loading;
+        if (grid.style) grid.style.minHeight = "";
+      }
       if (canonical && wall.items.length) {
         // The full answer is in the brain's canonical order (newest first for people and
         // studios, release order for collections); local works it left out stay at the end.
@@ -4702,7 +5009,13 @@
     } catch { /* the full answer below still paints */ }
     try {
       apply(await getJson(`${path}?${params}`, signal), { canonical: true });
-      if (gen === wall.gen && !wall.items.length) setText($("connection-summary"), "No titles here yet.");
+      if (gen === wall.gen && !wall.items.length) {
+        if (wall.pendingSwap) {
+          wall.pendingSwap = false;
+          $("connection-grid").replaceChildren();
+        }
+        setText($("connection-summary"), "No titles here yet.");
+      }
     } catch {
       if (gen !== wall.gen || signal.aborted) return;
       if (wall.items.length) return;
@@ -4756,9 +5069,9 @@
   /* ---------- Browse: the couch catalog, silently on the phone ---------- */
 
   const BROWSE_SECTIONS = {
-    movies: { trending: "trending_movies", trendingLabel: "Trending", groups: [["studio", "Studios"], ["genre", "Genres"], ["list", "Lists"]] },
-    tv: { trending: "trending_tv", trendingLabel: "Trending", groups: [["network", "Networks"], ["genre", "Genres"], ["list", "Lists"]] },
-    anime: { trending: "trending_anime", trendingLabel: "Trending", groups: [["studio", "Studios"], ["genre", "Genres"], ["list", "Lists"]], season: true },
+    movies: { trending: "trending_movies", trendingLabel: "Trending", history: "history_movies", groups: [["studio", "Studios"], ["genre", "Genres"], ["list", "Lists"]] },
+    tv: { trending: "trending_tv", trendingLabel: "Trending", history: "history_tv", groups: [["network", "Networks"], ["genre", "Genres"], ["list", "Lists"]] },
+    anime: { trending: "trending_anime", trendingLabel: "Trending", history: "history_anime", groups: [["studio", "Studios"], ["genre", "Genres"], ["list", "Lists"]], season: true },
     // Opt-in: reachable only while the household has Wrestling on (see `applyWrestling`).
     wrestling: { trending: "wrestling_this_week", trendingLabel: "This Week", groups: [["promotion", "Promotions"], ["show", "Shows"], ["event", "Events"]] },
   };
@@ -4781,7 +5094,7 @@
     ];
   }
 
-  function shelfGroupsFor(section, categories, { lightsOut = DEFAULT_LIGHTS_OUT } = {}) {
+  function shelfGroupsFor(section, categories, { lightsOut = DEFAULT_LIGHTS_OUT, includeHistory = false } = {}) {
     const tonightMins = lightsOut === null ? null : lightsOutMinsFrom(lightsOut) ?? DEFAULT_LIGHTS_OUT;
     const spec = BROWSE_SECTIONS[section];
     if (!spec) return [];
@@ -4812,6 +5125,9 @@
     for (const [group, label] of spec.groups) {
       const chips = chipsOf(group);
       if (chips.length) groups.push({ key: group, label, chips, defaultChip: chips[0].id });
+    }
+    if (includeHistory && spec.history) {
+      groups.push({ key: "history", label: "History", chips: [], feed: spec.history });
     }
     return groups;
   }
@@ -5074,7 +5390,7 @@
       button.setAttribute("aria-checked", String(checked));
       button.tabIndex = checked ? 0 : -1;
     }
-    const groups = shelfGroupsFor(section, browse.categories, { lightsOut: savedLightsOut() });
+    const groups = shelfGroupsFor(section, browse.categories, { lightsOut: savedLightsOut(), includeHistory: true });
     const remembered = browse.selection.get(section);
     const group = groups.find((g) => g.key === remembered?.groupKey) || groups[0];
     renderShelfGroups(groups);
@@ -5083,7 +5399,9 @@
 
   function renderShelfGroups(groups) {
     browse.groups = groups;
-    $("shelf-groups").replaceChildren(...groups.map((group) => {
+    const row = $("shelf-groups");
+    const prevScrollLeft = row.scrollLeft || 0;
+    row.replaceChildren(...groups.map((group) => {
       const chip = element("button", "chip", group.label);
       chip.type = "button";
       chip.setAttribute("role", "radio");
@@ -5096,9 +5414,11 @@
       });
       return chip;
     }));
+    if (prevScrollLeft) row.scrollLeft = prevScrollLeft;
   }
 
   function selectGroup(group, chipId = null) {
+    const sameGroup = browse.groupKey === group.key;
     browse.groupKey = group.key;
     for (const chip of $("shelf-groups").children) {
       const checked = chip.dataset.key === group.key;
@@ -5106,6 +5426,7 @@
       chip.tabIndex = checked ? 0 : -1;
     }
     const row = $("shelf-chips");
+    const prevChipsScrollLeft = sameGroup ? (row.scrollLeft || 0) : 0;
     row.hidden = group.chips.length === 0;
     row.setAttribute("aria-label", group.chipsLabel || group.label);
     const active = group.chips.find((c) => c.id === chipId)?.id || group.defaultChip || null;
@@ -5153,12 +5474,13 @@
         // A tapped time is the household's new lights out. Leaving a custom time
         // retires its chip, so the row is rebuilt when the chips would differ.
         commitLightsOut(mins);
-        const next = shelfGroupsFor(browse.section, browse.categories, { lightsOut: mins }).find((g) => g.key === "tonight");
+        const next = shelfGroupsFor(browse.section, browse.categories, { lightsOut: mins, includeHistory: true }).find((g) => g.key === "tonight");
         if (next && next.chips.map((n) => n.id).join() !== group.chips.map((n) => n.id).join()) refreshLightsOutShelves();
         else openShelf(c.id);
       });
       return chip;
     }));
+    if (prevChipsScrollLeft) row.scrollLeft = prevChipsScrollLeft;
     browse.selection.set(browse.section, { groupKey: group.key, chipId: active });
     const feed = group.feed || active;
     if (feed) openShelf(feed);
@@ -5226,7 +5548,7 @@
   /** The Tonight shelf follows a household change: new chips (and a custom one), the right one selected. */
   function refreshLightsOutShelves() {
     if (!browse.loaded || !browse.categories.length) return;
-    const groups = shelfGroupsFor(browse.section, browse.categories, { lightsOut: household.lightsOut });
+    const groups = shelfGroupsFor(browse.section, browse.categories, { lightsOut: household.lightsOut, includeHistory: true });
     const tonight = groups.find((g) => g.key === "tonight");
     if (!tonight) return;
     renderShelfGroups(groups);
@@ -5345,9 +5667,17 @@
     more.hidden = true;
     if (!append) {
       $("browse-alt").hidden = true;
-      grid.replaceChildren();
+      // Preserve current grid height and existing tiles until the next feed arrives so
+      // clicking a filter never collapses the document or pushes tiles down with status text.
+      const prevHeight = grid.offsetHeight || 0;
+      if (prevHeight > 0 && grid.style) grid.style.minHeight = `${prevHeight}px`;
+      if (grid.children.length) {
+        grid.dataset.loading = "true";
+        setText($("browse-status"), "");
+      } else {
+        setText($("browse-status"), "Gathering titles…");
+      }
       grid.setAttribute("aria-busy", "true");
-      setText($("browse-status"), "Gathering titles…");
     } else {
       more.disabled = true;
     }
@@ -5357,12 +5687,14 @@
     try {
       const res = await getJson(`/api/v1/feed/${encodeURIComponent(feed)}?${params}`, abort.signal);
       if (gen !== browse.gen) return;
-      const seen = new Set([...grid.children].map((li) => li.dataset.id));
+      const seen = new Set(append ? [...grid.children].map((li) => li.dataset.id) : []);
       const nowMins = minutesOfDay(new Date());
       const tiles = (Array.isArray(res?.items) ? res.items : [])
         .map((item) => ({ item, title: titleFromItem(item) }))
         .filter(({ title }) => title && !seen.has(title.mediaId) && seen.add(title.mediaId));
-      grid.append(...tiles.map(({ item, title }) => gridTile(title, tonightReason(feed, item, nowMins))));
+      const nodes = tiles.map(({ item, title }) => gridTile(title, tonightReason(feed, item, nowMins)));
+      if (append) grid.append(...nodes);
+      else grid.replaceChildren(...nodes);
       browse.page = page;
       browse.hasMore = res?.has_more === true;
       more.hidden = !browse.hasMore;
@@ -5370,9 +5702,11 @@
       // A tight Ends Before budget (30–55 minutes) can honestly fit nothing: that is the
       // calm Tonight answer, not a shelf still waiting on picks.
       else if (feed.startsWith("tonight:fits:")) showTonightEmpty(savedLightsOut());
+      else if (feed.startsWith("history_")) setText($("browse-status"), "Nothing watched here yet.");
       else setText($("browse-status"), "Nothing on this shelf yet. Fresh picks arrive from your Velvet Brain in a moment.");
     } catch (error) {
       if (gen !== browse.gen || abort.signal.aborted) return;
+      if (!append) grid.replaceChildren();
       setText($("browse-status"), append ? "Couldn’t load more titles." : "Couldn’t reach your Velvet Brain for this shelf.");
       $("browse-retry").hidden = false;
       $("browse-retry").onclick = () => {
@@ -5382,6 +5716,8 @@
     } finally {
       if (gen === browse.gen) {
         grid.removeAttribute("aria-busy");
+        delete grid.dataset.loading;
+        if (grid.style) grid.style.minHeight = "";
         more.disabled = false;
       }
     }
@@ -5777,6 +6113,7 @@
   let diagnosticsProbed = false;
   let diagnosticsReqId = 0;
   let diagnosticsProbing = false;
+  let lanTelemetryData = null;
 
   /* Stream sources: custom Stremio addons. Their URLs embed debrid keys, so the only copy a URL
    * ever has on this page is the password input the viewer typed it into. */
@@ -5867,11 +6204,27 @@
     const catalogSlots = slots.filter((s) => s && s.role === "catalog");
     const debridSlots = slots.filter((s) => s && s.role === "debrid");
     const hasCatalog = catalogSlots.some((s) => s.slot === "tmdb" && s.configured === true);
-    const hasDebrid = debridSlots.some(
-      (s) => (s.slot === "realdebrid" || s.slot === "premiumize") && s.configured === true,
-    );
+    const hasDebrid = debridSlots.some((s) => s.configured === true);
     const readyCount = (hasCatalog ? 1 : 0) + (hasDebrid ? 1 : 0);
     return { slots, catalogSlots, debridSlots, hasCatalog, hasDebrid, readyCount };
+  }
+
+  function extractSetupTokenInput(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return "";
+    // Accept a pasted full setup link (`http://…/remote#setup?token=…`), fragment, or query param.
+    const match = /(?:[?#&]|^)token=([0-9a-fA-F]{16,128})(?:[&#\s]|$)/.exec(text);
+    if (match) return match[1];
+    const hashToken = /setup_token=([0-9a-fA-F]{16,128})(?:[&#\s]|$)/.exec(text);
+    if (hashToken) return hashToken[1];
+    return text;
+  }
+
+  function setupSessionUnlocked() {
+    if (!setupStatus) return Boolean(setupToken);
+    if (typeof setupStatus.setup_unlocked === "boolean") return setupStatus.setup_unlocked;
+    if (setupStatus.setup_token_required) return Boolean(setupToken);
+    return true;
   }
 
   function updateBrainSubtitle(info) {
@@ -5888,7 +6241,7 @@
     const needsSetup = Boolean(setupStatus && setupStatus.needs_setup === true && !setupUnsupported);
 
     trigger.dataset.needsSetup = String(needsSetup);
-    trigger.setAttribute("aria-label", needsSetup ? "Setup and diagnostics, setup needed" : "Setup and diagnostics");
+    trigger.setAttribute("aria-label", needsSetup ? "Settings, setup needed" : "Settings");
 
     banner.hidden = !needsSetup || setupBannerDismissed;
     if (needsSetup) {
@@ -5902,11 +6255,8 @@
       tabBadge.hidden = false;
       tabBadge.dataset.tone = "accent";
       setText(tabBadge, `${steps.filter((step) => step.done).length}/${steps.length}`);
-    } else if (setupStatus && !setupUnsupported) {
-      tabBadge.hidden = false;
-      tabBadge.dataset.tone = "ok";
-      setText(tabBadge, "Ready");
     } else {
+      // Quiet when setup is complete — no redundant green "Ready" badge.
       tabBadge.hidden = true;
     }
   }
@@ -5917,13 +6267,15 @@
       setupTokenPromptReason = null;
     }
     const gate = $("setup-token-gate");
-    const needsToken = Boolean(setupTokenPromptReason || (setupStatus?.setup_token_required && !setupToken));
+    const unlocked = setupSessionUnlocked();
+    const locked = Boolean(setupStatus?.setup_token_required && !unlocked);
+    const needsToken = activeSetupTab !== "prefs" && Boolean(setupTokenPromptReason || locked);
     gate.hidden = !needsToken;
     const errNode = $("setup-token-error");
     const hintNode = $("setup-token-hint");
     const clearBtn = $("setup-token-clear");
     if (clearBtn) {
-      clearBtn.hidden = !(setupToken && setupStatus?.setup_token_required);
+      clearBtn.hidden = !(setupToken && setupStatus?.setup_token_required && unlocked);
     }
     if (!needsToken) {
       errNode.hidden = true;
@@ -5942,56 +6294,89 @@
       hintNode.replaceChildren(document.createTextNode(setupTokenPromptReason.hint));
     } else {
       hintNode.replaceChildren(
-        document.createTextNode("Run "),
+        document.createTextNode("On your Brain computer, run "),
         element("code", "mono-inline", "velvet-brain setup-url"),
-        document.createTextNode(" on your brain host to generate a setup link or token."),
+        document.createTextNode(" and open the link on this phone — or paste the full link or 64-character token below. Tokens stay valid for 15 minutes and lock when you close this tab."),
       );
     }
   }
 
   function handleSetupAuthFailure(err) {
     if (!isSetupTokenError(err)) return false;
+    const hadToken = Boolean(setupToken);
     if (setupToken) setSetupToken(null);
+    if (setupStatus) {
+      setupStatus.setup_token_required = true;
+      setupStatus.setup_unlocked = false;
+    }
     setupTokenPromptReason = {
-      error: err.detail || (err.code === "SETUP_TOKEN_INVALID"
-        ? "That setup token was rejected or expired."
-        : "A setup token is required to access setup and diagnostics."),
-      hint: err.hint || "Run velvet-brain setup-url on your brain host.",
+      error: hadToken || err.code === "SETUP_TOKEN_INVALID"
+        ? "That setup token was rejected or has expired. Generate a fresh one on your Brain host."
+        : "Unlock Brain settings with a setup token before changing accounts, sources, or devices.",
+      hint: null,
     };
     updateTokenGate();
     return true;
   }
 
+  function scrollSetupGateIntoView() {
+    const body = $("setup-sheet-body");
+    if (body) body.scrollTop = 0;
+    const input = $("setup-token-input");
+    input?.focus?.({ preventScroll: false });
+  }
+
   function setActiveSetupTab(tab, { load = true, focus = false } = {}) {
-    const nextTab = tab === "diagnostics" ? "diagnostics" : "setup";
+    const nextTab = tab === "diagnostics" ? "diagnostics" : tab === "setup" ? "setup" : "prefs";
     activeSetupTab = nextTab;
+    const prefsBtn = $("tab-prefs");
     const setupBtn = $("tab-setup");
     const diagBtn = $("tab-diagnostics");
-    const isSetup = nextTab === "setup";
 
-    setupBtn.setAttribute("aria-selected", String(isSetup));
-    setupBtn.tabIndex = isSetup ? 0 : -1;
-    diagBtn.setAttribute("aria-selected", String(!isSetup));
-    diagBtn.tabIndex = isSetup ? -1 : 0;
+    const map = [
+      ["prefs", prefsBtn, $("panel-prefs")],
+      ["setup", setupBtn, $("panel-setup")],
+      ["diagnostics", diagBtn, $("panel-diagnostics")],
+    ];
+    for (const [key, btn, panel] of map) {
+      const selected = key === nextTab;
+      btn?.setAttribute("aria-selected", String(selected));
+      if (btn) btn.tabIndex = selected ? 0 : -1;
+      if (panel) panel.hidden = !selected;
+    }
 
-    $("panel-setup").hidden = !isSetup;
-    $("panel-diagnostics").hidden = isSetup;
-
-    if (focus) (isSetup ? setupBtn : diagBtn).focus();
+    updateTokenGate();
+    if (focus) {
+      const targetBtn = nextTab === "diagnostics" ? diagBtn : nextTab === "setup" ? setupBtn : prefsBtn;
+      targetBtn?.focus();
+    }
     if (load) {
-      if (isSetup) loadSetupStatus({ silent: false });
-      else loadDiagnostics({ probe: false });
+      if (nextTab === "prefs") {
+        loadPlaybackPrefs();
+        renderPreferences();
+      } else if (nextTab === "setup") {
+        if (setupStatus && !setupUnsupported) renderSetupTab();
+        loadSetupStatus({ silent: false });
+      } else {
+        loadDiagnostics({ probe: false });
+      }
     }
   }
 
-  function openSetupSheet(tab = "setup") {
-    setActiveSetupTab(tab, { load: false, focus: false });
+  function openSetupSheet(tab = null) {
+    const resolvedTab = tab || (setupStatus?.needs_setup === true ? "setup" : "prefs");
+    setActiveSetupTab(resolvedTab, { load: false, focus: false });
     openSheet(setupSheet);
-    if (tab === "diagnostics") {
+    if (resolvedTab === "diagnostics") {
       loadDiagnostics({ probe: false });
       if (!setupStatus && !setupUnsupported) loadSetupStatus({ silent: true });
-    } else {
+    } else if (resolvedTab === "setup") {
+      if (setupStatus && !setupUnsupported) renderSetupTab();
       loadSetupStatus({ silent: false });
+    } else {
+      loadPlaybackPrefs();
+      renderPreferences();
+      if (!setupStatus && !setupUnsupported) loadSetupStatus({ silent: true });
     }
     if (!$("setup-token-gate").hidden) {
       $("setup-token-input")?.focus({ preventScroll: true });
@@ -6159,7 +6544,7 @@
           schedulePoll();
         } catch (err) {
           if (err?.name === "AbortError" || ui.oauth !== oauth || !setupSheet.open) return;
-          if (handleSetupAuthFailure(err)) {
+          if (requestSetupUnlock(err)) {
             clearOAuthTimers(oauth);
             ui.oauth = null;
             rerenderSingleSlot(slot.slot);
@@ -6181,7 +6566,12 @@
       schedulePoll();
     } catch (err) {
       ui.busy = null;
-      if (!handleSetupAuthFailure(err)) {
+      if (requestSetupUnlock(err)) {
+        ui.feedback = {
+          state: "warn",
+          message: `Unlock Brain settings above to sign in with ${slot.label}.`,
+        };
+      } else {
         if (slot.slot === "trakt" && /client/i.test(`${err.detail || ""} ${err.hint || ""}`)) {
           ui.traktCustomApp = true;
         }
@@ -6199,22 +6589,42 @@
 
   async function saveSlotSecret(slot, inputEl) {
     const ui = getSlotUi(slot.slot);
+    if (ui.busy) return;
     const rawValue = inputEl.value.trim();
+    const form = inputEl.closest?.("form");
+    const submitBtn = form?.querySelector?.('button[type="submit"]');
+    const cancelBtn = form?.querySelector?.('button[type="button"]');
+    const card = slotCardNodes.get(slot.slot)?.card;
+    const updateInlineFeedback = (fb) => {
+      ui.feedback = fb;
+      if (!card) return;
+      const existing = [...(card.children || [])].find((node) => node?.id === `feedback-${slot.slot}`)
+        || card.querySelector?.(`#feedback-${slot.slot}`);
+      const next = buildFeedbackNode(fb, slot.slot);
+      if (existing && next && typeof existing.replaceWith === "function") existing.replaceWith(next);
+      else {
+        existing?.remove?.();
+        if (next) card.append(next);
+      }
+    };
+
     if (!rawValue) {
       inputEl.setAttribute("aria-invalid", "true");
-      ui.feedback = { state: "error", message: `Paste your ${slot.label} key first.` };
-      rerenderSingleSlot(slot.slot);
-      const refreshedInput = $(`secret-${slot.slot}`);
-      refreshedInput?.setAttribute("aria-invalid", "true");
-      refreshedInput?.focus();
+      updateInlineFeedback({ state: "error", message: `Paste your ${slot.label} key first.` });
+      inputEl.focus();
       return;
     }
 
     inputEl.removeAttribute("aria-invalid");
     ui.busy = "saving";
-    ui.feedback = null;
     ui.confirmRemove = false;
-    rerenderSingleSlot(slot.slot);
+    updateInlineFeedback(null);
+    // Update the form in place so the user's pasted key and focus survive validation or 401 unlock.
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      setBusyLabel(submitBtn, true, "Verifying…", "Save & Verify");
+    }
+    if (cancelBtn) cancelBtn.disabled = true;
 
     try {
       const res = await apiJson("/api/v1/setup/secrets", {
@@ -6222,7 +6632,7 @@
         body: { slot: slot.slot, value: rawValue, validate: true },
         timeoutMs: 25000,
       });
-      // Immediately scrub the key from any DOM input so raw secrets never sit on screen.
+      // Immediately scrub the key from any DOM input once accepted so raw secrets never sit on screen.
       inputEl.value = "";
       const liveInput = $(`secret-${slot.slot}`);
       if (liveInput) liveInput.value = "";
@@ -6243,18 +6653,25 @@
       loadSetupStatus({ silent: true });
     } catch (err) {
       ui.busy = null;
-      if (!handleSetupAuthFailure(err)) {
-        ui.feedback = {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        setBusyLabel(submitBtn, false, "Verifying…", "Save & Verify");
+      }
+      if (cancelBtn) cancelBtn.disabled = false;
+      if (requestSetupUnlock(err)) {
+        // Keep the pasted key in the input so the user doesn't have to re-paste after unlocking.
+        updateInlineFeedback({
+          state: "warn",
+          message: `Unlock Brain settings above, then press Save & Verify again.`,
+        });
+      } else {
+        updateInlineFeedback({
           state: "error",
           message: err.detail || err.message || `Could not save ${slot.label} key.`,
           hint: err.hint || null,
-        };
-      }
-      rerenderSingleSlot(slot.slot);
-      const liveInput = $(`secret-${slot.slot}`);
-      if (liveInput && !isSetupTokenError(err)) {
-        liveInput.setAttribute("aria-invalid", "true");
-        liveInput.focus();
+        });
+        inputEl.setAttribute("aria-invalid", "true");
+        inputEl.focus();
       }
     }
   }
@@ -6290,7 +6707,9 @@
       rerenderSingleSlot(slot.slot);
     } catch (err) {
       ui.busy = null;
-      if (!handleSetupAuthFailure(err)) {
+      if (requestSetupUnlock(err)) {
+        ui.feedback = { state: "warn", message: `Unlock Brain settings above to test ${slot.label}.` };
+      } else {
         ui.verified = false;
         ui.feedback = {
           state: "error",
@@ -6329,7 +6748,9 @@
       loadSetupStatus({ silent: true });
     } catch (err) {
       ui.busy = null;
-      if (!handleSetupAuthFailure(err)) {
+      if (requestSetupUnlock(err)) {
+        ui.feedback = { state: "warn", message: `Unlock Brain settings above to remove ${slot.label}.` };
+      } else {
         ui.feedback = {
           state: "error",
           message: err.detail || err.message || `Could not remove ${slot.label}.`,
@@ -6504,23 +6925,31 @@
     card.dataset.configured = String(Boolean(slot.configured));
     card.replaceChildren();
 
-    // Header: Name + optional tag + status pill
+    // Header: Name + quiet sage dot when configured + status pill ONLY for live verification or errors
     const head = element("div", "slot-head");
     const titleCol = element("div", "slot-title-col");
     const nameRow = element("div", "slot-name-row");
     nameRow.append(element("h4", "slot-name", slot.label || slot.slot));
-    if (!slot.configured && meta.tag) {
+    if (slot.configured) {
+      const dot = element("span", "slot-configured-dot");
+      dot.setAttribute("aria-label", "Configured");
+      nameRow.append(dot);
+    } else if (meta.tag) {
       nameRow.append(element("span", "slot-tag", meta.tag));
     }
     titleCol.append(nameRow);
     if (meta.desc) titleCol.append(element("p", "slot-desc", meta.desc));
 
-    const pillInfo = slot.configured
-      ? formatStatusPill(ui.verified ? "verified" : "configured", true)
-      : formatStatusPill("missing", false);
-    const pill = element("span", "status-pill", pillInfo.label);
-    pill.dataset.tone = pillInfo.tone;
-    head.append(titleCol, pill);
+    head.append(titleCol);
+    if (ui.feedback?.state === "error") {
+      const pill = element("span", "status-pill", "Error");
+      pill.dataset.tone = "error";
+      head.append(pill);
+    } else if (slot.configured && ui.verified) {
+      const pill = element("span", "status-pill", "Verified");
+      pill.dataset.tone = "ok";
+      head.append(pill);
+    }
     card.append(head);
 
     // Docs link (validated http/https only); hide while OAuth device login shows its own activation link.
@@ -6613,38 +7042,38 @@
       let clientIdInput = null;
       let clientSecretInput = null;
 
-      if (slot.slot === "trakt" && ui.traktCustomApp && !ui.manualMode) {
-        const fields = element("div", "secret-form");
-        const idGroup = element("div", "secret-field-group");
-        const idLabel = element("label", "field-label", "Trakt Client ID (optional)");
-        idLabel.htmlFor = "trakt-client-id";
-        clientIdInput = element("input", "secret-input");
-        clientIdInput.id = "trakt-client-id";
-        clientIdInput.type = "text";
-        clientIdInput.autocomplete = "off";
-        clientIdInput.spellcheck = false;
-        clientIdInput.placeholder = "Paste Trakt Client ID";
-        idGroup.append(idLabel, clientIdInput);
-
-        const secGroup = element("div", "secret-field-group");
-        const secLabel = element("label", "field-label", "Trakt Client Secret (optional)");
-        secLabel.htmlFor = "trakt-client-secret";
-        clientSecretInput = element("input", "secret-input");
-        clientSecretInput.id = "trakt-client-secret";
-        clientSecretInput.type = "password";
-        clientSecretInput.autocomplete = "off";
-        clientSecretInput.spellcheck = false;
-        clientSecretInput.placeholder = "Paste Trakt Client Secret";
-        secGroup.append(secLabel, clientSecretInput);
-
-        fields.append(idGroup, secGroup);
-        card.append(fields);
-      }
-
       if (!ui.manualMode) {
+        const oauthForm = element("form", "secret-form");
+        oauthForm.noValidate = true;
+        if (slot.slot === "trakt" && ui.traktCustomApp) {
+          const idGroup = element("div", "secret-field-group");
+          const idLabel = element("label", "field-label", "Trakt Client ID (optional)");
+          idLabel.htmlFor = "trakt-client-id";
+          clientIdInput = element("input", "secret-input");
+          clientIdInput.id = "trakt-client-id";
+          clientIdInput.type = "text";
+          clientIdInput.autocomplete = "off";
+          clientIdInput.spellcheck = false;
+          clientIdInput.placeholder = "Paste Trakt Client ID";
+          idGroup.append(idLabel, clientIdInput);
+
+          const secGroup = element("div", "secret-field-group");
+          const secLabel = element("label", "field-label", "Trakt Client Secret (optional)");
+          secLabel.htmlFor = "trakt-client-secret";
+          clientSecretInput = element("input", "secret-input");
+          clientSecretInput.id = "trakt-client-secret";
+          clientSecretInput.type = "password";
+          clientSecretInput.autocomplete = "off";
+          clientSecretInput.spellcheck = false;
+          clientSecretInput.placeholder = "Paste Trakt Client Secret";
+          secGroup.append(secLabel, clientSecretInput);
+
+          oauthForm.append(idGroup, secGroup);
+        }
+
         const actions = element("div", "action-row");
         const startBtn = element("button", "btn-primary");
-        startBtn.type = "button";
+        startBtn.type = "submit";
         startBtn.disabled = Boolean(ui.busy);
         if (ui.busy === "starting") {
           startBtn.setAttribute("aria-busy", "true");
@@ -6652,16 +7081,6 @@
         } else {
           startBtn.textContent = `Sign in with ${slot.label}`;
         }
-        startBtn.addEventListener("click", () => {
-          haptic();
-          const extra = {};
-          if (clientIdInput && clientIdInput.value.trim()) extra.client_id = clientIdInput.value.trim();
-          if (clientSecretInput && clientSecretInput.value.trim()) {
-            extra.client_secret = clientSecretInput.value.trim();
-            clientSecretInput.value = "";
-          }
-          startOAuthFlow(slot, extra);
-        });
         actions.append(startBtn);
 
         if (ui.editing) {
@@ -6676,7 +7095,19 @@
           });
           actions.append(cancelBtn);
         }
-        card.append(actions);
+        oauthForm.append(actions);
+        oauthForm.addEventListener("submit", (event) => {
+          event.preventDefault();
+          haptic();
+          const extra = {};
+          if (clientIdInput && clientIdInput.value.trim()) extra.client_id = clientIdInput.value.trim();
+          if (clientSecretInput && clientSecretInput.value.trim()) {
+            extra.client_secret = clientSecretInput.value.trim();
+            clientSecretInput.value = "";
+          }
+          startOAuthFlow(slot, extra);
+        });
+        card.append(oauthForm);
 
         if (slot.slot === "trakt") {
           const appToggle = element(
@@ -6808,11 +7239,13 @@
 
     const copy = {
       catalog: ["Step 1 · Add a catalog key", "TMDb brings posters, synopses and search. Add a key below."],
-      playback: ["Step 2 · Connect playback", "Add Real-Debrid or another debrid service, or a stream addon, so Velvet can play."],
+      playback: ["Step 2 · Connect playback", "Add Real-Debrid or another debrid service, a local folder, a media server, or a stream addon."],
       tv: ["Step 3 · Open Velvet on a TV", "Open Velvet on your TV. It finds this brain on its own and appears here."],
     };
     const [title, detail] = allReady
-      ? ["All set", `Everything needed to browse and stream is active on ${setupStatus.brain_name || "your Velvet Brain"}.`]
+      ? [setupStatus.brain_name || "Velvet Brain", setupToken && setupStatus.setup_token_required && setupSessionUnlocked()
+          ? "Brain settings unlocked for this session."
+          : "Catalog, playback, and TV are connected."]
       : next
         ? copy[next.step]
         : ["Finish setup", "Check the providers below."];
@@ -6820,9 +7253,15 @@
     setText($("setup-progress-detail"), detail);
 
     const pill = $("setup-progress-pill");
-    const pillInfo = streamReady ? formatStatusPill("ready", true) : formatStatusPill("needs_setup", false);
-    pill.dataset.tone = pillInfo.tone;
-    setText(pill, pillInfo.label);
+    if (setupStatus.needs_setup === true) {
+      const pillInfo = formatStatusPill("needs_setup", false);
+      pill.hidden = false;
+      pill.dataset.tone = pillInfo.tone;
+      setText(pill, pillInfo.label);
+    } else {
+      // Never stack a green "Ready" pill beside finished steps or Brain name.
+      pill.hidden = true;
+    }
 
     renderReadiness();
 
@@ -6918,6 +7357,14 @@
     fragments.push(ensureAddonSection());
     populateAddonSection();
 
+    // Brain parity sections: Local Libraries, Media Servers (Jellyfin/Plex/WebDAV), Plugins.
+    fragments.push(ensureLocalLibrariesSection());
+    populateLocalLibrariesSection();
+    fragments.push(ensureAdaptersSection());
+    populateAdaptersSection();
+    fragments.push(ensurePluginsSection());
+    populatePluginsSection();
+
     if (extraSlots.length > 0) {
       const section = element("section", "setup-section");
       const head = element("div", "setup-section-head");
@@ -6936,8 +7383,13 @@
       $("setup-loading").hidden = false;
       renderInlineAlert($("setup-error"), null);
     }
-    // Viewer-initiated loads (open, tab switch, unlock) refresh stream sources alongside.
-    if (!silent && setupSheet.open) loadAddons();
+    // Viewer-initiated loads (open, tab switch, unlock) refresh stream sources & Brain sections alongside.
+    if (!silent && setupSheet.open) {
+      loadAddons();
+      loadSetupLocalLibraries();
+      loadSetupAdapters();
+      loadSetupPlugins();
+    }
 
     try {
       const data = await apiJson("/api/v1/setup/status", { timeoutMs: 12000 });
@@ -6958,8 +7410,12 @@
       updateTokenGate();
       if (setupSheet.open) {
         // Avoid replacing DOM if user is actively typing inside a password field.
-        const activeInSetup = document.activeElement instanceof HTMLInputElement
-          && $("setup-groups").contains(document.activeElement);
+        const activeEl = document.activeElement;
+        const activeInSetup = Boolean(
+          activeEl
+          && (activeEl.tagName === "INPUT" || (typeof HTMLInputElement !== "undefined" && activeEl instanceof HTMLInputElement))
+          && $("setup-groups").contains?.(activeEl),
+        );
         if (activeInSetup) renderSetupProgress();
         else renderSetupTab();
       }
@@ -7107,10 +7563,14 @@
     };
   }
 
-  /** Viewer-initiated actions that hit a 401 reveal the token gate and put the cursor in it. */
+  /** Viewer-initiated actions that hit a 401 reveal the token gate, scroll it into view, and focus it. */
   function requestSetupUnlock(err) {
     if (!handleSetupAuthFailure(err)) return false;
-    $("setup-token-input")?.focus();
+    if (activeSetupTab === "prefs") {
+      setActiveSetupTab("setup", { load: false, focus: false });
+    }
+    scrollSetupGateIntoView();
+    toast("Unlock Brain settings with a setup token first");
     return true;
   }
 
@@ -7867,7 +8327,7 @@
       feedbackNode.replaceChildren(element("span", "", `Audio profile updated to ${label}.`));
     } catch (err) {
       updateDeviceAudioSegmentInPlace(segment, current, false);
-      if (!handleSetupAuthFailure(err)) {
+      if (!requestSetupUnlock(err)) {
         const msg = err.detail || err.message || "Could not update audio profile.";
         deviceAudioFeedback.set(id, { state: "error", message: msg, hint: err.hint || null });
         feedbackNode.dataset.state = "error";
@@ -7911,9 +8371,14 @@
       derivedStatus === "ok" ? "healthy" : derivedStatus,
       derivedStatus === "ok",
     );
-    tabBadge.hidden = false;
-    tabBadge.dataset.tone = overall.tone;
-    setText(tabBadge, derivedStatus === "ok" ? "OK" : overall.label);
+    if (derivedStatus === "ok") {
+      // Stay quiet on the tab bar when Brain health is normal.
+      tabBadge.hidden = true;
+    } else {
+      tabBadge.hidden = false;
+      tabBadge.dataset.tone = overall.tone;
+      setText(tabBadge, overall.label);
+    }
 
     const cards = [];
 
@@ -7928,14 +8393,30 @@
     summaryHead.append(titleWrap, overallPill);
     summaryCard.append(summaryHead);
 
+    if (d.update?.update_available && d.update?.latest_version) {
+      const upd = element("div", "slot-feedback");
+      upd.dataset.state = "warn";
+      upd.append(element("span", "", `Update available: v${d.update.latest_version}`));
+      upd.append(element("span", "slot-feedback-hint", "Run velvet-brain update on your Brain host to upgrade."));
+      summaryCard.append(upd);
+    }
+
     const facts = element("dl", "facts");
     if (Number.isFinite(d.uptime_secs)) fact(facts, "Uptime", uptime(d.uptime_secs));
     if (d.ranker) fact(facts, "Ranker", d.ranker);
+    if (d.ffmpeg?.version || typeof d.ffmpeg?.available === "boolean") {
+      fact(facts, "FFmpeg", d.ffmpeg.available ? (d.ffmpeg.version || "Available") : "Not found");
+    }
     if (d.lan_url) fact(facts, "LAN", d.lan_url);
     if (d.tailscale_url) fact(facts, "Tailscale", d.tailscale_url);
     fact(facts, "Auth", d.require_auth ? "Token required" : "Open LAN");
     const plugins = Array.isArray(d.plugins) ? d.plugins : [];
     fact(facts, "Plugins", `${plugins.length} loaded`);
+    if (lanTelemetryData && typeof lanTelemetryData === "object") {
+      const active = Number(lanTelemetryData.active_sessions ?? lanTelemetryData.active ?? 0);
+      const hits = Number(lanTelemetryData.cache_hits ?? lanTelemetryData.readahead_hits ?? 0);
+      fact(facts, "LAN Ignition", `${active} active${hits ? ` · ${hits} prefetch hits` : ""}`);
+    }
     summaryCard.append(facts);
 
     if (plugins.length > 0) {
@@ -8192,6 +8673,31 @@
           box.append(audioBlock);
         }
 
+        if (dev.device_id && !dev.online) {
+          const rmRow = element("div", "action-row");
+          const rmBtn = element("button", "btn-ghost danger btn-compact", "Remove offline TV");
+          rmBtn.type = "button";
+          rmBtn.addEventListener("click", async () => {
+            haptic(8);
+            rmBtn.disabled = true;
+            try {
+              await apiJson(`/api/v1/devices/${encodeURIComponent(dev.device_id)}`, {
+                method: "DELETE",
+                timeoutMs: 12000,
+              });
+              devices.delete(dev.device_id);
+              render();
+              toast(`Removed ${dev.name || dev.device_id}`);
+              loadDiagnostics({ probe: false });
+            } catch (err) {
+              if (!requestSetupUnlock(err)) toast(err.detail || "Couldn’t remove TV");
+              rmBtn.disabled = false;
+            }
+          });
+          rmRow.append(rmBtn);
+          box.append(rmRow);
+        }
+
         tvCard.append(box);
       }
     }
@@ -8264,11 +8770,16 @@
 
     try {
       const path = probe ? "/api/v1/diagnostics?probe=1" : "/api/v1/diagnostics";
-      const data = await apiJson(path, { timeoutMs: probe ? 30000 : 12000 });
+      const [data, lanRes] = await Promise.all([
+        apiJson(path, { timeoutMs: probe ? 30000 : 12000 }),
+        apiJson("/api/v1/streams/lan/telemetry", { timeoutMs: 6000 }).catch(() => null),
+      ]);
       if (reqId !== diagnosticsReqId) return;
       diagnosticsData = data;
+      lanTelemetryData = lanRes;
       if (probe) diagnosticsProbed = true;
       if (setupToken) setupTokenPromptReason = null;
+      if (setupStatus) setupStatus.setup_unlocked = true;
       $("diag-loading").hidden = true;
       updateBrainSubtitle(data);
       updateTokenGate();
@@ -8304,11 +8815,852 @@
     }
   }
 
+  /* ---------- Setup Parity: Local Libraries, Media Servers (Adapters), Plugins ---------- */
+
+  let localLibsData = null;
+  let localLibsLocked = null;
+  let localLibsUnsupported = false;
+  let localLibsSection = null;
+  let localLibsOpenForm = false;
+  let localLibsFeedback = null;
+
+  let adaptersData = null;
+  let adaptersLocked = null;
+  let adaptersUnsupported = false;
+  let adaptersSection = null;
+  let adaptersOpenForm = false;
+  let adaptersFeedback = null;
+
+  let pluginsData = null;
+  let pluginsLocked = null;
+  let pluginsUnsupported = false;
+  let pluginsSection = null;
+  let pluginsOpenForm = false;
+  let pluginsFeedback = null;
+
+  async function loadSetupLocalLibraries() {
+    try {
+      const data = await apiJson("/api/v1/setup/local-libraries", { timeoutMs: 10000 });
+      localLibsUnsupported = false;
+      localLibsLocked = null;
+      localLibsData = data;
+    } catch (err) {
+      if (isUnsupportedError(err)) localLibsUnsupported = true;
+      else if (isSetupTokenError(err)) localLibsLocked = err;
+    }
+    populateLocalLibrariesSection();
+  }
+
+  function ensureLocalLibrariesSection() {
+    if (!localLibsSection) localLibsSection = element("section", "setup-section");
+    return localLibsSection;
+  }
+
+  function populateLocalLibrariesSection() {
+    const section = localLibsSection;
+    if (!section) return;
+    if (localLibsUnsupported) {
+      section.hidden = true;
+      section.replaceChildren();
+      return;
+    }
+    section.hidden = false;
+    const nodes = [];
+    const head = element("div", "setup-section-head");
+    head.append(
+      element("h3", "setup-section-title", "Local Libraries"),
+      element("span", "setup-section-sub", "Folders on your Brain host"),
+    );
+    nodes.push(head);
+
+    if (localLibsLocked && !setupSessionUnlocked()) {
+      const card = element("article", "slot-card");
+      card.append(element("p", "slot-desc", "Unlock Brain settings above to view or manage local folders."));
+      const btn = element("button", "btn-secondary btn-compact", "Unlock");
+      btn.type = "button";
+      btn.addEventListener("click", () => { haptic(6); requestSetupUnlock(localLibsLocked); });
+      const row = element("div", "action-row");
+      row.append(btn);
+      card.append(row);
+      nodes.push(card);
+      section.replaceChildren(...nodes);
+      return;
+    }
+
+    const libs = Array.isArray(localLibsData?.libraries) ? localLibsData.libraries : [];
+    for (const lib of libs) {
+      const card = element("article", "slot-card");
+      card.dataset.configured = String(lib.enabled !== false && lib.status === "ok");
+      const top = element("div", "slot-head");
+      const col = element("div", "slot-title-col");
+      const nameRow = element("div", "slot-name-row");
+      nameRow.append(element("h4", "slot-name", lib.name || lib.id));
+      if (lib.kind) nameRow.append(element("span", "slot-tag", lib.kind));
+      col.append(nameRow);
+      if (lib.path) col.append(element("p", "setup-meta-line", lib.path));
+      const count = Number(lib.counts?.matched ?? lib.counts?.items ?? 0);
+      const subParts = [count ? `${count} item${count === 1 ? "" : "s"}` : null, lib.scan?.scanning ? "Scanning…" : null].filter(Boolean);
+      if (subParts.length) col.append(element("p", "slot-desc", subParts.join(" · ")));
+      top.append(col);
+      if (lib.status && lib.status !== "ok") {
+        const pill = element("span", "status-pill", lib.status);
+        pill.dataset.tone = "warn";
+        top.append(pill);
+      }
+      card.append(top);
+      const actions = element("div", "action-row");
+      const rescan = element("button", "btn-secondary btn-compact", "Rescan");
+      rescan.type = "button";
+      rescan.addEventListener("click", async () => {
+        haptic();
+        rescan.disabled = true;
+        try {
+          await apiJson(`/api/v1/setup/local-libraries/${encodeURIComponent(lib.id)}/rescan`, { method: "POST", body: {}, timeoutMs: 15000 });
+          toast(`Rescanning ${lib.name || lib.id}`);
+          loadSetupLocalLibraries();
+        } catch (err) {
+          if (!requestSetupUnlock(err)) toast(err.detail || "Couldn’t start rescan");
+        } finally {
+          rescan.disabled = false;
+        }
+      });
+      const remove = element("button", "btn-ghost danger btn-compact", "Remove");
+      remove.type = "button";
+      remove.addEventListener("click", async () => {
+        haptic(8);
+        remove.disabled = true;
+        try {
+          await apiJson(`/api/v1/setup/local-libraries/${encodeURIComponent(lib.id)}`, { method: "DELETE", timeoutMs: 15000 });
+          toast(`Removed ${lib.name || lib.id}`);
+          loadSetupLocalLibraries();
+          loadSetupStatus({ silent: true });
+        } catch (err) {
+          if (!requestSetupUnlock(err)) toast(err.detail || "Couldn’t remove library");
+          remove.disabled = false;
+        }
+      });
+      actions.append(rescan, remove);
+      card.append(actions);
+      nodes.push(card);
+    }
+
+    const addCard = element("article", "slot-card");
+    if (!localLibsOpenForm) {
+      const btn = element("button", "btn-secondary btn-compact", "Add local folder");
+      btn.type = "button";
+      btn.addEventListener("click", () => { haptic(6); localLibsOpenForm = true; localLibsFeedback = null; populateLocalLibrariesSection(); });
+      const row = element("div", "action-row");
+      row.append(btn);
+      addCard.append(row);
+    } else {
+      const form = element("form", "setup-manage-form");
+      form.noValidate = true;
+      const nameIn = element("input", "secret-input");
+      nameIn.placeholder = "Folder name (e.g. Movies)";
+      const pathIn = element("input", "secret-input");
+      pathIn.placeholder = "Path on Brain host (e.g. /media/movies)";
+      const kindSel = element("select", "setup-select");
+      for (const [val, lbl] of [["movies", "Movies"], ["tv", "Series"], ["anime", "Anime"], ["mixed", "Mixed"]]) {
+        const opt = element("option", "", lbl);
+        opt.value = val;
+        kindSel.append(opt);
+      }
+      const actions = element("div", "action-row");
+      const saveBtn = element("button", "btn-primary btn-compact", "Add folder");
+      saveBtn.type = "submit";
+      const testBtn = element("button", "btn-secondary btn-compact", "Test path");
+      testBtn.type = "button";
+      const cancelBtn = element("button", "btn-ghost btn-compact", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", () => { haptic(6); localLibsOpenForm = false; localLibsFeedback = null; populateLocalLibrariesSection(); });
+      testBtn.addEventListener("click", async () => {
+        haptic();
+        const path = pathIn.value.trim();
+        if (!path) { localLibsFeedback = { state: "error", message: "Enter a folder path first." }; populateLocalLibrariesSection(); return; }
+        testBtn.disabled = true;
+        try {
+          const res = await apiJson("/api/v1/setup/local-libraries/test", { method: "POST", body: { path }, timeoutMs: 12000 });
+          localLibsFeedback = { state: res?.ok !== false ? "ok" : "warn", message: res?.message || (res?.ok !== false ? "Folder is readable." : "Folder check returned a warning.") };
+        } catch (err) {
+          if (!requestSetupUnlock(err)) localLibsFeedback = { state: "error", message: err.detail || "Path check failed.", hint: err.hint || null };
+        } finally {
+          testBtn.disabled = false;
+          populateLocalLibrariesSection();
+        }
+      });
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        haptic();
+        const name = nameIn.value.trim();
+        const path = pathIn.value.trim();
+        if (!name || !path) { localLibsFeedback = { state: "error", message: "Enter both a name and folder path." }; populateLocalLibrariesSection(); return; }
+        saveBtn.disabled = true;
+        try {
+          await apiJson("/api/v1/setup/local-libraries", { method: "POST", body: { name, path, kind: kindSel.value }, timeoutMs: 15000 });
+          localLibsOpenForm = false;
+          localLibsFeedback = null;
+          toast(`Added ${name}`);
+          loadSetupLocalLibraries();
+          loadSetupStatus({ silent: true });
+        } catch (err) {
+          if (!requestSetupUnlock(err)) localLibsFeedback = { state: "error", message: err.detail || "Couldn’t add folder.", hint: err.hint || null };
+          saveBtn.disabled = false;
+          populateLocalLibrariesSection();
+        }
+      });
+      actions.append(saveBtn, testBtn, cancelBtn);
+      form.append(nameIn, pathIn, kindSel, actions);
+      addCard.append(form);
+    }
+    const fb = buildFeedbackNode(localLibsFeedback, "locallibs");
+    if (fb) addCard.append(fb);
+    nodes.push(addCard);
+    section.replaceChildren(...nodes);
+  }
+
+  async function loadSetupAdapters() {
+    try {
+      const data = await apiJson("/api/v1/setup/adapters", { timeoutMs: 10000 });
+      adaptersUnsupported = false;
+      adaptersLocked = null;
+      adaptersData = data;
+    } catch (err) {
+      if (isUnsupportedError(err)) adaptersUnsupported = true;
+      else if (isSetupTokenError(err)) adaptersLocked = err;
+    }
+    populateAdaptersSection();
+  }
+
+  function ensureAdaptersSection() {
+    if (!adaptersSection) adaptersSection = element("section", "setup-section");
+    return adaptersSection;
+  }
+
+  function populateAdaptersSection() {
+    const section = adaptersSection;
+    if (!section) return;
+    if (adaptersUnsupported) {
+      section.hidden = true;
+      section.replaceChildren();
+      return;
+    }
+    section.hidden = false;
+    const nodes = [];
+    const head = element("div", "setup-section-head");
+    head.append(
+      element("h3", "setup-section-title", "Media Servers"),
+      element("span", "setup-section-sub", "Jellyfin · Plex · WebDAV"),
+    );
+    nodes.push(head);
+
+    if (adaptersLocked && !setupSessionUnlocked()) {
+      const card = element("article", "slot-card");
+      card.append(element("p", "slot-desc", "Unlock Brain settings above to view or connect Jellyfin, Plex, or WebDAV servers."));
+      const btn = element("button", "btn-secondary btn-compact", "Unlock");
+      btn.type = "button";
+      btn.addEventListener("click", () => { haptic(6); requestSetupUnlock(adaptersLocked); });
+      const row = element("div", "action-row");
+      row.append(btn);
+      card.append(row);
+      nodes.push(card);
+      section.replaceChildren(...nodes);
+      return;
+    }
+
+    const list = Array.isArray(adaptersData?.adapters) ? adaptersData.adapters : [];
+    for (const adapter of list) {
+      const card = element("article", "slot-card");
+      card.dataset.configured = String(adapter.status === "ok" || adapter.enabled !== false);
+      const top = element("div", "slot-head");
+      const col = element("div", "slot-title-col");
+      const nameRow = element("div", "slot-name-row");
+      nameRow.append(element("h4", "slot-name", adapter.name || adapter.id));
+      if (adapter.kind) nameRow.append(element("span", "slot-tag", adapter.kind));
+      col.append(nameRow);
+      if (adapter.origin) col.append(element("p", "setup-meta-line", adapter.origin));
+      if (adapter.problem) col.append(element("p", "field-error", adapter.problem));
+      top.append(col);
+      if (adapter.status === "invalid" || adapter.status === "unreachable") {
+        const info = formatStatusPill(adapter.status);
+        const pill = element("span", "status-pill", info.label);
+        pill.dataset.tone = info.tone;
+        top.append(pill);
+      }
+      card.append(top);
+      const actions = element("div", "action-row");
+      const syncBtn = element("button", "btn-secondary btn-compact", "Sync");
+      syncBtn.type = "button";
+      syncBtn.addEventListener("click", async () => {
+        haptic();
+        syncBtn.disabled = true;
+        try {
+          await apiJson(`/api/v1/setup/adapters/${encodeURIComponent(adapter.id)}/sync`, { method: "POST", body: {}, timeoutMs: 25000 });
+          toast(`Synced ${adapter.name || adapter.id}`);
+          loadSetupAdapters();
+        } catch (err) {
+          if (!requestSetupUnlock(err)) toast(err.detail || "Couldn’t sync server");
+        } finally {
+          syncBtn.disabled = false;
+        }
+      });
+      const testBtn = element("button", "btn-ghost btn-compact", "Test");
+      testBtn.type = "button";
+      testBtn.addEventListener("click", async () => {
+        haptic();
+        testBtn.disabled = true;
+        try {
+          const res = await apiJson("/api/v1/setup/adapters/validate", { method: "POST", body: { id: adapter.id }, timeoutMs: 15000 });
+          toast(res?.valid ? `Connected to ${res.server_name || adapter.name}` : (res?.problem || "Server check failed"));
+          loadSetupAdapters();
+        } catch (err) {
+          if (!requestSetupUnlock(err)) toast(err.detail || "Server check failed");
+        } finally {
+          testBtn.disabled = false;
+        }
+      });
+      const rmBtn = element("button", "btn-ghost danger btn-compact", "Remove");
+      rmBtn.type = "button";
+      rmBtn.addEventListener("click", async () => {
+        haptic(8);
+        rmBtn.disabled = true;
+        try {
+          await apiJson("/api/v1/setup/adapters", { method: "POST", body: { id: adapter.id, clear: true, validate: false }, timeoutMs: 15000 });
+          toast(`Removed ${adapter.name || adapter.id}`);
+          loadSetupAdapters();
+          loadSetupStatus({ silent: true });
+        } catch (err) {
+          if (!requestSetupUnlock(err)) toast(err.detail || "Couldn’t remove server");
+          rmBtn.disabled = false;
+        }
+      });
+      actions.append(syncBtn, testBtn, rmBtn);
+      card.append(actions);
+      nodes.push(card);
+    }
+
+    const addCard = element("article", "slot-card");
+    if (!adaptersOpenForm) {
+      const btn = element("button", "btn-secondary btn-compact", "Connect media server");
+      btn.type = "button";
+      btn.addEventListener("click", () => { haptic(6); adaptersOpenForm = true; adaptersFeedback = null; populateAdaptersSection(); });
+      const row = element("div", "action-row");
+      row.append(btn);
+      addCard.append(row);
+    } else {
+      const form = element("form", "setup-manage-form");
+      form.noValidate = true;
+      const kindSel = element("select", "setup-select");
+      for (const [val, lbl] of [["jellyfin", "Jellyfin"], ["plex", "Plex"], ["webdav", "WebDAV"]]) {
+        const opt = element("option", "", lbl);
+        opt.value = val;
+        kindSel.append(opt);
+      }
+      const nameIn = element("input", "secret-input");
+      nameIn.placeholder = "Server name (optional)";
+      const urlIn = element("input", "secret-input");
+      urlIn.placeholder = "Server URL (e.g. http://192.168.1.10:8096)";
+      const tokenIn = element("input", "secret-input");
+      tokenIn.type = "password";
+      tokenIn.placeholder = "API key / Plex token (or leave blank for WebDAV)";
+      const userIn = element("input", "secret-input");
+      userIn.placeholder = "WebDAV username (optional)";
+      const passIn = element("input", "secret-input");
+      passIn.type = "password";
+      passIn.placeholder = "WebDAV password (optional)";
+      const syncCredFields = () => {
+        const isDav = kindSel.value === "webdav";
+        tokenIn.hidden = isDav;
+        userIn.hidden = !isDav;
+        passIn.hidden = !isDav;
+      };
+      kindSel.addEventListener("change", syncCredFields);
+      syncCredFields();
+      const actions = element("div", "action-row");
+      const saveBtn = element("button", "btn-primary btn-compact", "Save & Verify");
+      saveBtn.type = "submit";
+      const cancelBtn = element("button", "btn-ghost btn-compact", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", () => { haptic(6); adaptersOpenForm = false; adaptersFeedback = null; populateAdaptersSection(); });
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        haptic();
+        const url = urlIn.value.trim();
+        if (!url) { adaptersFeedback = { state: "error", message: "Enter a server URL first." }; populateAdaptersSection(); return; }
+        const body = { kind: kindSel.value, url, validate: true, persist: true };
+        if (nameIn.value.trim()) body.name = nameIn.value.trim();
+        if (kindSel.value === "webdav") {
+          if (userIn.value.trim()) body.username = userIn.value.trim();
+          if (passIn.value.trim()) body.password = passIn.value.trim();
+        } else if (tokenIn.value.trim()) {
+          body.token = tokenIn.value.trim();
+        }
+        saveBtn.disabled = true;
+        try {
+          await apiJson("/api/v1/setup/adapters", { method: "POST", body, timeoutMs: 25000 });
+          tokenIn.value = "";
+          passIn.value = "";
+          adaptersOpenForm = false;
+          adaptersFeedback = null;
+          toast("Media server connected");
+          loadSetupAdapters();
+          loadSetupStatus({ silent: true });
+        } catch (err) {
+          if (!requestSetupUnlock(err)) adaptersFeedback = { state: "error", message: err.detail || "Couldn’t connect media server.", hint: err.hint || null };
+          saveBtn.disabled = false;
+          populateAdaptersSection();
+        }
+      });
+      actions.append(saveBtn, cancelBtn);
+      form.append(kindSel, nameIn, urlIn, tokenIn, userIn, passIn, actions);
+      addCard.append(form);
+    }
+    const fb = buildFeedbackNode(adaptersFeedback, "adapters");
+    if (fb) addCard.append(fb);
+    nodes.push(addCard);
+    section.replaceChildren(...nodes);
+  }
+
+  async function loadSetupPlugins() {
+    try {
+      const data = await apiJson("/api/v1/setup/plugins", { timeoutMs: 10000 });
+      pluginsUnsupported = false;
+      pluginsLocked = null;
+      pluginsData = data;
+    } catch (err) {
+      if (isUnsupportedError(err)) pluginsUnsupported = true;
+      else if (isSetupTokenError(err)) pluginsLocked = err;
+    }
+    populatePluginsSection();
+  }
+
+  function ensurePluginsSection() {
+    if (!pluginsSection) pluginsSection = element("section", "setup-section");
+    return pluginsSection;
+  }
+
+  function populatePluginsSection() {
+    const section = pluginsSection;
+    if (!section) return;
+    if (pluginsUnsupported) {
+      section.hidden = true;
+      section.replaceChildren();
+      return;
+    }
+    section.hidden = false;
+    const nodes = [];
+    const head = element("div", "setup-section-head");
+    const list = Array.isArray(pluginsData?.plugins) ? pluginsData.plugins : [];
+    head.append(
+      element("h3", "setup-section-title", "Plugins"),
+      element("span", "setup-section-sub", list.length ? `${list.length} installed` : "Wasm components"),
+    );
+    nodes.push(head);
+
+    if (pluginsLocked && !setupSessionUnlocked()) {
+      const card = element("article", "slot-card");
+      card.append(element("p", "slot-desc", "Unlock Brain settings above to view or install Wasm plugins."));
+      const btn = element("button", "btn-secondary btn-compact", "Unlock");
+      btn.type = "button";
+      btn.addEventListener("click", () => { haptic(6); requestSetupUnlock(pluginsLocked); });
+      const row = element("div", "action-row");
+      row.append(btn);
+      card.append(row);
+      nodes.push(card);
+      section.replaceChildren(...nodes);
+      return;
+    }
+
+    if (list.length > 0) {
+      const details = element("details", "panel setup-optional");
+      const summary = element("summary", "setup-optional-summary");
+      const left = element("span", "setup-optional-left");
+      left.append(element("span", "setup-optional-title", "Installed plugins"), element("span", "setup-optional-meta", `${list.length}`));
+      summary.append(left);
+      const ul = element("ul", "plugin-list");
+      for (const p of list) {
+        const li = element("li", "plugin-item");
+        const label = p.version ? `${p.name || p.id} · v${p.version}` : (p.name || p.id);
+        li.append(element("span", "", label));
+        const right = element("span", "plugin-roles");
+        for (const role of p.roles || []) right.append(element("span", "micro-chip", role));
+        if (p.removable === true) {
+          const rm = element("button", "text-button compact-link", "Remove");
+          rm.type = "button";
+          rm.addEventListener("click", async () => {
+            haptic(8);
+            rm.disabled = true;
+            try {
+              await apiJson(`/api/v1/setup/plugins/${encodeURIComponent(p.id)}`, { method: "DELETE", timeoutMs: 20000 });
+              toast(`Removed ${p.name || p.id}`);
+              loadSetupPlugins();
+              loadSetupStatus({ silent: true });
+            } catch (err) {
+              if (!requestSetupUnlock(err)) toast(err.detail || "Couldn’t remove plugin");
+              rm.disabled = false;
+            }
+          });
+          right.append(rm);
+        }
+        li.append(right);
+        ul.append(li);
+      }
+      details.append(summary, ul);
+      nodes.push(details);
+    }
+
+    const addCard = element("article", "slot-card");
+    if (!pluginsOpenForm) {
+      const btn = element("button", "btn-secondary btn-compact", "Install plugin or pack");
+      btn.type = "button";
+      btn.addEventListener("click", () => { haptic(6); pluginsOpenForm = true; pluginsFeedback = null; populatePluginsSection(); });
+      const row = element("div", "action-row");
+      row.append(btn);
+      addCard.append(row);
+    } else {
+      const form = element("form", "setup-manage-form");
+      form.noValidate = true;
+      const urlIn = element("input", "secret-input");
+      urlIn.placeholder = "HTTPS plugin or .tar.gz release URL";
+      const shaIn = element("input", "secret-input");
+      shaIn.placeholder = "SHA-256 checksum (optional for GitHub releases)";
+      const actions = element("div", "action-row");
+      const saveBtn = element("button", "btn-primary btn-compact", "Install");
+      saveBtn.type = "submit";
+      const cancelBtn = element("button", "btn-ghost btn-compact", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.addEventListener("click", () => { haptic(6); pluginsOpenForm = false; pluginsFeedback = null; populatePluginsSection(); });
+      form.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        haptic();
+        const url = urlIn.value.trim();
+        if (!url) { pluginsFeedback = { state: "error", message: "Enter an HTTPS plugin URL first." }; populatePluginsSection(); return; }
+        const body = { url };
+        if (shaIn.value.trim()) body.sha256 = shaIn.value.trim();
+        saveBtn.disabled = true;
+        try {
+          await apiJson("/api/v1/setup/plugins/install", { method: "POST", body, timeoutMs: 45000 });
+          pluginsOpenForm = false;
+          pluginsFeedback = null;
+          toast("Plugin installed");
+          loadSetupPlugins();
+          loadSetupStatus({ silent: true });
+        } catch (err) {
+          if (!requestSetupUnlock(err)) pluginsFeedback = { state: "error", message: err.detail || "Plugin install failed.", hint: err.hint || null };
+          saveBtn.disabled = false;
+          populatePluginsSection();
+        }
+      });
+      actions.append(saveBtn, cancelBtn);
+      form.append(urlIn, shaIn, actions);
+      addCard.append(form);
+    }
+    const fb = buildFeedbackNode(pluginsFeedback, "plugins");
+    if (fb) addCard.append(fb);
+    nodes.push(addCard);
+    section.replaceChildren(...nodes);
+  }
+
+  /* ---------- Household Playback & Subtitle Preferences ---------- */
+
+  const PLAYBACK_PREFS_PATH = "/api/v1/playback/prefs";
+  const PLAYBACK_PREFS_CACHE_KEY = "velvet.playback_prefs";
+  const DEFAULT_PLAYBACK_PREFS = {
+    subtitle_default: "on",
+    subtitle_lang: "device_default",
+    subtitle_translate_foreign: true,
+    subtitle_style: "minimal",
+    subtitle_opacity: "default",
+    subtitle_color: "white",
+    subtitle_size: "default",
+    subtitle_position: "default",
+    subtitle_stream_styling: "velvet",
+    subtitle_speaker_sfx: true,
+    audio_lang: "original",
+    volume_leveling: false,
+    seek_step_secs: 15,
+    auto_play_next: true,
+    skip_segments: "ask",
+    chapters: false,
+    rev: 0,
+  };
+
+  function readCachedPlaybackPrefs() {
+    try {
+      const parsed = JSON.parse(readPreference(PLAYBACK_PREFS_CACHE_KEY) || "null");
+      if (parsed && typeof parsed === "object") return { ...DEFAULT_PLAYBACK_PREFS, ...parsed };
+    } catch { /* ignore */ }
+    return { ...DEFAULT_PLAYBACK_PREFS };
+  }
+
+  let playbackPrefs = readCachedPlaybackPrefs();
+
+  function applySkipStepUi() {
+    const step = currentSeekStepSecs();
+    for (const button of document.querySelectorAll("[data-skip]")) {
+      const dir = Number(button.dataset.skip) < 0 ? -1 : 1;
+      setText(button, dir < 0 ? `−${step}` : `+${step}`);
+    }
+    const back = $("watch-back");
+    const fwd = $("watch-forward");
+    const fsBack = $("watch-fs-back");
+    const fsFwd = $("watch-fs-forward");
+    if (back) { setText(back, `−${step}`); setAttr(back, "aria-label", `Back ${step} seconds`); }
+    if (fwd) { setText(fwd, `+${step}`); setAttr(fwd, "aria-label", `Forward ${step} seconds`); }
+    if (fsBack) { setText(fsBack, `−${step}`); setAttr(fsBack, "aria-label", `Back ${step} seconds`); }
+    if (fsFwd) { setText(fsFwd, `+${step}`); setAttr(fsFwd, "aria-label", `Forward ${step} seconds`); }
+  }
+
+  function applySubtitleAppearanceToStage() {
+    const stage = $("watch-stage");
+    const preview = $("pref-sub-preview");
+    for (const node of [stage, preview]) {
+      if (!node?.dataset) continue;
+      node.dataset.subStyle = playbackPrefs.subtitle_style || "minimal";
+      node.dataset.subOpacity = playbackPrefs.subtitle_opacity || "default";
+      node.dataset.subColor = playbackPrefs.subtitle_color || "white";
+      node.dataset.subSize = playbackPrefs.subtitle_size || "default";
+      node.dataset.subPosition = playbackPrefs.subtitle_position || "default";
+      node.dataset.subStream = playbackPrefs.subtitle_stream_styling || "velvet";
+      node.dataset.subSfx = String(playbackPrefs.subtitle_speaker_sfx !== false);
+    }
+  }
+
+  function applyPlaybackPrefs(incoming) {
+    if (!incoming || typeof incoming !== "object") return;
+    if (Number.isInteger(incoming.rev) && incoming.rev < playbackPrefs.rev) return;
+    playbackPrefs = {
+      ...playbackPrefs,
+      ...incoming,
+      rev: Number.isInteger(incoming.rev) ? incoming.rev : playbackPrefs.rev,
+    };
+    writePreference(PLAYBACK_PREFS_CACHE_KEY, JSON.stringify(playbackPrefs));
+    applySkipStepUi();
+    applySubtitleAppearanceToStage();
+    renderPreferences();
+  }
+
+  async function loadPlaybackPrefs() {
+    try {
+      const data = await getJson(PLAYBACK_PREFS_PATH);
+      if (data && typeof data === "object") applyPlaybackPrefs(data);
+    } catch { /* older brain or offline: local cache holds current prefs */ }
+  }
+
+  async function patchPlaybackPrefs(patch) {
+    const prev = { ...playbackPrefs };
+    playbackPrefs = { ...playbackPrefs, ...patch };
+    writePreference(PLAYBACK_PREFS_CACHE_KEY, JSON.stringify(playbackPrefs));
+    applySkipStepUi();
+    applySubtitleAppearanceToStage();
+    renderPreferences();
+    try {
+      const updated = await apiJson(PLAYBACK_PREFS_PATH, {
+        method: "POST",
+        body: patch,
+        includeSetupToken: false,
+        timeoutMs: 10000,
+      });
+      if (updated && typeof updated === "object") applyPlaybackPrefs(updated);
+    } catch (err) {
+      if (!isUnsupportedError(err)) {
+        playbackPrefs = prev;
+        writePreference(PLAYBACK_PREFS_CACHE_KEY, JSON.stringify(playbackPrefs));
+        applySkipStepUi();
+        applySubtitleAppearanceToStage();
+        renderPreferences();
+        toast("Couldn’t save preference");
+      }
+    }
+  }
+
+  function renderPreferences() {
+    const panel = $("panel-prefs");
+    if (!panel) return;
+    for (const btn of panel.querySelectorAll("[data-pref]")) {
+      const key = btn.dataset.pref;
+      const checked = String(playbackPrefs[key]) === btn.dataset.value;
+      btn.setAttribute("aria-checked", String(checked));
+      btn.tabIndex = checked ? 0 : -1;
+    }
+    for (const btn of panel.querySelectorAll("[data-pref-num]")) {
+      const key = btn.dataset.prefNum;
+      const checked = Number(playbackPrefs[key]) === Number(btn.dataset.value);
+      btn.setAttribute("aria-checked", String(checked));
+      btn.tabIndex = checked ? 0 : -1;
+    }
+    for (const sw of panel.querySelectorAll("[data-pref-bool]")) {
+      const key = sw.dataset.prefBool;
+      sw.setAttribute("aria-checked", String(Boolean(playbackPrefs[key])));
+    }
+    const langRow = $("pref-sub-lang-row");
+    if (langRow) langRow.hidden = playbackPrefs.subtitle_default === "off";
+    const opRow = $("pref-sub-opacity-row");
+    if (opRow) opRow.hidden = playbackPrefs.subtitle_style !== "glass";
+    const sfxRow = $("pref-sub-sfx");
+    if (sfxRow) sfxRow.hidden = playbackPrefs.subtitle_stream_styling !== "velvet";
+
+    applySubtitleAppearanceToStage();
+
+    // Lights out summary
+    const lo = savedLightsOut();
+    setText(
+      $("pref-lights-out-value"),
+      lo === null
+        ? "Off · Pick a time to filter Tonight’s films."
+        : `${lightsOutLabel(lo)} · Films on Tonight end 10 minutes before this time.`,
+    );
+
+    // Pad mode sync
+    for (const radio of $("pref-pad-mode")?.children || []) {
+      const checked = radio.dataset?.prefPad === padMode;
+      radio.setAttribute?.("aria-checked", String(checked));
+      radio.tabIndex = checked ? 0 : -1;
+    }
+
+    // External player preference
+    const extRow = $("pref-ext-player-row");
+    const extList = $("pref-ext-player");
+    if (extRow && extList && typeof herePlayers === "function") {
+      const players = herePlayers();
+      const saved = readPreference("velvet.player") || "";
+      extRow.hidden = players.length === 0;
+      if (players.length) {
+        const opts = [{ id: "", label: "Ask" }, ...players.map((p) => ({ id: p.id, label: p.name }))];
+        extList.replaceChildren(...opts.map((opt) => {
+          const btn = element("button", "chip quiet", opt.label);
+          btn.type = "button";
+          btn.setAttribute("role", "radio");
+          const checked = saved === opt.id;
+          btn.setAttribute("aria-checked", String(checked));
+          btn.tabIndex = checked ? 0 : -1;
+          btn.addEventListener("click", () => {
+            haptic();
+            writePreference("velvet.player", opt.id);
+            renderPreferences();
+            if (watchActive()) renderWatch();
+          });
+          return btn;
+        }));
+      }
+    }
+
+    // Saved audience viewers
+    const viewersRow = $("pref-viewers-row");
+    const viewersList = $("pref-viewers-list");
+    if (viewersRow && viewersList && typeof readViewers === "function") {
+      const viewers = readViewers();
+      viewersRow.hidden = viewers.length === 0;
+      viewersList.replaceChildren(...viewers.map((name) => {
+        const tag = element("span", "viewer-tag");
+        tag.append(element("span", "", name));
+        const rm = element("button", "viewer-tag-remove");
+        rm.type = "button";
+        rm.setAttribute("aria-label", `Remove ${name}`);
+        rm.append(svgIcon("i-close"));
+        rm.addEventListener("click", () => {
+          haptic(6);
+          removeViewer(name);
+        });
+        tag.append(rm);
+        return tag;
+      }));
+    }
+
+    // Mirror TV audio profile selectors right into Preferences when TVs are known
+    const tvSection = $("prefs-tv-audio-section");
+    const tvList = $("prefs-tv-audio-list");
+    if (tvSection && tvList) {
+      const knownTvs = diagnosticsData?.devices?.length
+        ? diagnosticsData.devices
+        : [...devices.values()].map((d) => ({ device_id: d.id, name: d.name, model: d.model, online: d.online, profile: d.profile }));
+      tvSection.hidden = knownTvs.length === 0;
+      if (knownTvs.length > 0) {
+        tvList.replaceChildren(...knownTvs.map((dev) => {
+          const card = element("article", "slot-card pref-card");
+          const head = element("div", "slot-head");
+          head.append(element("h4", "slot-name", dev.name || dev.device_id || "TV"));
+          card.append(head);
+          const segment = element("div", "audio-segment");
+          segment.setAttribute("role", "radiogroup");
+          segment.setAttribute("aria-label", `${dev.name || "TV"} audio output`);
+          const fb = element("div", "slot-feedback");
+          fb.hidden = true;
+          const currentAudio = dev.profile?.audio_output ?? dev.audio_output ?? null;
+          for (const opt of AUDIO_PROFILES) {
+            const btn = element("button", "audio-option", opt.label);
+            btn.type = "button";
+            btn.setAttribute("role", "radio");
+            btn.dataset.audioOutput = opt.value;
+            const checked = currentAudio === opt.value;
+            btn.setAttribute("aria-checked", String(checked));
+            btn.tabIndex = checked ? 0 : -1;
+            btn.addEventListener("click", () => {
+              haptic();
+              updateDeviceAudioProfile(dev, opt.value, segment, fb);
+            });
+            segment.append(btn);
+          }
+          if (!segment.querySelector('[role="radio"][aria-checked="true"]')) {
+            const first = segment.querySelector('[role="radio"]');
+            if (first) first.tabIndex = 0;
+          }
+          radioKeys(segment);
+          card.append(segment, fb);
+          return card;
+        }));
+      }
+    }
+  }
+
+  // Wire Preferences tab controls once.
+  (() => {
+    const panel = $("panel-prefs");
+    if (!panel) return;
+    for (const btn of panel.querySelectorAll("[data-pref]")) {
+      btn.addEventListener("click", () => {
+        haptic();
+        patchPlaybackPrefs({ [btn.dataset.pref]: btn.dataset.value });
+      });
+    }
+    for (const btn of panel.querySelectorAll("[data-pref-num]")) {
+      btn.addEventListener("click", () => {
+        haptic();
+        patchPlaybackPrefs({ [btn.dataset.prefNum]: Number(btn.dataset.value) });
+      });
+    }
+    for (const sw of panel.querySelectorAll("[data-pref-bool]")) {
+      sw.addEventListener("click", () => {
+        haptic();
+        const key = sw.dataset.prefBool;
+        patchPlaybackPrefs({ [key]: !playbackPrefs[key] });
+      });
+    }
+    for (const group of panel.querySelectorAll('[role="radiogroup"]')) radioKeys(group);
+    $("pref-lights-out-edit")?.addEventListener("click", () => {
+      haptic();
+      openLightsOutSheet();
+    });
+    for (const radio of $("pref-pad-mode")?.children || []) {
+      radio.addEventListener("click", () => {
+        haptic();
+        applyPadMode(radio.dataset?.prefPad, { persist: true });
+      });
+    }
+    applySkipStepUi();
+    applySubtitleAppearanceToStage();
+  })();
+
   /* ---------- Setup & Diagnostics event wiring ---------- */
 
   $("open-setup").addEventListener("click", () => {
     haptic();
-    openSetupSheet("setup");
+    openSetupSheet();
+  });
+
+  $("setup-open-pairing")?.addEventListener("click", () => {
+    haptic();
+    setupSheet.close?.();
+    openPairing();
   });
 
   $("setup-banner-open").addEventListener("click", () => {
@@ -8345,45 +9697,113 @@
     setActiveSetupTab(tabs[nextIndex].dataset.tab, { load: true, focus: true });
   });
 
-  $("setup-token-form").addEventListener("submit", (event) => {
+  $("setup-token-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     haptic();
     const input = $("setup-token-input");
-    const val = input.value.trim();
+    const submitBtn = $("setup-token-submit");
+    const errNode = $("setup-token-error");
+    const val = extractSetupTokenInput(input.value);
     if (!val) {
       input.setAttribute("aria-invalid", "true");
-      const errNode = $("setup-token-error");
       errNode.hidden = false;
-      setText(errNode, "Paste a setup token first.");
+      setText(errNode, "Paste a setup link or 64-character token first.");
       input.focus();
       return;
     }
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      setBusyLabel(submitBtn, true, "Unlocking…", "Unlock");
+    }
     setSetupToken(val);
-    input.value = "";
-    input.removeAttribute("aria-invalid");
-    setupTokenPromptReason = null;
-    updateTokenGate();
-    toast("Setup session unlocked");
-    if (activeSetupTab === "diagnostics") {
-      loadDiagnostics({ probe: false });
-      loadSetupStatus({ silent: true });
-    } else {
-      loadSetupStatus({ silent: false });
+    try {
+      const status = await apiJson("/api/v1/setup/status", { timeoutMs: 12000 });
+      // Verify the Brain actually accepted the token (new Brain sets setup_unlocked; older Brains probed via /addons).
+      let accepted = typeof status?.setup_unlocked === "boolean" ? status.setup_unlocked : true;
+      if (typeof status?.setup_unlocked !== "boolean") {
+        try {
+          await apiJson("/api/v1/setup/addons", { timeoutMs: 10000 });
+          accepted = true;
+        } catch (probeErr) {
+          if (isSetupTokenError(probeErr)) accepted = false;
+        }
+      }
+      if (!accepted) {
+        setSetupToken(null);
+        setupStatus = status || setupStatus;
+        setupTokenPromptReason = {
+          error: "That setup token wasn’t accepted or has expired. Run velvet-brain setup-url on your Brain host for a fresh one.",
+          hint: null,
+        };
+        input.setAttribute("aria-invalid", "true");
+        updateTokenGate();
+        input.focus();
+        return;
+      }
+      setupStatus = status;
+      input.value = "";
+      input.removeAttribute("aria-invalid");
+      setupTokenPromptReason = null;
+      updateBrainSubtitle(status);
+      updateSetupCue();
+      updateTokenGate();
+      toast("Brain settings unlocked");
+      if (activeSetupTab === "diagnostics") {
+        loadDiagnostics({ probe: false });
+      } else {
+        renderSetupTab();
+        loadAddons();
+        loadSetupLocalLibraries();
+        loadSetupAdapters();
+        loadSetupPlugins();
+      }
+    } catch (err) {
+      setSetupToken(null);
+      input.setAttribute("aria-invalid", "true");
+      errNode.hidden = false;
+      setText(errNode, err.detail || "Could not verify setup token with your Velvet Brain.");
+      input.focus();
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        setBusyLabel(submitBtn, false, "Unlocking…", "Unlock");
+      }
     }
   });
 
   $("setup-token-clear").addEventListener("click", () => {
     haptic(6);
     setSetupToken(null);
+    if (setupStatus) setupStatus.setup_unlocked = false;
     setupTokenPromptReason = null;
     updateTokenGate();
-    toast("Setup token cleared");
+    renderSetupProgress();
+    toast("Brain settings locked");
   });
 
   $("diag-probe").addEventListener("click", () => {
     if (diagnosticsProbing) return;
     haptic();
     loadDiagnostics({ probe: true });
+  });
+
+  $("diag-reload")?.addEventListener("click", async () => {
+    const btn = $("diag-reload");
+    haptic();
+    if (btn) btn.disabled = true;
+    try {
+      const status = await apiJson("/api/v1/admin/reload", { method: "POST", body: {}, timeoutMs: 15000 });
+      if (status && typeof status === "object") {
+        setupStatus = status;
+        updateSetupCue();
+      }
+      toast("Brain config reloaded");
+      loadDiagnostics({ probe: false });
+    } catch (err) {
+      if (!requestSetupUnlock(err)) toast(err.detail || "Couldn’t reload Brain config");
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   });
 
   $("diag-copy").addEventListener("click", async () => {
@@ -9862,15 +11282,36 @@
    */
   function autoPickSubtitle(session) {
     if (watch.subTouched || !session) return false;
+    const defaultMode = playbackPrefs?.subtitle_default || "on";
+    if (defaultMode === "off") {
+      if (watch.subId === -1) return false;
+      watch.subId = -1;
+      return true;
+    }
+    const prefLang = playbackPrefs?.subtitle_lang && playbackPrefs.subtitle_lang !== "device_default"
+      ? playbackPrefs.subtitle_lang
+      : session.preferred_subtitle_lang;
+    if (defaultMode === "forced_only") {
+      const forced = (session.subtitles || []).filter((t) => t && t.forced === true);
+      const pick = preferredSubtitle(forced, prefLang);
+      const nextId = pick ? pick.id : -1;
+      if (watch.subId === nextId) return false;
+      watch.subId = nextId;
+      return true;
+    }
     if ("auto_subtitle" in session) {
-      const nextId = Number.isInteger(session.auto_subtitle) ? session.auto_subtitle : -1;
+      let nextId = Number.isInteger(session.auto_subtitle) ? session.auto_subtitle : -1;
+      if (nextId < 0 && playbackPrefs?.subtitle_lang && playbackPrefs.subtitle_lang !== "device_default" && session.subtitles?.length) {
+        const pick = preferredSubtitle(session.subtitles, prefLang);
+        if (pick) nextId = pick.id;
+      }
       if (watch.subId === nextId) return false;
       watch.subId = nextId;
       return true;
     }
     if (watch.subAuto || !session.subtitles?.length) return false;
     watch.subAuto = true;
-    const pick = preferredSubtitle(session.subtitles, session.preferred_subtitle_lang);
+    const pick = preferredSubtitle(session.subtitles, prefLang);
     if (!pick) return false;
     watch.subId = pick.id;
     return true;
@@ -9909,8 +11350,8 @@
       const handlers = {
         play: () => playHere(),
         pause: () => pauseVideo(),
-        seekbackward: (details) => seekBy(-(details?.seekOffset || 15)),
-        seekforward: (details) => seekBy(details?.seekOffset || 15),
+        seekbackward: (details) => seekBy(-(details?.seekOffset || currentSeekStepSecs())),
+        seekforward: (details) => seekBy(details?.seekOffset || currentSeekStepSecs()),
         seekto: (details) => seekTitle((Number(details?.seekTime) || 0) + watchOffset()),
         stop: () => stopWatching(),
       };
@@ -10774,14 +12215,70 @@
     if (!session.subtitles?.length) {
       await refreshSessionInfo(session);
       if (watch.session?.sid !== session.sid) return;
-      if (!watch.session.subtitles?.length) {
-        toast("No subtitles for this one yet");
-        return;
-      }
     }
     haptic();
+    const status = $("watch-subs-search-status");
+    if (status) { status.hidden = true; setText(status, ""); }
     renderSubsSheet();
     openWatchSheet($("watch-subs-sheet"));
+  }
+
+  async function searchOnlineSubtitles() {
+    const session = watch.session;
+    if (!session) return;
+    const btn = $("watch-subs-search");
+    const status = $("watch-subs-search-status");
+    if (btn) btn.disabled = true;
+    if (status) { status.hidden = false; setText(status, "Searching online subtitles…"); }
+    const prefLang = playbackPrefs?.subtitle_lang && playbackPrefs.subtitle_lang !== "device_default"
+      ? playbackPrefs.subtitle_lang
+      : (session.preferred_subtitle_lang || "en");
+    try {
+      const res = await apiJson("/api/v1/subtitles/search", {
+        method: "POST",
+        body: {
+          media_id: session.media_id || undefined,
+          title: session.title || undefined,
+          language: prefLang,
+        },
+        includeSetupToken: false,
+        timeoutMs: 20000,
+      });
+      if (watch.session?.sid !== session.sid) return;
+      const found = Array.isArray(res?.subtitles) ? res.subtitles : (Array.isArray(res) ? res : []);
+      if (!found.length) {
+        if (status) { status.hidden = false; setText(status, "No additional online subtitles found."); }
+        return;
+      }
+      const existing = Array.isArray(session.subtitles) ? [...session.subtitles] : [];
+      let nextId = existing.reduce((max, s) => Math.max(max, Number(s?.id) || 0), 100);
+      let added = 0;
+      for (const item of found) {
+        const vttUrl = cleanString(item?.vtt_url) || cleanString(item?.url) || (cleanString(item?.filename) ? `/api/v1/subtitles/file/${encodeURIComponent(item.filename)}` : null);
+        if (!vttUrl || existing.some((s) => s.vtt_url === vttUrl)) continue;
+        nextId += 1;
+        existing.push({
+          id: nextId,
+          label: cleanString(item.label) || languageName(item.lang || item.language) || "Online subtitle",
+          lang: cleanString(item.lang || item.language) || prefLang,
+          detail: cleanString(item.source) || "Online",
+          forced: item.forced === true,
+          vtt_url: vttUrl,
+        });
+        added += 1;
+      }
+      session.subtitles = existing;
+      renderSubsSheet();
+      renderWatch();
+      if (status) {
+        status.hidden = false;
+        setText(status, added ? `Added ${added} online subtitle${added === 1 ? "" : "s"}.` : "All found subtitles are already listed.");
+      }
+    } catch {
+      if (status) { status.hidden = false; setText(status, "Couldn’t search online subtitles right now."); }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
   }
 
   function chooseSubtitle(id) {
@@ -11202,7 +12699,18 @@
     const list = readViewers().filter((n) => n.toLowerCase() !== name.toLowerCase());
     list.unshift(name);
     writePreference("velvet.viewers", JSON.stringify(list.slice(0, MAX_VIEWERS)));
+    renderPreferences();
     return name;
+  }
+
+  function removeViewer(raw) {
+    const name = String(raw || "").trim();
+    if (!name) return;
+    const list = readViewers().filter((n) => n.toLowerCase() !== name.toLowerCase());
+    writePreference("velvet.viewers", JSON.stringify(list));
+    audienceRendered = "";
+    if ($("audience-sheet").open) renderAudienceSheet();
+    renderPreferences();
   }
 
   function renderRoomBar() {
@@ -11357,8 +12865,8 @@
   };
   $("watch-fs-exit").addEventListener("click", pokeHud(() => { haptic(); exitFullscreen(); }));
   $("watch-fs-play").addEventListener("click", pokeHud(togglePlay));
-  $("watch-fs-back").addEventListener("click", pokeHud(() => { haptic(); seekBy(-15); }));
-  $("watch-fs-forward").addEventListener("click", pokeHud(() => { haptic(); seekBy(15); }));
+  $("watch-fs-back").addEventListener("click", pokeHud(() => { haptic(); seekBy(-currentSeekStepSecs()); }));
+  $("watch-fs-forward").addEventListener("click", pokeHud(() => { haptic(); seekBy(currentSeekStepSecs()); }));
   $("watch-fs-subs").addEventListener("click", (event) => { event?.stopPropagation?.(); openSubsSheet(); });
   $("watch-fs-audio").addEventListener("click", (event) => { event?.stopPropagation?.(); openAudioSheet(); });
   $("watch-night").addEventListener("click", (event) => { event?.stopPropagation?.(); toggleNightMix(); });
@@ -11407,8 +12915,9 @@
   for (const type of ["fullscreenchange", "webkitfullscreenchange"]) document.addEventListener(type, onFullscreenChange);
   // iPhone Safari's native video player announces itself on the <video>, not the document.
   for (const type of ["webkitbeginfullscreen", "webkitendfullscreen"]) watchVideo.addEventListener(type, onFullscreenChange);
-  $("watch-back").addEventListener("click", () => { haptic(); seekBy(-15); });
-  $("watch-forward").addEventListener("click", () => { haptic(); seekBy(15); });
+  $("watch-back").addEventListener("click", () => { haptic(); seekBy(-currentSeekStepSecs()); });
+  $("watch-forward").addEventListener("click", () => { haptic(); seekBy(currentSeekStepSecs()); });
+  $("watch-subs-search")?.addEventListener("click", () => { haptic(); searchOnlineSubtitles(); });
   $("watch-stop").addEventListener("click", () => { haptic(); stopWatching(); });
   $("watch-sleep").addEventListener("click", cycleSleep);
   $("watch-subs").addEventListener("click", openSubsSheet);
@@ -11520,6 +13029,108 @@
     recoverWatch(watchMedia);
   });
 
+  /* ---------- Logo tap & Pull-to-refresh ---------- */
+
+  function triggerPageRefresh() {
+    haptic(10);
+    if (typeof location?.reload === "function") location.reload();
+  }
+
+  $("wordmark-refresh")?.addEventListener("click", () => {
+    triggerPageRefresh();
+  });
+
+  (() => {
+    const indicator = $("ptr-indicator");
+    const label = $("ptr-label");
+    if (!indicator || typeof document.addEventListener !== "function") return;
+    const THRESHOLD = 64;
+    const MAX_PULL = 96;
+    let startX = 0;
+    let startY = 0;
+    let pulling = false;
+    let tracking = false;
+    let pullPx = 0;
+    let crossed = false;
+
+    const reset = () => {
+      tracking = false;
+      pulling = false;
+      pullPx = 0;
+      crossed = false;
+      indicator.dataset.state = "idle";
+      indicator.style?.setProperty?.("--ptr-h", "0px");
+      indicator.style?.setProperty?.("--ptr-o", "0");
+      indicator.style?.setProperty?.("--ptr-rot", "0deg");
+    };
+
+    const blockedStart = (target) => {
+      if (watchActive() || app.dataset?.here === "true") return true;
+      if (document.querySelector?.("dialog[open]")?.open) return true;
+      if ((window.scrollY || 0) > 0) return true;
+      if (target?.closest?.("#velvet-pad, #dpad, input[type='range'], .chips, .rail-track, .devices")) return true;
+      return false;
+    };
+
+    document.addEventListener("touchstart", (event) => {
+      if (!event.touches || event.touches.length !== 1) return reset();
+      if (blockedStart(event.target)) return;
+      tracking = true;
+      pulling = false;
+      crossed = false;
+      pullPx = 0;
+      startX = event.touches[0].clientX;
+      startY = event.touches[0].clientY;
+    }, { passive: true });
+
+    document.addEventListener("touchmove", (event) => {
+      if (!tracking || !event.touches || event.touches.length !== 1) return;
+      if ((window.scrollY || 0) > 0) return reset();
+      const dx = event.touches[0].clientX - startX;
+      const dy = event.touches[0].clientY - startY;
+      if (!pulling) {
+        if (dy < 10) return;
+        if (Math.abs(dx) * 1.4 > dy) return reset();
+        pulling = true;
+      }
+      if (dy <= 0) return reset();
+      if (event.cancelable) event.preventDefault();
+      pullPx = Math.min(MAX_PULL, dy * 0.48);
+      const ready = pullPx >= THRESHOLD;
+      if (ready && !crossed) {
+        crossed = true;
+        haptic(8);
+      } else if (!ready && crossed) {
+        crossed = false;
+      }
+      indicator.dataset.state = ready ? "ready" : "pulling";
+      indicator.style?.setProperty?.("--ptr-h", `${Math.round(pullPx)}px`);
+      indicator.style?.setProperty?.("--ptr-o", String(Math.min(1, pullPx / 40).toFixed(2)));
+      indicator.style?.setProperty?.("--ptr-rot", `${Math.round((pullPx / THRESHOLD) * 240)}deg`);
+      setText(label, ready ? "Release to refresh" : "Pull to refresh");
+    }, { passive: false });
+
+    const finish = () => {
+      if (!pulling) {
+        tracking = false;
+        return;
+      }
+      if (pullPx >= THRESHOLD) {
+        tracking = false;
+        pulling = false;
+        indicator.dataset.state = "refreshing";
+        indicator.style?.setProperty?.("--ptr-h", "44px");
+        indicator.style?.setProperty?.("--ptr-o", "1");
+        setText(label, "Refreshing…");
+        triggerPageRefresh();
+        return;
+      }
+      reset();
+    };
+    document.addEventListener("touchend", finish, { passive: true });
+    document.addEventListener("touchcancel", reset, { passive: true });
+  })();
+
   /* ---------- Start ---------- */
 
   if (typeof globalThis !== "undefined" && globalThis.__VELVET_TEST_HOOK__) {
@@ -11602,6 +13213,18 @@
       swatchFor,
       setSleep,
       applyPadMode,
+      extractSetupTokenInput,
+      computeEssentials,
+      openSetupSheet,
+      setActiveSetupTab,
+      loadSetupStatus,
+      loadPlaybackPrefs,
+      applyPlaybackPrefs,
+      patchPlaybackPrefs,
+      removeViewer,
+      visibleDevices,
+      get playbackPrefsView() { return { ...playbackPrefs }; },
+      get setupView() { return { activeTab: activeSetupTab, status: setupStatus, unlocked: setupSessionUnlocked() }; },
       get dyeView() { return { dye: activeDye, swatch: SWATCH_BOOK[activeDye], herePreview, hereTabExpanded, padMode }; },
       get wallView() { return { name: wall.conn?.name ?? null, ids: wall.items.map((i) => i.id), strip: wall.strip.map((c) => c.name), active: wall.active, origin: wall.origin.title, originKeys: [...wall.origin.keys] }; },
     });

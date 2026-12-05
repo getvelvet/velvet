@@ -481,6 +481,51 @@ impl RemoteHub {
         true
     }
 
+    /// Remove a disconnected device from the hub and broadcast the updated list.
+    /// Returns `false` if the device is unknown or currently online.
+    pub fn remove_offline_device(&self, device_id: &str) -> bool {
+        let removed = {
+            let mut inner = self.inner.lock().unwrap();
+            match inner.devices.get(device_id) {
+                Some(entry) if entry.connection_id.is_none() => {
+                    inner.devices.remove(device_id).is_some()
+                }
+                _ => false,
+            }
+        };
+        if removed {
+            self.broadcast_device_list();
+        }
+        removed
+    }
+
+    /// IDs of offline devices with the exact same normalized `(name, model)` and matching ID prefix
+    /// (e.g. a reinstalled Fire TV `duckie-*` or webOS `webos-*` superseding an older stale row).
+    pub fn stale_offline_duplicates(&self, profile: &DeviceProfile) -> Vec<String> {
+        let name = profile.name.trim().to_ascii_lowercase();
+        let model = profile.model.trim().to_ascii_lowercase();
+        if name.is_empty() || model.is_empty() {
+            return Vec::new();
+        }
+        let prefix = device_id_prefix(&profile.device_id);
+        let Some(prefix) = prefix else {
+            return Vec::new();
+        };
+        let inner = self.inner.lock().unwrap();
+        inner
+            .devices
+            .values()
+            .filter(|d| {
+                d.connection_id.is_none()
+                    && d.summary.device_id != profile.device_id
+                    && d.summary.name.trim().eq_ignore_ascii_case(&name)
+                    && d.summary.model.trim().eq_ignore_ascii_case(&model)
+                    && device_id_prefix(&d.summary.device_id) == Some(prefix)
+            })
+            .map(|d| d.summary.device_id.clone())
+            .collect()
+    }
+
     pub fn list_devices(&self) -> Vec<ConnectedDeviceSummary> {
         let (mut devices, decayed) = {
             let mut inner = self.inner.lock().unwrap();
@@ -583,6 +628,13 @@ impl RemoteHub {
         }
     }
 
+    /// Shared subtitle, audio, and playback preferences changed.
+    pub fn broadcast_playback_prefs(&self, prefs: &velvet_proto::PlaybackPrefs) {
+        if self.connection_count() != 0 {
+            self.broadcast_raw(playback_prefs_message(prefs));
+        }
+    }
+
     /// The wrestling section was turned on or off: every screen hears it.
     pub fn broadcast_wrestling_prefs(&self, prefs: &crate::wrestling::WrestlingPrefs) {
         if self.connection_count() != 0 {
@@ -635,11 +687,44 @@ impl RemoteHub {
     }
 }
 
+fn device_id_prefix(device_id: &str) -> Option<&str> {
+    let (prefix, rest) = device_id.split_once('-')?;
+    if prefix.len() >= 3 && rest.len() >= 4 {
+        Some(prefix)
+    } else {
+        None
+    }
+}
+
 /// `{"type":"household_prefs","lights_out_mins":<num|null>,"rev":<u64>}`.
 pub(crate) fn household_prefs_message(prefs: &velvet_proto::HouseholdPrefs) -> String {
     json!({
         "type": "household_prefs",
         "lights_out_mins": prefs.lights_out_mins,
+        "rev": prefs.rev,
+    })
+    .to_string()
+}
+
+pub(crate) fn playback_prefs_message(prefs: &velvet_proto::PlaybackPrefs) -> String {
+    json!({
+        "type": "playback_prefs",
+        "subtitle_default": prefs.subtitle_default,
+        "subtitle_lang": prefs.subtitle_lang,
+        "subtitle_translate_foreign": prefs.subtitle_translate_foreign,
+        "subtitle_style": prefs.subtitle_style,
+        "subtitle_opacity": prefs.subtitle_opacity,
+        "subtitle_color": prefs.subtitle_color,
+        "subtitle_size": prefs.subtitle_size,
+        "subtitle_position": prefs.subtitle_position,
+        "subtitle_stream_styling": prefs.subtitle_stream_styling,
+        "subtitle_speaker_sfx": prefs.subtitle_speaker_sfx,
+        "audio_lang": prefs.audio_lang,
+        "volume_leveling": prefs.volume_leveling,
+        "seek_step_secs": prefs.seek_step_secs,
+        "auto_play_next": prefs.auto_play_next,
+        "skip_segments": prefs.skip_segments,
+        "chapters": prefs.chapters,
         "rev": prefs.rev,
     })
     .to_string()

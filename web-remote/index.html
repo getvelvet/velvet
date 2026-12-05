@@ -61,24 +61,30 @@
   </svg>
 
   <main class="app" data-mode="remote">
+    <div class="ptr-indicator" id="ptr-indicator" aria-hidden="true" data-state="idle">
+      <span class="ptr-spinner" aria-hidden="true"></span>
+      <span class="ptr-label" id="ptr-label">Pull to refresh</span>
+    </div>
     <header class="top">
-      <h1 class="wordmark" aria-label="Velvet">
-        <svg class="wordmark-svg" viewBox="0 0 614.7 128.0" aria-hidden="true" focusable="false">
-          <g transform="translate(14,14)">
-            <path class="wordmark-swatch-against" d="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V81.25 C93.75 88.15 88.15 93.75 81.25 93.75 H59.375 L50 81.25 L40.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" fill="#3D0C15"/>
-            <path class="wordmark-swatch-sheen" d="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V21.875 L15.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" fill="#7A1E2E"/>
-          </g>
-          <g transform="translate(132,96.5)">
-            <path d="M51.00 -9.00 L39.60 -9.20 L64.80 -49.00 L91.30 -49.00 L56.40 0.00 L33.80 0.00 L0.50 -49.00 L26.90 -49.00 L51.00 -9.00 Z M159.90 -17.60 L183.50 -17.60 Q182.60 -11.80 177.75 -7.50 Q172.90 -3.20 163.65 -0.85 Q154.40 1.50 140.10 1.50 Q125.00 1.50 114.05 -0.90 Q103.10 -3.30 97.20 -9.00 Q91.30 -14.70 91.30 -24.40 Q91.30 -34.00 97.05 -39.75 Q102.80 -45.50 113.70 -48.00 Q124.60 -50.50 140.10 -50.50 Q155.30 -50.50 165.00 -47.80 Q174.70 -45.10 179.30 -39.05 Q183.90 -33.00 183.70 -22.70 L115.70 -22.70 Q116.20 -20.10 118.55 -17.90 Q120.90 -15.70 125.85 -14.35 Q130.80 -13.00 139.10 -13.00 Q147.70 -13.00 153.25 -14.20 Q158.80 -15.40 159.90 -17.60 Z M139.10 -36.00 Q128.50 -36.00 122.95 -33.70 Q117.40 -31.40 116.40 -29.10 L160.40 -29.10 Q159.70 -31.70 154.80 -33.85 Q149.90 -36.00 139.10 -36.00 Z M189.20 -69.00 L213.20 -69.00 L213.20 0.00 L189.20 0.00 L189.20 -69.00 Z M266.20 -9.00 L254.80 -9.20 L280.00 -49.00 L306.50 -49.00 L271.60 0.00 L249.00 0.00 L215.70 -49.00 L242.10 -49.00 L266.20 -9.00 Z M375.10 -17.60 L398.70 -17.60 Q397.80 -11.80 392.95 -7.50 Q388.10 -3.20 378.85 -0.85 Q369.60 1.50 355.30 1.50 Q340.20 1.50 329.25 -0.90 Q318.30 -3.30 312.40 -9.00 Q306.50 -14.70 306.50 -24.40 Q306.50 -34.00 312.25 -39.75 Q318.00 -45.50 328.90 -48.00 Q339.80 -50.50 355.30 -50.50 Q370.50 -50.50 380.20 -47.80 Q389.90 -45.10 394.50 -39.05 Q399.10 -33.00 398.90 -22.70 L330.90 -22.70 Q331.40 -20.10 333.75 -17.90 Q336.10 -15.70 341.05 -14.35 Q346.00 -13.00 354.30 -13.00 Q362.90 -13.00 368.45 -14.20 Q374.00 -15.40 375.10 -17.60 Z M354.30 -36.00 Q343.70 -36.00 338.15 -33.70 Q332.60 -31.40 331.60 -29.10 L375.60 -29.10 Q374.90 -31.70 370.00 -33.85 Q365.10 -36.00 354.30 -36.00 Z M400.40 -49.00 L459.20 -49.00 L459.20 -34.00 L400.40 -34.00 L400.40 -49.00 Z M417.80 -64.00 L441.80 -64.00 L441.80 0.00 L417.80 0.00 L417.80 -64.00 Z" fill="currentColor"/>
-          </g>
-        </svg>
+      <h1 class="wordmark">
+        <button type="button" class="wordmark-button" id="wordmark-refresh" aria-label="Velvet — tap to refresh">
+          <svg class="wordmark-svg" viewBox="0 0 614.7 128.0" aria-hidden="true" focusable="false">
+            <g transform="translate(14,14)">
+              <path class="wordmark-swatch-against" d="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V81.25 C93.75 88.15 88.15 93.75 81.25 93.75 H59.375 L50 81.25 L40.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" fill="#3D0C15"/>
+              <path class="wordmark-swatch-sheen" d="M18.75 6.25 H81.25 C88.15 6.25 93.75 11.85 93.75 18.75 V21.875 L15.625 93.75 H18.75 C11.85 93.75 6.25 88.15 6.25 81.25 V18.75 C6.25 11.85 11.85 6.25 18.75 6.25 Z" fill="#7A1E2E"/>
+            </g>
+            <g transform="translate(132,96.5)">
+              <path d="M51.00 -9.00 L39.60 -9.20 L64.80 -49.00 L91.30 -49.00 L56.40 0.00 L33.80 0.00 L0.50 -49.00 L26.90 -49.00 L51.00 -9.00 Z M159.90 -17.60 L183.50 -17.60 Q182.60 -11.80 177.75 -7.50 Q172.90 -3.20 163.65 -0.85 Q154.40 1.50 140.10 1.50 Q125.00 1.50 114.05 -0.90 Q103.10 -3.30 97.20 -9.00 Q91.30 -14.70 91.30 -24.40 Q91.30 -34.00 97.05 -39.75 Q102.80 -45.50 113.70 -48.00 Q124.60 -50.50 140.10 -50.50 Q155.30 -50.50 165.00 -47.80 Q174.70 -45.10 179.30 -39.05 Q183.90 -33.00 183.70 -22.70 L115.70 -22.70 Q116.20 -20.10 118.55 -17.90 Q120.90 -15.70 125.85 -14.35 Q130.80 -13.00 139.10 -13.00 Q147.70 -13.00 153.25 -14.20 Q158.80 -15.40 159.90 -17.60 Z M139.10 -36.00 Q128.50 -36.00 122.95 -33.70 Q117.40 -31.40 116.40 -29.10 L160.40 -29.10 Q159.70 -31.70 154.80 -33.85 Q149.90 -36.00 139.10 -36.00 Z M189.20 -69.00 L213.20 -69.00 L213.20 0.00 L189.20 0.00 L189.20 -69.00 Z M266.20 -9.00 L254.80 -9.20 L280.00 -49.00 L306.50 -49.00 L271.60 0.00 L249.00 0.00 L215.70 -49.00 L242.10 -49.00 L266.20 -9.00 Z M375.10 -17.60 L398.70 -17.60 Q397.80 -11.80 392.95 -7.50 Q388.10 -3.20 378.85 -0.85 Q369.60 1.50 355.30 1.50 Q340.20 1.50 329.25 -0.90 Q318.30 -3.30 312.40 -9.00 Q306.50 -14.70 306.50 -24.40 Q306.50 -34.00 312.25 -39.75 Q318.00 -45.50 328.90 -48.00 Q339.80 -50.50 355.30 -50.50 Q370.50 -50.50 380.20 -47.80 Q389.90 -45.10 394.50 -39.05 Q399.10 -33.00 398.90 -22.70 L330.90 -22.70 Q331.40 -20.10 333.75 -17.90 Q336.10 -15.70 341.05 -14.35 Q346.00 -13.00 354.30 -13.00 Q362.90 -13.00 368.45 -14.20 Q374.00 -15.40 375.10 -17.60 Z M354.30 -36.00 Q343.70 -36.00 338.15 -33.70 Q332.60 -31.40 331.60 -29.10 L375.60 -29.10 Q374.90 -31.70 370.00 -33.85 Q365.10 -36.00 354.30 -36.00 Z M400.40 -49.00 L459.20 -49.00 L459.20 -34.00 L400.40 -34.00 L400.40 -49.00 Z M417.80 -64.00 L441.80 -64.00 L441.80 0.00 L417.80 0.00 L417.80 -64.00 Z" fill="currentColor"/>
+            </g>
+          </svg>
+        </button>
       </h1>
       <p class="link-state" id="link-state" data-state="connecting" data-tv="none" role="status"><span class="link-label" id="link-label">Connecting…</span></p>
       <div class="top-actions">
         <button type="button" class="icon-button" id="open-pairing" aria-label="Phone pairing" aria-haspopup="dialog">
           <svg class="icon"><use href="#i-phone"/></svg>
         </button>
-        <button type="button" class="icon-button setup-trigger" id="open-setup" aria-label="Setup and diagnostics" aria-haspopup="dialog" data-needs-setup="false">
+        <button type="button" class="icon-button setup-trigger" id="open-setup" aria-label="Settings" aria-haspopup="dialog" data-needs-setup="false">
           <svg class="icon"><use href="#i-sliders"/></svg>
           <span class="setup-dot" aria-hidden="true"></span>
         </button>
@@ -270,6 +276,10 @@
             </div>
             <div class="sheet-body">
               <div class="watch-option-list" id="watch-subs-list" role="radiogroup" aria-labelledby="watch-subs-heading"></div>
+              <div class="watch-subs-online" id="watch-subs-online">
+                <button type="button" class="btn-secondary btn-compact" id="watch-subs-search">Find online subtitles</button>
+                <p class="audience-note" id="watch-subs-search-status" role="status" hidden></p>
+              </div>
             </div>
           </dialog>
         </div>
@@ -520,6 +530,27 @@
         <button type="button" class="btn-secondary title-watched" id="title-watched" data-watched="false" hidden>
           <svg class="icon"><use href="#i-check"/></svg><span id="title-watched-label">Mark watched</span>
         </button>
+        <button type="button" class="btn-secondary title-trailer" id="title-trailer" hidden>
+          <svg class="icon"><use href="#i-trailer"/></svg><span>Trailer</span>
+        </button>
+        <button type="button" class="btn-ghost title-remove-history" id="title-remove-history" hidden>
+          <span>Remove from history</span>
+        </button>
+      </div>
+      <div class="title-work-controls" id="title-work-controls" hidden>
+        <div class="title-pref-row" id="title-audio-pref-row" hidden>
+          <span class="title-pref-label" id="title-audio-pref-label">Audio preference</span>
+          <div class="pref-segment compact" id="title-audio-pref" role="radiogroup" aria-labelledby="title-audio-pref-label">
+            <button type="button" role="radio" aria-checked="true" tabindex="0" data-audio-mode="original">Original</button>
+            <button type="button" role="radio" aria-checked="false" tabindex="-1" data-audio-mode="sub">Sub</button>
+            <button type="button" role="radio" aria-checked="false" tabindex="-1" data-audio-mode="dub">Dub</button>
+            <button type="button" role="radio" aria-checked="false" tabindex="-1" data-audio-mode="dual">Dual</button>
+          </div>
+        </div>
+        <div class="title-pin-row" id="title-pin-row" hidden>
+          <span class="title-pin-label" id="title-pin-label">Pinned source pack</span>
+          <button type="button" class="text-button compact-link" id="title-pin-clear">Clear pin</button>
+        </div>
       </div>
       <p class="title-hint no-tv-hint" id="title-play-hint" hidden></p>
       <div class="conn-chips" id="title-connections" role="group" aria-label="Connections" hidden></div>
@@ -669,14 +700,17 @@
   <dialog class="sheet setup-sheet" id="setup-sheet" aria-labelledby="setup-heading">
     <div class="sheet-head">
       <div class="sheet-title-wrap">
-        <h2 id="setup-heading">Setup &amp; Diagnostics</h2>
+        <h2 id="setup-heading">Settings</h2>
         <p class="sheet-subtitle" id="setup-brain-meta"></p>
       </div>
-      <button type="button" class="icon-button" data-close aria-label="Close setup and diagnostics"><svg class="icon"><use href="#i-close"/></svg></button>
+      <button type="button" class="icon-button" data-close aria-label="Close settings"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
 
-    <div class="sheet-tabs" id="setup-tabs" role="tablist" aria-label="Setup and diagnostics views">
-      <button type="button" role="tab" id="tab-setup" aria-selected="true" aria-controls="panel-setup" tabindex="0" data-tab="setup">
+    <div class="sheet-tabs" id="setup-tabs" role="tablist" aria-label="Settings views">
+      <button type="button" role="tab" id="tab-prefs" aria-selected="true" aria-controls="panel-prefs" tabindex="0" data-tab="prefs">
+        <span>Preferences</span>
+      </button>
+      <button type="button" role="tab" id="tab-setup" aria-selected="false" aria-controls="panel-setup" tabindex="-1" data-tab="setup">
         <span>Setup</span>
         <span class="tab-badge" id="tab-setup-badge" hidden></span>
       </button>
@@ -687,14 +721,273 @@
     </div>
 
     <div class="sheet-body" id="setup-sheet-body">
+      <section class="tab-panel" id="panel-prefs" role="tabpanel" aria-labelledby="tab-prefs">
+        <div class="prefs-stack" id="prefs-content">
+          <section class="setup-section" aria-labelledby="prefs-subs-heading">
+            <div class="setup-section-head">
+              <h3 class="setup-section-title" id="prefs-subs-heading">Subtitles</h3>
+              <span class="setup-section-sub">Shared across your Brain</span>
+            </div>
+            <div class="slot-card pref-card">
+              <div class="pref-row">
+                <div class="pref-copy">
+                  <span class="pref-title" id="pref-sub-default-label">Default subtitles</span>
+                  <span class="pref-desc">Choose when subtitles turn on automatically.</span>
+                </div>
+                <div class="pref-segment" id="pref-sub-default" role="radiogroup" aria-labelledby="pref-sub-default-label">
+                  <button type="button" role="radio" aria-checked="true" tabindex="0" data-pref="subtitle_default" data-value="on">On</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_default" data-value="forced_only">Forced</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_default" data-value="off">Off</button>
+                </div>
+              </div>
+
+              <div class="pref-row" id="pref-sub-lang-row">
+                <div class="pref-copy">
+                  <span class="pref-title" id="pref-sub-lang-label">Preferred language</span>
+                </div>
+                <div class="pref-chips" id="pref-sub-lang" role="radiogroup" aria-labelledby="pref-sub-lang-label">
+                  <button type="button" class="chip quiet" role="radio" aria-checked="true" tabindex="0" data-pref="subtitle_lang" data-value="device_default">Auto</button>
+                  <button type="button" class="chip quiet" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_lang" data-value="en">English</button>
+                  <button type="button" class="chip quiet" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_lang" data-value="ja">Japanese</button>
+                  <button type="button" class="chip quiet" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_lang" data-value="es">Spanish</button>
+                  <button type="button" class="chip quiet" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_lang" data-value="fr">French</button>
+                </div>
+              </div>
+
+              <button type="button" class="watch-night pref-switch" id="pref-sub-foreign" role="switch" aria-checked="true" data-pref-bool="subtitle_translate_foreign">
+                <span class="watch-night-copy">
+                  <span class="watch-night-title">Auto-translate foreign speech</span>
+                  <span class="watch-night-detail">Show forced subtitles when dialogue switches language.</span>
+                </span>
+                <span class="watch-switch" aria-hidden="true"></span>
+              </button>
+
+              <div class="pref-divider"></div>
+
+              <div class="sub-preview-stage" id="pref-sub-preview" data-sub-style="minimal" data-sub-opacity="default" data-sub-color="white" data-sub-size="default" data-sub-position="default" data-sub-stream="velvet" data-sub-sfx="true" role="region" aria-label="Live subtitle style preview">
+                <span class="sub-preview-eyebrow">Subtitle preview</span>
+                <div class="sub-preview-cue">
+                  <span class="sub-preview-line sub-preview-sfx">[rain pattering softly]</span>
+                  <span class="sub-preview-line"><span class="sub-preview-speaker">ELENA:</span> <span class="sub-preview-dialogue">Wait — did you hear that?</span></span>
+                </div>
+              </div>
+
+              <div class="pref-row">
+                <div class="pref-copy">
+                  <span class="pref-title" id="pref-sub-style-label">Appearance</span>
+                </div>
+                <div class="pref-segment" id="pref-sub-style" role="radiogroup" aria-labelledby="pref-sub-style-label">
+                  <button type="button" role="radio" aria-checked="true" tabindex="0" data-pref="subtitle_style" data-value="minimal">Minimal</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_style" data-value="glass">Glass</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_style" data-value="cinema">Cinema</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_style" data-value="high_contrast">Contrast</button>
+                </div>
+              </div>
+
+              <div class="pref-row" id="pref-sub-opacity-row" hidden>
+                <div class="pref-copy">
+                  <span class="pref-title" id="pref-sub-opacity-label">Glass backdrop</span>
+                </div>
+                <div class="pref-segment" id="pref-sub-opacity" role="radiogroup" aria-labelledby="pref-sub-opacity-label">
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_opacity" data-value="subtle">Subtle</button>
+                  <button type="button" role="radio" aria-checked="true" tabindex="0" data-pref="subtitle_opacity" data-value="default">Default</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_opacity" data-value="solid">Solid</button>
+                </div>
+              </div>
+
+              <div class="pref-row">
+                <div class="pref-copy">
+                  <span class="pref-title" id="pref-sub-color-label">Text color</span>
+                </div>
+                <div class="pref-segment" id="pref-sub-color" role="radiogroup" aria-labelledby="pref-sub-color-label">
+                  <button type="button" role="radio" aria-checked="true" tabindex="0" data-pref="subtitle_color" data-value="white">White</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_color" data-value="ivory">Ivory</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_color" data-value="gold">Gold</button>
+                </div>
+              </div>
+
+              <div class="pref-row">
+                <div class="pref-copy">
+                  <span class="pref-title" id="pref-sub-size-label">Text size</span>
+                </div>
+                <div class="pref-segment" id="pref-sub-size" role="radiogroup" aria-labelledby="pref-sub-size-label">
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_size" data-value="small">Small</button>
+                  <button type="button" role="radio" aria-checked="true" tabindex="0" data-pref="subtitle_size" data-value="default">Default</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_size" data-value="large">Large</button>
+                </div>
+              </div>
+
+              <div class="pref-row">
+                <div class="pref-copy">
+                  <span class="pref-title" id="pref-sub-position-label">Position</span>
+                </div>
+                <div class="pref-segment" id="pref-sub-position" role="radiogroup" aria-labelledby="pref-sub-position-label">
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_position" data-value="low">Low</button>
+                  <button type="button" role="radio" aria-checked="true" tabindex="0" data-pref="subtitle_position" data-value="default">Default</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_position" data-value="raised">Raised</button>
+                </div>
+              </div>
+
+              <div class="pref-row">
+                <div class="pref-copy">
+                  <span class="pref-title" id="pref-sub-stream-label">Embedded styling</span>
+                  <span class="pref-desc">Keep Velvet’s typography or render authored ASS/SSA styles.</span>
+                </div>
+                <div class="pref-segment" id="pref-sub-stream" role="radiogroup" aria-labelledby="pref-sub-stream-label">
+                  <button type="button" role="radio" aria-checked="true" tabindex="0" data-pref="subtitle_stream_styling" data-value="velvet">Velvet</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="subtitle_stream_styling" data-value="as_authored">As authored</button>
+                </div>
+              </div>
+
+              <button type="button" class="watch-night pref-switch" id="pref-sub-sfx" role="switch" aria-checked="true" data-pref-bool="subtitle_speaker_sfx">
+                <span class="watch-night-copy">
+                  <span class="watch-night-title">Style speaker &amp; SFX tags</span>
+                  <span class="watch-night-detail">Set off-screen cues and speaker labels in a quieter tone.</span>
+                </span>
+                <span class="watch-switch" aria-hidden="true"></span>
+              </button>
+            </div>
+          </section>
+
+          <section class="setup-section" aria-labelledby="prefs-playback-heading">
+            <div class="setup-section-head">
+              <h3 class="setup-section-title" id="prefs-playback-heading">Audio &amp; Playback</h3>
+            </div>
+            <div class="slot-card pref-card">
+              <div class="pref-row">
+                <div class="pref-copy">
+                  <span class="pref-title" id="pref-audio-lang-label">Preferred audio language</span>
+                </div>
+                <div class="pref-chips" id="pref-audio-lang" role="radiogroup" aria-labelledby="pref-audio-lang-label">
+                  <button type="button" class="chip quiet" role="radio" aria-checked="true" tabindex="0" data-pref="audio_lang" data-value="original">Original</button>
+                  <button type="button" class="chip quiet" role="radio" aria-checked="false" tabindex="-1" data-pref="audio_lang" data-value="device_default">Auto</button>
+                  <button type="button" class="chip quiet" role="radio" aria-checked="false" tabindex="-1" data-pref="audio_lang" data-value="en">English</button>
+                  <button type="button" class="chip quiet" role="radio" aria-checked="false" tabindex="-1" data-pref="audio_lang" data-value="ja">Japanese</button>
+                  <button type="button" class="chip quiet" role="radio" aria-checked="false" tabindex="-1" data-pref="audio_lang" data-value="es">Spanish</button>
+                  <button type="button" class="chip quiet" role="radio" aria-checked="false" tabindex="-1" data-pref="audio_lang" data-value="fr">French</button>
+                </div>
+              </div>
+
+              <div class="pref-row">
+                <div class="pref-copy">
+                  <span class="pref-title" id="pref-seek-step-label">Skip step</span>
+                  <span class="pref-desc">Jump length for quick skip buttons on remote and phone playback.</span>
+                </div>
+                <div class="pref-segment" id="pref-seek-step" role="radiogroup" aria-labelledby="pref-seek-step-label">
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref-num="seek_step_secs" data-value="10">10s</button>
+                  <button type="button" role="radio" aria-checked="true" tabindex="0" data-pref-num="seek_step_secs" data-value="15">15s</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref-num="seek_step_secs" data-value="30">30s</button>
+                </div>
+              </div>
+
+              <div class="pref-row">
+                <div class="pref-copy">
+                  <span class="pref-title" id="pref-skip-segments-label">Intros &amp; recaps</span>
+                </div>
+                <div class="pref-segment" id="pref-skip-segments" role="radiogroup" aria-labelledby="pref-skip-segments-label">
+                  <button type="button" role="radio" aria-checked="true" tabindex="0" data-pref="skip_segments" data-value="ask">Ask</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="skip_segments" data-value="auto_intros">Intros</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="skip_segments" data-value="auto_all">All</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref="skip_segments" data-value="off">Off</button>
+                </div>
+              </div>
+
+              <button type="button" class="watch-night pref-switch" id="pref-autoplay-next" role="switch" aria-checked="true" data-pref-bool="auto_play_next">
+                <span class="watch-night-copy">
+                  <span class="watch-night-title">Auto-play next episode</span>
+                  <span class="watch-night-detail">Start the next episode automatically when credits roll.</span>
+                </span>
+                <span class="watch-switch" aria-hidden="true"></span>
+              </button>
+
+              <button type="button" class="watch-night pref-switch" id="pref-volume-leveling" role="switch" aria-checked="false" data-pref-bool="volume_leveling">
+                <span class="watch-night-copy">
+                  <span class="watch-night-title">Late-night audio by default</span>
+                  <span class="watch-night-detail">Soften loud peaks and boost dialogue when watching on this phone.</span>
+                </span>
+                <span class="watch-switch" aria-hidden="true"></span>
+              </button>
+
+              <button type="button" class="watch-night pref-switch" id="pref-chapters" role="switch" aria-checked="false" data-pref-bool="chapters">
+                <span class="watch-night-copy">
+                  <span class="watch-night-title">Chapters on scrub bar</span>
+                  <span class="watch-night-detail">Show chapter markers and detents when available.</span>
+                </span>
+                <span class="watch-switch" aria-hidden="true"></span>
+              </button>
+            </div>
+          </section>
+
+          <section class="setup-section" id="prefs-tv-audio-section" aria-labelledby="prefs-tv-audio-heading" hidden>
+            <div class="setup-section-head">
+              <h3 class="setup-section-title" id="prefs-tv-audio-heading">TV Audio Output</h3>
+              <span class="setup-section-sub">Per connected room</span>
+            </div>
+            <div id="prefs-tv-audio-list"></div>
+          </section>
+
+          <section class="setup-section" aria-labelledby="prefs-household-heading">
+            <div class="setup-section-head">
+              <h3 class="setup-section-title" id="prefs-household-heading">Household &amp; Remote</h3>
+            </div>
+            <div class="slot-card pref-card">
+              <div class="pref-action-row">
+                <div class="pref-copy">
+                  <span class="pref-title">Lights out</span>
+                  <span class="pref-desc" id="pref-lights-out-value">11:00 PM · Films on Tonight end 10 minutes before this time.</span>
+                </div>
+                <button type="button" class="btn-secondary btn-compact" id="pref-lights-out-edit">Change</button>
+              </div>
+
+              <section class="setup-library" id="setup-library" aria-label="Library sections" hidden>
+                <button type="button" class="watch-night pref-switch" id="setup-wrestling" role="switch" aria-checked="false" aria-labelledby="setup-wrestling-label" aria-describedby="setup-wrestling-detail">
+                  <span class="watch-night-copy">
+                    <span class="watch-night-title" id="setup-wrestling-label">Pro Wrestling</span>
+                    <span class="watch-night-detail" id="setup-wrestling-detail">Adds a Wrestling section for the whole household. Turning it off hides it again and keeps everyone’s progress.</span>
+                  </span>
+                  <span class="watch-switch" aria-hidden="true"></span>
+                </button>
+              </section>
+
+              <div class="pref-row">
+                <div class="pref-copy">
+                  <span class="pref-title" id="pref-pad-label">Remote pad</span>
+                </div>
+                <div class="pref-segment" id="pref-pad-mode" role="radiogroup" aria-labelledby="pref-pad-label">
+                  <button type="button" role="radio" aria-checked="true" tabindex="0" data-pref-pad="dpad">D-Pad</button>
+                  <button type="button" role="radio" aria-checked="false" tabindex="-1" data-pref-pad="velvet">Velvet Pad</button>
+                </div>
+              </div>
+
+              <div class="pref-row" id="pref-ext-player-row">
+                <div class="pref-copy">
+                  <span class="pref-title" id="pref-ext-player-label">External player</span>
+                  <span class="pref-desc">App used for “Open in…” from Watch Here.</span>
+                </div>
+                <div class="pref-chips" id="pref-ext-player" role="radiogroup" aria-labelledby="pref-ext-player-label"></div>
+              </div>
+
+              <div class="pref-row" id="pref-viewers-row" hidden>
+                <div class="pref-copy">
+                  <span class="pref-title">Saved viewers</span>
+                  <span class="pref-desc">Names shown in Tonight’s audience on this phone.</span>
+                </div>
+                <div class="viewer-tags" id="pref-viewers-list"></div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </section>
+
       <section class="panel token-gate" id="setup-token-gate" aria-labelledby="token-gate-heading" hidden>
         <div class="token-gate-head">
-          <h3 id="token-gate-heading">Setup token required</h3>
+          <h3 id="token-gate-heading">Unlock Brain settings</h3>
         </div>
+        <p class="token-gate-explain">Your Velvet Brain locks account keys, stream sources, and library folders so anyone else on Wi-Fi can’t change them. Everyday subtitle and playback preferences stay unlocked.</p>
         <p class="field-error" id="setup-token-error" role="alert" hidden></p>
-        <p class="pair-hint" id="setup-token-hint">Run <code class="mono-inline">velvet-brain setup-url</code> on your brain host to generate a setup link or token.</p>
+        <p class="pair-hint" id="setup-token-hint">On your Brain computer, run <code class="mono-inline">velvet-brain setup-url</code> and open the link on this phone — or paste the full link or 64-character token below. Tokens stay valid for 15 minutes and lock when you close this tab.</p>
         <form class="secret-form" id="setup-token-form" novalidate>
-          <label class="sr-only" for="setup-token-input">Setup token</label>
+          <label class="sr-only" for="setup-token-input">Setup link or token</label>
           <input
             id="setup-token-input"
             name="setup_token"
@@ -704,14 +997,15 @@
             autocapitalize="off"
             autocorrect="off"
             spellcheck="false"
-            placeholder="Paste setup token"
+            placeholder="Paste setup link or token"
             aria-describedby="setup-token-hint setup-token-error"
           >
           <button type="submit" class="btn-primary" id="setup-token-submit">Unlock</button>
         </form>
+        <p class="token-gate-foot">Connecting a TV instead? <button type="button" class="text-button compact-link" id="setup-open-pairing">Use 6-digit Phone Pairing</button></p>
       </section>
 
-      <section class="tab-panel" id="panel-setup" role="tabpanel" aria-labelledby="tab-setup">
+      <section class="tab-panel" id="panel-setup" role="tabpanel" aria-labelledby="tab-setup" hidden>
         <div class="inline-alert" id="setup-error" role="alert" hidden></div>
         <section class="panel setup-progress" id="setup-progress" hidden>
           <ol class="readiness" id="setup-readiness" aria-label="Setup steps">
@@ -721,7 +1015,7 @@
           </ol>
           <div class="progress-head">
             <p class="progress-title" id="setup-progress-title"></p>
-            <span class="status-pill" id="setup-progress-pill"></span>
+            <span class="status-pill" id="setup-progress-pill" hidden></span>
           </div>
           <p class="progress-detail" id="setup-progress-detail"></p>
           <div class="progress-foot">
@@ -730,19 +1024,9 @@
         </section>
         <p class="search-status" id="setup-loading" role="status" hidden>Loading setup status…</p>
         <p class="pair-hint" id="setup-provider-pack" hidden>
-          On your Brain host, run <code class="mono-inline">velvet-brain plugin install &lt;pack.tar.gz&gt;</code>
-          to add scrapers and debrid providers. You can also add a custom Stremio addon under Stream Sources.
+          Install a provider pack below under Plugins, or run <code class="mono-inline">velvet-brain plugin install &lt;pack.tar.gz&gt;</code> on your Brain host. You can also add a custom Stremio addon under Stream Sources.
         </p>
         <div class="setup-groups" id="setup-groups"></div>
-        <section class="setup-library" id="setup-library" aria-label="Library sections" hidden>
-          <button type="button" class="watch-night" id="setup-wrestling" role="switch" aria-checked="false" aria-labelledby="setup-wrestling-label" aria-describedby="setup-wrestling-detail">
-            <span class="watch-night-copy">
-              <span class="watch-night-title" id="setup-wrestling-label">Pro Wrestling</span>
-              <span class="watch-night-detail" id="setup-wrestling-detail">Adds a Wrestling section for the whole household. Turning it off hides it again and keeps everyone’s progress.</span>
-            </span>
-            <span class="watch-switch" aria-hidden="true"></span>
-          </button>
-        </section>
       </section>
 
       <section class="tab-panel" id="panel-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
@@ -750,6 +1034,9 @@
           <button type="button" class="btn-primary diag-action" id="diag-probe">
             <svg class="icon btn-icon" aria-hidden="true"><use href="#i-refresh"/></svg>
             <span id="diag-probe-label">Run live provider checks</span>
+          </button>
+          <button type="button" class="btn-secondary diag-copy" id="diag-reload">
+            <span>Reload config</span>
           </button>
           <button type="button" class="btn-secondary diag-copy" id="diag-copy" disabled>
             <svg class="icon btn-icon" aria-hidden="true"><use href="#i-copy"/></svg>

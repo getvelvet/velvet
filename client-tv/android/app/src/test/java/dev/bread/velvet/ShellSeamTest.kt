@@ -833,13 +833,13 @@ class ShellSeamTest {
         activity.onNavSound(NavSound.VELVET_FELT)
         assertEquals(listOf(NavSound.VELVET_FELT), played.toList())
 
-        command("""{"cmd":"set_nav_sound","sound":"champagne_pluck"}""")
-        assertEquals(NavSound.CHAMPAGNE_PLUCK, activity.currentNavSound)
+        command("""{"cmd":"set_nav_sound","sound":"oxblood_kalimba"}""")
+        assertEquals(NavSound.OXBLOOD_KALIMBA, activity.currentNavSound)
 
         // Hydrate engine after EGL recreate
         engine.navSounds.clear()
         activity.onEngineRecreated()
-        assertEquals(listOf("champagne_pluck"), engine.navSounds.toList())
+        assertEquals(listOf("oxblood_kalimba"), engine.navSounds.toList())
 
         // Fresh Activity boot restores persisted nav sound
         val rebooted = Robolectric.buildActivity(
@@ -848,7 +848,7 @@ class ShellSeamTest {
                 .putExtra(MainActivity.EXTRA_BRAIN_URL, server.url("/").toString()),
         ).setup()
         try {
-            assertEquals(NavSound.CHAMPAGNE_PLUCK, rebooted.get().currentNavSound)
+            assertEquals(NavSound.OXBLOOD_KALIMBA, rebooted.get().currentNavSound)
         } finally {
             runCatching { rebooted.pause().stop().destroy() }
         }
@@ -861,7 +861,7 @@ class ShellSeamTest {
 
         // Changing audio_output updates profile, re-registers with Brain, and persists all playback toggles.
         command(
-            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","volume_leveling":true,"audio_lang":"device_default","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true}""",
+            """{"cmd":"set_playback_settings","audio_output":"hdmi_earc","volume_leveling":true,"audio_lang":"device_default","seek_step_secs":30,"instant_trailer":true,"auto_play_next":false,"reduced_motion":true,"default_felt":"bottle","adaptive_color":false}""",
         )
         assertEquals(AudioOutput.HDMI_EARC, activity.currentProfile.audioOutput)
         assertEquals(true, activity.currentPlaybackSettings.volumeLeveling)
@@ -870,6 +870,8 @@ class ShellSeamTest {
         assertEquals(true, activity.currentPlaybackSettings.instantTrailer)
         assertEquals(false, activity.currentPlaybackSettings.autoPlayNext)
         assertEquals(true, activity.currentPlaybackSettings.reducedMotion)
+        assertEquals(FeltDye.BOTTLE, activity.currentPlaybackSettings.defaultFelt)
+        assertEquals(false, activity.currentPlaybackSettings.adaptiveColor)
         assertEquals(true, activity.subtitleView.currentSettings.reducedMotion)
 
         await("device re-register") {
@@ -886,6 +888,8 @@ class ShellSeamTest {
         assertEquals(false, hydrated.getBoolean("auto_play_next"))
         assertEquals(30, hydrated.getInt("seek_step_secs"))
         assertEquals(false, hydrated.getBoolean("chapters_enabled"))
+        assertEquals("bottle", hydrated.getString("default_felt"))
+        assertEquals(false, hydrated.getBoolean("adaptive_color"))
 
         // EGL recreate replays full settings JSON including volume_leveling, reduced_motion & instant_trailer.
         engine.settingsJsons.clear()
@@ -894,8 +898,10 @@ class ShellSeamTest {
         assertEquals(true, engine.settingsJsons.last().getBoolean("reduced_motion"))
         assertEquals(true, engine.settingsJsons.last().getBoolean("instant_trailer"))
         assertEquals(false, engine.settingsJsons.last().getBoolean("auto_play_next"))
+        assertEquals("bottle", engine.settingsJsons.last().getString("default_felt"))
+        assertEquals(false, engine.settingsJsons.last().getBoolean("adaptive_color"))
 
-        // Cold restart restores persisted audio_output, volume_leveling, audio_lang, seek_step, instant_trailer, reduced_motion.
+        // Cold restart restores persisted audio_output, volume_leveling, audio_lang, seek_step, instant_trailer, reduced_motion, felt & adaptive color.
         val rebooted = Robolectric.buildActivity(
             MainActivity::class.java,
             Intent(RuntimeEnvironment.getApplication(), MainActivity::class.java)
@@ -910,6 +916,8 @@ class ShellSeamTest {
             assertEquals(true, prefs.instantTrailer)
             assertEquals(false, prefs.autoPlayNext)
             assertEquals(true, prefs.reducedMotion)
+            assertEquals(FeltDye.BOTTLE, prefs.defaultFelt)
+            assertEquals(false, prefs.adaptiveColor)
         } finally {
             runCatching { rebooted.pause().stop().destroy() }
         }
@@ -918,6 +926,8 @@ class ShellSeamTest {
         command("""{"cmd":"reset_settings"}""")
         assertEquals(AudioOutputSetting.AUTO, activity.currentPlaybackSettings.audioOutput)
         assertEquals(false, activity.currentPlaybackSettings.volumeLeveling)
+        assertEquals(FeltDye.OXBLOOD, activity.currentPlaybackSettings.defaultFelt)
+        assertEquals(true, activity.currentPlaybackSettings.adaptiveColor)
         assertEquals(AudioLanguagePref.ORIGINAL, activity.currentPlaybackSettings.audioLang)
         assertEquals(SeekStep.S15, activity.currentPlaybackSettings.seekStep)
         assertEquals(false, activity.currentPlaybackSettings.instantTrailer)

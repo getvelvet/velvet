@@ -740,6 +740,8 @@ pub const SettingsRowId = enum {
     reconnect_brain,
     refresh_library,
     // System
+    default_felt,
+    adaptive_color,
     device_codecs,
     about_velvet,
     wrestling_section,
@@ -766,6 +768,7 @@ pub const SettingsRowId = enum {
             .sub_stream_styling => "SEMANTICS",
             .phone_pairing => "COMPANION",
             .brain_address => "VELVET BRAIN",
+            .default_felt => "APPEARANCE",
             .wrestling_section => "LIBRARY",
             .device_codecs => "THIS TV",
             .clear_cache => "MAINTENANCE",
@@ -775,7 +778,7 @@ pub const SettingsRowId = enum {
 
     pub fn isToggle(self: SettingsRowId) bool {
         return switch (self) {
-            .volume_leveling, .instant_trailer, .auto_play_next, .chapters, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .wrestling_section => true,
+            .volume_leveling, .instant_trailer, .auto_play_next, .chapters, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .wrestling_section => true,
             else => false,
         };
     }
@@ -788,7 +791,8 @@ pub const SettingsRowId = enum {
         return switch (self) {
             .audio_output => 4,
             .audio_lang => 6,
-            .nav_sound => 7,
+            .nav_sound => 11,
+            .default_felt => 5,
             .seek_step => 3,
             .skip_segments => 4,
             .lights_out => LightsOut.LADDER_LEN,
@@ -1440,15 +1444,33 @@ pub const StreamStyling = enum {
     }
 };
 
-/// Subtle UI tile-navigation sound theme. Wire values & integer codes match `NavSound.kt`.
+/// Subtle UI tile-navigation sound theme. Wire values & integer codes match `NavSoundConfig.kt`.
 pub const NavSound = enum(i32) {
     off = 0,
     velvet_felt = 1,
     projection_click = 2,
     smoked_glass = 3,
     warm_marimba = 4,
-    curtain_whisper = 5,
-    champagne_pluck = 6,
+    linen_brush = 5,
+    oxblood_kalimba = 6,
+    suede_tap = 7,
+    walnut_detent = 8,
+    felt_piano = 9,
+    amber_chime = 10,
+
+    pub const LADDER_ORDER = [_]NavSound{
+        .velvet_felt,
+        .suede_tap,
+        .linen_brush,
+        .walnut_detent,
+        .projection_click,
+        .smoked_glass,
+        .warm_marimba,
+        .oxblood_kalimba,
+        .felt_piano,
+        .amber_chime,
+        .off,
+    };
 
     pub fn wire(self: NavSound) []const u8 {
         return switch (self) {
@@ -1457,8 +1479,12 @@ pub const NavSound = enum(i32) {
             .projection_click => "projection_click",
             .smoked_glass => "smoked_glass",
             .warm_marimba => "warm_marimba",
-            .curtain_whisper => "curtain_whisper",
-            .champagne_pluck => "champagne_pluck",
+            .linen_brush => "linen_brush",
+            .oxblood_kalimba => "oxblood_kalimba",
+            .suede_tap => "suede_tap",
+            .walnut_detent => "walnut_detent",
+            .felt_piano => "felt_piano",
+            .amber_chime => "amber_chime",
         };
     }
 
@@ -1469,20 +1495,44 @@ pub const NavSound = enum(i32) {
             .projection_click => "Projection Click",
             .smoked_glass => "Smoked Glass",
             .warm_marimba => "Warm Marimba",
-            .curtain_whisper => "Curtain Whisper",
-            .champagne_pluck => "Champagne Pluck",
+            .linen_brush => "Linen Brush",
+            .oxblood_kalimba => "Oxblood Kalimba",
+            .suede_tap => "Suede Tap",
+            .walnut_detent => "Walnut Detent",
+            .felt_piano => "Felt Piano",
+            .amber_chime => "Amber Chime",
+        };
+    }
+
+    pub fn shortDetail(self: NavSound) []const u8 {
+        return switch (self) {
+            .off => "Silent navigation",
+            .velvet_felt => "Plush brushed detent",
+            .suede_tap => "Cushioned fingertip",
+            .linen_brush => "Whispered upholstery",
+            .walnut_detent => "Oiled hardwood notch",
+            .projection_click => "Soft cinema latch",
+            .smoked_glass => "Dark glass shimmer",
+            .warm_marimba => "Yarn-mallet rosewood",
+            .oxblood_kalimba => "Felt-damped thumb piano",
+            .felt_piano => "Muted upright hammer",
+            .amber_chime => "Soft dusk bell",
         };
     }
 
     pub fn description(self: NavSound) []const u8 {
         return switch (self) {
             .off => "Silent tile navigation with zero UI sound cues.",
-            .velvet_felt => "Soft muted wood-and-felt detent with warm low body.",
-            .projection_click => "Crisp analog cinema tick with a tight mechanical latch.",
-            .smoked_glass => "Clean dark glass-tap note with a gentle sub-octave anchor.",
-            .warm_marimba => "Cozy hollow rosewood bar note struck with a soft mallet.",
-            .curtain_whisper => "Feather-light cushioned pulse and soft brushed texture.",
-            .champagne_pluck => "Muted felt-kalimba note stepping gently across tiles.",
+            .velvet_felt => "Soft brushed-felt cushion with warm, quiet upholstery resonance.",
+            .projection_click => "Gentle damped analog cinema tick, smoothed for late-night viewing.",
+            .smoked_glass => "Soft smoked-glass harmonic bloom with a rounded edge.",
+            .warm_marimba => "Cozy hollow rosewood bar kissed with a soft yarn mallet.",
+            .linen_brush => "Airy swept-nap brush across warm woven linen.",
+            .oxblood_kalimba => "Muted felt-kalimba note stepping gently across tiles.",
+            .suede_tap => "Ultra-quiet leather-and-suede fingertip rest with zero sharp edge.",
+            .walnut_detent => "Refined rotary-knob notch in oiled walnut, smooth and unhurried.",
+            .felt_piano => "Intimate felt-rail upright piano note, warm and misty like a quiet room.",
+            .amber_chime => "Delicate muted celesta shimmer tuned for dark-room browsing.",
         };
     }
 
@@ -1492,33 +1542,29 @@ pub const NavSound = enum(i32) {
         if (std.mem.eql(u8, s, "projection_click")) return .projection_click;
         if (std.mem.eql(u8, s, "smoked_glass")) return .smoked_glass;
         if (std.mem.eql(u8, s, "warm_marimba")) return .warm_marimba;
-        if (std.mem.eql(u8, s, "curtain_whisper")) return .curtain_whisper;
-        if (std.mem.eql(u8, s, "champagne_pluck")) return .champagne_pluck;
+        if (std.mem.eql(u8, s, "linen_brush") or std.mem.eql(u8, s, "curtain_whisper")) return .linen_brush;
+        if (std.mem.eql(u8, s, "oxblood_kalimba") or std.mem.eql(u8, s, "champagne_pluck")) return .oxblood_kalimba;
+        if (std.mem.eql(u8, s, "suede_tap")) return .suede_tap;
+        if (std.mem.eql(u8, s, "walnut_detent")) return .walnut_detent;
+        if (std.mem.eql(u8, s, "felt_piano")) return .felt_piano;
+        if (std.mem.eql(u8, s, "amber_chime")) return .amber_chime;
         return null;
     }
 
+    pub fn ladderIndex(self: NavSound) usize {
+        for (LADDER_ORDER, 0..) |item, i| {
+            if (item == self) return i;
+        }
+        return 0;
+    }
+
     pub fn next(self: NavSound) NavSound {
-        return switch (self) {
-            .velvet_felt => .projection_click,
-            .projection_click => .smoked_glass,
-            .smoked_glass => .warm_marimba,
-            .warm_marimba => .curtain_whisper,
-            .curtain_whisper => .champagne_pluck,
-            .champagne_pluck => .off,
-            .off => .velvet_felt,
-        };
+        return LADDER_ORDER[(self.ladderIndex() + 1) % LADDER_ORDER.len];
     }
 
     pub fn prev(self: NavSound) NavSound {
-        return switch (self) {
-            .velvet_felt => .off,
-            .projection_click => .velvet_felt,
-            .smoked_glass => .projection_click,
-            .warm_marimba => .smoked_glass,
-            .curtain_whisper => .warm_marimba,
-            .champagne_pluck => .curtain_whisper,
-            .off => .champagne_pluck,
-        };
+        const i = self.ladderIndex();
+        return LADDER_ORDER[if (i == 0) LADDER_ORDER.len - 1 else i - 1];
     }
 };
 

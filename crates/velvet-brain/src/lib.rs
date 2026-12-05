@@ -72,6 +72,13 @@ use velvet_proto::{
     SubtitleSearchRequest, SubtitleSearchResponse, WatchProgress,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoveDeviceOutcome {
+    Removed,
+    Online,
+    NotFound,
+}
+
 pub struct BrainState {
     pub config: BrainConfig,
     secrets: RwLock<SecretConfig>,
@@ -652,7 +659,10 @@ impl BrainState {
                 tracing::warn!("could not check durable setup credentials");
                 return;
             };
-            if !self.has_local_libraries() && Self::secrets_need_setup_for_plugins(&durable, &self.plugins) {
+            if !self.has_local_libraries()
+                && !self.adapters.has_enabled_adapters()
+                && Self::secrets_need_setup_for_plugins(&durable, &self.plugins)
+            {
                 return;
             }
             self.setup_tokens.revoke_all();
@@ -971,6 +981,13 @@ impl BrainState {
                 // A slow connection can be evicted while the DB write is in flight.
                 // Count its saved profile against the device limit regardless.
                 self.hub.register_disconnected_device(effective.clone());
+            } else {
+                // Prune stale offline duplicates left behind by app reinstalls with a new random ID.
+                for stale_id in self.hub.stale_offline_duplicates(&effective) {
+                    if self.hub.remove_offline_device(&stale_id) {
+                        let _ = self.db.delete_device(&stale_id).await;
+                    }
+                }
             }
             registered
         } else {
@@ -1011,6 +1028,21 @@ impl BrainState {
             .await?;
         self.hub.register_disconnected_device(profile.clone());
         Ok(Some(profile))
+    }
+
+    pub async fn remove_offline_device(&self, device_id: &str) -> Result<RemoveDeviceOutcome> {
+        let _update = self.device_updates.lock().await;
+        if self.hub.device_is_online(device_id) {
+            return Ok(RemoveDeviceOutcome::Online);
+        }
+        let existed_in_db = self.db.delete_device(device_id).await?;
+        let existed_in_hub = self.hub.remove_offline_device(device_id);
+        let _ = self.db.kv_delete(&device_override_key(device_id)).await;
+        if existed_in_db || existed_in_hub {
+            Ok(RemoveDeviceOutcome::Removed)
+        } else {
+            Ok(RemoveDeviceOutcome::NotFound)
+        }
     }
 
     async fn device_profile_overrides(&self, id: &str) -> Result<DeviceProfilePatchRequest> {

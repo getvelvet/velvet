@@ -432,7 +432,17 @@ pub fn set_secret_slot(
         }
         "mdblist" => secrets.mdblist_api_key = value,
         "premiumize" => secrets.premiumize_api_key = value,
-        "realdebrid" => secrets.realdebrid_api_key = value,
+        "realdebrid" => {
+            secrets.realdebrid_api_key = value;
+            for key in [
+                "realdebrid_refresh_token",
+                "realdebrid_client_id",
+                "realdebrid_client_secret",
+                "realdebrid_expires_at",
+            ] {
+                secrets.extra_slots.remove(key);
+            }
+        }
         "torbox" | "alldebrid" => {
             if let Some(value) = value {
                 secrets.extra_slots.insert(slot.into(), value);

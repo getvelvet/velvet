@@ -459,4 +459,65 @@ class CompanionExoPlayerPlaybackTest {
             server.shutdown()
         }
     }
+
+    @Test
+    fun `DualTextCueBridge recovers when previous playback looper quits with pending flush`() {
+        val mainHandler = Handler(Looper.getMainLooper())
+        val delivered = mutableListOf<List<String>>()
+        val bridge = DualTextCueBridge(mainHandler) { snap ->
+            delivered.add(snap.primaryCues.mapNotNull { it.text?.toString() })
+        }
+
+        // Simulate ExoPlayer looper #1 quitting immediately after TextRenderer.onDisabled()
+        // enqueues flushRunnable, leaving flushRunnable unexecuted on looper #1.
+        val thread1 = android.os.HandlerThread("test-playback-1").apply { start() }
+        try {
+            val h1 = Handler(thread1.looper)
+            val latched = java.util.concurrent.CountDownLatch(1)
+            h1.post {
+                bridge.primaryOutput.onCues(androidx.media3.common.text.CueGroup.EMPTY_TIME_ZERO)
+                // Quit synchronously before flushRunnable can execute on thread1!
+                thread1.looper.quit()
+                latched.countDown()
+            }
+            assertTrue(latched.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            thread1.join(5_000)
+        } finally {
+            thread1.quit()
+        }
+
+        // Simulate rebuilt ExoPlayer on a brand-new playback looper #2.
+        val thread2 = android.os.HandlerThread("test-playback-2").apply { start() }
+        try {
+            val h2 = Handler(thread2.looper)
+            val flushed = java.util.concurrent.CountDownLatch(1)
+            h2.post {
+                val cue = androidx.media3.common.text.Cue.Builder().setText("Princess Mononoke").build()
+                bridge.primaryOutput.onCues(androidx.media3.common.text.CueGroup(listOf(cue), 1_000_000L))
+                // Wait for flushRunnable posted on thread2 to finish before signaling.
+                h2.post { flushed.countDown() }
+            }
+            assertTrue(flushed.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            org.robolectric.shadows.ShadowLooper.shadowMainLooper().idle()
+            assertTrue(
+                "Expected cue delivery on rebuilt looper #2 after looper #1 quit, got $delivered",
+                delivered.any { "Princess Mononoke" in it },
+            )
+        } finally {
+            thread2.quitSafely()
+            thread2.join(5_000)
+        }
+
+        // Disposing the bridge must silence any late callbacks.
+        delivered.clear()
+        bridge.dispose()
+        bridge.primaryOutput.onCues(
+            androidx.media3.common.text.CueGroup(
+                listOf(androidx.media3.common.text.Cue.Builder().setText("Stale cue").build()),
+                2_000_000L,
+            ),
+        )
+        org.robolectric.shadows.ShadowLooper.shadowMainLooper().idle()
+        assertTrue("Disposed bridge must not deliver late cues, got $delivered", delivered.isEmpty())
+    }
 }

@@ -81,14 +81,19 @@ impl SetupTokens {
 
 impl BrainState {
     pub fn setup_status(&self) -> SetupStatusResponse {
+        let needs_setup = self.needs_setup();
         let secrets = self.secrets.read().unwrap();
         let plugins = self.plugins.loaded_plugins();
         let installed = |role: &str| plugins.iter().any(|p| p.roles.iter().any(|r| r == role));
         SetupStatusResponse {
-            needs_setup: !self.has_local_libraries() && Self::secrets_need_setup_for_plugins(&secrets, &self.plugins),
+            needs_setup,
             require_auth: self.config.require_auth,
             scraper_plugin_installed: installed("scraper"),
             debrid_plugin_installed: installed("debrid"),
+            setup_token_required: self.setup_ever_completed() || self.config.require_auth || !needs_setup,
+            setup_unlocked: false,
+            brain_name: Some(self.config.name.clone()),
+            lan_url: Some(self.pairing_info().lan_url),
             slots: KNOWN_SLOTS
                 .iter()
                 .map(|spec| SetupSlotInfo {

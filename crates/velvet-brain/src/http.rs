@@ -1416,6 +1416,7 @@ fn is_private_route(path: &str) -> bool {
         "/api/v1/plans",
         "/api/v1/watch",
         "/api/v1/household",
+        "/api/v1/playback/prefs",
         "/api/v1/local",
         "/api/v1/adapters",
         "/api/v1/wrestling",
@@ -6902,6 +6903,243 @@ mod tests {
             ws_req(Some(webos_origin)).send().await.unwrap().status(),
             StatusCode::UNAUTHORIZED
         );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn setup_status_reports_token_lock_unlock_and_identity() {
+        let (base, state, dir) = test_server().await;
+        let client = reqwest::Client::new();
+
+        // First-run open LAN: setup_token_required is false and setup_unlocked is true.
+        let open: velvet_proto::SetupStatusResponse = client
+            .get(format!("{base}/api/v1/setup/status"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(!open.setup_token_required);
+        assert!(open.setup_unlocked);
+        assert_eq!(open.brain_name.as_deref(), Some(state.config.name.as_str()));
+        assert!(open.lan_url.is_some());
+
+        // Complete setup durably so FirstRunLan closes and setup tokens become required.
+        state.update_secret_slot("tmdb", Some("tmdb-key".into()), true).unwrap();
+        state
+            .update_secret_slot("realdebrid", Some("rd-key".into()), true)
+            .unwrap();
+        state.persist_setup_completed_if_ready().await;
+
+        let locked: velvet_proto::SetupStatusResponse = client
+            .get(format!("{base}/api/v1/setup/status"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(locked.setup_token_required);
+        assert!(!locked.setup_unlocked);
+
+        // Garbage token stays locked.
+        let bad: velvet_proto::SetupStatusResponse = client
+            .get(format!("{base}/api/v1/setup/status"))
+            .header(&SETUP_HEADER, "deadbeef")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(bad.setup_token_required);
+        assert!(!bad.setup_unlocked);
+
+        // Valid minted setup token unlocks setup_status.
+        let minted = state.mint_setup_token().unwrap();
+        let unlocked: velvet_proto::SetupStatusResponse = client
+            .get(format!("{base}/api/v1/setup/status"))
+            .header(&SETUP_HEADER, &minted.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(unlocked.setup_token_required);
+        assert!(unlocked.setup_unlocked);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn realdebrid_manual_secret_clears_stale_oauth_metadata() {
+        let mut secrets = velvet_plugins::SecretConfig::default();
+        secrets.extra_slots.insert("realdebrid_refresh_token".into(), "r1".into());
+        secrets.extra_slots.insert("realdebrid_client_id".into(), "cid".into());
+        secrets.extra_slots.insert("realdebrid_client_secret".into(), "csec".into());
+        secrets.extra_slots.insert("realdebrid_expires_at".into(), "9999999999".into());
+
+        crate::config::set_secret_slot(&mut secrets, "realdebrid", Some("manual-token".into())).unwrap();
+        assert_eq!(secrets.realdebrid_api_key.as_deref(), Some("manual-token"));
+        assert!(!secrets.extra_slots.contains_key("realdebrid_refresh_token"));
+        assert!(!secrets.extra_slots.contains_key("realdebrid_client_id"));
+        assert!(!secrets.extra_slots.contains_key("realdebrid_client_secret"));
+        assert!(!secrets.extra_slots.contains_key("realdebrid_expires_at"));
+    }
+
+    #[tokio::test]
+    async fn playback_prefs_defaults_validate_persist_and_broadcast() {
+        let (base, state, dir) = test_server().await;
+        let client = reqwest::Client::new();
+        let (_conn_id, mut rx) = state.hub.connect().unwrap();
+        let _ = rx.try_recv(); // drain initial device_list snapshot
+
+        // Defaults on fresh Brain.
+        let resp = client
+            .get(format!("{base}/api/v1/playback/prefs"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+            Some("private, no-store")
+        );
+        let initial: velvet_proto::PlaybackPrefs = resp.json().await.unwrap();
+        assert_eq!(initial, velvet_proto::PlaybackPrefs::default());
+
+        // Partial update persists, bumps rev, and broadcasts playback_prefs.
+        let updated: velvet_proto::PlaybackPrefs = client
+            .post(format!("{base}/api/v1/playback/prefs"))
+            .json(&json!({
+                "subtitle_default": "forced_only",
+                "subtitle_lang": "ja",
+                "subtitle_style": "glass",
+                "subtitle_size": "large",
+                "seek_step_secs": 30,
+                "chapters": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(updated.subtitle_default, "forced_only");
+        assert_eq!(updated.subtitle_lang, "ja");
+        assert_eq!(updated.subtitle_style, "glass");
+        assert_eq!(updated.subtitle_size, "large");
+        assert_eq!(updated.seek_step_secs, 30);
+        assert!(updated.chapters);
+        assert_eq!(updated.rev, 1);
+
+        let pushed: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
+        assert_eq!(pushed["type"], "playback_prefs");
+        assert_eq!(pushed["subtitle_default"], "forced_only");
+        assert_eq!(pushed["seek_step_secs"], 30);
+        assert_eq!(pushed["rev"], 1);
+
+        // Reload matches stored prefs.
+        let reloaded: velvet_proto::PlaybackPrefs = client
+            .get(format!("{base}/api/v1/playback/prefs"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(reloaded, updated);
+
+        // Invalid enum / seek step returns 400 Bad Request.
+        let bad_step = client
+            .post(format!("{base}/api/v1/playback/prefs"))
+            .json(&json!({ "seek_step_secs": 99 }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_step.status(), StatusCode::BAD_REQUEST);
+
+        let bad_style = client
+            .post(format!("{base}/api/v1/playback/prefs"))
+            .json(&json!({ "subtitle_style": "neon" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_style.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn delete_offline_device_and_prune_stale_reinstall_duplicates() {
+        let (base, state, dir) = test_server().await;
+        let client = reqwest::Client::new();
+        let token = state.mint_setup_token().unwrap().token;
+
+        // Register two offline Fire TVs with the same name/model (reinstall duplicates)
+        // plus one separate offline probe device.
+        let mut old_ftv = DeviceProfile::fire_tv_aftdct31("duckie-11111111");
+        old_ftv.name = "Living Room Fire TV".into();
+        state
+            .register_device(old_ftv, None, &ClientAccess::OpenLan)
+            .await
+            .unwrap();
+        let mut probe = DeviceProfile::fire_tv_aftdct31("lg-ur8000-probe");
+        probe.name = "LG Probe".into();
+        probe.model = "50UR8000AUA".into();
+        state
+            .register_device(probe, None, &ClientAccess::OpenLan)
+            .await
+            .unwrap();
+
+        // When the reinstalled Fire TV connects live, the stale offline duckie-* duplicate is pruned.
+        let (live_conn, _rx) = state.hub.connect().unwrap();
+        let mut new_ftv = DeviceProfile::fire_tv_aftdct31("duckie-22222222");
+        new_ftv.name = "Living Room Fire TV".into();
+        state
+            .register_device(new_ftv, Some(live_conn), &ClientAccess::OpenLan)
+            .await
+            .unwrap();
+
+        let ids: Vec<String> = state
+            .hub
+            .list_devices()
+            .into_iter()
+            .map(|d| d.device_id)
+            .collect();
+        assert!(ids.contains(&"duckie-22222222".to_string()));
+        assert!(!ids.contains(&"duckie-11111111".to_string()));
+
+        // Online device cannot be deleted (409 Conflict).
+        let online_del = client
+            .delete(format!("{base}/api/v1/devices/duckie-22222222"))
+            .header(&SETUP_HEADER, &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(online_del.status(), StatusCode::CONFLICT);
+
+        // Offline probe device can be deleted (200 OK) and is removed from hub + DB.
+        let probe_del = client
+            .delete(format!("{base}/api/v1/devices/lg-ur8000-probe"))
+            .header(&SETUP_HEADER, &token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(probe_del.status(), StatusCode::OK);
+        assert!(state.db.get_device("lg-ur8000-probe").await.unwrap().is_none());
+        assert!(!state
+            .hub
+            .list_devices()
+            .iter()
+            .any(|d| d.device_id == "lg-ur8000-probe"));
 
         let _ = std::fs::remove_dir_all(dir);
     }

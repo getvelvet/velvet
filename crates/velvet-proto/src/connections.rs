@@ -468,6 +468,174 @@ pub mod double_option {
     }
 }
 
+/// Shared household subtitle, audio, and playback preferences (`GET/POST /api/v1/playback/prefs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaybackPrefs {
+    pub subtitle_default: String,
+    pub subtitle_lang: String,
+    pub subtitle_translate_foreign: bool,
+    pub subtitle_style: String,
+    pub subtitle_opacity: String,
+    pub subtitle_color: String,
+    pub subtitle_size: String,
+    pub subtitle_position: String,
+    pub subtitle_stream_styling: String,
+    pub subtitle_speaker_sfx: bool,
+    pub audio_lang: String,
+    pub volume_leveling: bool,
+    pub seek_step_secs: u16,
+    pub auto_play_next: bool,
+    pub skip_segments: String,
+    pub chapters: bool,
+    pub rev: u64,
+}
+
+impl Default for PlaybackPrefs {
+    fn default() -> Self {
+        Self {
+            subtitle_default: "on".into(),
+            subtitle_lang: "device_default".into(),
+            subtitle_translate_foreign: true,
+            subtitle_style: "minimal".into(),
+            subtitle_opacity: "default".into(),
+            subtitle_color: "white".into(),
+            subtitle_size: "default".into(),
+            subtitle_position: "default".into(),
+            subtitle_stream_styling: "velvet".into(),
+            subtitle_speaker_sfx: true,
+            audio_lang: "original".into(),
+            volume_leveling: false,
+            seek_step_secs: 15,
+            auto_play_next: true,
+            skip_segments: "ask".into(),
+            chapters: false,
+            rev: 0,
+        }
+    }
+}
+
+/// Partial update to [`PlaybackPrefs`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaybackPrefsPatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_default: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_lang: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_translate_foreign: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_style: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_opacity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_color: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_size: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_position: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_stream_styling: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subtitle_speaker_sfx: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_lang: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub volume_leveling: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seek_step_secs: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_play_next: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_segments: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapters: Option<bool>,
+}
+
+const VALID_SUB_DEFAULT: &[&str] = &["on", "forced_only", "off"];
+const VALID_SUB_LANG: &[&str] = &["device_default", "en", "ja", "es", "fr"];
+const VALID_SUB_STYLE: &[&str] = &["minimal", "glass", "cinema", "high_contrast"];
+const VALID_SUB_OPACITY: &[&str] = &["subtle", "default", "solid"];
+const VALID_SUB_COLOR: &[&str] = &["white", "ivory", "gold"];
+const VALID_SUB_SIZE: &[&str] = &["small", "default", "large"];
+const VALID_SUB_POSITION: &[&str] = &["low", "default", "raised"];
+const VALID_SUB_STREAM_STYLING: &[&str] = &["velvet", "as_authored"];
+const VALID_AUDIO_LANG: &[&str] = &["original", "device_default", "en", "ja", "es", "fr"];
+const VALID_SKIP_SEGMENTS: &[&str] = &["ask", "auto_intros", "auto_all", "off"];
+const VALID_SEEK_STEPS: &[u16] = &[10, 15, 30];
+
+impl PlaybackPrefs {
+    pub fn sanitize(&mut self) {
+        if !VALID_SUB_DEFAULT.contains(&self.subtitle_default.as_str()) {
+            self.subtitle_default = "on".into();
+        }
+        if !VALID_SUB_LANG.contains(&self.subtitle_lang.as_str()) {
+            self.subtitle_lang = "device_default".into();
+        }
+        if !VALID_SUB_STYLE.contains(&self.subtitle_style.as_str()) {
+            self.subtitle_style = "minimal".into();
+        }
+        if !VALID_SUB_OPACITY.contains(&self.subtitle_opacity.as_str()) {
+            self.subtitle_opacity = "default".into();
+        }
+        if !VALID_SUB_COLOR.contains(&self.subtitle_color.as_str()) {
+            self.subtitle_color = "white".into();
+        }
+        if !VALID_SUB_SIZE.contains(&self.subtitle_size.as_str()) {
+            self.subtitle_size = "default".into();
+        }
+        if !VALID_SUB_POSITION.contains(&self.subtitle_position.as_str()) {
+            self.subtitle_position = "default".into();
+        }
+        if !VALID_SUB_STREAM_STYLING.contains(&self.subtitle_stream_styling.as_str()) {
+            self.subtitle_stream_styling = "velvet".into();
+        }
+        if !VALID_AUDIO_LANG.contains(&self.audio_lang.as_str()) {
+            self.audio_lang = "original".into();
+        }
+        if !VALID_SEEK_STEPS.contains(&self.seek_step_secs) {
+            self.seek_step_secs = 15;
+        }
+        if !VALID_SKIP_SEGMENTS.contains(&self.skip_segments.as_str()) {
+            self.skip_segments = "ask".into();
+        }
+    }
+}
+
+impl PlaybackPrefsPatch {
+    pub fn validate(&self) -> Result<(), String> {
+        let check = |field: &str, val: &Option<String>, allowed: &[&str]| -> Result<(), String> {
+            if let Some(v) = val
+                && !allowed.contains(&v.as_str())
+            {
+                return Err(format!("invalid {field} value '{v}'"));
+            }
+            Ok(())
+        };
+        check("subtitle_default", &self.subtitle_default, VALID_SUB_DEFAULT)?;
+        check("subtitle_lang", &self.subtitle_lang, VALID_SUB_LANG)?;
+        check("subtitle_style", &self.subtitle_style, VALID_SUB_STYLE)?;
+        check("subtitle_opacity", &self.subtitle_opacity, VALID_SUB_OPACITY)?;
+        check("subtitle_color", &self.subtitle_color, VALID_SUB_COLOR)?;
+        check("subtitle_size", &self.subtitle_size, VALID_SUB_SIZE)?;
+        check("subtitle_position", &self.subtitle_position, VALID_SUB_POSITION)?;
+        check(
+            "subtitle_stream_styling",
+            &self.subtitle_stream_styling,
+            VALID_SUB_STREAM_STYLING,
+        )?;
+        check("audio_lang", &self.audio_lang, VALID_AUDIO_LANG)?;
+        check("skip_segments", &self.skip_segments, VALID_SKIP_SEGMENTS)?;
+        if let Some(step) = self.seek_step_secs
+            && !VALID_SEEK_STEPS.contains(&step)
+        {
+            return Err(format!("invalid seek_step_secs {step}; expected 10, 15, or 30"));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

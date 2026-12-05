@@ -290,6 +290,25 @@
           .catch(function () {});
         break;
 
+      case "set_nav_sound":
+        saveLocalTvPrefs({ nav_sound: cmd.sound || "velvet_felt" });
+        if (NavSounds && ABI.NavSound && ABI.NavSound[cmd.sound] > 0) {
+          NavSounds.preload(ABI.NavSound[cmd.sound]);
+        }
+        break;
+
+      case "set_playback_settings":
+        saveLocalTvPrefs({
+          default_felt: cmd.default_felt || "oxblood",
+          adaptive_color: cmd.adaptive_color !== false,
+          reduced_motion: !!cmd.reduced_motion
+        });
+        break;
+
+      case "reset_settings":
+        resetLocalTvPrefs();
+        break;
+
       case "set_subtitle_appearance":
       case "set_subtitle_style":
         if (state.captions) {
@@ -963,6 +982,32 @@
     }
   }
 
+  var LOCAL_TV_PREFS_KEY = "velvet_tv_prefs_v1";
+
+  function loadLocalTvPrefs() {
+    try {
+      var raw = localStorage.getItem(LOCAL_TV_PREFS_KEY);
+      if (!raw) return {};
+      var parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" ? parsed : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  function saveLocalTvPrefs(patch) {
+    try {
+      var cur = loadLocalTvPrefs();
+      var keys = Object.keys(patch || {});
+      for (var i = 0; i < keys.length; i++) cur[keys[i]] = patch[keys[i]];
+      localStorage.setItem(LOCAL_TV_PREFS_KEY, JSON.stringify(cur));
+    } catch (_) {}
+  }
+
+  function resetLocalTvPrefs() {
+    try { localStorage.removeItem(LOCAL_TV_PREFS_KEY); } catch (_) {}
+  }
+
   var DYE_NAMES = [];
   var DYE_WITH = {
     oxblood: "#5c1420",
@@ -1409,6 +1454,17 @@
       });
 
       bindInput();
+
+      // Hydrate persisted TV appearance & nav-sound preferences before first paint.
+      var tvPrefs = loadLocalTvPrefs();
+      if (Object.keys(tvPrefs).length > 0) {
+        core.feed(ABI.FeedKind.settings, JSON.stringify(tvPrefs), 0);
+      }
+      if (NavSounds) {
+        var bootSound = tvPrefs.nav_sound || "velvet_felt";
+        var soundId = ABI.NavSound && ABI.NavSound[bootSound];
+        if (soundId > 0) NavSounds.preload(soundId);
+      }
 
       // Instant boot paint from cached Home snapshot if available
       var cached = brain.getCachedHome();

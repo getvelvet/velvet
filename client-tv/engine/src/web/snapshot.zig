@@ -587,6 +587,8 @@ fn settingsRowLabel(row: types.SettingsRowId) []const u8 {
         .phone_pairing => "Phone Remote Pairing",
         .brain_address => "Velvet Brain",
         .reconnect_brain => "Reconnect to Brain",
+        .default_felt => "Default Felt",
+        .adaptive_color => "Adaptive Color",
         .wrestling_section => "Pro Wrestling",
         .device_codecs => "Hardware Capabilities",
         .clear_cache => "Clear Artwork Cache",
@@ -613,6 +615,8 @@ fn settingsRowValue(s: *const AppState, row: types.SettingsRowId) []const u8 {
         .sub_style => s.subtitle_style.label(),
         .sub_color => s.subtitle_color.label(),
         .sub_size => s.subtitle_size.label(),
+        .default_felt => s.default_felt_dye.label(),
+        .adaptive_color => if (s.adaptive_color) "On" else "Off",
         .wrestling_section => if (s.wrestling_enabled) "On" else "Off",
         else => "",
     };

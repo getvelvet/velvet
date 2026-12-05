@@ -18,14 +18,14 @@ interface NavSoundSink {
 }
 
 /**
- * Low-latency Android [SoundPool] player for Velvet's 6 living-room navigation sounds.
+ * Low-latency Android [SoundPool] player for Velvet's 10 living-room navigation sounds.
  *
  * Uses [AudioAttributes.USAGE_MEDIA] with [AudioAttributes.CONTENT_TYPE_SONIFICATION] so cues
  * scale naturally with the TV / soundbar volume and are never silently dropped by Fire OS
  * system-click settings, without ever requesting or ducking audio focus.
  *
- * Sounds are loaded lazily (one active cue via [preload], or on demand in [play]) so cold boot
- * never spawns 6 sequential OMX audio decoders across `nativeInit` and first Home paint.
+ * Sounds are loaded lazily (one active cue via [preload], or on demand in [play] with immediate
+ * playback once decoding finishes so Settings live-audition never drops the first cue).
  */
 class SoundPoolNavSoundPlayer(
     context: Context,
@@ -37,6 +37,8 @@ class SoundPoolNavSoundPlayer(
     private val soundIds = EnumMap<NavSound, Int>(NavSound::class.java)
     private val loaded = Collections.synchronizedSet(HashSet<Int>())
     @Volatile private var released = false
+    @Volatile private var pendingSound: NavSound? = null
+    @Volatile private var pendingSampleId: Int = 0
     private var stepIndex = 0
     private var lastSound: NavSound? = null
     private var lastPlayedAt = Long.MIN_VALUE / 2
@@ -56,6 +58,19 @@ class SoundPoolNavSoundPlayer(
                 sp.setOnLoadCompleteListener { _, sampleId, status ->
                     if (status == 0) {
                         loaded.add(sampleId)
+                        val pending = synchronized(lock) {
+                            if (!released && pendingSampleId == sampleId) {
+                                val s = pendingSound
+                                pendingSound = null
+                                pendingSampleId = 0
+                                s
+                            } else {
+                                null
+                            }
+                        }
+                        if (pending != null) {
+                            playLoaded(sp, sampleId, pending)
+                        }
                     } else {
                         Log.w(TAG, "Failed to load nav sound sampleId=$sampleId status=$status")
                     }
@@ -88,13 +103,27 @@ class SoundPoolNavSoundPlayer(
                 val id = runCatching { createdPool.load(appCtx, resId, 1) }
                     .onFailure { Log.w(TAG, "Could not load ${sound.wire}: ${it.message}") }
                     .getOrDefault(0)
-                if (id != 0) soundIds[sound] = id
+                if (id != 0) {
+                    soundIds[sound] = id
+                    pendingSound = sound
+                    pendingSampleId = id
+                }
                 return
             }
+            if (existing !in loaded) {
+                pendingSound = sound
+                pendingSampleId = existing
+                return
+            }
+            pendingSound = null
+            pendingSampleId = 0
             (pool ?: return) to existing
         }
-        if (sampleId !in loaded) return
+        playLoaded(sp, sampleId, sound)
+    }
 
+    private fun playLoaded(sp: SoundPool, sampleId: Int, sound: NavSound) {
+        if (released) return
         val now = clock()
         if (now - lastPlayedAt < MIN_INTERVAL_MS) return
         if (lastSound != sound) {
@@ -112,6 +141,8 @@ class SoundPoolNavSoundPlayer(
         val toRelease = synchronized(lock) {
             if (released) return
             released = true
+            pendingSound = null
+            pendingSampleId = 0
             loaded.clear()
             soundIds.clear()
             pool.also { pool = null }
@@ -122,7 +153,7 @@ class SoundPoolNavSoundPlayer(
     companion object {
         private const val TAG = "VelvetNavSound"
         private const val MAX_STREAMS = 4
-        private const val MASTER_GAIN = 0.58f
+        private const val MASTER_GAIN = 0.46f
         private const val MIN_INTERVAL_MS = 35L
 
         internal fun rawResIdOf(sound: NavSound): Int? = when (sound) {
@@ -131,8 +162,12 @@ class SoundPoolNavSoundPlayer(
             NavSound.PROJECTION_CLICK -> R.raw.nav_projection_click
             NavSound.SMOKED_GLASS -> R.raw.nav_smoked_glass
             NavSound.WARM_MARIMBA -> R.raw.nav_warm_marimba
-            NavSound.CURTAIN_WHISPER -> R.raw.nav_curtain_whisper
-            NavSound.CHAMPAGNE_PLUCK -> R.raw.nav_champagne_pluck
+            NavSound.LINEN_BRUSH -> R.raw.nav_linen_brush
+            NavSound.OXBLOOD_KALIMBA -> R.raw.nav_oxblood_kalimba
+            NavSound.SUEDE_TAP -> R.raw.nav_suede_tap
+            NavSound.WALNUT_DETENT -> R.raw.nav_walnut_detent
+            NavSound.FELT_PIANO -> R.raw.nav_felt_piano
+            NavSound.AMBER_CHIME -> R.raw.nav_amber_chime
         }
     }
 }

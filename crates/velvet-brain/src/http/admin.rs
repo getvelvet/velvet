@@ -27,6 +27,7 @@ pub(super) fn routes() -> Router<Arc<BrainState>> {
         .route("/api/v1/diagnostics", get(diagnostics))
         .route("/api/v1/streams/lan/telemetry", get(lan_readahead_telemetry))
         .route("/api/v1/devices", get(devices))
+        .route("/api/v1/devices/{device_id}", axum::routing::delete(delete_device))
         .route("/api/v1/devices/{device_id}/profile", post(patch_device))
         .route("/api/v1/setup/status", get(setup_status))
         .route("/api/v1/setup/token", post(mint_token))
@@ -326,6 +327,7 @@ pub(super) fn scoped_access(method: &Method, path: &str) -> Option<Access> {
             Some(Access::SetupToken)
         }
         (&Method::GET | &Method::HEAD, "/api/v1/devices") => Some(Access::SetupToken),
+        (&Method::DELETE, p) if p.starts_with("/api/v1/devices/") => Some(Access::SetupToken),
         (&Method::POST, p)
             if p.starts_with("/api/v1/devices/") && p.ends_with("/profile") =>
         {
@@ -348,12 +350,7 @@ pub(super) async fn authorize(
     if admin_token_matches(state, headers) {
         return Ok(());
     }
-    if !matches!(access, Access::Token)
-        && headers
-            .get(&SETUP_HEADER)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|token| state.setup_token_authorized(token))
-    {
+    if !matches!(access, Access::Token) && setup_token_header_matches(state, headers) {
         return Ok(());
     }
     // Only trust enrolled bearer tokens for admin scopes when require_auth is
@@ -362,20 +359,11 @@ pub(super) async fn authorize(
     if bearer_token_matches(state, headers).await {
         return Ok(());
     }
-    if matches!(access, Access::FirstRunLan)
-        && !state.config.require_auth
-        && !state.setup_ever_completed()
-        && state.needs_setup()
-        && !forwarded(headers)
-        && local_authority(host)
-        && request
-            .extensions()
-            .get::<ConnectInfo<SocketAddr>>()
-            .is_some_and(|ConnectInfo(addr)| {
-                let ip = addr.ip().to_canonical();
-                ip.is_loopback() || private_lan_peer(ip)
-            })
-    {
+    let peer = request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(addr)| *addr);
+    if matches!(access, Access::FirstRunLan) && first_run_lan_allowed(state, headers, host, peer) {
         return Ok(());
     }
     if matches!(access, Access::Token) {
@@ -390,6 +378,37 @@ pub(super) async fn authorize(
         "an admin, setup, or bearer token is required",
         Some("Use the first-run setup link or run velvet-brain setup-url on the Brain host."),
     ))
+}
+
+fn setup_token_header_matches(state: &BrainState, headers: &HeaderMap) -> bool {
+    headers
+        .get(&SETUP_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|token| state.setup_token_authorized(token))
+}
+
+fn first_run_lan_allowed(
+    state: &BrainState,
+    headers: &HeaderMap,
+    host: Option<&str>,
+    peer: Option<SocketAddr>,
+) -> bool {
+    !state.config.require_auth
+        && !state.setup_ever_completed()
+        && state.needs_setup()
+        && !forwarded(headers)
+        && local_authority(host)
+        && peer.is_some_and(|addr| {
+            let ip = addr.ip().to_canonical();
+            ip.is_loopback() || private_lan_peer(ip)
+        })
+}
+
+fn host_from_parts<'a>(headers: &'a HeaderMap, uri: &'a axum::http::Uri) -> Option<&'a str> {
+    headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .or_else(|| uri.authority().map(axum::http::uri::Authority::as_str))
 }
 
 pub(super) fn admin_token_matches(state: &BrainState, headers: &HeaderMap) -> bool {
@@ -634,6 +653,33 @@ async fn devices(State(state): State<Arc<BrainState>>) -> Json<Vec<ConnectedDevi
     Json(state.hub.list_devices())
 }
 
+async fn delete_device(
+    State(state): State<Arc<BrainState>>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if !crate::remote::valid_device_field(&id) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "invalid device ID"));
+    }
+    match state
+        .remove_offline_device(&id)
+        .await
+        .map_err(|_| internal("could not remove device"))?
+    {
+        crate::RemoveDeviceOutcome::Removed => {
+            Ok(Json(serde_json::json!({ "device_id": id, "removed": true })))
+        }
+        crate::RemoveDeviceOutcome::Online => Err(coded_error(
+            StatusCode::CONFLICT,
+            "DEVICE_ONLINE",
+            "cannot remove a TV while it is online",
+            Some("Close Velvet on that TV first, then remove it."),
+        )),
+        crate::RemoveDeviceOutcome::NotFound => {
+            Err(api_error(StatusCode::NOT_FOUND, "device is not registered"))
+        }
+    }
+}
+
 async fn patch_device(
     State(state): State<Arc<BrainState>>,
     AxumPath(id): AxumPath<String>,
@@ -666,8 +712,23 @@ async fn patch_device(
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "device is not registered"))
 }
 
-async fn setup_status(State(state): State<Arc<BrainState>>) -> Json<SetupStatusResponse> {
-    Json(state.setup_status())
+async fn setup_status(
+    State(state): State<Arc<BrainState>>,
+    connect: Option<axum::extract::Extension<ConnectInfo<SocketAddr>>>,
+    uri: axum::http::Uri,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    let mut status = state.setup_status();
+    let host = host_from_parts(&headers, &uri);
+    let peer = connect.map(|axum::extract::Extension(ConnectInfo(addr))| addr);
+    let first_run_open = first_run_lan_allowed(&state, &headers, host, peer);
+    status.setup_token_required = !first_run_open;
+    status.setup_unlocked = scoped_origin_allowed(&state, &headers, host)
+        && (admin_token_matches(&state, &headers)
+            || setup_token_header_matches(&state, &headers)
+            || bearer_token_matches(&state, &headers).await
+            || first_run_open);
+    ([(header::CACHE_CONTROL, "no-store")], Json(status))
 }
 
 async fn mint_token(
@@ -850,9 +911,19 @@ struct ReloadQuery {
 
 async fn reload(
     State(state): State<Arc<BrainState>>,
+    connect: Option<axum::extract::Extension<ConnectInfo<SocketAddr>>>,
+    uri: axum::http::Uri,
     query: Result<Query<ReloadQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Result<Json<SetupStatusResponse>, ApiError> {
+    let host = host_from_parts(&headers, &uri);
+    let peer = connect.map(|axum::extract::Extension(ConnectInfo(addr))| addr);
+    let unlocked_status = |state: &BrainState| {
+        let mut status = state.setup_status();
+        status.setup_token_required = !first_run_lan_allowed(state, &headers, host, peer);
+        status.setup_unlocked = true;
+        Json(status)
+    };
     let Query(query) = query.map_err(|_| {
         api_error(
             StatusCode::BAD_REQUEST,
@@ -899,7 +970,7 @@ async fn reload(
                 tracing::warn!(%error, "plugin reload failed");
                 internal("could not reload plugins")
             })?;
-        return Ok(Json(state.setup_status()));
+        return Ok(unlocked_status(&state));
     }
     if query.libraries == 1 {
         if !admin_token_matches(&state, &headers) {
@@ -929,20 +1000,19 @@ async fn reload(
                     _ => internal("could not reload local libraries"),
                 }
             })?;
-        return Ok(Json(state.setup_status()));
+        return Ok(unlocked_status(&state));
     }
 
     let state_for_reload = state.clone();
-    let response = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         state_for_reload
             .reload_secrets_from_disk()
-            .map_err(|_| internal("could not reload credentials"))?;
-        Ok(Json(state_for_reload.setup_status()))
+            .map_err(|_| internal("could not reload credentials"))
     })
     .await
     .map_err(|_| internal("could not reload credentials"))??;
     state.persist_setup_completed_if_ready().await;
-    Ok(response)
+    Ok(unlocked_status(&state))
 }
 
 fn auth_error(err: DeviceAuthError) -> ApiError {

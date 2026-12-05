@@ -110,6 +110,25 @@ enum class SkipSegmentsMode(val wire: String) {
     }
 }
 
+/**
+ * Velvet v3 5-dye Swatch Book choice for resting chrome and fallback felt color.
+ * Wire values match `client-tv/engine/src/core/dye.zig::DyeId`.
+ */
+enum class FeltDye(val wire: String) {
+    OXBLOOD("oxblood"),
+    BOTTLE("bottle"),
+    OCHRE("ochre"),
+    RUST("rust"),
+    TEAL("teal");
+
+    companion object {
+        val DEFAULT: FeltDye = OXBLOOD
+
+        fun fromWire(raw: String?): FeltDye =
+            entries.firstOrNull { it.wire.equals(raw?.trim(), ignoreCase = true) } ?: DEFAULT
+    }
+}
+
 data class PlaybackSettings(
     val audioOutput: AudioOutputSetting = AudioOutputSetting.AUTO,
     val volumeLeveling: Boolean = false,
@@ -122,4 +141,8 @@ data class PlaybackSettings(
     val matchFrameRate: Boolean = false,
     /** Settings › Playback › Chapters: chapter markers, snapping and the Chapters list (default Off). */
     val chaptersEnabled: Boolean = false,
+    /** Settings › System › Default felt: resting Swatch Book dye (default Velvet Oxblood). */
+    val defaultFelt: FeltDye = FeltDye.DEFAULT,
+    /** Settings › System › Adaptive color: shift title/playback accents toward focused artwork (default On). */
+    val adaptiveColor: Boolean = true,
 )

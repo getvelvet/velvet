@@ -1467,6 +1467,14 @@ pub struct SetupStatusResponse {
     pub scraper_plugin_installed: bool,
     #[serde(default)]
     pub debrid_plugin_installed: bool,
+    #[serde(default)]
+    pub setup_token_required: bool,
+    #[serde(default)]
+    pub setup_unlocked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brain_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_url: Option<String>,
     pub slots: Vec<SetupSlotInfo>,
 }
 

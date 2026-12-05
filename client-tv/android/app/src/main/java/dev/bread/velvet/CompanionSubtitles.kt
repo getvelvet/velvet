@@ -378,21 +378,23 @@ class DualTextCueBridge(
     private val mainHandler: Handler,
     private val onSnapshot: (DualCueSnapshot) -> Unit,
 ) {
-    private var primaryRenderer: TextRenderer? = null
-    private var companionRenderer: TextRenderer? = null
+    @Volatile private var primaryRenderer: TextRenderer? = null
+    @Volatile private var companionRenderer: TextRenderer? = null
+    @Volatile private var disposed = false
 
-    // Accessed strictly on the playback thread (single-threaded ExoPlayerImplInternal looper).
-    private var playbackHandler: Handler? = null
-    private var flushPending = false
-    private var lastPrimaryStream: SampleStream? = null
-    private var lastCompanionStream: SampleStream? = null
-    private var lastPrimaryCues: List<Cue> = emptyList()
-    private var lastCompanionCues: List<Cue> = emptyList()
-    private var lastPresentationTimeUs: Long = C.TIME_UNSET
+    // Accessed strictly on the current ExoPlayer playback looper, except when reset/attached before start.
+    @Volatile private var playbackHandler: Handler? = null
+    @Volatile private var flushPending = false
+    @Volatile private var lastPrimaryStream: SampleStream? = null
+    @Volatile private var lastCompanionStream: SampleStream? = null
+    @Volatile private var lastPrimaryCues: List<Cue> = emptyList()
+    @Volatile private var lastCompanionCues: List<Cue> = emptyList()
+    @Volatile private var lastPresentationTimeUs: Long = C.TIME_UNSET
 
     private val flushRunnable = Runnable {
+        flushPending = false
+        if (disposed) return@Runnable
         runCatching {
-            flushPending = false
             syncStreamsOnPlaybackThread()
             val snapshot = DualCueSnapshot(
                 primaryCues = lastPrimaryCues,
@@ -401,7 +403,9 @@ class DualTextCueBridge(
                 companionStream = lastCompanionStream,
                 presentationTimeUs = lastPresentationTimeUs,
             )
-            mainHandler.post { onSnapshot(snapshot) }
+            mainHandler.post {
+                if (!disposed) onSnapshot(snapshot)
+            }
         }.onFailure { t ->
             Log.w(TAG, "DualTextCueBridge flush error: ${t.javaClass.simpleName}: ${t.message}")
         }
@@ -416,11 +420,32 @@ class DualTextCueBridge(
     }
 
     fun attachRenderers(primary: TextRenderer, companion: TextRenderer) {
+        reset()
         primaryRenderer = primary
         companionRenderer = companion
     }
 
+    /** Clears coalesced playback-thread state so a rebuilt player or new looper can never deadlock. */
+    fun reset() {
+        flushPending = false
+        playbackHandler = null
+        lastPrimaryStream = null
+        lastCompanionStream = null
+        lastPrimaryCues = emptyList()
+        lastCompanionCues = emptyList()
+        lastPresentationTimeUs = C.TIME_UNSET
+    }
+
+    /** Permanently silences late callbacks from a released ExoPlayer instance. */
+    fun dispose() {
+        disposed = true
+        primaryRenderer = null
+        companionRenderer = null
+        reset()
+    }
+
     private fun onPlaybackCues(isPrimary: Boolean, cueGroup: CueGroup) {
+        if (disposed) return
         runCatching {
             syncStreamsOnPlaybackThread()
             val cues = if (cueGroup.cues.isEmpty()) emptyList() else ArrayList(cueGroup.cues)
@@ -435,11 +460,21 @@ class DualTextCueBridge(
 
             val looper = Looper.myLooper()
             if (looper != null) {
-                val handler = playbackHandler?.takeIf { it.looper === looper }
-                    ?: Handler(looper).also { playbackHandler = it }
+                val existing = playbackHandler
+                val handler = if (existing != null && existing.looper === looper) {
+                    existing
+                } else {
+                    // Switched to a new playback thread/looper (e.g. player rebuild): clear any
+                    // orphaned flush flag that belonged to a dead/quitting looper.
+                    flushPending = false
+                    Handler(looper).also { playbackHandler = it }
+                }
                 if (!flushPending) {
                     flushPending = true
-                    handler.post(flushRunnable)
+                    if (!handler.post(flushRunnable)) {
+                        // Playback looper is already quitting; never leave flushPending latched true.
+                        flushPending = false
+                    }
                 }
             } else {
                 val snapshot = DualCueSnapshot(
@@ -449,9 +484,12 @@ class DualTextCueBridge(
                     companionStream = lastCompanionStream,
                     presentationTimeUs = lastPresentationTimeUs,
                 )
-                mainHandler.post { onSnapshot(snapshot) }
+                mainHandler.post {
+                    if (!disposed) onSnapshot(snapshot)
+                }
             }
         }.onFailure { t ->
+            flushPending = false
             Log.w(TAG, "DualTextCueBridge capture error: ${t.javaClass.simpleName}: ${t.message}")
         }
     }

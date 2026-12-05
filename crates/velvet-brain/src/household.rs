@@ -20,13 +20,17 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use velvet_proto::{HouseholdPrefs, HouseholdPrefsPatch, valid_lights_out};
+use velvet_proto::{
+    HouseholdPrefs, HouseholdPrefsPatch, PlaybackPrefs, PlaybackPrefsPatch, valid_lights_out,
+};
 
 use crate::BrainState;
 use crate::http::api_error;
 
 /// `brain_kv` key holding the household's stored preferences.
 pub const HOUSEHOLD_PREFS_KEY: &str = "household:prefs:v1";
+/// `brain_kv` key holding shared subtitle, audio, and playback preferences.
+pub const PLAYBACK_PREFS_KEY: &str = "playback:prefs:v1";
 
 /// The stored form (`is_default` is implied by the key existing).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -139,7 +143,128 @@ pub async fn apply_patch(
 }
 
 pub(crate) fn routes() -> Router<Arc<BrainState>> {
-    Router::new().route("/api/v1/household/prefs", get(get_prefs).post(post_prefs))
+    Router::new()
+        .route("/api/v1/household/prefs", get(get_prefs).post(post_prefs))
+        .route(
+            "/api/v1/playback/prefs",
+            get(get_playback_prefs).post(post_playback_prefs),
+        )
+}
+
+/// Load shared playback & subtitle preferences (defaults when missing or unreadable).
+pub async fn load_playback_prefs(state: &BrainState) -> Result<PlaybackPrefs> {
+    let Some(raw) = state.db.kv_get(PLAYBACK_PREFS_KEY).await? else {
+        return Ok(PlaybackPrefs::default());
+    };
+    Ok(match serde_json::from_str::<PlaybackPrefs>(&raw) {
+        Ok(mut prefs) => {
+            prefs.sanitize();
+            prefs
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "unreadable playback prefs; answering defaults");
+            PlaybackPrefs::default()
+        }
+    })
+}
+
+/// Validate and apply a partial patch to [`PlaybackPrefs`], bumping `rev` and broadcasting on change.
+pub async fn apply_playback_prefs_patch(
+    state: &BrainState,
+    patch: PlaybackPrefsPatch,
+) -> Result<std::result::Result<PlaybackPrefs, String>> {
+    if let Err(err) = patch.validate() {
+        return Ok(Err(err));
+    }
+    let _write = state.household_write.lock().await;
+    let current = load_playback_prefs(state).await?;
+    let mut next = current.clone();
+    if let Some(v) = patch.subtitle_default {
+        next.subtitle_default = v;
+    }
+    if let Some(v) = patch.subtitle_lang {
+        next.subtitle_lang = v;
+    }
+    if let Some(v) = patch.subtitle_translate_foreign {
+        next.subtitle_translate_foreign = v;
+    }
+    if let Some(v) = patch.subtitle_style {
+        next.subtitle_style = v;
+    }
+    if let Some(v) = patch.subtitle_opacity {
+        next.subtitle_opacity = v;
+    }
+    if let Some(v) = patch.subtitle_color {
+        next.subtitle_color = v;
+    }
+    if let Some(v) = patch.subtitle_size {
+        next.subtitle_size = v;
+    }
+    if let Some(v) = patch.subtitle_position {
+        next.subtitle_position = v;
+    }
+    if let Some(v) = patch.subtitle_stream_styling {
+        next.subtitle_stream_styling = v;
+    }
+    if let Some(v) = patch.subtitle_speaker_sfx {
+        next.subtitle_speaker_sfx = v;
+    }
+    if let Some(v) = patch.audio_lang {
+        next.audio_lang = v;
+    }
+    if let Some(v) = patch.volume_leveling {
+        next.volume_leveling = v;
+    }
+    if let Some(v) = patch.seek_step_secs {
+        next.seek_step_secs = v;
+    }
+    if let Some(v) = patch.auto_play_next {
+        next.auto_play_next = v;
+    }
+    if let Some(v) = patch.skip_segments {
+        next.skip_segments = v;
+    }
+    if let Some(v) = patch.chapters {
+        next.chapters = v;
+    }
+    if next == current {
+        return Ok(Ok(current));
+    }
+    next.rev = current.rev.saturating_add(1);
+    state
+        .db
+        .kv_set(PLAYBACK_PREFS_KEY, &serde_json::to_string(&next)?)
+        .await?;
+    state.hub.broadcast_playback_prefs(&next);
+    Ok(Ok(next))
+}
+
+fn private_playback(body: PlaybackPrefs) -> Response {
+    ([(header::CACHE_CONTROL, "private, no-store")], Json(body)).into_response()
+}
+
+async fn get_playback_prefs(State(state): State<Arc<BrainState>>) -> Response {
+    match load_playback_prefs(&state).await {
+        Ok(prefs) => private_playback(prefs),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    }
+}
+
+async fn post_playback_prefs(
+    State(state): State<Arc<BrainState>>,
+    body: std::result::Result<Json<PlaybackPrefsPatch>, JsonRejection>,
+) -> Response {
+    let Json(patch) = match body {
+        Ok(body) => body,
+        Err(rejection) => {
+            return api_error(StatusCode::BAD_REQUEST, rejection.body_text()).into_response();
+        }
+    };
+    match apply_playback_prefs_patch(&state, patch).await {
+        Ok(Ok(prefs)) => private_playback(prefs),
+        Ok(Err(invalid)) => api_error(StatusCode::BAD_REQUEST, invalid).into_response(),
+        Err(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
+    }
 }
 
 fn private(body: HouseholdPrefs) -> Response {

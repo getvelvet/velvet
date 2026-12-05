@@ -162,6 +162,7 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
       querySelectorAll: () => [],
       createElement: () => noopEl(),
       createElementNS: () => noopEl(),
+      createTextNode: (text) => ({ textContent: String(text) }),
       addEventListener(type, handler) {
         if (!docListeners.has(type)) docListeners.set(type, []);
         docListeners.get(type).push(handler);
@@ -4570,4 +4571,299 @@ test("v3 Stage 2: Velvet Pad switch toggles surfaces and inline bedside controls
 
   remote.elementById("watch-stop").dispatch("click");
   await settle();
+});
+
+
+test("v3 feedback: Browse filter load preserves grid height/tiles until swap and includes History shelf", async () => {
+  let resolveSecond;
+  const secondPage = new Promise((resolve) => { resolveSecond = resolve; });
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path.includes("trending_movies")) {
+        return jsonReply(200, { items: [{ id: "tmdb:movie:1", kind: "movie", title: "Heat", year: 1995 }], has_more: false });
+      }
+      if (path.includes("genre%3Amovie%3A878")) {
+        return await secondPage;
+      }
+      return jsonReply(200, {});
+    },
+  });
+  const { api } = remote;
+
+  // History shelf is appended when includeHistory is true without breaking default shelfGroupsFor tests.
+  const withHistory = plain(api.shelfGroupsFor("movies", [
+    { id: "trending_movies", label: "Trending", section: "movies", group: "trending" },
+  ], { includeHistory: true }));
+  assert.deepEqual(withHistory.map((g) => g.key), ["trending", "history"]);
+  assert.equal(withHistory[1].feed, "history_movies");
+
+  const grid = remote.elementById("browse-grid");
+  grid.offsetHeight = 1400;
+  await api.loadFeed("trending_movies");
+  assert.equal(grid.children.length, 1);
+
+  // Start loading another filter: existing tile stays mounted and minHeight locks until swap.
+  const pending = api.loadFeed("genre:movie:878");
+  assert.equal(grid.children.length, 1, "grid must not collapse synchronously before next feed resolves");
+  assert.equal(grid.style.minHeight, "1400px");
+  assert.equal(grid.dataset.loading, "true");
+
+  resolveSecond(jsonReply(200, { items: [{ id: "tmdb:movie:2", kind: "movie", title: "Blade Runner", year: 1982 }], has_more: false }));
+  await pending;
+  assert.equal(grid.children.length, 1);
+  assert.equal(grid.children[0].dataset.id, "tmdb:movie:2");
+  assert.equal(grid.style.minHeight, "");
+  assert.equal(grid.dataset.loading, undefined);
+});
+
+test("v3 feedback: setup token URL extraction, verification, Real-Debrid 401 unlock, and preserved API input", async () => {
+  const VALID_TOKEN = "a".repeat(64);
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url, init = {}) => {
+      const path = String(url);
+      const token = init?.headers?.["X-Velvet-Setup-Token"] || init?.headers?.["x-velvet-setup-token"];
+      const unlocked = token === VALID_TOKEN;
+      if (path === "/api/v1/setup/status") {
+        return jsonReply(200, {
+          needs_setup: false,
+          require_auth: false,
+          setup_token_required: true,
+          setup_unlocked: unlocked,
+          brain_name: "Living Room Brain",
+          lan_url: "http://192.168.1.5:7420",
+          slots: [
+            { slot: "tmdb", label: "TMDb", role: "catalog", auth_mode: "api_key", configured: true },
+            { slot: "realdebrid", label: "Real-Debrid", role: "debrid", auth_mode: "oauth_device", configured: false },
+            { slot: "torbox", label: "TorBox", role: "debrid", auth_mode: "api_key", configured: true },
+          ],
+        });
+      }
+      if (path.startsWith("/api/v1/setup/auth/realdebrid/start") || path === "/api/v1/setup/secrets") {
+        if (!unlocked) {
+          return jsonReply(401, { code: "SETUP_TOKEN_REQUIRED", error: "an admin, setup, or bearer token is required" });
+        }
+        if (path.startsWith("/api/v1/setup/auth/realdebrid/start")) {
+          return jsonReply(200, { session_id: "s1", user_code: "ABCD-1234", verification_url: "https://real-debrid.com/device", expires_in_secs: 600, interval_secs: 5 });
+        }
+        return jsonReply(200, { slot: "realdebrid", configured: true, persisted: true, validated: true, needs_setup: false });
+      }
+      if (path.startsWith("/api/v1/setup/")) {
+        if (!unlocked) return jsonReply(401, { code: "SETUP_TOKEN_REQUIRED", error: "locked" });
+        return jsonReply(200, { addons: [], libraries: [], adapters: [], plugins: [] });
+      }
+      return jsonReply(200, {});
+    },
+  });
+  const { api } = remote;
+
+  // Token extraction handles both raw tokens and full setup URLs.
+  assert.equal(api.extractSetupTokenInput(`http://192.168.1.50:7420/remote#setup?token=${VALID_TOKEN}`), VALID_TOKEN);
+  assert.equal(api.extractSetupTokenInput(VALID_TOKEN), VALID_TOKEN);
+
+  // computeEssentials recognizes TorBox/AllDebrid too.
+  assert.equal(api.computeEssentials({
+    slots: [
+      { slot: "tmdb", role: "catalog", configured: true },
+      { slot: "torbox", role: "debrid", configured: true },
+    ],
+  }).hasDebrid, true);
+
+  // Open Setup tab on a locked brain: token gate shows proactively, redundant Ready badges stay hidden.
+  api.openSetupSheet("setup");
+  await settle();
+  assert.equal(remote.elementById("setup-token-gate").hidden, false);
+  assert.equal(remote.elementById("tab-setup-badge").hidden, true, "no redundant Ready tab badge");
+  assert.equal(remote.elementById("setup-progress-pill").hidden, true, "no redundant Ready progress pill");
+
+  // Submitting a garbage token keeps the gate open with an error (never claims unlocked).
+  const tokenInput = remote.elementById("setup-token-input");
+  tokenInput.value = "wrong-token";
+  remote.elementById("setup-token-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(remote.elementById("setup-token-gate").hidden, false);
+  assert.equal(remote.elementById("setup-token-error").hidden, false);
+
+  // Pasting a full setup URL unlocks cleanly and enables Lock session.
+  tokenInput.value = `http://192.168.1.5:7420/remote#setup?token=${VALID_TOKEN}`;
+  remote.elementById("setup-token-form").dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(api.setupView.unlocked, true);
+  assert.equal(remote.elementById("setup-token-gate").hidden, true);
+  assert.equal(remote.elementById("setup-token-clear").hidden, false);
+});
+
+test("v3 feedback: Preferences tab syncs subtitle, audio, and skip-step prefs with Brain and stage", async () => {
+  const posted = [];
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url, init = {}) => {
+      const path = String(url);
+      if (path === "/api/v1/playback/prefs") {
+        if (init.method === "POST") {
+          const body = JSON.parse(init.body);
+          posted.push(body);
+          return jsonReply(200, { ...body, rev: posted.length });
+        }
+        return jsonReply(200, {
+          subtitle_default: "on",
+          subtitle_lang: "en",
+          subtitle_style: "minimal",
+          subtitle_size: "default",
+          subtitle_color: "white",
+          subtitle_position: "default",
+          seek_step_secs: 15,
+          rev: 0,
+        });
+      }
+      return jsonReply(200, {});
+    },
+  });
+  const { api } = remote;
+
+  await api.loadPlaybackPrefs();
+  assert.equal(api.playbackPrefsView.subtitle_lang, "en");
+
+  await api.patchPlaybackPrefs({ subtitle_style: "glass", subtitle_size: "large", seek_step_secs: 30 });
+  assert.equal(posted.length, 1);
+  assert.equal(api.playbackPrefsView.subtitle_style, "glass");
+  assert.equal(api.playbackPrefsView.seek_step_secs, 30);
+  assert.equal(remote.elementById("watch-stage").dataset.subStyle, "glass");
+  assert.equal(remote.elementById("watch-stage").dataset.subSize, "large");
+  assert.equal(remote.elementById("watch-back").textContent, "−30");
+  assert.equal(remote.elementById("watch-forward").textContent, "+30");
+  assert.equal(remote.elementById("pref-sub-opacity-row").hidden, false, "Glass style reveals opacity selector");
+
+  // Saved viewers can be removed cleanly.
+  remote.sandbox.localStorage.setItem("velvet.viewers", JSON.stringify(["Alex", "Sam"]));
+  api.removeViewer("Alex");
+  assert.deepEqual(JSON.parse(remote.sandbox.localStorage.getItem("velvet.viewers")), ["Sam"]);
+});
+
+test("v3 feedback: Real-Debrid OAuth click and manual API key Enter on 401 scroll to unlock gate and keep pasted key", async () => {
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/setup/status") {
+        return jsonReply(200, {
+          needs_setup: false,
+          require_auth: false,
+          setup_token_required: true,
+          setup_unlocked: false,
+          slots: [
+            { slot: "tmdb", label: "TMDb", role: "catalog", auth_mode: "api_key", configured: true },
+            { slot: "realdebrid", label: "Real-Debrid", role: "debrid", auth_mode: "oauth_device", configured: false },
+          ],
+        });
+      }
+      if (path.startsWith("/api/v1/setup/")) {
+        return jsonReply(401, { code: "SETUP_TOKEN_REQUIRED", error: "an admin, setup, or bearer token is required" });
+      }
+      return jsonReply(200, {});
+    },
+  });
+  const { api } = remote;
+  const findAll = (root, pred, out = []) => {
+    if (!root) return out;
+    if (pred(root)) out.push(root);
+    for (const c of root.children || []) findAll(c, pred, out);
+    return out;
+  };
+
+  api.openSetupSheet("setup");
+  await settle();
+
+  const groups = remote.elementById("setup-groups");
+  const body = remote.elementById("setup-sheet-body");
+  // Configured TMDb card uses a quiet dot instead of a green "Configured" status pill.
+  const pills = findAll(groups, (n) => n.className === "status-pill");
+  assert.equal(pills.some((p) => /configured|ready/i.test(p.textContent)), false, "no redundant Configured/Ready pills on cards");
+
+  // 1. Clicking "Sign in with Real-Debrid" while scrolled down scrolls back to #setup-token-gate and warns.
+  const rdCard = findAll(groups, (n) => n.dataset?.slot === "realdebrid")[0];
+  assert.ok(rdCard, "Real-Debrid slot card rendered");
+  const oauthForm = findAll(rdCard, (n) => n.className === "secret-form")[0];
+  body.scrollTop = 420;
+  oauthForm.dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(body.scrollTop, 0, "401 on Real-Debrid sign-in scrolls unlock gate into view");
+  assert.equal(remote.elementById("setup-token-gate").hidden, false);
+
+  // 2. Switching to manual API key, pasting a token, and pressing Enter on 401 preserves the pasted key.
+  const manualToggle = findAll(rdCard, (n) => n.className === "subtle-toggle")[0];
+  manualToggle.dispatch("click");
+  const keyForm = findAll(rdCard, (n) => n.className === "secret-form")[0];
+  const keyInput = findAll(keyForm, (n) => n.id === "secret-realdebrid")[0];
+  assert.ok(keyInput, "Real-Debrid manual API key input rendered");
+  keyInput.value = "rd-pasted-api-key-1234";
+  body.scrollTop = 500;
+  keyForm.dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(keyInput.value, "rd-pasted-api-key-1234", "pasted API token must survive 401 without wiping");
+  assert.equal(body.scrollTop, 0, "401 on manual API key Enter scrolls unlock gate into view");
+});
+
+test("v3 feedback round 2: logo tap + pull-to-refresh, TV dedup, zero-shift filter swap, and SFX/speaker subtitle preview", async () => {
+  let reloads = 0;
+  let resolveSecond;
+  const secondPage = new Promise((resolve) => { resolveSecond = resolve; });
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path.includes("trending_movies")) {
+        return jsonReply(200, { items: [{ id: "tmdb:movie:1", kind: "movie", title: "Heat", year: 1995 }], has_more: false });
+      }
+      if (path.includes("genre%3Amovie%3A878")) return await secondPage;
+      return jsonReply(200, {});
+    },
+  });
+  remote.sandbox.location.reload = () => { reloads += 1; };
+  const { api } = remote;
+
+  // 1. Tapping the velvet wordmark refreshes the page.
+  remote.elementById("wordmark-refresh").dispatch("click");
+  assert.equal(reloads, 1);
+
+  // Pull-to-refresh gesture at scrollY=0 refreshes on release past threshold.
+  remote.sandbox.window.scrollY = 0;
+  remote.documentDispatch("touchstart", { touches: [{ clientX: 100, clientY: 80 }], target: {} });
+  remote.documentDispatch("touchmove", { touches: [{ clientX: 100, clientY: 250 }], cancelable: true, preventDefault() {} });
+  assert.equal(remote.elementById("ptr-indicator").dataset.state, "ready");
+  remote.documentDispatch("touchend", {});
+  assert.equal(reloads, 2);
+
+  // 2. Duplicate offline TVs with the same (name, model) collapse cleanly in the TV switcher row.
+  await api.connect();
+  remote.socket.receive({
+    type: "device_list",
+    devices: [
+      { device_id: "duckie-old-1", name: "Living Room Fire TV", model: "AFTDCT31", online: false },
+      { device_id: "duckie-live-2", name: "Living Room Fire TV", model: "AFTDCT31", online: true },
+      { device_id: "duckie-old-3", name: "Living Room Fire TV", model: "AFTDCT31", online: false },
+      { device_id: "sabrina-1", name: "Chromecast (sabrina)", model: "sabrina", online: false },
+    ],
+  });
+  const shown = api.visibleDevices();
+  assert.equal(shown.length, 2);
+  assert.equal(shown.find((d) => d.model === "AFTDCT31")?.id, "duckie-live-2");
+
+  // 3. Switching categories while tiles are visible leaves #browse-status empty (no vertical slide-down).
+  await api.loadFeed("trending_movies");
+  const pending = api.loadFeed("genre:movie:878");
+  assert.equal(remote.elementById("browse-status").textContent, "", "status line stays empty during in-place category swap");
+  resolveSecond(jsonReply(200, { items: [{ id: "tmdb:movie:2", kind: "movie", title: "Arrival", year: 2016 }], has_more: false }));
+  await pending;
+
+  // 4. Subtitle preview carries SFX/speaker toggles and explicit label in HTML.
+  await api.patchPlaybackPrefs({ subtitle_stream_styling: "velvet", subtitle_speaker_sfx: false });
+  assert.equal(remote.elementById("pref-sub-preview").dataset.subStream, "velvet");
+  assert.equal(remote.elementById("pref-sub-preview").dataset.subSfx, "false");
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  assert.match(html, /Subtitle preview/i);
+  assert.match(html, /sub-preview-sfx/);
+  assert.match(html, /sub-preview-speaker/);
 });

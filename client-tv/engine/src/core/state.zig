@@ -1055,6 +1055,8 @@ pub const AppState = struct {
 
     // Motion & physics
     reduced_motion: bool = false,
+    default_felt_dye: dye.DyeId = .oxblood,
+    adaptive_color: bool = true,
     elapsed_secs: f32 = 0.0,
     card_anims: [MAX_CARD_ANIM]CardAnim = [_]CardAnim{.{}} ** MAX_CARD_ANIM,
     palette: motion.AnimatedPalette = motion.AnimatedPalette.init(types.AdaptivePalette.default),
@@ -1277,6 +1279,8 @@ pub const AppState = struct {
         if (patch.chapters_enabled) |v| self.setChaptersEnabled(v);
         if (patch.tray_hint_uses) |v| self.tray_hint_uses = v;
         if (patch.reduced_motion) |v| self.setReducedMotion(v);
+        if (patch.default_felt) |v| self.setDefaultFeltDye(v, true);
+        if (patch.adaptive_color) |v| self.setAdaptiveColor(v, true);
         if (patch.lights_out) |v| self.setLightsOut(v, false);
         if (patch.wrestling_enabled) |v| self.setWrestlingEnabled(v, false);
 
@@ -1326,10 +1330,10 @@ pub const AppState = struct {
     }
 
     fn emitPlaybackSettings(self: *AppState) void {
-        var buf: [448]u8 = undefined;
+        var buf: [512]u8 = undefined;
         const msg = std.fmt.bufPrint(
             &buf,
-            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"auto_play_next\":{s},\"skip_segments\":\"{s}\",\"reduced_motion\":{s},\"match_frame_rate\":{s},\"chapters_enabled\":{s}}}",
+            "{{\"cmd\":\"set_playback_settings\",\"audio_output\":\"{s}\",\"volume_leveling\":{s},\"audio_lang\":\"{s}\",\"seek_step_secs\":{d},\"instant_trailer\":{s},\"auto_play_next\":{s},\"skip_segments\":\"{s}\",\"reduced_motion\":{s},\"match_frame_rate\":{s},\"chapters_enabled\":{s},\"default_felt\":\"{s}\",\"adaptive_color\":{s}}}",
             .{
                 self.audio_output.wire(),
                 if (self.volume_leveling_enabled) "true" else "false",
@@ -1341,6 +1345,8 @@ pub const AppState = struct {
                 if (self.reduced_motion) "true" else "false",
                 if (self.match_frame_rate) "true" else "false",
                 if (self.chapters_enabled) "true" else "false",
+                self.default_felt_dye.name(),
+                if (self.adaptive_color) "true" else "false",
             },
         ) catch return;
         self.pushCommand(msg);
@@ -4908,11 +4914,15 @@ pub const AppState = struct {
                 n += 1;
             },
             .system => {
+                buf[n] = .default_felt;
+                n += 1;
+                buf[n] = .adaptive_color;
+                n += 1;
+                buf[n] = .wrestling_section;
+                n += 1;
                 buf[n] = .device_codecs;
                 n += 1;
                 buf[n] = .about_velvet;
-                n += 1;
-                buf[n] = .wrestling_section;
                 n += 1;
                 buf[n] = .clear_cache;
                 n += 1;
@@ -4947,15 +4957,8 @@ pub const AppState = struct {
                 .es => 4,
                 .fr => 5,
             },
-            .nav_sound => switch (self.nav_sound) {
-                .velvet_felt => 0,
-                .projection_click => 1,
-                .smoked_glass => 2,
-                .warm_marimba => 3,
-                .curtain_whisper => 4,
-                .champagne_pluck => 5,
-                .off => 6,
-            },
+            .nav_sound => self.nav_sound.ladderIndex(),
+            .default_felt => @intFromEnum(self.default_felt_dye),
             .seek_step => switch (self.seek_step) {
                 .s10 => 0,
                 .s15 => 1,
@@ -5034,11 +5037,18 @@ pub const AppState = struct {
                 self.emitPlaybackSettings();
             },
             .nav_sound => {
-                const opts = [_]types.NavSound{ .velvet_felt, .projection_click, .smoked_glass, .warm_marimba, .curtain_whisper, .champagne_pluck, .off };
+                const opts = types.NavSound.LADDER_ORDER;
                 const next = opts[@min(idx, opts.len - 1)];
                 if (next == self.nav_sound) return;
                 self.nav_sound = next;
                 self.emitNavSoundSetting();
+            },
+            .default_felt => {
+                const opts = [_]dye.DyeId{ .oxblood, .bottle, .ochre, .rust, .teal };
+                const next = opts[@min(idx, opts.len - 1)];
+                if (next == self.default_felt_dye) return;
+                self.setDefaultFeltDye(next, false);
+                self.emitPlaybackSettings();
             },
             .seek_step => {
                 const opts = [_]types.SeekStep{ .s10, .s15, .s30 };
@@ -5274,6 +5284,14 @@ pub const AppState = struct {
                 self.instant_trailer_enabled = !self.instant_trailer_enabled;
                 self.emitPlaybackSettings();
             },
+            .default_felt => {
+                self.setDefaultFeltDye(self.default_felt_dye.next(), false);
+                self.emitPlaybackSettings();
+            },
+            .adaptive_color => {
+                self.setAdaptiveColor(!self.adaptive_color, false);
+                self.emitPlaybackSettings();
+            },
             .wrestling_section => self.setWrestlingEnabled(!self.wrestling_enabled, true),
             .auto_play_next => {
                 self.auto_play_next_enabled = !self.auto_play_next_enabled;
@@ -5369,6 +5387,8 @@ pub const AppState = struct {
         self.setChaptersEnabled(false);
         self.tray_hint_uses = 0;
         self.setReducedMotion(false);
+        self.setDefaultFeltDye(.oxblood, false);
+        self.setAdaptiveColor(true, false);
         self.setLightsOut(.default, false);
         self.subtitle_default = .on;
         self.subtitle_lang = .device_default;
@@ -8545,41 +8565,76 @@ pub const AppState = struct {
         }
     }
 
+    /// Resolves a poster's `focus_rgb` into the active Swatch Book dye, honoring
+    /// `adaptive_color` (when off, every screen locks to `default_felt_dye`) and
+    /// falling back to `default_felt_dye` for neutral/untinted art.
+    pub fn resolveDyeForRgb(self: *const AppState, rgb: [3]u8) dye.DyeId {
+        if (!self.adaptive_color) return self.default_felt_dye;
+        if (dye.isNeutralRgb(rgb)) return self.default_felt_dye;
+        return dye.swatchFor(rgb);
+    }
+
+    pub fn setDefaultFeltDye(self: *AppState, id: dye.DyeId, snap: bool) void {
+        self.default_felt_dye = id;
+        if (!self.adaptive_color) {
+            self.playback_dye = id;
+        } else if (self.playback.active or self.post_episode.active) {
+            self.playback_dye = self.resolveDyeForTitle(self.playback.title());
+        } else {
+            self.playback_dye = id;
+        }
+        self.syncBackdrop(snap);
+    }
+
+    pub fn setAdaptiveColor(self: *AppState, enabled: bool, snap: bool) void {
+        self.adaptive_color = enabled;
+        if (!enabled) {
+            self.playback_dye = self.default_felt_dye;
+        } else if (self.playback.active or self.post_episode.active) {
+            self.playback_dye = self.resolveDyeForTitle(self.playback.title());
+        } else {
+            self.playback_dye = self.default_felt_dye;
+        }
+        self.syncBackdrop(snap);
+    }
+
     /// Resolves the Swatch Book dye for an active playback title from loaded catalog items,
-    /// falling back to Velvet Oxblood when the playing title isn't matched (e.g. phone-cast from Settings).
+    /// falling back to `default_felt_dye` when adaptive color is off or the title isn't matched.
     fn resolveDyeForTitle(self: *const AppState, title: []const u8) dye.DyeId {
+        if (!self.adaptive_color) return self.default_felt_dye;
         if (title.len == 0) {
-            return if (self.heroItem() != null) self.focus_dye.target_id else .oxblood;
+            return if (self.heroItem() != null) self.focus_dye.target_id else self.default_felt_dye;
         }
         if (self.detail_item) |*it| {
-            if (std.mem.eql(u8, it.title, title)) return dye.swatchFor(it.palette.focus_rgb);
+            if (std.mem.eql(u8, it.title, title)) return self.resolveDyeForRgb(it.palette.focus_rgb);
         }
         if (self.series.item) |*it| {
-            if (std.mem.eql(u8, it.title, title)) return dye.swatchFor(it.palette.focus_rgb);
+            if (std.mem.eql(u8, it.title, title)) return self.resolveDyeForRgb(it.palette.focus_rgb);
         }
         if (self.heroItem()) |it| {
-            if (std.mem.eql(u8, it.title, title)) return dye.swatchFor(it.palette.focus_rgb);
+            if (std.mem.eql(u8, it.title, title)) return self.resolveDyeForRgb(it.palette.focus_rgb);
         }
         if (self.feed) |*f| {
             for (f.items) |*it| {
-                if (std.mem.eql(u8, it.title, title)) return dye.swatchFor(it.palette.focus_rgb);
+                if (std.mem.eql(u8, it.title, title)) return self.resolveDyeForRgb(it.palette.focus_rgb);
             }
         }
         if (self.home) |*h| {
             for (h.rails) |*r| {
                 for (r.items) |*it| {
-                    if (std.mem.eql(u8, it.title, title)) return dye.swatchFor(it.palette.focus_rgb);
+                    if (std.mem.eql(u8, it.title, title)) return self.resolveDyeForRgb(it.palette.focus_rgb);
                 }
             }
         }
-        return .oxblood;
+        return self.default_felt_dye;
     }
 
-    /// Browse, Search, Settings, Drawer, Pairing, and Connection Wall stay anchored in Velvet Oxblood;
+    /// Browse, Search, Settings, Drawer, Pairing, and Connection Wall stay anchored in `default_felt_dye`;
     /// title-scoped screens (Detail, Series, Source Picker, Resume, Playback OSD/Rail/UpNext/Slate)
-    /// take the active title's Swatch Book dye.
+    /// take the active title's Swatch Book dye when `adaptive_color` is enabled, or `default_felt_dye` when off.
     pub fn activeUiDyeId(self: *const AppState) dye.DyeId {
-        if (self.drawer.open or self.pairing.open) return .oxblood;
+        if (!self.adaptive_color) return self.default_felt_dye;
+        if (self.drawer.open or self.pairing.open) return self.default_felt_dye;
         if (self.playback.active or self.post_episode.active or self.house_veil.on or self.episode_tray.open) {
             return self.playback_dye;
         }
@@ -8588,13 +8643,13 @@ pub const AppState = struct {
         {
             return self.focus_dye.target_id;
         }
-        return .oxblood;
+        return self.default_felt_dye;
     }
 
     fn syncBackdrop(self: *AppState, snap: bool) void {
         if (self.heroItem()) |item| {
-            const next_dye = dye.swatchFor(item.palette.focus_rgb);
-            self.focus_neutral = dye.isNeutralRgb(item.palette.focus_rgb);
+            const next_dye = self.resolveDyeForRgb(item.palette.focus_rgb);
+            self.focus_neutral = if (self.adaptive_color) dye.isNeutralRgb(item.palette.focus_rgb) else false;
             if (snap) {
                 self.palette.snap(item.palette);
                 self.focus_dye.snap(next_dye);
@@ -8612,12 +8667,12 @@ pub const AppState = struct {
             self.focus_neutral = true;
             if (snap) {
                 self.palette.snap(types.AdaptivePalette.default);
-                self.focus_dye.snap(.oxblood);
-                self.ui_dye.snap(.oxblood);
+                self.focus_dye.snap(self.default_felt_dye);
+                self.ui_dye.snap(self.default_felt_dye);
             } else {
                 self.palette.setTarget(types.AdaptivePalette.default);
-                self.focus_dye.setTarget(.oxblood);
-                self.ui_dye.setTarget(.oxblood);
+                self.focus_dye.setTarget(self.default_felt_dye);
+                self.ui_dye.setTarget(self.default_felt_dye);
             }
             // Hold art briefly while waiting for another tab inside the same section,
             // but clear to the bare room on section change, feed failure, or settled empty state.

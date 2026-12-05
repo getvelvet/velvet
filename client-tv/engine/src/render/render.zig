@@ -844,7 +844,7 @@ pub const GlesRenderer = struct {
             setLoc4f(self.loc_backdrop.uRect, bb.x, bb.y, bb.width, bb.height);
             setLoc1f(self.loc_backdrop.uCrossfade, 1.0);
             setLoc3f(self.loc_backdrop.uAmbientRgb, 0.0, 0.0, 0.0);
-            setLoc3f(self.loc_backdrop.uLampRgb, theme.RGB_OXBLOOD_SHEEN[0], theme.RGB_OXBLOOD_SHEEN[1], theme.RGB_OXBLOOD_SHEEN[2]);
+            setLoc3f(self.loc_backdrop.uLampRgb, bg.focus_rgb.r, bg.focus_rgb.g, bg.focus_rgb.b);
             setLoc1f(self.loc_backdrop.uMode, @floatFromInt(@intFromEnum(bg.mode)));
             setLoc1f(self.loc_backdrop.uHeroFrac, 0.0);
             self.drawTriangles(6);
@@ -1370,12 +1370,12 @@ pub const GlesRenderer = struct {
         const tile_rad = clay.Clay_CornerRadius{ .topLeft = 10, .topRight = 10, .bottomRight = 10, .bottomLeft = 10 };
 
         if (s.draw_tile) {
-            // Warm lit filmic tile: shadowed umber top for legible micro-caps header -> bright sunlit
-            // sandstone lower half so Minimal (untouched bright ground + dark hairline edge) and
-            // Cinema (shaded lower scrim + soft halo) separate unmistakably at 10 feet.
+            // Velvet v3 neutral cinematic slate stage: shadowed charcoal top for crisp micro-caps
+            // header -> cool-neutral lit cinema-frame lower half (no brown/champagne) so Minimal,
+            // Glass, Cinema, and High Contrast separate unmistakably at 10 feet.
             self.drawSdfRect(bb, .{
-                .col_top = .{ 88.0 / 255.0, 72.0 / 255.0, 56.0 / 255.0, a },
-                .col_bot = .{ 186.0 / 255.0, 165.0 / 255.0, 134.0 / 255.0, a },
+                .col_top = .{ 36.0 / 255.0, 38.0 / 255.0, 42.0 / 255.0, a },
+                .col_bot = .{ 138.0 / 255.0, 142.0 / 255.0, 150.0 / 255.0, a },
                 .radii = tile_rad,
             });
 
@@ -1438,11 +1438,11 @@ pub const GlesRenderer = struct {
                 const top_a = std.math.clamp(0.56 * op, 0.38, 0.84) * a;
                 const bot_a = std.math.clamp(0.70 * op, 0.48, 0.92) * a;
                 const col_top: [4]f32 = if (s.draw_tile)
-                    .{ 28.0 / 255.0, 23.0 / 255.0, 19.0 / 255.0, top_a }
+                    .{ 34.0 / 255.0, 30.0 / 255.0, 27.0 / 255.0, top_a }
                 else
                     .{ 20.0 / 255.0, 17.0 / 255.0, 15.0 / 255.0, top_a };
                 const col_bot: [4]f32 = if (s.draw_tile)
-                    .{ 16.0 / 255.0, 13.0 / 255.0, 11.0 / 255.0, bot_a }
+                    .{ 14.0 / 255.0, 12.0 / 255.0, 10.0 / 255.0, bot_a }
                 else
                     .{ 20.0 / 255.0, 17.0 / 255.0, 15.0 / 255.0, bot_a };
                 self.drawSdfRect(plate_bb, .{
@@ -1528,8 +1528,8 @@ pub const GlesRenderer = struct {
                 self.drawSdfRect(bb, .{
                     .border_col = .{ theme.N_FOCUS_RING[0], theme.N_FOCUS_RING[1], theme.N_FOCUS_RING[2], 0.96 * a },
                     .border_w = 2.0,
-                    .glow_col = theme.RGB_OXBLOOD_SHEEN,
-                    .glow_str = 0.16 * a,
+                    .glow_col = s.accent_rgb,
+                    .glow_str = 0.18 * a,
                     .glow_spread = 10.0,
                     .radii = tile_rad,
                 });

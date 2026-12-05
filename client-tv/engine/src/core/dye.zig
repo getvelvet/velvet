@@ -22,6 +22,55 @@ pub const DyeId = enum(u8) {
         };
     }
 
+    pub fn label(self: DyeId) []const u8 {
+        return switch (self) {
+            .oxblood => "Velvet Oxblood",
+            .bottle => "Bottle Green",
+            .ochre => "Warm Ochre",
+            .rust => "Terracotta Rust",
+            .teal => "Deep Teal",
+        };
+    }
+
+    pub fn shortDetail(self: DyeId) []const u8 {
+        return switch (self) {
+            .oxblood => "Deep burgundy · Default",
+            .bottle => "Rich forest upholstery",
+            .ochre => "Burnished warm ochre",
+            .rust => "Kiln-fired warm clay",
+            .teal => "Midnight mineral teal",
+        };
+    }
+
+    pub fn fromWire(s: []const u8) ?DyeId {
+        if (std.mem.eql(u8, s, "oxblood")) return .oxblood;
+        if (std.mem.eql(u8, s, "bottle")) return .bottle;
+        if (std.mem.eql(u8, s, "ochre")) return .ochre;
+        if (std.mem.eql(u8, s, "rust")) return .rust;
+        if (std.mem.eql(u8, s, "teal")) return .teal;
+        return null;
+    }
+
+    pub fn next(self: DyeId) DyeId {
+        return switch (self) {
+            .oxblood => .bottle,
+            .bottle => .ochre,
+            .ochre => .rust,
+            .rust => .teal,
+            .teal => .oxblood,
+        };
+    }
+
+    pub fn prev(self: DyeId) DyeId {
+        return switch (self) {
+            .oxblood => .teal,
+            .bottle => .oxblood,
+            .ochre => .bottle,
+            .rust => .ochre,
+            .teal => .rust,
+        };
+    }
+
     pub fn spec(self: DyeId) DyeSpec {
         return SWATCH_BOOK[@intFromEnum(self)];
     }

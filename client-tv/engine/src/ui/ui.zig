@@ -535,10 +535,10 @@ pub const VelvetUi = struct {
             }
         } else switch (app.screen_mode) {
             .browse => {
-                // Browse, Search, Settings, and Drawer chrome stay anchored in Velvet Oxblood
+                // Browse, Search, Settings, and Drawer chrome stay anchored in `default_felt_dye`
                 // even when a title-scoped modal (Resume Prompt / Source Picker) overlays Browse.
                 const modal_dye = self.ui_dye;
-                self.ui_dye = core.DyeColors.fromId(.oxblood);
+                self.ui_dye = core.DyeColors.fromId(app.default_felt_dye);
                 self.buildBrowseScreen(app);
                 self.ui_dye = modal_dye;
             },
@@ -546,7 +546,7 @@ pub const VelvetUi = struct {
             .series_detail => self.buildSeriesScreen(app),
             .connection_wall => {
                 const modal_dye = self.ui_dye;
-                self.ui_dye = core.DyeColors.fromId(.oxblood);
+                self.ui_dye = core.DyeColors.fromId(app.default_felt_dye);
                 self.buildConnectionWall(app);
                 self.ui_dye = modal_dye;
             },
@@ -578,7 +578,7 @@ pub const VelvetUi = struct {
                     .curr_seed = app.curr_backdrop_seed,
                     .crossfade = app.backdrop_crossfade.value,
                     .ambient_rgb = floor_rgb,
-                    .focus_rgb = self.focus_dye.sheen,
+                    .focus_rgb = if (mode == .monolith) self.ui_dye.sheen else self.focus_dye.sheen,
                     .mode = mode,
                     // With the category strip showing, the art finishes fading before the strip so the
                     // words sit on calm obsidian (no bright art behind small type).
@@ -1143,7 +1143,7 @@ pub const VelvetUi = struct {
     fn mediaCardElem(app: *const core.AppState, item: *const core.MediaItem, idx: usize, cols: usize, art_key: []const u8, landscape: bool, fallback_px: u16, scrim_amt: f32, progress: f32) custom.CustomElement {
         const anim = cardAnim(app, idx);
         const col = idx % cols;
-        const card_dye = core.dye.swatchFor(item.palette.focus_rgb).spec();
+        const card_dye = app.resolveDyeForRgb(item.palette.focus_rgb).spec();
         return .{ .kind = .media_card, .payload = .{ .media_card = .{
             .art_key = art_key,
             .fallback_title = item.title,
@@ -1693,6 +1693,8 @@ pub const VelvetUi = struct {
             .refresh_library => "Refresh library",
             .clear_cache => "Clear local cache",
             .reset_settings => "Reset settings",
+            .default_felt => "Default felt",
+            .adaptive_color => "Adaptive color",
             .device_codecs => "Device & codecs",
             .about_velvet => "About Velvet",
             .wrestling_section => "Wrestling",
@@ -1708,6 +1710,7 @@ pub const VelvetUi = struct {
             .chapters => app.chapters_enabled,
             .reduced_motion => app.reduced_motion,
             .sub_speaker_sfx => app.speaker_sfx_styling,
+            .adaptive_color => app.adaptive_color,
             .wrestling_section => app.wrestling_enabled,
             else => null,
         };
@@ -1721,6 +1724,7 @@ pub const VelvetUi = struct {
                 app.audio_output.label(),
             .audio_lang => app.audio_lang.label(),
             .nav_sound => app.nav_sound.label(),
+            .default_felt => app.default_felt_dye.label(),
             .seek_step => app.seek_step.label(),
             .lights_out => blk: {
                 var vbuf: [24]u8 = undefined;
@@ -1745,12 +1749,17 @@ pub const VelvetUi = struct {
             .reset_settings => if (app.settings_reset_armed) "Confirm reset" else "Restore",
             .device_codecs => app.runtime.deviceModel(),
             .about_velvet => self.fmt("v{s}", .{app.runtime.appVersion()}),
-            .volume_leveling, .instant_trailer, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .wrestling_section => "",
+            .volume_leveling, .instant_trailer, .auto_play_next, .match_frame_rate, .reduced_motion, .sub_speaker_sfx, .adaptive_color, .wrestling_section => "",
         };
     }
 
     fn subtitleColorSwatch(color: core.types.SubtitleColor) clay.Clay_Color {
         return subtitleInkColor(color, false);
+    }
+
+    fn feltDyeSwatch(id: core.dye.DyeId) clay.Clay_Color {
+        const s = id.spec();
+        return theme.rgba(@floatFromInt(s.sheen[0]), @floatFromInt(s.sheen[1]), @floatFromInt(s.sheen[2]), 255.0);
     }
 
     /// Warm-amber lamp for armed destructive actions (Reset settings confirmation).
@@ -2092,6 +2101,14 @@ pub const VelvetUi = struct {
                 .border = .{ .color = theme.withAlpha(theme.COLOR_INK, 70), .width = clay_wrap.borderAll(1) },
             });
             close();
+        } else if (row == .default_felt) {
+            open(.{
+                .layout = .{ .sizing = fixed(14, 14) },
+                .backgroundColor = feltDyeSwatch(app.default_felt_dye),
+                .cornerRadius = clay_wrap.cornerRadius(7),
+                .border = .{ .color = theme.withAlpha(theme.COLOR_INK, 90), .width = clay_wrap.borderAll(1) },
+            });
+            close();
         } else if (row == .reconnect_brain) {
             rect(8, 8, settingsBrainDotColor(app), 4);
         }
@@ -2308,7 +2325,7 @@ pub const VelvetUi = struct {
             .playback => self.buildPlaybackInspector(app, focused_row, opts_focused),
             .subtitles => self.buildSubtitleInspector(app, focused_row, opts_focused),
             .remote => self.buildRemoteInspector(app, focused_row),
-            .system => self.buildSystemInspector(app, focused_row),
+            .system => self.buildSystemInspector(app, focused_row, opts_focused),
         }
     }
 
@@ -2393,27 +2410,9 @@ pub const VelvetUi = struct {
             },
             else => {
                 self.settingsInspectorHeader("LIVE AUDITION", "Navigation Sound", app.nav_sound.description(), false);
-                const presets = [_]core.NavSound{
-                    .velvet_felt,
-                    .projection_click,
-                    .smoked_glass,
-                    .warm_marimba,
-                    .curtain_whisper,
-                    .champagne_pluck,
-                    .off,
-                };
-                for (presets, 0..) |p, oi| {
-                    const detail: []const u8 = switch (p) {
-                        .velvet_felt => "Muted felt detent",
-                        .projection_click => "Analog cinema latch",
-                        .smoked_glass => "Dark glass tap",
-                        .warm_marimba => "Soft rosewood note",
-                        .curtain_whisper => "Cushioned brush",
-                        .champagne_pluck => "Muted kalimba step",
-                        .off => "Silent navigation",
-                    };
-                    self.settingsOptionItem(p.label(), detail, app.nav_sound == p, opts_focused and app.settings_option_idx == oi, null, 44.0);
-                    if (oi + 1 < presets.len) space(1, 2);
+                for (core.NavSound.LADDER_ORDER, 0..) |p, oi| {
+                    self.settingsOptionItem(p.label(), p.shortDetail(), app.nav_sound == p, opts_focused and app.settings_option_idx == oi, null, 44.0);
+                    if (oi + 1 < core.NavSound.LADDER_ORDER.len) space(1, 2);
                 }
                 settingsInspectorFooter("Press Right, then Up or Down to audition cues, or OK to step forward.");
             },
@@ -2926,8 +2925,70 @@ pub const VelvetUi = struct {
         close();
     }
 
-    fn buildSystemInspector(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId) void {
+    fn buildSystemInspector(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId, opts_focused: bool) void {
         settingsInspectorOpen();
+        if (focused_row == .default_felt) {
+            self.settingsInspectorHeader(
+                "SWATCH BOOK",
+                "Default Felt",
+                "Sets the resting upholstery dye for Velvet's chrome, drawer, Settings, and neutral titles.",
+                false,
+            );
+            const dyes = [_]core.dye.DyeId{ .oxblood, .bottle, .ochre, .rust, .teal };
+            for (dyes, 0..) |d, oi| {
+                self.settingsOptionItem(
+                    d.label(),
+                    d.shortDetail(),
+                    app.default_felt_dye == d,
+                    opts_focused and app.settings_option_idx == oi,
+                    feltDyeSwatch(d),
+                    52.0,
+                );
+                if (oi + 1 < dyes.len) space(1, 4);
+            }
+            settingsInspectorFooter("Press Right, then Up or Down to preview swatches live across the room, or OK to cycle.");
+            close();
+            return;
+        }
+        if (focused_row == .adaptive_color) {
+            self.settingsInspectorHeader(
+                "SWATCH BOOK",
+                "Adaptive Color",
+                "Shifts title pages, poster halos, and playback controls toward the focused film's closest curated upholstery dye.",
+                false,
+            );
+            self.settingsSpecRow(
+                "Title & playback accent",
+                if (app.adaptive_color) "Matches focused film" else app.default_felt_dye.label(),
+                !app.adaptive_color,
+                if (app.adaptive_color) null else feltDyeSwatch(app.default_felt_dye),
+            );
+            self.settingsSpecRow(
+                "Ambient room floor",
+                if (app.adaptive_color) "Subtle 8% film tint" else "Steady default felt",
+                false,
+                null,
+            );
+            self.settingsSpecRow("Resting chrome", app.default_felt_dye.label(), false, feltDyeSwatch(app.default_felt_dye));
+            settingsInspectorFooter("Turn off to lock every screen, poster halo, and playback bar to your chosen Default Felt color.");
+            close();
+            return;
+        }
+        if (focused_row == .wrestling_section) {
+            self.settingsInspectorHeader(
+                "LIBRARY",
+                "Wrestling",
+                "Adds a Wrestling section after Anime: this week's shows, promotions and premium live events, matched by air date.",
+                false,
+            );
+            self.settingsSpecRow("Section", if (app.wrestling_enabled) "In the menu" else "Hidden", app.wrestling_enabled, null);
+            self.settingsSpecRow("Spoilers", "No results, stills or Up Next", false, null);
+            self.settingsSpecRow("Every screen", "Shared by the household", false, null);
+            settingsInspectorFooter("Turning it off hides wrestling everywhere and keeps your progress.");
+            close();
+            return;
+        }
+
         const armed = focused_row == .reset_settings and app.settings_reset_armed;
         const kicker: []const u8 = switch (focused_row) {
             .device_codecs => "HARDWARE PROFILE",
@@ -6438,6 +6499,7 @@ pub const VelvetUi = struct {
                         .text = sample_text,
                         .font_size = 26,
                         .ink_color = theme.norm(ink),
+                        .accent_rgb = theme.rgb3(self.ui_dye.sheen),
                         .draw_tile = true,
                         .selected = app.subtitle_style == st,
                         .alpha = t,
@@ -6480,6 +6542,7 @@ pub const VelvetUi = struct {
             .text = sample_text,
             .font_size = 26,
             .ink_color = theme.norm(ink),
+            .accent_rgb = theme.rgb3(self.ui_dye.sheen),
             .draw_tile = true,
             .selected = true,
             .alpha = t,

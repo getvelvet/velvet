@@ -1566,6 +1566,19 @@ impl VelvetDb {
         Ok(out)
     }
 
+    pub async fn delete_device(&self, device_id: &str) -> Result<bool> {
+        let conn = self.lock_conn().await?;
+        let deleted = conn
+            .execute(
+                "DELETE FROM devices WHERE device_id = ?1",
+                (device_id.to_string(),),
+            )
+            .await
+            .context("failed to delete device")?;
+        write(&self.cache.devices).remove(device_id);
+        Ok(deleted > 0)
+    }
+
     pub async fn cache_trailer(&self, cache_key: &str, response: &TrailerResponse) -> Result<()> {
         let conn = self.lock_conn().await?;
         conn
@@ -1723,6 +1736,14 @@ impl VelvetDb {
             Some(row) => Some(row.get(0)?),
             None => None,
         })
+    }
+
+    pub async fn kv_delete(&self, key: &str) -> Result<()> {
+        let conn = self.lock_conn().await?;
+        conn.execute("DELETE FROM brain_kv WHERE key = ?1", (key.to_string(),))
+            .await
+            .context("failed to delete brain key/value entry")?;
+        Ok(())
     }
 
     pub async fn kv_scan_prefix(&self, prefix: &str) -> Result<Vec<(String, String)>> {

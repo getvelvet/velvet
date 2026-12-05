@@ -1,4 +1,5 @@
 const std = @import("std");
+const dye = @import("dye.zig");
 const types = @import("types.zig");
 const clock = @import("clock.zig");
 
@@ -959,6 +960,8 @@ pub const SettingsPatch = struct {
     chapters_enabled: ?bool = null,
     tray_hint_uses: ?u8 = null,
     reduced_motion: ?bool = null,
+    default_felt: ?dye.DyeId = null,
+    adaptive_color: ?bool = null,
     lights_out: ?types.LightsOut = null,
     wrestling_enabled: ?bool = null,
 
@@ -1034,6 +1037,8 @@ pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) 
     patch.chapters_enabled = getBoolOpt(o, "chapters_enabled");
     if (getU64(o, "tray_hint_uses")) |n| patch.tray_hint_uses = @intCast(@min(n, 255));
     patch.reduced_motion = getBoolOpt(o, "reduced_motion");
+    if (getStr(o, "default_felt")) |s| patch.default_felt = dye.DyeId.fromWire(s);
+    patch.adaptive_color = getBoolOpt(o, "adaptive_color");
     patch.wrestling_enabled = getBoolOpt(o, "wrestling_enabled");
     // `null` is Off (distinct from a missing key, which leaves Lights out unchanged); a number
     // must be a plausible bedtime (17:00..24:00 or 00:00..04:00, 1440 -> 0).

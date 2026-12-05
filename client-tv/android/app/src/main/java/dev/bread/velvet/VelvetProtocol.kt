@@ -226,6 +226,8 @@ sealed interface EngineCommand {
         val skipSegments: SkipSegmentsMode = SkipSegmentsMode.ASK,
         val matchFrameRate: Boolean? = null,
         val chaptersEnabled: Boolean? = null,
+        val defaultFelt: FeltDye? = null,
+        val adaptiveColor: Boolean? = null,
     ) : EngineCommand
     data class LoadPlaybackSeason(val mediaId: String, val season: Int) : EngineCommand
     data class PlayNextEpisode(
@@ -498,6 +500,8 @@ sealed interface EngineCommand {
                     skipSegments = SkipSegmentsMode.fromWire(o.str("skip_segments")),
                     matchFrameRate = if (o.has("match_frame_rate")) o.optBoolean("match_frame_rate") else null,
                     chaptersEnabled = if (o.has("chapters_enabled")) o.optBoolean("chapters_enabled") else null,
+                    defaultFelt = o.str("default_felt")?.let { FeltDye.fromWire(it) },
+                    adaptiveColor = if (o.has("adaptive_color")) o.optBoolean("adaptive_color") else null,
                 )
                 "load_playback_season" -> {
                     val id = o.str("media_id")?.takeIf { it.isNotEmpty() }

@@ -725,6 +725,8 @@ class MainActivity :
             skipSegments = SkipSegmentsMode.fromWire(prefs.getString(PREF_SKIP_SEGMENTS, null)),
             matchFrameRate = prefs.getBoolean(PREF_MATCH_FRAME_RATE, false),
             chaptersEnabled = prefs.getBoolean(PREF_CHAPTERS_ENABLED, false),
+            defaultFelt = FeltDye.fromWire(prefs.getString(PREF_DEFAULT_FELT, null)),
+            adaptiveColor = prefs.getBoolean(PREF_ADAPTIVE_COLOR, true),
         )
     }
 
@@ -740,6 +742,8 @@ class MainActivity :
             .putString(PREF_SKIP_SEGMENTS, settings.skipSegments.wire)
             .putBoolean(PREF_MATCH_FRAME_RATE, settings.matchFrameRate)
             .putBoolean(PREF_CHAPTERS_ENABLED, settings.chaptersEnabled)
+            .putString(PREF_DEFAULT_FELT, settings.defaultFelt.wire)
+            .putBoolean(PREF_ADAPTIVE_COLOR, settings.adaptiveColor)
         val audioOverride = settings.audioOutput.toOverrideWire()
         if (audioOverride == null) {
             editor.remove(PREF_AUDIO_OUTPUT)
@@ -866,6 +870,8 @@ class MainActivity :
             .put("skip_segments", pb.skipSegments.wire)
             .put("match_frame_rate", pb.matchFrameRate)
             .put("chapters_enabled", pb.chaptersEnabled)
+            .put("default_felt", pb.defaultFelt.wire)
+            .put("adaptive_color", pb.adaptiveColor)
             .put("reduced_motion", pb.reducedMotion)
             .put("tray_hint_uses", loadTrayHintUses())
             .put("wrestling_enabled", wrestlingEnabled)
@@ -2061,20 +2067,25 @@ class MainActivity :
                 playback.setForcedOverlayEnabled(updated.translateForeign)
                 syncSettingsToEngine()
             }
-            is EngineCommand.SetPlaybackSettings -> applyPlaybackSettings(
-                PlaybackSettings(
-                    audioOutput = command.audioOutput,
-                    volumeLeveling = command.volumeLeveling,
-                    audioLang = command.audioLang,
-                    seekStep = command.seekStep,
-                    instantTrailer = command.instantTrailer,
-                    autoPlayNext = command.autoPlayNext,
-                    reducedMotion = command.reducedMotion,
-                    skipSegments = command.skipSegments,
-                    matchFrameRate = command.matchFrameRate ?: matchFrameRate,
-                    chaptersEnabled = command.chaptersEnabled ?: loadPlaybackSettings().chaptersEnabled,
-                ),
-            )
+            is EngineCommand.SetPlaybackSettings -> {
+                val existing = loadPlaybackSettings()
+                applyPlaybackSettings(
+                    PlaybackSettings(
+                        audioOutput = command.audioOutput,
+                        volumeLeveling = command.volumeLeveling,
+                        audioLang = command.audioLang,
+                        seekStep = command.seekStep,
+                        instantTrailer = command.instantTrailer,
+                        autoPlayNext = command.autoPlayNext,
+                        reducedMotion = command.reducedMotion,
+                        skipSegments = command.skipSegments,
+                        matchFrameRate = command.matchFrameRate ?: matchFrameRate,
+                        chaptersEnabled = command.chaptersEnabled ?: existing.chaptersEnabled,
+                        defaultFelt = command.defaultFelt ?: existing.defaultFelt,
+                        adaptiveColor = command.adaptiveColor ?: existing.adaptiveColor,
+                    ),
+                )
+            }
             is EngineCommand.LoadPlaybackSeason -> loadPlaybackSeason(command)
             is EngineCommand.PlayNextEpisode -> if (command.binge && (playbackSessionId.isEmpty() || command.playbackId != playbackSessionId)) {
                 // A binge pressed on an item that is no longer the live one (a queued duplicate
@@ -5927,6 +5938,8 @@ class MainActivity :
         private const val PREF_SKIP_SEGMENTS = "skip_segments"
         private const val PREF_MATCH_FRAME_RATE = "match_frame_rate"
         private const val PREF_CHAPTERS_ENABLED = "chapters_enabled"
+        private const val PREF_DEFAULT_FELT = "default_felt"
+        private const val PREF_ADAPTIVE_COLOR = "adaptive_color"
         private const val PREF_NAV_SOUND = "nav_sound"
         private const val PREF_LIGHTS_OUT = "lights_out_mins"
         private const val PREF_LIGHTS_OUT_REV = "lights_out_rev"

@@ -250,7 +250,7 @@ class VelvetPlaybackController(
 
     /** Latest cue snapshot painted (main thread), so a toggle can repaint while paused. */
     private var lastDualSnapshot: DualCueSnapshot? = null
-    private val cueBridge = DualTextCueBridge(mainHandler, ::handleDualCueSnapshot)
+    private var cueBridge: DualTextCueBridge? = null
 
     /**
      * True when the viewer chose the subtitle's published timing over the Cue-Clock copy for
@@ -969,6 +969,8 @@ class VelvetPlaybackController(
     /** Frees decoders and buffers. The next play call builds a new player. */
     fun release() {
         stop()
+        cueBridge?.dispose()
+        cueBridge = null
         player?.run {
             removeListener(playerListener)
             removeAnalyticsListener(analyticsListener)
@@ -1193,6 +1195,13 @@ class VelvetPlaybackController(
         pendingSelectSubtitleId = null
         activeExternalSubtitleId = null
         failedExternalSubtitleIds.clear()
+        brainMergedExternalIds.clear()
+        sidecarsAttachedWithOverlay = null
+        lastPublishedPrimaryStream = null
+        stalePrimaryStreamGate = null
+        lastCompanionStreamActive = false
+        lastDualSnapshot = null
+        overlayMerger.reset()
         externalSubtitles = emptyList()
         externalStatus = if (!isTrailer && session?.context != null) "idle" else "unavailable"
         externalMessage = ""
@@ -1932,6 +1941,16 @@ class VelvetPlaybackController(
         }
 
         val subtitleParserFactory = VelvetSubtitleParserFactory()
+        // Fresh cue bridge per ExoPlayer instance so a quitting playback looper during release()
+        // can never leave flushPending latched or deliver late cues into a rebuilt player.
+        cueBridge?.dispose()
+        lateinit var bridge: DualTextCueBridge
+        bridge = DualTextCueBridge(mainHandler) { snapshot ->
+            if (cueBridge === bridge) {
+                handleDualCueSnapshot(snapshot)
+            }
+        }
+        cueBridge = bridge
         val renderers = object : DefaultRenderersFactory(context) {
             override fun buildTextRenderers(
                 context: Context,
@@ -1943,9 +1962,9 @@ class VelvetPlaybackController(
                 // Two plain stock TextRenderers with synchronous playback-thread capture
                 // (outputLooper = null) so DualTextCueBridge keys cues by SampleStream identity
                 // and coalesces both renderers before posting to the main thread.
-                val primary = TextRenderer(cueBridge.primaryOutput, null)
-                val companion = TextRenderer(cueBridge.companionOutput, null)
-                cueBridge.attachRenderers(primary, companion)
+                val primary = TextRenderer(bridge.primaryOutput, null)
+                val companion = TextRenderer(bridge.companionOutput, null)
+                bridge.attachRenderers(primary, companion)
                 out.add(primary)
                 out.add(companion)
             }
