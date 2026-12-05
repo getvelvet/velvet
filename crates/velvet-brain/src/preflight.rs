@@ -1074,12 +1074,14 @@ fn fold_stored_tracks<'de, T: Deserialize<'de>, A: Default>(
     json: &'de str,
     parse: fn(&mut CompactTracks<'de>) -> Option<T>,
     mut f: impl FnMut(&mut A, T),
-) -> A {
-    CompactTracks(json).fold(parse, &mut f).unwrap_or_else(|| fold_tracks(json, f))
+) -> Option<A> {
+    CompactTracks(json)
+        .fold(parse, &mut f)
+        .or_else(|| fold_tracks(json, f))
 }
 
 /// Decode a complete inventory into an accumulator without materializing a Vec.
-fn fold_tracks<'de, T, A, F>(json: &'de str, f: F) -> A
+fn fold_tracks<'de, T, A, F>(json: &'de str, f: F) -> Option<A>
 where
     T: Deserialize<'de>,
     A: Default,
@@ -1108,7 +1110,7 @@ where
     }
     let mut de = serde_json::Deserializer::from_str(json);
     let folded = serde::Deserializer::deserialize_seq(&mut de, Fold(f, std::marker::PhantomData));
-    folded.and_then(|acc| de.end().map(|()| acc)).unwrap_or_default()
+    folded.and_then(|acc| de.end().map(|()| acc)).ok()
 }
 
 #[derive(Default)]
@@ -1124,9 +1126,12 @@ struct AudioChoice {
 #[derive(Default)]
 struct AudioEvidence {
     choice: AudioChoice,
+    non_commentary_count: u32,
     undetermined: bool,
     target: bool,
     original: bool,
+    preferred: bool,
+    understood: bool,
 }
 
 #[derive(Default)]
@@ -1135,6 +1140,23 @@ struct SubEvidence {
     target: bool,
     signs: bool,
     styled: bool,
+}
+
+/// Viewer-perspective verified track language summary from a stored `release_facts` row.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VerifiedLanguage {
+    /// True only when `EVIDENCE_TRACKS_COMPLETE` is set, both track JSON arrays decoded
+    /// cleanly, at least one non-commentary audio track was seen, and no undetermined track
+    /// could hide a missing preferred language.
+    pub complete: bool,
+    /// Non-commentary audio matching the viewer's explicitly requested audio language.
+    pub has_preferred_audio: bool,
+    /// Non-commentary audio matching a language the viewer understands (`audio` or `subtitle`).
+    pub has_understood_audio: bool,
+    /// Non-commentary audio matching the title's original language.
+    pub has_original_audio: bool,
+    /// Non-forced subtitle matching the viewer's `subtitle` language.
+    pub has_target_sub: bool,
 }
 
 /// Reduce stored facts to what the kernel needs for this viewer. Only tracks
@@ -1147,6 +1169,17 @@ pub fn truth_from_facts(
     kind: MediaKind,
     size_trusted: bool,
 ) -> ContainerTruth {
+    truth_and_language_from_facts(row, langs, kind, size_trusted).0
+}
+
+/// Same as [`truth_from_facts`], plus viewer-perspective language completeness for Brain
+/// language-fit and wrong-language eligibility decisions.
+pub fn truth_and_language_from_facts(
+    row: &ReleaseFactsRow,
+    langs: &TrackLanguages,
+    kind: MediaKind,
+    size_trusted: bool,
+) -> (ContainerTruth, VerifiedLanguage) {
     let original = langs.original.as_deref();
     let chosen = langs.audio.as_deref();
     // The dub language may differ from the language the TV actually plays.
@@ -1225,14 +1258,17 @@ pub fn truth_from_facts(
 
     // The TV picks the language before the codec, so discard the accumulated
     // codec evidence whenever a higher-priority track group appears.
-    let audio = fold_stored_tracks(&row.audio_tracks_json, CompactTracks::audio, |audio: &mut AudioEvidence, track| {
+    let audio_decoded = fold_stored_tracks(&row.audio_tracks_json, CompactTracks::audio, |audio: &mut AudioEvidence, track| {
         if track.is_commentary {
             return;
         }
+        audio.non_commentary_count += 1;
         let lang = lang_code(track.lang.as_ref().map(|s| s.0.as_ref()));
         let lang = lang.as_deref();
         audio.target |= lang == Some(target_audio);
         audio.original |= lang.is_some() && lang == original;
+        audio.preferred |= chosen.is_some() && lang == chosen;
+        audio.understood |= (chosen.is_some() && lang == chosen) || lang == Some(langs.subtitle.as_str());
         audio.undetermined |= lang.is_none();
         let rank = match lang {
             Some(_) if lang == primary => 4,
@@ -1276,6 +1312,10 @@ pub fn truth_from_facts(
             choice.lossless_channels = choice.lossless_channels.max(channels);
         }
     });
+    let (audio, audio_ok) = match audio_decoded {
+        Some(a) => (a, true),
+        None => (AudioEvidence::default(), false),
+    };
     truth.audio_codec_mask = audio.choice.mask;
     truth.best_channels = audio.choice.best_channels;
     truth.optical_channels = audio.choice.optical_channels;
@@ -1295,7 +1335,7 @@ pub fn truth_from_facts(
     }
     truth.has_target_audio = audio.target;
     truth.has_dual_audio = audio.original && original != Some(target_audio) && audio.target;
-    let subs = fold_stored_tracks(&row.sub_tracks_json, CompactTracks::sub, |subs: &mut SubEvidence, track| {
+    let subs_decoded = fold_stored_tracks(&row.sub_tracks_json, CompactTracks::sub, |subs: &mut SubEvidence, track| {
         match lang_code(track.lang.as_ref().map(|s| s.0.as_ref())).as_deref() {
             None if !track.is_forced => subs.undetermined = true,
             Some(lang) if lang == langs.subtitle => {
@@ -1309,17 +1349,35 @@ pub fn truth_from_facts(
             _ => {}
         }
     });
+    let (subs, subs_ok) = match subs_decoded {
+        Some(s) => (s, true),
+        None => (SubEvidence::default(), false),
+    };
     truth.has_target_sub = subs.target;
     truth.has_signs_songs = subs.signs;
     truth.has_styled_sub = subs.styled;
-    // Undetermined tracks may be the ones the viewer wants, so they prevent
-    // the inventory from proving that those languages are absent.
-    if (subs.undetermined && !truth.has_target_sub)
+    // Undetermined tracks or malformed stored JSON prevent the inventory from
+    // proving that those languages are absent.
+    if !audio_ok
+        || !subs_ok
+        || (subs.undetermined && !truth.has_target_sub)
         || (audio.undetermined && !truth.has_target_audio)
     {
         truth.tracks_complete = false;
     }
-    truth
+    let verified_lang = VerifiedLanguage {
+        complete: (row.evidence & EVIDENCE_TRACKS_COMPLETE != 0)
+            && audio_ok
+            && subs_ok
+            && audio.non_commentary_count > 0
+            && !audio.undetermined
+            && !(subs.undetermined && !subs.target),
+        has_preferred_audio: audio.preferred,
+        has_understood_audio: audio.understood,
+        has_original_audio: audio.original,
+        has_target_sub: subs.target,
+    };
+    (truth, verified_lang)
 }
 
 // ---------------------------------------------------------------------------
@@ -1447,6 +1505,9 @@ pub struct PreflightService {
     /// files follow (see [`NativeNumbering`]).
     native_numbering: Mutex<Bounded<String, NativeNumbering>>,
 }
+
+/// Callback invoked with the probed release's `info_hash` after facts persist.
+pub type OnFactsStored = Arc<dyn Fn(&str) + Send + Sync>;
 
 impl PreflightService {
     pub fn new() -> Result<Self> {
@@ -1609,6 +1670,7 @@ impl PreflightService {
         headers: Vec<(String, String)>,
         info_hash: String,
         file_key: i64,
+        on_stored: Option<OnFactsStored>,
     ) {
         let key = (normalize_hash(&info_hash), file_key);
         if !self
@@ -1672,8 +1734,15 @@ impl PreflightService {
                             elapsed_ms = report.elapsed.as_millis() as u64,
                             "preflight stored release facts"
                         );
-                        if let Err(err) = db.upsert_release_facts(&row).await {
-                            tracing::warn!(error = %err, "failed to store release facts");
+                        match db.upsert_release_facts(&row).await {
+                            Ok(()) => {
+                                if let Some(callback) = on_stored.as_ref() {
+                                    callback(&key.0);
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(error = %err, "failed to store release facts");
+                            }
                         }
                     }
                     Err(err) => tracing::debug!(error = %err, "preflight probe skipped"),
@@ -1694,12 +1763,15 @@ mod truth_decode_tests {
     #[test]
     fn track_fold_validates_the_whole_array_and_decodes_escaped_strings() {
         let json = r#"[{"track_idx":1,"codec":"a\u0061c","lang":"en"}]"#;
-        let read = |json: &str| fold_tracks(json, |value: &mut String, track: TruthAudio<'_>| {
-            assert!(matches!(track.codec.0, std::borrow::Cow::Owned(_)));
-            let lang = track.lang.unwrap();
-            assert!(matches!(lang.0, std::borrow::Cow::Borrowed(_)));
-            value.push_str(&track.codec.0);
-        });
+        let read = |json: &str| {
+            fold_tracks(json, |value: &mut String, track: TruthAudio<'_>| {
+                assert!(matches!(track.codec.0, std::borrow::Cow::Owned(_)));
+                let lang = track.lang.unwrap();
+                assert!(matches!(lang.0, std::borrow::Cow::Borrowed(_)));
+                value.push_str(&track.codec.0);
+            })
+            .unwrap_or_default()
+        };
         assert_eq!(read(json), "aac");
         assert_eq!(read(&format!("{json} trailing")), "");
         assert_eq!(read(r#"[{"track_idx":1,"codec":"a\u0061c","lang":"en"},{"track_idx":2,"codec":"aac","title":123}]"#), "");

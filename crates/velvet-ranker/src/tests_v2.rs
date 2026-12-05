@@ -1593,3 +1593,109 @@ fn local_disk_keeps_the_device_link_cap_and_hardware_vetoes() {
     assert_eq!(print("3").veto & VETO_HI10P_NO_HW_DECODE, VETO_HI10P_NO_HW_DECODE);
     assert_eq!(print("4").veto & VETO_LEGACY_CONTAINER, VETO_LEGACY_CONTAINER);
 }
+
+#[test]
+fn movie_upscale_tags_lose_to_native_masters_and_preserve_real_4k() {
+    let fire = fire_tv();
+
+    // Upscale tag recognition: AI Enhanced / AI Upscale / AIUpscale / 2160p-up / 4K-up.
+    for (title, expect_upscale) in [
+        ("Perfect Blue (1997) 2160p HDR Ai Enhanced -Mesc.mkv", true),
+        ("Neon Genesis Evangelion - 2160p HDR Ai Upscale -Mesc.mkv", true),
+        ("Princess.Mononoke.1997.2160p-up.BRRip.x265.Flac-bodhmall.mkv", true),
+        ("Film.2004.4K-up.HDR10.x265.mkv", true),
+        ("Film.2004.2160p.AIUpscale.x265.mkv", true),
+        ("Up.2009.2160p.UHD.BluRay.HDR10.x265.mkv", false),
+        ("Film.2020.2160p.UHD.BluRay.Enhanced.Edition.HEVC.mkv", false),
+        ("A.I. Artificial Intelligence (2001) 2160p UHD BluRay HDR10.mkv", false),
+    ] {
+        let parsed = KernelRelease::parse(title, None);
+        assert_eq!(
+            (parsed.tags & TAG_UPSCALE) != 0,
+            expect_upscale,
+            "TAG_UPSCALE mismatch for {title}"
+        );
+    }
+
+    // Perfect Blue: real JP 4K UHD SDR Remux beats fake HDR AI Enhanced.
+    let pb_fake = "Perfect Blue (1997) 2160p HDR Ai Enhanced -Mesc.mkv";
+    let pb_real = "Perfect.Blue.1997.2160p.UHD.Blu-ray.Remux.SDR.HEVC.PCM.5.1-ZeroCool.mkv";
+    assert!(
+        score(pb_real, &fire, &movie(), &plain()).key
+            > score(pb_fake, &fire, &movie(), &plain()).key,
+        "real 4K SDR remux must beat AI Enhanced HDR"
+    );
+
+    // End of Evangelion: native 1080p BD beats 2160p HDR AI Upscale.
+    let eoe_fake = "Neon Genesis Evangelion - The End of Evangelion - 2160p HDR Ai Upscale -Mesc.mkv";
+    let eoe_bd = "End.of.Evangelion.1997.1080p.BluRay.HEVC.FLAC5.1.DD5.1.MULTi-BachiHaws.mkv";
+    assert!(
+        score(eoe_bd, &fire, &movie(), &plain()).key
+            > score(eoe_fake, &fire, &movie(), &plain()).key,
+        "native 1080p Blu-ray must beat 2160p HDR AI Upscale"
+    );
+
+    // Princess Mononoke: real 4K DV UHD > 1080p BD > 2160p-up upscale.
+    let mono_dv = "Princess.Mononoke.1997.2160p.UHD.BluRay.DV.x265.10bit.TrueHD.5.1-ParkHD.mkv";
+    let mono_bd = "Princess.Mononoke.1997.BluRay.1080p.HEVC.10bit.DTS.GOA.mkv";
+    let mono_up = "Princess.Mononoke.1997.2160p-up.BRRip.x265.Flac-bodhmall.mkv";
+    assert!(score(mono_dv, &fire, &movie(), &plain()).key > score(mono_bd, &fire, &movie(), &plain()).key);
+    assert!(score(mono_bd, &fire, &movie(), &plain()).key > score(mono_up, &fire, &movie(), &plain()).key);
+
+    // Real 4K DV anime movies stay above 1080p Blu-rays in Domain::Movie.
+    let suzume_dv = "Suzume.2022.2160p.WTCH.WEB-DL.DDP5.1.DV.HDR.H.265-VARYG.mkv";
+    let suzume_bd = "Suzume.2022.1080p.BluRay.HEVC.DD5.1.mkv";
+    assert!(score(suzume_dv, &fire, &movie(), &plain()).key > score(suzume_bd, &fire, &movie(), &plain()).key);
+
+    // Verified unfit language triggers VETO_NO_TARGET_SUB_OR_AUDIO in both paths.
+    let unfit_name = CandidateSignals {
+        lang_fit: 0,
+        lang_unfit: true,
+        ..plain()
+    };
+    let res_name = score("Howl.2004.2160p.HDR.Ac3.5.1.h265.mkv", &fire, &movie(), &unfit_name);
+    assert_eq!(res_name.veto, VETO_NO_TARGET_SUB_OR_AUDIO);
+    assert_eq!(res_name.compat_score(), i32::MIN);
+
+    let unfit_truth = CandidateSignals {
+        lang_fit: 0,
+        lang_unfit: true,
+        truth: Some(ContainerTruth {
+            height: 2160,
+            hdr: Some(TruthHdr::Hdr10),
+            ..mkv_truth()
+        }),
+        ..plain()
+    };
+    let res_truth = score("Howl.2004.2160p.HDR.Ac3.5.1.h265.mkv", &fire, &movie(), &unfit_truth);
+    assert_eq!(res_truth.veto, VETO_NO_TARGET_SUB_OR_AUDIO);
+    assert_eq!(res_truth.compat_score(), i32::MIN);
+}
+
+#[test]
+fn suspected_upscale_demotes_sourceless_4k_only_when_no_real_4k_master_exists() {
+    let fire = fire_tv();
+    // 1080p-only movie pool (Howl's Moving Castle shape): NAHOM WEEBDL and sourceless 4K HDR
+    // lose to real 1080p Blu-rays without being vetoed.
+    let mut howl = [
+        candidate(0, "Howl's.Moving.Castle.2004.4K.HDR.2160p WEEBDL Ita Eng Jap x265-NAHOM.mkv", 14 * GB),
+        candidate(1, "Howl's.Moving.Castle.2004.1080p.BluRay.REMUX.AVC.DTS-HD.MA.5.1-FraMeSToR.mkv", 26 * GB),
+        candidate(2, "Howl's.Moving.Castle.2004.1080p.BluRay.x264.DD5.1-EbP.mkv", 12 * GB),
+    ];
+    let sigs = vec![plain(); howl.len()];
+    rank_candidates_v2(&mut howl, &fire, &movie(), &sigs);
+    assert_ne!(howl[0].id, "0", "sourceless 4K WEEBDL must lose to real 1080p Blu-rays");
+    let nahom = howl.iter().find(|c| c.id == "0").unwrap();
+    assert_eq!(nahom.veto, 0, "suspected upscale demotes rather than vetoes");
+
+    // Real 4K movie pool (Akira shape): presence of a real UHD BluRay Remux suppresses
+    // suspected_upscale so real 4K stays on top.
+    let mut akira = [
+        candidate(0, "Akira.1988.2160p.UHD.BluRay.REMUX.DV.HDR.HEVC.TrueHD.5.1-FraMeSToR.mkv", 55 * GB),
+        candidate(1, "Akira.1988.1080p.BluRay.REMUX.AVC.DD5.1.mkv", 22 * GB),
+        candidate(2, "Akira.1988.1080p.BluRay.x264.DD5.1.mkv", 10 * GB),
+    ];
+    let akira_sigs = vec![plain(); akira.len()];
+    rank_candidates_v2(&mut akira, &fire, &movie(), &akira_sigs);
+    assert_eq!(akira[0].id, "0", "real 4K UHD Remux must win");
+}

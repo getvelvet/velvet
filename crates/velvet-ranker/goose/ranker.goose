@@ -291,6 +291,10 @@ const W_TRUE = 0x2020202065757274;
 const W_TS = 0x0000202000007374;
 const W_TSUN = 0x202020206e757374;
 const W_UNDE = 0x2020202065646e75;
+const W_AIUP = 0x2020202070756961;
+const W_ENHA = 0x2020202061686e65;
+const W_NCE = 0x002020200065636e;
+const W_SCAL = 0x202020206c616373;
 const W_UPSC = 0x2020202063737075;
 const W_VISI = 0x2020202069736976;
 const W_X = 0x0000002000000078;
@@ -841,6 +845,7 @@ const K_TELECINE = 0x74656c6563696e65;
 const K_TELESYNC = 0x74656c6573796e63;
 const K_TS = 0x7473;
 const K_UHD = 0x756864;
+const K_AI = 0x6169;
 const K_UPSCALE = 0x75707363616c65;
 const K_UPSCALED = 0x75707363616c6564;
 const K_WEB = 0x776562;
@@ -1369,6 +1374,12 @@ fn scan_digit_word(result: Release&, atmos: Release&, text: const u8[:], i: i64,
 fn scan_long_word(result: Release&, text: const u8[:], i: i64, end: i64, suffix: i64, bound_channels: i64&, c: u8) {
     let width = end - i;
     match c {
+        'a' => {
+            if (width == 9 || width == 10) && packed_end(text, i, 4, W_AIUP) >= 0 && packed_end(text, i + 4, 4, W_SCAL) >= 0 &&
+                lower(text[i + 8]) == 'e' && (width == 9 || lower(text[i + 9]) == 'd') {
+                result.tags |= TAG_UPSCALE;
+            }
+        },
         'd' => {
             if width >= 11 && i >= suffix && next_byte(text, i) == 'o' { record_dolby(result, text, i, false, bound_channels); }
             else if width == 9 && tag_end(text, packed_next(text, packed_next(text, packed_end(text, i, 4, W_DUAL), false, 4, W_AUDI), false, 1, W_O)) { result.tags |= TAG_DUAL_AUDIO; }
@@ -1387,6 +1398,12 @@ fn scan_long_word(result: Release&, text: const u8[:], i: i64, end: i64, suffix:
     }
 }
 
+inline fn has_attached_up_suffix(text: const u8[:], end: i64) -> bool {
+    return end + 3 <= text.len && text[end] == '-' &&
+        lower(text[end + 1]) == 'u' && lower(text[end + 2]) == 'p' &&
+        boundary(text, end + 3);
+}
+
 inline fn scan_word(result: Release&, atmos: Release&, text: const u8[:], i: i64,
     end: i64, w: u64, flags: u16, c: u8, suffix: i64, cam_floor: i64,
     raster: u16&, loose: u8&, bound_channels: i64&, revision: u8&) {
@@ -1396,8 +1413,14 @@ inline fn scan_word(result: Release&, atmos: Release&, text: const u8[:], i: i64
         let action = TAG_ACTIONS[idx];
         let value = action & 4095;
         match action >> 12 {
-            0 => { if value > raster { raster = value; } },
-            1 => { if release_word && value > result.height { result.height = value; } },
+            0 => {
+                if value > raster { raster = value; }
+                if value == 2160 && has_attached_up_suffix(text, end) { result.tags |= TAG_UPSCALE; }
+            },
+            1 => {
+                if release_word && value > result.height { result.height = value; }
+                if release_word && value == 2160 && has_attached_up_suffix(text, end) { result.tags |= TAG_UPSCALE; }
+            },
             2 => { if release_word && value > result.codec { result.codec = value as u8; } },
             3 => { if release_word { result.hdr |= value as u8; } },
             4 => { result.flags |= value as u8; },
@@ -1431,6 +1454,12 @@ inline fn scan_word(result: Release&, atmos: Release&, text: const u8[:], i: i64
         }
     } else {
         if w == 0 { scan_long_word(result, text, i, end, suffix, bound_channels, c); }
+        else if w == K_AI && release_word {
+            let enha = packed_next(text, packed_next(text, end, true, 4, W_ENHA), false, 3, W_NCE);
+            if enha >= 0 && (boundary(text, enha) || (enha < text.len && lower(text[enha]) == 'd' && boundary(text, enha + 1))) {
+                result.tags |= TAG_UPSCALE;
+            }
+        }
         if (flags & DIGIT_BYTE) != 0 { scan_digit_word(result, atmos, text, i, end, w, suffix, raster, loose, bound_channels, revision, c); }
     }
 }
@@ -1756,6 +1785,8 @@ const S_LEGACY = 4;
 const S_HEAVY_DROPS = 8;
 const S_SIZE_TRUSTED = 16;
 const S_DURATION_TRUSTED = 32;
+const S_LANG_UNFIT = 64;
+const S_SUSPECTED_UPSCALE = 128;
 
 const VETO_CODEC_UNSUPPORTED = 1;
 const VETO_HI10P_NO_HW_DECODE = 2;
@@ -2262,6 +2293,7 @@ export fn velvet_score_v2(
     }
     if signals.identity == 0 { out.veto |= VETO_IDENTITY_AMBIGUOUS; }
     if signals.decoder_fails >= 2 { out.veto |= VETO_OUTCOME_FAILED; }
+    if (signals.flags & S_LANG_UNFIT) != 0 { out.veto |= VETO_NO_TARGET_SUB_OR_AUDIO; }
 
     // ---- picture fit (device-aware) ----
     let dv = (hdr & DV) != 0;
@@ -2347,8 +2379,12 @@ export fn velvet_score_v2(
             REMUX => 5, BLURAY => 4, WEBDL => 4, WEBRIP => 3,
             _ => if (release.tags & TAG_HDTV) != 0 { 1 } else { 2 },
         };
-        let height_fit: u64 = if (out.veto & VETO_OVER_RESOLUTION) != 0 { 0 } else { height_tier(height) };
-        bits = (curation << 16) | (height_fit << 13) | (hdr_fit << 10) |
+        let upscaled = (release.tags & TAG_UPSCALE) != 0 || (signals.flags & S_SUSPECTED_UPSCALE) != 0;
+        let height_fit: u64 = if (out.veto & VETO_OVER_RESOLUTION) != 0 { 0 }
+            else if upscaled { 2 }
+            else { height_tier(height) };
+        let movie_hdr_fit: u64 = if upscaled { 0 } else { hdr_fit };
+        bits = (curation << 16) | (height_fit << 13) | (movie_hdr_fit << 10) |
             ((((audio >> 8) & 7) as u64) << 7) | (source << 4) | link_fit;
     }
 
@@ -2483,6 +2519,7 @@ export fn velvet_score_v2_name(
     if caps.max_height != 0 && height > caps.max_height { out.veto |= VETO_OVER_RESOLUTION; }
     if signals.identity == 0 { out.veto |= VETO_IDENTITY_AMBIGUOUS; }
     if signals.decoder_fails >= 2 { out.veto |= VETO_OUTCOME_FAILED; }
+    if (signals.flags & S_LANG_UNFIT) != 0 { out.veto |= VETO_NO_TARGET_SUB_OR_AUDIO; }
 
     // ---- picture fit (device-aware) ----
     let display = caps.flags & (HAS_DV | HAS_HDR10);
@@ -2536,8 +2573,12 @@ export fn velvet_score_v2_name(
             REMUX => 5, BLURAY => 4, WEBDL => 4, WEBRIP => 3,
             _ => if (release.tags & TAG_HDTV) != 0 { 1 } else { 2 },
         };
-        let height_fit: u64 = if (out.veto & VETO_OVER_RESOLUTION) != 0 { 0 } else { height_tier(height) };
-        bits = (curation << 16) | (height_fit << 13) | (hdr_fit << 10) |
+        let upscaled = (release.tags & TAG_UPSCALE) != 0 || (signals.flags & S_SUSPECTED_UPSCALE) != 0;
+        let height_fit: u64 = if (out.veto & VETO_OVER_RESOLUTION) != 0 { 0 }
+            else if upscaled { 2 }
+            else { height_tier(height) };
+        let movie_hdr_fit: u64 = if upscaled { 0 } else { hdr_fit };
+        bits = (curation << 16) | (height_fit << 13) | (movie_hdr_fit << 10) |
             ((((audio >> 8) & 7) as u64) << 7) | (source << 4);
     }
 

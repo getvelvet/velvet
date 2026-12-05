@@ -45,6 +45,7 @@ use crate::anime::{SingleFlight, SingleFlightGuard};
 /// Provenance of TMDb aliases written by this crosswalk.
 pub(crate) const CROSSWALK_PROVENANCE: &str = "crosswalk";
 const XWALK_TMDB_PREFIX: &str = "anime:xwalk:tmdb:";
+const XWALK_TMDB_MOVIE_PREFIX: &str = "anime:xwalk:tmdb-movie:";
 const XWALK_AL_PREFIX: &str = "anime:xwalk:al:";
 const XWALK_SPANS_PREFIX: &str = "anime:xwalk:spans:";
 const XWALK_NONE: &str = "none";
@@ -277,6 +278,41 @@ pub(crate) fn score_candidate(hit: &WorkEvidence, wanted_titles: &[String], year
     (score >= MIN_MATCH_SCORE).then_some(score)
 }
 
+/// Score an AniList search hit against a TMDb anime movie; `None` = not the
+/// same film. Requires `EntityKind::Movie`, an exact folded title match on any
+/// AniList title, and a release year within one (when both are known).
+pub(crate) fn score_movie_candidate(
+    hit: &WorkEvidence,
+    wanted_titles: &[String],
+    year: Option<u16>,
+) -> Option<i32> {
+    if hit.kind != EntityKind::Movie {
+        return None;
+    }
+    let wanted: Vec<String> = wanted_titles
+        .iter()
+        .map(|t| fold_title(t))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let mut titles: Vec<(TitleKind, String)> =
+        hit.titles.iter().map(|t| (t.kind, fold_title(&t.title))).collect();
+    titles.push((TitleKind::En, fold_title(&hit.title)));
+    let best_title = titles
+        .iter()
+        .filter(|(_, t)| !t.is_empty() && wanted.contains(t))
+        .map(|(kind, _)| match kind {
+            TitleKind::En => 40,
+            TitleKind::Romaji | TitleKind::Native => 36,
+            TitleKind::Synonym | TitleKind::Alt => 28,
+        })
+        .max()?;
+    let score = best_title + year_score(hit.year, year)? + 20;
+    (score >= MIN_MATCH_SCORE).then_some(score)
+}
+
 /// The unique best `(id, score)` candidate, or `None` for no candidates or a
 /// tie between distinct ids (ambiguous: never guessed).
 pub(crate) fn unique_best(scores: &HashMap<u64, i32>) -> Option<u64> {
@@ -330,6 +366,10 @@ pub(crate) fn score_tmdb_hit(hit: &TmdbTvHit, wanted_titles: &[String], year: Op
 
 fn tmdb_key(tmdb_id: u64) -> String {
     format!("{XWALK_TMDB_PREFIX}{tmdb_id}")
+}
+
+fn tmdb_movie_key(tmdb_id: u64) -> String {
+    format!("{XWALK_TMDB_MOVIE_PREFIX}{tmdb_id}")
 }
 
 fn anilist_key(anilist_id: u64) -> String {
@@ -706,6 +746,324 @@ pub(crate) async fn link_tmdb_show(state: &BrainState, tmdb_id: u64, background:
             let _ = state.db.kv_set(&key, &anilist_id.to_string()).await;
             reconcile_links(state, tmdb_id, show.as_ref(), root).await;
             Some(root)
+        }
+        XwalkSearch::NotFound => {
+            let _ = state.db.kv_set(&key, XWALK_NONE).await;
+            None
+        }
+        XwalkSearch::Retryable => None,
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TmdbMovieGenreLite {
+    #[serde(default)]
+    id: u32,
+    #[serde(default)]
+    name: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct TmdbMovieLite {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    original_title: Option<String>,
+    #[serde(default)]
+    release_date: Option<String>,
+    #[serde(default)]
+    original_language: Option<String>,
+    #[serde(default)]
+    genres: Vec<TmdbMovieGenreLite>,
+}
+
+impl TmdbMovieLite {
+    fn year(&self) -> Option<u16> {
+        self.release_date
+            .as_deref()
+            .and_then(|d| d.get(..4))
+            .and_then(|y| y.parse().ok())
+    }
+
+    fn is_japanese_animation(&self) -> bool {
+        let is_ja = self
+            .original_language
+            .as_deref()
+            .is_some_and(|l| l.eq_ignore_ascii_case("ja") || l.eq_ignore_ascii_case("jpn"));
+        let is_anim = self.genres.iter().any(|g| {
+            g.id == 16
+                || g.name.eq_ignore_ascii_case("animation")
+                || g.name.eq_ignore_ascii_case("anime")
+        });
+        is_ja && is_anim
+    }
+}
+
+async fn tmdb_movie_lite(
+    state: &BrainState,
+    tmdb_id: u64,
+    fallback_title: &str,
+    fallback_year: Option<u16>,
+    fallback_lang: Option<&str>,
+    fallback_genres: &[String],
+) -> Option<TmdbMovieLite> {
+    let mut title = (!fallback_title.trim().is_empty()).then(|| fallback_title.trim().to_string());
+    let mut year = fallback_year;
+    let mut lang = fallback_lang.map(str::to_owned);
+    let mut genres: Vec<TmdbMovieGenreLite> = fallback_genres
+        .iter()
+        .map(|name| TmdbMovieGenreLite { id: 0, name: name.clone() })
+        .collect();
+
+    if let Ok(Some(item)) = state.db.get_catalog_item(&format!("movie:{tmdb_id}")).await {
+        if title.is_none() && !item.title.trim().is_empty() {
+            title = Some(item.title);
+        }
+        if year.is_none() {
+            year = item.year;
+        }
+        if lang.is_none() {
+            lang = item.original_language;
+        }
+        if genres.is_empty() {
+            genres = item
+                .genres
+                .into_iter()
+                .map(|name| TmdbMovieGenreLite { id: 0, name })
+                .collect();
+        }
+    }
+
+    // Fast reject: if language is known and not Japanese, or genres are known and
+    // do not include Animation/Anime, never hit TMDb or AniList.
+    if let Some(ref l) = lang
+        && !l.eq_ignore_ascii_case("ja")
+        && !l.eq_ignore_ascii_case("jpn")
+    {
+        return None;
+    }
+    if !genres.is_empty()
+        && !genres.iter().any(|g| {
+            g.id == 16
+                || g.name.eq_ignore_ascii_case("animation")
+                || g.name.eq_ignore_ascii_case("anime")
+        })
+    {
+        return None;
+    }
+
+    // Fetch lightweight TMDb movie details when we need original_title, genres, or language.
+    if state.has_secret("tmdb") {
+        let path = format!("/movie/{tmdb_id}");
+        if let Ok(raw) = state.tmdb_get_text(&path, &[("language", "en-US")]).await
+            && let Ok(mut movie) = serde_json::from_str::<TmdbMovieLite>(&raw)
+        {
+            if movie.title.as_deref().map(str::trim).unwrap_or("").is_empty() {
+                movie.title = title;
+            }
+            if movie.release_date.is_none()
+                && let Some(y) = year
+            {
+                movie.release_date = Some(format!("{y}-01-01"));
+            }
+            return movie.is_japanese_animation().then_some(movie);
+        }
+    }
+
+    let movie = TmdbMovieLite {
+        title,
+        original_title: None,
+        release_date: year.map(|y| format!("{y}-01-01")),
+        original_language: lang,
+        genres,
+    };
+    movie.is_japanese_animation().then_some(movie)
+}
+
+async fn search_anilist_movie_for(
+    state: &BrainState,
+    movie: &TmdbMovieLite,
+    background: bool,
+) -> XwalkSearch {
+    if !state.plugins.evidence_provider_ids().iter().any(|id| id == "anilist") {
+        return XwalkSearch::Retryable;
+    }
+    let year = movie.year();
+    let mut queries: Vec<String> = Vec::new();
+    for t in [movie.title.as_deref(), movie.original_title.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        let t = t.trim();
+        if !t.is_empty()
+            && t.len() <= 200
+            && !queries.iter().any(|q| fold_title(q) == fold_title(t))
+        {
+            queries.push(t.to_string());
+        }
+    }
+    if queries.is_empty() {
+        return XwalkSearch::Retryable;
+    }
+    let mut scores: HashMap<u64, i32> = HashMap::new();
+    let mut executed = false;
+    let mut retryable = false;
+    for query in &queries {
+        if !crate::anime::acquire_anilist_slot_for(state, background) {
+            retryable = true;
+            break;
+        }
+        let op = velvet_plugins::EvidenceOp::Search {
+            query: query.clone(),
+            kind: Some(MediaKind::Movie),
+        };
+        let (res, _) = state
+            .plugins
+            .evidence("anilist", &op, &velvet_plugins::EvidencePageRequest::default())
+            .await;
+        match res {
+            Ok(page) => {
+                executed = true;
+                for hit in &page.works {
+                    let Some(al) = hit.ids.anilist else { continue };
+                    if let Some(score) = score_movie_candidate(hit, &queries, year) {
+                        let slot = scores.entry(al).or_insert(score);
+                        *slot = (*slot).max(score);
+                    }
+                }
+            }
+            Err(velvet_plugins::EvidenceFailure::NotFound) => executed = true,
+            Err(velvet_plugins::EvidenceFailure::RateLimited { retry_after }) => {
+                crate::anime::note_anilist_rate_limit(state, retry_after);
+                retryable = true;
+                break;
+            }
+            Err(err) => {
+                tracing::debug!(query, error = %err, "anilist movie crosswalk search failed");
+                retryable = true;
+            }
+        }
+    }
+    decide(&scores, executed, retryable)
+}
+
+async fn work_is_movie(state: &BrainState, work_id: i64) -> bool {
+    state
+        .db
+        .get_work(work_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|w| w.entity_kind == EntityKind::Movie)
+}
+
+/// Link a Japanese animated TMDb movie (`movie:{tmdb_id}`) to its AniList
+/// `EntityKind::Movie` work so anime movies receive SeaDex curation and Nyaa
+/// scrapes while staying in `Domain::Movie`. Strictly rejects non-Japanese or
+/// non-animated films before touching AniList.
+pub(crate) async fn link_tmdb_movie(
+    state: &BrainState,
+    tmdb_id: u64,
+    fallback_title: &str,
+    fallback_year: Option<u16>,
+    fallback_lang: Option<&str>,
+    fallback_genres: &[String],
+    background: bool,
+) -> Option<i64> {
+    if tmdb_id == 0 {
+        return None;
+    }
+    let existing_work = match state
+        .db
+        .scrape_resolve_work("tmdb", "movie", &tmdb_id.to_string(), None)
+        .await
+    {
+        Ok(Some(velvet_db::Resolution::Resolved(resolved))) => Some(resolved.work_id),
+        _ => None,
+    };
+    if let Some(wid) = existing_work
+        && anilist_id_of(state, wid).await.is_some()
+    {
+        return Some(wid);
+    }
+    let movie = tmdb_movie_lite(
+        state,
+        tmdb_id,
+        fallback_title,
+        fallback_year,
+        fallback_lang,
+        fallback_genres,
+    )
+    .await?;
+    let key = tmdb_movie_key(tmdb_id);
+    let _guard = match crate::anime::enter_single_flight(state, &key) {
+        SingleFlight::Leader(guard) => guard,
+        SingleFlight::Follower(waiter) => {
+            wait_for_leader(waiter).await;
+            return match state
+                .db
+                .scrape_resolve_work("tmdb", "movie", &tmdb_id.to_string(), None)
+                .await
+            {
+                Ok(Some(velvet_db::Resolution::Resolved(resolved))) => Some(resolved.work_id),
+                _ => None,
+            };
+        }
+    };
+    let cached = cached_decision(state, &key).await;
+    if cached == Some(None) {
+        return None;
+    }
+    let mut cached_work = None;
+    if let Some(al) = cached.flatten() {
+        if let Some(wid) = existing_work {
+            cached_work = Some((al, wid));
+        } else if let Some(wid) = crate::anime::hydrate_anilist_work_for(state, al, background).await
+            && work_is_movie(state, wid).await
+        {
+            cached_work = Some((al, wid));
+        }
+    }
+    let outcome = match cached_work {
+        Some((al, _)) => XwalkSearch::Found(al),
+        None => search_anilist_movie_for(state, &movie, background).await,
+    };
+    match outcome {
+        XwalkSearch::Found(anilist_id) => {
+            if let Some(wid) = existing_work {
+                // Pre-existing TMDb movie work (e.g. seeded from watch history) without an
+                // AniList alias: attach the confirmed AniList alias in-place so `tmdb:movie`
+                // stays uniquely resolved and preserves existing history/pins.
+                let _write = state.crosswalk_write.lock().await;
+                let _ = state.db.kv_set(&key, &anilist_id.to_string()).await;
+                let mut alias = EntityAlias::new("anilist", "anime", anilist_id.to_string(), wid);
+                alias.confidence = LINK_CONFIDENCE;
+                alias.provenance = CROSSWALK_PROVENANCE.into();
+                alias.state = AliasState::Confirmed;
+                if let Err(err) = state.db.upsert_alias(&alias).await {
+                    tracing::debug!(tmdb_id, work_id = wid, error = %err, "movie crosswalk anilist alias write failed");
+                    return None;
+                }
+                return Some(wid);
+            }
+            let work_id = match cached_work {
+                Some((_, wid)) => wid,
+                None => crate::anime::hydrate_anilist_work_for(state, anilist_id, background).await?,
+            };
+            if !work_is_movie(state, work_id).await {
+                return None;
+            }
+            let _write = state.crosswalk_write.lock().await;
+            let _ = state.db.kv_set(&key, &anilist_id.to_string()).await;
+            let mut alias = EntityAlias::new("tmdb", "movie", tmdb_id.to_string(), work_id);
+            alias.confidence = LINK_CONFIDENCE;
+            alias.provenance = CROSSWALK_PROVENANCE.into();
+            alias.state = AliasState::Confirmed;
+            if let Err(err) = state.db.upsert_alias(&alias).await {
+                tracing::debug!(tmdb_id, work_id, error = %err, "movie crosswalk alias write failed");
+                return None;
+            }
+            Some(work_id)
         }
         XwalkSearch::NotFound => {
             let _ = state.db.kv_set(&key, XWALK_NONE).await;
@@ -1391,6 +1749,21 @@ mod tests {
         for kind in [EntityKind::Movie, EntityKind::Ova, EntityKind::Special] {
             let same_title = hit(4, "Frieren: Beyond Journey's End", "x", 2023, kind);
             assert!(score_candidate(&same_title, &wanted, Some(2023)).is_none(), "{kind:?} is never a TV show");
+        }
+    }
+
+    #[test]
+    fn movie_candidates_require_movie_format_exact_title_and_close_year() {
+        let wanted = vec!["Howl's Moving Castle".to_string(), "ハウルの動く城".to_string()];
+        let good = hit(431, "Howl’s Moving Castle", "Hauru no Ugoku Shiro", 2004, EntityKind::Movie);
+        assert!(score_movie_candidate(&good, &wanted, Some(2004)).is_some());
+        assert!(score_movie_candidate(&good, &wanted, Some(2005)).is_some(), "year within one");
+        assert!(score_movie_candidate(&good, &wanted, Some(2010)).is_none(), "wrong year");
+        let partial = hit(432, "Howl's Moving Castle: Making Of", "x", 2004, EntityKind::Movie);
+        assert!(score_movie_candidate(&partial, &wanted, Some(2004)).is_none(), "no partial matches");
+        for kind in [EntityKind::Cour, EntityKind::Series, EntityKind::Ova, EntityKind::Special] {
+            let wrong_kind = hit(433, "Howl's Moving Castle", "Hauru no Ugoku Shiro", 2004, kind);
+            assert!(score_movie_candidate(&wrong_kind, &wanted, Some(2004)).is_none(), "{kind:?} is never a movie");
         }
     }
 

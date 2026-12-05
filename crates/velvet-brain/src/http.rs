@@ -2599,13 +2599,17 @@ async fn after_debrid_play(
         // Defer background preflight probing past the initial play-start burst so its separate
         // HTTP client never competes with the TV / LAN ignition for first-frame WAN bandwidth.
         let preflight = state.preflight.clone();
+        let invalidate_state = state.clone();
         let db = state.db.clone();
         let probe_url = playback.direct_url.clone();
         let probe_headers = playback.headers.clone();
         let probe_hash = info_hash.to_string();
+        let on_stored: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |hash| {
+            invalidate_state.prefetch.invalidate_for_info_hash(hash);
+        });
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-            preflight.spawn_probe(db, probe_url, probe_headers, probe_hash, key);
+            preflight.spawn_probe(db, probe_url, probe_headers, probe_hash, key, Some(on_stored));
         });
     }
     let model = match device_id {
@@ -2655,6 +2659,28 @@ struct PlaybackOutcomeRequest {
     drops_per_min: Option<f64>,
     #[serde(default)]
     error_code: Option<String>,
+    /// Active unpaused playback seconds observed before reporting `ok`.
+    /// Omitted by legacy clients; when present, quick bails below threshold
+    /// do not increment `plays_ok` (so abandoned bad streams never get boosted).
+    #[serde(default)]
+    watched_secs: Option<f64>,
+    #[serde(default)]
+    duration_secs: Option<f64>,
+}
+
+/// Minimum sustained active watch time required before an `ok` outcome boosts
+/// `plays_ok`: 90 seconds for standard movies/episodes, scaling down to 25%
+/// (with a 15s floor for clips >= 30s) for short features. Legacy clients that
+/// omit `watched_secs` remain accepted.
+pub(crate) fn is_sustained_ok_play(watched_secs: Option<f64>, duration_secs: Option<f64>) -> bool {
+    let Some(watched) = watched_secs else {
+        return true;
+    };
+    let required = match duration_secs.filter(|&d| d.is_finite() && d > 0.0) {
+        Some(dur) => (dur * 0.25).min(90.0).max((dur * 0.5).min(15.0)),
+        None => 90.0,
+    };
+    watched >= required
 }
 
 /// Closed-loop playback telemetry: the TV reports how a print actually played
@@ -2669,6 +2695,17 @@ async fn playback_outcome(
     })?;
     if request.drops_per_min.is_some_and(|d| !d.is_finite() || d < 0.0) {
         return Err(api_error(StatusCode::BAD_REQUEST, "drops_per_min must be a finite, non-negative number"));
+    }
+    if request.watched_secs.is_some_and(|s| !s.is_finite() || s < 0.0) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "watched_secs must be a finite, non-negative number"));
+    }
+    if request.duration_secs.is_some_and(|s| !s.is_finite() || s < 0.0) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "duration_secs must be a finite, non-negative number"));
+    }
+    if kind == velvet_db::PlaybackOutcomeKind::Ok
+        && !is_sustained_ok_play(request.watched_secs, request.duration_secs)
+    {
+        return Ok(Json(json!({ "ok": true, "recorded": false, "reason": "short_play" })));
     }
     let attempt_id = request.playback_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
     if kind != velvet_db::PlaybackOutcomeKind::Ok {

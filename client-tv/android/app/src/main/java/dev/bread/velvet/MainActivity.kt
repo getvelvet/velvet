@@ -305,6 +305,9 @@ class MainActivity :
     private var engineGlReady = false
     private var pendingInitialArtPlan: List<ArtRequest>? = null
     private var playbackOutcomeReported = false
+    private var playbackFirstFrameTtffMs: Long? = null
+    private var playbackActiveWatchMs = 0L
+    private var playbackLastActiveTickMs = 0L
 
     /**
      * A Play Next press or countdown expiry captured at commit time (Sol B1/B4), scoped to the
@@ -4233,6 +4236,9 @@ class MainActivity :
         if (!yielded.isYielded(playbackSessionId)) yielded.clear()
         playbackStartElapsedMs = SystemClock.elapsedRealtime()
         playbackOutcomeReported = false
+        playbackFirstFrameTtffMs = null
+        playbackActiveWatchMs = 0L
+        playbackLastActiveTickMs = 0L
         lastSegmentPhase = -1
         lastSegmentVersion = -1
         playbackOverlaySkipVisible = false
@@ -5496,6 +5502,8 @@ class MainActivity :
         result: String,
         ttffMs: Long? = null,
         errorCode: String? = null,
+        watchedSecs: Double? = null,
+        durationSecs: Double? = null,
     ) {
         if (playbackOutcomeReported || session == null) return
         val playbackId = session.brainPlaybackId
@@ -5517,6 +5525,8 @@ class MainActivity :
         }
         if (ttffMs != null && ttffMs >= 0L) body.put("ttff_ms", ttffMs)
         if (!errorCode.isNullOrBlank()) body.put("error_code", errorCode)
+        if (watchedSecs != null && watchedSecs.isFinite() && watchedSecs >= 0.0) body.put("watched_secs", watchedSecs)
+        if (durationSecs != null && durationSecs.isFinite() && durationSecs > 0.0) body.put("duration_secs", durationSecs)
         brain.postPlaybackOutcome(body)
     }
 
@@ -5670,8 +5680,29 @@ class MainActivity :
         val now = SystemClock.elapsedRealtime()
         val media = snapshot.mode == VelvetPlaybackController.Mode.MEDIA
         if (media && snapshot.videoVisible && !playbackOutcomeReported) {
-            val ttff = if (playbackStartElapsedMs > 0L) (now - playbackStartElapsedMs).coerceAtLeast(0L) else null
-            reportPlaybackOutcome(snapshot.session, result = "ok", ttffMs = ttff)
+            if (playbackFirstFrameTtffMs == null && playbackStartElapsedMs > 0L) {
+                playbackFirstFrameTtffMs = (now - playbackStartElapsedMs).coerceAtLeast(0L)
+            }
+            if (!snapshot.paused) {
+                if (playbackLastActiveTickMs > 0L) {
+                    playbackActiveWatchMs += PlaybackOutcomePolicy.clampTickDeltaMs(now - playbackLastActiveTickMs)
+                }
+                playbackLastActiveTickMs = now
+            } else {
+                playbackLastActiveTickMs = 0L
+            }
+            val watchedSecs = playbackActiveWatchMs / 1000.0
+            if (PlaybackOutcomePolicy.isSustainedOkPlay(watchedSecs, snapshot.durationSecs)) {
+                reportPlaybackOutcome(
+                    snapshot.session,
+                    result = "ok",
+                    ttffMs = playbackFirstFrameTtffMs,
+                    watchedSecs = watchedSecs,
+                    durationSecs = snapshot.durationSecs.takeIf { it > 0.0 },
+                )
+            }
+        } else if (!media) {
+            playbackLastActiveTickMs = 0L
         }
         val overlayNeedsArt = playbackOverlayTrayOpen || playbackOverlayUpNext || playbackOverlayPostEpisode
         artwork.setPaused(media && !overlayNeedsArt)

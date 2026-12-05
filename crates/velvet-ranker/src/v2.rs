@@ -110,6 +110,11 @@ const S_LEGACY: u8 = 4;
 const S_HEAVY_DROPS: u8 = 8;
 const S_SIZE_TRUSTED: u8 = 16;
 const S_DURATION_TRUSTED: u8 = 32;
+const S_LANG_UNFIT: u8 = 64;
+const S_SUSPECTED_UPSCALE: u8 = 128;
+
+const BLURAY: u8 = 1;
+const TAG_UPSCALE: u16 = 32;
 
 // ---------------------------------------------------------------------------
 // Public inputs
@@ -302,8 +307,13 @@ pub struct CandidateSignals {
     /// altering hardware-truth vetoes or quality ordering.
     pub prefer_tie: bool,
     pub identity: IdentityTier,
-    /// Language and track fit, 0..=3: 0 foreign-only, 2 neutral, 3 verified.
+    /// Language and track fit, 0..=3: 0 foreign-only, 1 verified-missing-sub, 2 neutral, 3 verified.
     pub lang_fit: u8,
+    /// Verified complete container with neither understood/original audio nor a viewer subtitle.
+    pub lang_unfit: bool,
+    /// Cross-candidate signal: unmarked 2160p+ release with no recognized source tag in a
+    /// movie pool that has real 1080p masters and no real 4K master.
+    pub suspected_upscale: bool,
     pub curation: CurationTier,
     pub pin_lineage_match: bool,
     /// AVI, XviD or DivX in the release text.
@@ -324,6 +334,8 @@ impl Default for CandidateSignals {
             prefer_tie: false,
             identity: IdentityTier::Plausible,
             lang_fit: 2,
+            lang_unfit: false,
+            suspected_upscale: false,
             curation: CurationTier::None,
             pin_lineage_match: false,
             legacy_container: false,
@@ -603,7 +615,9 @@ fn kernel_signals(
         | (u8::from(signals.legacy_container) * S_LEGACY)
         | (u8::from(signals.outcome.heavy_drops) * S_HEAVY_DROPS)
         | (u8::from(signals.size_trusted) * S_SIZE_TRUSTED)
-        | (u8::from(duration_trusted) * S_DURATION_TRUSTED);
+        | (u8::from(duration_trusted) * S_DURATION_TRUSTED)
+        | (u8::from(signals.lang_unfit) * S_LANG_UNFIT)
+        | (u8::from(signals.suspected_upscale) * S_SUSPECTED_UPSCALE);
     KernelSignals {
         flags,
         identity: match signals.identity {
@@ -832,24 +846,56 @@ pub fn rank_candidates_v2(
         kroom.duration_secs = MOVIE_DEFAULT_DURATION_SECS;
     }
     let fallback = CandidateSignals::default();
+    let mut parsed_all: Vec<KernelRelease> = candidates
+        .iter()
+        .map(|c| KernelRelease::parse(&c.raw_title, c.filename.as_deref()))
+        .collect();
+    let flag_sourceless_4k = if room.domain == Domain::Movie {
+        let has_real_4k = parsed_all.iter().enumerate().any(|(i, p)| {
+            let sig = signals.get(i).unwrap_or(&fallback);
+            !sig.is_local
+                && sig.source_label.is_none()
+                && p.height >= 2160
+                && (p.tags & TAG_UPSCALE) == 0
+                && matches!(p.source, BLURAY | crate::WEBRIP | crate::WEBDL | crate::REMUX)
+        });
+        let real_1080p_count = parsed_all
+            .iter()
+            .filter(|p| {
+                p.height == 1080
+                    && matches!(p.source, BLURAY | crate::WEBDL | crate::REMUX)
+            })
+            .count();
+        !has_real_4k && real_1080p_count >= 2
+    } else {
+        false
+    };
     let mut order: Vec<(bool, u64, bool, u64, usize)> = Vec::with_capacity(candidates.len());
-    for (idx, candidate) in candidates.iter_mut().enumerate() {
+    for (idx, (candidate, parsed)) in candidates.iter_mut().zip(parsed_all.iter_mut()).enumerate() {
         let signal = signals.get(idx).unwrap_or(&fallback);
-        let mut parsed = KernelRelease::parse(&candidate.raw_title, candidate.filename.as_deref());
+        let mut ksignals = kernel_signals(signal, candidate.cached, duration_trusted);
+        if flag_sourceless_4k
+            && !signal.is_local
+            && signal.source_label.is_none()
+            && parsed.height >= 2160
+            && parsed.source == 0
+        {
+            ksignals.flags |= S_SUSPECTED_UPSCALE;
+        }
         let result = score_kernel_v2(
-            &parsed,
+            parsed,
             signal.truth.as_ref(),
             &kcaps,
             &kroom,
-            kernel_signals(signal, candidate.cached, duration_trusted),
+            ksignals,
             candidate.size_bytes,
             candidate.seeders,
         );
         let why = Why(result.why);
         if why.verified() {
-            why.overlay(&mut parsed);
+            why.overlay(parsed);
         }
-        candidate.parsed = parsed.into();
+        candidate.parsed = (*parsed).into();
         candidate.score = result.compat_score();
         candidate.optical_badge = why.optical_badge();
         candidate.veto = result.veto;

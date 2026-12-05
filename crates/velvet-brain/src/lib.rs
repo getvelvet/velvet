@@ -1795,6 +1795,7 @@ impl BrainState {
             .and_then(subtitles::normalize_lang_code);
         let mut original_language: Option<String> = None;
         let mut movie_runtime_mins = None;
+        let mut movie_genres: Vec<String> = Vec::new();
 
         // Reject conflicting episode vs unit coordinates before scraping or ranking.
         if let (Some(ep), Some(u)) = (request.episode, request.unit)
@@ -1851,6 +1852,9 @@ impl BrainState {
                 .await
             {
                 movie_runtime_mins = item.runtime_mins.filter(|&mins| mins > 0);
+                if movie_genres.is_empty() && !item.genres.is_empty() {
+                    movie_genres = item.genres.clone();
+                }
                 if non_blank(item.ids.imdb.as_deref()) {
                     request.ids.imdb = item.ids.imdb.clone();
                 }
@@ -1935,7 +1939,7 @@ impl BrainState {
         };
         // Anime ids and the work-relative episode come from native `work_id` /
         // `al:<id>` first, falling back to the request's TMDb coordinates.
-        let anime = if scrape_enabled {
+        let mut anime = if scrape_enabled {
             scrape_target::anime_coordinates_native(
                 &self.db,
                 native_work_id,
@@ -1950,6 +1954,39 @@ impl BrainState {
         } else {
             scrape_target::AnimeCoordinates::default()
         };
+        // Crosswalk Japanese animated movies to AniList on first resolve so SeaDex
+        // curation and Nyaa run alongside Torrentio/Torz while keeping `Domain::Movie`.
+        if scrape_enabled
+            && request.kind == MediaKind::Movie
+            && anime.anime.anilist.is_none()
+            && original_language.as_deref().is_none_or(|l| l == "ja")
+            && let Some(tmdb_id) = request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id))
+            && matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(1500),
+                    anime_crosswalk::link_tmdb_movie(
+                        self,
+                        tmdb_id,
+                        &request.title,
+                        request.year,
+                        original_language.as_deref(),
+                        &movie_genres,
+                        false,
+                    ),
+                )
+                .await,
+                Ok(Some(_))
+            )
+        {
+            anime = scrape_target::anime_coordinates(
+                &self.db,
+                MediaKind::Movie,
+                Some(tmdb_id),
+                None,
+                None,
+            )
+            .await;
+        }
         // If the client didn't pass an explicit audio_mode, inherit any per-work/franchise
         // preference stored in Turso (`POST /api/v1/works/{work_id}/prefs`).
         if request.audio_mode.is_none()
@@ -2163,6 +2200,7 @@ impl BrainState {
                 (scrape_season, scrape_episode),
                 &scrape_hints,
                 active_pin.as_ref(),
+                &anime.titles,
             )
             .await
         };
@@ -2204,6 +2242,7 @@ impl BrainState {
             scrape_ep,
             &empty,
             None,
+            &[],
         )
         .await
     }
@@ -2219,6 +2258,7 @@ impl BrainState {
         (scrape_season, scrape_episode): (Option<u16>, Option<u16>),
         scrape_hints: &HashMap<String, velvet_plugins::ScrapeHints>,
         active_pin: Option<&(String, Option<String>)>,
+        anime_titles: &[String],
     ) -> Vec<StreamCandidate> {
         use velvet_ranker::{
             AudioMode, CandidateSignals, CurationTier, DeviceCaps, Domain, IdentityTier,
@@ -2231,9 +2271,32 @@ impl BrainState {
         let mut exact_movie = false;
         if kind == MediaKind::Movie && wrestling_target.is_none() {
             let wanted = significant_title_tokens(&request.title);
+            let alt_wanted: Vec<Vec<String>> = anime_titles
+                .iter()
+                .map(|t| significant_title_tokens(t))
+                .filter(|toks| !toks.is_empty())
+                .collect();
+            let has_curated_hint = |c: &StreamCandidate| {
+                c.info_hash
+                    .as_deref()
+                    .and_then(velvet_plugins::canonical_info_hash)
+                    .and_then(|h| scrape_hints.get(&h))
+                    .is_some_and(|h| h.curation.is_some())
+            };
             let mask: Vec<bool> = candidates
                 .iter()
-                .map(|c| movie_candidate_matches_tokens(&wanted, request.year, &c.raw_title, c.filename.as_deref()))
+                .map(|c| {
+                    movie_candidate_matches_tokens(&wanted, request.year, &c.raw_title, c.filename.as_deref())
+                        || alt_wanted.iter().any(|alt| {
+                            movie_candidate_matches_tokens(
+                                alt,
+                                request.year,
+                                &c.raw_title,
+                                c.filename.as_deref(),
+                            )
+                        })
+                        || has_curated_hint(c)
+                })
                 .collect();
             if mask.iter().any(|&keep| keep) {
                 let mut keep = mask.into_iter();
@@ -2244,6 +2307,7 @@ impl BrainState {
                 });
                 exact_movie = !wanted.is_empty();
             }
+            merge_single_file_movie_duplicates(&mut candidates);
         }
 
         let normalize = |raw: Option<&str>| raw.and_then(subtitles::normalize_lang_code);
@@ -2305,6 +2369,10 @@ impl BrainState {
                 // episode match beats a stale index), so it is read first.
                 if local::is_candidate(c) || adapters::is_candidate(c) {
                     vec![(hash, 0)]
+                } else if kind == MediaKind::Movie && c.file_idx == Some(0) {
+                    // Single-file movies may have facts probed under either index 0 (Torrentio)
+                    // or unindexed -1 (Torz); prefer index 0 and fall back to -1.
+                    vec![(hash.clone(), 0), (hash, -1)]
                 } else if kind != MediaKind::Movie && c.file_idx.is_some() && episode != -1 {
                     vec![(hash.clone(), episode), (hash, primary)]
                 } else {
@@ -2344,17 +2412,17 @@ impl BrainState {
         };
 
         let mut local_subs = HashMap::new();
-        if kind == MediaKind::Anime {
-            for candidate in candidates.iter().filter(|c| local::is_candidate(c)) {
-                if let Some(id) = local::file_id(&candidate.id)
-                    && let Ok(sidecars) = self.db.local_sidecars(id).await
-                {
-                    let styled = sidecars.iter().filter(|s| !s.forced && s.lang.as_deref() == Some(&subtitle_lang))
-                        .map(|s| matches!(s.format.as_str(), "ass" | "ssa"))
-                        .max();
-                    if let Some(styled) = styled {
-                        local_subs.insert(candidate.id.as_str(), styled);
-                    }
+        for candidate in candidates.iter().filter(|c| local::is_candidate(c)) {
+            if let Some(id) = local::file_id(&candidate.id)
+                && let Ok(sidecars) = self.db.local_sidecars(id).await
+            {
+                let styled = sidecars
+                    .iter()
+                    .filter(|s| !s.forced && s.lang.as_deref() == Some(&subtitle_lang))
+                    .map(|s| matches!(s.format.as_str(), "ass" | "ssa"))
+                    .max();
+                if let Some(styled) = styled {
+                    local_subs.insert(candidate.id.as_str(), styled);
                 }
             }
         }
@@ -2408,16 +2476,28 @@ impl BrainState {
                     native_lang.as_deref(),
                     &title_tokens,
                 );
+                let canon_hash = c
+                    .info_hash
+                    .as_deref()
+                    .and_then(|h| local::local_uid(h).map(str::to_owned).or_else(|| velvet_plugins::canonical_info_hash(h)));
+                let hint = canon_hash.as_deref().and_then(|h| scrape_hints.get(h));
                 let fact = key.iter().find_map(|k| facts.get(k).map(|row| (k.1, row)));
-                let truth = fact.map(|(k, row)| {
-                    let specific = k != -1 || kind == MediaKind::Movie;
-                    let mut truth = preflight::truth_from_facts(row, &langs, kind, specific);
-                    if let Some(&styled) = local_subs.get(c.id.as_str()) {
-                        truth.has_target_sub = true;
-                        truth.has_styled_sub |= styled;
+                let (truth, verified_lang, fact_is_specific) = match fact {
+                    Some((k, row)) => {
+                        let size_specific = k != -1 || kind == MediaKind::Movie;
+                        let lang_specific =
+                            k != -1 || is_owned || hint.is_some_and(|h| h.size_is_file_for(c.file_idx));
+                        let (mut truth, mut vlang) =
+                            preflight::truth_and_language_from_facts(row, &langs, kind, size_specific);
+                        if let Some(&styled) = local_subs.get(c.id.as_str()) {
+                            truth.has_target_sub = true;
+                            truth.has_styled_sub |= styled;
+                            vlang.has_target_sub = true;
+                        }
+                        (Some(truth), Some(vlang), lang_specific)
                     }
-                    truth
-                });
+                    None => (None, None, false),
+                };
                 // The Print's bitrate: the container's own size over its own duration.
                 let measured_kbps = fact.and_then(|(_, row)| {
                     let bytes = u64::try_from(row.size_bytes?).ok()?;
@@ -2431,15 +2511,61 @@ impl BrainState {
                         heavy_drops: row.avg_drops_pmin.is_some_and(|d| d > 30.0),
                     }
                 });
-                let verified_tracks = truth.as_ref().is_some_and(|t| match kind {
-                    MediaKind::Anime => t.has_target_sub || t.has_target_audio,
-                    _ => t.has_target_audio,
-                });
-                let canon_hash = c
-                    .info_hash
-                    .as_deref()
-                    .and_then(|h| local::local_uid(h).map(str::to_owned).or_else(|| velvet_plugins::canonical_info_hash(h)));
-                let hint = canon_hash.as_deref().and_then(|h| scrape_hints.get(h));
+                let viewer_understands_original = native_lang.is_none()
+                    || native_lang.as_deref() == Some(subtitle_lang.as_str());
+                let (lang_fit, lang_unfit) = match verified_lang {
+                    Some(vl) => match kind {
+                        MediaKind::Anime => {
+                            let ok = truth.as_ref().is_some_and(|t| t.has_target_sub || t.has_target_audio);
+                            let verified_foreign_only = vl.complete
+                                && !vl.has_understood_audio
+                                && !vl.has_original_audio
+                                && !vl.has_target_sub;
+                            if ok {
+                                (3, false)
+                            } else if verified_foreign_only {
+                                (0, !is_owned && fact_is_specific)
+                            } else if foreign {
+                                (0, false)
+                            } else {
+                                (2, false)
+                            }
+                        }
+                        MediaKind::Movie | MediaKind::Series => {
+                            let verified_ideal = if audio_lang.is_some() {
+                                vl.has_preferred_audio
+                            } else if viewer_understands_original {
+                                vl.has_understood_audio || vl.has_original_audio
+                            } else {
+                                vl.has_original_audio && vl.has_target_sub
+                            };
+                            let verified_foreign_only = vl.complete
+                                && !vl.has_understood_audio
+                                && !vl.has_original_audio
+                                && !vl.has_target_sub;
+                            let verified_original_missing_sub = vl.complete
+                                && !viewer_understands_original
+                                && audio_lang.is_none()
+                                && vl.has_original_audio
+                                && !vl.has_understood_audio
+                                && !vl.has_target_sub;
+                            if verified_ideal {
+                                (3, false)
+                            } else if verified_foreign_only {
+                                (0, !is_owned && fact_is_specific)
+                            } else if verified_original_missing_sub {
+                                (1, false)
+                            } else if vl.has_understood_audio || vl.has_target_sub {
+                                (2, false)
+                            } else if foreign {
+                                (0, false)
+                            } else {
+                                (2, false)
+                            }
+                        }
+                    },
+                    None => (if foreign { 0 } else { 2 }, false),
+                };
                 let curation = match hint.and_then(|h| h.curation.as_deref()) {
                     Some("best") => CurationTier::Best,
                     Some("alt") => CurationTier::Alt,
@@ -2463,7 +2589,9 @@ impl BrainState {
                     prefer_tie,
                     identity,
                     // Verified tracks outrank the release-name language guess.
-                    lang_fit: if verified_tracks { 3 } else if foreign { 0 } else { 2 },
+                    lang_fit,
+                    lang_unfit,
+                    suspected_upscale: false,
                     curation,
                     pin_lineage_match,
                     legacy_container: is_legacy_release(&c.raw_title, c.filename.as_deref()),
@@ -3862,6 +3990,115 @@ pub fn movie_candidate_matches(
     movie_candidate_matches_tokens(&significant_title_tokens(title), year, raw_title, filename)
 }
 
+fn normalized_movie_basename(filename: Option<&str>) -> Option<String> {
+    let raw = filename?.trim();
+    let base = raw.rsplit(['/', '\\']).next()?.trim();
+    (!base.is_empty()).then(|| base.to_ascii_lowercase())
+}
+
+/// Collapses duplicate movie candidates for the same canonical info-hash where
+/// one scraper emitted an explicit `file_idx` (e.g. Torrentio `Some(0)`) and
+/// another omitted it (e.g. Torz `None`). Only merges when there is a single
+/// indexed entry for that hash and both candidates carry the exact same
+/// normalized video filename — never touching multi-file collections, owned
+/// sources, or mismatched filenames.
+fn merge_single_file_movie_duplicates(candidates: &mut Vec<StreamCandidate>) {
+    enum IndexedSlot {
+        One(usize),
+        Many,
+    }
+    let mut indexed_by_hash: HashMap<String, IndexedSlot> = HashMap::new();
+    for (idx, c) in candidates.iter().enumerate() {
+        if local::is_candidate(c) || adapters::is_candidate(c) {
+            continue;
+        }
+        let Some(hash) = c.info_hash.as_deref().and_then(velvet_plugins::canonical_info_hash) else {
+            continue;
+        };
+        if c.file_idx.is_some() {
+            indexed_by_hash
+                .entry(hash)
+                .and_modify(|slot| *slot = IndexedSlot::Many)
+                .or_insert(IndexedSlot::One(idx));
+        }
+    }
+    if indexed_by_hash.is_empty() {
+        return;
+    }
+
+    let mut drop_mask = vec![false; candidates.len()];
+    for i in 0..candidates.len() {
+        if drop_mask[i]
+            || candidates[i].file_idx.is_some()
+            || local::is_candidate(&candidates[i])
+            || adapters::is_candidate(&candidates[i])
+        {
+            continue;
+        }
+        let Some(hash) = candidates[i]
+            .info_hash
+            .as_deref()
+            .and_then(velvet_plugins::canonical_info_hash)
+        else {
+            continue;
+        };
+        let Some(&IndexedSlot::One(indexed_pos)) = indexed_by_hash.get(&hash) else {
+            continue;
+        };
+        if drop_mask[indexed_pos] {
+            continue;
+        }
+        let is_seadex_stub = candidates[i].provider == "seadex" && candidates[i].filename.is_none();
+        if !is_seadex_stub {
+            let Some(none_name) = normalized_movie_basename(candidates[i].filename.as_deref()) else {
+                continue;
+            };
+            let Some(idx_name) = normalized_movie_basename(candidates[indexed_pos].filename.as_deref()) else {
+                continue;
+            };
+            if none_name != idx_name {
+                continue;
+            }
+        }
+        // TorBox rejects `Best(Some(_))` if a torrent includes a second video (e.g. a sample);
+        // keep the unindexed entry when TorBox serves the cache (except for metadata-only SeaDex
+        // stubs), otherwise keep the indexed one so per-file facts/outcomes stay specific.
+        let keep_unindexed = !is_seadex_stub
+            && (candidates[indexed_pos].debrid_provider.as_deref() == Some("torbox")
+                || candidates[i].debrid_provider.as_deref() == Some("torbox"));
+        let (survivor_pos, dup_pos) = if keep_unindexed {
+            (i, indexed_pos)
+        } else {
+            (indexed_pos, i)
+        };
+        let dup_seeders = candidates[dup_pos].seeders;
+        let dup_cached = candidates[dup_pos].cached;
+        let dup_debrid = candidates[dup_pos].debrid_provider.clone();
+        let dup_size = candidates[dup_pos].size_bytes;
+        let dup_group = candidates[dup_pos].release_group.clone();
+        let survivor = &mut candidates[survivor_pos];
+        survivor.seeders = survivor.seeders.max(dup_seeders);
+        if !survivor.cached && dup_cached {
+            survivor.cached = true;
+            if survivor.debrid_provider.is_none() {
+                survivor.debrid_provider = dup_debrid;
+            }
+        }
+        if survivor.size_bytes == 0 && dup_size > 0 {
+            survivor.size_bytes = dup_size;
+        }
+        if survivor.release_group.is_none() {
+            survivor.release_group = dup_group;
+        }
+        drop_mask[dup_pos] = true;
+    }
+
+    if drop_mask.iter().any(|&d| d) {
+        let mut keep = drop_mask.into_iter().map(|d| !d);
+        candidates.retain(|_| keep.next().unwrap_or(true));
+    }
+}
+
 fn movie_candidate_matches_tokens(
     wanted: &[String],
     year: Option<u16>,
@@ -4707,6 +4944,323 @@ mod tests {
             .await;
         assert!(ranked.iter().all(|c| c.veto & velvet_ranker::VETO_OVER_LINK == 0), "{:?}", ranked.iter().map(|c| c.veto).collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn verified_foreign_only_movie_is_vetoed_and_dub_or_missing_sub_degrades_gracefully() {
+        let (brain, dir) = v2_brain().await;
+        let device = DeviceProfile::fire_tv_aftdct31("fire");
+        let make_facts = |hash_ch: char, file_idx: i64, audio_json: &str, sub_json: &str| {
+            velvet_db::ReleaseFactsRow {
+                info_hash: hash_ch.to_string().repeat(40),
+                file_idx,
+                container: "mkv".into(),
+                vcodec: Some("hevc".into()),
+                width: Some(3840),
+                height: Some(2072),
+                bit_depth: Some(10),
+                fps_num: Some(24000),
+                fps_den: Some(1001),
+                hdr: Some("hdr10".into()),
+                dv_profile: None,
+                dv_bl_compat: None,
+                dv_has_el: false,
+                has_cues: 1,
+                has_font_attachments: false,
+                attachment_bytes: 0,
+                has_ordered_chapters: false,
+                os_file_hash: None,
+                size_bytes: Some(10_000_000_000),
+                duration_ms: Some(7_148_000),
+                audio_tracks_json: audio_json.into(),
+                sub_tracks_json: sub_json.into(),
+                evidence: preflight::EVIDENCE_HDR | preflight::EVIDENCE_TRACKS_COMPLETE,
+                probed_at: chrono::Utc::now(),
+            }
+        };
+
+        // Exact Howl's Moving Castle Stream 1 (`ab5b7a9c` shape): Italian-only audio, 0 subs, even with plays_ok=1.
+        brain
+            .db
+            .upsert_release_facts(&make_facts(
+                'a',
+                0,
+                r#"[{"track_idx":2,"codec":"ac3","channels":6,"lang":"ita","is_default":true,"is_commentary":false}]"#,
+                "[]",
+            ))
+            .await
+            .unwrap();
+        let _ = brain
+            .db
+            .record_release_outcome(&velvet_db::OutcomeReport {
+                device_model: device.model.clone(),
+                info_hash: "a".repeat(40),
+                file_idx: 0,
+                kind: velvet_db::PlaybackOutcomeKind::Ok,
+                ttff_ms: Some(12000),
+                drops_per_min: None,
+                error_code: None,
+                at: chrono::Utc::now(),
+            })
+            .await;
+
+        // Exact Stream 2 (`NAHOM` shape): ja/en/it audio + en ASS sub.
+        brain
+            .db
+            .upsert_release_facts(&make_facts(
+                'b',
+                0,
+                r#"[{"track_idx":2,"codec":"eac3","channels":6,"lang":"ja","is_default":false,"is_commentary":false},{"track_idx":3,"codec":"dts","channels":6,"lang":"en","is_default":false,"is_commentary":false},{"track_idx":4,"codec":"ac3","channels":6,"lang":"it","is_default":true,"is_commentary":false}]"#,
+                r#"[{"track_idx":5,"codec":"srt","lang":"it","title":"Forced","is_default":true,"is_forced":true,"is_sdh":false},{"track_idx":7,"codec":"ass","lang":"en","is_default":false,"is_forced":false,"is_sdh":false}]"#,
+            ))
+            .await
+            .unwrap();
+
+        // Pure Japanese remux with zero embedded subtitles: NOT vetoed, ranks below verified-subbed & unverified.
+        brain
+            .db
+            .upsert_release_facts(&make_facts(
+                'c',
+                0,
+                r#"[{"track_idx":2,"codec":"ac3","channels":6,"lang":"ja","is_default":true,"is_commentary":false}]"#,
+                "[]",
+            ))
+            .await
+            .unwrap();
+
+        // English-dub-only release: understood audio -> NOT vetoed.
+        brain
+            .db
+            .upsert_release_facts(&make_facts(
+                'd',
+                0,
+                r#"[{"track_idx":2,"codec":"ac3","channels":6,"lang":"en","is_default":true,"is_commentary":false}]"#,
+                "[]",
+            ))
+            .await
+            .unwrap();
+
+        // Undetermined-language audio track: never falsely vetoed.
+        brain
+            .db
+            .upsert_release_facts(&make_facts(
+                'e',
+                0,
+                r#"[{"track_idx":2,"codec":"ac3","channels":6,"lang":null,"is_default":true,"is_commentary":false}]"#,
+                "[]",
+            ))
+            .await
+            .unwrap();
+
+        let request = StreamResolveRequest {
+            preferred_subtitle_lang: Some("en".into()),
+            original_language: Some("ja".into()),
+            ..v2_request(MediaKind::Movie, "Howl's Moving Castle", None, None)
+        };
+        let ranked = brain
+            .rank_with_goose_v2(
+                vec![
+                    v2_candidate("ita_only", "Howl's Moving Castle 2004 4K Hdr 2160p Ac3 5.1 h265", 'a', 9_500_000_000),
+                    v2_candidate("nahom", "Howl's.Moving.Castle.2004.4K.HDR.2160p WEEBDL Ita Eng Jap x265-NAHOM", 'b', 11_000_000_000),
+                    v2_candidate("ja_nosub", "Howl's Moving Castle 2004 2160p HDR10 AC3 5.1", 'c', 11_000_000_000),
+                    v2_candidate("en_dub", "Howl's Moving Castle 2004 1080p BluRay AC3 5.1", 'd', 9_000_000_000),
+                    v2_candidate("und_audio", "Howl's Moving Castle 2004 1080p BluRay AC3 5.1", 'e', 9_000_000_000),
+                    v2_candidate("thora_bd", "Howl's_Moving_Castle_(2004)_[1080p,BluRay,flac,dts,x264]_-_THORA v2", 'f', 9_500_000_000),
+                ],
+                &request,
+                &device,
+                Some("ja"),
+                (7148, true),
+                (None, None),
+            )
+            .await;
+
+        let by_id = |id: &str| ranked.iter().find(|c| c.id == id).unwrap();
+        assert_eq!(
+            by_id("ita_only").veto,
+            velvet_ranker::VETO_NO_TARGET_SUB_OR_AUDIO,
+            "verified Italian-only file must be vetoed even with plays_ok=1"
+        );
+        assert_eq!(by_id("ita_only").score, i32::MIN);
+        assert_eq!(by_id("nahom").veto, 0);
+        assert_eq!(by_id("ja_nosub").veto, 0, "original-audio remux without subs stays playable for online subs");
+        assert_eq!(by_id("en_dub").veto, 0, "English dub is understood and never vetoed");
+        assert_eq!(by_id("und_audio").veto, 0, "undetermined audio track never triggers veto");
+        assert_eq!(ranked[0].id, "nahom", "verified ja+en_sub beats unverified and ja-without-subs");
+        assert!(by_id("thora_bd").score > by_id("ja_nosub").score, "unverified candidate beats verified missing-sub");
+        assert!(by_id("ja_nosub").score > by_id("ita_only").score);
+
+        // Native-English movie (Dune) with verified English audio and 0 subs stays top-tier and unvetoed.
+        let dune_req = StreamResolveRequest {
+            preferred_subtitle_lang: Some("en".into()),
+            original_language: Some("en".into()),
+            ..v2_request(MediaKind::Movie, "Dune", None, None)
+        };
+        let dune = brain
+            .rank_with_goose_v2(
+                vec![
+                    v2_candidate("en_movie", "Dune 2021 1080p BluRay AC3 5.1", 'd', 9_000_000_000),
+                    v2_candidate("ita_movie", "Dune 2021 2160p HDR AC3 5.1", 'a', 10_000_000_000),
+                ],
+                &dune_req,
+                &device,
+                Some("en"),
+                (9000, true),
+                (None, None),
+            )
+            .await;
+        assert_eq!(dune[0].id, "en_movie");
+        assert_eq!(dune[0].veto, 0);
+        assert_eq!(dune[1].id, "ita_movie");
+        assert_eq!(dune[1].veto, velvet_ranker::VETO_NO_TARGET_SUB_OR_AUDIO);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn single_file_movie_dedup_merges_exact_filename_twins_and_preserves_packs() {
+        let hash = "c".repeat(40);
+        let name = "Howl's.Moving.Castle.2004.4K.HDR.2160p WEEBDL Ita Eng Jap x265-NAHOM.mkv";
+
+        // Twin 1: torrentio Some(0) + torz None with identical basename -> merges into Some(0).
+        let mut torz = v2_candidate("torz", name, 'c', 0);
+        torz.provider = "torz".into();
+        torz.file_idx = None;
+        torz.filename = Some(name.into());
+        torz.seeders = 96;
+        torz.cached = true;
+        torz.debrid_provider = Some("premiumize".into());
+
+        let mut torrentio = v2_candidate("torrentio", name, 'c', 11_027_328_532);
+        torrentio.provider = "torrentio".into();
+        torrentio.file_idx = Some(0);
+        torrentio.filename = Some(name.into());
+        torrentio.seeders = 40;
+        torrentio.cached = false;
+
+        let mut single = vec![torz.clone(), torrentio.clone()];
+        merge_single_file_movie_duplicates(&mut single);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].id, "torrentio");
+        assert_eq!(single[0].file_idx, Some(0));
+        assert_eq!(single[0].seeders, 96);
+        assert!(single[0].cached);
+        assert_eq!(single[0].debrid_provider.as_deref(), Some("premiumize"));
+
+        // SeaDex stub (provider == "seadex", file_idx == None, filename == None) collapses into
+        // the real torrent candidate sharing the same canonical info_hash.
+        let mut seadex_stub = v2_candidate("seadex", "[ARC] Dual Audio", 'c', 0);
+        seadex_stub.provider = "seadex".into();
+        seadex_stub.file_idx = None;
+        seadex_stub.filename = None;
+        seadex_stub.release_group = Some("ARC".into());
+        let mut with_stub = vec![torrentio.clone(), seadex_stub];
+        merge_single_file_movie_duplicates(&mut with_stub);
+        assert_eq!(with_stub.len(), 1);
+        assert_eq!(with_stub[0].id, "torrentio");
+        assert_eq!(with_stub[0].release_group.as_deref(), Some("ARC"));
+
+        // TorBox twin keeps file_idx=None so multi-video sample torrents don't hit TorBox NoMatchingFile.
+        let mut tb_torz = torz.clone();
+        tb_torz.debrid_provider = Some("torbox".into());
+        let mut tb_torrentio = torrentio.clone();
+        tb_torrentio.debrid_provider = Some("torbox".into());
+        let mut tb = vec![tb_torrentio, tb_torz];
+        merge_single_file_movie_duplicates(&mut tb);
+        assert_eq!(tb.len(), 1);
+        assert_eq!(tb[0].file_idx, None);
+        assert_eq!(tb[0].size_bytes, 11_027_328_532);
+
+        // Multi-file pack (2 different indexed entries or mismatched filename) is never collapsed.
+        let mut pack_0 = v2_candidate("p0", "Miyazaki Collection", 'd', 10_000_000_000);
+        pack_0.info_hash = Some(hash.clone());
+        pack_0.file_idx = Some(0);
+        pack_0.filename = Some("Princess.Mononoke.mkv".into());
+        let mut pack_2 = v2_candidate("p2", "Miyazaki Collection", 'd', 10_000_000_000);
+        pack_2.info_hash = Some(hash);
+        pack_2.file_idx = Some(2);
+        pack_2.filename = Some("Howls.Moving.Castle.mkv".into());
+        let mut pack_none = torz;
+        pack_none.filename = Some("Howls.Moving.Castle.mkv".into());
+        let mut pack = vec![pack_0, pack_2, pack_none];
+        merge_single_file_movie_duplicates(&mut pack);
+        assert_eq!(pack.len(), 3, "multi-file movie packs must never be collapsed");
+    }
+
+    #[tokio::test]
+    async fn seadex_curated_movie_and_romaji_nyaa_survive_title_filter_and_beat_upscale() {
+        let dir = std::env::temp_dir().join(format!("velvet-movie-seadex-{}", uuid::Uuid::new_v4()));
+        let brain = Arc::new(
+            BrainState::new(
+                BrainConfig {
+                    data_dir: dir.clone(),
+                    plugins_dir: dir.join("plugins"),
+                    ..Default::default()
+                },
+                velvet_plugins::SecretConfig::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let device = DeviceProfile::fire_tv_aftdct31("fire");
+        let request = StreamResolveRequest {
+            preferred_subtitle_lang: Some("en".into()),
+            original_language: Some("ja".into()),
+            year: Some(2004),
+            ..v2_request(MediaKind::Movie, "Howl's Moving Castle", None, None)
+        };
+        let mut hints = HashMap::new();
+        hints.insert(
+            "a".repeat(40),
+            velvet_plugins::ScrapeHints {
+                curation: Some("best".into()),
+                release_group: Some("FraMeSToR".into()),
+                ..Default::default()
+            },
+        );
+        let ranked = brain
+            .rank_with_goose_v2_signals(
+                vec![
+                    v2_candidate("nahom", "Howl's.Moving.Castle.2004.4K.HDR.2160p WEEBDL Ita Eng Jap x265-NAHOM", 'b', 11_000_000_000),
+                    v2_candidate("seadex_best", "[FraMeSToR] Remux Dual Audio Best", 'a', 24_000_000_000),
+                    v2_candidate("romaji_bd", "[EbP] Hauru no Ugoku Shiro (2004) 1080p BluRay x264", 'c', 12_000_000_000),
+                    v2_candidate("unrelated", "Castle in the Sky 1986 1080p BluRay x264", 'd', 10_000_000_000),
+                ],
+                &request,
+                &device,
+                Some("ja"),
+                (7148, true),
+                (None, None),
+                &hints,
+                None,
+                &["Hauru no Ugoku Shiro".to_string()],
+            )
+            .await;
+
+        assert!(ranked.iter().all(|c| c.id != "unrelated"), "unrelated film must be filtered out");
+        assert!(ranked.iter().any(|c| c.id == "romaji_bd"), "Romaji alternate title must survive movie filter");
+        assert_eq!(ranked[0].id, "seadex_best", "SeaDex Best movie curation must survive filter and beat NAHOM WEEBDL");
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sustained_ok_play_gate_blocks_quick_bails_and_preserves_legacy_clients() {
+        // Legacy clients omitting watched_secs stay accepted.
+        assert!(http::is_sustained_ok_play(None, None));
+        assert!(http::is_sustained_ok_play(None, Some(7200.0)));
+        // Feature film (119m): 53s bail rejected; 90s+ accepted.
+        assert!(!http::is_sustained_ok_play(Some(53.0), Some(7148.0)));
+        assert!(http::is_sustained_ok_play(Some(90.0), Some(7148.0)));
+        // Unknown duration: 90s floor.
+        assert!(!http::is_sustained_ok_play(Some(89.9), None));
+        assert!(http::is_sustained_ok_play(Some(90.0), None));
+        // Short 4-minute clip: 25% = 60s.
+        assert!(!http::is_sustained_ok_play(Some(50.0), Some(240.0)));
+        assert!(http::is_sustained_ok_play(Some(60.0), Some(240.0)));
+        // Tiny 20-second clip: 50% = 10s.
+        assert!(!http::is_sustained_ok_play(Some(5.0), Some(20.0)));
+        assert!(http::is_sustained_ok_play(Some(10.0), Some(20.0)));
     }
 
     #[test]

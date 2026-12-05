@@ -791,9 +791,36 @@ async fn closed_loop_play_probes_bytes_and_outcomes_feed_the_next_rank_with(pack
     assert!(facts.audio_tracks_json.contains("ac3") && facts.audio_tracks_json.contains("truehd"));
     assert!(facts.os_file_hash.as_deref().is_some_and(|h| h.len() == 16));
 
-    // One outcome per attempt.
+    // Quick bail (53s into a 2h movie) must NOT boost plays_ok or consume playback_id.
+    let short_bail = client
+        .post(format!("{base}/api/v1/playback/outcome"))
+        .json(&json!({
+            "playback_id": playback_id,
+            "result": "ok",
+            "ttff_ms": 840,
+            "watched_secs": 53.0,
+            "duration_secs": 7148.0
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<serde_json::Value>()
+        .await
+        .unwrap();
+    assert_eq!(short_bail["recorded"], false);
+    assert_eq!(short_bail["reason"], "short_play");
+
+    // One outcome per attempt (same playback_id still works after a short_play reject).
     let outcome = |id: &str| {
-        let body = json!({ "playback_id": id, "result": "ok", "ttff_ms": 840 });
+        let body = json!({
+            "playback_id": id,
+            "result": "ok",
+            "ttff_ms": 840,
+            "watched_secs": 95.0,
+            "duration_secs": 7148.0
+        });
         let client = client.clone();
         let base = base.clone();
         async move {

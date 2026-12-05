@@ -1109,6 +1109,22 @@ fn undetermined_tracks_never_prove_a_target_track_is_missing() {
         &[sub(3, "ass", "pt-BR", false)],
     );
     assert!(truth_from_facts(&tagged, &langs, MediaKind::Anime, true).tracks_complete);
+
+    // Malformed stored JSON never claims a complete inventory.
+    let mut corrupt = tagged.clone();
+    corrupt.audio_tracks_json = "[{bad json".into();
+    let (corrupt_truth, corrupt_lang) =
+        truth_and_language_from_facts(&corrupt, &langs, MediaKind::Movie, true);
+    assert!(!corrupt_truth.tracks_complete);
+    assert!(!corrupt_lang.complete);
+
+    // Italian-only audio with zero subs on a Japanese movie for an English viewer.
+    let ita_only = row_with(&[audio(2, "ac3", 6, Some("ita"), false)], &[]);
+    let (_, ita_lang) = truth_and_language_from_facts(&ita_only, &langs, MediaKind::Movie, true);
+    assert!(ita_lang.complete);
+    assert!(!ita_lang.has_understood_audio);
+    assert!(!ita_lang.has_original_audio);
+    assert!(!ita_lang.has_target_sub);
 }
 
 #[tokio::test]
