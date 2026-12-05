@@ -690,6 +690,7 @@ async fn offline(
             builtin_scrapers: config.builtin_scrapers,
             addons,
             ffmpeg,
+            update: None,
         },
         secrets_ok,
     ))

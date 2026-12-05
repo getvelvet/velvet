@@ -66,7 +66,7 @@ impl Kind {
             .context("HOME must be an absolute path")
     }
 
-    fn path(self) -> Result<PathBuf> {
+    pub(super) fn path(self) -> Result<PathBuf> {
         match self {
             Self::Systemd => {
                 let home = Self::home_dir()?;
@@ -85,7 +85,7 @@ impl Kind {
         }
     }
 
-    fn log_path(self) -> Result<Option<PathBuf>> {
+    pub(super) fn log_path(self) -> Result<Option<PathBuf>> {
         match self {
             Self::Systemd => Ok(None),
             Self::Launchd => Ok(Some(
@@ -710,6 +710,9 @@ pub(super) async fn uninstall(kind: Option<Kind>) -> Result<Output> {
             if exists {
                 let end = execute(&["schtasks", "/End", "/TN", SCHTASKS_NAME]).await;
                 actions.push(end);
+                // Confirm the task actually stopped before deleting it so open files
+                // (velvet.db, velvet-brainw.exe) are released cleanly.
+                wait_for_schtasks_stop().await;
                 let del = execute(&["schtasks", "/Delete", "/TN", SCHTASKS_NAME, "/F"]).await;
                 stopped_ok = del.exit_code == Some(0);
                 task_removed = stopped_ok;

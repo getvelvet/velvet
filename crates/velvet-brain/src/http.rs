@@ -200,6 +200,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         )
         .route("/api/v1/devices/register", post(register_device))
         .route("/api/v1/devices/{device_id}/audience", post(set_audience))
+        .route("/api/v1/system/update", get(system_update))
         .merge(crate::plans::routes())
         .merge(crate::household::routes())
         .merge(crate::wrestling::routes())
@@ -549,6 +550,7 @@ async fn health(State(state): State<Arc<BrainState>>) -> impl IntoResponse {
     let plugins = state.plugins.loaded_plugins();
     Json(json!({
         "status": "ok",
+        "version": env!("VELVET_VERSION"),
         "uptime_secs": state.started.elapsed().as_secs(),
         "brain_name": state.config.name,
         "brain_id": state.brain_id(),
@@ -558,6 +560,22 @@ async fn health(State(state): State<Arc<BrainState>>) -> impl IntoResponse {
         "custom_addon_count": state.plugins.active_addon_count(),
         "ranker": velvet_ranker::kernel_engine_name(),
     }))
+}
+
+async fn system_update(
+    State(state): State<Arc<BrainState>>,
+    uri: axum::http::Uri,
+) -> Result<impl IntoResponse, ApiError> {
+    if uri.query().is_some_and(|q| !q.is_empty()) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "unknown query parameter",
+        ));
+    }
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(state.update_checker.snapshot()),
+    ))
 }
 
 async fn pairing(State(state): State<Arc<BrainState>>, request: Request) -> impl IntoResponse {

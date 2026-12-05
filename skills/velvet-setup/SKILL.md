@@ -188,7 +188,20 @@ Below, `velvet …` and `<data_dir>` mean:
 
 ## Step 2 — Initialize and start the background service
 
-### Binary
+### Binary (guided single command)
+
+For interactive or agent onboarding after installing the binary, one idempotent command scaffolds
+`velvet.toml` + `secrets.toml` (`0600`), configures absolute `data_dir` and `plugins_dir`, installs
+and starts the OS background service (`systemd` / `launchd` / Task Scheduler), checks optional `ffmpeg`,
+and mints a fresh `/remote#setup?token=…` link (plus a terminal QR code in interactive mode):
+
+```bash
+velvet-brain setup --non-interactive --json
+```
+
+(Pass `--no-service` to skip service installation, or run `velvet-brain setup` interactively on a terminal.)
+
+Or run the individual steps explicitly:
 
 ```bash
 velvet-brain init --config ~/.config/velvet/velvet.toml --json
@@ -459,6 +472,11 @@ configured (names and status only), TVs connected, audio profiles, and how to op
 | `address already in use` on 7420 | Another brain or app holds the port | `ss -ltnp \| grep 7420` (Linux) / `lsof -i :7420` (macOS) / `Get-NetTCPConnection -LocalPort 7420` (Windows); stop the duplicate |
 | APK install fails "signatures do not match" | Earlier build signed with a different key | Uninstall Velvet on the TV first, then install again (watch history lives on the brain, so nothing is lost) |
 
-**Upgrades:** Docker `docker compose pull && docker compose up -d`. Binary: repeat Step 1a (or Step 1c on Windows), then
-run `velvet-brain service restart` (works on systemd, launchd, and Windows Task Scheduler).
-Config and data are untouched by upgrades. Finish with `velvet doctor --json`.
+**Upgrades:** Docker `docker compose pull && docker compose up -d`. Binary (Linux, macOS, Windows):
+run `velvet-brain update --check --json` to inspect, then `velvet-brain update --json` to download,
+verify SHA-256, atomically swap the binary + core plugins, and restart the running background service.
+Config, data, and companion plugins are untouched by upgrades. Finish with `velvet doctor --json`.
+
+**Uninstall:** `velvet-brain uninstall --dry-run --json` previews teardown; `velvet-brain uninstall --json`
+stops/removes the OS service and binary while **preserving** config, secrets, and watch history (`velvet.db`).
+Only pass `--purge-data --yes` if the user explicitly asks to wipe their local database and config.

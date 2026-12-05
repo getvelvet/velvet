@@ -37,13 +37,18 @@ Release assets (stable names, so `releases/latest/download/<asset>` always works
 | `velvet-brain-x86_64-unknown-linux-gnu.tar.gz` | Linux x86_64 (glibc ≥ 2.36) |
 | `velvet-brain-aarch64-unknown-linux-gnu.tar.gz` | Linux arm64: Raspberry Pi 4/5, ARM servers (glibc ≥ 2.36) |
 | `velvet-brain-aarch64-apple-darwin.tar.gz` | macOS on Apple silicon |
+| `velvet-brain-x86_64-apple-darwin.tar.gz` | macOS on Intel x86_64 |
+| `velvet-brain-x86_64-pc-windows-msvc.zip` | Windows 10 / 11 x64 (`velvet-brain.exe` + windowless `velvet-brainw.exe`) |
 | `velvet-plugins.tar.gz` | The three core catalog and metadata components on their own |
 | `velvet-tv.apk` | Android TV / Fire TV client, `armeabi-v7a` + `arm64-v8a` |
+| `velvet-webos.ipk` | LG webOS TV client |
+| `THIRD_PARTY_NOTICES.md` | Third-party attributions and licenses |
 | `SHA256SUMS.txt` | Checksums for every asset above |
 
-Each tarball contains `velvet-brain`, a `velvet` symlink, `plugins/*.component.wasm`,
+Each Unix tarball contains `velvet-brain`, a `velvet` symlink, `plugins/*.component.wasm`,
 `velvet.example.toml`, `README.md`, `LICENSE` (AGPL-3.0-only), `LICENSE-MIT` (`velvet-proto` + `wit/`),
-`THIRD_PARTY_NOTICES.md`, `GOOSE-LICENSE`, `VERSION`, and its own `SHA256SUMS.txt`.
+`THIRD_PARTY_NOTICES.md`, `GOOSE-LICENSE`, `VERSION`, and its own `SHA256SUMS.txt`. The Windows zip
+contains `velvet-brain.exe`, `velvet-brainw.exe`, and the same plugins and notices (with no symlink).
 
 Container image: `ghcr.io/0xbreadguy/velvet-brain:<version>` / `:latest`, `linux/amd64` + `linux/arm64`.
 Build arguments, volumes, and environment are documented at the top of the [`Dockerfile`](../Dockerfile).
@@ -52,10 +57,13 @@ Build arguments, volumes, and environment are documented at the top of the [`Doc
 
 ## CLI reference
 
-Binary: `velvet-brain` (symlinked as `velvet`). Every subcommand accepts `--config PATH` (default
-`./velvet.toml`). Commands that talk to a running brain accept `--brain URL` (default: the local brain,
+Binary: `velvet-brain` (symlinked as `velvet`). Every subcommand accepts `--config PATH` (default:
+`./velvet.toml`, falling back to an existing `$XDG_CONFIG_HOME/velvet/velvet.toml` /
+`~/.config/velvet/velvet.toml` on Linux/macOS or `%APPDATA%\Velvet\velvet.toml` on Windows).
+Commands that talk to a running brain accept `--brain URL` (default: the local brain,
 `http://127.0.0.1:7420`). `--json` prints one machine-readable JSON document on stdout; logs and
-progress go to stderr. A non-zero exit status means the command failed.
+progress go to stderr. Exit code `0` means success, `1` means runtime failure, and `2` means usage or
+confirmation error.
 
 Configuration precedence: built-in defaults < `velvet.toml` < `VELVET_*` environment variables <
 command-line flags. Secrets: `secrets.toml` < `VELVET_*_API_KEY` environment variables.
@@ -87,6 +95,8 @@ config, and you pass `--brain URL`:
 | `VELVET_ADDON_<ID>_NAME` | brain | Optional label for that addon (defaults to the id) |
 | `VELVET_ADDON_<ID>_TIMEOUT_MS` | brain | Optional per-addon timeout, 500–15000 ms (default 5000) |
 | `VELVET_ADDON_<ID>_ALLOW_PRIVATE_NETWORK` | brain | `true` lets that addon use plain http and LAN/loopback/Tailscale addresses (host-only opt-in) |
+| `VELVET_NO_UPDATE_CHECK` | brain | `1` / `true` disables the background GitHub release check (also configurable via `brain.update_check = false` or `VELVET_UPDATE_CHECK=false`) |
+| `VELVET_RELEASE_BASE` | `update` | Optional flat public HTTPS mirror base URL for release assets (`<base>/<asset>` and `<base>/SHA256SUMS.txt`; requires `--version TAG`) |
 
 Addons defined through `VELVET_ADDON_*` are read-only over HTTP and never written to `secrets.toml`.
 Prefer `secrets.toml` (via [`addon add`](#addon-list--addon-add--addon-remove) or `setup-url`) for
@@ -107,6 +117,32 @@ At startup it writes a new [`admin.token`](#credentials-local-admin-token-and-en
 If setup has never completed, it also writes a one-time setup link (30-minute lifetime) to
 `<data_dir>/first-run-setup.url` (mode `0600`) and logs only that file's path, never the link.
 The first time setup completes, the brain revokes every outstanding setup token and deletes the file.
+
+### `setup`
+
+```text
+velvet-brain setup [--no-service] [--no-open] [--non-interactive] [--config PATH] [--json]
+```
+
+Idempotent single-command onboarding for a local Brain across Linux, macOS, and Windows:
+
+1. Scaffolds `velvet.toml` and `secrets.toml` (`0600` / protected NTFS DACL). When `--config` is omitted
+   and `./velvet.toml` does not exist, creates the per-user config (`~/.config/velvet/velvet.toml` on
+   Linux/macOS, `%APPDATA%\Velvet\velvet.toml` on Windows) with absolute `data_dir` and `plugins_dir`.
+2. Installs and starts (or reuses a matching running) per-user background service (`systemd`, `launchd`,
+   or Windows Task Scheduler), unless `--no-service` is passed.
+3. Waits for local Brain readiness (`/health` and private `admin.token`).
+4. Probes optional `ffmpeg` availability for Watch Here and prints OS/distro copy-paste install hints
+   when missing (never runs `sudo` automatically).
+5. Mints a short-lived `/remote#setup?token=…` link (token strictly in the `#` fragment), renders a
+   compact UTF-8 half-block QR code for scanning from a phone on non-loopback LAN URLs, and optionally
+   prompts to open the browser in interactive local terminals (`--no-open` or `--non-interactive` skips).
+
+`--json` returns one object containing `config_path`, `secrets_path`, `data_dir`, `plugins_dir`,
+`created_config`, `created_secrets`, `lan_url`, `tailscale_url`, `service`, `brain_reachable`,
+`ffmpeg`, `setup` (the exact `SetupTokenResponse` shape from `setup-url --json`), `opened_browser`,
+and `next_steps`. Without `--no-service`, `setup` exits `0` only when the Brain is reachable and a
+setup link was minted (exiting `1` otherwise); with `--no-service`, scaffold-only runs exit `0`.
 
 ### `init`
 
@@ -175,6 +211,7 @@ whole effective config. Useful keys:
 | `brain.tailscale_url` | `http://brain.tailnet.ts.net:7420` |
 | `brain.require_auth` | `true` (Bearer token on control routes once clients are paired) |
 | `brain.enable_web_remote` | `true` |
+| `brain.update_check` | `true` (periodic background GitHub Releases check, zero telemetry; disable with `false` or `VELVET_NO_UPDATE_CHECK=1`) |
 | `catalog.warm_interval_mins` | `30` |
 | `catalog.prewarm_artwork` | `true` |
 | `scrapers.builtin` | `true` (bundled Torrentio/Comet/Torz). `false` scrapes only custom Stremio addons. Restart the brain to apply. |
@@ -256,13 +293,72 @@ Hand the user a `setup-url` link, or have them run `addon add` in their own term
 ### `service install`
 
 ```text
-velvet-brain service install [--systemd|--launchd] [--print-only] [--config PATH]
+velvet-brain service install [--systemd|--launchd|--schtasks] [--print-only] [--config PATH]
+velvet-brain service status|restart|uninstall [--systemd|--launchd|--schtasks] [--config PATH]
 ```
 
-Installs and starts a per-user background service: a systemd user unit on Linux, a launchd agent on
-macOS (auto-detected; force with `--systemd` / `--launchd`). `--print-only` prints the unit or plist and
-the commands it would run, without changing anything. Re-running updates the existing service in place.
+Installs and manages a per-user background service: a systemd user unit on Linux, a launchd agent on
+macOS, or a Task Scheduler task (`\Velvet\VelvetBrain`) on Windows (auto-detected; force with
+`--systemd` / `--launchd` / `--schtasks`). `--print-only` prints the unit, plist, or XML and the
+commands it would run, without changing anything. Re-running updates the existing service in place.
 On Linux, `loginctl enable-linger "$USER"` keeps it running without an active login.
+
+### `update`
+
+```text
+velvet-brain update [--check] [--version TAG] [--allow-downgrade] [--no-restart] [--config PATH] [--json]
+```
+
+Checks GitHub Releases (`0xBreadguy/velvet`) and safely self-updates a user-installed binary across
+Linux, macOS, and Windows:
+
+- `--check` performs a dry-run check (verifying the release checksum manifest when `--version TAG` is
+  pinned) and exits `0` with `{ current_version, latest_version, tag, update_available, target, install_kind, source, release_url }`,
+  where `install_kind` is `user | docker | package | unmanaged`.
+- `--version TAG` (alias `--to TAG`) pins a specific release tag (e.g. `v0.2.0`). Downgrades are refused
+  (`downgrade_refused`) unless `--allow-downgrade` is also passed.
+- Downloads the platform archive (`tar.gz` on Linux/macOS, `.zip` on Windows) and `SHA256SUMS.txt` over
+  public-IP-only HTTPS with a strict GitHub host redirect allowlist, verifies the single expected SHA-256
+  entry in constant time before extracting anything, extracts only an exact allowlist of release files,
+  and binds the version three ways (release tag, required archive `VERSION`, and `<staged> --version --json`).
+- Atomically replaces `velvet-brain` (+ `velvet` symlink on Unix; `velvet-brain.exe`, `velvet-brainw.exe`,
+  and `velvet.exe` via random `.old` rename-aside on Windows), restarts the background service if it was
+  running and pointed at the updated binary (unless `--no-restart`), verifies `/health` reports the new
+  version (rolling back on failure), and then refreshes only the bundled core plugins (preserving
+  user-installed companion pack plugins).
+- Refuses to overwrite Docker containers (`managed_install`), system packages, Cargo `target/` builds, or
+  group/world-writable install directories (`unsafe_install_dir`).
+- Typed CLI error codes emitted in `--json` mode: `checksum_mismatch`, `archive_invalid`,
+  `version_mismatch`, `download_failed`, `rate_limited`, `downgrade_refused`, `uncomparable_version`,
+  `unsupported_platform`, `invalid_version`, `managed_install`, `unsafe_install_dir`,
+  `mirror_unsupported`, `service_unhealthy`, `service_restart_failed`.
+- Trust note: `update` uses the same SHA-256 verification against the release's `SHA256SUMS.txt` as
+  `/install.sh` and `/install.ps1`. The running Brain only notifies about updates and never auto-applies
+  them.
+
+### `uninstall`
+
+```text
+velvet-brain uninstall [--purge-data] [--dry-run] [--yes] [--keep-binary] [--systemd|--launchd|--schtasks] [--config PATH] [--json]
+```
+
+Cleanly tears down a local Velvet Brain install:
+
+- Stops and removes the per-user background service (`systemd`, `launchd`, or Windows Task Scheduler).
+- Removes verified user-installed binaries (`velvet-brain`, `velvet` symlink/alias, `velvet-brainw.exe`,
+  and leftover `.old` files; on Windows, finishes self-deletion and user `PATH` cleanup via a detached
+  helper after exit), unless `--keep-binary` is passed.
+- **Preserves by default** `velvet.toml`, `secrets.toml`, `data_dir` (`velvet.db`, watch history, artwork),
+  `plugins_dir`, and logs, printing every preserved path.
+- `--purge-data` deletes config, secrets (`secrets.toml`), allowlisted Velvet files inside `data_dir`
+  and `plugins_dir`, and logs (removing directories only if empty, preserving any unrelated files).
+  Requires `--yes` in non-interactive/`--json` mode (exits `2` with `confirmation_required`) or typing
+  `yes` on a TTY. Enforces strict safety guards (`unsafe_purge_target`) against relative paths,
+  `..` traversal, symlinks/junctions, `$HOME` / roots, source checkouts, and configured `local_libraries`.
+- JSON output: `--dry-run` returns `{ dry_run: true, purge_data, service, remove, kept, refused }`;
+  real runs return `{ dry_run: false, purge_data, service, removed, deferred, kept, refused }`.
+- Typed CLI error codes: `confirmation_required` (exit `2`), `cancelled` (exit `2`),
+  `unsafe_purge_target`, `service_uninstall_failed`, `brain_still_running`, `cleanup_helper_failed`.
 
 ### `tv discover` / `tv sideload`
 
@@ -428,9 +524,10 @@ Without a valid credential these return `401`. Every route except `/api/v1/setup
 
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
-| `/health` | `GET` | Liveness + uptime + plugin/ranker status + `custom_addon_count` (used by the Docker `HEALTHCHECK`). Public, so addons appear only as a count. |
+| `/health` | `GET` | Liveness + `version` + uptime + plugin/ranker status + `custom_addon_count` (used by the Docker `HEALTHCHECK`). Public, so addons appear only as a count. |
 | `/api/v1` | `GET` | Endpoint index |
-| `/api/v1/diagnostics` | `GET` | [Diagnostics report](#diagnostics-schema); `?probe=1` adds live provider checks |
+| `/api/v1/system/update` | `GET` | Cached release update status (`UpdateStatus`: `current_version`, `latest_version`, `update_available`, `status`, `release_url`, `checked_at`, `enabled`, `install_kind`). Standard control route (accessible to enrolled TV and Remote bearers when `require_auth = true`). Strictly read-only from the 12h in-memory cache; never triggers outbound GitHub requests. |
+| `/api/v1/diagnostics` | `GET` | [Diagnostics report](#diagnostics-schema) (includes cached `update` status); `?probe=1` adds live provider checks (never triggers update-check fetches) |
 | `/api/v1/devices` | `GET` | `ConnectedDeviceSummary[]` |
 | `/api/v1/devices/{device_id}/profile` | `POST` | Body `DeviceProfilePatchRequest` (every field optional) → updated `DeviceProfile` |
 

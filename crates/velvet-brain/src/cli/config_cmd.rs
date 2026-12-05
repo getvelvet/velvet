@@ -36,6 +36,7 @@ const KEYS: &[Key] = &[
     Key::new("brain", "tailscale_url", Kind::Url),
     Key::new("brain", "web_remote_dir", Kind::Path),
     Key::new("brain", "enable_mdns", Kind::Boolean),
+    Key::new("brain", "update_check", Kind::Boolean),
     Key::new("catalog", "warm_interval_mins", Kind::Minutes),
     Key::new("catalog", "prewarm_artwork", Kind::Boolean),
     Key::new("scrapers", "builtin", Kind::Boolean),
@@ -117,6 +118,7 @@ pub(super) fn get(cli: &CliOptions, key: Option<Key>) -> Result<Output> {
             "tailscale_url": c.tailscale_url,
             "web_remote_dir": c.web_remote_dir,
             "enable_mdns": c.enable_mdns,
+            "update_check": c.update_check,
         },
         "catalog": {
             "warm_interval_mins": c.warm_interval_mins,

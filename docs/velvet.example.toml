@@ -15,6 +15,8 @@ enable_web_remote = true
 # Optional explicit LAN / Tailscale base URLs advertised in pairing payloads
 # lan_url = "http://192.168.1.50:7420"
 # tailscale_url = "http://my-brain.tailnet.ts.net:7420"
+# Background GitHub release check (zero telemetry; opt out here or via VELVET_NO_UPDATE_CHECK=1)
+# update_check = true
 
 [catalog]
 # Background refresh interval for warm Home rails (minutes)

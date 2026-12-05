@@ -1,13 +1,18 @@
 //! Machine-readable command line entry points for the brain.
 mod addon;
+mod archive;
 mod auth;
 mod config_cmd;
 mod doctor;
 mod import;
 mod init;
 mod plugin;
+mod qr;
 mod service;
+mod setup_cmd;
 mod tv;
+mod uninstall;
+mod update;
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
@@ -26,6 +31,7 @@ const HELP: &str = "Usage: velvet-brain [COMMAND] [OPTIONS]
 
 Commands:
   serve                     Run the brain (default)
+  setup                     Guided first run: init, service, ffmpeg check, setup link + QR
   init                      Create local config and secrets files
   doctor                    Inspect setup, providers, and devices
   config get|set            Read effective config or edit velvet.toml
@@ -34,6 +40,8 @@ Commands:
   auth realdebrid|trakt      Authorize a provider using a device code
   setup-url                 Mint a short-lived browser setup link
   service install|status|restart|uninstall  Manage the per-user background service
+  update                    Check for or install a verified release
+  uninstall                 Stop/remove service & binary (keeps data unless --purge-data)
   tv discover|sideload      Find TVs or install the Velvet APK
   import redlight|json      Import watch history
   mcp                       Run the stdio MCP server for AI agents
@@ -46,6 +54,11 @@ Options:
 
 pub enum Command {
     Serve(CliOptions),
+    Setup {
+        no_service: bool,
+        no_open: bool,
+        non_interactive: bool,
+    },
     Init,
     Doctor {
         brain: Option<Url>,
@@ -79,6 +92,14 @@ pub enum Command {
     Service {
         action: service::ServiceAction,
         kind: Option<service::Kind>,
+    },
+    Update(update::UpdateOptions),
+    Uninstall {
+        purge_data: bool,
+        dry_run: bool,
+        yes: bool,
+        keep_binary: bool,
+        service_kind: Option<service::Kind>,
     },
     TvDiscover,
     TvSideload {
@@ -114,6 +135,12 @@ const SPECS: &[Spec] = &[
         usage: "serve [--bind ADDR] [--data-dir PATH] [--plugins-dir PATH] [--log-file PATH] [--no-web-remote]",
         options: &["--bind", "--data-dir", "--plugins-dir", "--log-file"],
         flags: &["--no-web-remote"],
+    },
+    Spec {
+        name: "setup",
+        usage: "setup [--no-service] [--no-open] [--non-interactive]",
+        options: &[],
+        flags: &["--no-service", "--no-open", "--non-interactive"],
     },
     Spec {
         name: "init",
@@ -164,6 +191,26 @@ const SPECS: &[Spec] = &[
         flags: &["--systemd", "--launchd", "--schtasks", "--print-only"],
     },
     Spec {
+        name: "update",
+        usage: "update [--check] [--version TAG] [--allow-downgrade] [--no-restart]",
+        options: &["--version", "--to"],
+        flags: &["--check", "--allow-downgrade", "--no-restart"],
+    },
+    Spec {
+        name: "uninstall",
+        usage: "uninstall [--purge-data] [--dry-run] [--yes] [--keep-binary] [--systemd|--launchd|--schtasks]",
+        options: &[],
+        flags: &[
+            "--purge-data",
+            "--dry-run",
+            "--yes",
+            "--keep-binary",
+            "--systemd",
+            "--launchd",
+            "--schtasks",
+        ],
+    },
+    Spec {
         name: "tv",
         usage: "tv discover\n       velvet-brain tv sideload HOST [--apk PATH] [--brain-url URL]",
         options: &["--apk", "--brain-url"],
@@ -204,7 +251,13 @@ impl Invocation {
                         help = true;
                         continue;
                     }
-                    "--version" | "-V" => {
+                    "-V" => {
+                        version = true;
+                        continue;
+                    }
+                    "--version"
+                        if !spec.is_some_and(|s: &Spec| s.options.contains(&"--version")) =>
+                    {
                         version = true;
                         continue;
                     }
@@ -281,6 +334,11 @@ impl Invocation {
                     log_file: options.remove("--log-file").map(PathBuf::from),
                     no_web_remote: options.contains_key("--no-web-remote"),
                 }),
+                ("setup", []) => Command::Setup {
+                    no_service: options.contains_key("--no-service"),
+                    no_open: options.contains_key("--no-open"),
+                    non_interactive: options.contains_key("--non-interactive"),
+                },
                 ("init", []) => Command::Init,
                 ("doctor", []) => Command::Doctor {
                     brain: take_url(&mut options, "--brain")?,
@@ -374,6 +432,40 @@ impl Invocation {
                         kind: chosen.first().copied(),
                     }
                 }
+                ("update", []) => {
+                    let v1 = options.remove("--version");
+                    let v2 = options.remove("--to");
+                    if v1.is_some() && v2.is_some() {
+                        bail!("specify only one of --version or --to");
+                    }
+                    Command::Update(update::UpdateOptions {
+                        check_only: options.contains_key("--check"),
+                        version: v1.or(v2),
+                        allow_downgrade: options.contains_key("--allow-downgrade"),
+                        no_restart: options.contains_key("--no-restart"),
+                    })
+                }
+                ("uninstall", []) => {
+                    let chosen: Vec<service::Kind> = [
+                        ("--systemd", service::Kind::Systemd),
+                        ("--launchd", service::Kind::Launchd),
+                        ("--schtasks", service::Kind::Schtasks),
+                    ]
+                    .into_iter()
+                    .filter(|(flag, _)| options.contains_key(flag))
+                    .map(|(_, kind)| kind)
+                    .collect();
+                    if chosen.len() > 1 {
+                        bail!("choose only one of --systemd, --launchd, or --schtasks");
+                    }
+                    Command::Uninstall {
+                        purge_data: options.contains_key("--purge-data"),
+                        dry_run: options.contains_key("--dry-run"),
+                        yes: options.contains_key("--yes"),
+                        keep_binary: options.contains_key("--keep-binary"),
+                        service_kind: chosen.first().copied(),
+                    }
+                }
                 ("tv", ["discover"]) if options.is_empty() => Command::TvDiscover,
                 ("tv", ["sideload", host]) => Command::TvSideload {
                     host: tv::serial(host)?,
@@ -431,6 +523,22 @@ impl Invocation {
         };
         let result = match command {
             Command::Serve(_) => bail!("serve must be dispatched by the binary"),
+            Command::Setup {
+                no_service,
+                no_open,
+                non_interactive,
+            } => {
+                setup_cmd::run(
+                    &cli,
+                    setup_cmd::SetupOptions {
+                        no_service,
+                        no_open,
+                        non_interactive,
+                        json,
+                    },
+                )
+                .await?
+            }
             Command::Init => init::run(&cli)?,
             Command::Doctor { brain, probe } => doctor::run(&cli, brain, probe).await?,
             Command::ConfigGet(key) => config_cmd::get(&cli, key)?,
@@ -456,6 +564,27 @@ impl Invocation {
             } => auth::poll(&cli, brain, provider, session_id).await?,
             Command::SetupUrl(brain) => auth::setup_url(&cli, brain).await?,
             Command::Service { action, kind } => service::run(&cli, action, kind).await?,
+            Command::Update(options) => update::run(&cli, options).await?,
+            Command::Uninstall {
+                purge_data,
+                dry_run,
+                yes,
+                keep_binary,
+                service_kind,
+            } => {
+                uninstall::run(
+                    &cli,
+                    uninstall::UninstallOptions {
+                        purge_data,
+                        dry_run,
+                        yes,
+                        keep_binary,
+                        service_kind,
+                        json,
+                    },
+                )
+                .await?
+            }
             Command::TvDiscover => tv::discover().await?,
             Command::TvSideload {
                 host,
@@ -562,18 +691,72 @@ pub fn print(json: bool, value: Value, human: Option<String>) -> Result<()> {
     Ok(())
 }
 
+/// Typed CLI error carrying a stable snake_case machine code, optional hint, and exit code.
+#[derive(Debug)]
+pub(crate) struct CliError {
+    pub code: &'static str,
+    pub message: String,
+    pub hint: Option<&'static str>,
+    pub exit_code: u8,
+}
+
+impl CliError {
+    pub(crate) fn runtime(
+        code: &'static str,
+        message: impl Into<String>,
+        hint: Option<&'static str>,
+    ) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            hint,
+            exit_code: 1,
+        }
+    }
+
+    pub(crate) fn usage(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            hint: Some("Run velvet-brain --help for usage."),
+            exit_code: 2,
+        }
+    }
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliError {}
+
+pub fn error_exit_code(error: &anyhow::Error) -> u8 {
+    error
+        .downcast_ref::<CliError>()
+        .map_or(1, |err| err.exit_code)
+}
+
 pub fn print_error(json: bool, usage: bool, error: &anyhow::Error) {
-    let hint = if usage {
-        "Run velvet-brain --help for usage."
+    let (code, hint) = if let Some(typed) = error.downcast_ref::<CliError>() {
+        (
+            typed.code,
+            typed.hint.unwrap_or(if typed.exit_code == 2 {
+                "Run velvet-brain --help for usage."
+            } else {
+                "Run velvet-brain doctor --json to inspect local setup."
+            }),
+        )
+    } else if usage {
+        ("usage_error", "Run velvet-brain --help for usage.")
     } else {
-        "Run velvet-brain doctor --json to inspect local setup."
+        (
+            "command_failed",
+            "Run velvet-brain doctor --json to inspect local setup.",
+        )
     };
     if json {
-        let code = if usage {
-            "usage_error"
-        } else {
-            "command_failed"
-        };
         let _ = print(
             true,
             json!({"code": code, "error": format!("{error:#}"), "hint": hint}),
@@ -591,7 +774,25 @@ fn config_path(cli: &CliOptions) -> PathBuf {
 }
 
 fn absolute(path: &Path) -> Result<PathBuf> {
-    Ok(std::path::absolute(path)?)
+    Ok(strip_verbatim_prefix(std::path::absolute(path)?))
+}
+
+/// Strip Windows `\\?\` / `\\?\UNC\` verbatim prefixes added by `fs::canonicalize()`
+/// so paths compare cleanly against normal drive-letter paths (Task Scheduler XML,
+/// User `PATH` registry values, and human output).
+pub(super) fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{unc}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
 }
 
 fn http_url(raw: &str) -> Result<Url> {
@@ -920,5 +1121,64 @@ mod tests {
             parse(&["config", "set", "brain.name", "--", "--json"]).unwrap().command,
             Command::ConfigSet(_, key) if key.as_str() == Some("--json")
         ));
+    }
+
+    #[test]
+    fn parses_setup_update_uninstall_and_scoped_version_flag() {
+        assert!(matches!(parse(&["--version"]).unwrap().command, Command::Version));
+        assert!(matches!(parse(&["-V"]).unwrap().command, Command::Version));
+        assert!(matches!(parse(&["update", "-V"]).unwrap().command, Command::Version));
+        assert!(matches!(
+            parse(&["update", "--version", "v0.3.0"]).unwrap().command,
+            Command::Update(update::UpdateOptions {
+                check_only: false,
+                version: Some(ref v),
+                allow_downgrade: false,
+                no_restart: false,
+            }) if v == "v0.3.0"
+        ));
+        assert!(matches!(
+            parse(&["update", "--version=v0.3.0", "--check", "--allow-downgrade", "--no-restart"])
+                .unwrap()
+                .command,
+            Command::Update(update::UpdateOptions {
+                check_only: true,
+                version: Some(ref v),
+                allow_downgrade: true,
+                no_restart: true,
+            }) if v == "v0.3.0"
+        ));
+        assert!(matches!(
+            parse(&["update", "--to", "0.3.0"]).unwrap().command,
+            Command::Update(update::UpdateOptions {
+                version: Some(ref v),
+                ..
+            }) if v == "0.3.0"
+        ));
+        assert!(parse(&["update", "--version", "v0.2.0", "--to", "v0.3.0"]).is_err());
+
+        assert!(matches!(
+            parse(&["setup", "--no-service", "--no-open", "--non-interactive"])
+                .unwrap()
+                .command,
+            Command::Setup {
+                no_service: true,
+                no_open: true,
+                non_interactive: true,
+            }
+        ));
+        assert!(matches!(
+            parse(&["uninstall", "--purge-data", "--dry-run", "--yes", "--keep-binary", "--launchd"])
+                .unwrap()
+                .command,
+            Command::Uninstall {
+                purge_data: true,
+                dry_run: true,
+                yes: true,
+                keep_binary: true,
+                service_kind: Some(service::Kind::Launchd),
+            }
+        ));
+        assert!(parse(&["uninstall", "--systemd", "--launchd"]).is_err());
     }
 }

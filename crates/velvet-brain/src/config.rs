@@ -49,10 +49,17 @@ pub struct BrainConfig {
     pub builtin_scrapers: bool,
     /// Allow online episode timestamp lookups through IntroDB.
     pub segments_online: bool,
+    /// Check GitHub Releases in the background for newer Velvet versions (zero telemetry).
+    /// Opt-out via `[brain] update_check = false`, `VELVET_UPDATE_CHECK=false`, or
+    /// `VELVET_NO_UPDATE_CHECK=1`.
+    pub update_check: bool,
     /// TMDb v3 API base for the brain's own TMDb calls (crosswalk, seasons,
     /// alternative titles). `None` = `https://api.themoviedb.org/3`. Never
     /// read from config files: an internal seam for local test doubles.
     pub tmdb_api_base: Option<String>,
+    /// Internal test-only seam for the background update checker's GitHub API base.
+    /// Never read from config files or environment variables.
+    pub update_api_base: Option<String>,
     pub debrid: HashMap<String, DebridProviderConfig>,
     pub local_libraries: Vec<LocalLibraryConfig>,
 }
@@ -75,7 +82,9 @@ impl Default for BrainConfig {
             enable_mdns: None,
             builtin_scrapers: true,
             segments_online: true,
+            update_check: true,
             tmdb_api_base: None,
+            update_api_base: None,
             debrid: HashMap::new(),
             local_libraries: Vec::new(),
         }
@@ -165,10 +174,57 @@ pub(crate) fn windows_user_dirs() -> Option<UserDirs> {
     })
 }
 
+/// Per-user Unix locations (`$XDG_CONFIG_HOME/velvet` or `~/.config/velvet`,
+/// and `~/.local/share/velvet` or `$XDG_DATA_HOME/velvet` matching `install.sh`).
+#[cfg(not(windows))]
+pub(crate) fn unix_user_dirs() -> Option<UserDirs> {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())?;
+    let config_root = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".config"));
+    let default_local = home.join(".local").join("share").join("velvet");
+    let local = if default_local.join("plugins").is_dir() {
+        default_local
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join("velvet"))
+            .unwrap_or(default_local)
+    };
+    Some(UserDirs {
+        config: config_root.join("velvet"),
+        local,
+    })
+}
+
+/// Preferred per-user config path for fresh guided onboarding (`velvet-brain setup`).
+/// Uses `./velvet.toml` when it already exists in CWD (source checkouts), otherwise
+/// `~/.config/velvet/velvet.toml` on Unix or `%APPDATA%\Velvet\velvet.toml` on Windows.
+pub(crate) fn preferred_user_config_path() -> PathBuf {
+    let cwd = PathBuf::from("velvet.toml");
+    if cwd.exists() {
+        return cwd;
+    }
+    #[cfg(windows)]
+    if let Some(dirs) = windows_user_dirs() {
+        return dirs.config.join("velvet.toml");
+    }
+    #[cfg(not(windows))]
+    if let Some(dirs) = unix_user_dirs() {
+        return dirs.config.join("velvet.toml");
+    }
+    cwd
+}
+
 /// Default config path when `--config` is omitted.
 ///
-/// Uses `./velvet.toml` when present in the working directory (source checkouts),
-/// and on Windows falls back to `%APPDATA%\Velvet\velvet.toml` for per-user installs.
+/// Uses `./velvet.toml` when present in the working directory (source checkouts).
+/// On Unix, falls back to an existing `~/.config/velvet/velvet.toml` (from `install.sh` / `setup`).
+/// On Windows, falls back to `%APPDATA%\Velvet\velvet.toml` for per-user installs.
 pub fn default_config_path() -> PathBuf {
     let cwd = PathBuf::from("velvet.toml");
     #[cfg(windows)]
@@ -176,6 +232,15 @@ pub fn default_config_path() -> PathBuf {
         && let Some(dirs) = windows_user_dirs()
     {
         return dirs.config.join("velvet.toml");
+    }
+    #[cfg(not(windows))]
+    if !cwd.exists()
+        && let Some(dirs) = unix_user_dirs()
+    {
+        let user_cfg = dirs.config.join("velvet.toml");
+        if user_cfg.is_file() {
+            return user_cfg;
+        }
     }
     cwd
 }
@@ -450,6 +515,19 @@ pub(crate) fn scaffold_config(path: &Path, secrets_path: Option<&Path>) -> Resul
             set_config_value(&mut document, "brain", "plugins_dir", s)?;
         }
     }
+    #[cfg(not(windows))]
+    if let Some(dirs) = unix_user_dirs()
+        && path == dirs.config.join("velvet.toml")
+    {
+        let data_dir = dirs.local.join("data");
+        let plugins_dir = dirs.local.join("plugins");
+        if let Some(s) = data_dir.to_str() {
+            set_config_value(&mut document, "brain", "data_dir", s)?;
+        }
+        if let Some(s) = plugins_dir.to_str() {
+            set_config_value(&mut document, "brain", "plugins_dir", s)?;
+        }
+    }
     if let Some(secrets_path) = secrets_path {
         let path = secrets_path
             .to_str()
@@ -620,6 +698,7 @@ struct BrainSection {
     lan_url: Option<String>,
     tailscale_url: Option<String>,
     web_remote_dir: Option<PathBuf>,
+    update_check: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -690,6 +769,9 @@ fn apply_brain_file(config: &mut BrainConfig, file: FileConfig) -> Result<()> {
     }
     if let Some(v) = b.web_remote_dir {
         config.web_remote_dir = v;
+    }
+    if let Some(v) = b.update_check {
+        config.update_check = v;
     }
     if let Some(v) = file.catalog.warm_interval_mins {
         config.warm_interval_mins =
@@ -869,6 +951,12 @@ fn apply_brain_env(config: &mut BrainConfig) -> Result<()> {
     }
     if let Some(v) = env_bool("VELVET_BUILTIN_SCRAPERS") {
         config.builtin_scrapers = v;
+    }
+    if let Some(v) = env_bool("VELVET_UPDATE_CHECK") {
+        config.update_check = v;
+    }
+    if env_bool("VELVET_NO_UPDATE_CHECK") == Some(true) {
+        config.update_check = false;
     }
     Ok(())
 }

@@ -89,7 +89,7 @@ fn main() -> std::process::ExitCode {
         Ok(code) => code.into(),
         Err(err) => {
             cli::print_error(json, false, &err);
-            1.into()
+            cli::error_exit_code(&err).into()
         }
     }
 }
@@ -126,6 +126,7 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
     listen_for_reload(state.clone());
     // Background, throttled: legacy lossless artwork -> JPEG q84 in place.
     state.spawn_maintenance();
+    let update_checker_handle = state.spawn_update_checker();
 
     let index_state = state.clone();
     tokio::spawn(async move {
@@ -177,15 +178,21 @@ async fn serve(cli: config::CliOptions, json: bool) -> Result<u8> {
             None,
         )?;
         // The startup receipt has already been written to stdout.
-        if let Err(error) = http::serve_until(listener, state, http::shutdown_signal()).await {
+        let served = http::serve_until(listener, state, http::shutdown_signal()).await;
+        if let Some(handle) = update_checker_handle {
+            handle.abort();
+        }
+        if let Err(error) = served {
             tracing::error!(%error, "brain stopped");
             return Ok(1);
         }
         return Ok(0);
     }
-    http::serve_until(listener, state, http::shutdown_signal())
-        .await
-        .map(|()| 0)
+    let served = http::serve_until(listener, state, http::shutdown_signal()).await;
+    if let Some(handle) = update_checker_handle {
+        handle.abort();
+    }
+    served.map(|()| 0)
 }
 
 #[cfg(unix)]

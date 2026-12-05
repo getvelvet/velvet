@@ -124,6 +124,11 @@ async fn index() -> Json<serde_json::Value> {
         ),
         (
             "GET",
+            "/api/v1/system/update",
+            "Cached release update status (read-only; never triggers outbound requests)",
+        ),
+        (
+            "GET",
             "/api/v1/diagnostics",
             "Runtime details and recent stream resolves. Add ?probe=1 for live provider checks.",
         ),
@@ -196,7 +201,7 @@ async fn index() -> Json<serde_json::Value> {
         "api_version": "v1",
         "capabilities": ["diagnostics", "provider_probes", "secret_hot_reload", "setup_tokens",
             "device_code_auth", "device_profiles", "device_telemetry", "embedded_remote", "mdns",
-            "ws_tickets", "tv_enrollment", "custom_addons"],
+            "ws_tickets", "tv_enrollment", "custom_addons", "update_check"],
         "routes": routes
             .into_iter()
             .map(|(method, path, description)| json!({ "method": method, "path": path, "description": description }))
@@ -518,6 +523,7 @@ async fn diagnostics(
         builtin_scrapers: state.plugins.builtin_scrapers_enabled(),
         addons,
         ffmpeg,
+        update: Some(state.update_checker.snapshot()),
     }))
 }
 

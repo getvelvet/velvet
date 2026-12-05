@@ -8,15 +8,18 @@ license.workspace = true
 anyhow.workspace = true
 axum.workspace = true
 chrono.workspace = true
+crc32fast = "1"
 flate2 = "1"
 futures.workspace = true
 getrandom = "0.4"
 hex = "0.4"
 if-addrs = "0.15"
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }
+qrcodegen = "1.8"
 regex = "1"
 reqwest.workspace = true
 ring = "0.17"
+semver = "1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -56,8 +59,10 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Console",
     "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
+    "Win32_UI_Shell",
 ] }
 
 [build-dependencies]

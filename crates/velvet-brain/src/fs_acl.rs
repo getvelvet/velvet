@@ -120,6 +120,125 @@ pub(crate) fn is_private_handle(file: &File) -> io::Result<bool> {
     }
 }
 
+/// Return whether `path` is a symlink (Unix) or symlink / NTFS reparse point (Windows).
+pub(crate) fn is_reparse_point_or_symlink(path: &Path) -> io::Result<bool> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Ok(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Return whether `dir` is a regular directory (not a symlink/reparse point) that
+/// cannot be written by other local users.
+pub(crate) fn is_safe_install_dir(dir: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let meta = fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return Ok(false);
+        }
+        // SAFETY: geteuid has no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        Ok(meta.uid() == euid && (meta.permissions().mode() & 0o022) == 0)
+    }
+    #[cfg(windows)]
+    {
+        windows_impl::is_safe_install_dir(dir)
+    }
+}
+
+/// Validate a Windows SDDL string for an install directory: owner must be the
+/// current user / SYSTEM / Administrators, and no non-private trustee may hold
+/// write, append, delete, or full-control rights.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn sddl_dir_is_safe(sddl: &str, user_sid: &str) -> bool {
+    if let Some(after_o) = sddl.split_once("O:").map(|(_, rest)| rest) {
+        let end = ["G:", "D:", "S:"]
+            .iter()
+            .filter_map(|marker| after_o.find(marker))
+            .min()
+            .unwrap_or(after_o.len());
+        let owner = after_o[..end].trim();
+        if owner.is_empty() || !trustee_is_private(owner, user_sid) {
+            return false;
+        }
+    }
+    let Some(rest) = sddl.split_once("D:").map(|(_, after)| after) else {
+        return false;
+    };
+    let dacl = rest
+        .split_once("S:")
+        .map(|(before, _)| before)
+        .unwrap_or(rest);
+    if !dacl.contains('(') {
+        return false;
+    }
+    let mut saw_allow = false;
+    let mut cursor = dacl;
+    while let Some(start) = cursor.find('(') {
+        let after_open = &cursor[start + 1..];
+        let Some(end) = after_open.find(')') else {
+            return false;
+        };
+        let ace = &after_open[..end];
+        cursor = &after_open[end + 1..];
+        let fields: Vec<&str> = ace.split(';').collect();
+        if fields.len() < 6 {
+            return false;
+        }
+        let ace_type = fields[0];
+        let rights = fields[2];
+        let trustee = fields[5];
+        match ace_type {
+            "A" | "OA" | "XA" | "ZA" => {
+                saw_allow = true;
+                if !trustee_is_private(trustee, user_sid) && sddl_rights_allow_write(rights) {
+                    return false;
+                }
+            }
+            "D" | "OD" | "XD" => {}
+            _ => return false,
+        }
+    }
+    saw_allow
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn sddl_rights_allow_write(rights: &str) -> bool {
+    // Hex access mask (e.g. 0x1201bf): reject if any write/delete/DAC/owner/generic-write/all bits set.
+    if let Some(hex_str) = rights.strip_prefix("0x").or_else(|| rights.strip_prefix("0X")) {
+        let Ok(mask) = u32::from_str_radix(hex_str, 16) else {
+            return true;
+        };
+        // FILE_WRITE_DATA(0x2) | FILE_APPEND_DATA(0x4) | FILE_WRITE_EA(0x10) |
+        // FILE_DELETE_CHILD(0x40) | FILE_WRITE_ATTRIBUTES(0x100) | DELETE(0x10000) |
+        // WRITE_DAC(0x40000) | WRITE_OWNER(0x80000) | GENERIC_ALL(0x10000000) | GENERIC_WRITE(0x40000000)
+        const WRITE_BITS: u32 = 0x500D_0156;
+        return (mask & WRITE_BITS) != 0;
+    }
+    // Two-character SDDL right tokens: only pure read/execute tokens are safe for non-private trustees.
+    if rights.is_empty() || !rights.len().is_multiple_of(2) {
+        return true;
+    }
+    for chunk in rights.as_bytes().as_chunks::<2>().0 {
+        let token = std::str::from_utf8(chunk).unwrap_or("");
+        if !matches!(token, "FR" | "FX" | "GR" | "GX" | "RC") {
+            return true;
+        }
+    }
+    false
+}
+
 /// Return whether `path` is a regular file with private permissions (without
 /// following symlinks / reparse points).
 pub(crate) fn is_private_file(path: &Path) -> io::Result<bool> {
@@ -498,6 +617,82 @@ mod windows_impl {
         is_private_handle(&file)
     }
 
+    pub(super) fn is_safe_install_dir(dir: &Path) -> io::Result<bool> {
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` is NUL-terminated; `FILE_FLAG_BACKUP_SEMANTICS` opens a directory
+        // handle and `FILE_FLAG_OPEN_REPARSE_POINT` refuses symlink/junction following.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                READ_CONTROL,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { File::from_raw_handle(handle as _) };
+        let h = file.as_raw_handle() as HANDLE;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(h, &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+            || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        {
+            return Ok(false);
+        }
+        let mut sd = std::ptr::null_mut();
+        let flags = OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+        let status = unsafe {
+            GetSecurityInfo(
+                h,
+                SE_FILE_OBJECT,
+                flags,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if status != 0 || sd.is_null() {
+            return Err(io::Error::from_raw_os_error(status as i32));
+        }
+        let mut sddl_ptr = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                flags,
+                &mut sddl_ptr,
+                std::ptr::null_mut(),
+            )
+        };
+        unsafe {
+            LocalFree(sd);
+        }
+        if ok == 0 || sddl_ptr.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let sddl = unsafe {
+            let mut len = 0usize;
+            while *sddl_ptr.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(sddl_ptr, len));
+            LocalFree(sddl_ptr.cast());
+            s
+        };
+        let user_sid = current_user_sid()?;
+        Ok(super::sddl_dir_is_safe(&sddl, &user_sid))
+    }
+
     pub(super) fn make_private_file(path: &Path) -> io::Result<()> {
         let file = open_regular_for_acl(path, READ_CONTROL | WRITE_DAC)?;
         if is_private_handle(&file)? {
@@ -609,6 +804,29 @@ mod tests {
         assert!(!sddl_is_private("D:", USER));
         assert!(!sddl_is_private("D:P", USER));
         assert!(!sddl_is_private("O:SY", USER));
+    }
+
+    #[test]
+    fn sddl_dir_safety_allows_user_and_readonly_but_rejects_other_writers() {
+        use super::sddl_dir_is_safe;
+        assert!(sddl_dir_is_safe(
+            &format!("O:{USER}D:P(A;;FA;;;{USER})(A;;FA;;;SY)(A;;FA;;;BA)"),
+            USER
+        ));
+        // Read-only Builtin Users is safe for an install dir
+        assert!(sddl_dir_is_safe(
+            &format!("O:{USER}D:AI(A;;FA;;;{USER})(A;;FRFX;;;BU)"),
+            USER
+        ));
+        // Authenticated Users with Modify/Write (typical under C:\) must be rejected!
+        assert!(!sddl_dir_is_safe(
+            &format!("O:{USER}D:AI(A;;FA;;;{USER})(A;;0x1301bf;;;AU)"),
+            USER
+        ));
+        assert!(!sddl_dir_is_safe(
+            &format!("O:{USER}D:AI(A;;FA;;;{USER})(A;;FW;;;WD)"),
+            USER
+        ));
     }
 
     #[cfg(windows)]

@@ -38,6 +38,7 @@ pub mod tonight;
 pub mod tools;
 pub mod trailer;
 mod trakt_ratings;
+pub mod update_check;
 pub mod watch;
 mod watched;
 pub mod wrestling;
@@ -169,6 +170,8 @@ pub struct BrainState {
     pub(crate) wrestling_enabled: AtomicBool,
     /// Serializes wrestling flag writes so revisions never repeat.
     pub(crate) wrestling_write: tokio::sync::Mutex<()>,
+    /// Cached background GitHub release check (read-only on HTTP requests).
+    pub update_checker: Arc<update_check::UpdateChecker>,
 }
 
 /// Custom-addon manifest probes allowed per minute across all callers
@@ -380,9 +383,14 @@ impl BrainState {
         if let Err(err) = wrestling::reconcile_legacy_domains(&db).await {
             tracing::warn!(error = %format!("{err:#}"), "wrestling domain reconcile failed");
         }
+        let update_checker = Arc::new(update_check::UpdateChecker::new(
+            config.update_check,
+            config.update_api_base.clone(),
+        ));
         Ok(Self {
             wrestling_enabled: AtomicBool::new(wrestling_enabled),
             wrestling_write: tokio::sync::Mutex::new(()),
+            update_checker,
             config,
             secrets: RwLock::new(secrets),
             secret_updates: Mutex::new(()),
@@ -440,6 +448,11 @@ impl BrainState {
             lan_ignition,
             etc2_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
         })
+    }
+
+    /// Start the delayed, zero-telemetry background release update checker.
+    pub fn spawn_update_checker(&self) -> Option<tokio::task::AbortHandle> {
+        self.update_checker.spawn_background()
     }
 
     pub fn spawn_local_scanner(self: &Arc<Self>) {

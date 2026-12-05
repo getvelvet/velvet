@@ -48,6 +48,7 @@ impl Scratch {
             .env("USERDOMAIN", "TESTPC")
             .env("USERNAME", "tester")
             .env("XDG_CONFIG_HOME", self.path(".config"))
+            .env("XDG_DATA_HOME", self.path(".local").join("share"))
             .env("RUST_LOG", "error")
             .env("TOKIO_WORKER_THREADS", "2")
             .env("VELVET_NO_MDNS", "1")
