@@ -1,3 +1,4 @@
+pub mod adapters;
 pub mod anime;
 mod anime_crosswalk;
 mod anime_enrich;
@@ -82,6 +83,7 @@ pub struct BrainState {
     device_updates: tokio::sync::Mutex<()>,
     pub db: VelvetDb,
     pub(crate) local: local::LocalMedia,
+    pub adapters: Arc<adapters::AdaptersService>,
     air_ledgers: RwLock<HashMap<u64, Arc<series::AirLedger>>>,
     air_ledger_revision: AtomicU64,
     air_ledger_write: tokio::sync::Mutex<()>,
@@ -346,7 +348,14 @@ impl BrainState {
         };
         plugins.set_builtin_scrapers(config.builtin_scrapers);
         let durable = config::load_secrets(&config.secrets_path)?;
-        let initially_ready = config.has_local_libraries() || !Self::secrets_need_setup_for_plugins(&durable, &plugins);
+        let adapters = adapters::AdaptersService::new(&config.data_dir, brain_id.clone(), &secrets.adapters)?;
+        let _ = db
+            .prune_adapter_scopes_not_matching(&adapters.expected_scope_keys())
+            .await;
+        adapters.start_scrobble_worker(db.clone());
+        let initially_ready = config.has_local_libraries()
+            || adapters.has_enabled_adapters()
+            || !Self::secrets_need_setup_for_plugins(&durable, &plugins);
         let was_completed = db.kv_get("setup_completed").await?.as_deref() == Some("1");
         let setup_completed = initially_ready || was_completed;
         if initially_ready && !was_completed {
@@ -418,6 +427,7 @@ impl BrainState {
             device_updates: tokio::sync::Mutex::new(()),
             db,
             local,
+            adapters,
             plugins,
             hub: RemoteHub::default(),
             http,
@@ -711,6 +721,7 @@ impl BrainState {
 
     pub fn needs_setup(&self) -> bool {
         !self.has_local_libraries()
+            && !self.adapters.has_enabled_adapters()
             && Self::secrets_need_setup_for_plugins(&self.secrets.read().unwrap(), &self.plugins)
     }
 
@@ -796,9 +807,80 @@ impl BrainState {
         granted
     }
 
+    /// Create or update one media-server adapter entry in memory and optionally on disk.
+    pub fn upsert_adapter_entry(
+        &self,
+        id: &str,
+        adapter: velvet_plugins::AdapterSecret,
+        persist: bool,
+        enforce_http_policy: bool,
+    ) -> Result<()> {
+        self.change_secrets(persist, |secrets| {
+            if enforce_http_policy
+                && secrets
+                    .adapters
+                    .get(id)
+                    .is_some_and(velvet_plugins::AdapterSecret::managed_on_host)
+            {
+                anyhow::bail!("adapter managed on host");
+            }
+            if !secrets.adapters.contains_key(id)
+                && secrets.adapters.len() >= velvet_plugins::MAX_ADAPTERS
+            {
+                anyhow::bail!("adapter limit reached");
+            }
+            config::set_adapter(secrets, id, adapter.clone());
+            Ok(())
+        })
+    }
+
+    /// Remove one media-server adapter entry in memory and optionally on disk.
+    pub fn remove_adapter_entry(
+        &self,
+        id: &str,
+        persist: bool,
+        enforce_http_policy: bool,
+    ) -> Result<bool> {
+        let in_memory = self.secrets.read().unwrap().adapters.contains_key(id);
+        let on_disk = persist
+            && config::read_secrets_file(&self.config.secrets_path)?
+                .adapters
+                .contains_key(id);
+        if !in_memory && !on_disk {
+            return Ok(false);
+        }
+        self.change_secrets(persist, |secrets| {
+            if enforce_http_policy
+                && secrets
+                    .adapters
+                    .get(id)
+                    .is_some_and(velvet_plugins::AdapterSecret::managed_on_host)
+            {
+                anyhow::bail!("adapter managed on host");
+            }
+            config::remove_adapter(secrets, id);
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
     fn publish_secrets(&self, secrets: SecretConfig) {
         let mut current = self.secrets.write().unwrap();
         self.plugins.update_secrets(secrets.clone());
+        let invalidated = self.adapters.replace_configs(&secrets.adapters);
+        if !invalidated.is_empty()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let db = self.db.clone();
+            let adapters = self.adapters.clone();
+            handle.spawn(async move {
+                for id in invalidated {
+                    let pub_lock = adapters.publish_lock(&id);
+                    let _guard = pub_lock.lock().await;
+                    let _ = db.delete_adapter_inventory(&id).await;
+                }
+            });
+        }
         self.subtitles.forget_dead_addon_subtitles();
         // Memoized play resolves were made with the old credentials.
         self.preflight.memo.clear();
@@ -1987,9 +2069,20 @@ impl BrainState {
                 candidate.debrid_provider = Some(provider.clone());
             }
         }
+        // Owned local & media-server adapter candidates go first so exact ranker ties
+        // naturally prefer the household's local disk and NAS over remote torrents.
+        let mut owned = Vec::new();
         match self.local_candidates(&request).await {
-            Ok(local) => candidates.extend(local),
+            Ok(local) => owned.extend(local),
             Err(error) => tracing::warn!(%error, "local inventory lookup failed during stream resolve"),
+        }
+        match self.adapter_candidates(&request).await {
+            Ok(adp) => owned.extend(adp),
+            Err(error) => tracing::warn!(%error, "adapter inventory lookup failed during stream resolve"),
+        }
+        if !owned.is_empty() {
+            owned.extend(candidates);
+            candidates = owned;
         }
         let candidates = if candidates.is_empty() {
             candidates
@@ -2112,7 +2205,11 @@ impl BrainState {
                 .collect();
             if mask.iter().any(|&keep| keep) {
                 let mut keep = mask.into_iter();
-                candidates.retain(|c| keep.next().unwrap_or(false) || local::is_candidate(c));
+                candidates.retain(|c| {
+                    keep.next().unwrap_or(false)
+                        || local::is_candidate(c)
+                        || adapters::is_candidate(c)
+                });
                 exact_movie = !wanted.is_empty();
             }
         }
@@ -2174,7 +2271,7 @@ impl BrainState {
                 let episode = preflight::file_key(kind, None, request.season, request.episode);
                 // The episode key describes what plays for this request (an
                 // episode match beats a stale index), so it is read first.
-                if local::is_candidate(c) {
+                if local::is_candidate(c) || adapters::is_candidate(c) {
                     vec![(hash, 0)]
                 } else if kind != MediaKind::Movie && c.file_idx.is_some() && episode != -1 {
                     vec![(hash.clone(), episode), (hash, primary)]
@@ -2243,8 +2340,17 @@ impl BrainState {
             .zip(&keys)
             .map(|(c, key)| {
                 let is_local = local::is_candidate(c);
+                let adapter_meta = adapters::variant_uid_from_candidate_id(&c.id)
+                    .and_then(adapters::adapter_id_from_uid)
+                    .and_then(|aid| self.adapters.provenance_label(aid));
+                let is_adapter = adapter_meta.is_some();
+                let is_owned = is_local || is_adapter;
+                let (source_label, prefer_tie) = match adapter_meta {
+                    Some((label, is_lan)) => (Some(label), is_lan),
+                    None => (None, is_local),
+                };
                 let identity = match kind {
-                    _ if is_local => IdentityTier::Exact,
+                    _ if is_owned => IdentityTier::Exact,
                     MediaKind::Movie => match wrestling_target
                         .as_ref()
                         .and_then(|w| w.identity(&c.raw_title, c.filename.as_deref()))
@@ -2315,12 +2421,14 @@ impl BrainState {
                         }
                 });
                 let size_trusted = c.size_bytes > 0
-                    && (is_local || hint.is_some_and(|h| h.size_is_file_for(c.file_idx))
+                    && (is_owned || hint.is_some_and(|h| h.size_is_file_for(c.file_idx))
                         || kind == MediaKind::Movie
                         || (c.file_idx.is_some()
                             && episode_markers(c.filename.as_deref().unwrap_or(&c.raw_title)).len() <= 1));
                 CandidateSignals {
                     is_local,
+                    source_label,
+                    prefer_tie,
                     identity,
                     // Verified tracks outrank the release-name language guess.
                     lang_fit: if verified_tracks { 3 } else if foreign { 0 } else { 2 },
@@ -2419,7 +2527,11 @@ impl BrainState {
             let Some(imdb_id) = imdb.as_deref() else {
                 return Ok(Vec::new());
             };
-            let hint = if request.info_hash.as_deref().is_some_and(local::is_local_identity) {
+            let hint = if request
+                .info_hash
+                .as_deref()
+                .is_some_and(|h| local::is_local_identity(h) || h.starts_with("adp:"))
+            {
                 subtitles::VideoHint::default()
             } else {
                 self.subtitle_hint(&request, peer).await

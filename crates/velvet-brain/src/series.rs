@@ -600,6 +600,9 @@ pub async fn fetch_series_detail(
     tmdb_id: u64,
 ) -> Result<SeriesDetailResponse> {
     if !state.has_secret("tmdb") {
+        if let Ok(Some(resp)) = state.adapter_series_detail(tmdb_id).await {
+            return Ok(resp);
+        }
         return Err(anyhow!("TMDb API key is required for series seasons"));
     }
 
@@ -822,6 +825,9 @@ pub async fn fetch_season_episodes(
     season: u16,
 ) -> Result<SeasonEpisodesResponse> {
     if !state.has_secret("tmdb") {
+        if let Ok(Some(resp)) = state.adapter_season_episodes(tmdb_id, season).await {
+            return Ok(resp);
+        }
         return Err(anyhow!("TMDb API key is required for season episodes"));
     }
     let kind_hint = show_kind_hint(state, tmdb_id).await;

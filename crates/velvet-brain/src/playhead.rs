@@ -357,6 +357,24 @@ pub(crate) async fn progress(
         // Guest night: nothing tonight is saved to history.
         return ok_reply(false, Some("guest"), None).into_response();
     };
+    let (origin_adapter, skip_adapter_scrobble) = match report
+        .playback_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && p.len() <= 64)
+        .and_then(|pid| {
+            state
+                .watch
+                .source(pid)
+                .or_else(|| state.watch.session_source_by_playback_id(pid))
+        })
+    {
+        Some(src) => match src.adapter() {
+            Some((a, _)) => (Some((a.adapter_id.clone(), a.item_uid.clone())), false),
+            None => (None, true), // Debrid or local disk play: never scrobble to an external adapter.
+        },
+        None => (None, false),
+    };
     let fence = match report.playback_id.map(|p| p.trim().to_string()).filter(|p| !p.is_empty() && p.len() <= 64) {
         Some(playback_id) => ProgressFence::Lease { playback_id, event_seq: report.event_seq },
         None => ProgressFence::Legacy,
@@ -395,6 +413,21 @@ pub(crate) async fn progress(
             // Only household history is broadcast (a named viewer's lives on their lease).
             if changed > 0 && household {
                 state.hub.broadcast_progress(&progress);
+                // Non-blocking opt-in outbound scrobble to Jellyfin/Plex adapters.
+                // Only fired for household progress after Turso commits, never for debrid/local plays.
+                if !skip_adapter_scrobble {
+                    state.adapters.enqueue_scrobble(crate::adapters::ScrobbleEvent::Progress {
+                        media_id: progress.media_id.clone(),
+                        kind: progress.kind,
+                        season: progress.season,
+                        episode: progress.episode,
+                        position_secs: progress.position_secs,
+                        duration_secs: progress.duration_secs,
+                        watched: progress.watched,
+                        stopped: report.playback_stopped,
+                        origin_adapter,
+                    });
+                }
             }
             if let Some((tmdb_id, season)) = target
                 && !state.air_ledger_covers(tmdb_id, season)
@@ -598,6 +631,19 @@ pub(crate) async fn source_subtitles(
             "en".into(),
         ];
         return Some(crate::local::stream::subtitles_for(&state.local.tickets, local, &sidecars, &langs));
+    }
+    if let Some((adapter_src, adapters)) = source.adapter() {
+        let langs = [
+            preferred_subtitle_lang.unwrap_or("en").to_string(),
+            "en".into(),
+        ];
+        if let Ok(tracks) = adapters
+            .subtitle_tracks(&state.db, &adapter_src.variant_uid, &langs)
+            .await
+            && !tracks.is_empty()
+        {
+            return Some(tracks);
+        }
     }
     let (kind, imdb, tmdb, season, episode) = state
         .subtitle_coordinates_for_media(media_id, season, episode)

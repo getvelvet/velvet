@@ -8,7 +8,7 @@ use crate::local::validate_libraries;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
-use velvet_plugins::{AddonSecret, SecretConfig};
+use velvet_plugins::{AdapterSecret, AddonSecret, SecretConfig};
 
 pub(crate) const ADMIN_TOKEN_FILE: &str = "admin.token";
 
@@ -462,6 +462,7 @@ fn encode_secrets(secrets: &SecretConfig) -> Result<String> {
     let encode_error = || anyhow!("could not encode secrets");
     let mut base = secrets.clone();
     let addons = std::mem::take(&mut base.addons);
+    let adapters = std::mem::take(&mut base.adapters);
     let mut table = toml::Table::try_from(&base).map_err(|_| encode_error())?;
     if !addons.is_empty() {
         let mut encoded = toml::Table::new();
@@ -478,7 +479,28 @@ fn encode_secrets(secrets: &SecretConfig) -> Result<String> {
             };
             encoded.insert(id, value);
         }
-        table.insert("addons".into(), toml::Value::Table(encoded));
+        if !encoded.is_empty() {
+            table.insert("addons".into(), toml::Value::Table(encoded));
+        }
+    }
+    if !adapters.is_empty() {
+        let mut encoded = toml::Table::new();
+        for (id, adapter) in adapters {
+            if adapter.from_env {
+                continue;
+            }
+            let value = match (&adapter.preserved_toml, &adapter.problem) {
+                (Some(raw), _) => restore_addon_value(raw).ok_or_else(encode_error)?,
+                (None, Some(_)) => bail!(
+                    "secrets.toml has an adapter entry Velvet cannot rewrite without losing data; fix the [adapters] section on the brain host"
+                ),
+                (None, None) => toml::Value::try_from(&adapter).map_err(|_| encode_error())?,
+            };
+            encoded.insert(id, value);
+        }
+        if !encoded.is_empty() {
+            table.insert("adapters".into(), toml::Value::Table(encoded));
+        }
     }
     toml::to_string_pretty(&table).map_err(|_| encode_error())
 }
@@ -505,6 +527,16 @@ pub fn set_addon(secrets: &mut SecretConfig, id: &str, addon: AddonSecret) {
 /// Remove an addon entry; `true` when it existed.
 pub fn remove_addon(secrets: &mut SecretConfig, id: &str) -> bool {
     secrets.addons.remove(id).is_some()
+}
+
+/// Insert or replace a media-server adapter entry.
+pub fn set_adapter(secrets: &mut SecretConfig, id: &str, adapter: AdapterSecret) {
+    secrets.adapters.insert(id.to_string(), adapter);
+}
+
+/// Remove a media-server adapter entry; `true` when it existed.
+pub fn remove_adapter(secrets: &mut SecretConfig, id: &str) -> bool {
+    secrets.adapters.remove(id).is_some()
 }
 
 pub fn write_brain_config_atomic(path: &Path, document: &toml_edit::DocumentMut) -> Result<()> {
@@ -796,6 +828,11 @@ struct SecretKeySection {
     /// to load.
     #[serde(default)]
     addons: Option<toml::Value>,
+    /// Parsed per entry (see [`parse_adapter_entry`]) so one malformed adapter
+    /// (or a non-table `adapters` key) cannot make the whole secrets file fail
+    /// to load.
+    #[serde(default)]
+    adapters: Option<toml::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -970,6 +1007,105 @@ fn apply_secrets_file(secrets: &mut SecretConfig, file: SecretsFile) {
             }
         }
     }
+    for section in [
+        file.root.adapters,
+        file.secrets.adapters,
+        file.api_keys.adapters,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let toml::Value::Table(entries) = section else {
+            secrets.adapters.insert(
+                "#adapters".into(),
+                AdapterSecret {
+                    problem: Some("`adapters` must be a table of [adapters.<id>] entries".into()),
+                    ..Default::default()
+                },
+            );
+            continue;
+        };
+        for (id, value) in entries {
+            match secrets.adapters.get_mut(&id) {
+                Some(existing) => {
+                    existing.problem = Some(
+                        "this adapter id is defined in more than one section of secrets.toml"
+                            .into(),
+                    );
+                    existing.preserved_toml = None;
+                }
+                None => {
+                    secrets.adapters.insert(id, parse_adapter_entry(value));
+                }
+            }
+        }
+    }
+}
+
+const ADAPTER_KEYS: &[&str] = &[
+    "kind",
+    "url",
+    "name",
+    "token",
+    "username",
+    "password",
+    "user_id",
+    "server_id",
+    "libraries",
+    "allow_private_network",
+    "sync_watch_state",
+    "import_watch_state",
+    "timeout_ms",
+    "enabled",
+];
+
+fn parse_adapter_entry(value: toml::Value) -> AdapterSecret {
+    let preserve = |value: &toml::Value, problem: String| AdapterSecret {
+        problem: Some(problem),
+        preserved_toml: preserve_addon_value(value),
+        ..Default::default()
+    };
+    let toml::Value::Table(table) = &value else {
+        return preserve(&value, "each [adapters.<id>] entry must be a table".into());
+    };
+    if let Some(key) = table
+        .keys()
+        .find(|key| !ADAPTER_KEYS.contains(&key.as_str()))
+    {
+        let shown = if key.len() <= 40
+            && key
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_')
+        {
+            format!("unknown key `{key}`")
+        } else {
+            "unknown key".to_string()
+        };
+        return preserve(&value, format!("{shown} in adapter configuration"));
+    }
+    match AdapterSecret::deserialize(value.clone()) {
+        Ok(adapter) if adapter.url.trim().is_empty() => {
+            preserve(&value, "adapter url is missing".into())
+        }
+        Ok(adapter)
+            if adapter.kind == velvet_proto::AdapterKind::Plex && adapter.password.is_some() =>
+        {
+            preserve(&value, "plex adapters use token, not password".into())
+        }
+        Ok(adapter)
+            if adapter.kind == velvet_proto::AdapterKind::Webdav && adapter.sync_watch_state =>
+        {
+            preserve(
+                &value,
+                "webdav adapters do not support sync_watch_state".into(),
+            )
+        }
+        Ok(adapter) => adapter,
+        Err(_) => preserve(
+            &value,
+            "invalid adapter field types; expected kind (jellyfin|plex|webdav), url, and valid option types".into(),
+        ),
+    }
 }
 
 const ADDON_KEYS: &[&str] = &["url", "name", "allow_private_network", "timeout_ms"];
@@ -1127,8 +1263,120 @@ fn apply_secret_env(secrets: &mut SecretConfig) {
             secrets.extra_slots.insert(slot.into(), value);
         }
     }
-    let vars = std::env::vars_os().filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)));
-    apply_addon_env(secrets, vars);
+    let vars: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
+    apply_addon_env(secrets, vars.iter().cloned());
+    apply_adapter_env(secrets, vars);
+}
+
+/// Apply `VELVET_ADAPTER_<ID>_<SUFFIX>` environment overrides.
+/// Suffixes are matched longest-first so `_USERNAME` never collides with `_NAME`.
+/// Touched adapters are marked `from_env`: read-only over HTTP and never persisted.
+pub(crate) fn apply_adapter_env(
+    secrets: &mut SecretConfig,
+    vars: impl IntoIterator<Item = (String, String)>,
+) {
+    const SUFFIXES: &[&str] = &[
+        "_ALLOW_PRIVATE_NETWORK",
+        "_IMPORT_WATCH_STATE",
+        "_SYNC_WATCH_STATE",
+        "_TIMEOUT_MS",
+        "_SERVER_ID",
+        "_USERNAME",
+        "_PASSWORD",
+        "_USER_ID",
+        "_ENABLED",
+        "_TOKEN",
+        "_KIND",
+        "_NAME",
+        "_URL",
+    ];
+    let mut found: BTreeMap<String, Vec<(&'static str, String)>> = BTreeMap::new();
+    for (key, value) in vars {
+        let Some(rest) = key.strip_prefix("VELVET_ADAPTER_") else {
+            continue;
+        };
+        let Some((suffix, raw_id)) = SUFFIXES
+            .iter()
+            .find_map(|s| rest.strip_suffix(s).map(|id| (*s, id)))
+        else {
+            continue;
+        };
+        let id = raw_id.to_ascii_lowercase().replace('_', "-");
+        if !velvet_plugins::valid_adapter_id(&id)
+            || raw_id.bytes().any(|b| b.is_ascii_lowercase())
+        {
+            continue;
+        }
+        if let Some(value) = non_empty(value) {
+            found.entry(id).or_default().push((suffix, value));
+        }
+    }
+    for (id, values) in found {
+        let had_existing = secrets.adapters.contains_key(&id);
+        let adapter = secrets.adapters.entry(id).or_default();
+        adapter.from_env = true;
+        adapter.problem = None;
+        adapter.preserved_toml = None;
+        let mut saw_kind = had_existing;
+        for (suffix, value) in values {
+            match suffix {
+                "_URL" => adapter.url = value,
+                "_NAME" => adapter.name = Some(value),
+                "_TOKEN" => adapter.token = Some(value),
+                "_USERNAME" => adapter.username = Some(value),
+                "_PASSWORD" => adapter.password = Some(value),
+                "_USER_ID" => adapter.user_id = Some(value),
+                "_SERVER_ID" => adapter.server_id = Some(value),
+                "_KIND" => match velvet_proto::AdapterKind::parse(&value) {
+                    Some(k) => {
+                        adapter.kind = k;
+                        saw_kind = true;
+                    }
+                    None => {
+                        adapter.problem =
+                            Some("KIND must be jellyfin, plex, or webdav".into());
+                    }
+                },
+                "_ALLOW_PRIVATE_NETWORK" => match value.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => adapter.allow_private_network = true,
+                    "0" | "false" | "no" | "off" => adapter.allow_private_network = false,
+                    _ => {
+                        adapter.problem =
+                            Some("ALLOW_PRIVATE_NETWORK must be true or false".into());
+                    }
+                },
+                "_SYNC_WATCH_STATE" => match value.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => adapter.sync_watch_state = true,
+                    "0" | "false" | "no" | "off" => adapter.sync_watch_state = false,
+                    _ => {
+                        adapter.problem = Some("SYNC_WATCH_STATE must be true or false".into());
+                    }
+                },
+                "_IMPORT_WATCH_STATE" => match value.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => adapter.import_watch_state = true,
+                    "0" | "false" | "no" | "off" => adapter.import_watch_state = false,
+                    _ => {
+                        adapter.problem = Some("IMPORT_WATCH_STATE must be true or false".into());
+                    }
+                },
+                "_ENABLED" => match value.to_ascii_lowercase().as_str() {
+                    "1" | "true" | "yes" | "on" => adapter.enabled = true,
+                    "0" | "false" | "no" | "off" => adapter.enabled = false,
+                    _ => adapter.problem = Some("ENABLED must be true or false".into()),
+                },
+                "_TIMEOUT_MS" => match value.parse::<u64>() {
+                    Ok(ms) => adapter.timeout_ms = Some(ms),
+                    Err(_) => adapter.problem = Some("TIMEOUT_MS must be an integer".into()),
+                },
+                _ => {}
+            }
+        }
+        if adapter.problem.is_none() && (adapter.url.trim().is_empty() || !saw_kind) {
+            adapter.problem = Some("VELVET_ADAPTER_<ID>_KIND and _URL must be set".into());
+        }
+    }
 }
 
 /// Apply `VELVET_ADDON_<ID>_URL|_NAME|_ALLOW_PRIVATE_NETWORK|_TIMEOUT_MS`.

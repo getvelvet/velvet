@@ -1,0 +1,1333 @@
+//! Plex Media Server adapter implementation.
+//!
+//! - Auth via `X-Plex-Token` + `X-Plex-Client-Identifier` headers ONLY (never in query strings).
+//! - Requests `Accept: application/json`, with bounded XXE-proof XML fallback (`xml.rs`) for
+//!   older or proxy-rewritten PMS responses.
+//! - Enumerates `/library/sections` -> movies (`/all?includeGuids=1`) & episodes
+//!   (`/allLeaves?includeGuids=1` with per-show fallback), normalizes modern + legacy Plex GUIDs
+//!   (`tmdb://`, `imdb://`, `tvdb://`, `com.plexapp.agents.*`), extracts `Media`/`Part`/`Stream`
+//!   facts for Goose v2, relays original `/library/parts/{id}/file` byte ranges, and supports
+//!   opt-in `/:/timeline` + `/:/scrobble` / `/:/unscrobble`.
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use axum::http::Method;
+use chrono::{DateTime, Utc};
+use serde::Deserialize;
+use velvet_artwork::ArtworkVariant;
+use velvet_db::ReleaseFactsRow;
+use velvet_plugins::{AdapterSecret, adapter_timeout_ms, sanitize_label};
+use velvet_proto::{AdapterKind, MediaKind};
+
+use super::proxy::{AdapterError, AdapterHttp, AdapterRequest, AdapterSource, AdapterUrl};
+use super::xml::{XmlNode, parse_xml};
+use super::{
+    AdapterProbeResult, RawAdapterItem, RawAdapterVariant, RawWatchObservation,
+    clamp_str, normalize_audio_codec, normalize_container, normalize_sub_codec,
+    normalize_video_codec, parse_positive_i64,
+};
+use crate::preflight::{AudioTrackJson, EVIDENCE_HDR, EVIDENCE_TRACKS_COMPLETE, SubTrackJson};
+
+const MAX_API_BYTES: usize = 8 * 1024 * 1024;
+const PAGE_SIZE: usize = 500;
+const MAX_PAGES: usize = 100;
+const MAX_ITEMS: usize = 50_000;
+
+fn plex_headers(secret: &AdapterSecret, device_id: &str) -> Result<Vec<(String, String)>, AdapterError> {
+    let token = secret
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or(AdapterError::Unauthorized)?;
+    Ok(vec![
+        ("X-Plex-Token".into(), token.to_owned()),
+        ("X-Plex-Client-Identifier".into(), device_id.to_owned()),
+        ("X-Plex-Product".into(), "Velvet".into()),
+        ("X-Plex-Version".into(), env!("VELVET_VERSION").into()),
+        ("Accept".into(), "application/json".into()),
+    ])
+}
+
+pub(crate) fn valid_plex_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 20 && key.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Validate a Plex part locator strictly as `/library/parts/<digits>/...` (no traversal,
+/// no query/fragment, no cross-endpoint paths).
+pub(crate) fn valid_plex_part_key(key: &str) -> Option<Vec<&str>> {
+    let stripped = key.strip_prefix('/')?;
+    if stripped.contains('?') || stripped.contains('#') || stripped.contains('\\') {
+        return None;
+    }
+    let segs: Vec<&str> = stripped.split('/').collect();
+    if segs.len() < 4 || segs[0] != "library" || segs[1] != "parts" || !valid_plex_key(segs[2]) {
+        return None;
+    }
+    if segs.iter().any(|s| s.is_empty() || *s == "." || *s == "..") {
+        return None;
+    }
+    Some(segs)
+}
+
+fn de_opt_i64_or_str<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum NumOrStr {
+        Int(i64),
+        Uint(u64),
+        Str(String),
+    }
+    Ok(match Option::<NumOrStr>::deserialize(deserializer)? {
+        Some(NumOrStr::Int(v)) => Some(v),
+        Some(NumOrStr::Uint(v)) => i64::try_from(v).ok(),
+        Some(NumOrStr::Str(s)) => s.trim().parse::<i64>().ok(),
+        None => None,
+    })
+}
+
+fn de_opt_usize_or_str<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(de_opt_i64_or_str(deserializer)?.and_then(|v| usize::try_from(v).ok()))
+}
+
+fn de_opt_u32_or_str<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(de_opt_i64_or_str(deserializer)?.and_then(|v| u32::try_from(v).ok()))
+}
+
+fn de_opt_u8_or_str<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(de_opt_i64_or_str(deserializer)?.and_then(|v| u8::try_from(v).ok()))
+}
+
+fn de_opt_bool_or_int<'de, D>(deserializer: D) -> Result<Option<bool>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum BoolOrInt {
+        Bool(bool),
+        Int(i64),
+        Str(String),
+    }
+    Ok(match Option::<BoolOrInt>::deserialize(deserializer)? {
+        Some(BoolOrInt::Bool(b)) => Some(b),
+        Some(BoolOrInt::Int(v)) => Some(v != 0),
+        Some(BoolOrInt::Str(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        },
+        None => None,
+    })
+}
+
+#[derive(Deserialize)]
+struct PlexEnvelope {
+    #[serde(rename = "MediaContainer")]
+    media_container: PlexContainer,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PlexContainer {
+    #[serde(default)]
+    friendly_name: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    machine_identifier: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_usize_or_str")]
+    total_size: Option<usize>,
+    #[serde(rename = "Directory", default)]
+    directory: Vec<PlexDirectory>,
+    #[serde(rename = "Metadata", default)]
+    metadata: Vec<PlexMetadata>,
+}
+
+#[derive(Deserialize, Default)]
+struct PlexDirectory {
+    #[serde(default)]
+    key: String,
+    #[serde(default)]
+    title: String,
+    #[serde(rename = "type", default)]
+    section_type: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PlexMetadata {
+    #[serde(default)]
+    rating_key: String,
+    #[serde(default)]
+    grandparent_rating_key: Option<String>,
+    #[serde(default)]
+    grandparent_title: Option<String>,
+    #[serde(rename = "type", default)]
+    item_type: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    year: Option<i64>,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    duration: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    parent_index: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    index: Option<i64>,
+    #[serde(default)]
+    guid: Option<String>,
+    #[serde(default)]
+    thumb: Option<String>,
+    #[serde(default)]
+    art: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    added_at: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    view_offset: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    view_count: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    last_viewed_at: Option<i64>,
+    #[serde(rename = "Genre", default)]
+    genres: Vec<PlexTag>,
+    #[serde(rename = "Guid", default)]
+    guids: Vec<PlexGuid>,
+    #[serde(rename = "Media", default)]
+    media: Vec<PlexMedia>,
+}
+
+#[derive(Deserialize, Default)]
+struct PlexTag {
+    #[serde(default)]
+    tag: String,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct PlexGuid {
+    #[serde(default)]
+    pub(crate) id: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PlexMedia {
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    id: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    duration: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    bitrate: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    width: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    height: Option<i64>,
+    #[serde(default)]
+    video_codec: Option<String>,
+    #[serde(default)]
+    audio_codec: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_u8_or_str")]
+    audio_channels: Option<u8>,
+    #[serde(default)]
+    container: Option<String>,
+    #[serde(rename = "Part", default)]
+    parts: Vec<PlexPart>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PlexPart {
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    id: Option<i64>,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    file: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    size: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    duration: Option<i64>,
+    #[serde(default)]
+    container: Option<String>,
+    #[serde(rename = "Stream", default)]
+    streams: Vec<PlexStream>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct PlexStream {
+    #[serde(default, deserialize_with = "de_opt_u32_or_str")]
+    id: Option<u32>,
+    #[serde(default, deserialize_with = "de_opt_u8_or_str")]
+    stream_type: Option<u8>,
+    #[serde(default)]
+    codec: Option<String>,
+    #[serde(default)]
+    profile: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    width: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    height: Option<i64>,
+    #[serde(default, deserialize_with = "de_opt_i64_or_str")]
+    bit_depth: Option<i64>,
+    #[serde(default)]
+    color_trc: Option<String>,
+    #[serde(rename = "DOVIPresent", default, deserialize_with = "de_opt_bool_or_int")]
+    dovi_present: Option<bool>,
+    #[serde(rename = "DOVIProfile", default, deserialize_with = "de_opt_i64_or_str")]
+    dovi_profile: Option<i64>,
+    #[serde(rename = "DOVIBLCompatID", default, deserialize_with = "de_opt_i64_or_str")]
+    dovi_bl_compat_id: Option<i64>,
+    #[serde(rename = "DOVIELPresent", default, deserialize_with = "de_opt_bool_or_int")]
+    dovi_el_present: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_u8_or_str")]
+    channels: Option<u8>,
+    #[serde(default)]
+    language_code: Option<String>,
+    #[serde(default)]
+    display_title: Option<String>,
+    #[serde(default, deserialize_with = "de_opt_bool_or_int")]
+    default: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_bool_or_int")]
+    forced: Option<bool>,
+    #[serde(default, deserialize_with = "de_opt_bool_or_int")]
+    hearing_impaired: Option<bool>,
+}
+
+fn parse_plex_container(body: &[u8]) -> Result<PlexContainer, AdapterError> {
+    if let Ok(env) = serde_json::from_slice::<PlexEnvelope>(body) {
+        return Ok(env.media_container);
+    }
+    // Bounded XML fallback for PMS instances returning XML despite Accept: application/json.
+    let root = parse_xml(body).map_err(|_| AdapterError::NotAServer(AdapterKind::Plex))?;
+    if root.local_name != "MediaContainer" {
+        return Err(AdapterError::NotAServer(AdapterKind::Plex));
+    }
+    Ok(container_from_xml(&root))
+}
+
+fn container_from_xml(root: &XmlNode) -> PlexContainer {
+    let mut c = PlexContainer {
+        friendly_name: root.attr("friendlyName").map(str::to_owned),
+        version: root.attr("version").map(str::to_owned),
+        machine_identifier: root.attr("machineIdentifier").map(str::to_owned),
+        total_size: root.attr("totalSize").and_then(|s| s.parse().ok()),
+        directory: Vec::new(),
+        metadata: Vec::new(),
+    };
+    for child in &root.children {
+        match child.local_name.as_str() {
+            "Directory" => {
+                if let (Some(key), Some(title), Some(ty)) = (
+                    child.attr("key"),
+                    child.attr("title"),
+                    child.attr("type"),
+                ) {
+                    if matches!(ty, "movie" | "show") && child.attr("ratingKey").is_none() {
+                        c.directory.push(PlexDirectory {
+                            key: key.to_owned(),
+                            title: title.to_owned(),
+                            section_type: ty.to_owned(),
+                        });
+                    } else {
+                        c.metadata.push(metadata_from_xml(child));
+                    }
+                }
+            }
+            "Video" => c.metadata.push(metadata_from_xml(child)),
+            _ => {}
+        }
+    }
+    c
+}
+
+fn metadata_from_xml(node: &XmlNode) -> PlexMetadata {
+    let mut m = PlexMetadata {
+        rating_key: node.attr("ratingKey").unwrap_or("").to_owned(),
+        grandparent_rating_key: node.attr("grandparentRatingKey").map(str::to_owned),
+        grandparent_title: node.attr("grandparentTitle").map(str::to_owned),
+        item_type: node.attr("type").unwrap_or("").to_owned(),
+        title: node.attr("title").unwrap_or("").to_owned(),
+        year: node.attr("year").and_then(|s| s.parse().ok()),
+        summary: node.attr("summary").map(str::to_owned),
+        duration: node.attr("duration").and_then(|s| s.parse().ok()),
+        parent_index: node.attr("parentIndex").and_then(|s| s.parse().ok()),
+        index: node.attr("index").and_then(|s| s.parse().ok()),
+        guid: node.attr("guid").map(str::to_owned),
+        thumb: node.attr("thumb").map(str::to_owned),
+        art: node.attr("art").map(str::to_owned),
+        added_at: node.attr("addedAt").and_then(|s| s.parse().ok()),
+        view_offset: node.attr("viewOffset").and_then(|s| s.parse().ok()),
+        view_count: node.attr("viewCount").and_then(|s| s.parse().ok()),
+        last_viewed_at: node.attr("lastViewedAt").and_then(|s| s.parse().ok()),
+        ..Default::default()
+    };
+    for child in &node.children {
+        match child.local_name.as_str() {
+            "Genre" => {
+                if let Some(t) = child.attr("tag") {
+                    m.genres.push(PlexTag { tag: t.to_owned() });
+                }
+            }
+            "Guid" => {
+                if let Some(id) = child.attr("id") {
+                    m.guids.push(PlexGuid { id: id.to_owned() });
+                }
+            }
+            "Media" => {
+                let mut media = PlexMedia {
+                    id: child.attr("id").and_then(|s| s.parse().ok()),
+                    duration: child.attr("duration").and_then(|s| s.parse().ok()),
+                    bitrate: child.attr("bitrate").and_then(|s| s.parse().ok()),
+                    width: child.attr("width").and_then(|s| s.parse().ok()),
+                    height: child.attr("height").and_then(|s| s.parse().ok()),
+                    video_codec: child.attr("videoCodec").map(str::to_owned),
+                    audio_codec: child.attr("audioCodec").map(str::to_owned),
+                    audio_channels: child.attr("audioChannels").and_then(|s| s.parse().ok()),
+                    container: child.attr("container").map(str::to_owned),
+                    parts: Vec::new(),
+                };
+                for part_node in child.children_named(None, "Part") {
+                    let mut part = PlexPart {
+                        id: part_node.attr("id").and_then(|s| s.parse().ok()),
+                        key: part_node.attr("key").map(str::to_owned),
+                        file: part_node.attr("file").map(str::to_owned),
+                        size: part_node.attr("size").and_then(|s| s.parse().ok()),
+                        duration: part_node.attr("duration").and_then(|s| s.parse().ok()),
+                        container: part_node.attr("container").map(str::to_owned),
+                        streams: Vec::new(),
+                    };
+                    for sn in part_node.children_named(None, "Stream") {
+                        part.streams.push(PlexStream {
+                            id: sn.attr("id").and_then(|s| s.parse().ok()),
+                            stream_type: sn.attr("streamType").and_then(|s| s.parse().ok()),
+                            codec: sn.attr("codec").map(str::to_owned),
+                            profile: sn.attr("profile").map(str::to_owned),
+                            width: sn.attr("width").and_then(|s| s.parse().ok()),
+                            height: sn.attr("height").and_then(|s| s.parse().ok()),
+                            bit_depth: sn.attr("bitDepth").and_then(|s| s.parse().ok()),
+                            color_trc: sn.attr("colorTrc").map(str::to_owned),
+                            dovi_present: sn.attr("DOVIPresent").map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                            dovi_profile: sn.attr("DOVIProfile").and_then(|s| s.parse().ok()),
+                            dovi_bl_compat_id: sn.attr("DOVIBLCompatID").and_then(|s| s.parse().ok()),
+                            dovi_el_present: sn.attr("DOVIELPresent").map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                            channels: sn.attr("channels").and_then(|s| s.parse().ok()),
+                            language_code: sn.attr("languageCode").map(str::to_owned),
+                            display_title: sn.attr("displayTitle").map(str::to_owned),
+                            default: sn.attr("default").map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                            forced: sn.attr("forced").map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                            hearing_impaired: sn.attr("hearingImpaired").map(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+                        });
+                    }
+                    media.parts.push(part);
+                }
+                m.media.push(media);
+            }
+            _ => {}
+        }
+    }
+    m
+}
+
+pub async fn probe(
+    http: &AdapterHttp,
+    secret: &AdapterSecret,
+    device_id: &str,
+) -> Result<AdapterProbeResult, AdapterError> {
+    let base = AdapterUrl::parse(&secret.url, secret.scope())?;
+    let timeout = Duration::from_millis(adapter_timeout_ms(secret.timeout_ms));
+    let headers = plex_headers(secret, device_id)?;
+
+    let root_resp = http
+        .execute_capped(
+            secret.scope(),
+            AdapterRequest {
+                method: Method::GET,
+                url: base.as_url().clone(),
+                headers: headers.clone(),
+                body: None,
+                timeout,
+                allow_public_media_redirect: false,
+                webdav_root_prefix: None,
+            },
+            MAX_API_BYTES,
+        )
+        .await?;
+    if root_resp.status == 401 || root_resp.status == 403 {
+        return Err(AdapterError::Unauthorized);
+    }
+    if !(200..300).contains(&root_resp.status) {
+        return Err(AdapterError::Status(root_resp.status));
+    }
+    let root = parse_plex_container(&root_resp.body)?;
+    if let Some(pinned) = secret.server_id.as_deref().filter(|s| !s.is_empty())
+        && root.machine_identifier.as_deref() != Some(pinned)
+    {
+        return Err(AdapterError::ServerMismatch);
+    }
+
+    let sec_url = base.join_segments(&["library", "sections"], &[])?;
+    let sec_resp = http
+        .execute_capped(
+            secret.scope(),
+            AdapterRequest {
+                method: Method::GET,
+                url: sec_url,
+                headers,
+                body: None,
+                timeout,
+                allow_public_media_redirect: false,
+                webdav_root_prefix: None,
+            },
+            MAX_API_BYTES,
+        )
+        .await?;
+    if sec_resp.status == 401 || sec_resp.status == 403 {
+        return Err(AdapterError::Unauthorized);
+    }
+    let mut libraries = Vec::new();
+    if (200..300).contains(&sec_resp.status)
+        && let Ok(sec) = parse_plex_container(&sec_resp.body)
+    {
+        for dir in sec.directory {
+            if matches!(dir.section_type.as_str(), "movie" | "show")
+                && let Some(label) = sanitize_label(&dir.title)
+            {
+                libraries.push(label);
+            }
+        }
+    }
+
+    Ok(AdapterProbeResult {
+        server_id: root.machine_identifier,
+        server_name: root.friendly_name.as_deref().and_then(sanitize_label),
+        server_version: root.version.as_deref().and_then(sanitize_label),
+        resolved_user_id: None,
+        libraries,
+        lan: base.is_lan_host(),
+    })
+}
+
+type ShowMeta = (Option<i64>, Option<String>, Option<i64>, Vec<String>);
+
+pub async fn sync_inventory(
+    http: &AdapterHttp,
+    secret: &AdapterSecret,
+    device_id: &str,
+) -> Result<(AdapterProbeResult, Vec<RawAdapterItem>, bool), AdapterError> {
+    let probe_res = probe(http, secret, device_id).await?;
+    let base = AdapterUrl::parse(&secret.url, secret.scope())?;
+    let timeout = Duration::from_millis(adapter_timeout_ms(secret.timeout_ms));
+    let headers = plex_headers(secret, device_id)?;
+
+    let sec_url = base.join_segments(&["library", "sections"], &[])?;
+    let sec_resp = http
+        .execute_capped(
+            secret.scope(),
+            AdapterRequest {
+                method: Method::GET,
+                url: sec_url,
+                headers: headers.clone(),
+                body: None,
+                timeout,
+                allow_public_media_redirect: false,
+                webdav_root_prefix: None,
+            },
+            MAX_API_BYTES,
+        )
+        .await?;
+    if sec_resp.status == 401 || sec_resp.status == 403 {
+        return Err(AdapterError::Unauthorized);
+    }
+    if !(200..300).contains(&sec_resp.status) {
+        return Err(AdapterError::Status(sec_resp.status));
+    }
+    let sections = parse_plex_container(&sec_resp.body)?.directory;
+
+    let filter: HashSet<String> = secret
+        .libraries
+        .iter()
+        .map(|l| l.trim().to_ascii_lowercase())
+        .collect();
+
+    let mut raw_items = Vec::new();
+    let mut seen_keys = HashSet::new();
+    let mut complete = true;
+
+    for section in sections {
+        if !matches!(section.section_type.as_str(), "movie" | "show") {
+            continue;
+        }
+        if !valid_plex_key(&section.key) {
+            continue;
+        }
+        if !filter.is_empty()
+            && !filter.contains(&section.title.trim().to_ascii_lowercase())
+            && !filter.contains(&section.key)
+        {
+            continue;
+        }
+
+        if section.section_type == "movie" {
+            let (movies, sec_complete) = fetch_paged_metadata(
+                http,
+                &base,
+                secret.scope(),
+                &headers,
+                &["library", "sections", &section.key, "all"],
+                timeout,
+            )
+            .await?;
+            complete &= sec_complete;
+            for item in movies {
+                if !valid_plex_key(&item.rating_key) || !seen_keys.insert(item.rating_key.clone()) {
+                    continue;
+                }
+                if let Some(raw) = convert_plex_item(item, None, secret.import_watch_state) {
+                    raw_items.push(raw);
+                    if raw_items.len() >= MAX_ITEMS {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+        } else {
+            // Show section: first fetch show metadata for show-level GUIDs + genres.
+            let (shows, shows_complete) = fetch_paged_metadata(
+                http,
+                &base,
+                secret.scope(),
+                &headers,
+                &["library", "sections", &section.key, "all"],
+                timeout,
+            )
+            .await?;
+            complete &= shows_complete;
+
+            let mut show_map: HashMap<String, ShowMeta> = HashMap::new();
+            let mut show_keys = Vec::new();
+            for show in shows {
+                if !valid_plex_key(&show.rating_key) {
+                    continue;
+                }
+                let ids = parse_plex_guids(show.guid.as_deref(), &show.guids);
+                let genres: Vec<String> = show
+                    .genres
+                    .into_iter()
+                    .filter_map(|g| sanitize_label(&g.tag))
+                    .collect();
+                show_keys.push(show.rating_key.clone());
+                show_map.insert(show.rating_key, (ids.0, ids.1, ids.2, genres));
+            }
+
+            // Try section-level allLeaves first (1 round trip instead of N per-show calls).
+            let episodes_res = fetch_paged_metadata(
+                http,
+                &base,
+                secret.scope(),
+                &headers,
+                &["library", "sections", &section.key, "allLeaves"],
+                timeout,
+            )
+            .await;
+
+            let (episodes, ep_complete) = match episodes_res {
+                Ok((eps, c)) if !eps.is_empty() || show_keys.is_empty() => (eps, c),
+                _ => {
+                    // Fallback: per-show /library/metadata/{ratingKey}/allLeaves.
+                    let mut all_eps = Vec::new();
+                    let mut all_ok = true;
+                    for key in &show_keys {
+                        match fetch_paged_metadata(
+                            http,
+                            &base,
+                            secret.scope(),
+                            &headers,
+                            &["library", "metadata", key, "allLeaves"],
+                            timeout,
+                        )
+                        .await
+                        {
+                            Ok((eps, c)) => {
+                                all_eps.extend(eps);
+                                all_ok &= c;
+                            }
+                            Err(_) => all_ok = false,
+                        }
+                    }
+                    (all_eps, all_ok)
+                }
+            };
+            complete &= ep_complete;
+
+            for ep in episodes {
+                if !valid_plex_key(&ep.rating_key) || !seen_keys.insert(ep.rating_key.clone()) {
+                    continue;
+                }
+                let parent = ep
+                    .grandparent_rating_key
+                    .as_deref()
+                    .and_then(|k| show_map.get(k));
+                if let Some(raw) = convert_plex_item(ep, parent, secret.import_watch_state) {
+                    raw_items.push(raw);
+                    if raw_items.len() >= MAX_ITEMS {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !complete {
+            break;
+        }
+    }
+
+    Ok((probe_res, raw_items, complete))
+}
+
+async fn fetch_paged_metadata(
+    http: &AdapterHttp,
+    base: &AdapterUrl,
+    scope: velvet_plugins::NetworkScope,
+    headers: &[(String, String)],
+    segments: &[&str],
+    timeout: Duration,
+) -> Result<(Vec<PlexMetadata>, bool), AdapterError> {
+    let mut out = Vec::new();
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut start = 0usize;
+    let mut complete = true;
+
+    for page_idx in 0..MAX_PAGES {
+        let start_s = start.to_string();
+        let size_s = PAGE_SIZE.to_string();
+        let url = base.join_segments(
+            segments,
+            &[
+                ("includeGuids", "1"),
+                ("X-Plex-Container-Start", &start_s),
+                ("X-Plex-Container-Size", &size_s),
+            ],
+        )?;
+        let resp = http
+            .execute_capped(
+                scope,
+                AdapterRequest {
+                    method: Method::GET,
+                    url,
+                    headers: headers.to_vec(),
+                    body: None,
+                    timeout,
+                    allow_public_media_redirect: false,
+                    webdav_root_prefix: None,
+                },
+                MAX_API_BYTES,
+            )
+            .await?;
+        if resp.status == 401 || resp.status == 403 {
+            return Err(AdapterError::Unauthorized);
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(AdapterError::Status(resp.status));
+        }
+        let header_total = resp
+            .headers
+            .get("x-plex-container-total-size")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        let header_start = resp
+            .headers
+            .get("x-plex-container-start")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        if let Some(hs) = header_start
+            && hs != start
+        {
+            // Server ignored our offset and returned a different page.
+            complete = false;
+            break;
+        }
+        let container = parse_plex_container(&resp.body)?;
+        let got = container.metadata.len();
+        let total = container.total_size.or(header_total);
+        if got == 0 {
+            if let Some(t) = total
+                && start < t
+            {
+                complete = false;
+            }
+            break;
+        }
+        let mut newly_added = 0usize;
+        for m in container.metadata {
+            if seen_keys.insert(m.rating_key.clone()) {
+                newly_added += 1;
+                out.push(m);
+            }
+        }
+        if newly_added == 0 {
+            // Repeated page with no forward progress: stop and mark incomplete.
+            complete = false;
+            break;
+        }
+        if let Some(t) = total {
+            if start + got >= t {
+                break;
+            }
+        } else if got < PAGE_SIZE {
+            // No total header/body field, but server returned a short final page.
+            break;
+        }
+        start += got;
+        if page_idx + 1 == MAX_PAGES {
+            complete = false;
+        }
+    }
+    Ok((out, complete))
+}
+
+/// Normalize modern (`tmdb://123`, `imdb://tt123`, `tvdb://456`) and legacy
+/// (`com.plexapp.agents.imdb://tt123?lang=en`, `com.plexapp.agents.themoviedb://123`) Plex GUIDs.
+pub(crate) fn parse_plex_guids(
+    primary: Option<&str>,
+    guids: &[PlexGuid],
+) -> (Option<i64>, Option<String>, Option<i64>) {
+    let mut tmdb = None;
+    let mut imdb = None;
+    let mut tvdb = None;
+    let all = guids
+        .iter()
+        .map(|g| g.id.as_str())
+        .chain(primary);
+    for raw in all {
+        let trimmed = raw.trim();
+        let without_q = trimmed.split('?').next().unwrap_or(trimmed);
+        let Some((scheme, rest)) = without_q.split_once("://") else {
+            continue;
+        };
+        let head = rest.split('/').next().unwrap_or(rest).trim();
+        match scheme.to_ascii_lowercase().as_str() {
+            "tmdb" | "com.plexapp.agents.themoviedb" => {
+                if tmdb.is_none() {
+                    tmdb = parse_positive_i64(head);
+                }
+            }
+            "imdb" | "com.plexapp.agents.imdb" => {
+                let lower = head.to_ascii_lowercase();
+                if imdb.is_none()
+                    && lower.starts_with("tt")
+                    && lower[2..].bytes().all(|b| b.is_ascii_digit())
+                {
+                    imdb = Some(lower);
+                }
+            }
+            "tvdb" | "com.plexapp.agents.thetvdb" => {
+                if tvdb.is_none() {
+                    tvdb = parse_positive_i64(head);
+                }
+            }
+            "com.plexapp.agents.hama" => {
+                if let Some(id) = head.strip_prefix("tvdb-").and_then(parse_positive_i64) {
+                    tvdb = tvdb.or(Some(id));
+                } else if let Some(id) = head.strip_prefix("tmdb-").and_then(parse_positive_i64) {
+                    tmdb = tmdb.or(Some(id));
+                }
+            }
+            _ => {}
+        }
+    }
+    (tmdb, imdb, tvdb)
+}
+
+fn convert_plex_item(
+    item: PlexMetadata,
+    parent_show: Option<&ShowMeta>,
+    import_watch: bool,
+) -> Option<RawAdapterItem> {
+    let is_episode = item.item_type.eq_ignore_ascii_case("episode");
+    let is_movie = item.item_type.eq_ignore_ascii_case("movie");
+    if !is_episode && !is_movie {
+        return None;
+    }
+
+    let (mut tmdb_id, mut imdb_id, mut tvdb_id) = if is_movie {
+        parse_plex_guids(item.guid.as_deref(), &item.guids)
+    } else {
+        // Episode GUIDs identify the episode, NOT the parent show.
+        (None, None, None)
+    };
+    let mut genres: Vec<String> = item
+        .genres
+        .into_iter()
+        .filter_map(|g| sanitize_label(&g.tag))
+        .take(8)
+        .collect();
+    let mut display_title = item.title.clone();
+
+    if is_episode {
+        if let Some(gp) = item.grandparent_title.as_deref().filter(|s| !s.trim().is_empty()) {
+            display_title = gp.to_owned();
+        }
+        if let Some((stmdb, simdb, stvdb, sgenres)) = parent_show {
+            tmdb_id = *stmdb;
+            imdb_id = simdb.clone();
+            tvdb_id = *stvdb;
+            if genres.is_empty() {
+                genres = sgenres.clone();
+            }
+        }
+    }
+
+    let is_anime = genres.iter().any(|g| g.eq_ignore_ascii_case("Anime"));
+    let media_kind = if is_movie {
+        MediaKind::Movie
+    } else if is_anime {
+        MediaKind::Anime
+    } else {
+        MediaKind::Series
+    };
+
+    let mut variants = Vec::new();
+    for media in item.media {
+        // Expose independent single-part editions cleanly; skip multi-part stacked files.
+        if media.parts.len() != 1 {
+            continue;
+        }
+        let part = &media.parts[0];
+        let Some(part_key) = part.key.as_deref() else {
+            continue;
+        };
+        if valid_plex_part_key(part_key).is_none() {
+            continue;
+        }
+        let raw_name = part
+            .file
+            .as_deref()
+            .and_then(|p| p.rsplit(['/', '\\']).next())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&item.title);
+        let filename = clamp_str(raw_name, 512);
+        let size_bytes = part.size.unwrap_or(0).max(0) as u64;
+        let duration_ms = part.duration.or(media.duration).or(item.duration).filter(|&d| d > 0);
+        let bitrate_bps = media.bitrate.filter(|&b| b > 0).map(|kbps| kbps.saturating_mul(1000));
+        let container = normalize_container(
+            part.container.as_deref().or(media.container.as_deref()),
+            &filename,
+        );
+        let revision = format!(
+            "plex:{}:{}:{}:{}",
+            part.id.or(media.id).unwrap_or(0),
+            part_key,
+            size_bytes,
+            duration_ms.unwrap_or(0)
+        );
+        let facts = build_plex_facts(&media, part, &container, size_bytes, duration_ms);
+        variants.push(RawAdapterVariant {
+            locator_kind: "plex_part".into(),
+            locator_value: part_key.to_owned(),
+            filename,
+            container: Some(container),
+            size_bytes,
+            duration_ms,
+            bitrate_bps,
+            revision,
+            facts,
+            sidecars: Vec::new(),
+        });
+    }
+
+    if variants.is_empty() {
+        return None;
+    }
+
+    let units = if is_episode {
+        match (item.parent_index, item.index) {
+            (Some(s), Some(e)) if s >= 0 && e > 0 => vec![velvet_db::adapters::AdapterUnit {
+                season: s,
+                episode: e,
+                abs_episode: None,
+            }],
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let watch = if import_watch {
+        let pos = (item.view_offset.unwrap_or(0).max(0) as f64) / 1000.0;
+        let dur = item.duration.filter(|&d| d > 0).map(|d| (d as f64) / 1000.0);
+        let watched = item.view_count.unwrap_or(0) > 0;
+        if watched || pos > 0.0 {
+            let updated_at = item
+                .last_viewed_at
+                .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0));
+            Some(RawWatchObservation {
+                position_secs: pos,
+                duration_secs: dur,
+                watched,
+                updated_at,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let date_added = item
+        .added_at
+        .and_then(|ts| DateTime::<Utc>::from_timestamp(ts, 0))
+        .map(|dt| dt.to_rfc3339());
+    let art_tag = item
+        .thumb
+        .as_deref()
+        .or(item.art.as_deref())
+        .map(str::to_owned);
+
+    Some(RawAdapterItem {
+        upstream_id: item.rating_key,
+        parent_upstream_id: item.grandparent_rating_key,
+        media_kind,
+        title: clamp_str(&display_title, 512),
+        year: item.year.filter(|&y| (1880..=2100).contains(&y)),
+        overview: clamp_str(item.summary.as_deref().unwrap_or(""), 8192),
+        genres,
+        runtime_mins: item.duration.filter(|&d| d > 0).map(|ms| ms / 60_000),
+        tmdb_id,
+        imdb_id,
+        tvdb_id,
+        units,
+        variants,
+        has_poster: item.thumb.is_some(),
+        has_backdrop: item.art.is_some(),
+        has_logo: false,
+        poster_has_title: true,
+        art_tag,
+        date_added,
+        watch,
+    })
+}
+
+fn build_plex_facts(
+    media: &PlexMedia,
+    part: &PlexPart,
+    container: &str,
+    size_bytes: u64,
+    duration_ms: Option<i64>,
+) -> Option<ReleaseFactsRow> {
+    let mut vcodec = media.video_codec.as_deref().and_then(normalize_video_codec);
+    let mut width = media.width.filter(|&w| w > 0);
+    let mut height = media.height.filter(|&h| h > 0);
+    let mut bit_depth = None;
+    let mut hdr = None;
+    let mut dv_profile = None;
+    let mut dv_bl_compat = None;
+    let mut dv_has_el = false;
+    let mut audio_tracks = Vec::new();
+    let mut sub_tracks = Vec::new();
+
+    for (i, st) in part.streams.iter().enumerate() {
+        let idx = st.id.unwrap_or(i as u32);
+        match st.stream_type {
+            Some(1) => {
+                vcodec = st
+                    .codec
+                    .as_deref()
+                    .and_then(normalize_video_codec)
+                    .or(vcodec);
+                width = st.width.filter(|&w| w > 0).or(width);
+                height = st.height.filter(|&h| h > 0).or(height);
+                bit_depth = st.bit_depth.filter(|&b| b > 0).or(bit_depth);
+                dv_profile = st.dovi_profile.filter(|&p| p > 0).or(dv_profile);
+                dv_bl_compat = st.dovi_bl_compat_id.filter(|&b| b >= 0).or(dv_bl_compat);
+                dv_has_el |= st.dovi_el_present.unwrap_or(false);
+                if hdr.is_none() {
+                    hdr = classify_plex_hdr(
+                        st.dovi_present.unwrap_or(false),
+                        dv_profile,
+                        dv_bl_compat,
+                        st.color_trc.as_deref(),
+                    );
+                }
+            }
+            Some(2) => {
+                let codec = normalize_audio_codec(st.codec.as_deref(), st.profile.as_deref());
+                audio_tracks.push(AudioTrackJson {
+                    track_idx: idx,
+                    codec: codec.into(),
+                    channels: st.channels,
+                    lang: st
+                        .language_code
+                        .as_deref()
+                        .and_then(crate::subtitles::normalize_lang_code),
+                    title: st.display_title.as_deref().and_then(sanitize_label),
+                    is_default: st.default.unwrap_or(false),
+                    is_commentary: st
+                        .display_title
+                        .as_deref()
+                        .is_some_and(|t| t.to_ascii_lowercase().contains("commentary")),
+                });
+            }
+            Some(3) => {
+                let codec = normalize_sub_codec(st.codec.as_deref());
+                sub_tracks.push(SubTrackJson {
+                    track_idx: idx,
+                    codec: codec.into(),
+                    lang: st
+                        .language_code
+                        .as_deref()
+                        .and_then(crate::subtitles::normalize_lang_code),
+                    title: st.display_title.as_deref().and_then(sanitize_label),
+                    is_default: st.default.unwrap_or(false),
+                    is_forced: st.forced.unwrap_or(false),
+                    is_sdh: st.hearing_impaired.unwrap_or(false),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    if audio_tracks.is_empty()
+        && let Some(ac) = media.audio_codec.as_deref()
+    {
+        audio_tracks.push(AudioTrackJson {
+            track_idx: 0,
+            codec: normalize_audio_codec(Some(ac), None).into(),
+            channels: media.audio_channels,
+            lang: None,
+            title: None,
+            is_default: true,
+            is_commentary: false,
+        });
+    }
+
+    if vcodec.is_none() && audio_tracks.is_empty() && height.is_none() {
+        return None;
+    }
+
+    let mut evidence = if !part.streams.is_empty() {
+        EVIDENCE_TRACKS_COMPLETE
+    } else {
+        0
+    };
+    if hdr.is_some() {
+        evidence |= EVIDENCE_HDR;
+    }
+
+    Some(ReleaseFactsRow {
+        info_hash: String::new(),
+        file_idx: 0,
+        container: container.to_owned(),
+        duration_ms,
+        vcodec: vcodec.map(str::to_owned),
+        width,
+        height,
+        bit_depth,
+        fps_num: None,
+        fps_den: None,
+        hdr: hdr.map(str::to_owned),
+        dv_profile,
+        dv_bl_compat,
+        dv_has_el,
+        has_cues: -1,
+        has_font_attachments: false,
+        attachment_bytes: 0,
+        has_ordered_chapters: false,
+        os_file_hash: None,
+        size_bytes: (size_bytes > 0).then_some(size_bytes as i64),
+        audio_tracks_json: serde_json::to_string(&audio_tracks).unwrap_or_else(|_| "[]".into()),
+        sub_tracks_json: serde_json::to_string(&sub_tracks).unwrap_or_else(|_| "[]".into()),
+        evidence,
+        probed_at: Utc::now(),
+    })
+}
+
+fn classify_plex_hdr(
+    dovi_present: bool,
+    dv_profile: Option<i64>,
+    dv_bl_compat: Option<i64>,
+    color_trc: Option<&str>,
+) -> Option<&'static str> {
+    if dovi_present || dv_profile.is_some() {
+        return if matches!(dv_bl_compat, Some(1 | 6)) {
+            Some("dv_hdr10")
+        } else {
+            Some("dv")
+        };
+    }
+    match color_trc.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "smpte2084" => Some("hdr10"),
+        "arib-std-b67" => Some("hlg"),
+        "bt709" => Some("sdr"),
+        _ => None,
+    }
+}
+
+pub fn build_media_request(
+    secret: &AdapterSecret,
+    device_id: &str,
+    source: &AdapterSource,
+    range_header: Option<String>,
+) -> Result<AdapterRequest, AdapterError> {
+    let base = AdapterUrl::parse(&secret.url, secret.scope())?;
+    let mut headers = plex_headers(secret, device_id)?;
+    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("accept"));
+    headers.push(("Accept".into(), "*/*".into()));
+    headers.push(("Accept-Encoding".into(), "identity".into()));
+    if let Some(range) = range_header {
+        headers.push(("Range".into(), range));
+    }
+    let segs = valid_plex_part_key(&source.locator_value).ok_or(AdapterError::InvalidResponse)?;
+    let url = base.join_segments(&segs, &[])?;
+    Ok(AdapterRequest {
+        method: Method::GET,
+        url,
+        headers,
+        body: None,
+        timeout: Duration::from_millis(adapter_timeout_ms(secret.timeout_ms)),
+        allow_public_media_redirect: false,
+        webdav_root_prefix: None,
+    })
+}
+
+pub fn build_art_request(
+    secret: &AdapterSecret,
+    device_id: &str,
+    upstream_id: &str,
+    variant: ArtworkVariant,
+) -> Result<AdapterRequest, AdapterError> {
+    if !valid_plex_key(upstream_id) {
+        return Err(AdapterError::InvalidResponse);
+    }
+    let base = AdapterUrl::parse(&secret.url, secret.scope())?;
+    let mut headers = plex_headers(secret, device_id)?;
+    headers.retain(|(k, _)| !k.eq_ignore_ascii_case("accept"));
+    headers.push(("Accept".into(), "image/*".into()));
+    let kind_seg = match variant {
+        ArtworkVariant::Poster => "thumb",
+        ArtworkVariant::Backdrop | ArtworkVariant::Landscape => "art",
+        ArtworkVariant::Clearlogo => return Err(AdapterError::Unsupported("plex clearlogo")),
+    };
+    let url = base.join_segments(&["library", "metadata", upstream_id, kind_seg], &[])?;
+    Ok(AdapterRequest {
+        method: Method::GET,
+        url,
+        headers,
+        body: None,
+        timeout: Duration::from_millis(adapter_timeout_ms(secret.timeout_ms)),
+        allow_public_media_redirect: false,
+        webdav_root_prefix: None,
+    })
+}
+
+pub async fn report_progress(
+    http: &AdapterHttp,
+    secret: &AdapterSecret,
+    device_id: &str,
+    upstream_id: &str,
+    position_secs: f64,
+    duration_secs: Option<f64>,
+    stopped: bool,
+) -> Result<(), AdapterError> {
+    if !valid_plex_key(upstream_id) {
+        return Err(AdapterError::InvalidResponse);
+    }
+    let base = AdapterUrl::parse(&secret.url, secret.scope())?;
+    let headers = plex_headers(secret, device_id)?;
+    let time_ms = ((position_secs.max(0.0) * 1000.0).round() as u64).to_string();
+    let dur_ms = ((duration_secs.unwrap_or(0.0).max(0.0) * 1000.0).round() as u64).to_string();
+    let key = format!("/library/metadata/{upstream_id}");
+    let state = if stopped { "stopped" } else { "playing" };
+    let url = base.join_segments(
+        &[":", "timeline"],
+        &[
+            ("ratingKey", upstream_id),
+            ("key", &key),
+            ("identifier", "com.plexapp.plugins.library"),
+            ("state", state),
+            ("time", &time_ms),
+            ("duration", &dur_ms),
+        ],
+    )?;
+    let resp = http
+        .execute_capped(
+            secret.scope(),
+            AdapterRequest {
+                method: Method::POST,
+                url,
+                headers,
+                body: None,
+                timeout: Duration::from_millis(adapter_timeout_ms(secret.timeout_ms)),
+                allow_public_media_redirect: false,
+                webdav_root_prefix: None,
+            },
+            64 * 1024,
+        )
+        .await?;
+    if resp.status == 401 || resp.status == 403 {
+        return Err(AdapterError::Unauthorized);
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(AdapterError::Status(resp.status));
+    }
+    Ok(())
+}
+
+pub async fn set_watched(
+    http: &AdapterHttp,
+    secret: &AdapterSecret,
+    device_id: &str,
+    upstream_id: &str,
+    watched: bool,
+) -> Result<(), AdapterError> {
+    if !valid_plex_key(upstream_id) {
+        return Err(AdapterError::InvalidResponse);
+    }
+    let base = AdapterUrl::parse(&secret.url, secret.scope())?;
+    let headers = plex_headers(secret, device_id)?;
+    let action = if watched { "scrobble" } else { "unscrobble" };
+    let url = base.join_segments(
+        &[":", action],
+        &[
+            ("key", upstream_id),
+            ("identifier", "com.plexapp.plugins.library"),
+        ],
+    )?;
+    let resp = http
+        .execute_capped(
+            secret.scope(),
+            AdapterRequest {
+                method: Method::GET,
+                url,
+                headers,
+                body: None,
+                timeout: Duration::from_millis(adapter_timeout_ms(secret.timeout_ms)),
+                allow_public_media_redirect: false,
+                webdav_root_prefix: None,
+            },
+            64 * 1024,
+        )
+        .await?;
+    if resp.status == 401 || resp.status == 403 {
+        return Err(AdapterError::Unauthorized);
+    }
+    if !(200..300).contains(&resp.status) {
+        return Err(AdapterError::Status(resp.status));
+    }
+    Ok(())
+}

@@ -36,6 +36,7 @@ pub(super) fn routes() -> Router<Arc<BrainState>> {
         .route("/api/v1/setup/auth/{provider}/poll", post(auth_poll))
         .route("/api/v1/setup/addons", get(list_addons).post(update_addon))
         .route("/api/v1/setup/addons/validate", post(validate_addon))
+        .merge(crate::adapters::admin_routes())
         .route("/api/v1/admin/reload", post(reload))
         .merge(super::setup_libraries::routes())
         .merge(super::setup_plugins::routes())
@@ -250,6 +251,31 @@ async fn index() -> Json<serde_json::Value> {
             "Remove an installed third-party Wasm plugin and hot-reload",
         ),
         (
+            "GET",
+            "/api/v1/setup/adapters",
+            "Media-server adapters (Jellyfin, Plex, WebDAV; display-safe origin & status, never credentials)",
+        ),
+        (
+            "POST",
+            "/api/v1/setup/adapters",
+            "Add, update, or remove a public media-server adapter",
+        ),
+        (
+            "POST",
+            "/api/v1/setup/adapters/validate",
+            "Validate a media-server adapter connection",
+        ),
+        (
+            "POST",
+            "/api/v1/setup/adapters/{id}/sync",
+            "Trigger an inventory sync for one configured media-server adapter",
+        ),
+        (
+            "POST",
+            "/api/v1/adapters/revoke",
+            "Revoke a signed adapter media, subtitle, or artwork ticket",
+        ),
+        (
             "POST",
             "/api/v1/admin/reload",
             "Reload credentials, plugins (?plugins=1), or local libraries (?libraries=1) from disk",
@@ -263,7 +289,7 @@ async fn index() -> Json<serde_json::Value> {
         "api_version": "v1",
         "capabilities": ["diagnostics", "provider_probes", "secret_hot_reload", "setup_tokens",
             "device_code_auth", "device_profiles", "device_telemetry", "embedded_remote", "mdns",
-            "ws_tickets", "tv_enrollment", "custom_addons", "update_check",
+            "ws_tickets", "tv_enrollment", "custom_addons", "media_adapters", "update_check",
             "local_libraries_setup", "verified_plugin_install"],
         "routes": routes
             .into_iter()
@@ -289,7 +315,7 @@ pub(super) fn scoped_access(method: &Method, path: &str) -> Option<Access> {
             Some(Access::FirstRunLan)
         }
         // Deny-by-default for all other /api/v1/setup/* and /api/v1/admin/* endpoints
-        // (including addons, local-libraries, plugins, and admin reload): never reachable
+        // (including addons, adapters, local-libraries, plugins, and admin reload): never reachable
         // via the open first-run LAN path.
         (_, p)
             if p == "/api/v1/setup"
@@ -534,6 +560,7 @@ async fn diagnostics(
             .collect::<Vec<_>>();
         (
             !state.has_local_libraries()
+                && !state.adapters.has_enabled_adapters()
                 && BrainState::secrets_need_setup_for_plugins(&secrets, &state.plugins),
             inputs,
         )
@@ -567,7 +594,8 @@ async fn diagnostics(
             }
         }
     }));
-    let (slots, addons, ffmpeg) = tokio::join!(slots, addons, async {
+    let adapters_fut = state.adapters.describe_all(&state.db, query.probe == 1);
+    let (slots, addons, adapters, ffmpeg) = tokio::join!(slots, addons, adapters_fut, async {
         state.watch.ffmpeg().await.map(|info| info.version.clone())
     });
     let pairing = state.pairing_info();
@@ -596,6 +624,7 @@ async fn diagnostics(
         recent_resolves: state.resolve_traces(),
         builtin_scrapers: state.plugins.builtin_scrapers_enabled(),
         addons,
+        adapters,
         ffmpeg,
         update: Some(state.update_checker.snapshot()),
     }))

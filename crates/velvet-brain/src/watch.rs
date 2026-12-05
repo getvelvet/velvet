@@ -94,6 +94,10 @@ const REAP_EVERY: Duration = Duration::from_secs(5);
 pub(crate) enum SourceOrigin {
     Http { url: String, headers: Vec<(String, String)> },
     Local(Arc<crate::local::stream::LocalSource>),
+    Adapter {
+        source: Arc<crate::adapters::AdapterSource>,
+        adapters: Arc<crate::adapters::AdaptersService>,
+    },
 }
 
 /// A source the brain resolved itself (debrid or a ticketed addon) for a TV play.
@@ -178,21 +182,30 @@ impl SourceRecord {
     pub(crate) fn url(&self) -> &str {
         match &self.origin {
             SourceOrigin::Http { url, .. } => url,
-            SourceOrigin::Local(_) => "",
+            SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => "",
         }
     }
 
     pub(crate) fn headers(&self) -> &[(String, String)] {
         match &self.origin {
             SourceOrigin::Http { headers, .. } => headers,
-            SourceOrigin::Local(_) => &[],
+            SourceOrigin::Local(_) | SourceOrigin::Adapter { .. } => &[],
         }
     }
 
     pub(crate) fn local(&self) -> Option<&Arc<crate::local::stream::LocalSource>> {
         match &self.origin {
             SourceOrigin::Local(source) => Some(source),
-            SourceOrigin::Http { .. } => None,
+            SourceOrigin::Http { .. } | SourceOrigin::Adapter { .. } => None,
+        }
+    }
+
+    pub(crate) fn adapter(
+        &self,
+    ) -> Option<(&Arc<crate::adapters::AdapterSource>, &Arc<crate::adapters::AdaptersService>)> {
+        match &self.origin {
+            SourceOrigin::Adapter { source, adapters } => Some((source, adapters)),
+            SourceOrigin::Http { .. } | SourceOrigin::Local(_) => None,
         }
     }
 
@@ -979,7 +992,11 @@ impl Session {
         let q = self.media_query_for(revision);
         let base = format!("/api/v1/watch/{}", self.sid);
         let (url, playlist) = match plan.lane {
-            Lane::Direct { via: lanes::DirectVia::Cdn } if self.source.local().is_none() => (Some(self.source.url().to_owned()), None),
+            Lane::Direct { via: lanes::DirectVia::Cdn }
+                if self.source.local().is_none() && self.source.adapter().is_none() =>
+            {
+                (Some(self.source.url().to_owned()), None)
+            }
             Lane::Direct { .. } => (Some(format!("{base}/file{q}")), None),
             Lane::Remux { playlist, .. } => (
                 Some(format!("{base}/index.m3u8{q}")),
@@ -1338,6 +1355,21 @@ impl WatchService {
                         DEFAULT_WINDOW_BYTE_BUDGET,
                     )
                     .await?
+                } else if let Some((adapter_src, adapters)) = src.source.adapter() {
+                    let range_src = crate::adapters::proxy::AdapterRangeSource::new(
+                        adapters.clone(),
+                        adapter_src.clone(),
+                    );
+                    extract_window(
+                        &range_src as &dyn RangeSource,
+                        src.cue_index,
+                        track,
+                        from_ms,
+                        to_ms,
+                        &hdr_cache,
+                        DEFAULT_WINDOW_BYTE_BUDGET,
+                    )
+                    .await?
                 } else {
                     let validator = self.sub_validator_for(&src.source.source_id);
                     let range_src = HttpRangeSource::new(
@@ -1453,6 +1485,11 @@ impl WatchService {
         if let Some(local) = source.local() {
             return local.check().await.is_ok();
         }
+        if let Some((adapter_src, adapters)) = source.adapter() {
+            return adapters
+                .active_runtime(&adapter_src.adapter_id)
+                .is_some_and(|(_, g)| g == adapter_src.generation);
+        }
         proxy::validate_upstream(source.url(), self.allows_private()).await.is_ok()
     }
 
@@ -1553,6 +1590,15 @@ impl WatchService {
 
     pub fn session(&self, sid: &str) -> Option<Arc<Session>> {
         self.sessions.lock().unwrap().get(sid).cloned()
+    }
+
+    pub fn session_source_by_playback_id(&self, playback_id: &str) -> Option<SourceRecord> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .values()
+            .find(|s| s.playback_id == playback_id)
+            .map(|s| s.source.clone())
     }
 
     pub fn session_count(&self) -> usize {

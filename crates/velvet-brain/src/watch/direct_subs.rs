@@ -163,8 +163,8 @@ async fn get_or_init_entry(
     .await;
 
     let mut subs = seed_embedded_subtitles(cue_index.as_deref());
-    // Local sidecars are fast and local; seed them if this is a local library file.
-    if source.local().is_some()
+    // Local and adapter sidecars are fast and locally indexed; seed them up front.
+    if (source.local().is_some() || source.adapter().is_some())
         && let Some(media_id) = source.media_id.as_deref()
         && let Some(local_subs) = crate::playhead::source_subtitles(
             state,

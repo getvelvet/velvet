@@ -1,3 +1,4 @@
+pub mod adapters;
 pub mod local;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -592,12 +593,74 @@ impl VelvetDb {
         lenses::init_schema(conn).await?;
         releases::init_schema(conn).await?;
         local::init_schema(conn).await?;
+        adapters::init_schema(conn).await?;
         Ok(())
     }
 
     pub async fn upsert_watch_progress(&self, progress: &WatchProgress) -> Result<u64> {
         let conn = self.lock_conn().await?;
         self.upsert_watch_progress_locked(&conn, progress).await
+    }
+
+    /// Monotonic inbound watch-state import from an external media-server adapter.
+    ///
+    /// Preserves local completion (`watched = true` is never cleared or rewound),
+    /// never rewinds local resume position, and treats undated observations
+    /// (`dated = false`) conservatively (insert-if-missing or promote unwatched -> watched).
+    pub async fn import_adapter_watch_state(
+        &self,
+        progress: &WatchProgress,
+        dated: bool,
+    ) -> Result<bool> {
+        let conn = self.lock_conn().await?;
+        let season = progress.season.map(i64::from).unwrap_or(-1);
+        let episode = progress.episode.map(i64::from).unwrap_or(-1);
+        let existing = {
+            let mut rows = conn
+                .query(
+                    "SELECT media_id, kind, title, season, episode, position_secs, duration_secs,
+                            percent, watched, last_played
+                     FROM watch_progress
+                     WHERE media_id = ?1 AND season = ?2 AND episode = ?3",
+                    (progress.media_id.as_str(), season, episode),
+                )
+                .await?;
+            match rows.next().await? {
+                Some(row) => Some(raw_row_to_progress(&row)?),
+                None => None,
+            }
+        };
+        let Some(local) = existing else {
+            return Ok(self.upsert_watch_progress_locked(&conn, progress).await? > 0);
+        };
+        if local.watched {
+            return Ok(false);
+        }
+        if progress.watched {
+            let mut merged = progress.clone();
+            merged.watched = true;
+            merged.position_secs = local.position_secs.max(progress.position_secs);
+            merged.duration_secs = progress.duration_secs.or(local.duration_secs);
+            merged.percent = local.percent.max(progress.percent).max(100.0);
+            merged.last_played = if dated {
+                local.last_played.max(progress.last_played)
+            } else {
+                local.last_played
+            };
+            return Ok(self.upsert_watch_progress_locked(&conn, &merged).await? > 0);
+        }
+        if dated
+            && progress.last_played >= local.last_played
+            && progress.position_secs > local.position_secs + 1.0
+        {
+            let mut merged = progress.clone();
+            merged.watched = false;
+            merged.duration_secs = progress.duration_secs.or(local.duration_secs);
+            merged.percent = local.percent.max(progress.percent);
+            merged.last_played = local.last_played.max(progress.last_played);
+            return Ok(self.upsert_watch_progress_locked(&conn, &merged).await? > 0);
+        }
+        Ok(false)
     }
 
     /// Single legacy upsert on a locked connection, dual-written into the

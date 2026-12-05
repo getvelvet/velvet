@@ -8,7 +8,7 @@ mod fs_safe;
 mod fs_safe;
 #[cfg(target_os = "macos")]
 mod fs_safe_darwin;
-mod matcher;
+pub(crate) mod matcher;
 pub(crate) mod preflight;
 mod probe;
 mod scanner;

@@ -85,6 +85,7 @@ fn secrets() -> SecretConfig {
         realdebrid_api_key: Some(RD_KEY.into()),
         extra_slots: Default::default(),
         addons: Default::default(),
+        adapters: Default::default(),
     }
 }
 

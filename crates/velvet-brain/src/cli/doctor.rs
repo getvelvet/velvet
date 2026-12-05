@@ -245,7 +245,13 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         .addons
         .iter()
         .any(|a| !matches!(a.status, ProviderStatus::Invalid | ProviderStatus::Missing));
-    let local_only = !external_brain && config.has_local_libraries() && !diagnostics.needs_setup;
+    let adapter_configured = diagnostics
+        .adapters
+        .iter()
+        .any(|a| a.enabled && !matches!(a.status, ProviderStatus::Invalid | ProviderStatus::Missing));
+    let local_only = !external_brain
+        && (config.has_local_libraries() || adapter_configured)
+        && !diagnostics.needs_setup;
     if !local_only {
         if !scraper_plugin_installed && !custom_addon_configured {
             steps.push("For stream sources, run velvet-brain plugin install <pack.tar.gz> or add a custom Stremio addon with velvet-brain addon add <id>.".into());
@@ -691,6 +697,10 @@ async fn offline(
             config.plugins_dir.display()
         ));
     }
+    let adapters = crate::adapters::describe_adapters(&secrets.adapters);
+    let has_enabled_adapter = adapters
+        .iter()
+        .any(|a| a.enabled && !matches!(a.status, ProviderStatus::Invalid | ProviderStatus::Missing));
     let (lan_url, tailscale_url) = advertise_urls(config);
     Ok((
         DiagnosticsReport {
@@ -700,7 +710,9 @@ async fn offline(
             lan_url,
             tailscale_url,
             require_auth: config.require_auth,
-            needs_setup: !config.has_local_libraries() && BrainState::secrets_need_setup(&secrets),
+            needs_setup: !config.has_local_libraries()
+                && !has_enabled_adapter
+                && BrainState::secrets_need_setup(&secrets),
             ranker: velvet_ranker::kernel_engine_name().into(),
             plugins,
             slots,
@@ -708,6 +720,7 @@ async fn offline(
             recent_resolves: Vec::new(),
             builtin_scrapers: config.builtin_scrapers,
             addons,
+            adapters,
             ffmpeg,
             update: None,
         },

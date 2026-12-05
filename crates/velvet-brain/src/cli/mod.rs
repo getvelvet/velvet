@@ -1,4 +1,5 @@
 //! Machine-readable command line entry points for the brain.
+mod adapter;
 mod addon;
 pub(crate) mod archive;
 mod auth;
@@ -38,6 +39,7 @@ Commands:
   config get|set            Read effective config or edit velvet.toml
   addon list|add|remove     Manage custom Stremio scraper addons (URL via stdin)
   library list|test|add|update|remove|rescan  Manage [[local_libraries]] folders
+  adapter list|add|remove|test|sync  Manage Jellyfin, Plex, and WebDAV media-server adapters
   plugin list|install|remove  Manage Wasm components in brain.plugins_dir
   auth realdebrid|trakt      Authorize a provider using a device code
   setup-url                 Mint a short-lived browser setup link
@@ -76,6 +78,16 @@ pub enum Command {
     Library {
         brain: Option<Url>,
         action: library::LibraryAction,
+    },
+    AdapterList {
+        probe: bool,
+    },
+    AdapterAdd(adapter::AddOptions),
+    AdapterRemove(String),
+    AdapterTest(String),
+    AdapterSync {
+        id: String,
+        brain: Option<Url>,
     },
     PluginList,
     PluginInstall {
@@ -184,6 +196,12 @@ const SPECS: &[Spec] = &[
             "--fixed",
             "--clear-sentinel",
         ],
+    },
+    Spec {
+        name: "adapter",
+        usage: "adapter list [--probe]\n       velvet-brain adapter add ID --kind jellyfin|plex|webdav --url URL [--name NAME] [--username USER] [--user-id UID] [--allow-private-network] [--sync-watch-state] [--import-watch-state] [--timeout-ms N] [--no-validate] < token.txt\n       velvet-brain adapter test ID\n       velvet-brain adapter sync ID [--brain URL]\n       velvet-brain adapter remove ID\n       Credentials (token/password) are read from stdin (hidden prompt on a terminal), never from arguments.",
+        options: &["--kind", "--url", "--name", "--username", "--user-id", "--timeout-ms", "--brain"],
+        flags: &["--probe", "--allow-private-network", "--sync-watch-state", "--import-watch-state", "--no-validate"],
     },
     Spec {
         name: "plugin",
@@ -540,6 +558,47 @@ impl Invocation {
                         },
                     }
                 }
+                ("adapter", ["list"]) if !options.keys().any(|k| *k != "--probe") => {
+                    Command::AdapterList {
+                        probe: options.contains_key("--probe"),
+                    }
+                }
+                ("adapter", ["add", id]) if !options.contains_key("--probe") && !options.contains_key("--brain") => {
+                    let kind_raw = options
+                        .remove("--kind")
+                        .ok_or_else(|| anyhow!("adapter add requires --kind jellyfin|plex|webdav"))?;
+                    let url = options
+                        .remove("--url")
+                        .ok_or_else(|| anyhow!("adapter add requires --url URL"))?;
+                    Command::AdapterAdd(adapter::AddOptions {
+                        id: adapter::checked_id(id)?,
+                        kind: adapter::checked_kind(&kind_raw)?,
+                        url,
+                        name: options.remove("--name"),
+                        username: options.remove("--username"),
+                        user_id: options.remove("--user-id"),
+                        allow_private_network: options.contains_key("--allow-private-network"),
+                        sync_watch_state: options.contains_key("--sync-watch-state"),
+                        import_watch_state: options.contains_key("--import-watch-state"),
+                        timeout_ms: options
+                            .remove("--timeout-ms")
+                            .map(|raw| adapter::checked_timeout(&raw))
+                            .transpose()?,
+                        validate: !options.contains_key("--no-validate"),
+                    })
+                }
+                ("adapter", ["remove", id]) if options.is_empty() => {
+                    Command::AdapterRemove(adapter::checked_id(id)?)
+                }
+                ("adapter", ["test", id]) if options.is_empty() => {
+                    Command::AdapterTest(adapter::checked_id(id)?)
+                }
+                ("adapter", ["sync", id]) if !options.keys().any(|k| *k != "--brain") => {
+                    Command::AdapterSync {
+                        id: adapter::checked_id(id)?,
+                        brain: take_url(&mut options, "--brain")?,
+                    }
+                }
                 ("plugin", ["list"]) if options.is_empty() => Command::PluginList,
                 ("plugin", ["install", source]) => Command::PluginInstall {
                     source: (*source).into(),
@@ -717,6 +776,11 @@ impl Invocation {
             Command::AddonAdd(options) => addon::add(&cli, options).await?,
             Command::AddonRemove(id) => addon::remove(&cli, id).await?,
             Command::Library { brain, action } => library::run(&cli, brain, action).await?,
+            Command::AdapterList { probe } => adapter::list(&cli, probe).await?,
+            Command::AdapterAdd(options) => adapter::add(&cli, options).await?,
+            Command::AdapterRemove(id) => adapter::remove(&cli, id).await?,
+            Command::AdapterTest(id) => adapter::test(&cli, id).await?,
+            Command::AdapterSync { id, brain } => adapter::sync_cmd(&cli, id, brain).await?,
             Command::PluginList => plugin::list(&cli).await?,
             Command::PluginInstall { source, sha256 } => {
                 plugin::install(&cli, &source, sha256).await?

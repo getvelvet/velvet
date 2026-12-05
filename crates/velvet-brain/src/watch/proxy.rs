@@ -293,6 +293,17 @@ pub async fn relay(
     if let Some(local) = source.local() {
         return crate::local::stream::relay(local.clone(), range, head, Some(ctx), on_bytes).await;
     }
+    if let Some((adapter_src, adapters)) = source.adapter() {
+        return crate::adapters::proxy::relay_for_service(
+            adapters,
+            adapter_src,
+            range,
+            head,
+            ctx,
+            on_bytes,
+        )
+        .await;
+    }
     if let (Some(total), Some(start)) = (source.size_bytes, range.start())
         && start >= total
     {

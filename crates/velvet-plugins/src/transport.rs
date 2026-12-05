@@ -48,7 +48,7 @@ impl std::fmt::Debug for OutboundRequest {
 pub const ADDON_POLICY_REFUSAL: &str = "address refused by the addon network policy";
 
 /// True when `err` or any of its sources is the scoped resolver's refusal.
-fn refused_by_policy(err: &(dyn std::error::Error + 'static)) -> bool {
+pub(crate) fn refused_by_policy(err: &(dyn std::error::Error + 'static)) -> bool {
     let mut current = Some(err);
     while let Some(e) = current {
         if e.to_string() == ADDON_POLICY_REFUSAL {
@@ -353,7 +353,7 @@ pub(crate) trait Lookup: Send + Sync + 'static {
     fn lookup(&self, host: String) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>>;
 }
 
-struct SystemLookup;
+pub(crate) struct SystemLookup;
 
 impl Lookup for SystemLookup {
     fn lookup(&self, host: String) -> BoxFuture<'static, std::io::Result<Vec<SocketAddr>>> {
@@ -362,9 +362,9 @@ impl Lookup for SystemLookup {
 }
 
 /// Resolver that only returns addresses the addon's [`NetworkScope`] allows.
-struct ScopedResolver {
-    scope: NetworkScope,
-    lookup: Arc<dyn Lookup>,
+pub(crate) struct ScopedResolver {
+    pub(crate) scope: NetworkScope,
+    pub(crate) lookup: Arc<dyn Lookup>,
 }
 
 impl reqwest::dns::Resolve for ScopedResolver {

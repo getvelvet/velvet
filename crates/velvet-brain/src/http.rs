@@ -238,6 +238,7 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         // capability instead; outside CORS and compression.
         .merge(crate::watch::routes::media_routes())
         .merge(crate::local::stream::media_routes())
+        .merge(crate::adapters::media_routes())
         .merge(crate::lan_ignition::media_routes())
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1145,6 +1146,7 @@ async fn search(
     Query(params): Query<SearchParams>,
 ) -> Result<Json<Vec<MediaItem>>, ApiError> {
     let kind = params.kind.as_deref().and_then(MediaKind::parse);
+    let adapter_results = state.search_adapter_items(&params.q, kind, 24).await;
     let plugin_results = state
         .plugins
         .search(&params.q, kind)
@@ -1158,6 +1160,7 @@ async fn search(
         let mut plugin_results = plugin_results;
         crate::wrestling::retain_visible_works(&state, &mut plugin_results).await;
         let mut plugin_results = crate::series::dedupe_by_id(state.defer_catalog_items(plugin_results).await);
+        merge_adapter_search_results(&mut plugin_results, adapter_results);
         crate::anime_enrich::unify_anime_cards(&state, &mut plugin_results, Some(&state)).await;
         let _ = state.db.attach_latest_progress(&mut plugin_results).await;
         return Ok(Json(plugin_results));
@@ -1171,12 +1174,44 @@ async fn search(
         .search_catalog(&params.q, kind, 32)
         .await
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))?;
+    merge_adapter_search_results(&mut local, adapter_results);
     crate::wrestling::retain_visible_works(&state, &mut local).await;
     crate::anime_enrich::unify_anime_cards(&state, &mut local, Some(&state)).await;
     if let Err(err) = state.db.attach_latest_progress(&mut local).await {
         tracing::debug!(error = %err, "batched progress lookup failed");
     }
     Ok(Json(local))
+}
+
+/// Merge adapter-indexed search cards without duplicating canonical TMDb/work cards.
+fn merge_adapter_search_results(target: &mut Vec<MediaItem>, adapter_items: Vec<MediaItem>) {
+    for adp in adapter_items {
+        let duplicate = target.iter_mut().find(|existing| {
+            existing.id == adp.id
+                || (existing.work_id.is_some() && existing.work_id == adp.work_id)
+                || (existing.ids.tmdb.is_some()
+                    && existing.ids.tmdb == adp.ids.tmdb
+                    && existing.kind == adp.kind)
+                || (existing.ids.imdb.is_some() && existing.ids.imdb == adp.ids.imdb)
+        });
+        if let Some(existing) = duplicate {
+            // Canonical card wins; absorb adapter artwork only where missing.
+            if existing.poster_path.is_none() {
+                existing.poster_path = adp.poster_path;
+            }
+            if existing.backdrop_path.is_none() {
+                existing.backdrop_path = adp.backdrop_path;
+            }
+            if existing.landscape_path.is_none() {
+                existing.landscape_path = adp.landscape_path;
+            }
+            if existing.clearlogo_path.is_none() {
+                existing.clearlogo_path = adp.clearlogo_path;
+            }
+        } else {
+            target.push(adp);
+        }
+    }
 }
 
 async fn media_detail(
@@ -1207,9 +1242,8 @@ async fn media_detail(
         Some(kind) => state.hydrate_media_item(&id, kind, None).await,
         None => None,
     };
-    let mut item = match hydrated {
-        Some(item) => item,
-        None => match state.db.get_catalog_item(&id).await {
+    let mut item = if id.starts_with("adapter:") {
+        match state.adapter_media_detail(&id).await {
             Ok(Some(item)) => item,
             Ok(None) if prefetch => return Ok(StatusCode::NO_CONTENT.into_response()),
             Ok(None) => return Err(api_error(StatusCode::NOT_FOUND, format!("media {id} not found"))),
@@ -1218,7 +1252,31 @@ async fn media_detail(
                 return Ok(StatusCode::NO_CONTENT.into_response());
             }
             Err(err) => return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, err)),
-        },
+        }
+    } else {
+        match hydrated {
+            Some(item) => item,
+            None => match state.db.get_catalog_item(&id).await {
+                Ok(Some(item)) => item,
+                Ok(None) => match state.adapter_media_detail(&id).await {
+                    Ok(Some(item)) => item,
+                    Ok(None) if prefetch => return Ok(StatusCode::NO_CONTENT.into_response()),
+                    Ok(None) => {
+                        return Err(api_error(StatusCode::NOT_FOUND, format!("media {id} not found")));
+                    }
+                    Err(_) if prefetch => {
+                        state.prefetch.record_prefetch_failure();
+                        return Ok(StatusCode::NO_CONTENT.into_response());
+                    }
+                    Err(err) => return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, err)),
+                },
+                Err(_) if prefetch => {
+                    state.prefetch.record_prefetch_failure();
+                    return Ok(StatusCode::NO_CONTENT.into_response());
+                }
+                Err(err) => return Err(api_error(StatusCode::INTERNAL_SERVER_ERROR, err)),
+            },
+        }
     };
     crate::anime_enrich::refresh_crosswalk_ratings(&state, std::slice::from_mut(&mut item), Some(&state)).await;
     if let Ok(Some(progress)) = state.db.latest_media_progress(&item.id, item.kind).await {
@@ -1354,9 +1412,16 @@ async fn subtitle_sync_status(
 /// exists (a household's wrestling opt-in is household state too): every reply on those paths — a bearer `401`, a host `403`, a `404` — is never
 /// cached and sends no Referer onward.
 fn is_private_route(path: &str) -> bool {
-    ["/api/v1/plans", "/api/v1/watch", "/api/v1/household", "/api/v1/local", "/api/v1/wrestling"]
-        .iter()
-        .any(|prefix| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+    [
+        "/api/v1/plans",
+        "/api/v1/watch",
+        "/api/v1/household",
+        "/api/v1/local",
+        "/api/v1/adapters",
+        "/api/v1/wrestling",
+    ]
+    .iter()
+    .any(|prefix| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
 }
 
 async fn private_route_headers(request: Request, next: Next) -> Response {
@@ -1778,6 +1843,7 @@ async fn play_stream(
     let attempt_id = body.get("playback_id").and_then(|v| v.as_str()).map(str::to_owned);
     let local_media_id = outcome.source.as_ref().and_then(|source| match &source.origin {
         crate::watch::SourceOrigin::Local(local) => Some(format!("local:{}", local.file.file_id)),
+        crate::watch::SourceOrigin::Adapter { source, .. } => Some(format!("adapter:{}", source.item_uid)),
         crate::watch::SourceOrigin::Http { .. } => None,
     });
     let playback_id = crate::playhead::after_play(
@@ -1832,6 +1898,29 @@ async fn play_stream_inner(
             body: json!({ "direct_url": url, "filename": name, "size_bytes": size, "headers": [],
                           "playback_id": attempt }),
             source: Some(local_resolved_source(local)),
+        });
+    }
+    if let Some(adapter_src) = resolve_adapter_play(
+        &state, request.stream_id.as_deref(), candidate.as_ref(),
+    ).await? {
+        let name = adapter_src.filename.clone();
+        let size = adapter_src.size_bytes;
+        let base = local_media_origin(&state, &headers);
+        let url = format!("{base}{}", adapter_src.media_path(&state.adapters.tickets));
+        let model = match device_id.as_deref() {
+            Some(id) => state.db.get_device(id).await.ok().flatten().map(|d| d.model),
+            None => None,
+        };
+        let attempt = model.map(|model| state.preflight.register_attempt(&adapter_src.facts_hash, 0, &model));
+        return Ok(PlayOutcome {
+            body: json!({
+                "direct_url": url,
+                "filename": name,
+                "size_bytes": size,
+                "headers": [],
+                "playback_id": attempt,
+            }),
+            source: Some(adapter_resolved_source(&state, adapter_src)),
         });
     }
     // Debrid-mode addon streams carry neither a hash nor a URL, only a
@@ -2167,6 +2256,43 @@ fn local_resolved_source(local: Arc<crate::local::stream::LocalSource>) -> crate
     }
 }
 
+async fn resolve_adapter_play(
+    state: &BrainState,
+    stream_id: Option<&str>,
+    candidate: Option<&StreamCandidate>,
+) -> Result<Option<Arc<crate::adapters::AdapterSource>>, ApiError> {
+    let variant_uid = stream_id
+        .into_iter()
+        .chain(candidate.map(|c| c.id.as_str()))
+        .find_map(crate::adapters::variant_uid_from_candidate_id);
+    let Some(variant_uid) = variant_uid else {
+        return Ok(None);
+    };
+    let source = state
+        .adapters
+        .load_source(&state.db, variant_uid)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "adapter inventory unavailable"))?
+        .ok_or_else(|| api_error(StatusCode::GONE, "adapter media unavailable"))?;
+    Ok(Some(source))
+}
+
+fn adapter_resolved_source(
+    state: &BrainState,
+    source: Arc<crate::adapters::AdapterSource>,
+) -> crate::playhead::ResolvedSource {
+    crate::playhead::ResolvedSource {
+        filename: Some(source.filename.clone()),
+        size_bytes: (source.size_bytes > 0).then_some(source.size_bytes),
+        info_hash: Some(source.facts_hash.clone()),
+        file_key: Some(0),
+        origin: crate::watch::SourceOrigin::Adapter {
+            source,
+            adapters: state.adapters.clone(),
+        },
+    }
+}
+
 /// A server-resolved source for `POST /api/v1/watch` (no playhead lease acquired yet).
 pub(crate) struct WatchResolvedSource {
     pub(crate) source: crate::playhead::ResolvedSource,
@@ -2187,6 +2313,12 @@ pub(crate) async fn resolve_candidate_for_watch(
 ) -> Result<WatchResolvedSource, ApiError> {
     if let Some(local) = resolve_local_play(state, stream_id, candidate, None).await? {
         return Ok(WatchResolvedSource { source: local_resolved_source(local), reservation: None });
+    }
+    if let Some(adapter_src) = resolve_adapter_play(state, stream_id, candidate).await? {
+        return Ok(WatchResolvedSource {
+            source: adapter_resolved_source(state, adapter_src),
+            reservation: None,
+        });
     }
     let ticketed = candidate
         .map(|c| c.id.as_str())

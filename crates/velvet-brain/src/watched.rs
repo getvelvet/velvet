@@ -83,6 +83,20 @@ pub(crate) async fn mark(state: &Arc<BrainState>, request: MarkWatchedRequest) -
     } else {
         unmark_units(state, &media_id, request.kind, &title, request.scope, resolved_work, &units).await?
     };
+    // Non-blocking opt-in outbound watched-state sync to Jellyfin/Plex adapters.
+    // Enqueue as one batch job so a full-season mark never overflows the scrobble queue.
+    if !units.is_empty() {
+        let items = units
+            .iter()
+            .map(|&(season, episode)| (media_id.clone(), request.kind, season, episode))
+            .collect();
+        state
+            .adapters
+            .enqueue_scrobble(crate::adapters::ScrobbleEvent::BatchWatched {
+                items,
+                watched: request.watched,
+            });
+    }
     Ok(response)
 }
 

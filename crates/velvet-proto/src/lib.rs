@@ -1090,6 +1090,9 @@ pub struct DiagnosticsReport {
     /// User-configured Stremio addons (display-safe view, never the URL).
     #[serde(default)]
     pub addons: Vec<AddonInfo>,
+    /// User-configured media-server adapters (Jellyfin, Plex, WebDAV; display-safe view, never credentials).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adapters: Vec<AdapterInfo>,
     /// First line of `ffmpeg -version` when found on the brain host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ffmpeg: Option<String>,
@@ -1234,6 +1237,208 @@ pub struct SetupAddonValidateResponse {
     /// Non-fatal advice, e.g. none of the sampled streams are playable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
+}
+
+/// Supported external media-server adapter protocol kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AdapterKind {
+    Jellyfin,
+    Plex,
+    Webdav,
+}
+
+impl AdapterKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Jellyfin => "jellyfin",
+            Self::Plex => "plex",
+            Self::Webdav => "webdav",
+        }
+    }
+
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Jellyfin => "Jellyfin",
+            Self::Plex => "Plex",
+            Self::Webdav => "WebDAV",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "jellyfin" | "emby" => Some(Self::Jellyfin),
+            "plex" => Some(Self::Plex),
+            "webdav" | "dav" => Some(Self::Webdav),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle state of an adapter inventory sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdapterSyncState {
+    Idle,
+    Syncing,
+    Ok,
+    Error,
+}
+
+/// Display-safe view of a configured Jellyfin, Plex, or WebDAV media-server adapter.
+///
+/// Never carries tokens, passwords, usernames, user IDs, server IDs, or URL paths
+/// (only `scheme://host[:port]` origin and aggregate status).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdapterInfo {
+    pub id: String,
+    pub kind: AdapterKind,
+    pub name: String,
+    /// `scheme://host[:port]`, or `None` when the configured URL is invalid.
+    pub origin: Option<String>,
+    /// Host-only opt-in that lets the adapter reach LAN/loopback/Tailscale addresses.
+    pub private_network: bool,
+    /// Configured through `VELVET_ADAPTER_*` environment variables.
+    pub from_env: bool,
+    /// Only the brain host can change it (private-network, env, or malformed entries).
+    pub managed_on_host: bool,
+    pub enabled: bool,
+    /// Opt-in outbound watch-state scrobble back to the upstream server.
+    pub sync_watch_state: bool,
+    /// Opt-in monotonic inbound watch-state import during adapter sync.
+    #[serde(default)]
+    pub import_watch_state: bool,
+    /// True when credentials (token or username/password) are configured.
+    pub signed_in: bool,
+    pub timeout_ms: u64,
+    pub status: ProviderStatus,
+    /// Fixed description of a configuration or health problem; never echoes credentials or paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sync_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub libraries: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupAdaptersResponse {
+    pub max_adapters: usize,
+    pub adapters: Vec<AdapterInfo>,
+}
+
+/// Create, update, or remove a media-server adapter.
+/// Write-only credentials (`url`, `token`, `username`, `password`) are intentionally
+/// excluded from `Debug` and never returned by any endpoint.
+#[derive(Default, Deserialize, Serialize)]
+pub struct SetupAdapterUpdateRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub kind: Option<AdapterKind>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub libraries: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_private_network: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_watch_state: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_watch_state: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default = "default_true")]
+    pub validate: bool,
+    #[serde(default = "default_persist")]
+    pub persist: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupAdapterUpdateResponse {
+    pub id: String,
+    pub adapter: Option<AdapterInfo>,
+    pub removed: bool,
+    pub persisted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub validated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Validate a configured adapter (`id`) or a candidate connection (`kind` + `url` + credentials).
+/// Intentionally does not implement `Debug`.
+#[derive(Default, Deserialize, Serialize)]
+pub struct SetupAdapterValidateRequest {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub kind: Option<AdapterKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetupAdapterValidateResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub valid: bool,
+    pub status: ProviderStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub libraries: Vec<String>,
+    #[serde(default)]
+    pub lan: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// Receipt returned by `POST /api/v1/setup/adapters/{id}/sync` and `velvet-brain adapter sync`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AdapterSyncReceipt {
+    pub id: String,
+    pub state: AdapterSyncState,
+    pub scanned: u64,
+    pub matched: u64,
+    pub unmatched: u64,
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

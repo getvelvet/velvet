@@ -1363,7 +1363,8 @@ impl Session {
         }
         let preferred = self.meta.preferred_subtitle_lang.as_deref();
         let is_local = self.source.local().is_some();
-        if is_local {
+        let is_adapter = self.source.adapter().is_some();
+        if is_local || is_adapter {
             if let Some(mut found) = crate::playhead::session_subtitles(state, self).await {
                 sort_subtitles(&mut found, preferred);
                 let mut subs = self.subtitles.lock().unwrap();
@@ -1548,6 +1549,19 @@ pub(crate) async fn external_title_vtt(
 ) -> Option<String> {
     if let Some(local) = source.local() {
         let bytes = crate::local::stream::watch_subtitle(state, local, subtitle).await?;
+        let raw = String::from_utf8(bytes).ok()?;
+        return Some(super::subtitle_text::to_webvtt(raw.as_bytes(), "text/vtt").unwrap_or(raw));
+    }
+    if let Some((adapter_src, adapters)) = source.adapter()
+        && subtitle.url.starts_with("/api/v1/adapters/subs/")
+    {
+        let bytes = crate::adapters::proxy::fetch_watch_subtitle(
+            state,
+            adapters,
+            adapter_src,
+            subtitle,
+        )
+        .await?;
         let raw = String::from_utf8(bytes).ok()?;
         return Some(super::subtitle_text::to_webvtt(raw.as_bytes(), "text/vtt").unwrap_or(raw));
     }

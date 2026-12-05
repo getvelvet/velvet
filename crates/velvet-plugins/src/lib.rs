@@ -16,10 +16,12 @@
 //!   host-side client ([`addons`]) next to the Wasm scrapers, so their URLs
 //!   never enter plugin memory either.
 
+mod adapter_secrets;
 mod addon_caps;
 mod addon_subtitles;
 mod addons;
 mod bindings;
+pub mod egress;
 mod evidence;
 mod policy;
 mod target;
@@ -47,6 +49,10 @@ use wasmtime::{
 };
 
 use addons::{PlaybackTickets, StremioAddon};
+pub use adapter_secrets::{
+    AdapterSecret, DEFAULT_ADAPTER_TIMEOUT_MS, MAX_ADAPTER_TIMEOUT_MS, MAX_ADAPTERS,
+    MIN_ADAPTER_TIMEOUT_MS, adapter_timeout_ms, is_reserved_adapter_id, valid_adapter_id,
+};
 pub use addons::{
     AddonError, AddonSecret, AddonUrl, AddonUrlError, DEFAULT_ADDON_TIMEOUT, MAX_ADDON_TIMEOUT_MS, MAX_ADDONS,
     MIN_ADDON_TIMEOUT_MS, ManifestProbe, NetworkScope, PLAYBACK_TIMEOUT, PlaybackError, StreamSample,
@@ -136,6 +142,10 @@ pub struct SecretConfig {
     /// `secrets.toml`). The URLs are secrets.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub addons: BTreeMap<String, AddonSecret>,
+    /// User-configured media-server adapters by id (`[adapters.<id>]` in
+    /// `secrets.toml`). URLs and tokens/passwords are secrets.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adapters: BTreeMap<String, AdapterSecret>,
 }
 
 impl std::fmt::Debug for SecretConfig {

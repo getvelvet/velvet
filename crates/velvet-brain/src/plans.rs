@@ -314,6 +314,41 @@ pub(crate) async fn probe_source(state: &BrainState, source: &SourceRecord) -> O
             },
         ));
     }
+    if let Some((adapter_src, adapters)) = source.adapter() {
+        let report = tokio::time::timeout(
+            PROBE_BUDGET,
+            crate::adapters::proxy::probe_adapter_source(adapters, adapter_src),
+        )
+        .await
+        .ok()??;
+        let facts = SourceFacts::from_container(&report.facts, report.facts.video_sample_entry);
+        let cue_index = if facts.container == crate::preflight::model::Container::Mkv
+            && facts.cues == crate::preflight::CuesState::Present
+        {
+            tokio::time::timeout(
+                PROBE_BUDGET,
+                crate::adapters::proxy::read_adapter_cue_index(adapters, adapter_src),
+            )
+            .await
+            .ok()
+            .flatten()
+            .map(Arc::new)
+        } else {
+            None
+        };
+        let keyframes_ms = cue_index
+            .as_ref()
+            .map(|idx| idx.keyframes_ms.clone())
+            .filter(|k| k.len() >= 2);
+        return Some(state.watch.remember_probe(
+            &source.source_id,
+            ProbedSource {
+                facts,
+                keyframes_ms,
+                cue_index,
+            },
+        ));
+    }
     let prober = state.preflight.prober();
     let report = tokio::time::timeout(PROBE_BUDGET, prober.probe(source.url(), source.headers()))
         .await

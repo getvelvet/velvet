@@ -295,6 +295,12 @@ pub struct OutcomeSignal {
 pub struct CandidateSignals {
     /// Trusted Brain-owned disk origin. Keep the device's hardware limits.
     pub is_local: bool,
+    /// Optional provenance badge prefix for non-local owned sources (e.g.
+    /// `"Jellyfin · LAN"`, `"Plex · Direct"`, `"WebDAV · LAN"`).
+    pub source_label: Option<String>,
+    /// Break exact ranker ties in favor of owned LAN/local media without
+    /// altering hardware-truth vetoes or quality ordering.
+    pub prefer_tie: bool,
     pub identity: IdentityTier,
     /// Language and track fit, 0..=3: 0 foreign-only, 2 neutral, 3 verified.
     pub lang_fit: u8,
@@ -314,6 +320,8 @@ impl Default for CandidateSignals {
     fn default() -> Self {
         Self {
             is_local: false,
+            source_label: None,
+            prefer_tie: false,
             identity: IdentityTier::Plausible,
             lang_fit: 2,
             curation: CurationTier::None,
@@ -824,7 +832,7 @@ pub fn rank_candidates_v2(
         kroom.duration_secs = MOVIE_DEFAULT_DURATION_SECS;
     }
     let fallback = CandidateSignals::default();
-    let mut order: Vec<(u64, usize)> = Vec::with_capacity(candidates.len());
+    let mut order: Vec<(bool, u64, bool, u64, usize)> = Vec::with_capacity(candidates.len());
     for (idx, candidate) in candidates.iter_mut().enumerate() {
         let signal = signals.get(idx).unwrap_or(&fallback);
         let mut parsed = KernelRelease::parse(&candidate.raw_title, candidate.filename.as_deref());
@@ -847,22 +855,47 @@ pub fn rank_candidates_v2(
         candidate.veto = result.veto;
         candidate.why = result.why;
         candidate.provenance = why.line_for(caps, result.veto);
-        if signal.is_local && result.feasible() {
-            candidate.provenance = Some(match candidate.provenance.take() {
-                Some(line) => format!("Local disk · {line}"),
-                None => "Local disk".into(),
-            });
+        if result.feasible() {
+            let prefix = signal
+                .source_label
+                .as_deref()
+                .or(if signal.is_local { Some("Local disk") } else { None });
+            if let Some(prefix) = prefix {
+                candidate.provenance = Some(match candidate.provenance.take() {
+                    Some(line) => format!("{prefix} · {line}"),
+                    None => prefix.into(),
+                });
+            }
         }
         candidate.print = why.print(
             signal.measured_kbps,
             PrintEvidence::from_truth(signal.truth.as_ref()),
         );
         candidate.veto_line = veto_line(result.veto).map(str::to_string);
-        order.push((result.sort_key(), idx));
+        let sort_key = result.sort_key();
+        // Bottom 7 bits of `sort_key` are the seeder tie-breaker (`ranker.goose`);
+        // upper bits encode feasibility and all quality/compatibility tiers.
+        // At equal quality, feasible owned LAN/local media (`prefer_tie`) wins
+        // before raw seeder count without mutating `score_kernel_v2` inputs.
+        order.push((
+            result.feasible(),
+            sort_key >> 7,
+            signal.prefer_tie && result.feasible(),
+            sort_key & 0x7f,
+            idx,
+        ));
     }
-    // Include the original index so ties preserve input order without sort scratch space.
-    order.sort_unstable_by_key(|&(key, idx)| (Reverse(key), idx));
-    apply_order(candidates, &mut order);
+    order.sort_unstable_by_key(|&(feasible, quality, prefer_tie, seeders, idx)| {
+        (
+            Reverse(feasible),
+            Reverse(quality),
+            Reverse(prefer_tie),
+            Reverse(seeders),
+            idx,
+        )
+    });
+    let mut perm: Vec<(u64, usize)> = order.into_iter().map(|(_, q, _, _, i)| (q, i)).collect();
+    apply_order(candidates, &mut perm);
 }
 
 /// Move `items` so position `i` holds the element that was at `order[i].1`.
