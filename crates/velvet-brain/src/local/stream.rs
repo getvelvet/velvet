@@ -18,13 +18,13 @@ use serde_json::{Value, json};
 use velvet_db::local::{FileRevision, LocalFile, LocalSidecar};
 use velvet_proto::ExternalSubtitle;
 
-use super::{LocalLibraryConfig, filename, fs_safe, probe, valid_id};
+use super::{LibraryLease, LocalLibraryConfig, filename, fs_safe, preflight, probe, valid_id};
 use crate::BrainState;
 use crate::preflight::{ProbeReport, sniff};
 use crate::watch::proxy::{self, ByteRange, RelayCtx};
 
 pub(crate) const TICKET_TTL: Duration = Duration::from_secs(6 * 60 * 60);
-const PAYLOAD: usize = 8 + 4 * 8 + 32 + 16;
+const PAYLOAD: usize = 8 + 8 + 4 * 8 + 32 + 16;
 const VIDEO_SCOPE: [u8; 32] = [0; 32];
 const CHUNK: u64 = 256 * 1024;
 
@@ -32,6 +32,7 @@ const CHUNK: u64 = 256 * 1024;
 /// client can create one. The root and file revisions travel with a session.
 pub(crate) struct LocalSource {
     pub cfg: LocalLibraryConfig,
+    pub lease: Arc<LibraryLease>,
     pub root: (i64, i64),
     pub sentinel_stamp: Option<String>,
     pub file: LocalFile,
@@ -39,6 +40,9 @@ pub(crate) struct LocalSource {
 
 impl LocalSource {
     fn open(&self) -> Result<File, StatusCode> {
+        if self.lease.is_revoked() {
+            return Err(StatusCode::GONE);
+        }
         let root = fs_safe::verify_root(&self.cfg, self.root, self.sentinel_stamp.as_deref())
             .map_err(|_| StatusCode::GONE)?;
         let file = fs_safe::open_regular_anchored(&root, Path::new(&self.file.rel_path))
@@ -167,7 +171,7 @@ impl LocalSource {
         format!(
             "/api/v1/local/media/{}?t={}",
             self.file.file_id,
-            tickets.mint(&self.file, VIDEO_SCOPE)
+            tickets.mint(&self.file, self.lease.epoch, VIDEO_SCOPE)
         )
     }
 }
@@ -183,6 +187,7 @@ pub(crate) struct Tickets {
 
 struct Grant {
     expires_at: u64,
+    lease_epoch: u64,
     revision: FileRevision,
     scope: [u8; 32],
     nonce: [u8; 16],
@@ -201,10 +206,11 @@ impl Tickets {
         })
     }
 
-    fn mint(&self, file: &LocalFile, scope: [u8; 32]) -> String {
+    fn mint(&self, file: &LocalFile, lease_epoch: u64, scope: [u8; 32]) -> String {
         let mut signed = Vec::with_capacity(PAYLOAD + 64);
         signed.extend_from_slice(file.file_id.as_bytes());
         signed.extend_from_slice(&(self.now() + TICKET_TTL.as_secs()).to_be_bytes());
+        signed.extend_from_slice(&lease_epoch.to_be_bytes());
         let r = file.revision;
         for value in [r.dev, r.ino, r.mtime_ns, r.size_bytes] {
             signed.extend_from_slice(&value.to_be_bytes());
@@ -248,18 +254,20 @@ impl Tickets {
         let (payload, tag) = signed.split_at(32 + PAYLOAD);
         hmac::verify(&self.key, payload, tag).ok()?;
         let expires_at = u64::from_be_bytes(payload[32..40].try_into().ok()?);
+        let lease_epoch = u64::from_be_bytes(payload[40..48].try_into().ok()?);
         let read =
             |at| i64::from_be_bytes(payload[at..at + 8].try_into().expect("fixed ticket layout"));
         Some(Grant {
             expires_at,
+            lease_epoch,
             revision: FileRevision {
-                dev: read(40),
-                ino: read(48),
-                mtime_ns: read(56),
-                size_bytes: read(64),
+                dev: read(48),
+                ino: read(56),
+                mtime_ns: read(64),
+                size_bytes: read(72),
             },
-            scope: payload[72..104].try_into().ok()?,
-            nonce: payload[104..].try_into().ok()?,
+            scope: payload[80..112].try_into().ok()?,
+            nonce: payload[112..].try_into().ok()?,
         })
     }
 
@@ -327,7 +335,7 @@ pub(crate) fn subtitles_for(
                 label.push_str(" · SDH");
             }
             let id = &source.file.file_id;
-            let t = tickets.mint(&source.file, sidecar_scope(idx, sub));
+            let t = tickets.mint(&source.file, source.lease.epoch, sidecar_scope(idx, sub));
             ExternalSubtitle {
                 id: format!("local:{id}:{idx}"),
                 provider: "local".into(),
@@ -364,7 +372,8 @@ async fn libraries(
     State(state): State<Arc<BrainState>>,
 ) -> Result<Json<Value>, crate::http::ApiError> {
     let rows = state.db.local_libraries().await.map_err(db_error)?;
-    let items: Vec<_> = state.config.local_libraries.iter().map(|cfg| {
+    let configs = state.local_configs();
+    let items: Vec<_> = configs.iter().map(|cfg| {
         let row = rows.iter().find(|l| l.library_id == cfg.id && Path::new(&l.root_path) == cfg.path);
         let mut item = json!({
             "id": cfg.id, "name": cfg.name, "kind": cfg.kind.as_str(), "enabled": cfg.enabled,
@@ -375,7 +384,16 @@ async fn libraries(
         if let Some(issue) = state.local_root_issue(&cfg.id)
             && let Some(map) = item.as_object_mut()
         {
-            map.insert("issue".into(), json!(issue));
+            // Keep host filesystem paths off the OpenLan status surface; full
+            // paths and detailed checks live on the setup-authenticated endpoint.
+            map.insert(
+                "issue".into(),
+                json!({
+                    "code": issue.code,
+                    "message": preflight::sanitize_issue_message(&issue.code, &cfg.path),
+                    "hint": preflight::sanitize_issue_hint(&issue.code),
+                }),
+            );
         }
         item
     }).collect();
@@ -470,7 +488,7 @@ async fn media(
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let source = match granted_source(&state, &id, grant.revision).await {
+    let source = match granted_source(&state, &id, grant.revision, grant.lease_epoch).await {
         Ok(source) => source,
         Err(status) => return status.into_response(),
     };
@@ -497,12 +515,16 @@ async fn granted_source(
     state: &BrainState,
     id: &str,
     revision: FileRevision,
+    lease_epoch: u64,
 ) -> Result<Arc<LocalSource>, StatusCode> {
     let source = state
         .local_source(Some(id), None)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::GONE)?;
+    if source.lease.epoch != lease_epoch || source.lease.is_revoked() {
+        return Err(StatusCode::GONE);
+    }
     if revision != source.file.revision {
         return Err(StatusCode::CONFLICT);
     }
@@ -525,7 +547,7 @@ async fn subtitle(
     let Ok(idx) = idx.parse::<usize>() else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let source = match granted_source(&state, &id, grant.revision).await {
+    let source = match granted_source(&state, &id, grant.revision, grant.lease_epoch).await {
         Ok(source) => source,
         Err(status) => return status.into_response(),
     };
@@ -633,6 +655,7 @@ pub(crate) async fn relay(
     {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
+    let lease = source.lease.clone();
     let opened = tokio::task::spawn_blocking(move || {
         let file = source.open()?;
         let head = probe::read_at(&file, 0, 384).map_err(|_| StatusCode::GONE)?;
@@ -657,15 +680,23 @@ pub(crate) async fn relay(
     let body = if head {
         Body::empty()
     } else {
+        let lease_rx = lease.subscribe();
         let chunks = futures::stream::unfold(
-            (Arc::new(file), start, on_bytes, control),
-            move |(file, at, on_bytes, mut control)| async move {
-                if at == end {
+            (Arc::new(file), start, on_bytes, control, lease, lease_rx),
+            move |(file, at, on_bytes, mut control, lease, mut lease_rx)| async move {
+                if at == end || lease.is_revoked() || *lease_rx.borrow() {
                     return None;
                 }
                 let reader = file.clone();
+                let lease_for_read = lease.clone();
                 let count = (end - at).min(CHUNK) as usize;
                 let read = tokio::task::spawn_blocking(move || {
+                    if lease_for_read.is_revoked() {
+                        return Err(io::Error::new(
+                            ErrorKind::BrokenPipe,
+                            "local library lease revoked",
+                        ));
+                    }
                     if fs_safe::stat(&reader)?.revision() != revision {
                         return Err(io::Error::new(
                             ErrorKind::InvalidData,
@@ -673,6 +704,12 @@ pub(crate) async fn relay(
                         ));
                     }
                     let bytes = probe::read_at(&reader, at, count)?;
+                    if lease_for_read.is_revoked() {
+                        return Err(io::Error::new(
+                            ErrorKind::BrokenPipe,
+                            "local library lease revoked",
+                        ));
+                    }
                     if fs_safe::stat(&reader)?.revision() != revision {
                         return Err(io::Error::new(
                             ErrorKind::InvalidData,
@@ -682,17 +719,24 @@ pub(crate) async fn relay(
                     Ok(bytes)
                 });
                 let result = if let Some((shutdown, cancel, _)) = &mut control {
-                    if *shutdown.borrow() || *cancel.borrow() {
+                    if *shutdown.borrow() || *cancel.borrow() || lease.is_revoked() {
                         return None;
                     }
                     tokio::select! {
                         _ = shutdown.changed() => return None,
                         _ = cancel.changed() => return None,
+                        _ = lease_rx.changed() => return None,
                         result = read => result,
                     }
                 } else {
-                    read.await
+                    tokio::select! {
+                        _ = lease_rx.changed() => return None,
+                        result = read => result,
+                    }
                 };
+                if lease.is_revoked() {
+                    return None;
+                }
                 let result = result.unwrap_or_else(|_| Err(io::Error::other("local read failed")));
                 let next = if let Ok(bytes) = &result {
                     on_bytes(bytes.len() as u64);
@@ -700,7 +744,7 @@ pub(crate) async fn relay(
                 } else {
                     end
                 };
-                Some((result, (file, next, on_bytes, control)))
+                Some((result, (file, next, on_bytes, control, lease, lease_rx)))
             },
         );
         Body::from_stream(chunks)

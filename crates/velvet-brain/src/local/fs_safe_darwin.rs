@@ -130,15 +130,16 @@ impl ProtectedIdentities {
             "/cores",
             "/opt",
             "/dev",
+            "/Network",
+            "/net",
         ]
         .into_iter()
         .map(PathBuf::from)
         .collect();
-        let mut exact_paths: Vec<PathBuf> =
-            ["/", "/Volumes", "/Users", "/Network", "/home", "/net"]
-                .into_iter()
-                .map(PathBuf::from)
-                .collect();
+        let mut exact_paths: Vec<PathBuf> = ["/", "/Volumes", "/Users", "/home"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
         if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
             exact_paths.push(home.clone());
             for sub in ["Library", ".ssh", ".gnupg", ".config"] {
@@ -216,8 +217,28 @@ pub fn open_absolute_dir(path: &Path) -> io::Result<File> {
         let Component::Normal(name) = component else {
             return Err(ErrorKind::InvalidInput.into());
         };
+        if is_autofs(&dir) {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "automount root is not permitted",
+            ));
+        }
+        // On Darwin, openat(..., O_DIRECTORY | O_NOFOLLOW) on a symlink can return
+        // ENOTDIR instead of ELOOP. Classify symlinks via fstatat(AT_SYMLINK_NOFOLLOW)
+        // so callers consistently distinguish symlink escapes from non-directories.
+        let c_name = CString::new(name.as_bytes()).map_err(|_| ErrorKind::InvalidInput)?;
+        let st = stat_at(&dir, &c_name)?;
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
         dir = openat(&dir, name, DIR)?;
         chain.push(identity(&dir.metadata()?));
+    }
+    if is_autofs(&dir) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "automount root is not permitted",
+        ));
     }
     protected_identities().check(&chain)?;
     Ok(dir)
@@ -462,6 +483,19 @@ pub fn stable_inodes(root: &File) -> bool {
     )
 }
 
+/// Returns `true` when the open descriptor resides on macOS `autofs` (which can
+/// trigger arbitrary NFS/SMB automounts on traversal).
+pub fn is_autofs(file: &File) -> bool {
+    let Ok(st) = statfs(file) else {
+        return false;
+    };
+    // SAFETY: f_fstypename is a NUL-terminated fixed-size char array.
+    let fstype = unsafe { CStr::from_ptr(st.f_fstypename.as_ptr()) }
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    fstype == "autofs"
+}
+
 /// Returns `true` for non-local filesystems (`MNT_LOCAL == 0`, e.g. SMB/NFS/WebDAV)
 /// where directory mtime caches cannot be trusted across scans.
 pub fn is_network_fs(root: &File) -> bool {
@@ -537,7 +571,7 @@ pub fn is_protected_root(
     }
 
     // Reject exact-only roots (children allowed).
-    for exact in ["/", "/Volumes", "/Users", "/Network", "/home", "/net"] {
+    for exact in ["/", "/Volumes", "/Users", "/home"] {
         if path_eq_ci(&rewritten, Path::new(exact)) {
             return true;
         }
@@ -595,12 +629,14 @@ pub fn is_protected_root(
         .as_deref()
         .is_some_and(|tmp| path_starts_with_ci(&rewritten, tmp) && !path_eq_ci(&rewritten, tmp));
 
-    // Reject macOS + Linux system subtrees (case-insensitive).
+    // Reject macOS + Linux system and automount subtrees (case-insensitive).
     let system_subtrees = [
         "/System",
         "/Library",
         "/Applications",
         "/private",
+        "/Network",
+        "/net",
         "/root",
         "/boot",
         "/etc",

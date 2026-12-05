@@ -1,6 +1,8 @@
 mod admin;
 mod drain;
 pub(crate) mod payload;
+mod setup_libraries;
+mod setup_plugins;
 #[cfg(test)]
 mod handoff_tests;
 pub(crate) use admin::{ADMIN_HEADER, SETUP_HEADER};
@@ -123,7 +125,14 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
                 .to_str()
                 .is_ok_and(|o| is_trusted_origin(o, &extra_origins))
         }))
-        .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PATCH,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
         .allow_headers([
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
@@ -3323,7 +3332,7 @@ pub async fn serve_until(
                     if let Some(ad) = &wake_ad {
                         ad.reannounce();
                     }
-                    if wake_state.config.has_local_libraries()
+                    if wake_state.has_local_libraries()
                         && let Err(err) = wake_state.request_local_rescan().await
                     {
                         tracing::warn!(error = %err, "post-wake local library rescan failed");

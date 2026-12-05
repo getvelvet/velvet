@@ -915,6 +915,7 @@ pub fn public_artwork_client() -> Result<reqwest::Client> {
 /// fetches of untrusted URLs (byte-truth preflight Range probes).
 pub fn public_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
+        .no_proxy()
         .dns_resolver(std::sync::Arc::new(PublicOnlyResolver))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             if redirect_allowed(attempt.url(), attempt.previous().len()) {

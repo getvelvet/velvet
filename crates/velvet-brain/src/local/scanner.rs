@@ -546,19 +546,61 @@ fn scan_root(
     }
 }
 
-pub async fn rescan(
+/// A prepared scoped scan ready to be committed atomically once the caller
+/// verifies the library snapshot generation has not changed under `publish_gate`.
+pub struct PreparedScopedScan {
+    pub libraries: Vec<LocalLibrary>,
+    pub updates: Vec<LocalFileUpdate>,
+    pub missing: Vec<String>,
+    pub scanned_caches: ScanCache,
+    pub updated_issues: HashMap<String, Option<RootIssue>>,
+    pub statuses: HashMap<String, String>,
+}
+
+/// Walk, probe, and verify the selected libraries without mutating Turso yet.
+/// `selected_caches` only needs entries for the libraries being scanned; any
+/// unselected library's cache stays untouched in the caller.
+pub async fn prepare_scoped_scan(
     db: &VelvetDb,
     configs: Vec<LocalLibraryConfig>,
-    cache: ScanCache,
+    target_ids: Option<HashSet<String>>,
+    selected_caches: ScanCache,
     force: bool,
-) -> Result<(ScanCache, HashMap<String, RootIssue>)> {
+) -> Result<PreparedScopedScan> {
     if configs.is_empty() {
-        return Ok((ScanCache::new(), HashMap::new()));
+        return Ok(PreparedScopedScan {
+            libraries: Vec::new(),
+            updates: Vec::new(),
+            missing: Vec::new(),
+            scanned_caches: ScanCache::new(),
+            updated_issues: HashMap::new(),
+            statuses: HashMap::new(),
+        });
     }
+    let selected_configs: Vec<LocalLibraryConfig> = match &target_ids {
+        Some(targets) => configs
+            .iter()
+            .filter(|cfg| targets.contains(&cfg.id))
+            .cloned()
+            .collect(),
+        None => configs.clone(),
+    };
+    if selected_configs.is_empty() {
+        return Ok(PreparedScopedScan {
+            libraries: Vec::new(),
+            updates: Vec::new(),
+            missing: Vec::new(),
+            scanned_caches: ScanCache::new(),
+            updated_issues: HashMap::new(),
+            statuses: HashMap::new(),
+        });
+    }
+    let selected_set: HashSet<String> = selected_configs.iter().map(|c| c.id.clone()).collect();
     let previous: HashMap<_, _> = db
         .local_inventory()
         .await?
         .into_iter()
+        .filter(|f| target_ids.is_none() || selected_set.contains(&f.library_id))
         .map(|f| ((f.library_id.clone(), f.rel_path.clone()), f))
         .collect();
     let saved: HashMap<_, _> = db
@@ -567,14 +609,29 @@ pub async fn rescan(
         .into_iter()
         .map(|l| (l.library_id.clone(), l))
         .collect();
+    // Seed duplicate-root detection with already-online roots of unscanned libraries.
+    let seeded_roots: HashSet<(i64, i64)> = if target_ids.is_some() {
+        configs
+            .iter()
+            .filter(|cfg| cfg.enabled && !selected_set.contains(&cfg.id))
+            .filter_map(|cfg| {
+                saved
+                    .get(&cfg.id)
+                    .filter(|l| l.status == "online" && Path::new(&l.root_path) == cfg.path)
+                    .and_then(|l| l.root)
+            })
+            .collect()
+    } else {
+        HashSet::new()
+    };
     let (scans, previous) = tokio::task::spawn_blocking(move || {
-        let mut cache = cache;
-        let mut roots = HashSet::new();
+        let mut selected_caches = selected_caches;
+        let mut roots = seeded_roots;
         let populated: HashSet<_> = previous.values().map(|f| f.library_id.as_str()).collect();
-        let scans: Vec<_> = configs
+        let scans: Vec<_> = selected_configs
             .into_iter()
             .map(|cfg| {
-                let mut fast = cache.remove(&cfg.id).unwrap_or_default();
+                let mut fast = selected_caches.remove(&cfg.id).unwrap_or_default();
                 if force {
                     fast.directories.clear();
                 }
@@ -799,34 +856,59 @@ pub async fn rescan(
     })
     .await?;
     if !failed.is_empty() {
-        // A move can span two roots. Keep the whole inventory snapshot intact
-        // when any contributing root vanished before this scan could commit.
-        db.apply_local_scan(&failed, &[], &[]).await?;
-        let mut issues = HashMap::new();
+        // A move can span two roots. Keep the whole scanned inventory snapshot intact
+        // when any contributing root vanished before this scan could commit, while
+        // preserving unscanned libraries' caches untouched.
+        let mut updated_issues = HashMap::new();
+        let mut statuses = HashMap::new();
         for lib in &failed {
-            issues.insert(
+            updated_issues.insert(
                 lib.library_id.clone(),
-                RootIssue {
+                Some(RootIssue {
                     code: "offline".into(),
                     message: "library root changed or vanished before scan could commit".into(),
                     hint: None,
-                },
+                }),
             );
+            statuses.insert(lib.library_id.clone(), "offline".into());
         }
-        return Ok((ScanCache::new(), issues));
+        return Ok(PreparedScopedScan {
+            libraries: failed,
+            updates: Vec::new(),
+            missing: Vec::new(),
+            scanned_caches: ScanCache::new(),
+            updated_issues,
+            statuses,
+        });
     }
     let mut libraries = Vec::new();
-    let mut cache = ScanCache::new();
-    let mut issues = HashMap::new();
+    let mut updated_issues = HashMap::new();
+    let mut statuses = HashMap::new();
+    let mut scanned_caches = ScanCache::new();
     for (cfg, scan) in scans {
-        if let Some(issue) = scan.issue {
-            issues.insert(cfg.id.clone(), issue);
-        }
-        cache.insert(cfg.id, scan.cache);
+        updated_issues.insert(cfg.id.clone(), scan.issue);
+        statuses.insert(cfg.id.clone(), scan.library.status.clone());
+        scanned_caches.insert(cfg.id, scan.cache);
         libraries.push(scan.library);
     }
-    db.apply_local_scan(&libraries, &updates, &missing).await?;
-    Ok((cache, issues))
+    Ok(PreparedScopedScan {
+        libraries,
+        updates,
+        missing,
+        scanned_caches,
+        updated_issues,
+        statuses,
+    })
+}
+
+/// Commit a prepared scan into Turso. Callers must hold `publish_gate` and
+/// verify that the library snapshot generation did not change since preparation.
+pub async fn commit_prepared_scan(db: &VelvetDb, prepared: &PreparedScopedScan) -> Result<()> {
+    if prepared.libraries.is_empty() && prepared.updates.is_empty() && prepared.missing.is_empty() {
+        return Ok(());
+    }
+    db.apply_local_scan(&prepared.libraries, &prepared.updates, &prepared.missing)
+        .await
 }
 
 fn unique<'a, K: std::hash::Hash + Eq>(

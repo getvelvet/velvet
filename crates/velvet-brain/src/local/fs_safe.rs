@@ -135,17 +135,117 @@ fn descend(mut dir: File, path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
+#[cfg(target_os = "linux")]
+fn is_disallowed_linux_fs(file: &File) -> bool {
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: file is an open valid descriptor and st is writable.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), st.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: fstatfs succeeded.
+    let st = unsafe { st.assume_init() };
+    let magic = st.f_type as u64;
+    matches!(
+        magic,
+        0x9fa0 // PROC_SUPER_MAGIC
+            | 0x6265_6572 // SYSFS_MAGIC
+            | 0x0187 // AUTOFS_SUPER_MAGIC
+            | 0x1cd1 // DEVPTS_SUPER_MAGIC
+            | 0x0027_e0eb // CGROUP_SUPER_MAGIC
+            | 0x6367_7270 // CGROUP2_SUPER_MAGIC
+            | 0x6462_6720 // DEBUGFS_MAGIC
+            | 0x7472_6163 // TRACEFS_MAGIC
+            | 0x7363_6673 // SECURITYFS_MAGIC
+            | 0xcafe_4a11 // BPF_FS_MAGIC
+            | 0x6265_6570 // CONFIGFS_MAGIC
+            | 0xde5e_81e4 // EFIVARFS_MAGIC
+    )
+}
+
 #[cfg(not(target_os = "macos"))]
 pub fn open_absolute_dir(path: &Path) -> io::Result<File> {
     let relative = path
         .strip_prefix("/")
         .map_err(|_| ErrorKind::InvalidInput)?;
-    descend(File::open("/")?, relative)
+    let mut dir = File::open("/")?;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(ErrorKind::InvalidInput.into());
+        };
+        #[cfg(target_os = "linux")]
+        if is_disallowed_linux_fs(&dir) {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "pseudo or automount filesystem is not permitted",
+            ));
+        }
+        // On Linux, openat(..., O_DIRECTORY | O_NOFOLLOW) can return ENOTDIR for a
+        // symlink. Classify symlinks with fstatat(AT_SYMLINK_NOFOLLOW) so callers
+        // consistently get ELOOP (symlink_refused).
+        let c_name = CString::new(name.as_bytes()).map_err(|_| ErrorKind::InvalidInput)?;
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: dir fd is valid, c_name is NUL-terminated, st is writable.
+        let rc = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                c_name.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: fstatat succeeded and initialized st.
+        let st = unsafe { st.assume_init() };
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        dir = openat(&dir, name, DIR)?;
+    }
+    #[cfg(target_os = "linux")]
+    if is_disallowed_linux_fs(&dir) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "pseudo or automount filesystem is not permitted",
+        ));
+    }
+    Ok(dir)
 }
 
 #[cfg(target_os = "macos")]
 pub fn open_absolute_dir(path: &Path) -> io::Result<File> {
     darwin::open_absolute_dir(path)
+}
+
+pub fn read_sentinel_stamp(root: &File, sentinel_name: &str) -> io::Result<String> {
+    let marker = open_regular_anchored(root, Path::new(sentinel_name))?;
+    let before = revision(&marker.metadata()?);
+    const MAX_MARKER: u64 = 4096;
+    let mut bytes = Vec::new();
+    (&marker).take(MAX_MARKER + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MARKER || revision(&marker.metadata()?) != before {
+        return Err(io::Error::other(
+            "library sentinel is too large or changed during verification",
+        ));
+    }
+    let digest = if bytes.is_empty() {
+        String::new()
+    } else {
+        hex::encode(Sha256::digest(bytes))
+    };
+    Ok(format!("{sentinel_name}:{digest}"))
+}
+
+pub fn verify_removable_mount(_path: &Path, _root: &File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        darwin::verify_removable_mount(_path, _root)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Ok(())
+    }
 }
 
 pub fn open_root(
@@ -161,24 +261,7 @@ pub fn open_root(
     let stamp = cfg
         .sentinel
         .as_deref()
-        .map(|name| {
-            let marker = open_regular_anchored(&root, Path::new(name))?;
-            let before = revision(&marker.metadata()?);
-            const MAX_MARKER: u64 = 4096;
-            let mut bytes = Vec::new();
-            (&marker).take(MAX_MARKER + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_MARKER || revision(&marker.metadata()?) != before {
-                return Err(io::Error::other(
-                    "library sentinel is too large or changed during verification",
-                ));
-            }
-            let digest = if bytes.is_empty() {
-                String::new()
-            } else {
-                hex::encode(Sha256::digest(bytes))
-            };
-            Ok(format!("{name}:{digest}"))
-        })
+        .map(|name| read_sentinel_stamp(&root, name))
         .transpose()?;
     Ok((root, stamp))
 }

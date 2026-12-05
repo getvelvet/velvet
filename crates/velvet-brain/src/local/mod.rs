@@ -1,5 +1,6 @@
 //! Host-configured local inventory and revision-pinned playback.
 
+pub(crate) mod config_edit;
 #[cfg(unix)]
 mod fs_safe;
 #[cfg(windows)]
@@ -8,22 +9,29 @@ mod fs_safe;
 #[cfg(target_os = "macos")]
 mod fs_safe_darwin;
 mod matcher;
+pub(crate) mod preflight;
 mod probe;
 mod scanner;
 pub(crate) mod stream;
 mod windows_policy;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use velvet_db::local::{LocalFile, LocalLookup};
+use tokio::sync::{Mutex as AsyncMutex, Notify, Semaphore, watch};
+use velvet_db::local::{LocalFile, LocalLibraryReconcileOp, LocalLookup};
 use velvet_proto::{OpticalAudioBadge, StreamCandidate, StreamResolveRequest};
 
 use crate::BrainState;
+use config_edit::{LibraryEditError, LibraryPatch, TomlOp, commit_toml_edit, rollback_toml_edit};
+
+/// Maximum pre-flight directory test calls allowed per minute.
+pub(crate) const PREFLIGHT_TESTS_PER_MINUTE: usize = 20;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct RootIssue {
@@ -33,7 +41,7 @@ pub(crate) struct RootIssue {
     pub hint: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum LocalLibraryKind {
     Movies,
@@ -52,6 +60,16 @@ impl LocalLibraryKind {
         }
     }
 
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "movies" | "movie" => Some(Self::Movies),
+            "series" | "tv" | "shows" => Some(Self::Series),
+            "anime" => Some(Self::Anime),
+            "mixed" => Some(Self::Mixed),
+            _ => None,
+        }
+    }
+
     fn media_kind(self) -> &'static str {
         match self {
             Self::Movies => "movie",
@@ -60,7 +78,7 @@ impl LocalLibraryKind {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LocalLibraryConfig {
     pub id: String,
@@ -101,7 +119,7 @@ pub(crate) fn validate_libraries(
     #[cfg(not(any(windows, target_os = "macos")))]
     let system = [
         "/root", "/boot", "/etc", "/proc", "/sys", "/dev", "/usr", "/bin", "/sbin", "/lib",
-        "/lib32", "/lib64", "/var",
+        "/lib32", "/lib64", "/var", "/opt", "/snap", "/net", "/misc", "/smb", "/afs",
     ];
     #[cfg(windows)]
     let win_env = windows_policy::WindowsEnvRoots::from_env();
@@ -148,6 +166,8 @@ pub(crate) fn validate_libraries(
         #[cfg(not(any(windows, target_os = "macos")))]
         {
             let is_protected = path == Path::new("/")
+                || path == Path::new("/home")
+                || path == Path::new("/tmp")
                 || home.as_ref() == Some(&path)
                 || canonical_home.as_ref() == Some(&path)
                 || system.iter().any(|p| path.starts_with(p))
@@ -283,64 +303,333 @@ fn candidate(file: &LocalFile) -> StreamCandidate {
     }
 }
 
-type ScanReceipts = watch::Receiver<Option<Result<(), String>>>;
+/// Process-unique lease for one active library binding. Disabling, repointing,
+/// or removing a library marks its old lease revoked and advances the epoch so
+/// active relays stop immediately and previously minted tickets never survive
+/// disable -> re-enable.
+#[derive(Debug)]
+pub(crate) struct LibraryLease {
+    pub epoch: u64,
+    revoked: AtomicBool,
+    cancel: watch::Sender<bool>,
+}
+
+impl LibraryLease {
+    fn new(epoch: u64) -> Self {
+        let (cancel, _) = watch::channel(false);
+        Self {
+            epoch,
+            revoked: AtomicBool::new(false),
+            cancel,
+        }
+    }
+
+    pub(crate) fn revoke(&self) {
+        self.revoked.store(true, Ordering::Release);
+        let _ = self.cancel.send(true);
+    }
+
+    pub(crate) fn is_revoked(&self) -> bool {
+        self.revoked.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
+        self.cancel.subscribe()
+    }
+}
+
+struct LibrarySnapshot {
+    configs: Vec<LocalLibraryConfig>,
+    generation: u64,
+    next_epoch: u64,
+    leases: HashMap<String, Arc<LibraryLease>>,
+}
+
+impl LibrarySnapshot {
+    fn from_initial(configs: Vec<LocalLibraryConfig>) -> Self {
+        let mut next_epoch = 1u64;
+        let mut leases = HashMap::new();
+        for cfg in &configs {
+            if cfg.enabled {
+                leases.insert(cfg.id.clone(), Arc::new(LibraryLease::new(next_epoch)));
+                next_epoch += 1;
+            }
+        }
+        Self {
+            configs,
+            generation: 1,
+            next_epoch,
+            leases,
+        }
+    }
+
+    fn publish(&mut self, next: Vec<LocalLibraryConfig>, revoke_ids: &HashSet<String>) {
+        self.generation = self.generation.saturating_add(1);
+        let next_ids: HashSet<&str> = next.iter().map(|c| c.id.as_str()).collect();
+        // Revoke removed or explicitly invalidated libraries.
+        self.leases.retain(|id, lease| {
+            let keep_active = next_ids.contains(id.as_str())
+                && !revoke_ids.contains(id)
+                && next.iter().any(|c| c.id == *id && c.enabled);
+            if !keep_active {
+                lease.revoke();
+            }
+            keep_active
+        });
+        // Allocate fresh leases for newly enabled or repointed libraries.
+        for cfg in &next {
+            if cfg.enabled && !self.leases.contains_key(&cfg.id) {
+                let epoch = self.next_epoch;
+                self.next_epoch = self.next_epoch.saturating_add(1);
+                self.leases
+                    .insert(cfg.id.clone(), Arc::new(LibraryLease::new(epoch)));
+            }
+        }
+        self.configs = next;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ScanScope {
+    All,
+    Only(BTreeSet<String>),
+}
+
+impl ScanScope {
+    fn covers(&self, id: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(set) => set.contains(id),
+        }
+    }
+
+    fn merge(&mut self, other: ScanScope) {
+        match (self, other) {
+            (Self::All, _) => {}
+            (slot, Self::All) => *slot = Self::All,
+            (Self::Only(existing), Self::Only(incoming)) => {
+                existing.extend(incoming);
+            }
+        }
+    }
+
+    fn target_set(&self) -> Option<HashSet<String>> {
+        match self {
+            Self::All => None,
+            Self::Only(set) => Some(set.iter().cloned().collect()),
+        }
+    }
+}
+
+type ScanReceipt = watch::Receiver<Option<Result<(), String>>>;
+
+struct ActiveScanJob {
+    job_id: String,
+    scope: ScanScope,
+    generation: u64,
+    force: bool,
+    receipt: ScanReceipt,
+}
+
+struct PendingScanBatch {
+    job_id: String,
+    scope: ScanScope,
+    force: bool,
+    done: watch::Sender<Option<Result<(), String>>>,
+    receipt: ScanReceipt,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryScanView {
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_job_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_result: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_scan_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scan_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RescanAccepted {
+    pub id: String,
+    pub job_id: String,
+    pub state: String,
+    pub coalesced: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LibraryRescanError {
+    NotFound,
+    Disabled,
+}
+
+#[derive(Default)]
+struct ScanScheduler {
+    active: Option<ActiveScanJob>,
+    pending: Option<PendingScanBatch>,
+    last_results: HashMap<String, (String, String)>,
+}
 
 pub(crate) struct LocalMedia {
+    libraries: RwLock<LibrarySnapshot>,
+    edit_lock: AsyncMutex<()>,
+    publish_gate: AsyncMutex<()>,
     scan: AsyncMutex<scanner::ScanCache>,
-    pending_rescan: Mutex<Option<ScanReceipts>>,
+    scheduler: Mutex<ScanScheduler>,
     root_issues: Mutex<HashMap<String, RootIssue>>,
+    preflight_permits: Arc<Semaphore>,
+    test_rate: Mutex<VecDeque<Instant>>,
+    pub(crate) scanner_wake: Arc<Notify>,
     pub tickets: stream::Tickets,
 }
 
 impl LocalMedia {
-    pub fn new() -> Result<Self> {
+    pub fn new(initial_libraries: Vec<LocalLibraryConfig>) -> Result<Self> {
         Ok(Self {
+            libraries: RwLock::new(LibrarySnapshot::from_initial(initial_libraries)),
+            edit_lock: AsyncMutex::new(()),
+            publish_gate: AsyncMutex::new(()),
             scan: Default::default(),
-            pending_rescan: Default::default(),
+            scheduler: Default::default(),
             root_issues: Default::default(),
+            preflight_permits: Arc::new(Semaphore::new(2)),
+            test_rate: Mutex::new(VecDeque::new()),
+            scanner_wake: Arc::new(Notify::new()),
             tickets: stream::Tickets::new()?,
         })
     }
 }
 
+fn next_job_id() -> String {
+    format!("scan-{}", &uuid::Uuid::new_v4().simple().to_string()[..12])
+}
+
 impl BrainState {
-    fn local_config(&self, id: &str) -> Option<&LocalLibraryConfig> {
-        self.config
-            .local_libraries
+    pub(crate) fn has_local_libraries(&self) -> bool {
+        self.local
+            .libraries
+            .read()
+            .unwrap()
+            .configs
+            .iter()
+            .any(|c| c.enabled)
+    }
+
+    pub(crate) fn local_configs(&self) -> Vec<LocalLibraryConfig> {
+        self.local.libraries.read().unwrap().configs.clone()
+    }
+
+    pub(crate) fn local_config(&self, id: &str) -> Option<LocalLibraryConfig> {
+        self.local
+            .libraries
+            .read()
+            .unwrap()
+            .configs
             .iter()
             .find(|cfg| cfg.enabled && cfg.id == id)
+            .cloned()
+    }
+
+    fn local_config_with_lease(
+        &self,
+        id: &str,
+    ) -> Option<(LocalLibraryConfig, Arc<LibraryLease>)> {
+        let guard = self.local.libraries.read().unwrap();
+        let cfg = guard
+            .configs
+            .iter()
+            .find(|cfg| cfg.enabled && cfg.id == id)?
+            .clone();
+        let lease = guard.leases.get(id)?.clone();
+        Some((cfg, lease))
+    }
+
+    fn local_generation_and_configs(&self) -> (u64, Vec<LocalLibraryConfig>) {
+        let guard = self.local.libraries.read().unwrap();
+        (guard.generation, guard.configs.clone())
+    }
+
+    pub(crate) fn allow_preflight_test(&self) -> bool {
+        let now = Instant::now();
+        let cutoff = now
+            .checked_sub(Duration::from_secs(60))
+            .unwrap_or(now);
+        let mut ring = self.local.test_rate.lock().unwrap();
+        while ring.front().is_some_and(|t| *t < cutoff) {
+            ring.pop_front();
+        }
+        if ring.len() >= PREFLIGHT_TESTS_PER_MINUTE {
+            return false;
+        }
+        ring.push_back(now);
+        true
+    }
+
+    pub(crate) async fn test_local_library_root(
+        &self,
+        candidate: preflight::TestCandidate,
+        exclude_id: Option<&str>,
+    ) -> Result<preflight::LocalLibraryDiagnostic, preflight::PreflightBusy> {
+        let existing = self.local_configs();
+        preflight::test_candidate(
+            &self.config,
+            &existing,
+            exclude_id,
+            candidate,
+            self.local.preflight_permits.clone(),
+        )
+        .await
+    }
+
+    pub(crate) fn local_library_scan_view(
+        &self,
+        id: &str,
+        last_scan_at: Option<String>,
+        scan_ms: Option<i64>,
+    ) -> LibraryScanView {
+        let sched = self.local.scheduler.lock().expect("scan scheduler");
+        let (state, job_id) = if let Some(active) = &sched.active
+            && active.scope.covers(id)
+        {
+            ("running".into(), Some(active.job_id.clone()))
+        } else if let Some(pending) = &sched.pending
+            && pending.scope.covers(id)
+        {
+            ("queued".into(), Some(pending.job_id.clone()))
+        } else {
+            ("idle".into(), None)
+        };
+        let (last_job_id, last_result) = sched
+            .last_results
+            .get(id)
+            .map(|(j, r)| (Some(j.clone()), Some(r.clone())))
+            .unwrap_or((None, None));
+        LibraryScanView {
+            state,
+            job_id,
+            last_job_id,
+            last_result,
+            last_scan_at,
+            scan_ms,
+        }
     }
 
     pub(crate) async fn scan_local_libraries(&self) -> Result<()> {
         let mut cache = self.local.scan.lock().await;
-        self.run_local_scan(&mut cache, false).await
+        let (live_gen, configs) = self.local_generation_and_configs();
+        self.run_local_scan_scoped(&mut cache, configs, None, false, live_gen, None)
+            .await
     }
 
+    /// Blocking single-flight full forced rescan (used by `POST /api/v1/local/rescan`
+    /// and wake-from-sleep).
     pub(crate) async fn request_local_rescan(self: &Arc<Self>) -> Result<()> {
-        let mut receipt = {
-            let mut pending = self.local.pending_rescan.lock().expect("rescan queue");
-            if let Some(receipt) = pending.as_ref() {
-                receipt.clone()
-            } else {
-                let (done, receipt) = watch::channel(None);
-                *pending = Some(receipt.clone());
-                let state = self.clone();
-                tokio::spawn(async move {
-                    let mut cache = state.local.scan.lock().await;
-                    // While this run holds the scan lock, all new requests share
-                    // at most one queued rerun. The worker owns both lifetimes.
-                    state
-                        .local
-                        .pending_rescan
-                        .lock()
-                        .expect("rescan queue")
-                        .take();
-                    let result = state.run_local_scan(&mut cache, true).await;
-                    done.send_replace(Some(result.map_err(|error| format!("{error:#}"))));
-                });
-                receipt
-            }
-        };
+        let mut receipt = self.schedule_scan(ScanScope::All, true).0;
         let result = receipt
             .wait_for(Option::is_some)
             .await?
@@ -349,16 +638,236 @@ impl BrainState {
         result.map_err(anyhow::Error::msg)
     }
 
-    async fn run_local_scan(&self, cache: &mut scanner::ScanCache, force: bool) -> Result<()> {
-        let (next_cache, issues) = scanner::rescan(
-            &self.db,
-            self.config.local_libraries.clone(),
-            std::mem::take(cache),
-            force,
-        )
-        .await?;
-        *cache = next_cache;
-        *self.local.root_issues.lock().expect("local root issues") = issues;
+    /// Non-blocking single-flight targeted rescan for one library (used by
+    /// `POST /api/v1/setup/local-libraries/{id}/rescan` and post-edit triggers).
+    pub(crate) fn enqueue_local_library_rescan(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> Result<RescanAccepted, LibraryRescanError> {
+        let configs = self.local_configs();
+        let Some(cfg) = configs.iter().find(|c| c.id == id) else {
+            return Err(LibraryRescanError::NotFound);
+        };
+        if !cfg.enabled {
+            return Err(LibraryRescanError::Disabled);
+        }
+        let mut set = BTreeSet::new();
+        set.insert(id.to_owned());
+        let (_receipt, job_id, state, coalesced) = self.schedule_scan(ScanScope::Only(set), true);
+        Ok(RescanAccepted {
+            id: id.to_owned(),
+            job_id,
+            state: state.into(),
+            coalesced,
+        })
+    }
+
+    fn schedule_scan(
+        self: &Arc<Self>,
+        scope: ScanScope,
+        force: bool,
+    ) -> (ScanReceipt, String, &'static str, bool) {
+        let current_gen = self.local.libraries.read().unwrap().generation;
+        let mut sched = self.local.scheduler.lock().expect("scan scheduler");
+
+        // If an active same-generation job already covers this scope with at
+        // least the requested force strength, coalesce directly onto it!
+        if let Some(active) = &sched.active
+            && active.generation == current_gen
+            && (!force || active.force)
+            && scope_covered_by(&scope, &active.scope)
+        {
+            return (active.receipt.clone(), active.job_id.clone(), "running", true);
+        }
+
+        // If a pending batch already exists, merge into it (single-flight).
+        if let Some(pending) = &mut sched.pending {
+            pending.scope.merge(scope);
+            pending.force |= force;
+            return (
+                pending.receipt.clone(),
+                pending.job_id.clone(),
+                "queued",
+                true,
+            );
+        }
+
+        // Otherwise create a new pending batch (or start immediately if idle).
+        let (done, receipt) = watch::channel(None);
+        let job_id = next_job_id();
+        let spawn_worker = sched.active.is_none();
+        let initial_state = if spawn_worker { "running" } else { "queued" };
+        if spawn_worker {
+            sched.active = Some(ActiveScanJob {
+                job_id: job_id.clone(),
+                scope: scope.clone(),
+                generation: current_gen,
+                force,
+                receipt: receipt.clone(),
+            });
+            let state = self.clone();
+            let first_job = job_id.clone();
+            tokio::spawn(async move {
+                state.run_scan_worker(first_job, scope, current_gen, force, done).await;
+            });
+        } else {
+            sched.pending = Some(PendingScanBatch {
+                job_id: job_id.clone(),
+                scope,
+                force,
+                done,
+                receipt: receipt.clone(),
+            });
+        }
+        (receipt, job_id, initial_state, false)
+    }
+
+    async fn run_scan_worker(
+        self: Arc<Self>,
+        mut job_id: String,
+        mut scope: ScanScope,
+        mut generation: u64,
+        mut force: bool,
+        mut done: watch::Sender<Option<Result<(), String>>>,
+    ) {
+        loop {
+            let state_step = self.clone();
+            let job_step = job_id.clone();
+            let scope_step = scope.clone();
+            let _ = generation;
+            let result: Result<(), String> = match tokio::spawn(async move {
+                let mut cache = state_step.local.scan.lock().await;
+                let (live_gen, configs) = state_step.local_generation_and_configs();
+                let target_ids = scope_step.target_set();
+                state_step
+                    .run_local_scan_scoped(
+                        &mut cache,
+                        configs,
+                        target_ids,
+                        force,
+                        live_gen,
+                        Some(&job_step),
+                    )
+                    .await
+            })
+            .await
+            {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(format!("{error:#}")),
+                Err(join_err) => {
+                    tracing::error!(job_id = %job_id, error = %join_err, "local scan worker task panicked");
+                    Err("local scan task failed unexpectedly".into())
+                }
+            };
+            done.send_replace(Some(result));
+
+            // Promote the next pending batch (if any) atomically under the scheduler lock.
+            let next = {
+                let mut sched = self.local.scheduler.lock().expect("scan scheduler");
+                if let Some(pending) = sched.pending.take() {
+                    let current_gen = self.local.libraries.read().unwrap().generation;
+                    sched.active = Some(ActiveScanJob {
+                        job_id: pending.job_id.clone(),
+                        scope: pending.scope.clone(),
+                        generation: current_gen,
+                        force: pending.force,
+                        receipt: pending.receipt,
+                    });
+                    Some((
+                        pending.job_id,
+                        pending.scope,
+                        current_gen,
+                        pending.force,
+                        pending.done,
+                    ))
+                } else {
+                    sched.active = None;
+                    None
+                }
+            };
+            match next {
+                Some((nj, ns, ng, nf, nd)) => {
+                    job_id = nj;
+                    scope = ns;
+                    generation = ng;
+                    force = nf;
+                    done = nd;
+                }
+                None => break,
+            }
+        }
+    }
+
+    async fn run_local_scan_scoped(
+        &self,
+        cache: &mut scanner::ScanCache,
+        configs: Vec<LocalLibraryConfig>,
+        target_ids: Option<HashSet<String>>,
+        force: bool,
+        captured_gen: u64,
+        job_id: Option<&str>,
+    ) -> Result<()> {
+        // Extract only the selected libraries' cache entries so an error or
+        // superseded scan never discards unselected libraries' fast-scan caches.
+        let mut selected_caches = scanner::ScanCache::new();
+        for cfg in &configs {
+            if target_ids.as_ref().is_none_or(|set| set.contains(&cfg.id))
+                && let Some(entry) = cache.remove(&cfg.id)
+            {
+                selected_caches.insert(cfg.id.clone(), entry);
+            }
+        }
+        let prepared =
+            scanner::prepare_scoped_scan(&self.db, configs, target_ids, selected_caches, force)
+                .await?;
+
+        // Coordinate DB commit + cache + issue publication with live config
+        // mutations under `publish_gate` so a superseded scan can never
+        // resurrect deleted/repointed rows in Turso or memory.
+        let _gate = self.local.publish_gate.lock().await;
+        let (live_gen, live_configs) = self.local_generation_and_configs();
+        let live_ids: HashSet<&str> = live_configs.iter().map(|c| c.id.as_str()).collect();
+        let superseded = captured_gen != live_gen;
+
+        if !superseded {
+            scanner::commit_prepared_scan(&self.db, &prepared).await?;
+            for (id, entry) in prepared.scanned_caches {
+                if live_ids.contains(id.as_str()) {
+                    cache.insert(id, entry);
+                }
+            }
+        }
+        cache.retain(|id, _| live_ids.contains(id.as_str()));
+
+        {
+            let mut issues = self.local.root_issues.lock().expect("local root issues");
+            issues.retain(|id, _| live_ids.contains(id.as_str()));
+            if !superseded {
+                for (id, maybe_issue) in prepared.updated_issues {
+                    if live_ids.contains(id.as_str()) {
+                        match maybe_issue {
+                            Some(issue) => {
+                                issues.insert(id, issue);
+                            }
+                            None => {
+                                issues.remove(&id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(job_id) = job_id {
+            let mut sched = self.local.scheduler.lock().expect("scan scheduler");
+            for (id, status) in prepared.statuses {
+                let outcome = if superseded {
+                    "superseded".into()
+                } else {
+                    status
+                };
+                sched.last_results.insert(id, (job_id.to_owned(), outcome));
+            }
+        }
         Ok(())
     }
 
@@ -371,11 +880,213 @@ impl BrainState {
             .cloned()
     }
 
+    /// Apply a full validated snapshot delta atomically across Turso and the
+    /// live `LibrarySnapshot`, revoking leases and clearing caches for EVERY
+    /// library that changed between the live snapshot and `next` (including any
+    /// out-of-band `velvet.toml` edits).
+    async fn commit_live_library_transition(
+        self: &Arc<Self>,
+        next: Vec<LocalLibraryConfig>,
+        rollback_snapshot: Option<&config_edit::TomlSnapshot>,
+    ) -> Result<(BTreeSet<String>, bool), LibraryEditError> {
+        let prev = self.local_configs();
+        let plan = build_reconcile_plan(&prev, &next)?;
+
+        let _gate = self.local.publish_gate.lock().await;
+        if let Err(err) = self.db.apply_local_library_reconcile(&plan.ops).await {
+            if let Some(snapshot) = rollback_snapshot
+                && let Err(rb_err) = rollback_toml_edit(snapshot)
+            {
+                tracing::error!(
+                    db_error = %err,
+                    rollback_error = %rb_err,
+                    "failed to roll back velvet.toml after local library DB error"
+                );
+                return Err(LibraryEditError::Storage(format!(
+                    "could not persist library state ({err}) and config rollback also failed ({rb_err})"
+                )));
+            }
+            return Err(LibraryEditError::Storage(format!(
+                "could not persist library state: {err}"
+            )));
+        }
+
+        self.local
+            .libraries
+            .write()
+            .unwrap()
+            .publish(next, &plan.revoke);
+        {
+            let mut issues = self.local.root_issues.lock().expect("local root issues");
+            for id in &plan.revoke {
+                issues.remove(id);
+            }
+        }
+        if !plan.removed_ids.is_empty() {
+            let mut sched = self.local.scheduler.lock().expect("scan scheduler");
+            for id in &plan.removed_ids {
+                sched.last_results.remove(id);
+            }
+        }
+        drop(_gate);
+
+        if !plan.clear_cache.is_empty() {
+            let mut cache = self.local.scan.lock().await;
+            for id in &plan.clear_cache {
+                cache.remove(id);
+            }
+        }
+
+        let setup_completed = if !plan.to_scan.is_empty() {
+            self.local.scanner_wake.notify_one();
+            let _ = self.schedule_scan(ScanScope::Only(plan.to_scan.clone()), true);
+            let before = self.setup_ever_completed();
+            self.persist_setup_completed_if_ready().await;
+            !before && self.setup_ever_completed()
+        } else {
+            false
+        };
+        Ok((plan.to_scan, setup_completed))
+    }
+
+    /// Add a new `[[local_libraries]]` entry atomically to `velvet.toml`,
+    /// update Turso, publish the live snapshot, and queue a targeted scan if enabled.
+    pub(crate) async fn add_local_library(
+        self: &Arc<Self>,
+        cfg: LocalLibraryConfig,
+    ) -> Result<(LocalLibraryConfig, bool), LibraryEditError> {
+        let Some(config_path) = self.config.config_path.clone() else {
+            return Err(LibraryEditError::NotFileBacked);
+        };
+        let protected = self
+            .config
+            .protected_paths(None)
+            .map_err(|e| LibraryEditError::Storage(format!("protected paths error: {e}")))?;
+
+        let _edit = self.local.edit_lock.lock().await;
+        let cfg_for_toml = cfg.clone();
+        let (lock_file, snapshot) = tokio::task::spawn_blocking(move || {
+            commit_toml_edit(&config_path, &protected, TomlOp::Add(cfg_for_toml))
+        })
+        .await
+        .map_err(|_| LibraryEditError::Storage("config edit task failed".into()))??;
+
+        let created = snapshot
+            .affected
+            .clone()
+            .expect("add op always yields affected library");
+        let (_, setup_completed) = self
+            .commit_live_library_transition(snapshot.libraries.clone(), Some(&snapshot))
+            .await?;
+        drop(lock_file);
+        Ok((created, setup_completed))
+    }
+
+    /// Update or toggle an existing `[[local_libraries]]` entry atomically.
+    pub(crate) async fn update_local_library(
+        self: &Arc<Self>,
+        id: String,
+        patch: LibraryPatch,
+    ) -> Result<(LocalLibraryConfig, bool), LibraryEditError> {
+        let Some(config_path) = self.config.config_path.clone() else {
+            return Err(LibraryEditError::NotFileBacked);
+        };
+        let protected = self
+            .config
+            .protected_paths(None)
+            .map_err(|e| LibraryEditError::Storage(format!("protected paths error: {e}")))?;
+
+        let _edit = self.local.edit_lock.lock().await;
+        let id_for_toml = id.clone();
+        let (lock_file, snapshot) = tokio::task::spawn_blocking(move || {
+            commit_toml_edit(
+                &config_path,
+                &protected,
+                TomlOp::Patch {
+                    id: id_for_toml,
+                    patch,
+                },
+            )
+        })
+        .await
+        .map_err(|_| LibraryEditError::Storage("config edit task failed".into()))??;
+
+        let updated = snapshot
+            .affected
+            .clone()
+            .expect("patch op always yields affected library");
+        let (_, setup_completed) = self
+            .commit_live_library_transition(snapshot.libraries.clone(), Some(&snapshot))
+            .await?;
+        drop(lock_file);
+        Ok((updated, setup_completed))
+    }
+
+    /// Remove an existing `[[local_libraries]]` entry atomically (preserving
+    /// watch progress, history, pins, and release facts).
+    pub(crate) async fn remove_local_library(
+        self: &Arc<Self>,
+        id: String,
+    ) -> Result<(), LibraryEditError> {
+        let Some(config_path) = self.config.config_path.clone() else {
+            return Err(LibraryEditError::NotFileBacked);
+        };
+        let protected = self
+            .config
+            .protected_paths(None)
+            .map_err(|e| LibraryEditError::Storage(format!("protected paths error: {e}")))?;
+
+        let _edit = self.local.edit_lock.lock().await;
+        let id_for_toml = id.clone();
+        let (lock_file, snapshot) = tokio::task::spawn_blocking(move || {
+            commit_toml_edit(
+                &config_path,
+                &protected,
+                TomlOp::Remove { id: id_for_toml },
+            )
+        })
+        .await
+        .map_err(|_| LibraryEditError::Storage("config edit task failed".into()))??;
+
+        self.commit_live_library_transition(snapshot.libraries.clone(), Some(&snapshot))
+            .await?;
+        drop(lock_file);
+        Ok(())
+    }
+
+    /// Reload `[[local_libraries]]` from `velvet.toml` into the running Brain
+    /// (used by `POST /api/v1/admin/reload?libraries=1`) while holding the
+    /// `velvet.toml` file lock across the entire atomic DB + live transition.
+    pub(crate) async fn reload_local_libraries_from_disk(
+        self: &Arc<Self>,
+    ) -> Result<Vec<LocalLibraryConfig>, LibraryEditError> {
+        let Some(config_path) = self.config.config_path.clone() else {
+            return Err(LibraryEditError::NotFileBacked);
+        };
+        let protected = self
+            .config
+            .protected_paths(None)
+            .map_err(|e| LibraryEditError::Storage(format!("protected paths error: {e}")))?;
+
+        let _edit = self.local.edit_lock.lock().await;
+        let (lock_file, next) = tokio::task::spawn_blocking(move || {
+            config_edit::read_libraries_from_disk_locked(&config_path, &protected)
+        })
+        .await
+        .map_err(|_| LibraryEditError::Storage("library reload task failed".into()))?
+        .map_err(LibraryEditError::PolicyViolation)?;
+
+        self.commit_live_library_transition(next.clone(), None)
+            .await?;
+        drop(lock_file);
+        Ok(next)
+    }
+
     async fn lookup_local_source(
         &self,
         file: LocalFile,
     ) -> Result<Option<Arc<stream::LocalSource>>> {
-        let Some(cfg) = self.local_config(&file.library_id) else {
+        let Some((cfg, lease)) = self.local_config_with_lease(&file.library_id) else {
             return Ok(None);
         };
         let library = self.db.local_libraries().await?.into_iter().find(|l| {
@@ -383,7 +1094,8 @@ impl BrainState {
         });
         Ok(library.and_then(|library| {
             Some(Arc::new(stream::LocalSource {
-                cfg: cfg.clone(),
+                cfg,
+                lease,
                 root: library.root?,
                 sentinel_stamp: library.sentinel_stamp,
                 file,
@@ -396,7 +1108,7 @@ impl BrainState {
         id: Option<&str>,
         uid: Option<&str>,
     ) -> Result<Option<Arc<stream::LocalSource>>> {
-        if !self.config.has_local_libraries() {
+        if !self.has_local_libraries() {
             return Ok(None);
         }
         let file = if let Some(id) = id {
@@ -419,7 +1131,7 @@ impl BrainState {
         &self,
         req: &StreamResolveRequest,
     ) -> Result<Vec<StreamCandidate>> {
-        if !self.config.has_local_libraries() {
+        if !self.has_local_libraries() {
             return Ok(Vec::new());
         }
         if let Some(id) = file_id(&req.media_id) {
@@ -478,6 +1190,171 @@ impl BrainState {
             &sidecars,
             languages,
         ))
+    }
+}
+
+struct ReconcilePlan {
+    ops: Vec<LocalLibraryReconcileOp>,
+    revoke: HashSet<String>,
+    removed_ids: HashSet<String>,
+    clear_cache: HashSet<String>,
+    to_scan: BTreeSet<String>,
+}
+
+fn build_reconcile_plan(
+    prev: &[LocalLibraryConfig],
+    next: &[LocalLibraryConfig],
+) -> Result<ReconcilePlan, LibraryEditError> {
+    let prev_map: HashMap<&str, &LocalLibraryConfig> =
+        prev.iter().map(|c| (c.id.as_str(), c)).collect();
+    let next_map: HashMap<&str, &LocalLibraryConfig> =
+        next.iter().map(|c| (c.id.as_str(), c)).collect();
+
+    let mut ops = Vec::new();
+    let mut revoke = HashSet::new();
+    let mut removed_ids = HashSet::new();
+    let mut clear_cache = HashSet::new();
+    let mut to_scan = BTreeSet::new();
+
+    for old in prev {
+        if !next_map.contains_key(old.id.as_str()) {
+            ops.push(LocalLibraryReconcileOp::Delete {
+                library_id: old.id.clone(),
+            });
+            revoke.insert(old.id.clone());
+            removed_ids.insert(old.id.clone());
+            clear_cache.insert(old.id.clone());
+        }
+    }
+
+    for cfg in next {
+        let root_str = cfg
+            .path
+            .to_str()
+            .ok_or_else(|| LibraryEditError::InvalidInput("library path must be UTF-8".into()))?
+            .to_owned();
+        match prev_map.get(cfg.id.as_str()) {
+            None => {
+                if cfg.enabled {
+                    ops.push(LocalLibraryReconcileOp::MarkPending {
+                        library_id: cfg.id.clone(),
+                        root_path: root_str,
+                        kind: cfg.kind.as_str().to_owned(),
+                        clear_sentinel_stamp: true,
+                    });
+                    to_scan.insert(cfg.id.clone());
+                } else {
+                    ops.push(LocalLibraryReconcileOp::SetDisabled {
+                        library_id: cfg.id.clone(),
+                        root_path: root_str,
+                        kind: cfg.kind.as_str().to_owned(),
+                    });
+                }
+            }
+            Some(old) if old.path != cfg.path => {
+                let status = if cfg.enabled { "pending" } else { "disabled" };
+                ops.push(LocalLibraryReconcileOp::ResetInventory {
+                    library_id: cfg.id.clone(),
+                    new_root_path: root_str,
+                    kind: cfg.kind.as_str().to_owned(),
+                    status: status.to_owned(),
+                });
+                revoke.insert(cfg.id.clone());
+                clear_cache.insert(cfg.id.clone());
+                if cfg.enabled {
+                    to_scan.insert(cfg.id.clone());
+                }
+            }
+            Some(old) => {
+                let sentinel_changed = old.sentinel != cfg.sentinel;
+                let binding_changed = old.enabled != cfg.enabled
+                    || old.kind != cfg.kind
+                    || old.removable != cfg.removable
+                    || sentinel_changed;
+                if binding_changed {
+                    revoke.insert(cfg.id.clone());
+                    if !cfg.enabled {
+                        ops.push(LocalLibraryReconcileOp::SetDisabled {
+                            library_id: cfg.id.clone(),
+                            root_path: root_str,
+                            kind: cfg.kind.as_str().to_owned(),
+                        });
+                        clear_cache.insert(cfg.id.clone());
+                    } else {
+                        ops.push(LocalLibraryReconcileOp::MarkPending {
+                            library_id: cfg.id.clone(),
+                            root_path: root_str,
+                            kind: cfg.kind.as_str().to_owned(),
+                            clear_sentinel_stamp: sentinel_changed,
+                        });
+                        to_scan.insert(cfg.id.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(ReconcilePlan {
+        ops,
+        revoke,
+        removed_ids,
+        clear_cache,
+        to_scan,
+    })
+}
+
+/// Reconcile Turso's `local_libraries` / `local_files` against the loaded
+/// `velvet.toml` configuration at startup so a process crash between a TOML
+/// edit and its Turso commit leaves no orphan or stale-path inventory behind.
+pub(crate) async fn reconcile_local_libraries_on_startup(
+    db: &velvet_db::VelvetDb,
+    configured: &[LocalLibraryConfig],
+) -> Result<()> {
+    let existing = db.local_libraries().await?;
+    let existing_map: HashMap<&str, &velvet_db::local::LocalLibrary> =
+        existing.iter().map(|l| (l.library_id.as_str(), l)).collect();
+    let cfg_map: HashMap<&str, &LocalLibraryConfig> =
+        configured.iter().map(|c| (c.id.as_str(), c)).collect();
+
+    let mut ops = Vec::new();
+    for row in &existing {
+        if !cfg_map.contains_key(row.library_id.as_str()) {
+            ops.push(LocalLibraryReconcileOp::Delete {
+                library_id: row.library_id.clone(),
+            });
+        }
+    }
+    for cfg in configured {
+        let Some(root_str) = cfg.path.to_str() else {
+            continue;
+        };
+        match existing_map.get(cfg.id.as_str()) {
+            Some(row) if Path::new(&row.root_path) != cfg.path => {
+                ops.push(LocalLibraryReconcileOp::ResetInventory {
+                    library_id: cfg.id.clone(),
+                    new_root_path: root_str.to_owned(),
+                    kind: cfg.kind.as_str().to_owned(),
+                    status: if cfg.enabled { "pending" } else { "disabled" }.to_owned(),
+                });
+            }
+            Some(row) if !cfg.enabled && row.status != "disabled" => {
+                ops.push(LocalLibraryReconcileOp::SetDisabled {
+                    library_id: cfg.id.clone(),
+                    root_path: root_str.to_owned(),
+                    kind: cfg.kind.as_str().to_owned(),
+                });
+            }
+            _ => {}
+        }
+    }
+    db.apply_local_library_reconcile(&ops).await
+}
+
+fn scope_covered_by(wanted: &ScanScope, existing: &ScanScope) -> bool {
+    match (wanted, existing) {
+        (_, ScanScope::All) => true,
+        (ScanScope::All, ScanScope::Only(_)) => false,
+        (ScanScope::Only(w), ScanScope::Only(e)) => w.is_subset(e),
     }
 }
 

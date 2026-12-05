@@ -16,18 +16,47 @@ use std::io::{Cursor, Read};
 
 use anyhow::{Context, Result, bail, ensure};
 use flate2::read::{DeflateDecoder, MultiGzDecoder};
-use velvet_plugins::MAX_PLUGIN_FILE_BYTES;
+use velvet_plugins::{MAX_PLUGIN_FILE_BYTES, MAX_PLUGINS};
 
-use super::plugin::checked_id;
-
-pub(super) const MAX_SHA256SUMS_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_SHA256SUMS_BYTES: usize = 64 * 1024;
 const MAX_SHA256SUMS_LINES: usize = 256;
 pub(super) const MAX_ARCHIVE_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
 pub(super) const MAX_UNPACKED_BYTES: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_PLUGIN_UNPACKED_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_PLUGIN_ARCHIVE_ENTRIES: usize = 256;
 const MAX_BINARY_BYTES: u64 = 160 * 1024 * 1024;
 const MAX_VERSION_FILE_BYTES: u64 = 256;
 const MAX_ARCHIVE_ENTRIES: usize = 64;
-const PLUGIN_SUFFIX: &str = ".component.wasm";
+pub(crate) const PLUGIN_SUFFIX: &str = ".component.wasm";
+/// Wasm Component Model binary preamble (`\0asm` + version `0x0001_000d` little-endian).
+pub(crate) const WASM_COMPONENT_MAGIC: &[u8; 8] = b"\0asm\x0d\x00\x01\x00";
+
+pub(crate) fn checked_plugin_id(id: &str) -> Result<&str> {
+    let mut bytes = id.bytes();
+    let first_ok = bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    ensure!(
+        first_ok
+            && id.len() <= 64
+            && bytes
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')),
+        "plugin id must start with a lowercase letter or digit and contain only lowercase letters, digits, hyphens, or underscores"
+    );
+    Ok(id)
+}
+
+pub(crate) fn checked_plugin_filename(name: &str) -> Result<&str> {
+    let id = name
+        .strip_suffix(PLUGIN_SUFFIX)
+        .context("expected a .component.wasm filename")?;
+    checked_plugin_id(id)?;
+    Ok(name)
+}
+
+fn checked_id(id: &str) -> Result<&str> {
+    checked_plugin_id(id)
+}
 
 #[derive(Debug)]
 pub(super) struct ExtractedRelease {
@@ -41,7 +70,7 @@ pub(super) struct ExtractedRelease {
 ///
 /// Rejects malformed lines, NUL bytes, path separators in names, duplicate filenames anywhere
 /// in the manifest, or missing/duplicate entries for `asset_name`.
-pub(super) fn parse_sha256sums(raw: &[u8], asset_name: &str) -> Result<[u8; 32]> {
+pub(crate) fn parse_sha256sums(raw: &[u8], asset_name: &str) -> Result<[u8; 32]> {
     ensure!(
         raw.len() <= MAX_SHA256SUMS_BYTES,
         "SHA256SUMS.txt exceeds {MAX_SHA256SUMS_BYTES} bytes"
@@ -527,6 +556,337 @@ pub(super) fn extract_release_zip(bytes: &[u8], pkg_root: &str) -> Result<Extrac
     })
 }
 
+/// Extract `.component.wasm` files from a plugin pack `.tar.gz` / `.tgz` archive.
+///
+/// Reuses the hardened tar/PAX/AppleDouble/trailer checks from release extraction:
+/// archive paths are never joined onto the destination filesystem; only validated
+/// leaf `*.component.wasm` regular files with Component Model magic bytes are extracted.
+pub(crate) fn extract_plugin_tar_gz(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
+    let decoder = MultiGzDecoder::new(bytes).take(MAX_PLUGIN_UNPACKED_BYTES + 1);
+    let mut archive = tar::Archive::new(decoder);
+    let mut components: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut seen_lower = HashSet::new();
+    let mut total_extracted: u64 = 0;
+
+    for (index, entry) in archive.entries()?.raw(true).enumerate() {
+        ensure!(
+            index < MAX_PLUGIN_ARCHIVE_ENTRIES,
+            "plugin archive has too many entries"
+        );
+        let entry = entry.context("corrupt tar entry")?;
+        let kind = entry.header().entry_type();
+        if kind == tar::EntryType::XHeader {
+            validate_pax_metadata_only(entry)?;
+            continue;
+        }
+        ensure!(
+            !matches!(
+                kind,
+                tar::EntryType::GNULongName
+                    | tar::EntryType::GNULongLink
+                    | tar::EntryType::XGlobalHeader
+            ),
+            "unsupported extended tar header in plugin archive"
+        );
+        let raw_path = entry.path_bytes();
+        let path = std::str::from_utf8(&raw_path).context("archive path must be UTF-8")?;
+        let norm = path.trim_end_matches('/');
+        if norm.is_empty() || norm == "." {
+            continue;
+        }
+        validate_plugin_archive_path(norm)?;
+        if is_macos_metadata_path(norm) {
+            continue;
+        }
+        ensure!(
+            kind.is_file() || kind.is_dir(),
+            "unsupported entry type in plugin archive"
+        );
+        if kind.is_dir() {
+            continue;
+        }
+        let leaf = norm.rsplit('/').next().expect("nonempty path");
+        if !leaf.ends_with(PLUGIN_SUFFIX) {
+            continue;
+        }
+        let leaf = checked_plugin_filename(leaf)?.to_owned();
+        ensure!(
+            seen_lower.insert(leaf.to_ascii_lowercase()),
+            "duplicate component {leaf} in plugin archive"
+        );
+        ensure!(
+            components.len() < MAX_PLUGINS,
+            "plugin archive exceeds {MAX_PLUGINS} components"
+        );
+        let declared_size = entry.size();
+        ensure!(
+            declared_size <= MAX_PLUGIN_FILE_BYTES,
+            "plugin {leaf} exceeds size limit"
+        );
+        let remaining = MAX_PLUGIN_UNPACKED_BYTES.saturating_sub(total_extracted);
+        let cap = MAX_PLUGIN_FILE_BYTES.min(remaining);
+        let data = read_exact_bounded(entry, declared_size, cap)?;
+        ensure!(
+            data.starts_with(b"\0asm"),
+            "{leaf} is missing Wasm magic bytes"
+        );
+        total_extracted = total_extracted.saturating_add(data.len() as u64);
+        components.insert(leaf, data);
+    }
+
+    let mut reader = archive.into_inner();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ensure!(
+            buf[..n].iter().all(|&b| b == 0),
+            "unexpected data after tar end marker"
+        );
+    }
+    ensure!(
+        reader.limit() > 0,
+        "plugin archive exceeds {MAX_PLUGIN_UNPACKED_BYTES} unpacked bytes"
+    );
+    Ok(components)
+}
+
+/// Extract `.component.wasm` files from a plugin pack `.zip` archive using the
+/// hardened Central Directory parser (zip-slip, symlink, overlap, encryption,
+/// CRC-32, and decompression-bomb resistant).
+pub(crate) fn extract_plugin_zip(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>> {
+    const EOCD_SIG: u32 = 0x0605_4b50;
+    const CD_SIG: u32 = 0x0201_4b50;
+    const LFH_SIG: u32 = 0x0403_4b50;
+
+    ensure!(bytes.len() >= 22, "zip archive is too small");
+    let min_pos = bytes.len().saturating_sub(22 + 65_535);
+    let mut eocd_pos = None;
+    for pos in (min_pos..=bytes.len() - 22).rev() {
+        if read_u32_le(bytes, pos)? == EOCD_SIG {
+            let comment_len = usize::from(read_u16_le(bytes, pos + 20)?);
+            if pos + 22 + comment_len == bytes.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+    }
+    let eocd_pos = eocd_pos.context("zip archive is missing End of Central Directory record")?;
+
+    let disk_num = read_u16_le(bytes, eocd_pos + 4)?;
+    let cd_disk = read_u16_le(bytes, eocd_pos + 6)?;
+    let entries_on_disk = read_u16_le(bytes, eocd_pos + 8)?;
+    let total_entries = read_u16_le(bytes, eocd_pos + 10)?;
+    let cd_size = read_u32_le(bytes, eocd_pos + 12)? as usize;
+    let cd_offset = read_u32_le(bytes, eocd_pos + 16)? as usize;
+
+    ensure!(
+        disk_num == 0 && cd_disk == 0 && entries_on_disk == total_entries,
+        "multi-disk zip archives are not supported"
+    );
+    ensure!(
+        total_entries != 0xFFFF && cd_size != 0xFFFF_FFFF && cd_offset != 0xFFFF_FFFF,
+        "zip64 archives are not supported"
+    );
+    ensure!(
+        usize::from(total_entries) <= MAX_PLUGIN_ARCHIVE_ENTRIES,
+        "plugin zip archive has too many entries"
+    );
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= eocd_pos)
+        .context("corrupt zip central directory bounds")?;
+
+    let mut components: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    let mut seen_paths = HashSet::new();
+    let mut seen_leaves = HashSet::new();
+    let mut data_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut total_extracted: u64 = 0;
+
+    let mut cursor = cd_offset;
+    for _ in 0..total_entries {
+        ensure!(cursor + 46 <= cd_end, "truncated zip central directory entry");
+        ensure!(read_u32_le(bytes, cursor)? == CD_SIG, "corrupt zip central directory signature");
+
+        let version_made_by = read_u16_le(bytes, cursor + 4)?;
+        let flags = read_u16_le(bytes, cursor + 8)?;
+        let method = read_u16_le(bytes, cursor + 10)?;
+        let expected_crc = read_u32_le(bytes, cursor + 16)?;
+        let comp_size = read_u32_le(bytes, cursor + 20)? as usize;
+        let uncomp_size = u64::from(read_u32_le(bytes, cursor + 24)?);
+        let name_len = usize::from(read_u16_le(bytes, cursor + 28)?);
+        let extra_len = usize::from(read_u16_le(bytes, cursor + 30)?);
+        let comment_len = usize::from(read_u16_le(bytes, cursor + 32)?);
+        let external_attr = read_u32_le(bytes, cursor + 38)?;
+        let local_offset = read_u32_le(bytes, cursor + 42)? as usize;
+
+        ensure!((flags & 0x0001) == 0, "encrypted zip entries are not supported");
+        let unix_mode = (external_attr >> 16) & 0o170000;
+        if (version_made_by >> 8) == 3 && unix_mode == 0o120000 {
+            bail!("symlinks are not permitted in plugin zip");
+        }
+
+        let name_start = cursor + 46;
+        let name_end = name_start + name_len;
+        let entry_end = name_end + extra_len + comment_len;
+        ensure!(entry_end <= cd_end, "truncated zip central directory metadata");
+        let name = std::str::from_utf8(&bytes[name_start..name_end])
+            .context("zip entry name must be UTF-8")?;
+        cursor = entry_end;
+
+        let is_dir = name.ends_with('/');
+        let norm = name.trim_end_matches('/');
+        if norm.is_empty() {
+            continue;
+        }
+        validate_plugin_archive_path(norm)?;
+        ensure!(
+            seen_paths.insert(norm.to_ascii_lowercase()),
+            "duplicate entry in plugin zip archive"
+        );
+        if is_dir || is_macos_metadata_path(norm) {
+            continue;
+        }
+        let leaf = norm.rsplit('/').next().expect("nonempty path");
+        if !leaf.ends_with(PLUGIN_SUFFIX) {
+            continue;
+        }
+        let leaf = checked_plugin_filename(leaf)?.to_owned();
+        ensure!(
+            seen_leaves.insert(leaf.to_ascii_lowercase()),
+            "duplicate component {leaf} in plugin zip archive"
+        );
+        ensure!(
+            components.len() < MAX_PLUGINS,
+            "plugin zip archive exceeds {MAX_PLUGINS} components"
+        );
+        ensure!(
+            uncomp_size <= MAX_PLUGIN_FILE_BYTES,
+            "plugin {leaf} exceeds size limit"
+        );
+
+        ensure!(local_offset + 30 <= cd_offset, "corrupt zip local header offset");
+        ensure!(
+            read_u32_le(bytes, local_offset)? == LFH_SIG,
+            "corrupt zip local file header signature"
+        );
+        let lfh_flags = read_u16_le(bytes, local_offset + 6)?;
+        let lfh_method = read_u16_le(bytes, local_offset + 8)?;
+        ensure!(
+            (lfh_flags & 0x0001) == 0 && lfh_method == method,
+            "zip local header flags or compression method mismatch"
+        );
+        let lfh_name_len = usize::from(read_u16_le(bytes, local_offset + 26)?);
+        let lfh_extra_len = usize::from(read_u16_le(bytes, local_offset + 28)?);
+        let lfh_name_start = local_offset + 30;
+        let lfh_name_end = lfh_name_start
+            .checked_add(lfh_name_len)
+            .filter(|&end| end <= cd_offset)
+            .context("zip local header name out of bounds")?;
+        ensure!(
+            &bytes[lfh_name_start..lfh_name_end] == name.as_bytes(),
+            "zip local file header name does not match central directory"
+        );
+        let data_start = lfh_name_end
+            .checked_add(lfh_extra_len)
+            .context("zip local header overflow")?;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .filter(|&end| end <= cd_offset)
+            .context("zip entry data out of bounds")?;
+        ensure!(
+            !data_ranges
+                .iter()
+                .any(|&(s, e)| local_offset < e && s < data_end),
+            "overlapping zip entry data ranges"
+        );
+        data_ranges.push((local_offset, data_end));
+        let compressed = &bytes[data_start..data_end];
+
+        let remaining_budget = MAX_PLUGIN_UNPACKED_BYTES.saturating_sub(total_extracted);
+        let effective_cap = MAX_PLUGIN_FILE_BYTES.min(remaining_budget);
+
+        let unpacked = match method {
+            0 => {
+                ensure!(
+                    comp_size as u64 == uncomp_size && uncomp_size <= effective_cap,
+                    "stored zip entry size mismatch or budget exceeded"
+                );
+                compressed.to_vec()
+            }
+            8 => {
+                let mut decoder = DeflateDecoder::new(Cursor::new(compressed));
+                let out = read_exact_bounded(&mut decoder, uncomp_size, effective_cap)?;
+                ensure!(
+                    decoder.total_out() == uncomp_size && decoder.total_in() == comp_size as u64,
+                    "deflate zip stream length mismatch"
+                );
+                out
+            }
+            other => bail!("unsupported zip compression method {other}"),
+        };
+
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&unpacked);
+        ensure!(
+            hasher.finalize() == expected_crc,
+            "CRC-32 mismatch for zip entry {norm}"
+        );
+        ensure!(
+            unpacked.starts_with(b"\0asm"),
+            "{leaf} is missing Wasm magic bytes"
+        );
+        total_extracted = total_extracted.saturating_add(unpacked.len() as u64);
+        ensure!(
+            total_extracted <= MAX_PLUGIN_UNPACKED_BYTES,
+            "plugin zip archive exceeds unpacked size limit"
+        );
+        components.insert(leaf, unpacked);
+    }
+
+    ensure!(
+        cursor == cd_end,
+        "zip central directory has trailing unparsed bytes"
+    );
+    Ok(components)
+}
+
+fn is_macos_metadata_path(norm: &str) -> bool {
+    let stripped = norm.strip_prefix("./").unwrap_or(norm);
+    stripped == "__MACOSX"
+        || stripped.starts_with("__MACOSX/")
+        || stripped
+            .rsplit('/')
+            .next()
+            .is_some_and(|leaf| leaf.starts_with("._"))
+}
+
+fn validate_plugin_archive_path(path: &str) -> Result<()> {
+    ensure!(
+        !path.is_empty()
+            && !path.starts_with('/')
+            && !path.contains(['\\', ':', '\0'])
+            && !path.chars().any(char::is_control),
+        "unsafe archive entry path"
+    );
+    let trimmed = path.strip_prefix("./").unwrap_or(path);
+    ensure!(!trimmed.is_empty(), "unsafe archive entry path");
+    for seg in trimmed.split('/') {
+        ensure!(
+            !seg.is_empty()
+                && seg != "."
+                && seg != ".."
+                && !seg.ends_with('.')
+                && !seg.ends_with(' ')
+                && !is_windows_reserved_name(seg),
+            "unsafe archive path segment"
+        );
+    }
+    Ok(())
+}
+
 /// True for macOS AppleDouble `._*` sidecar entries (`._<pkg_root>` or `<pkg_root>/.../._*`).
 fn is_apple_double_entry(norm: &str, pkg_root: &str) -> bool {
     if norm.contains(['\\', ':', '\0']) || norm.starts_with('/') {
@@ -892,5 +1252,53 @@ mod tests {
         // Zip slip rejected
         let slip = build_zip(&[("../evil.exe", b"A", false, 0)]);
         assert!(extract_release_zip(&slip, root).is_err());
+    }
+
+    #[test]
+    fn plugin_tar_and_zip_extract_components_and_block_traversal_symlinks_and_dupes() {
+        let valid_wasm = b"\0asm\x0d\x00\x01\x00";
+        let tar = build_tar_gz(&[
+            ("pack/nyaa.component.wasm", tar::EntryType::Regular, valid_wasm, None),
+            ("pack/._nyaa.component.wasm", tar::EntryType::Regular, b"appledouble", None),
+            ("__MACOSX/pack/._nyaa.component.wasm", tar::EntryType::Regular, b"appledouble", None),
+            ("pack/README.md", tar::EntryType::Regular, b"docs", None),
+        ]);
+        let extracted = extract_plugin_tar_gz(&tar).unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted.get("nyaa.component.wasm").map(Vec::as_slice), Some(&valid_wasm[..]));
+
+        let bad_tar_link = build_tar_gz(&[
+            ("pack/nyaa.component.wasm", tar::EntryType::Symlink, b"", Some("/etc/passwd")),
+        ]);
+        assert!(extract_plugin_tar_gz(&bad_tar_link).is_err());
+
+        let bad_tar_dup = build_tar_gz(&[
+            ("a/nyaa.component.wasm", tar::EntryType::Regular, valid_wasm, None),
+            ("b/nyaa.component.wasm", tar::EntryType::Regular, valid_wasm, None),
+        ]);
+        assert!(extract_plugin_tar_gz(&bad_tar_dup).is_err());
+
+        let zip = build_zip(&[
+            ("pack/nyaa.component.wasm", valid_wasm, true, 0),
+            ("__MACOSX/pack/._nyaa.component.wasm", b"meta", false, 0),
+            ("pack/README.md", b"ignored", true, 0),
+        ]);
+        let zip_out = extract_plugin_zip(&zip).unwrap();
+        assert_eq!(zip_out.len(), 1);
+        assert_eq!(zip_out.get("nyaa.component.wasm").map(Vec::as_slice), Some(&valid_wasm[..]));
+
+        let bad_zip_slip = build_zip(&[("../nyaa.component.wasm", valid_wasm, false, 0)]);
+        assert!(extract_plugin_zip(&bad_zip_slip).is_err());
+
+        let bad_zip_symlink = build_zip(&[
+            ("nyaa.component.wasm", valid_wasm, false, 0o120777 << 16),
+        ]);
+        assert!(extract_plugin_zip(&bad_zip_symlink).is_err());
+
+        let bad_zip_dup = build_zip(&[
+            ("a/nyaa.component.wasm", valid_wasm, false, 0),
+            ("b/nyaa.component.wasm", valid_wasm, false, 0),
+        ]);
+        assert!(extract_plugin_zip(&bad_zip_dup).is_err());
     }
 }

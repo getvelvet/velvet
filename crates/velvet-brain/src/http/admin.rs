@@ -37,6 +37,8 @@ pub(super) fn routes() -> Router<Arc<BrainState>> {
         .route("/api/v1/setup/addons", get(list_addons).post(update_addon))
         .route("/api/v1/setup/addons/validate", post(validate_addon))
         .route("/api/v1/admin/reload", post(reload))
+        .merge(super::setup_libraries::routes())
+        .merge(super::setup_plugins::routes())
 }
 
 async fn lan_readahead_telemetry(
@@ -203,9 +205,54 @@ async fn index() -> Json<serde_json::Value> {
             "Check a custom addon's manifest and sample its streams",
         ),
         (
+            "GET",
+            "/api/v1/setup/local-libraries",
+            "List configured local libraries with OS diagnostics and item counts",
+        ),
+        (
+            "POST",
+            "/api/v1/setup/local-libraries/test",
+            "Pre-flight test a candidate local library folder with OS-specific diagnostics",
+        ),
+        (
+            "POST",
+            "/api/v1/setup/local-libraries",
+            "Add a local library atomically and hot-reload the scanner",
+        ),
+        (
+            "PATCH",
+            "/api/v1/setup/local-libraries/{id}",
+            "Update or toggle a local library atomically and hot-reload the scanner",
+        ),
+        (
+            "DELETE",
+            "/api/v1/setup/local-libraries/{id}",
+            "Remove a local library atomically (preserving watch history)",
+        ),
+        (
+            "POST",
+            "/api/v1/setup/local-libraries/{id}/rescan",
+            "Trigger a single-flight targeted rescan for one local library",
+        ),
+        (
+            "GET",
+            "/api/v1/setup/plugins",
+            "List installed and loaded Wasm plugins",
+        ),
+        (
+            "POST",
+            "/api/v1/setup/plugins/install",
+            "Install a SHA-256-verified HTTPS Wasm plugin or pack with hot-reload and rollback",
+        ),
+        (
+            "DELETE",
+            "/api/v1/setup/plugins/{id}",
+            "Remove an installed third-party Wasm plugin and hot-reload",
+        ),
+        (
             "POST",
             "/api/v1/admin/reload",
-            "Reload credentials from disk",
+            "Reload credentials, plugins (?plugins=1), or local libraries (?libraries=1) from disk",
         ),
         ("GET", "/ws/remote", "Remote control WebSocket"),
         ("GET", "/remote", "Web remote"),
@@ -216,7 +263,8 @@ async fn index() -> Json<serde_json::Value> {
         "api_version": "v1",
         "capabilities": ["diagnostics", "provider_probes", "secret_hot_reload", "setup_tokens",
             "device_code_auth", "device_profiles", "device_telemetry", "embedded_remote", "mdns",
-            "ws_tickets", "tv_enrollment", "custom_addons", "update_check"],
+            "ws_tickets", "tv_enrollment", "custom_addons", "update_check",
+            "local_libraries_setup", "verified_plugin_install"],
         "routes": routes
             .into_iter()
             .map(|(method, path, description)| json!({ "method": method, "path": path, "description": description }))
@@ -232,22 +280,31 @@ pub(super) enum Access {
 
 pub(super) fn scoped_access(method: &Method, path: &str) -> Option<Access> {
     match (method, path) {
+        // Public setup metadata stays auth-exempt so the browser setup shell can render.
+        (&Method::GET | &Method::HEAD, "/api/v1/setup/status") => None,
         (_, "/api/v1/setup/token") => Some(Access::Token),
-        (_, "/api/v1/diagnostics" | "/api/v1/streams/lan/telemetry" | "/api/v1/admin/reload") => {
+        (_, "/api/v1/diagnostics" | "/api/v1/streams/lan/telemetry") => Some(Access::SetupToken),
+        (_, "/api/v1/setup/secrets" | "/api/v1/setup/validate") => Some(Access::FirstRunLan),
+        (_, p) if p == "/api/v1/setup/auth" || p.starts_with("/api/v1/setup/auth/") => {
+            Some(Access::FirstRunLan)
+        }
+        // Deny-by-default for all other /api/v1/setup/* and /api/v1/admin/* endpoints
+        // (including addons, local-libraries, plugins, and admin reload): never reachable
+        // via the open first-run LAN path.
+        (_, p)
+            if p == "/api/v1/setup"
+                || p.starts_with("/api/v1/setup/")
+                || p == "/api/v1/admin"
+                || p.starts_with("/api/v1/admin/") =>
+        {
             Some(Access::SetupToken)
         }
-        // Addon URLs are secrets that receive every title watched and can
-        // inject streams, and validation makes outbound requests: never
-        // reachable through the open first-run LAN path.
-        (_, "/api/v1/setup/addons" | "/api/v1/setup/addons/validate") => Some(Access::SetupToken),
         (&Method::GET | &Method::HEAD, "/api/v1/devices") => Some(Access::SetupToken),
         (&Method::POST, p)
             if p.starts_with("/api/v1/devices/") && p.ends_with("/profile") =>
         {
             Some(Access::SetupToken)
         }
-        (_, "/api/v1/setup/secrets" | "/api/v1/setup/validate") => Some(Access::FirstRunLan),
-        (_, p) if p.starts_with("/api/v1/setup/auth/") => Some(Access::FirstRunLan),
         _ => None,
     }
 }
@@ -476,7 +533,7 @@ async fn diagnostics(
             })
             .collect::<Vec<_>>();
         (
-            !state.config.has_local_libraries()
+            !state.has_local_libraries()
                 && BrainState::secrets_need_setup_for_plugins(&secrets, &state.plugins),
             inputs,
         )
@@ -754,18 +811,36 @@ async fn auth_poll(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReloadQuery {
     #[serde(default)]
     plugins: u8,
+    #[serde(default)]
+    libraries: u8,
 }
 
 async fn reload(
     State(state): State<Arc<BrainState>>,
-    Query(query): Query<ReloadQuery>,
+    query: Result<Query<ReloadQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Result<Json<SetupStatusResponse>, ApiError> {
-    if query.plugins > 1 {
-        return Err(api_error(StatusCode::BAD_REQUEST, "plugins must be 0 or 1"));
+    let Query(query) = query.map_err(|_| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "reload query accepts only plugins=0|1 or libraries=0|1",
+        )
+    })?;
+    if query.plugins > 1 || query.libraries > 1 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "plugins and libraries must be 0 or 1",
+        ));
+    }
+    if query.plugins == 1 && query.libraries == 1 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "specify at most one of plugins=1 or libraries=1",
+        ));
     }
     if query.plugins == 1 {
         if !admin_token_matches(&state, &headers) {
@@ -774,6 +849,19 @@ async fn reload(
                 "an admin token is required to reload plugins",
             ));
         }
+        // Serialize against live setup plugin installs/removals and host CLI mutations.
+        let _install_guard = state.plugin_install.acquire_lock().await;
+        let lock_target = state.config.plugins_dir.join(".components");
+        let _file_lock = tokio::task::spawn_blocking(move || {
+            let _ = std::fs::create_dir_all(lock_target.parent().unwrap_or(&lock_target));
+            crate::config::lock_for_update(&lock_target)
+        })
+        .await
+        .map_err(|_| internal("could not lock plugins directory"))?
+        .map_err(|error| {
+            tracing::warn!(%error, "could not lock plugins directory for reload");
+            internal("could not lock plugins directory")
+        })?;
         state
             .plugins
             .reload_components(&state.config.plugins_dir)
@@ -781,6 +869,36 @@ async fn reload(
             .map_err(|error| {
                 tracing::warn!(%error, "plugin reload failed");
                 internal("could not reload plugins")
+            })?;
+        return Ok(Json(state.setup_status()));
+    }
+    if query.libraries == 1 {
+        if !admin_token_matches(&state, &headers) {
+            return Err(api_error(
+                StatusCode::UNAUTHORIZED,
+                "an admin token is required to reload local libraries",
+            ));
+        }
+        state
+            .reload_local_libraries_from_disk()
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "local library reload failed");
+                match error {
+                    crate::local::config_edit::LibraryEditError::NotFileBacked => coded_error(
+                        StatusCode::CONFLICT,
+                        "CONFIG_NOT_FILE_BACKED",
+                        "running brain is not backed by a velvet.toml file",
+                        None,
+                    ),
+                    crate::local::config_edit::LibraryEditError::PolicyViolation(_) => {
+                        api_error(
+                            StatusCode::UNPROCESSABLE_ENTITY,
+                            "local_libraries in velvet.toml failed validation",
+                        )
+                    }
+                    _ => internal("could not reload local libraries"),
+                }
             })?;
         return Ok(Json(state.setup_status()));
     }
@@ -1148,4 +1266,46 @@ fn invalid_slot(message: &str) -> ApiError {
 
 fn internal(message: &str) -> ApiError {
     api_error(StatusCode::INTERNAL_SERVER_ERROR, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn every_setup_and_admin_route_in_index_is_auth_scoped() {
+        let Json(body) = index().await;
+        let routes = body["routes"].as_array().expect("routes array");
+        for entry in routes {
+            let method: Method = entry["method"].as_str().unwrap().parse().unwrap();
+            let path = entry["path"].as_str().unwrap();
+            let concrete = path.replace("{id}", "sample").replace("{provider}", "realdebrid");
+            if concrete == "/api/v1/setup/status" {
+                assert!(scoped_access(&method, &concrete).is_none());
+            } else if concrete.starts_with("/api/v1/setup/")
+                || concrete.starts_with("/api/v1/admin/")
+            {
+                let access = scoped_access(&method, &concrete);
+                assert!(
+                    access.is_some(),
+                    "setup/admin route {method} {concrete} must be auth-scoped"
+                );
+                if concrete.starts_with("/api/v1/setup/local-libraries")
+                    || concrete.starts_with("/api/v1/setup/plugins")
+                    || concrete.starts_with("/api/v1/setup/addons")
+                    || concrete.starts_with("/api/v1/admin/")
+                {
+                    assert!(
+                        matches!(access, Some(Access::SetupToken)),
+                        "route {method} {concrete} must require SetupToken (never FirstRunLan)"
+                    );
+                }
+            }
+        }
+        // Deny-by-default check for any future/unlisted /api/v1/setup/* path.
+        assert!(matches!(
+            scoped_access(&Method::POST, "/api/v1/setup/future-endpoint"),
+            Some(Access::SetupToken)
+        ));
+    }
 }

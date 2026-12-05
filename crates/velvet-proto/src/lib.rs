@@ -91,6 +91,7 @@ pub mod net {
                     || o[0] == 0
                     || o[0] >= 240
                     || (o[0] == 100 && (o[1] & 0xC0) == 64) // CGNAT / Tailscale 100.64/10
+                    || (o[0] == 192 && o[1] == 88 && o[2] == 99) // 6to4 relay anycast (192.88.99.0/24)
                     || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // Benchmarking
                     || (o[0] == 192 && o[1] == 0 && o[2] == 0)) // IETF protocol assignments
             }
@@ -99,6 +100,12 @@ pub mod net {
                     return is_public_ip(IpAddr::V4(v4));
                 }
                 let seg = v6.segments();
+                if seg[0] == 0x2002 {
+                    // 6to4 (2002::/16): judge by the embedded IPv4 address.
+                    let [a, b] = seg[1].to_be_bytes();
+                    let [c, d] = seg[2].to_be_bytes();
+                    return is_public_ip(IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d)));
+                }
                 !(v6.is_loopback()
                     || v6.is_unspecified()
                     || v6.is_multicast()
@@ -111,8 +118,15 @@ pub mod net {
                         && seg[3] == 0
                         && seg[4] == 0
                         && seg[5] == 0) // Deprecated IPv4-compatible (::/96)
+                    || (seg[0] == 0
+                        && seg[1] == 0
+                        && seg[2] == 0
+                        && seg[3] == 0
+                        && seg[4] == 0xffff
+                        && seg[5] == 0) // IPv4-translated SIIT (::ffff:0:0/96)
                     || (seg[0] == 0x0064 && seg[1] == 0xff9b) // NAT64 (64:ff9b::/96 and 64:ff9b:1::/48)
                     || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // Discard-only (100::/64)
+                    || (seg[0] == 0x2001 && seg[1] == 0x0000) // Teredo tunneling (2001::/32)
                     || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0) // Benchmarking (2001:2::/48)
                     || (seg[0] == 0x2001 && seg[1] == 0x0db8)) // Documentation (2001:db8::/32)
             }
@@ -1459,6 +1473,16 @@ mod tests {
         for addr in &vectors.non_public {
             let ip: IpAddr = addr.parse().unwrap_or_else(|e| panic!("bad ip {addr}: {e}"));
             assert!(!net::is_public_ip(ip), "expected non-public IP: {addr}");
+        }
+        // SIIT, 6to4, 6to4-relay anycast, and Teredo are also non-public.
+        for addr in [
+            "192.88.99.1",
+            "::ffff:0:127.0.0.1",
+            "2002:7f00:0001::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+        ] {
+            let ip: IpAddr = addr.parse().unwrap();
+            assert!(!net::is_public_ip(ip), "expected non-public transition IP: {addr}");
         }
     }
 

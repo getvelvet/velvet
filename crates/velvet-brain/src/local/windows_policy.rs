@@ -275,6 +275,18 @@ pub(crate) fn is_protected_windows_path(raw: &str, env: &WindowsEnvRoots) -> boo
         return true;
     }
 
+    // Reject exact `C:\Users` directory and any `C:\Users\<any>\AppData` subtree.
+    if parsed.0 == sys_drive && parsed.1.len() == 1 && parsed.1[0] == "users" {
+        return true;
+    }
+    if parsed.0 == sys_drive
+        && parsed.1.len() >= 3
+        && parsed.1[0] == "users"
+        && parsed.1[2] == "appdata"
+    {
+        return true;
+    }
+
     // Forbidden path segments anywhere on any drive.
     if parsed.1.iter().any(|seg| {
         matches!(
@@ -429,8 +441,10 @@ mod tests {
         assert!(is_protected_windows_path(r"C:\Program Files\Velvet", &env));
         assert!(is_protected_windows_path(r"C:\Program Files (x86)\Foo", &env));
         assert!(is_protected_windows_path(r"C:\ProgramData\Velvet", &env));
+        assert!(is_protected_windows_path(r"C:\Users", &env));
         assert!(is_protected_windows_path(r"C:\Users\alice", &env));
         assert!(is_protected_windows_path(r"C:\Users\alice\AppData\Local\Velvet", &env));
+        assert!(is_protected_windows_path(r"C:\Users\other\AppData\Roaming\Secret", &env));
         assert!(is_protected_windows_path(r"D:\$Recycle.Bin", &env));
         assert!(is_protected_windows_path(r"E:\System Volume Information", &env));
         assert!(is_protected_windows_path(r"D:\Backup\.ssh", &env));

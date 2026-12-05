@@ -170,10 +170,30 @@ JSON includes the [diagnostics report](#diagnostics-schema), `scraper_plugin_ins
 `debrid_plugin_installed`, `custom_addon_configured`, and `next_steps`. Surface the suggested
 commands when a provider or stream source is missing.
 
+### `library list` / `library test` / `library add` / `library update` / `library remove` / `library rescan`
+
+Manage native `[[local_libraries]]` folders without hand-editing `velvet.toml`. When a local (or
+`--brain URL`) Brain is reachable, commands call the setup-authenticated HTTP API and hot-reload the
+live scanner automatically; when the local Brain is stopped, `list`, `test`, `add`, `update`, and
+`remove` operate directly on `velvet.toml` atomically while preserving comments.
+
+```text
+velvet-brain library list [--brain URL] [--config PATH] [--json]
+velvet-brain library test PATH [--id ID] [--removable] [--sentinel NAME] [--brain URL] [--config PATH] [--json]
+velvet-brain library add PATH --name NAME --kind <movies|series|anime|mixed> [--id ID] [--disabled] [--removable] [--sentinel NAME] [--brain URL] [--config PATH] [--json]
+velvet-brain library update ID [--path PATH] [--name NAME] [--kind KIND] [--enable|--disable] [--removable|--fixed] [--sentinel NAME|--clear-sentinel] [--brain URL] [--config PATH] [--json]
+velvet-brain library remove ID [--brain URL] [--config PATH] [--json]
+velvet-brain library rescan [ID] [--brain URL] [--config PATH] [--json]
+```
+
+`library test` runs TOCTOU-free, OS-specific pre-flight checks (macOS Privacy/TCC, `/Volumes/<Name> 1`
+mount conflicts, Windows protected roots / UNC / reparse points, Linux permissions / autofs, symlink
+escapes, sentinel presence) and exits `1` when `ok` is `false`.
+
 ### `plugin list` / `plugin install` / `plugin remove`
 
 The Brain ships TMDb, Trakt, and AniList. For Wasm stream scrapers or debrid providers, build the
-[companion pack](../provider-pack/README.md) or use a trusted copy of its archive.
+[companion pack](../provider-pack/README.md) or install a SHA-256-verified release archive.
 
 ```text
 velvet-brain plugin list [--config PATH] [--json]
@@ -181,11 +201,15 @@ velvet-brain plugin install SOURCE [--sha256 HEX] [--config PATH] [--json]
 velvet-brain plugin remove ID [--config PATH] [--json]
 ```
 
-Pass `velvet-provider-pack.tar.gz` as `SOURCE` to install the entire pack in one command. Other
-sources include a local component, a local component directory, and a public HTTPS archive or component
-URL. The CLI verifies an optional SHA-256 before reading the archive, then validates every component before
-installing. JSON lists the affected files and reports `reloaded` when the local Brain refreshes its plugins.
-`plugin list --json` includes live metadata under `loaded` when diagnostics are reachable.
+Pass `velvet-provider-pack.tar.gz` or `.zip` as `SOURCE` to install the entire pack in one command.
+Local sources include a `.component.wasm` file, a component directory, or a `.tar.gz`/`.tgz`/`.zip`
+archive. Remote sources **must** be public `https://` URLs (port 443, no credentials or percent-encoded
+paths) and are **always** SHA-256 verified before extraction or loading — either against `--sha256 HEX`
+or a verified sibling `SHA256SUMS.txt` in the same directory (never executing unverified remote bytes).
+Every component is pre-validated in an isolated zero-network Wasmtime host (both standalone and merged
+with existing plugins) before atomic publication and live hot-reload with automatic rollback on failure.
+JSON lists the affected files, verified `sha256`, `verification` mode, and `reloaded`. `plugin list --json`
+includes live metadata under `loaded` when diagnostics are reachable.
 
 Run the command as the Brain user. In Docker, run `docker compose exec velvet velvet plugin install SOURCE`
 with an HTTPS URL or a path inside the container. To keep installs across container replacement, use a
@@ -544,7 +568,16 @@ Without a valid credential these return `401`. Every route except `/api/v1/setup
 | `/api/v1/setup/addons` | `GET` | → `SetupAddonsResponse { builtin_scrapers, max_addons, addons: AddonInfo[] }` |
 | `/api/v1/setup/addons` | `POST` | `SetupAddonUpdateRequest { id?, name?, url?, timeout_ms?, clear, validate, persist }` → `SetupAddonUpdateResponse { id, addon, removed, persisted, validated?, warning? }` |
 | `/api/v1/setup/addons/validate` | `POST` | `SetupAddonValidateRequest { id }` or `{ url }` → `SetupAddonValidateResponse { id?, valid, status, problem?, manifest_name?, sample_streams?, sample_torrents?, warning? }` |
-| `/api/v1/admin/reload` | `POST` | Refresh plugin credentials and custom addons from `secrets.toml`. Use `?plugins=1` to refresh components from the plugin directory. |
+| `/api/v1/setup/local-libraries` | `GET` | → `{ libraries: SetupLocalLibraryView[], config_writable, os }` (setup-token scope, `no-store`) |
+| `/api/v1/setup/local-libraries/test` | `POST` | `{ path, id?, removable?, sentinel? }` → `LocalLibraryDiagnostic` (rate-limited, zero config writes) |
+| `/api/v1/setup/local-libraries` | `POST` | `{ id?, name, path, kind, enabled?, removable?, sentinel? }` → `201 { library, needs_setup, setup_completed }` |
+| `/api/v1/setup/local-libraries/{id}` | `PATCH` | Partial `{ name?, path?, kind?, enabled?, removable?, sentinel? }` → `200 { library, needs_setup, setup_completed }` |
+| `/api/v1/setup/local-libraries/{id}` | `DELETE` | → `200 { id, removed: true, needs_setup }` (preserves watch progress, history, pins, and release facts) |
+| `/api/v1/setup/local-libraries/{id}/rescan` | `POST` | → `202 { id, job_id, state: "queued" \| "running", coalesced }` (single-flight targeted rescan) |
+| `/api/v1/setup/plugins` | `GET` | → `{ plugins: SetupPluginView[], max_plugins }` (never exposes host filesystem paths) |
+| `/api/v1/setup/plugins/install` | `POST` | `{ url, sha256? }` → `{ installed: SetupPluginView[], filenames, sha256, verification, source_origin, reloaded: true }` |
+| `/api/v1/setup/plugins/{id}` | `DELETE` | → `{ id, filename, removed: true, reloaded: true }` (bundled core plugins refused with `409 PLUGIN_BUNDLED`) |
+| `/api/v1/admin/reload` | `POST` | Refresh credentials from `secrets.toml`. Use `?plugins=1` (admin token) to reload Wasm components, or `?libraries=1` (admin token) to reload `[[local_libraries]]` from `velvet.toml`. |
 | `/remote` | `GET` | Phone remote (embedded in the binary); `/remote#setup?token=…` is the secret-safe setup wizard |
 
 `/api/v1/setup/secrets` and `/api/v1/setup/validate` accept secret values. They exist for the
@@ -627,6 +660,57 @@ URL):
 | `422` | `VALIDATION_FAILED` | The manifest isn't a Stremio stream addon, or the addon rejected the request | Check the URL came from the addon's configure page |
 | `502` | `VALIDATION_FAILED` | The addon was unreachable or timed out | Treat as `unreachable`; retry later |
 | `429` | `RATE_LIMITED` | Addon probe budget spent (30 per minute) | Wait a minute, then retry |
+
+### Local library setup endpoints
+
+The `/api/v1/setup/local-libraries*` routes back the Local Libraries section of `/remote#setup`. They
+require `SetupToken` scope (admin token, minted setup token, or enrolled Remote bearer when
+`require_auth = true`) and are **never** reachable via the open first-run LAN path. All responses send
+`Cache-Control: no-store`.
+
+- `POST /api/v1/setup/local-libraries/test` validates lexical root policy before any syscall (protecting
+  OS roots, automount trees such as `/net` and `/Network`, and Velvet's own data/config/secrets/plugins/web-remote
+  directories), then inspects the directory via anchored `O_NOFOLLOW` / `FILE_OPEN_REPARSE_POINT` handles
+  under a bounded blocking-pool permit and 5-second timeout (20 requests/min). Sentinel filenames must be
+  dot-prefixed (e.g. `.velvet-mounted`). Returns structured
+  `LocalLibraryDiagnostic { ok, status, os, checks[], issue?, fs_info?, sentinel }` with
+  OS-specific remediation guidance (`permission_denied`, `protected_root`, `overlapping_root`,
+  `symlink_refused`, `not_a_directory`, `not_found`, `mount_conflict`, `removable_not_mounted`,
+  `sentinel_missing`, `sentinel_empty`, `sentinel_invalid`, `network_fs`, `timeout`) without echoing raw
+  `io::Error` strings, filenames, entry counts, or canonical paths.
+- `POST /api/v1/setup/local-libraries`, `PATCH /api/v1/setup/local-libraries/{id}`, and
+  `DELETE /api/v1/setup/local-libraries/{id}` mutate `[[local_libraries]]` atomically in `velvet.toml`
+  (preserving comments via `toml_edit`, file-locked, private atomic write-temp-rename), update Turso in
+  one transaction (rolling back `velvet.toml` on DB failure), hot-reload the live Brain snapshot, and
+  rotate per-library playback leases so disabling/repointing/removing immediately revokes active tickets
+  and streams.
+- `POST /api/v1/setup/local-libraries/{id}/rescan` returns `202 Accepted` immediately with single-flight
+  coalescing (`{ id, job_id, state, coalesced }`) and preserves `ScanCache` / diagnostics for unscanned
+  libraries.
+
+### Verified remote plugin endpoints
+
+The `/api/v1/setup/plugins*` routes require `SetupToken` scope (never first-run LAN) and return
+`Cache-Control: no-store`.
+
+- `GET /api/v1/setup/plugins` lists installed and loaded components (`id`, `filename`, sanitized `name`
+  and `version`, `abi`, `roles`, `allowed_hosts`, `bundled`, `state: "loaded" | "unloaded"`), never host paths.
+- `POST /api/v1/setup/plugins/install` accepts `{ "url": "https://…", "sha256"?: "<64 hex>" }` (6 installs
+  per 10 minutes, single-flight concurrency guard → `409 INSTALL_IN_PROGRESS`). Local filesystem paths are
+  strictly rejected over HTTP (`400 INVALID_URL`). Remote downloads enforce public HTTPS (port 443, no
+  credentials, no `%`-encoded paths, no fragment), `PublicOnlyResolver` + `.no_proxy()`, max 5 public-HTTPS
+  redirects, exact HTTP `200`, 20 MiB cap, and mandatory constant-time SHA-256 verification via explicit
+  `sha256` (pinned digest) or a sibling `SHA256SUMS.txt` publisher integrity manifest (64 KiB cap; query
+  strings forbidden in sibling mode; never falls back on mismatch). Supports `.component.wasm`, `.tar.gz`,
+  `.tgz`, and `.zip` packs. Pre-validates every component standalone and merged with the existing inventory
+  under a zero-network Wasmtime transport, enforces `meta.id == filename_stem`, reserves bundled core,
+  curation, and credential-bearing provider-pack plugin IDs (`tmdb`, `trakt`, `anilist`, `seadex`, `mdblist`,
+  `realdebrid`, `premiumize`, `torbox`, `alldebrid`) for host CLI / `velvet-brain update` (`409 ID_RESERVED`),
+  rejects custom-addon and case-insensitive filename collisions (`409 ID_COLLISION`), and activates via
+  checked reload with automatic backup restoration on failure (`422 ROLLED_BACK`).
+- `DELETE /api/v1/setup/plugins/{id}` removes third-party `.component.wasm` files without following
+  symlinks and hot-reloads; core bundled plugins (`tmdb`, `trakt`, `anilist`) are protected with
+  `409 PLUGIN_BUNDLED`.
 
 ### Provider slots
 

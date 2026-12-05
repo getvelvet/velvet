@@ -63,6 +63,9 @@ pub struct BrainConfig {
     /// Internal test-only seam for the background update checker's GitHub API base.
     /// Never read from config files or environment variables.
     pub update_api_base: Option<String>,
+    /// Path of the loaded `velvet.toml` file when constructed via `config::load_brain`.
+    /// `None` for in-memory test configs that are not file-backed.
+    pub config_path: Option<PathBuf>,
     pub debrid: HashMap<String, DebridProviderConfig>,
     pub local_libraries: Vec<LocalLibraryConfig>,
     /// Opt-in LAN parallel-range read-ahead proxy settings (`[playback.readahead]`).
@@ -90,6 +93,7 @@ impl Default for BrainConfig {
             update_check: true,
             tmdb_api_base: None,
             update_api_base: None,
+            config_path: None,
             debrid: HashMap::new(),
             local_libraries: Vec::new(),
             readahead: crate::readahead::ReadAheadConfig::default(),
@@ -102,14 +106,33 @@ impl BrainConfig {
         self.local_libraries.iter().any(|l| l.enabled)
     }
 
-    pub(crate) fn validate_local_libraries(&self, config_dir: Option<&Path>) -> Result<()> {
-        if self.local_libraries.is_empty() {
-            return Ok(());
+    pub(crate) fn protected_paths(&self, config_dir: Option<&Path>) -> Result<Vec<PathBuf>> {
+        let mut config_parents: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = config_dir {
+            config_parents.push(dir.to_path_buf());
+        } else if let Some(cfg_path) = &self.config_path {
+            let parent = parent_dir(cfg_path).to_path_buf();
+            config_parents.push(parent);
+            if let Ok(real) = fs::canonicalize(cfg_path) {
+                config_parents.push(parent_dir(&real).to_path_buf());
+            }
         }
-        let paths = [Some(self.data_dir.as_path()), config_dir, Some(self.secrets_path.as_path())];
+        let mut raw_paths: Vec<&Path> = vec![
+            self.data_dir.as_path(),
+            self.secrets_path.as_path(),
+            self.plugins_dir.as_path(),
+            self.web_remote_dir.as_path(),
+        ];
+        for dir in &config_parents {
+            raw_paths.push(dir.as_path());
+        }
         let mut protected = Vec::new();
-        for path in paths.into_iter().flatten() {
-            let absolute = std::path::absolute(if path.as_os_str().is_empty() { Path::new(".") } else { path })?;
+        for path in raw_paths {
+            let absolute = std::path::absolute(if path.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                path
+            })?;
             let mut normalized = PathBuf::new();
             for part in absolute.components() {
                 if part == Component::ParentDir {
@@ -123,7 +146,23 @@ impl BrainConfig {
             }
             protected.push(normalized);
         }
-        validate_libraries(&self.local_libraries, &protected)
+        Ok(protected)
+    }
+
+    pub(crate) fn validate_library_list(
+        &self,
+        libraries: &[LocalLibraryConfig],
+        config_dir: Option<&Path>,
+    ) -> Result<()> {
+        if libraries.is_empty() {
+            return Ok(());
+        }
+        let protected = self.protected_paths(config_dir)?;
+        validate_libraries(libraries, &protected)
+    }
+
+    pub(crate) fn validate_local_libraries(&self, config_dir: Option<&Path>) -> Result<()> {
+        self.validate_library_list(&self.local_libraries, config_dir)
     }
 
     pub(crate) fn debrid_ip_policy(&self, provider: &str) -> DebridIpPolicy {
@@ -342,6 +381,7 @@ pub(crate) fn load_brain(cli: &CliOptions) -> Result<BrainConfig> {
     }
 
     // Validate against both the named config directory and its resolved target.
+    brain.config_path = Some(std::path::absolute(&config_path).unwrap_or_else(|_| config_path.clone()));
     let parent = |path: &Path| path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_path_buf();
     brain.validate_local_libraries(Some(&parent(&config_path)))?;
     if !brain.local_libraries.is_empty() && let Ok(real) = fs::canonicalize(&config_path) {

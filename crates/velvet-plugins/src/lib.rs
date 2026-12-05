@@ -154,6 +154,9 @@ pub struct LoadedPluginInfo {
     /// Provider ABI the component implements: `0.1` or `0.2`.
     #[serde(default)]
     pub abi: String,
+    /// Declared outbound host allowlist (never credentials).
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -262,7 +265,14 @@ impl wit_http::Host for PluginState {
             .map(|h| (h.name, h.value))
             .collect();
         if let Some(slot) = req.auth_slot.as_deref() {
-            let injections = policy::credential_injections(slot, &method, &url, &self.roles, &self.ctx.secrets)?;
+            let injections = policy::credential_injections(
+                slot,
+                &method,
+                &url,
+                &self.plugin_id,
+                &self.roles,
+                &self.ctx.secrets,
+            )?;
             policy::apply_injections(&mut url, &mut headers, injections);
         }
         let timeout = match req.timeout_ms {
@@ -922,18 +932,39 @@ impl PluginHost {
         let host = Self {
             inner: Arc::new(inner),
         };
-        host.load_components(dir, true).await?;
+        host.load_components(dir, true, true, None).await?;
         Ok(host)
     }
 
     /// Publish a new directory snapshot on the same engine and host. Existing
     /// calls keep their component and credentials, including any outstanding
     /// debrid cleanup. Reloads serialize so older snapshots cannot win.
+    /// Returns an error (preserving previous routes) if `dir` cannot be read.
     pub async fn reload_components(&self, dir: &Path) -> Result<()> {
-        self.load_components(dir, false).await
+        self.load_components(dir, false, true, None).await.map(|_| ())
     }
 
-    async fn load_components(&self, dir: &Path, startup: bool) -> Result<()> {
+    /// Strict reload for managed installs/removals: builds and instantiates the
+    /// full candidate directory on the current engine, verifies that every
+    /// filename in `required_filenames` loaded without error and won unique-ID
+    /// selection, and publishes routes ONLY if the check succeeds. On error,
+    /// the previously published routes remain live untouched.
+    pub async fn reload_components_checked(
+        &self,
+        dir: &Path,
+        required_filenames: &std::collections::BTreeSet<String>,
+    ) -> Result<Vec<LoadedPluginInfo>> {
+        self.load_components(dir, false, false, Some(required_filenames))
+            .await
+    }
+
+    async fn load_components(
+        &self,
+        dir: &Path,
+        startup: bool,
+        tolerant: bool,
+        required_filenames: Option<&std::collections::BTreeSet<String>>,
+    ) -> Result<Vec<LoadedPluginInfo>> {
         let inner = &self.inner;
         let _reload = inner.reload.lock().await;
         let engine = &inner.engine;
@@ -1007,6 +1038,12 @@ impl PluginHost {
         let mut live_artifacts = HashSet::new();
         let mut compiled_fresh = false;
         for (_, path, component) in compiled {
+            let fname = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            let is_required = required_filenames.is_some_and(|req| req.contains(&fname));
             let (component, digest) = match component {
                 Ok(compiled) => {
                     live_artifacts.extend(compiled.artifact);
@@ -1014,19 +1051,48 @@ impl PluginHost {
                     (compiled.component, compiled.digest)
                 }
                 Err(e) => {
+                    if !tolerant || is_required {
+                        return Err(anyhow!("failed to compile plugin {fname}: {e:#}"));
+                    }
                     tracing::warn!(path = %path.display(), error = %e, "failed to compile plugin; skipping");
                     continue;
                 }
             };
             match inner.instantiate_plugin(&linker, &component, &path, digest).await {
                 Ok(plugin) => loaded.push(plugin),
-                Err(e) => tracing::warn!(path = %path.display(), error = %e, "failed to load plugin; skipping"),
+                Err(e) => {
+                    if !tolerant || is_required {
+                        return Err(anyhow!("failed to instantiate plugin {fname}: {e:#}"));
+                    }
+                    tracing::warn!(path = %path.display(), error = %e, "failed to load plugin; skipping");
+                }
             }
         }
         // Only components that finished initialization compete for an id:
         // the highest ABI wins, then the first by sorted path.
+        let unique = select_unique_ids(loaded);
+        if let Some(required) = required_filenames {
+            let loaded_names: HashSet<String> = unique
+                .iter()
+                .filter_map(|p| {
+                    p.info
+                        .path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_owned)
+                })
+                .collect();
+            for req in required {
+                if !loaded_names.contains(req) {
+                    return Err(anyhow!(
+                        "plugin component {req} did not survive activation (missing, invalid, or duplicate id)"
+                    ));
+                }
+            }
+        }
         let mut plugins = Vec::new();
-        for plugin in select_unique_ids(loaded) {
+        let mut infos = Vec::new();
+        for plugin in unique {
             tracing::info!(
                 id = %plugin.info.id,
                 abi = plugin.kind.abi().as_str(),
@@ -1034,6 +1100,7 @@ impl PluginHost {
                 hosts = ?plugin.allowed_hosts,
                 "loaded plugin"
             );
+            infos.push(plugin.info.clone());
             plugins.push(Arc::new(plugin));
         }
         if let Some(cache_dir) = &cache_dir {
@@ -1049,7 +1116,7 @@ impl PluginHost {
         // credential update always computes routes from the current plugin set.
         let ctx = inner.ctx.read().unwrap();
         inner.publish_routes(Inner::compute_routes(plugins.into(), &ctx.secrets));
-        Ok(())
+        Ok(infos)
     }
 
     pub fn loaded_plugins(&self) -> Vec<LoadedPluginInfo> {
@@ -2831,6 +2898,7 @@ impl Inner {
                 roles: roles.clone(),
                 path: path.to_path_buf(),
                 abi: abi.as_str().to_string(),
+                allowed_hosts: allowed_hosts.clone(),
             },
             roles: Arc::new(roles),
             allowed_hosts: Arc::new(allowed_hosts),

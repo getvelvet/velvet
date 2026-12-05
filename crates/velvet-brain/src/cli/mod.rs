@@ -1,11 +1,12 @@
 //! Machine-readable command line entry points for the brain.
 mod addon;
-mod archive;
+pub(crate) mod archive;
 mod auth;
 mod config_cmd;
 mod doctor;
 mod import;
 mod init;
+mod library;
 mod plugin;
 mod qr;
 mod service;
@@ -36,6 +37,7 @@ Commands:
   doctor                    Inspect setup, providers, and devices
   config get|set            Read effective config or edit velvet.toml
   addon list|add|remove     Manage custom Stremio scraper addons (URL via stdin)
+  library list|test|add|update|remove|rescan  Manage [[local_libraries]] folders
   plugin list|install|remove  Manage Wasm components in brain.plugins_dir
   auth realdebrid|trakt      Authorize a provider using a device code
   setup-url                 Mint a short-lived browser setup link
@@ -71,6 +73,10 @@ pub enum Command {
     },
     AddonAdd(addon::AddOptions),
     AddonRemove(String),
+    Library {
+        brain: Option<Url>,
+        action: library::LibraryAction,
+    },
     PluginList,
     PluginInstall {
         source: String,
@@ -167,8 +173,21 @@ const SPECS: &[Spec] = &[
         flags: &["--probe", "--allow-private-network", "--no-validate"],
     },
     Spec {
+        name: "library",
+        usage: "library list [--brain URL]\n       velvet-brain library test PATH [--id ID] [--removable] [--sentinel NAME] [--brain URL]\n       velvet-brain library add PATH --name NAME --kind <movies|series|anime|mixed> [--id ID] [--disabled] [--removable] [--sentinel NAME] [--brain URL]\n       velvet-brain library update ID [--path PATH] [--name NAME] [--kind KIND] [--enable|--disable] [--removable|--fixed] [--sentinel NAME|--clear-sentinel] [--brain URL]\n       velvet-brain library remove ID [--brain URL]\n       velvet-brain library rescan [ID] [--brain URL]",
+        options: &["--brain", "--id", "--name", "--kind", "--path", "--sentinel"],
+        flags: &[
+            "--disabled",
+            "--enable",
+            "--disable",
+            "--removable",
+            "--fixed",
+            "--clear-sentinel",
+        ],
+    },
+    Spec {
         name: "plugin",
-        usage: "plugin list\n       velvet-brain plugin install SOURCE [--sha256 HEX]\n       velvet-brain plugin remove ID\n       SOURCE can be a component file, a directory, an archive, or an HTTPS URL.",
+        usage: "plugin list\n       velvet-brain plugin install SOURCE [--sha256 HEX]\n       velvet-brain plugin remove ID\n       SOURCE can be a local component/directory/archive, or a public HTTPS URL (verified via --sha256 or sibling SHA256SUMS.txt).",
         options: &["--sha256"],
         flags: &[],
     },
@@ -370,6 +389,157 @@ impl Invocation {
                 ("addon", ["remove", id]) if options.is_empty() => {
                     Command::AddonRemove(addon::checked_id(id)?)
                 }
+                ("library", ["list"]) => {
+                    let brain = take_url(&mut options, "--brain")?;
+                    if !options.is_empty() {
+                        bail!("library list accepts only --brain");
+                    }
+                    Command::Library {
+                        brain,
+                        action: library::LibraryAction::List,
+                    }
+                }
+                ("library", ["test", path]) => {
+                    let brain = take_url(&mut options, "--brain")?;
+                    let id = options.remove("--id");
+                    let sentinel = options.remove("--sentinel");
+                    let removable = options.remove("--removable").is_some();
+                    if !options.is_empty() {
+                        bail!("unexpected option for library test");
+                    }
+                    Command::Library {
+                        brain,
+                        action: library::LibraryAction::Test {
+                            path: (*path).into(),
+                            id,
+                            removable,
+                            sentinel,
+                        },
+                    }
+                }
+                ("library", ["add", path]) => {
+                    let brain = take_url(&mut options, "--brain")?;
+                    let name = options
+                        .remove("--name")
+                        .context("library add requires --name NAME")?;
+                    let kind_raw = options
+                        .remove("--kind")
+                        .context("library add requires --kind <movies|series|anime|mixed>")?;
+                    let kind = crate::local::LocalLibraryKind::parse(&kind_raw)
+                        .context("--kind must be movies, series, anime, or mixed")?;
+                    let id = options.remove("--id");
+                    let sentinel = options.remove("--sentinel");
+                    let enabled = options.remove("--disabled").is_none();
+                    let removable = options.remove("--removable").is_some();
+                    if !options.is_empty() {
+                        bail!("unexpected option for library add");
+                    }
+                    Command::Library {
+                        brain,
+                        action: library::LibraryAction::Add {
+                            path: (*path).into(),
+                            name,
+                            kind,
+                            id,
+                            enabled,
+                            removable,
+                            sentinel,
+                        },
+                    }
+                }
+                ("library", ["update", id]) => {
+                    let brain = take_url(&mut options, "--brain")?;
+                    let name = options.remove("--name");
+                    let path = options.remove("--path");
+                    let kind = options
+                        .remove("--kind")
+                        .map(|raw| {
+                            crate::local::LocalLibraryKind::parse(&raw)
+                                .context("--kind must be movies, series, anime, or mixed")
+                        })
+                        .transpose()?;
+                    let enable_flag = options.remove("--enable").is_some();
+                    let disable_flag = options.remove("--disable").is_some();
+                    if enable_flag && disable_flag {
+                        bail!("choose only one of --enable or --disable");
+                    }
+                    let enabled = if enable_flag {
+                        Some(true)
+                    } else if disable_flag {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    let rem_flag = options.remove("--removable").is_some();
+                    let fixed_flag = options.remove("--fixed").is_some();
+                    if rem_flag && fixed_flag {
+                        bail!("choose only one of --removable or --fixed");
+                    }
+                    let removable = if rem_flag {
+                        Some(true)
+                    } else if fixed_flag {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    let set_sentinel = options.remove("--sentinel");
+                    let clear_sentinel = options.remove("--clear-sentinel").is_some();
+                    if set_sentinel.is_some() && clear_sentinel {
+                        bail!("choose only one of --sentinel or --clear-sentinel");
+                    }
+                    let sentinel = if clear_sentinel {
+                        Some(None)
+                    } else {
+                        set_sentinel.map(Some)
+                    };
+                    if !options.is_empty() {
+                        bail!("unexpected option for library update");
+                    }
+                    Command::Library {
+                        brain,
+                        action: library::LibraryAction::Update {
+                            id: (*id).into(),
+                            name,
+                            path,
+                            kind,
+                            enabled,
+                            removable,
+                            sentinel,
+                        },
+                    }
+                }
+                ("library", ["remove", id]) => {
+                    let brain = take_url(&mut options, "--brain")?;
+                    if !options.is_empty() {
+                        bail!("library remove accepts only --brain");
+                    }
+                    Command::Library {
+                        brain,
+                        action: library::LibraryAction::Remove { id: (*id).into() },
+                    }
+                }
+                ("library", ["rescan"]) => {
+                    let brain = take_url(&mut options, "--brain")?;
+                    if !options.is_empty() {
+                        bail!("library rescan accepts only --brain");
+                    }
+                    Command::Library {
+                        brain,
+                        action: library::LibraryAction::Rescan { id: None },
+                    }
+                }
+                ("library", ["rescan", id]) => {
+                    let brain = take_url(&mut options, "--brain")?;
+                    if !options.is_empty() {
+                        bail!("library rescan accepts only --brain");
+                    }
+                    Command::Library {
+                        brain,
+                        action: library::LibraryAction::Rescan {
+                            id: Some((*id).into()),
+                        },
+                    }
+                }
                 ("plugin", ["list"]) if options.is_empty() => Command::PluginList,
                 ("plugin", ["install", source]) => Command::PluginInstall {
                     source: (*source).into(),
@@ -546,6 +716,7 @@ impl Invocation {
             Command::AddonList { probe } => addon::list(&cli, probe).await?,
             Command::AddonAdd(options) => addon::add(&cli, options).await?,
             Command::AddonRemove(id) => addon::remove(&cli, id).await?,
+            Command::Library { brain, action } => library::run(&cli, brain, action).await?,
             Command::PluginList => plugin::list(&cli).await?,
             Command::PluginInstall { source, sha256 } => {
                 plugin::install(&cli, &source, sha256).await?

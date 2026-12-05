@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use turso::{Connection, Row, params};
 
 use crate::{ReleaseFactsRow, VelvetDb, commit_or_rollback, releases::write_facts};
@@ -68,6 +68,37 @@ pub struct LocalLibrary {
     pub status: String,
     pub last_scan_at: Option<String>,
     pub scan_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+pub enum LocalLibraryReconcileOp {
+    MarkPending {
+        library_id: String,
+        root_path: String,
+        kind: String,
+        clear_sentinel_stamp: bool,
+    },
+    SetDisabled {
+        library_id: String,
+        root_path: String,
+        kind: String,
+    },
+    ResetInventory {
+        library_id: String,
+        new_root_path: String,
+        kind: String,
+        status: String,
+    },
+    Delete {
+        library_id: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalLibraryCounts {
+    pub indexed_files: i64,
+    pub matched_files: i64,
+    pub missing_files: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -343,6 +374,320 @@ impl VelvetDb {
             });
         }
         Ok(sidecars)
+    }
+
+    pub async fn local_library_counts(&self) -> Result<HashMap<String, LocalLibraryCounts>> {
+        let conn = self.lock_conn().await?;
+        let mut rows = conn
+            .query(
+                "SELECT library_id,
+                        SUM(CASE WHEN missing_since IS NULL THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN missing_since IS NULL AND match_state != 0 THEN 1 ELSE 0 END),
+                        SUM(CASE WHEN missing_since IS NOT NULL THEN 1 ELSE 0 END)
+                 FROM local_files
+                 GROUP BY library_id",
+                (),
+            )
+            .await?;
+        let mut out = HashMap::new();
+        while let Some(r) = rows.next().await? {
+            let id: String = r.get(0)?;
+            out.insert(
+                id,
+                LocalLibraryCounts {
+                    indexed_files: r.get::<Option<i64>>(1)?.unwrap_or(0),
+                    matched_files: r.get::<Option<i64>>(2)?.unwrap_or(0),
+                    missing_files: r.get::<Option<i64>>(3)?.unwrap_or(0),
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// Apply a full batch of local library config transitions atomically in one
+    /// SQLite/Turso transaction. Watch progress, history, pins, and release facts
+    /// are preserved across every transition.
+    pub async fn apply_local_library_reconcile(
+        &self,
+        ops: &[LocalLibraryReconcileOp],
+    ) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let conn = self.lock_conn().await?;
+        conn.execute("BEGIN IMMEDIATE", ()).await?;
+        let write = async {
+            for op in ops {
+                match op {
+                    LocalLibraryReconcileOp::MarkPending {
+                        library_id,
+                        root_path,
+                        kind,
+                        clear_sentinel_stamp,
+                    } => {
+                        let sql = if *clear_sentinel_stamp {
+                            "INSERT INTO local_libraries
+                             (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
+                             VALUES (?1, ?2, ?3, NULL, NULL, 'pending', NULL, NULL, NULL)
+                             ON CONFLICT(library_id) DO UPDATE SET
+                               root_path = excluded.root_path,
+                               kind = excluded.kind,
+                               status = 'pending',
+                               sentinel_stamp = NULL"
+                        } else {
+                            "INSERT INTO local_libraries
+                             (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
+                             VALUES (?1, ?2, ?3, NULL, NULL, 'pending', NULL, NULL, NULL)
+                             ON CONFLICT(library_id) DO UPDATE SET
+                               root_path = excluded.root_path,
+                               kind = excluded.kind,
+                               status = 'pending'"
+                        };
+                        conn.execute(sql, params![library_id.as_str(), root_path.as_str(), kind.as_str()])
+                            .await?;
+                    }
+                    LocalLibraryReconcileOp::SetDisabled {
+                        library_id,
+                        root_path,
+                        kind,
+                    } => {
+                        conn.execute(
+                            "INSERT INTO local_libraries
+                             (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
+                             VALUES (?1, ?2, ?3, NULL, NULL, 'disabled', NULL, NULL, NULL)
+                             ON CONFLICT(library_id) DO UPDATE SET
+                               root_path = excluded.root_path,
+                               kind = excluded.kind,
+                               status = 'disabled'",
+                            params![library_id.as_str(), root_path.as_str(), kind.as_str()],
+                        )
+                        .await?;
+                    }
+                    LocalLibraryReconcileOp::ResetInventory {
+                        library_id,
+                        new_root_path,
+                        kind,
+                        status,
+                    } => {
+                        conn.execute(
+                            "DELETE FROM local_file_units WHERE file_id IN (SELECT file_id FROM local_files WHERE library_id = ?1)",
+                            (library_id.as_str(),),
+                        )
+                        .await?;
+                        conn.execute(
+                            "DELETE FROM local_sidecars WHERE file_id IN (SELECT file_id FROM local_files WHERE library_id = ?1)",
+                            (library_id.as_str(),),
+                        )
+                        .await?;
+                        conn.execute(
+                            "DELETE FROM local_files WHERE library_id = ?1",
+                            (library_id.as_str(),),
+                        )
+                        .await?;
+                        conn.execute(
+                            "INSERT INTO local_libraries
+                             (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
+                             VALUES (?1, ?2, ?3, NULL, NULL, ?4, NULL, NULL, NULL)
+                             ON CONFLICT(library_id) DO UPDATE SET
+                               root_path = excluded.root_path,
+                               kind = excluded.kind,
+                               root_dev = NULL,
+                               root_ino = NULL,
+                               status = excluded.status,
+                               last_scan_at = NULL,
+                               scan_ms = NULL,
+                               sentinel_stamp = NULL",
+                            params![
+                                library_id.as_str(),
+                                new_root_path.as_str(),
+                                kind.as_str(),
+                                status.as_str()
+                            ],
+                        )
+                        .await?;
+                    }
+                    LocalLibraryReconcileOp::Delete { library_id } => {
+                        conn.execute(
+                            "DELETE FROM local_file_units WHERE file_id IN (SELECT file_id FROM local_files WHERE library_id = ?1)",
+                            (library_id.as_str(),),
+                        )
+                        .await?;
+                        conn.execute(
+                            "DELETE FROM local_sidecars WHERE file_id IN (SELECT file_id FROM local_files WHERE library_id = ?1)",
+                            (library_id.as_str(),),
+                        )
+                        .await?;
+                        conn.execute(
+                            "DELETE FROM local_files WHERE library_id = ?1",
+                            (library_id.as_str(),),
+                        )
+                        .await?;
+                        conn.execute(
+                            "DELETE FROM local_libraries WHERE library_id = ?1",
+                            (library_id.as_str(),),
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if write.is_err() {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            return write;
+        }
+        commit_or_rollback(&conn, "failed to reconcile local libraries").await
+    }
+
+    /// Upsert a library row as `pending` (keeping existing inventory and root
+    /// identity when the path is unchanged; optionally clearing `sentinel_stamp`
+    /// when the configured sentinel filename changed).
+    pub async fn local_library_mark_pending(
+        &self,
+        library_id: &str,
+        root_path: &str,
+        kind: &str,
+        clear_sentinel_stamp: bool,
+    ) -> Result<()> {
+        let conn = self.lock_conn().await?;
+        conn.execute("BEGIN IMMEDIATE", ()).await?;
+        let sql = if clear_sentinel_stamp {
+            "INSERT INTO local_libraries
+             (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
+             VALUES (?1, ?2, ?3, NULL, NULL, 'pending', NULL, NULL, NULL)
+             ON CONFLICT(library_id) DO UPDATE SET
+               root_path = excluded.root_path,
+               kind = excluded.kind,
+               status = 'pending',
+               sentinel_stamp = NULL"
+        } else {
+            "INSERT INTO local_libraries
+             (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
+             VALUES (?1, ?2, ?3, NULL, NULL, 'pending', NULL, NULL, NULL)
+             ON CONFLICT(library_id) DO UPDATE SET
+               root_path = excluded.root_path,
+               kind = excluded.kind,
+               status = 'pending'"
+        };
+        if let Err(err) = conn.execute(sql, params![library_id, root_path, kind]).await {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            return Err(err.into());
+        }
+        commit_or_rollback(&conn, "failed to mark local library pending").await
+    }
+
+    /// Mark a library `disabled` while preserving its indexed inventory and
+    /// root identity for clean re-enable later.
+    pub async fn local_library_set_disabled(
+        &self,
+        library_id: &str,
+        root_path: &str,
+        kind: &str,
+    ) -> Result<()> {
+        let conn = self.lock_conn().await?;
+        conn.execute("BEGIN IMMEDIATE", ()).await?;
+        let res = conn
+            .execute(
+                "INSERT INTO local_libraries
+                 (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
+                 VALUES (?1, ?2, ?3, NULL, NULL, 'disabled', NULL, NULL, NULL)
+                 ON CONFLICT(library_id) DO UPDATE SET
+                   root_path = excluded.root_path,
+                   kind = excluded.kind,
+                   status = 'disabled'",
+                params![library_id, root_path, kind],
+            )
+            .await;
+        if let Err(err) = res {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            return Err(err.into());
+        }
+        commit_or_rollback(&conn, "failed to disable local library").await
+    }
+
+    /// Clear a library's indexed files, units, and sidecars and reset its root
+    /// identity / sentinel stamp (used when a library is repointed to a new path).
+    /// Watch progress, history, pins, and release facts are intentionally preserved.
+    pub async fn local_library_reset_inventory(
+        &self,
+        library_id: &str,
+        new_root_path: &str,
+        kind: &str,
+        status: &str,
+    ) -> Result<()> {
+        let conn = self.lock_conn().await?;
+        conn.execute("BEGIN IMMEDIATE", ()).await?;
+        let write = async {
+            conn.execute(
+                "DELETE FROM local_file_units WHERE file_id IN (SELECT file_id FROM local_files WHERE library_id = ?1)",
+                (library_id,),
+            )
+            .await?;
+            conn.execute(
+                "DELETE FROM local_sidecars WHERE file_id IN (SELECT file_id FROM local_files WHERE library_id = ?1)",
+                (library_id,),
+            )
+            .await?;
+            conn.execute("DELETE FROM local_files WHERE library_id = ?1", (library_id,))
+                .await?;
+            conn.execute(
+                "INSERT INTO local_libraries
+                 (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
+                 VALUES (?1, ?2, ?3, NULL, NULL, ?4, NULL, NULL, NULL)
+                 ON CONFLICT(library_id) DO UPDATE SET
+                   root_path = excluded.root_path,
+                   kind = excluded.kind,
+                   root_dev = NULL,
+                   root_ino = NULL,
+                   status = excluded.status,
+                   last_scan_at = NULL,
+                   scan_ms = NULL,
+                   sentinel_stamp = NULL",
+                params![library_id, new_root_path, kind, status],
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if write.is_err() {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            return write;
+        }
+        commit_or_rollback(&conn, "failed to reset local library inventory").await
+    }
+
+    /// Remove a local library row and its child inventory in one transaction.
+    /// Watch progress, history, pins, and release facts are intentionally preserved.
+    pub async fn local_library_delete(&self, library_id: &str) -> Result<()> {
+        let conn = self.lock_conn().await?;
+        conn.execute("BEGIN IMMEDIATE", ()).await?;
+        let write = async {
+            conn.execute(
+                "DELETE FROM local_file_units WHERE file_id IN (SELECT file_id FROM local_files WHERE library_id = ?1)",
+                (library_id,),
+            )
+            .await?;
+            conn.execute(
+                "DELETE FROM local_sidecars WHERE file_id IN (SELECT file_id FROM local_files WHERE library_id = ?1)",
+                (library_id,),
+            )
+            .await?;
+            conn.execute("DELETE FROM local_files WHERE library_id = ?1", (library_id,))
+                .await?;
+            conn.execute(
+                "DELETE FROM local_libraries WHERE library_id = ?1",
+                (library_id,),
+            )
+            .await?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if write.is_err() {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            return write;
+        }
+        commit_or_rollback(&conn, "failed to delete local library").await
     }
 
     /// The scanner publishes only verified snapshots. Empty/offline roots contribute

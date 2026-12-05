@@ -154,6 +154,7 @@ pub(crate) fn credential_injections(
     slot: &str,
     method: &str,
     url: &Url,
+    plugin_id: &str,
     roles: &[String],
     secrets: &SecretConfig,
 ) -> Result<Vec<Injection>, String> {
@@ -161,6 +162,11 @@ pub(crate) fn credential_injections(
         .iter()
         .find(|s| s.name == slot)
         .ok_or_else(|| format!("unknown auth slot '{slot}'"))?;
+    if slot != plugin_id {
+        return Err(format!(
+            "auth slot '{slot}' is only granted to the plugin with id '{slot}'"
+        ));
+    }
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
     if !spec.domains.iter().any(|d| *d == host) {
         return Err(format!("auth slot '{slot}' is not permitted for host '{host}'"));
@@ -1554,15 +1560,16 @@ mod tests {
         let other = Url::parse("https://evil.example.com/").unwrap();
         let rd = Url::parse("https://api.real-debrid.com/rest/1.0/user").unwrap();
         assert_eq!(
-            credential_injections("tmdb", "GET", &tmdb, &catalog, &s).unwrap(),
+            credential_injections("tmdb", "GET", &tmdb, "tmdb", &catalog, &s).unwrap(),
             vec![Injection::Query { key: "api_key", value: "tmdbkey0123456789".into() }]
         );
-        assert!(credential_injections("tmdb", "GET", &other, &catalog, &s).is_err());
-        assert!(credential_injections("tmdb", "GET", &tmdb, &debrid, &s).is_err());
-        assert!(credential_injections("realdebrid", "GET", &rd, &catalog, &s).is_err());
-        assert!(credential_injections("nope", "GET", &tmdb, &catalog, &s).is_err());
+        assert!(credential_injections("tmdb", "GET", &tmdb, "other", &catalog, &s).is_err());
+        assert!(credential_injections("tmdb", "GET", &other, "tmdb", &catalog, &s).is_err());
+        assert!(credential_injections("tmdb", "GET", &tmdb, "tmdb", &debrid, &s).is_err());
+        assert!(credential_injections("realdebrid", "GET", &rd, "realdebrid", &catalog, &s).is_err());
+        assert!(credential_injections("nope", "GET", &tmdb, "nope", &catalog, &s).is_err());
         let unconfigured = SecretConfig::default();
-        assert!(credential_injections("tmdb", "GET", &tmdb, &catalog, &unconfigured).is_err());
+        assert!(credential_injections("tmdb", "GET", &tmdb, "tmdb", &catalog, &unconfigured).is_err());
     }
 
     #[test]
@@ -1572,15 +1579,15 @@ mod tests {
         let catalog = vec!["catalog".to_string()];
         let tmdb = Url::parse("https://api.themoviedb.org/3/movie/1").unwrap();
         assert!(matches!(
-            &credential_injections("tmdb", "GET", &tmdb, &catalog, &s).unwrap()[0],
+            &credential_injections("tmdb", "GET", &tmdb, "tmdb", &catalog, &s).unwrap()[0],
             Injection::Header { name: "authorization", value } if value.starts_with("Bearer eyJ")
         ));
         let trakt = Url::parse("https://api.trakt.tv/movies/trending").unwrap();
-        let inj = credential_injections("trakt", "GET", &trakt, &catalog, &s).unwrap();
+        let inj = credential_injections("trakt", "GET", &trakt, "trakt", &catalog, &s).unwrap();
         assert!(inj.contains(&Injection::Header { name: "trakt-api-key", value: "traktclient42".into() }));
         assert!(inj.contains(&Injection::Header { name: "trakt-api-version", value: "2".into() }));
         let mdb = Url::parse("https://mdblist.com/api/").unwrap();
-        assert!(credential_injections("mdblist", "GET", &mdb, &catalog, &s).is_ok());
+        assert!(credential_injections("mdblist", "GET", &mdb, "mdblist", &catalog, &s).is_ok());
     }
 
     #[test]
@@ -1673,6 +1680,6 @@ mod tests {
         let s = secrets();
         let catalog = vec!["catalog".to_string()];
         let rate = Url::parse("https://api.themoviedb.org/3/movie/1/rating").unwrap();
-        assert!(credential_injections("tmdb", "POST", &rate, &catalog, &s).is_err());
+        assert!(credential_injections("tmdb", "POST", &rate, "tmdb", &catalog, &s).is_err());
     }
 }

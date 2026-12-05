@@ -399,27 +399,29 @@ pub fn open_absolute_dir(path: &Path) -> io::Result<File> {
     Ok(dir)
 }
 
-fn read_sentinel_stamp(root: &File, cfg: &LocalLibraryConfig) -> io::Result<Option<String>> {
+pub fn read_sentinel_stamp(root: &File, sentinel_name: &str) -> io::Result<String> {
+    let marker = open_regular_anchored(root, Path::new(sentinel_name))?;
+    let before = stat(&marker)?.revision();
+    const MAX_MARKER: u64 = 4096;
+    let mut bytes = Vec::new();
+    (&marker).take(MAX_MARKER + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_MARKER || stat(&marker)?.revision() != before {
+        return Err(io::Error::other(
+            "library sentinel is too large or changed during verification",
+        ));
+    }
+    let digest = if bytes.is_empty() {
+        String::new()
+    } else {
+        hex::encode(Sha256::digest(bytes))
+    };
+    Ok(format!("{sentinel_name}:{digest}"))
+}
+
+fn read_cfg_sentinel_stamp(root: &File, cfg: &LocalLibraryConfig) -> io::Result<Option<String>> {
     cfg.sentinel
         .as_deref()
-        .map(|name| {
-            let marker = open_regular_anchored(root, Path::new(name))?;
-            let before = stat(&marker)?.revision();
-            const MAX_MARKER: u64 = 4096;
-            let mut bytes = Vec::new();
-            (&marker).take(MAX_MARKER + 1).read_to_end(&mut bytes)?;
-            if bytes.len() as u64 > MAX_MARKER || stat(&marker)?.revision() != before {
-                return Err(io::Error::other(
-                    "library sentinel is too large or changed during verification",
-                ));
-            }
-            let digest = if bytes.is_empty() {
-                String::new()
-            } else {
-                hex::encode(Sha256::digest(bytes))
-            };
-            Ok(format!("{name}:{digest}"))
-        })
+        .map(|name| read_sentinel_stamp(root, name))
         .transpose()
 }
 
@@ -428,7 +430,7 @@ fn try_open_and_stamp(
     cfg: &LocalLibraryConfig,
 ) -> io::Result<(File, Option<String>)> {
     let root = open_absolute_dir(path)?;
-    let stamp = read_sentinel_stamp(&root, cfg)?;
+    let stamp = read_cfg_sentinel_stamp(&root, cfg)?;
     Ok((root, stamp))
 }
 
@@ -518,6 +520,10 @@ fn try_relocate_removable(
         }
     }
     Err(ErrorKind::NotFound.into())
+}
+
+pub fn verify_removable_mount(_path: &Path, _root: &File) -> io::Result<()> {
+    Ok(())
 }
 
 pub fn open_root(

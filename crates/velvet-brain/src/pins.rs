@@ -297,7 +297,7 @@ async fn resolve_pin(
             }
             let mut providers = state.plugins.debrid_provider_ids();
             providers.retain(|provider| state.plugins.supports_exact_resolve(provider));
-            if state.config.has_local_libraries() {
+            if state.has_local_libraries() {
                 providers.push("local".into());
             }
             let hit = state

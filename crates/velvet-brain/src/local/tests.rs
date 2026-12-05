@@ -458,9 +458,22 @@ async fn startup_scans_in_background_and_rescan_requests_share_a_pending_batch()
     let mut first = std::pin::pin!(brain.request_local_rescan());
     let mut second = std::pin::pin!(brain.request_local_rescan());
     assert!(futures::poll!(&mut first).is_pending());
-    let batch = brain.local.pending_rescan.lock().unwrap().clone().unwrap();
+    let batch = brain
+        .local
+        .scheduler
+        .lock()
+        .unwrap()
+        .active
+        .as_ref()
+        .unwrap()
+        .receipt
+        .clone();
     assert!(futures::poll!(&mut second).is_pending());
-    assert!(batch.same_channel(brain.local.pending_rescan.lock().unwrap().as_ref().unwrap()));
+    {
+        let sched = brain.local.scheduler.lock().unwrap();
+        assert!(sched.pending.is_none());
+        assert!(batch.same_channel(&sched.active.as_ref().unwrap().receipt));
+    }
     drop(cache);
 
     tokio::time::timeout(std::time::Duration::from_secs(5), async {

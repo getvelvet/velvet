@@ -22,6 +22,7 @@ pub mod lan_ignition;
 pub mod lenses;
 pub mod mdns;
 mod local;
+pub mod plugin_install;
 pub mod prefetch;
 pub mod preflight;
 pub mod providers;
@@ -173,6 +174,8 @@ pub struct BrainState {
     pub(crate) wrestling_write: tokio::sync::Mutex<()>,
     /// Cached background GitHub release check (read-only on HTTP requests).
     pub update_checker: Arc<update_check::UpdateChecker>,
+    /// Verified remote plugin installation coordinator (concurrency, rate limit, fetcher).
+    pub(crate) plugin_install: plugin_install::PluginInstallService,
 }
 
 /// Custom-addon manifest probes allowed per minute across all callers
@@ -390,10 +393,17 @@ impl BrainState {
             config.update_check,
             config.update_api_base.clone(),
         ));
+        if let Err(err) =
+            local::reconcile_local_libraries_on_startup(&db, &config.local_libraries).await
+        {
+            tracing::warn!(error = %format!("{err:#}"), "local library startup reconcile failed");
+        }
+        let local = local::LocalMedia::new(config.local_libraries.clone())?;
         Ok(Self {
             wrestling_enabled: AtomicBool::new(wrestling_enabled),
             wrestling_write: tokio::sync::Mutex::new(()),
             update_checker,
+            plugin_install: plugin_install::PluginInstallService::default(),
             config,
             secrets: RwLock::new(secrets),
             secret_updates: Mutex::new(()),
@@ -407,7 +417,7 @@ impl BrainState {
             provider_http,
             device_updates: tokio::sync::Mutex::new(()),
             db,
-            local: local::LocalMedia::new()?,
+            local,
             plugins,
             hub: RemoteHub::default(),
             http,
@@ -459,16 +469,20 @@ impl BrainState {
     }
 
     pub fn spawn_local_scanner(self: &Arc<Self>) {
-        if !self.config.has_local_libraries() {
-            return;
-        }
         let state = self.clone();
         tokio::spawn(async move {
             loop {
-                if let Err(err) = state.scan_local_libraries().await {
-                    tracing::warn!(error = %err, "local inventory refresh failed");
+                if state.has_local_libraries() {
+                    if let Err(err) = state.scan_local_libraries().await {
+                        tracing::warn!(error = %err, "local inventory refresh failed");
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(300)) => {}
+                        _ = state.local.scanner_wake.notified() => {}
+                    }
+                } else {
+                    state.local.scanner_wake.notified().await;
                 }
-                tokio::time::sleep(Duration::from_secs(300)).await;
             }
         });
     }
@@ -480,6 +494,18 @@ impl BrainState {
             preflight::Prober::for_local_testing(),
         ));
         self.watch.set_allow_private(true);
+        self
+    }
+
+    /// Inject a custom remote artifact fetcher for deterministic plugin-install E2E tests.
+    /// Production URL validation, SHA-256 verification, archive checks, Wasmtime validation,
+    /// and rollback logic remain active.
+    #[doc(hidden)]
+    pub fn with_plugin_fetcher(
+        mut self,
+        fetcher: Arc<dyn plugin_install::ArtifactFetcher>,
+    ) -> Self {
+        self.plugin_install = plugin_install::PluginInstallService::new(fetcher);
         self
     }
 
@@ -616,7 +642,7 @@ impl BrainState {
                 tracing::warn!("could not check durable setup credentials");
                 return;
             };
-            if !self.config.has_local_libraries() && Self::secrets_need_setup_for_plugins(&durable, &self.plugins) {
+            if !self.has_local_libraries() && Self::secrets_need_setup_for_plugins(&durable, &self.plugins) {
                 return;
             }
             self.setup_tokens.revoke_all();
@@ -684,7 +710,7 @@ impl BrainState {
     }
 
     pub fn needs_setup(&self) -> bool {
-        !self.config.has_local_libraries()
+        !self.has_local_libraries()
             && Self::secrets_need_setup_for_plugins(&self.secrets.read().unwrap(), &self.plugins)
     }
 
@@ -1701,7 +1727,7 @@ impl BrainState {
             || self.plugins.active_addon_count() > 0;
         let scrape_enabled = has_scrapers && local::file_id(&request.media_id).is_none();
         let tmdb_for_hydrate = request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id));
-        if (scrape_enabled || !self.config.has_local_libraries())
+        if (scrape_enabled || !self.has_local_libraries())
             && request.ids.imdb.as_deref().map(str::trim).unwrap_or("").is_empty()
             && (!is_native_anime || tmdb_for_hydrate.is_some())
         {
