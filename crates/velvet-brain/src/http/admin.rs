@@ -25,6 +25,7 @@ pub(super) fn routes() -> Router<Arc<BrainState>> {
     Router::new()
         .route("/api/v1", get(index))
         .route("/api/v1/diagnostics", get(diagnostics))
+        .route("/api/v1/streams/lan/telemetry", get(lan_readahead_telemetry))
         .route("/api/v1/devices", get(devices))
         .route("/api/v1/devices/{device_id}/profile", post(patch_device))
         .route("/api/v1/setup/status", get(setup_status))
@@ -36,6 +37,15 @@ pub(super) fn routes() -> Router<Arc<BrainState>> {
         .route("/api/v1/setup/addons", get(list_addons).post(update_addon))
         .route("/api/v1/setup/addons/validate", post(validate_addon))
         .route("/api/v1/admin/reload", post(reload))
+}
+
+async fn lan_readahead_telemetry(
+    State(state): State<Arc<BrainState>>,
+) -> impl IntoResponse {
+    (
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(state.lan_ignition.telemetry_snapshot()),
+    )
 }
 
 async fn index() -> Json<serde_json::Value> {
@@ -134,6 +144,11 @@ async fn index() -> Json<serde_json::Value> {
         ),
         (
             "GET",
+            "/api/v1/streams/lan/telemetry",
+            "LAN parallel-range read-ahead proxy telemetry and memory accounting.",
+        ),
+        (
+            "GET",
             "/api/v1/devices",
             "Registered and live devices with profiles and telemetry",
         ),
@@ -218,7 +233,9 @@ pub(super) enum Access {
 pub(super) fn scoped_access(method: &Method, path: &str) -> Option<Access> {
     match (method, path) {
         (_, "/api/v1/setup/token") => Some(Access::Token),
-        (_, "/api/v1/diagnostics" | "/api/v1/admin/reload") => Some(Access::SetupToken),
+        (_, "/api/v1/diagnostics" | "/api/v1/streams/lan/telemetry" | "/api/v1/admin/reload") => {
+            Some(Access::SetupToken)
+        }
         // Addon URLs are secrets that receive every title watched and can
         // inject streams, and validation makes outbound requests: never
         // reachable through the open first-run LAN path.

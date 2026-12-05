@@ -22,7 +22,10 @@ pub enum DebridIpPolicy {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct DebridProviderConfig {
-    pub ip_policy: DebridIpPolicy,
+    #[serde(default)]
+    pub ip_policy: Option<DebridIpPolicy>,
+    #[serde(default)]
+    pub readahead_workers: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -62,6 +65,8 @@ pub struct BrainConfig {
     pub update_api_base: Option<String>,
     pub debrid: HashMap<String, DebridProviderConfig>,
     pub local_libraries: Vec<LocalLibraryConfig>,
+    /// Opt-in LAN parallel-range read-ahead proxy settings (`[playback.readahead]`).
+    pub readahead: crate::readahead::ReadAheadConfig,
 }
 
 impl Default for BrainConfig {
@@ -87,6 +92,7 @@ impl Default for BrainConfig {
             update_api_base: None,
             debrid: HashMap::new(),
             local_libraries: Vec::new(),
+            readahead: crate::readahead::ReadAheadConfig::default(),
         }
     }
 }
@@ -121,14 +127,14 @@ impl BrainConfig {
     }
 
     pub(crate) fn debrid_ip_policy(&self, provider: &str) -> DebridIpPolicy {
-        self.debrid.get(provider).map_or_else(
-            || match provider {
+        self.debrid
+            .get(provider)
+            .and_then(|config| config.ip_policy)
+            .unwrap_or(match provider {
                 "realdebrid" => DebridIpPolicy::SingleIp,
                 "torbox" => DebridIpPolicy::MultiIp,
                 _ => DebridIpPolicy::Conservative,
-            },
-            |config| config.ip_policy,
-        )
+            })
     }
 }
 
@@ -671,9 +677,33 @@ struct FileConfig {
     #[serde(default)]
     debrid: HashMap<String, DebridProviderConfig>,
     #[serde(default)]
+    playback: PlaybackSection,
+    #[serde(default)]
     secrets: SecretsPathSection,
     #[serde(default)]
     local_libraries: Vec<LocalLibraryConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PlaybackSection {
+    #[serde(default)]
+    readahead: Option<ReadAheadSection>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadAheadSection {
+    mode: Option<crate::readahead::ReadAheadMode>,
+    max_workers: Option<usize>,
+    chunk_kib: Option<usize>,
+    max_stream_mib: Option<usize>,
+    max_total_mib: Option<usize>,
+    max_streams: Option<usize>,
+    auto_bitrate_mbps: Option<u32>,
+    auto_min_size_gib: Option<u32>,
+    pause_after_secs: Option<u64>,
+    evict_after_secs: Option<u64>,
+    hedge_delay_ms: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -741,6 +771,51 @@ struct SecretsFile {
 fn apply_brain_file(config: &mut BrainConfig, file: FileConfig) -> Result<()> {
     config.debrid = file.debrid;
     config.local_libraries = file.local_libraries;
+    for (provider, pcfg) in &config.debrid {
+        if let Some(workers) = pcfg.readahead_workers {
+            config
+                .readahead
+                .provider_max_workers
+                .insert(provider.to_ascii_lowercase(), workers);
+        }
+    }
+    if let Some(ra) = file.playback.readahead {
+        if let Some(mode) = ra.mode {
+            config.readahead.mode = mode;
+            config.readahead.source = crate::readahead::ReadAheadConfigSource::Config;
+        }
+        if let Some(v) = ra.max_workers {
+            config.readahead.max_workers = v;
+        }
+        if let Some(v) = ra.chunk_kib {
+            config.readahead.chunk_kib = v;
+        }
+        if let Some(v) = ra.max_stream_mib {
+            config.readahead.max_stream_mib = v;
+        }
+        if let Some(v) = ra.max_total_mib {
+            config.readahead.max_total_mib = v;
+        }
+        if let Some(v) = ra.max_streams {
+            config.readahead.max_streams = v;
+        }
+        if let Some(v) = ra.auto_bitrate_mbps {
+            config.readahead.auto_bitrate_mbps = v;
+        }
+        if let Some(v) = ra.auto_min_size_gib {
+            config.readahead.auto_min_size_gib = v;
+        }
+        if let Some(v) = ra.pause_after_secs {
+            config.readahead.pause_after_secs = v;
+        }
+        if let Some(v) = ra.evict_after_secs {
+            config.readahead.evict_after_secs = v;
+        }
+        if let Some(v) = ra.hedge_delay_ms {
+            config.readahead.hedge_delay_ms = v;
+        }
+        config.readahead = config.readahead.clone().normalized();
+    }
     let b = file.brain;
     config.enable_mdns = b.enable_mdns;
     if let Some(v) = b.name {
@@ -958,6 +1033,29 @@ fn apply_brain_env(config: &mut BrainConfig) -> Result<()> {
     if env_bool("VELVET_NO_UPDATE_CHECK") == Some(true) {
         config.update_check = false;
     }
+    if let Some(raw) = env_string("VELVET_LAN_READAHEAD") {
+        match crate::readahead::ReadAheadMode::parse_strict(&raw) {
+            Some(mode) => {
+                config.readahead.mode = mode;
+                config.readahead.source = crate::readahead::ReadAheadConfigSource::Env;
+            }
+            None => {
+                tracing::warn!(
+                    value = %raw,
+                    "unrecognized VELVET_LAN_READAHEAD value; expected off, auto, or on — keeping read-ahead off"
+                );
+                config.readahead.mode = crate::readahead::ReadAheadMode::Off;
+                config.readahead.source = crate::readahead::ReadAheadConfigSource::Env;
+            }
+        }
+    }
+    if let Some(ign) = env_string("VELVET_LAN_IGNITION")
+        && matches!(ign.to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")
+    {
+        config.readahead.mode = crate::readahead::ReadAheadMode::Off;
+        config.readahead.source = crate::readahead::ReadAheadConfigSource::DisabledByIgnition;
+    }
+    config.readahead = config.readahead.clone().normalized();
     Ok(())
 }
 

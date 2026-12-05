@@ -163,15 +163,24 @@ pub fn unsatisfiable(total: Option<u64>) -> Response {
 
 /// Upstream clients: public-IP-only with per-hop validation in production, a plain
 /// client for local fixtures.
+///
+/// Parallel read-ahead workers additionally use dedicated `http1_only()` clients so
+/// concurrent `Range` fetches open distinct TCP connections instead of multiplexing onto
+/// a single HTTP/2 pipe, with `Policy::none()` once the final CDN URL has been pinned.
 pub struct Upstream {
     public: reqwest::Client,
     local: reqwest::Client,
+    public_http1: reqwest::Client,
+    public_http1_no_redirect: reqwest::Client,
+    local_http1: reqwest::Client,
+    local_http1_no_redirect: reqwest::Client,
 }
 
 impl Upstream {
     pub fn new() -> anyhow::Result<Self> {
+        let ua = concat!("velvet-watch/", env!("VELVET_VERSION"));
         let public = velvet_artwork::public_client_builder()
-            .user_agent(concat!("velvet-watch/", env!("VELVET_VERSION")))
+            .user_agent(ua)
             .referer(false)
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
@@ -181,6 +190,29 @@ impl Upstream {
             .http2_initial_connection_window_size(Some(8 * 1024 * 1024))
             .no_gzip()
             .build()?;
+        let public_http1 = velvet_artwork::public_client_builder()
+            .user_agent(ua)
+            .referer(false)
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .tcp_nodelay(true)
+            .http1_only()
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .no_gzip()
+            .build()?;
+        let public_http1_no_redirect = velvet_artwork::public_client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .user_agent(ua)
+            .referer(false)
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .tcp_nodelay(true)
+            .http1_only()
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .no_gzip()
+            .build()?;
         let local = reqwest::Client::builder()
             .referer(false)
             .no_proxy()
@@ -188,11 +220,51 @@ impl Upstream {
             .tcp_nodelay(true)
             .no_gzip()
             .build()?;
-        Ok(Self { public, local })
+        let local_http1 = reqwest::Client::builder()
+            .referer(false)
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .tcp_nodelay(true)
+            .http1_only()
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .no_gzip()
+            .build()?;
+        let local_http1_no_redirect = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .referer(false)
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .tcp_nodelay(true)
+            .http1_only()
+            .pool_max_idle_per_host(8)
+            .pool_idle_timeout(Duration::from_secs(60))
+            .no_gzip()
+            .build()?;
+        Ok(Self {
+            public,
+            local,
+            public_http1,
+            public_http1_no_redirect,
+            local_http1,
+            local_http1_no_redirect,
+        })
     }
 
     pub fn client(&self, allow_private: bool) -> &reqwest::Client {
         if allow_private { &self.local } else { &self.public }
+    }
+
+    pub fn parallel_http1_client(&self, allow_private: bool) -> &reqwest::Client {
+        if allow_private { &self.local_http1 } else { &self.public_http1 }
+    }
+
+    pub fn parallel_http1_no_redirect(&self, allow_private: bool) -> &reqwest::Client {
+        if allow_private {
+            &self.local_http1_no_redirect
+        } else {
+            &self.public_http1_no_redirect
+        }
     }
 }
 

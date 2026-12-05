@@ -75,6 +75,16 @@ struct HostDiagnostics {
 }
 
 #[derive(Serialize)]
+struct ReadAheadDoctorStatus {
+    mode: crate::readahead::ReadAheadMode,
+    source: crate::readahead::ReadAheadConfigSource,
+    max_workers: usize,
+    chunk_kib: usize,
+    max_stream_mib: usize,
+    max_total_mib: usize,
+}
+
+#[derive(Serialize)]
 struct Doctor {
     #[serde(flatten)]
     diagnostics: DiagnosticsReport,
@@ -90,6 +100,7 @@ struct Doctor {
     scraper_plugin_installed: bool,
     debrid_plugin_installed: bool,
     custom_addon_configured: bool,
+    readahead: ReadAheadDoctorStatus,
     host: HostDiagnostics,
     next_steps: Vec<String>,
 }
@@ -323,6 +334,14 @@ pub(super) async fn run(cli: &CliOptions, brain: Option<Url>, probe: bool) -> Re
         scraper_plugin_installed,
         debrid_plugin_installed,
         custom_addon_configured,
+        readahead: ReadAheadDoctorStatus {
+            mode: config.readahead.mode,
+            source: config.readahead.source,
+            max_workers: config.readahead.max_workers,
+            chunk_kib: config.readahead.chunk_kib,
+            max_stream_mib: config.readahead.max_stream_mib,
+            max_total_mib: config.readahead.max_total_mib,
+        },
         host,
         next_steps: steps,
     })

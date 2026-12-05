@@ -35,6 +35,30 @@ builtin = true
 # Set false to disable online episode timestamp lookups, including cached results.
 online = true
 
+# Opt-in Brain LAN parallel-range read-ahead proxy for high-bitrate VBR spikes
+# (60-100+ Mbps 4K remux / anime Blu-ray bursts on low-RAM TVs).
+# Strictly gated to direct-LAN peers (preserving single-public-IP debrid compliance).
+# Env override: VELVET_LAN_READAHEAD=off|auto|on (default: off)
+# [playback.readahead]
+# mode = "off"              # off | auto | on
+# max_workers = 4           # 1..=8 (further clamped by per-provider limits below)
+# chunk_kib = 1024          # 64..=4096 (1 MiB default chunk slot)
+# max_stream_mib = 64       # 8..=256 RAM ring per active stream (freed on drop/idle)
+# max_total_mib = 192       # max_stream_mib..=1024 global RAM cap across all streams
+# max_streams = 2           # 1..=8 concurrent read-ahead streams
+# auto_bitrate_mbps = 25    # Mbps threshold to ramp parallel workers in auto mode
+# auto_min_size_gib = 12    # file-size prior (GiB) to qualify in auto mode
+# pause_after_secs = 5      # stop prefetching after idle client reads
+# evict_after_secs = 30     # release ring RAM on prolonged pause (token stays valid)
+# hedge_delay_ms = 2500     # stalled-frontier hedge threshold (50..=10000 ms)
+#
+# Per-provider concurrency limits (built-in conservative defaults: torbox=4,
+# realdebrid/premiumize/alldebrid=2, unknown/custom=1):
+# [debrid.realdebrid]
+# readahead_workers = 2
+# [debrid.torbox]
+# readahead_workers = 4
+
 [secrets]
 # Keep actual tokens in secrets.toml (gitignored) or VELVET_* env vars:
 # VELVET_TMDB_API_KEY, VELVET_TRAKT_CLIENT_ID, VELVET_TRAKT_CLIENT_SECRET,

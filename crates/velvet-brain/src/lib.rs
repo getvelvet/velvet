@@ -25,6 +25,7 @@ mod local;
 pub mod prefetch;
 pub mod preflight;
 pub mod providers;
+pub mod readahead;
 pub mod remote;
 mod scrape_target;
 pub mod series;
@@ -374,7 +375,9 @@ impl BrainState {
             .unwrap_or_else(|| infer_lan_url(&config.bind_addr));
         let remote_root = std::fs::canonicalize(&config.web_remote_dir).ok();
         let watch = Arc::new(watch::WatchService::new(&config.data_dir)?);
-        let lan_ignition = Arc::new(lan_ignition::LanIgnitionService::new()?);
+        let lan_ignition = Arc::new(lan_ignition::LanIgnitionService::with_config(
+            config.readahead.clone(),
+        )?);
         // One local KV read: nothing wrestling is seeded or fetched at startup.
         let wrestling_enabled = wrestling::load_from_db(&db).await.map(|p| p.enabled).unwrap_or(false);
         // Curated wrestling titles always live in the wrestling domain (a

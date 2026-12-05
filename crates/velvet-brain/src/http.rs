@@ -236,14 +236,23 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
         ))
         // Outside every check: a 401, 403 or 404 on a plan or Watch Here path is private too.
         .layer(middleware::from_fn(private_route_headers))
-        // Spans record the path only: query strings can carry one-time
-        // WebSocket tickets and must never reach logs.
+        // Spans record the path only (never query strings or capability tokens).
         .layer(
             TraceLayer::new_for_http().make_span_with(|request: &Request| {
+                let raw_path = request.uri().path();
+                let path = if raw_path == "/api/v1/streams/lan/telemetry" {
+                    raw_path
+                } else if raw_path.starts_with("/api/v1/streams/lan/") {
+                    "/api/v1/streams/lan/{token}"
+                } else if raw_path.starts_with("/api/v1/watch/") {
+                    "/api/v1/watch/{sid}"
+                } else {
+                    raw_path
+                };
                 tracing::debug_span!(
                     "request",
                     method = %request.method(),
-                    path = %request.uri().path(),
+                    path = %path,
                     version = ?request.version()
                 )
             }),
@@ -1515,6 +1524,7 @@ pub(crate) fn torbox_monthly_limit() -> ApiError {
 
 type PlayResolveResult = (
     ResolvedPlayback,
+    String,
     Option<crate::debrid_play::Reservation>,
     Option<(crate::preflight::oracle::ResolveKey, velvet_plugins::CreatedTorrentGuard)>,
 );
@@ -1581,7 +1591,12 @@ impl DebridPlay<'_> {
             };
             match result {
                 Ok((playback, cleanup)) => {
-                    return Ok((playback, reservation, cleanup.map(|guard| (key, guard))));
+                    return Ok((
+                        playback,
+                        provider.clone(),
+                        reservation,
+                        cleanup.map(|guard| (key, guard)),
+                    ));
                 }
                 Err(err) => errors.push(err),
             }
@@ -2023,7 +2038,7 @@ async fn play_stream_inner(
         }
         result = play.resolve(&state, (season, episode)).await;
     }
-    let (playback, reservation, pending_created) = result.map_err(|err| {
+    let (playback, resolved_provider, reservation, pending_created) = result.map_err(|err| {
         if err.contains(TORBOX_MONTHLY_LIMIT) {
             torbox_monthly_limit()
         } else {
@@ -2061,20 +2076,25 @@ async fn play_stream_inner(
         "playback_id": playback_id,
         "lease_id": lease_id,
     });
-    let unforwarded_loopback = peer.is_some_and(|ip| ip.is_loopback());
+    let unforwarded_loopback = !forwarded(&headers) && peer.is_some_and(|ip| ip.is_loopback());
     let ignition_hint = crate::lan_ignition::IgnitionHint {
         start_secs: request.start_secs,
         skip_head_bytes: request.skip_head_bytes,
         resume_byte_offset: request.resume_byte_offset,
     };
+    let ignition_options = crate::lan_ignition::IgnitionOptions {
+        hint: ignition_hint,
+        provider: Some(resolved_provider),
+        avg_bitrate_bps: None,
+    };
     if state.lan_ignition.eligible(lan, unforwarded_loopback)
-        && let Some(path) = state.lan_ignition.register_with_hint(
+        && let Some(path) = state.lan_ignition.register_with_options(
             playback.direct_url.clone(),
             playback.headers.clone(),
             playback.filename.as_deref(),
             playback.size_bytes,
             state.preflight.prober().allows_private(),
-            ignition_hint,
+            ignition_options,
         )
     {
         body["lan_stream_url"] = json!(format!("{}{path}", local_media_origin(&state, &headers)));
@@ -2304,7 +2324,7 @@ pub(crate) async fn resolve_candidate_for_watch(
         }
         result = play.resolve(state, (s, e)).await;
     }
-    let (playback, reservation, pending_created) = result.map_err(|err| {
+    let (playback, _resolved_provider, reservation, pending_created) = result.map_err(|err| {
         if err.contains(TORBOX_MONTHLY_LIMIT) {
             torbox_monthly_limit()
         } else {
@@ -3318,11 +3338,13 @@ pub async fn serve_until(
     let sweeper = state.hub.spawn_audience_sweeper();
     let hub = state.hub.clone();
     let watch = state.watch.clone();
+    let lan_ignition = state.lan_ignition.clone();
     let (sever, severing) = tokio::sync::watch::channel(false);
     let begun = Arc::new(tokio::sync::Notify::new());
     let reaping: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>> = Arc::default();
     let graceful = {
         let watch = watch.clone();
+        let lan_ignition = lan_ignition.clone();
         let begun = begun.clone();
         let reaping = reaping.clone();
         async move {
@@ -3330,6 +3352,7 @@ pub async fn serve_until(
             // Relays end now; the listener stops as soon as this returns, so the children
             // are reaped alongside the drain rather than ahead of it.
             watch.cancel_relays();
+            lan_ignition.begin_shutdown();
             let reaper = tokio::spawn({
                 let watch = watch.clone();
                 async move { watch.shutdown().await }
