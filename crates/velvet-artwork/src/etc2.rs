@@ -47,6 +47,99 @@ const W_R: i64 = 3;
 const W_G: i64 = 5;
 const W_B: i64 = 2;
 
+/// Block-search thresholds, exposed so `examples/etc2_bench.rs` can sweep them
+/// in-process. Production callers always get [`Etc2Tuning::DEFAULT`]; the
+/// fields are not a stable API.
+///
+/// Error thresholds are in the encoder's weighted squared-error units
+/// (`3R + 5G + 2B`). The `*_exit` / `*_tier` values are per in-bounds pixel.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Etc2Tuning {
+    /// Accept the planar fit outright at or below this error per pixel.
+    pub planar_exit: i64,
+    /// At or below this planar error per pixel, search only the two narrowest
+    /// modifier tables.
+    pub narrow_tier: i64,
+    /// In the narrow tier, stop at a differential fit at or below this error
+    /// per pixel.
+    pub diff_exit: i64,
+    /// Try T and H modes when the best block error (not per pixel) exceeds this.
+    pub th_trigger: i64,
+    /// 2-means refinement passes for the T/H endpoints.
+    pub kmeans_iters: u8,
+    /// Skip the individual-mode trial when the differential deltas were not
+    /// clamped: `0` never, `1` always, `2` only outside the narrow tier.
+    pub skip_individual: u8,
+    /// Try only one flip orientation when its sub-block means are separated
+    /// by more than this percentage over the other orientation's (`0` = off).
+    pub flip_margin_pct: u32,
+    /// Apply `flip_margin_pct` only outside the narrow tier.
+    pub flip_wide_only: bool,
+    /// Replicate edge pixels into the padding of border blocks, so they take
+    /// the full-block (SIMD-capable) path.
+    pub replicate_edges: bool,
+    /// Use the portable encoder even when a SIMD backend is available.
+    pub force_scalar: bool,
+}
+
+impl Etc2Tuning {
+    /// Pareto pick from the `etc2_bench` sweeps: against [`Self::LEGACY`] it is
+    /// faster and at least as good on every quality metric of both corpora.
+    /// Skipping the individual trial and one flip orientation on high-error
+    /// blocks pays for a much lower T/H trigger, which is where the PSNR comes
+    /// from; low-error (grain) blocks keep the full flip search.
+    pub const DEFAULT: Self = Self {
+        planar_exit: 45,
+        narrow_tier: 340,
+        diff_exit: 70,
+        th_trigger: 4_000,
+        kmeans_iters: 2,
+        skip_individual: 2,
+        flip_margin_pct: 300,
+        flip_wide_only: true,
+        replicate_edges: true,
+        force_scalar: false,
+    };
+
+    /// The exhaustive search this encoder shipped with: the frozen baseline.
+    pub const LEGACY: Self = Self {
+        planar_exit: 40,
+        narrow_tier: 160,
+        diff_exit: 85,
+        th_trigger: 12_000,
+        kmeans_iters: 2,
+        skip_individual: 0,
+        flip_margin_pct: 0,
+        flip_wide_only: false,
+        replicate_edges: false,
+        force_scalar: false,
+    };
+}
+
+/// Deterministic search-work counters. They depend only on the input and the
+/// tuning, never on the backend, so scalar and SIMD runs must agree.
+#[doc(hidden)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Etc2Stats {
+    /// Sub-block pair scorings (one per differential or individual trial).
+    pub pair_evals: u64,
+    /// Blocks that went on to the T/H search.
+    pub th_blocks: u64,
+}
+
+/// Search state shared by every block of one encode.
+struct Ctx<'a> {
+    tuning: &'a Etc2Tuning,
+    stats: &'a mut Etc2Stats,
+}
+
+/// Backend used for full blocks: `0` scalar, `1` AVX2, `2` NEON.
+#[doc(hidden)]
+pub fn etc2_backend_id(force_scalar: bool) -> u8 {
+    if !force_scalar && simd::available() { simd::BACKEND_ID } else { 0 }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Etc2Header {
     pub version: u8,
@@ -632,9 +725,95 @@ fn eval_subblock(
     (best_cw, best_err, best_lo)
 }
 
+// SIMD backends. Each one is a `simd` module with the interface documented at
+// the top of `etc2_simd.rs`; the shared code below picks it per level through
+// `const SIMD: bool` and contains no architecture-specific code.
+//
+// To add a backend, declare it here with its own `#[cfg]` + `#[path]`
+// and exclude that configuration from the portable placeholder below.
 #[cfg(target_arch = "x86_64")]
 #[path = "etc2_simd.rs"]
 mod simd;
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[path = "etc2_neon.rs"]
+mod simd;
+
+/// Placeholder with the backend interface for targets that have none.
+/// `available()` is `false`, so nothing else here is ever called.
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "aarch64", target_feature = "neon")
+)))]
+mod simd {
+    type Scored = ([u8; 8], i64);
+
+    pub(super) const BACKEND_ID: u8 = 0;
+
+    pub(super) fn available() -> bool {
+        false
+    }
+
+    pub(super) struct Block;
+    pub(super) struct Split;
+
+    impl Block {
+        pub(super) unsafe fn new(_: &[[u8; 3]; 16]) -> Self {
+            unreachable!()
+        }
+        pub(super) unsafe fn pair(_: [&[[u8; 3]; 8]; 4]) -> [Self; 2] {
+            unreachable!()
+        }
+        pub(super) unsafe fn planar(&self) -> (super::Planar, i64) {
+            unreachable!()
+        }
+        pub(super) unsafe fn split(&self, _: bool) -> (Split, [[i32; 3]; 2]) {
+            unreachable!()
+        }
+    }
+
+    pub(super) unsafe fn planar_pair(_: &Block, _: &Block) -> [(super::Planar, i64); 2] {
+        unreachable!()
+    }
+    // The two entry points have the shape every backend gives them.
+    pub(super) unsafe fn search(block: &Block, planar: (super::Planar, i64), ctx: &mut super::Ctx) -> [u8; 8] {
+        super::search_modes(super::Tile::Simd(block), planar, ctx)
+    }
+    pub(super) unsafe fn encode_pair(rows: [&[[u8; 3]; 8]; 4], ctx: &mut super::Ctx) -> [[u8; 8]; 2] {
+        // SAFETY: never called, because `available()` is `false`.
+        unsafe {
+            let [first, second] = Block::pair(rows);
+            let [pa, pb] = planar_pair(&first, &second);
+            [search(&first, pa, ctx), search(&second, pb, ctx)]
+        }
+    }
+    pub(super) unsafe fn narrow_pair(
+        _: &Split,
+        _: bool,
+        _: [i32; 3],
+        _: [i32; 3],
+    ) -> Option<(usize, usize, i64, u32)> {
+        unreachable!()
+    }
+    pub(super) unsafe fn subblock(
+        _: &Split,
+        _: bool,
+        _: bool,
+        _: [i32; 3],
+        _: usize,
+    ) -> (usize, i64, u32) {
+        unreachable!()
+    }
+    pub(super) unsafe fn th_endpoints(_: &Block, _: u8) -> [[u32; 3]; 2] {
+        unreachable!()
+    }
+    pub(super) unsafe fn th_modes(_: &Block, _: [[u32; 3]; 2], _: i64) -> Option<Scored> {
+        unreachable!()
+    }
+    pub(super) unsafe fn downsample_row(_: &[u8], _: &[u8], _: &mut [u8]) -> usize {
+        unreachable!()
+    }
+}
 
 fn subblock_mean(pixels: &[[u8; 3]; 16], mask: u16, coords: &[(usize, usize); 8]) -> [i32; 3] {
     let mut sum = [0i32; 3];
@@ -654,7 +833,10 @@ fn subblock_mean(pixels: &[[u8; 3]; 16], mask: u16, coords: &[(usize, usize); 8]
     [(sum[0] + n / 2) / n, (sum[1] + n / 2) / n, (sum[2] + n / 2) / n]
 }
 
-fn try_planar_full(pixels: &[[u8; 3]; 16]) -> ([u8; 8], i64) {
+/// Quantized planar endpoints `[origin, horizontal, vertical]`, each `[R6, G7, B6]`.
+type Planar = [[u32; 3]; 3];
+
+fn try_planar_full(pixels: &[[u8; 3]; 16]) -> (Planar, i64) {
     let mut sum = [0; 3];
     let mut dx = [0; 3];
     let mut dy = [0; 3];
@@ -692,10 +874,10 @@ fn try_planar_full(pixels: &[[u8; 3]; 16]) -> ([u8; 8], i64) {
             err += pixel_err(p.map(i32::from), rgb);
         }
     }
-    (pack_planar(o, h, v), err)
+    ([o, h, v], err)
 }
 
-fn try_planar(pixels: &[[u8; 3]; 16], mask: u16) -> ([u8; 8], i64) {
+fn try_planar(pixels: &[[u8; 3]; 16], mask: u16) -> (Planar, i64) {
     // Closed-form least-squares plane fit C(x, y) = c0 + cx * x + cy * y over active pixels.
     let mut s1 = 0.0f64;
     let mut sx = 0.0f64;
@@ -769,8 +951,8 @@ fn try_planar(pixels: &[[u8; 3]; 16], mask: u16) -> ([u8; 8], i64) {
     let gv = quant_7(cv_v[1]);
     let bv = quant_6(cv_v[2]);
 
-    let blk = pack_planar([ro, go, bo], [rh, gh, bh], [rv, gv, bv]);
-    let dec = decode_block(blk);
+    let planar = [[ro, go, bo], [rh, gh, bh], [rv, gv, bv]];
+    let dec = decode_block(pack_planar(planar[0], planar[1], planar[2]));
     let mut err = 0i64;
     for i in 0..16 {
         if (mask & (1u16 << i)) != 0 {
@@ -779,7 +961,7 @@ fn try_planar(pixels: &[[u8; 3]; 16], mask: u16) -> ([u8; 8], i64) {
             err += pixel_err(a, b);
         }
     }
-    (blk, err)
+    (planar, err)
 }
 
 fn eval_palette_4(pixels: &[[u8; 3]; 16], mask: u16, pal: [[u8; 3]; 4]) -> (i64, u32) {
@@ -815,7 +997,24 @@ fn eval_palette_4(pixels: &[[u8; 3]; 16], mask: u16, pal: [[u8; 3]; 4]) -> (i64,
     (err, lo)
 }
 
-fn th_endpoints(pixels: &[[u8; 3]; 16], mask: u16) -> [[u32; 3]; 2] {
+/// `sum / count` (truncating) for the channel sum of `count` pixels,
+/// `1..=16`, as a multiply: twelve divisions per T/H block add up.
+#[inline]
+fn mean_of(sum: i32, count: i32) -> i32 {
+    // ceil(2^16 / count) is exact for sums below 2^16 / 15.
+    const RECIPROCAL: [i32; 17] = {
+        let mut out = [0; 17];
+        let mut n = 1;
+        while n <= 16 {
+            out[n] = (65_536 + n as i32 - 1) / n as i32;
+            n += 1;
+        }
+        out
+    };
+    (sum * RECIPROCAL[count as usize]) >> 16
+}
+
+fn th_endpoints(pixels: &[[u8; 3]; 16], mask: u16, iterations: u8) -> [[u32; 3]; 2] {
     // 2-means seed from min/max luma pixels.
     let mut min_l = i32::MAX;
     let mut max_l = i32::MIN;
@@ -836,8 +1035,8 @@ fn th_endpoints(pixels: &[[u8; 3]; 16], mask: u16) -> [[u32; 3]; 2] {
             c_hi = p;
         }
     }
-    // 2 iterations of k-means to find the two dominant colors.
-    for _ in 0..2 {
+    // k-means passes to find the two dominant colors.
+    for _ in 0..iterations {
         let mut s0 = [0i32; 3];
         let mut n0 = 0i32;
         let mut s1 = [0i32; 3];
@@ -856,18 +1055,25 @@ fn th_endpoints(pixels: &[[u8; 3]; 16], mask: u16) -> [[u32; 3]; 2] {
             }
         }
         if n0 > 0 {
-            c_lo = [s0[0] / n0, s0[1] / n0, s0[2] / n0];
+            c_lo = s0.map(|sum| mean_of(sum, n0));
         }
         if n1 > 0 {
-            c_hi = [s1[0] / n1, s1[1] / n1, s1[2] / n1];
+            c_hi = s1.map(|sum| mean_of(sum, n1));
         }
     }
 
     [c_lo.map(quant_4), c_hi.map(quant_4)]
 }
 
-fn try_th_modes(pixels: &[[u8; 3]; 16], mask: u16, mut best_blk: [u8; 8], mut best_err: i64) -> ([u8; 8], i64) {
-    let [q_lo, q_hi] = th_endpoints(pixels, mask);
+/// Best T/H encoding strictly below `limit`, if any.
+fn try_th_modes(
+    pixels: &[[u8; 3]; 16],
+    mask: u16,
+    [q_lo, q_hi]: [[u32; 3]; 2],
+    limit: i64,
+) -> Option<([u8; 8], i64)> {
+    let mut best_blk = None;
+    let mut best_err = limit;
     // Try T-mode with both (lo, hi) and (hi, lo) assignments across all 8 distances.
     for (p1, p2) in [(q_lo, q_hi), (q_hi, q_lo)] {
         let e1 = [extend_4to8(p1[0]), extend_4to8(p1[1]), extend_4to8(p1[2])];
@@ -882,7 +1088,7 @@ fn try_th_modes(pixels: &[[u8; 3]; 16], mask: u16, mut best_blk: [u8; 8], mut be
             let (err, lo) = eval_palette_4(pixels, mask, pal);
             if err < best_err {
                 best_err = err;
-                best_blk = pack_t(p1, p2, d_idx, lo);
+                best_blk = Some(pack_t(p1, p2, d_idx, lo));
             }
         }
     }
@@ -909,12 +1115,12 @@ fn try_th_modes(pixels: &[[u8; 3]; 16], mask: u16, mut best_blk: [u8; 8], mut be
             let (err, lo) = eval_palette_4(pixels, mask, pal);
             if err < best_err {
                 best_err = err;
-                best_blk = pack_h(p1, p2, d_idx, lo);
+                best_blk = Some(pack_h(p1, p2, d_idx, lo));
             }
         }
     }
 
-    (best_blk, best_err)
+    best_blk.map(|blk| (blk, best_err))
 }
 
 const SUB_LEFT: [(usize, usize); 8] = [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1), (1, 2), (1, 3)];
@@ -925,72 +1131,119 @@ const SUB_BOT: [(usize, usize); 8] = [(0, 2), (1, 2), (2, 2), (3, 2), (0, 3), (1
 /// Encode one 4x4 RGB block (row-major) into an 8-byte ETC2 RGB8 block.
 /// `mask` has bit `y * 4 + x` set for in-bounds pixels (0xFFFF for interior blocks).
 pub fn encode_block(pixels: &[[u8; 3]; 16], mask: u16) -> [u8; 8] {
-    #[cfg(target_arch = "x86_64")]
-    if mask == u16::MAX && std::is_x86_feature_detected!("avx2") {
-        return encode_block_impl::<true>(pixels, mask);
+    let ctx = &mut Ctx { tuning: &Etc2Tuning::DEFAULT, stats: &mut Etc2Stats::default() };
+    if simd::available() {
+        return encode_block_impl::<true>(pixels, mask, ctx);
     }
-    encode_block_impl::<false>(pixels, mask)
+    encode_block_impl::<false>(pixels, mask, ctx)
 }
 
-#[cfg(target_arch = "x86_64")]
-type SimdBlock = simd::Block;
-#[cfg(not(target_arch = "x86_64"))]
-type SimdBlock = ();
-
-fn encode_block_impl<const AVX2: bool>(pixels: &[[u8; 3]; 16], mask: u16) -> [u8; 8] {
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: this specialization is selected only on CPUs with AVX2.
-    let simd_block = AVX2.then(|| unsafe { simd::Block::new(pixels) });
-    let scalar_planar = || if mask == u16::MAX { try_planar_full(pixels) } else { try_planar(pixels, mask) };
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: the AVX2 specialization constructed the SIMD block.
-    let planar = simd_block.as_ref().map_or_else(scalar_planar, |b| unsafe { b.planar() });
-    #[cfg(not(target_arch = "x86_64"))]
-    let (planar, simd_block) = (scalar_planar(), None::<SimdBlock>);
-    search_modes::<AVX2>(pixels, mask, planar, simd_block.as_ref())
+/// `SIMD` may only be `true` after `simd::available()` returned `true`.
+/// Partially masked blocks always take the portable path.
+fn encode_block_impl<const SIMD: bool>(pixels: &[[u8; 3]; 16], mask: u16, ctx: &mut Ctx) -> [u8; 8] {
+    if mask != u16::MAX {
+        return search_scalar(pixels, mask, try_planar(pixels, mask), ctx);
+    }
+    if SIMD {
+        // SAFETY: the caller selected this specialization after `simd::available()`.
+        return unsafe {
+            let block = simd::Block::new(pixels);
+            simd::search(&block, block.planar(), ctx)
+        };
+    }
+    search_scalar(pixels, mask, try_planar_full(pixels), ctx)
 }
 
-fn search_modes<const AVX2: bool>(
-    pixels: &[[u8; 3]; 16],
-    mask: u16,
-    (mut best_blk, mut best_err): ([u8; 8], i64),
-    _simd_block: Option<&SimdBlock>,
+/// What the mode search reads a tile from.
+#[derive(Clone, Copy)]
+enum Tile<'a> {
+    /// Row-major pixels and their in-bounds mask.
+    Portable(&'a [[u8; 3]; 16], u16),
+    /// A full tile held by the SIMD backend.
+    Simd(&'a simd::Block),
+}
+
+/// The one portable instance of the search. The SIMD instance is
+/// `simd::search`, compiled with the backend's CPU features enabled.
+#[inline(never)]
+fn search_scalar(pixels: &[[u8; 3]; 16], mask: u16, planar: (Planar, i64), ctx: &mut Ctx) -> [u8; 8] {
+    search_modes(Tile::Portable(pixels, mask), planar, ctx)
+}
+
+/// Mode search after the planar fit.
+///
+/// Always inlined into its two callers, `search_scalar` and `simd::search`:
+/// each passes a fixed `Tile` variant, so the other variant's arms fold away,
+/// and inside `simd::search` the body is compiled with the backend's CPU
+/// features so its kernels can inline too. Do not call it from anywhere else.
+#[inline(always)]
+fn search_modes(
+    tile: Tile,
+    ([origin, horizontal, vertical], mut best_err): (Planar, i64),
+    ctx: &mut Ctx,
 ) -> [u8; 8] {
-    let n = i64::from(mask.count_ones());
-    // On a full block, average weighted squared error <= 4 per sample.
-    if best_err <= 40 * n {
-        return best_blk;
+    // `None` is the planar fit, which is only packed if it survives.
+    let mut best_blk = None;
+    let pack_best = |blk: Option<[u8; 8]>| blk.unwrap_or_else(|| pack_planar(origin, horizontal, vertical));
+    let tuning = ctx.tuning;
+    let n = match tile {
+        Tile::Portable(_, mask) => i64::from(mask.count_ones()),
+        Tile::Simd(_) => 16,
+    };
+    // A plane within ~2 RMS levels per channel is visually exact.
+    if best_err <= tuning.planar_exit * n {
+        return pack_best(best_blk);
     }
 
     // Near a good planar fit, keep searching the narrow intensity tables:
     // they encode low-amplitude residuals (e.g. grain) that a plane cannot.
-    let narrow = best_err <= 160 * n;
+    let narrow = best_err <= tuning.narrow_tier * n;
     let tables = if narrow {
         &MODIFIER_TABLES[..2]
     } else {
         &MODIFIER_TABLES[..]
     };
-    for (flip, (s0, s1)) in [(false, (&SUB_LEFT, &SUB_RIGHT)), (true, (&SUB_TOP, &SUB_BOT))] {
-        #[cfg(target_arch = "x86_64")]
-        // SAFETY: the AVX2 specialization constructed the SIMD block.
-        let split = if AVX2 { _simd_block.map(|b| unsafe { b.split(flip) }) } else { None };
-        let eval = |second, base| {
-            #[cfg(target_arch = "x86_64")]
-            if let Some((halves, _)) = &split {
-                // SAFETY: the AVX2 specialization constructed these halves.
-                return unsafe { simd::subblock(halves, flip, second, base, tables) };
+    let orientations = [(false, (&SUB_LEFT, &SUB_RIGHT)), (true, (&SUB_TOP, &SUB_BOT))];
+    let splits = orientations.map(|(flip, (s0, s1))| match tile {
+        Tile::Portable(pixels, mask) => {
+            (None, [subblock_mean(pixels, mask, s0), subblock_mean(pixels, mask, s1)])
+        }
+        Tile::Simd(block) => {
+            // SAFETY: a `Tile::Simd` only exists after `simd::available()`.
+            let (halves, means) = unsafe { block.split(flip) };
+            (Some(halves), means)
+        }
+    });
+    // The split whose halves differ more is the likelier fit: with a margin
+    // configured, a clearly better-separated orientation is the only one tried.
+    let only_flip = (tuning.flip_margin_pct != 0 && !(narrow && tuning.flip_wide_only))
+        .then(|| {
+            let [across, down] = [&splits[0].1, &splits[1].1].map(|[a, b]| pixel_err(*a, *b));
+            let scale = 100 + i64::from(tuning.flip_margin_pct);
+            if across * 100 > down * scale {
+                Some(false)
+            } else if down * 100 > across * scale {
+                Some(true)
+            } else {
+                None
             }
-            eval_subblock(pixels, mask, if second { s1 } else { s0 }, base, tables)
+        })
+        .flatten();
+    for ((flip, (s0, s1)), (split, [m0, m1])) in orientations.into_iter().zip(&splits) {
+        if only_flip.is_some_and(|only| only != flip) {
+            continue;
+        }
+        let eval = |second, base| match (tile, split) {
+            // SAFETY: halves only exist after `simd::available()`.
+            (_, Some(halves)) => unsafe { simd::subblock(halves, flip, second, base, tables.len()) },
+            (Tile::Portable(pixels, mask), None) => {
+                eval_subblock(pixels, mask, if second { s1 } else { s0 }, base, tables)
+            }
+            (Tile::Simd(_), None) => unreachable!("SIMD tiles always carry their halves"),
         };
-        let means = || [subblock_mean(pixels, mask, s0), subblock_mean(pixels, mask, s1)];
-        #[cfg(target_arch = "x86_64")]
-        let [m0, m1] = split.as_ref().map_or_else(means, |(_, means)| *means);
-        #[cfg(not(target_arch = "x86_64"))]
-        let [m0, m1] = means();
         let eval_pair = |a, b, limit| {
-            #[cfg(target_arch = "x86_64")]
-            if narrow && let Some((halves, _)) = &split {
-                // SAFETY: only the AVX2 specialization constructs these halves.
+            if narrow && let Some(halves) = split {
+                // SAFETY: halves only exist after `simd::available()`.
                 if let Some(pair) = unsafe { simd::narrow_pair(halves, flip, a, b) } {
                     return pair;
                 }
@@ -1007,15 +1260,15 @@ fn search_modes<const AVX2: bool>(
         let r1 = quant_5(m0[0]) as i32;
         let g1 = quant_5(m0[1]) as i32;
         let b1 = quant_5(m0[2]) as i32;
-        let dr = (quant_5(m1[0]) as i32 - r1).clamp(-4, 3);
-        let dg = (quant_5(m1[1]) as i32 - g1).clamp(-4, 3);
-        let db = (quant_5(m1[2]) as i32 - b1).clamp(-4, 3);
+        let want = [quant_5(m1[0]) as i32 - r1, quant_5(m1[1]) as i32 - g1, quant_5(m1[2]) as i32 - b1];
+        let [dr, dg, db] = want.map(|d| d.clamp(-4, 3));
         let r2 = r1 + dr;
         let g2 = g1 + dg;
         let b2 = b1 + db;
         if (0..=31).contains(&r2) && (0..=31).contains(&g2) && (0..=31).contains(&b2) {
             let c1 = [extend_5to8(r1 as u32), extend_5to8(g1 as u32), extend_5to8(b1 as u32)];
             let c2 = [extend_5to8(r2 as u32), extend_5to8(g2 as u32), extend_5to8(b2 as u32)];
+            ctx.stats.pair_evals += 1;
             let (cw1, cw2, total, selectors) = eval_pair(c1, c2, best_err);
             if total < best_err {
                 best_err = total;
@@ -1029,12 +1282,18 @@ fn search_modes<const AVX2: bool>(
                     | ((cw2 as u32) << 2)
                     | 2
                     | u32::from(flip);
-                best_blk = (((hi as u64) << 32) | u64::from(selectors)).to_be_bytes();
+                let blk = (((hi as u64) << 32) | u64::from(selectors)).to_be_bytes();
+                best_blk = Some(blk);
                 // A good differential fit still models texture, unlike accepting
-                // the plane alone. Skip additional trials below 3 RMS levels.
-                if narrow && best_err <= 85 * n {
-                    return best_blk;
+                // the plane alone, so it may stop the search at a higher error.
+                if narrow && best_err <= tuning.diff_exit * n {
+                    return blk;
                 }
+            }
+            // Unclamped 5-bit endpoints are at least as fine as the 4-bit pair.
+            let unclamped = want == [dr, dg, db];
+            if unclamped && (tuning.skip_individual == 1 || (tuning.skip_individual == 2 && !narrow)) {
+                continue;
             }
         }
 
@@ -1047,6 +1306,7 @@ fn search_modes<const AVX2: bool>(
         let ib2 = quant_4(m1[2]);
         let ic1 = [extend_4to8(ir1), extend_4to8(ig1), extend_4to8(ib1)];
         let ic2 = [extend_4to8(ir2), extend_4to8(ig2), extend_4to8(ib2)];
+        ctx.stats.pair_evals += 1;
         let (cw1, cw2, total, selectors) = eval_pair(ic1, ic2, best_err);
         if total < best_err {
             best_err = total;
@@ -1059,25 +1319,39 @@ fn search_modes<const AVX2: bool>(
                 | ((cw1 as u32) << 5)
                 | ((cw2 as u32) << 2)
                 | u32::from(flip);
-            best_blk = (((hi as u64) << 32) | u64::from(selectors)).to_be_bytes();
+            best_blk = Some((((hi as u64) << 32) | u64::from(selectors)).to_be_bytes());
         }
     }
 
     // High-contrast blocks (text, sharp edges): refine with T and H modes.
-    if best_err > 12_000 {
-        #[cfg(target_arch = "x86_64")]
-        if AVX2 && let Some(block) = _simd_block {
-            // SAFETY: the AVX2 specialization constructed the full block.
-            return unsafe { simd::th_modes(block, th_endpoints(pixels, mask), best_blk, best_err).0 };
+    if best_err > tuning.th_trigger {
+        ctx.stats.th_blocks += 1;
+        let better = match tile {
+            // SAFETY: a `Tile::Simd` only exists after `simd::available()`.
+            Tile::Simd(block) => unsafe {
+                let endpoints = simd::th_endpoints(block, tuning.kmeans_iters);
+                simd::th_modes(block, endpoints, best_err)
+            },
+            Tile::Portable(pixels, mask) => {
+                let endpoints = th_endpoints(pixels, mask, tuning.kmeans_iters);
+                try_th_modes(pixels, mask, endpoints, best_err)
+            }
+        };
+        if let Some((blk, _)) = better {
+            return blk;
         }
-        best_blk = try_th_modes(pixels, mask, best_blk, best_err).0;
     }
 
-    best_blk
+    pack_best(best_blk)
 }
 
 /// Encodes one RGB8 level (`width * height * 3` bytes) into tightly packed ETC2 RGB8 blocks.
 pub fn encode_level_into(rgb: &[u8], width: u32, height: u32, out: &mut Vec<u8>) -> Result<()> {
+    let ctx = &mut Ctx { tuning: &Etc2Tuning::DEFAULT, stats: &mut Etc2Stats::default() };
+    encode_level_ctx(rgb, width, height, out, ctx)
+}
+
+fn encode_level_ctx(rgb: &[u8], width: u32, height: u32, out: &mut Vec<u8>, ctx: &mut Ctx) -> Result<()> {
     let w = width as usize;
     let h = height as usize;
     if w.checked_mul(h).and_then(|px| px.checked_mul(3)) != Some(rgb.len()) {
@@ -1086,59 +1360,65 @@ pub fn encode_level_into(rgb: &[u8], width: u32, height: u32, out: &mut Vec<u8>)
     if w != 0 && h != 0 {
         out.reserve(w.div_ceil(4) * h.div_ceil(4) * 8);
         let pixels = rgb.as_chunks::<3>().0;
-        #[cfg(target_arch = "x86_64")]
-        if std::is_x86_feature_detected!("avx2") {
-            encode_tiles::<true>(pixels, w, h, out);
-            return Ok(());
+        if !ctx.tuning.force_scalar && simd::available() {
+            encode_tiles::<true>(pixels, w, h, out, ctx);
+        } else {
+            encode_tiles::<false>(pixels, w, h, out, ctx);
         }
-        encode_tiles::<false>(pixels, w, h, out);
     }
     Ok(())
 }
 
-fn encode_tiles<const AVX2: bool>(rgb: &[[u8; 3]], w: usize, h: usize, out: &mut Vec<u8>) {
-    let append_edge = |x: usize, y: usize, out: &mut Vec<u8>| {
+/// `SIMD` may only be `true` after `simd::available()` returned `true`.
+fn encode_tiles<const SIMD: bool>(rgb: &[[u8; 3]], w: usize, h: usize, out: &mut Vec<u8>, ctx: &mut Ctx) {
+    let append_edge = |x: usize, y: usize, out: &mut Vec<u8>, ctx: &mut Ctx| {
         let mut tile = [[0; 3]; 16];
-        let mut mask = 0u16;
-        let n = (w - x).min(4);
-        for j in 0..(h - y).min(4) {
-            let start = (y + j) * w + x;
-            tile[j * 4..j * 4 + n].copy_from_slice(&rgb[start..start + n]);
-            mask |= ((1 << n) - 1) << (4 * j);
+        let (nx, ny) = ((w - x).min(4), (h - y).min(4));
+        if ctx.tuning.replicate_edges {
+            // Clamp-to-edge padding makes this an ordinary full block.
+            for (i, pixel) in tile.iter_mut().enumerate() {
+                *pixel = rgb[(y + (i / 4).min(ny - 1)) * w + x + (i % 4).min(nx - 1)];
+            }
+            out.extend_from_slice(&encode_block_impl::<SIMD>(&tile, u16::MAX, ctx));
+            return;
         }
-        out.extend_from_slice(&encode_block_impl::<false>(&tile, mask));
+        let mut mask = 0u16;
+        for j in 0..ny {
+            let start = (y + j) * w + x;
+            tile[j * 4..j * 4 + nx].copy_from_slice(&rgb[start..start + nx]);
+            mask |= ((1 << nx) - 1) << (4 * j);
+        }
+        out.extend_from_slice(&encode_block_impl::<false>(&tile, mask, ctx));
     };
     let full_h = h / 4 * 4;
     for y in (0..full_h).step_by(4) {
-        let rows: [_; 4] = std::array::from_fn(|i| rgb[(y + i) * w..(y + i + 1) * w].as_chunks::<4>().0);
-        let mut tiles = rows[0].iter().zip(rows[1]).zip(rows[2]).zip(rows[3])
-            .map(|(((a, b), c), d)| [*a, *b, *c, *d]);
-        #[cfg(target_arch = "x86_64")]
-        if AVX2 {
-            while let Some(a) = tiles.next() {
-                let a = a.as_flattened().first_chunk::<16>().unwrap();
-                let Some(b) = tiles.next() else {
-                    out.extend_from_slice(&encode_block_impl::<true>(a, u16::MAX));
-                    break;
-                };
-                let b = b.as_flattened().first_chunk::<16>().unwrap();
-                // SAFETY: the caller selected this specialization after detecting AVX2.
-                let [a, b] = unsafe { simd::encode_pair(a, b) };
-                out.extend_from_slice(&a);
-                out.extend_from_slice(&b);
+        let rows: [&[[u8; 3]]; 4] = std::array::from_fn(|i| &rgb[(y + i) * w..(y + i + 1) * w]);
+        let mut x = 0;
+        if SIMD {
+            // Two tiles at a time, loaded straight from the image rows.
+            let pairs = rows.map(|row| row.as_chunks::<8>().0);
+            for i in 0..w / 8 {
+                // SAFETY: the caller selected this specialization after `simd::available()`.
+                let pair = unsafe { simd::encode_pair(pairs.map(|row| &row[i]), ctx) };
+                out.extend_from_slice(pair.as_flattened());
             }
+            x = w / 8 * 8;
         }
-        for tile in tiles.by_ref() {
-            let tile = tile.as_flattened().first_chunk::<16>().unwrap();
-            out.extend_from_slice(&encode_block_impl::<false>(tile, u16::MAX));
+        while x + 4 <= w {
+            let mut tile = [[0; 3]; 16];
+            for (dst, row) in tile.as_chunks_mut::<4>().0.iter_mut().zip(rows) {
+                dst.copy_from_slice(&row[x..x + 4]);
+            }
+            out.extend_from_slice(&encode_block_impl::<SIMD>(&tile, u16::MAX, ctx));
+            x += 4;
         }
-        if !w.is_multiple_of(4) {
-            append_edge(w / 4 * 4, y, out);
+        if x < w {
+            append_edge(x, y, out, ctx);
         }
     }
     if full_h != h {
         for x in (0..w).step_by(4) {
-            append_edge(x, full_h, out);
+            append_edge(x, full_h, out, ctx);
         }
     }
 }
@@ -1151,15 +1431,15 @@ pub fn encode_level(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
 }
 
 /// 2x2 gamma-space box downsample matching `glGenerateMipmap` behavior (flooring odd dimensions).
-fn downsample_2x2(src: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
-    #[cfg(target_arch = "x86_64")]
-    if std::is_x86_feature_detected!("avx2") {
+fn downsample_2x2(src: &[u8], w: u32, h: u32, force_scalar: bool) -> (Vec<u8>, u32, u32) {
+    if !force_scalar && simd::available() {
         return downsample_impl::<true>(src, w, h);
     }
     downsample_impl::<false>(src, w, h)
 }
 
-fn downsample_impl<const AVX2: bool>(src: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
+/// `SIMD` may only be `true` after `simd::available()` returned `true`.
+fn downsample_impl<const SIMD: bool>(src: &[u8], w: u32, h: u32) -> (Vec<u8>, u32, u32) {
     let nw = (w / 2).max(1);
     let nh = (h / 2).max(1);
     let stride = w as usize * 3;
@@ -1168,14 +1448,12 @@ fn downsample_impl<const AVX2: bool>(src: &[u8], w: u32, h: u32) -> (Vec<u8>, u3
         let row = |i| &src[i * stride..(i + 1) * stride];
         let top = row(y * 2);
         let bot = row((y * 2 + 1).min(h as usize - 1));
-        let start = 0;
-        #[cfg(target_arch = "x86_64")]
-        let start = if AVX2 && w >= 8 {
-            // SAFETY: AVX2 was detected by downsample_2x2, and each row
+        let start = if SIMD && w >= 8 {
+            // SAFETY: the caller checked `simd::available()`, and each row
             // contains at least two source pixels per destination pixel.
             unsafe { simd::downsample_row(top, bot, dst) }
         } else {
-            start
+            0
         };
         let filter = |a, b, c, d| ((u16::from(a) + u16::from(b) + u16::from(c) + u16::from(d) + 2) >> 2) as u8;
         for (x, pixel) in dst.as_chunks_mut::<3>().0.iter_mut().enumerate().skip(start) {
@@ -1189,6 +1467,21 @@ fn downsample_impl<const AVX2: bool>(src: &[u8], w: u32, h: u32) -> (Vec<u8>, u3
 
 /// Build a complete `VET2` container from an RGB8 image (`mipmaps = false` for backdrops).
 pub fn build_container(rgb: &[u8], width: u32, height: u32, mipmaps: bool) -> Result<Vec<u8>> {
+    let stats = &mut Etc2Stats::default();
+    build_container_tuned(rgb, width, height, mipmaps, &Etc2Tuning::DEFAULT, stats)
+}
+
+/// [`build_container`] with explicit search tuning, accumulating into `stats`.
+#[doc(hidden)]
+pub fn build_container_tuned(
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    mipmaps: bool,
+    tuning: &Etc2Tuning,
+    stats: &mut Etc2Stats,
+) -> Result<Vec<u8>> {
+    let ctx = &mut Ctx { tuning, stats };
     let levels = etc2_level_count(width, height, mipmaps);
     let payload_len = etc2_payload_len(width, height, levels).context("invalid ETC2 container size")?;
     let w16 = u16::try_from(width).context("ETC2 width exceeds u16")?;
@@ -1205,13 +1498,13 @@ pub fn build_container(rgb: &[u8], width: u32, height: u32, mipmaps: bool) -> Re
     out.extend_from_slice(&h16.to_le_bytes());
     out.extend_from_slice(&payload_u32.to_le_bytes());
 
-    encode_level_into(rgb, width, height, &mut out)?;
+    encode_level_ctx(rgb, width, height, &mut out, ctx)?;
     if levels > 1 {
-        let (mut cur, mut cw, mut ch) = downsample_2x2(rgb, width, height);
+        let (mut cur, mut cw, mut ch) = downsample_2x2(rgb, width, height, tuning.force_scalar);
         for level in 1..levels {
-            encode_level_into(&cur, cw, ch, &mut out)?;
+            encode_level_ctx(&cur, cw, ch, &mut out, ctx)?;
             if level + 1 < levels {
-                let next = downsample_2x2(&cur, cw, ch);
+                let next = downsample_2x2(&cur, cw, ch, tuning.force_scalar);
                 cur = next.0;
                 cw = next.1;
                 ch = next.2;
@@ -1240,10 +1533,17 @@ pub fn container_from_artwork_bytes(bytes: &[u8], variant: ArtworkVariant) -> Re
 mod tests {
     use super::*;
 
-    #[cfg(target_arch = "x86_64")]
+    fn encode_with<const SIMD: bool>(pixels: &[[u8; 3]; 16], tuning: &Etc2Tuning) -> ([u8; 8], Etc2Stats) {
+        let mut stats = Etc2Stats::default();
+        let ctx = &mut Ctx { tuning, stats: &mut stats };
+        (encode_block_impl::<SIMD>(pixels, u16::MAX, ctx), stats)
+    }
+
+    // The `avx2_*` parity tests only use the shared backend interface, so they
+    // cover whichever `simd` backend this target has.
     #[test]
     fn avx2_matches_scalar_blocks() {
-        if !std::is_x86_feature_detected!("avx2") {
+        if !simd::available() {
             return;
         }
         let mut seed = 1234567u32;
@@ -1258,32 +1558,39 @@ mod tests {
             let pixels = std::array::from_fn(|_| base.map(|c| {
                 if i % 2 == 0 { next() } else { c.saturating_add_signed((next() % 21) as i8 - 10) }
             }));
-            assert_eq!(encode_block_impl::<true>(&pixels, u16::MAX), encode_block_impl::<false>(&pixels, u16::MAX));
+            for tuning in [Etc2Tuning::DEFAULT, Etc2Tuning::LEGACY] {
+                assert_eq!(encode_with::<true>(&pixels, &tuning), encode_with::<false>(&pixels, &tuning));
+            }
             if i % 7 == 0 {
                 let other = std::array::from_fn(|_| [next(), next(), next()]);
-                // SAFETY: AVX2 support was checked before entering the loop.
+                // SAFETY: backend support was checked before entering the loop.
                 let plans = unsafe {
                     simd::planar_pair(&simd::Block::new(&pixels), &simd::Block::new(&other))
                 };
                 assert_eq!(plans, [try_planar_full(&pixels), try_planar_full(&other)]);
-                let endpoints = th_endpoints(&pixels, u16::MAX);
-                // SAFETY: AVX2 support was checked before entering the loop.
+                // SAFETY: backend support was checked before entering the loop.
                 let block = unsafe { simd::Block::new(&pixels) };
-                let incumbent = [0; 8];
-                let (expected, err) = try_th_modes(&pixels, u16::MAX, incumbent, i64::MAX);
-                // SAFETY: AVX2 support was checked before entering the loop.
+                for iterations in 0..=3 {
+                    let expected = th_endpoints(&pixels, u16::MAX, iterations);
+                    // SAFETY: backend support was checked before entering the loop.
+                    assert_eq!(unsafe { simd::th_endpoints(&block, iterations) }, expected);
+                }
+                let endpoints = th_endpoints(&pixels, u16::MAX, 2);
+                let expected = try_th_modes(&pixels, u16::MAX, endpoints, i64::MAX);
+                let (_, err) = expected.expect("an unbounded search always finds a block");
+                assert_eq!(try_th_modes(&pixels, u16::MAX, endpoints, err), None);
+                // SAFETY: backend support was checked before entering the loop.
                 unsafe {
-                    assert_eq!(simd::th_modes(&block, endpoints, incumbent, i64::MAX), (expected, err));
-                    assert_eq!(simd::th_modes(&block, endpoints, incumbent, err), (incumbent, err));
+                    assert_eq!(simd::th_modes(&block, endpoints, i64::MAX), expected);
+                    assert_eq!(simd::th_modes(&block, endpoints, err), None);
                 }
             }
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn avx2_paired_tables_match_scalar_scores_and_selectors() {
-        if !std::is_x86_feature_detected!("avx2") {
+        if !simd::available() {
             return;
         }
         let mut seed = 7349u32;
@@ -1300,32 +1607,82 @@ mod tests {
             let a = center.map(|c| (c + next() % 17 - 8).clamp(0, 255));
             let b = center.map(|c| (c + next() % 17 - 8).clamp(0, 255));
             let pixels = std::array::from_fn(|_| center.map(|c| (c + next() % 63 - 31).clamp(0, 255) as u8));
-            // SAFETY: AVX2 support was checked above.
+            // SAFETY: backend support was checked above.
             let block = unsafe { simd::Block::new(&pixels) };
             for (flip, s0, s1) in [(false, &SUB_LEFT, &SUB_RIGHT), (true, &SUB_TOP, &SUB_BOT)] {
                 let tables = &MODIFIER_TABLES[..2];
                 let (cw0, err0, sel0) = eval_subblock(&pixels, u16::MAX, s0, a, tables);
                 let (cw1, err1, sel1) = eval_subblock(&pixels, u16::MAX, s1, b, tables);
-                // SAFETY: AVX2 support was checked above.
+                // SAFETY: backend support was checked above.
                 let got = unsafe { simd::narrow_pair(&block.split(flip).0, flip, a, b) };
                 assert_eq!(got, Some((cw0, cw1, err0 + err1, sel0 | sel1)));
+                // The general scorer must agree on any table range and any
+                // base, including ones far from the pixels and clipped ones.
+                for count in [2, 5, 8] {
+                    for base in [a, b, a.map(|c| 255 - c), [next(), next(), next()], [0, 255, next()]] {
+                        for (second, coords) in [(false, s0), (true, s1)] {
+                            let expected =
+                                eval_subblock(&pixels, u16::MAX, coords, base, &MODIFIER_TABLES[..count]);
+                            // SAFETY: backend support was checked above.
+                            let got = unsafe {
+                                simd::subblock(&block.split(flip).0, flip, second, base, count)
+                            };
+                            assert_eq!(got, expected, "{base:?} first {count} tables");
+                        }
+                    }
+                }
             }
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[test]
     fn avx2_matches_scalar_mips_and_tile_edges() {
-        if !std::is_x86_feature_detected!("avx2") {
+        if !simd::available() {
             return;
         }
         for w in 1..20 {
             for h in [1, 4, 5, 9] {
                 let rgb: Vec<u8> = (0..w * h * 3).map(|i| (i * 73 + i / 7) as u8).collect();
                 assert_eq!(downsample_impl::<true>(&rgb, w, h), downsample_impl::<false>(&rgb, w, h));
-                let mut scalar = Vec::new();
-                encode_tiles::<false>(rgb.as_chunks::<3>().0, w as usize, h as usize, &mut scalar);
-                assert_eq!(encode_level(&rgb, w, h).unwrap(), scalar);
+                for replicate_edges in [false, true] {
+                    let tuning = Etc2Tuning { replicate_edges, ..Etc2Tuning::DEFAULT };
+                    let (mut simd_stats, mut scalar_stats) = (Etc2Stats::default(), Etc2Stats::default());
+                    let (mut vector, mut scalar) = (Vec::new(), Vec::new());
+                    let pixels = rgb.as_chunks::<3>().0;
+                    let ctx = &mut Ctx { tuning: &tuning, stats: &mut simd_stats };
+                    encode_tiles::<true>(pixels, w as usize, h as usize, &mut vector, ctx);
+                    let ctx = &mut Ctx { tuning: &tuning, stats: &mut scalar_stats };
+                    encode_tiles::<false>(pixels, w as usize, h as usize, &mut scalar, ctx);
+                    assert_eq!(vector, scalar);
+                    assert_eq!(simd_stats, scalar_stats);
+                    if replicate_edges == Etc2Tuning::DEFAULT.replicate_edges {
+                        assert_eq!(encode_level(&rgb, w, h).unwrap(), scalar);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mean_of_matches_integer_division() {
+        for count in 1..=16 {
+            for sum in 0..=count * 255 {
+                assert_eq!(mean_of(sum, count), sum / count, "{sum} / {count}");
+            }
+        }
+    }
+
+    #[test]
+    fn border_blocks_pad_by_replication_not_black() {
+        // 5x6 flat colour: every block but the first is partial. Zero padding
+        // would drag the fitted plane towards black inside the image.
+        let (w, h) = (5u32, 6u32);
+        let colour = [200u8, 120, 40];
+        let rgb: Vec<u8> = colour.iter().copied().cycle().take((w * h * 3) as usize).collect();
+        let decoded = decode_level(&encode_level(&rgb, w, h).unwrap(), w, h).unwrap();
+        for pixel in decoded.as_chunks::<3>().0 {
+            for c in 0..3 {
+                assert!(pixel[c].abs_diff(colour[c]) <= 2, "{pixel:?} vs {colour:?}");
             }
         }
     }
@@ -1349,7 +1706,8 @@ mod tests {
                 grad[y * 4 + x] = [(20 + x * 40) as u8, (40 + y * 45) as u8, (80 + x * 20 + y * 15) as u8];
             }
         }
-        let (p_blk, p_err) = try_planar(&grad, 0xFFFF);
+        let ([o, h, v], p_err) = try_planar(&grad, 0xFFFF);
+        let p_blk = pack_planar(o, h, v);
         assert!(p_err < 2500, "planar gradient error too high: {p_err}");
         let hi = u32::from_be_bytes(p_blk[0..4].try_into().unwrap());
         assert_ne!(hi & 2, 0, "planar must set diff bit");

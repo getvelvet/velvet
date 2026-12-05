@@ -1,5 +1,86 @@
-//! AVX2 backend for ETC2 block search. The caller checks CPU support.
+//! AVX2 backend for ETC2 block search.
+//!
+//! # Backend interface
+//!
+//! `etc2.rs` mounts exactly one backend as `mod simd` and reaches it only
+//! through the `pub(super)` items below. A backend for another architecture
+//! (e.g. `etc2_neon.rs`) provides the same items with the same signatures:
+//!
+//! ```text
+//! const BACKEND_ID: u8;       // 1 = AVX2, 2 = NEON (bench `backend_id`)
+//! fn available() -> bool;     // runtime CPU check, safe to call anywhere
+//! struct Block;               // one full 4x4 tile, in whatever layout suits the backend
+//! struct Split;               // a Block regrouped into its two sub-blocks
+//!
+//! // Loading
+//! Block::new(pixels: &[[u8; 3]; 16]) -> Block             // row-major tile
+//! Block::pair(rows: [&[[u8; 3]; 8]; 4]) -> [Block; 2]     // two adjacent tiles, four image rows
+//!
+//! // Entry points: these two own the per-tile control flow
+//! search(block: &Block, planar: (Planar, i64), ctx: &mut Ctx) -> [u8; 8]
+//! encode_pair(rows: [&[[u8; 3]; 8]; 4], ctx: &mut Ctx) -> [[u8; 8]; 2]
+//!
+//! // Kernels called back by the shared search
+//! Block::planar(&self) -> (Planar, i64)
+//! planar_pair(a: &Block, b: &Block) -> [(Planar, i64); 2]
+//! Block::split(&self, flip: bool) -> (Split, [[i32; 3]; 2])
+//! subblock(split: &Split, flip: bool, second: bool, base: [i32; 3], tables: usize)
+//!     -> (usize, i64, u32)
+//! narrow_pair(split: &Split, flip: bool, a: [i32; 3], b: [i32; 3])
+//!     -> Option<(usize, usize, i64, u32)>
+//! th_endpoints(block: &Block, iterations: u8) -> [[u32; 3]; 2]
+//! th_modes(block: &Block, endpoints: [[u32; 3]; 2], limit: i64) -> Option<([u8; 8], i64)>
+//!
+//! // Mip chain
+//! downsample_row(top: &[u8], bot: &[u8], dst: &mut [u8]) -> usize
+//! ```
+//!
+//! `Planar`, `Ctx` and `Tile` are `etc2.rs` items (`super::`).
+//!
+//! Contract:
+//!
+//! * Everything except `available()` requires the backend's CPU features and
+//!   is called inside `unsafe {}` after `available()` returned `true`. Here
+//!   that is implied by `#[target_feature]`; a backend whose functions would
+//!   be safe to call must declare them `unsafe fn`.
+//! * `search` is a one-line trampoline,
+//!   `super::search_modes(super::Tile::Simd(block), planar, ctx)`. The shared
+//!   search is `#[inline(always)]`, so it is compiled here with the backend's
+//!   CPU features and the kernels inline into it. `encode_pair` is
+//!   `Block::pair`, `planar_pair`, then one `search` per tile.
+//! * Results are **bit-exact** with the portable functions in `etc2.rs`,
+//!   including tie-breaks (first minimum wins):
+//!
+//!   | backend            | portable reference                         |
+//!   | ------------------ | ------------------------------------------ |
+//!   | `Block::planar`, `planar_pair` | `try_planar_full`              |
+//!   | `Block::split` means | `subblock_mean`                          |
+//!   | `subblock`         | `eval_subblock` over `MODIFIER_TABLES[..tables]` |
+//!   | `narrow_pair`      | the best pair of two `eval_subblock` calls |
+//!   | `th_endpoints`     | `th_endpoints`                             |
+//!   | `th_modes`         | `try_th_modes`                             |
+//!   | `downsample_row`   | the scalar tail of `downsample_impl`       |
+//!
+//!   The `avx2_matches_scalar_*` tests (backend-neutral despite the name) and
+//!   the bench's `container_fnv` under `--scalar` enforce it.
+//! * The planar fit is returned unpacked (`Planar`, three RGB corners) with
+//!   its error; the shared search packs it only if no other mode beats it.
+//! * `subblock` returns `(table, error, selectors)` for the best of the first
+//!   `tables` modifier tables (2 in the narrow tier, otherwise all 8).
+//!   `selectors` is this sub-block's share of the block's 32-bit selector
+//!   word: for the pixel at column `x`, row `y`, bit `4x + y` is the low
+//!   selector bit and bit `4x + y + 16` the high one.
+//! * `narrow_pair` may return `None` to defer to two `subblock` calls.
+//! * `th_modes` returns `Some` only for an encoding with error below `limit`.
+//! * `downsample_row` returns how many leading output pixels it wrote; the
+//!   caller finishes the row.
 use std::arch::x86_64::*;
+
+pub(super) const BACKEND_ID: u8 = 1;
+
+pub(super) fn available() -> bool {
+    std::is_x86_feature_detected!("avx2")
+}
 
 #[target_feature(enable = "avx2")]
 fn sum(v: __m256i) -> i32 {
@@ -86,8 +167,54 @@ impl Block {
         Self([channel(0), channel(1), channel(2)])
     }
 
+    /// Two adjacent tiles from four rows of eight pixels. Every load stays
+    /// inside its 24-byte row, and reads the image directly: going through a
+    /// copied tile would stall on store-to-load forwarding.
     #[target_feature(enable = "avx2")]
-    pub(super) fn planar(&self) -> ([u8; 8], i64) {
+    pub(super) fn pair(rows: [&[[u8; 3]; 8]; 4]) -> [Self; 2] {
+        let tile = |offset: usize| {
+            // SAFETY: `offset` is 0 or 8, so each 16-byte load fits the row.
+            let load = |row: usize| unsafe {
+                _mm_loadu_si128(rows[row].as_ptr().cast::<u8>().add(offset).cast())
+            };
+            // The tile's 12 bytes start at byte 0 or 12 of the row.
+            let skip = (offset / 2) as i8;
+            let planar = _mm256_broadcastsi128_si256(_mm_setr_epi8(
+                skip,
+                skip + 3,
+                skip + 6,
+                skip + 9,
+                skip + 1,
+                skip + 4,
+                skip + 7,
+                skip + 10,
+                skip + 2,
+                skip + 5,
+                skip + 8,
+                skip + 11,
+                -1,
+                -1,
+                -1,
+                -1,
+            ));
+            // As dwords: [R0 G0 B0 _ | R1 G1 B1 _] and [R2 G2 B2 _ | R3 G3 B3 _].
+            let top = _mm256_shuffle_epi8(_mm256_set_m128i(load(1), load(0)), planar);
+            let bottom = _mm256_shuffle_epi8(_mm256_set_m128i(load(3), load(2)), planar);
+            let rows_first = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+            // [R0 R2 G0 G2 | R1 R3 G1 G3] -> [R0 R1 R2 R3 | G0 G1 G2 G3]
+            let rg = _mm256_permutevar8x32_epi32(_mm256_unpacklo_epi32(top, bottom), rows_first);
+            let b = _mm256_permutevar8x32_epi32(_mm256_unpackhi_epi32(top, bottom), rows_first);
+            Self([
+                _mm256_castsi256_si128(rg),
+                _mm256_extracti128_si256::<1>(rg),
+                _mm256_castsi256_si128(b),
+            ])
+        };
+        [tile(0), tile(8)]
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) fn planar(&self) -> (super::Planar, i64) {
         let wx = _mm_setr_epi8(-3, -1, 1, 3, -3, -1, 1, 3, -3, -1, 1, 3, -3, -1, 1, 3);
         let wy = _mm_setr_epi8(-3, -3, -3, -3, -1, -1, -1, -1, 1, 1, 1, 1, 3, 3, 3, 3);
         let mut endpoints = [[0; 3]; 3];
@@ -137,8 +264,7 @@ impl Block {
             let diff = _mm256_sub_epi16(_mm256_cvtepu8_epi16(p), bound);
             err += [3, 5, 2][i] * sum(_mm256_madd_epi16(diff, diff));
         }
-        let [o, h, v] = endpoints;
-        (super::pack_planar(o, h, v), i64::from(err))
+        (endpoints, i64::from(err))
     }
 
     #[target_feature(enable = "avx2")]
@@ -164,7 +290,7 @@ fn sum_each_128(v: __m256i) -> __m256i {
 
 /// Keep adjacent tiles in separate 128-bit lanes through the planar fit.
 #[target_feature(enable = "avx2")]
-pub(super) fn planar_pair(a: &Block, b: &Block) -> [([u8; 8], i64); 2] {
+pub(super) fn planar_pair(a: &Block, b: &Block) -> [(super::Planar, i64); 2] {
     let wx = _mm256_broadcastsi128_si256(_mm_setr_epi8(
         -3, -1, 1, 3, -3, -1, 1, 3, -3, -1, 1, 3, -3, -1, 1, 3,
     ));
@@ -173,7 +299,9 @@ pub(super) fn planar_pair(a: &Block, b: &Block) -> [([u8; 8], i64); 2] {
     ));
     let zero = _mm256_setzero_si256();
     let mut err = zero;
-    let mut endpoints = [[[0; 3]; 3]; 2];
+    // Per channel: lanes 0..3 are block `a`'s [origin, horizontal, vertical, _],
+    // lanes 4..7 block `b`'s.
+    let mut quantized = [[0u32; 8]; 3];
     for i in 0..3 {
         let src = _mm256_set_m128i(b.0[i], a.0[i]);
         let moment = |w| {
@@ -209,12 +337,8 @@ pub(super) fn planar_pair(a: &Block, b: &Block) -> [([u8; 8], i64); 2] {
             _mm256_add_epi32(t, _mm256_set1_epi32(1)),
             _mm256_srli_epi32::<8>(t),
         ));
-        endpoints[0][0][i] = _mm256_extract_epi32::<0>(q) as u32;
-        endpoints[0][1][i] = _mm256_extract_epi32::<1>(q) as u32;
-        endpoints[0][2][i] = _mm256_extract_epi32::<2>(q) as u32;
-        endpoints[1][0][i] = _mm256_extract_epi32::<4>(q) as u32;
-        endpoints[1][1][i] = _mm256_extract_epi32::<5>(q) as u32;
-        endpoints[1][2][i] = _mm256_extract_epi32::<6>(q) as u32;
+        // SAFETY: one unaligned 32-byte store into a 32-byte array.
+        unsafe { _mm256_storeu_si256(quantized[i].as_mut_ptr().cast(), q) };
         let expanded = if i == 1 {
             _mm256_or_si256(_mm256_slli_epi32::<1>(q), _mm256_srli_epi32::<6>(q))
         } else {
@@ -251,27 +375,26 @@ pub(super) fn planar_pair(a: &Block, b: &Block) -> [([u8; 8], i64); 2] {
         );
     }
     let err = sum_each_128(err);
-    let [[ao, ah, av], [bo, bh, bv]] = endpoints;
+    let endpoints = |lane: usize| std::array::from_fn(|k| quantized.map(|channel| channel[lane + k]));
     [
-        (
-            super::pack_planar(ao, ah, av),
-            i64::from(_mm256_extract_epi32::<0>(err)),
-        ),
-        (
-            super::pack_planar(bo, bh, bv),
-            i64::from(_mm256_extract_epi32::<4>(err)),
-        ),
+        (endpoints(0), i64::from(_mm256_extract_epi32::<0>(err))),
+        (endpoints(4), i64::from(_mm256_extract_epi32::<4>(err))),
     ]
 }
 
+/// The SIMD instance of the shared mode search: `search_modes` is inlined
+/// here, so it and the kernels it calls are compiled with AVX2 enabled.
 #[target_feature(enable = "avx2")]
-pub(super) fn encode_pair(a: &[[u8; 3]; 16], b: &[[u8; 3]; 16]) -> [[u8; 8]; 2] {
-    let (first, second) = (Block::new(a), Block::new(b));
+pub(super) fn search(block: &Block, planar: (super::Planar, i64), ctx: &mut super::Ctx) -> [u8; 8] {
+    super::search_modes(super::Tile::Simd(block), planar, ctx)
+}
+
+/// Two adjacent full tiles: one shared planar fit, then a search each.
+#[target_feature(enable = "avx2")]
+pub(super) fn encode_pair(rows: [&[[u8; 3]; 8]; 4], ctx: &mut super::Ctx) -> [[u8; 8]; 2] {
+    let [first, second] = Block::pair(rows);
     let [pa, pb] = planar_pair(&first, &second);
-    [
-        super::search_modes::<true>(a, u16::MAX, pa, Some(&first)),
-        super::search_modes::<true>(b, u16::MAX, pb, Some(&second)),
-    ]
+    [search(&first, pa, ctx), search(&second, pb, ctx)]
 }
 
 pub(super) struct Split([__m128i; 3]);
@@ -439,183 +562,421 @@ pub(super) fn narrow_pair(
     ))
 }
 
-/// All T/H candidates, sharing the RGB errors for their overlapping palettes.
+/// `MODIFIER_TABLES` transposed: for each selector, its modifier in all eight tables.
+static SELECTOR_MODIFIERS: [[i32; 8]; 4] = {
+    let mut out = [[0; 8]; 4];
+    let mut cw = 0;
+    while cw < 8 {
+        let mut k = 0;
+        while k < 4 {
+            out[k][cw] = super::MODIFIER_TABLES[cw][k];
+            k += 1;
+        }
+        cw += 1;
+    }
+    out
+};
+
+/// The same two i16 values in every 32-bit lane.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn pair(low: i32, high: i32) -> __m256i {
+    _mm256_set1_epi32((high << 16) | (low & 0xffff))
+}
+
+/// Pixels, one per 32-bit lane, as the i16 pairs `(R, G)` and `(B, 0)`.
+#[derive(Clone, Copy)]
+struct Pixels {
+    rg: __m256i,
+    b: __m256i,
+}
+
+impl Pixels {
+    /// The first eight bytes of each channel plane.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn new([r, g, b]: [__m128i; 3]) -> Self {
+        Self {
+            rg: _mm256_or_si256(
+                _mm256_cvtepu8_epi32(r),
+                _mm256_slli_epi32::<16>(_mm256_cvtepu8_epi32(g)),
+            ),
+            b: _mm256_cvtepu8_epi32(b),
+        }
+    }
+
+    /// `3R² + 5G² + 2B²` per pixel: the part of the weighted error that does
+    /// not depend on the colour a pixel is compared with.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn energy(self) -> __m256i {
+        _mm256_add_epi32(
+            _mm256_madd_epi16(self.rg, _mm256_mullo_epi16(self.rg, pair(3, 5))),
+            _mm256_madd_epi16(self.b, _mm256_mullo_epi16(self.b, pair(2, 0))),
+        )
+    }
+
+    /// Call `f` with each of the eight pixels broadcast to every lane.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn for_each_broadcast(self, mut f: impl FnMut(usize, Pixels)) {
+        let (mut rg, mut b) = ([0i32; 8], [0i32; 8]);
+        // SAFETY: each is one unaligned 32-byte store into a 32-byte array.
+        unsafe {
+            _mm256_storeu_si256(rg.as_mut_ptr().cast(), self.rg);
+            _mm256_storeu_si256(b.as_mut_ptr().cast(), self.b);
+        }
+        for (i, (&rg, &b)) in rg.iter().zip(&b).enumerate() {
+            let pixel = Pixels {
+                rg: _mm256_set1_epi32(rg),
+                b: _mm256_set1_epi32(b),
+            };
+            f(i, pixel);
+        }
+    }
+}
+
+/// Colours, one per 32-bit lane, prepared for scoring against [`Pixels`].
+///
+/// `err(p, q) = energy(p) - 2 * dot(w * q, p) + energy(q)`, so a colour is
+/// stored as the weights `-2 * w * q` and its own energy, and scoring it
+/// against a pixel is two `madd`s. Either side may be the broadcast one: a
+/// row of colours against one pixel, or one colour against a row of pixels.
+struct Colours {
+    rg: __m256i,
+    b: __m256i,
+    energy: __m256i,
+}
+
+impl Colours {
+    /// One colour per lane; every channel must be in `0..=255`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn new([r, g, b]: [__m256i; 3]) -> Self {
+        let rg = _mm256_or_si256(r, _mm256_slli_epi32::<16>(g));
+        let weights_rg = _mm256_mullo_epi16(rg, pair(-6, -10));
+        let weights_b = _mm256_mullo_epi16(b, pair(-4, 0));
+        // dot(colour, weights) is exactly -2 * energy.
+        let minus_twice = _mm256_add_epi32(
+            _mm256_madd_epi16(rg, weights_rg),
+            _mm256_madd_epi16(b, weights_b),
+        );
+        Self {
+            rg: weights_rg,
+            b: weights_b,
+            energy: _mm256_srai_epi32::<1>(_mm256_sub_epi32(_mm256_setzero_si256(), minus_twice)),
+        }
+    }
+
+    /// The same colour in every lane.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn splat(colour: [i32; 3]) -> Self {
+        Self::new(colour.map(|c| _mm256_set1_epi32(c)))
+    }
+
+    /// Lane `index` of each field, broadcast.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn lane(&self, index: usize) -> Self {
+        let index = _mm256_set1_epi32(index as i32);
+        Self {
+            rg: _mm256_permutevar8x32_epi32(self.rg, index),
+            b: _mm256_permutevar8x32_epi32(self.b, index),
+            energy: _mm256_permutevar8x32_epi32(self.energy, index),
+        }
+    }
+
+    /// Weighted squared error against `pixels`, minus `pixels.energy()`.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn error(&self, pixels: Pixels) -> __m256i {
+        _mm256_add_epi32(
+            self.energy,
+            _mm256_add_epi32(
+                _mm256_madd_epi16(pixels.rg, self.rg),
+                _mm256_madd_epi16(pixels.b, self.b),
+            ),
+        )
+    }
+}
+
+/// Selector planes for a four-colour palette over eight pixels: bit `i` of
+/// the low/high byte is pixel `i`'s selector LSB/MSB. Ties prefer the lower
+/// palette index, like the portable search.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn select([a, b, c, d]: [__m256i; 4]) -> (u32, u32) {
+    let (front, back) = (_mm256_min_epi32(a, b), _mm256_min_epi32(c, d));
+    let high = _mm256_cmpgt_epi32(front, back);
+    let low = _mm256_blendv_epi8(
+        _mm256_cmpgt_epi32(a, b),
+        _mm256_cmpgt_epi32(c, d),
+        high,
+    );
+    let mask = |v| _mm256_movemask_ps(_mm256_castsi256_ps(v)) as u32;
+    (mask(low), mask(high))
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn clamp_u8(v: __m256i) -> __m256i {
+    _mm256_min_epi32(
+        _mm256_set1_epi32(255),
+        _mm256_max_epi32(_mm256_setzero_si256(), v),
+    )
+}
+
+#[inline]
+#[target_feature(enable = "avx2")]
+fn store8(v: __m256i) -> [i32; 8] {
+    let mut out = [0; 8];
+    // SAFETY: one unaligned 32-byte store into a 32-byte array.
+    unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), v) };
+    out
+}
+
+/// 2-means endpoints for T/H, matching the portable `th_endpoints` exactly.
+#[target_feature(enable = "avx2")]
+pub(super) fn th_endpoints(block: &Block, iterations: u8) -> [[u32; 3]; 2] {
+    let zero = _mm_setzero_si128();
+    let mut planes = [[0u8; 16]; 3];
+    for (plane, channel) in planes.iter_mut().zip(block.0) {
+        // SAFETY: one unaligned 16-byte store into a 16-byte array.
+        unsafe { _mm_storeu_si128(plane.as_mut_ptr().cast(), channel) };
+    }
+    let pixel = |i: usize| planes.map(|plane| i32::from(plane[i]));
+
+    // Seed with the first darkest and first brightest pixel (row-major).
+    let luma = |upper: bool| {
+        let [r, g, b] = block.0.map(|c| {
+            if upper {
+                _mm_unpackhi_epi8(c, zero)
+            } else {
+                _mm_unpacklo_epi8(c, zero)
+            }
+        });
+        _mm_add_epi16(
+            _mm_add_epi16(_mm_mullo_epi16(r, _mm_set1_epi16(3)), _mm_slli_epi16::<1>(b)),
+            _mm_mullo_epi16(g, _mm_set1_epi16(5)),
+        )
+    };
+    let halves = [luma(false), luma(true)];
+    // `minpos` returns (value, first index) of the smallest u16.
+    let first_min = |[low, high]: [__m128i; 2]| {
+        let (low, high) = (
+            _mm_cvtsi128_si32(_mm_minpos_epu16(low)) as u32,
+            _mm_cvtsi128_si32(_mm_minpos_epu16(high)) as u32,
+        );
+        if low & 0xffff <= high & 0xffff {
+            (low >> 16) as usize & 7
+        } else {
+            8 + ((high >> 16) as usize & 7)
+        }
+    };
+    let ones = _mm_set1_epi16(-1);
+    let mut lo = pixel(first_min(halves));
+    let mut hi = pixel(first_min(halves.map(|v| _mm_xor_si128(v, ones))));
+
+    let rows = [
+        Pixels::new(block.0),
+        Pixels::new(block.0.map(|c| _mm_srli_si128::<8>(c))),
+    ];
+    let totals = block.0.map(|c| {
+        let sums = _mm_sad_epu8(c, zero);
+        _mm_cvtsi128_si32(sums) + _mm_extract_epi32::<2>(sums)
+    });
+    for _ in 0..iterations {
+        // err(p, lo) <= err(p, hi)  <=>  dot(2 * w * (hi - lo), p) <= energy(hi) - energy(lo)
+        let delta: [i32; 3] = std::array::from_fn(|c| hi[c] - lo[c]);
+        let energy = |c: [i32; 3]| 3 * c[0] * c[0] + 5 * c[1] * c[1] + 2 * c[2] * c[2];
+        let threshold = _mm256_set1_epi32(energy(hi) - energy(lo));
+        let nearer_hi = rows.map(|row| {
+            let dot = _mm256_add_epi32(
+                _mm256_madd_epi16(row.rg, pair(6 * delta[0], 10 * delta[1])),
+                _mm256_madd_epi16(row.b, pair(4 * delta[2], 0)),
+            );
+            _mm256_cmpgt_epi32(dot, threshold)
+        });
+        // Narrow the two 8-lane masks to one byte per pixel, in pixel order.
+        let words = _mm256_permute4x64_epi64::<0b11_01_10_00>(_mm256_packs_epi32(
+            nearer_hi[0],
+            nearer_hi[1],
+        ));
+        let bytes = _mm_packs_epi16(
+            _mm256_castsi256_si128(words),
+            _mm256_extracti128_si256::<1>(words),
+        );
+        let count_hi = (_mm_movemask_epi8(bytes) as u32).count_ones() as i32;
+        let sum_hi = block.0.map(|c| {
+            let sums = _mm_sad_epu8(_mm_and_si128(c, bytes), zero);
+            _mm_cvtsi128_si32(sums) + _mm_extract_epi32::<2>(sums)
+        });
+        if count_hi < 16 {
+            lo = std::array::from_fn(|c| super::mean_of(totals[c] - sum_hi[c], 16 - count_hi));
+        }
+        if count_hi > 0 {
+            hi = sum_hi.map(|sum| super::mean_of(sum, count_hi));
+        }
+    }
+    [lo.map(super::quant_4), hi.map(super::quant_4)]
+}
+
+/// All T/H candidates strictly below `limit`, scored with the eight
+/// distances in SIMD lanes; ties resolve in the portable search's order
+/// (both T assignments, then H, each by ascending distance).
 #[target_feature(enable = "avx2")]
 pub(super) fn th_modes(
     block: &Block,
     [q0, q1]: [[u32; 3]; 2],
-    incumbent: [u8; 8],
     limit: i64,
-) -> ([u8; 8], i64) {
+) -> Option<([u8; 8], i64)> {
     // This order makes the two SIMD masks exactly the two ETC selector planes.
     let transpose = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
-    let pixels = block
-        .0
-        .map(|c| _mm256_cvtepu8_epi16(_mm_shuffle_epi8(c, transpose)));
-    type Error = [__m256i; 2];
-    let sq = |color: [i32; 3]| -> Error {
-        let [rr, gg, bb] = std::array::from_fn(|c| {
-            let diff = _mm256_sub_epi16(pixels[c], _mm256_set1_epi16(color[c] as i16));
-            _mm256_mullo_epi16(diff, diff)
-        });
-        let weight = |r, g, b| {
-            _mm256_add_epi32(
-                _mm256_add_epi32(r, _mm256_slli_epi32::<1>(r)),
-                _mm256_add_epi32(
-                    _mm256_add_epi32(g, _mm256_slli_epi32::<2>(g)),
-                    _mm256_slli_epi32::<1>(b),
-                ),
-            )
-        };
-        let low = |v| _mm256_cvtepu16_epi32(_mm256_castsi256_si128(v));
-        let high = |v| _mm256_cvtepu16_epi32(_mm256_extracti128_si256::<1>(v));
-        [
-            weight(low(rr), low(gg), low(bb)),
-            weight(high(rr), high(gg), high(bb)),
-        ]
-    };
+    let planes = block.0.map(|c| _mm_shuffle_epi8(c, transpose));
+    let rows = [
+        Pixels::new(planes),
+        Pixels::new(planes.map(|c| _mm_srli_si128::<8>(c))),
+    ];
+    let own = sum(_mm256_add_epi32(rows[0].energy(), rows[1].energy()));
     let c0 = q0.map(super::extend_4to8);
     let c1 = q1.map(super::extend_4to8);
-    let (e0, e1) = (sq(c0), sq(c1));
-    let mut best = (limit, 0, 0);
-    let distances = super::DISTANCE_TABLE.len();
-    let mut consider = |rank: usize, [a, b, c, d]: [&Error; 4]| {
-        let front: Error = std::array::from_fn(|i| _mm256_min_epi32(a[i], b[i]));
-        let back: Error = std::array::from_fn(|i| _mm256_min_epi32(c[i], d[i]));
-        let err = i64::from(sum(_mm256_add_epi32(
-            _mm256_min_epi32(front[0], back[0]),
-            _mm256_min_epi32(front[1], back[1]),
-        )));
-        // Score in distance order for reuse, but break ties in the scalar
-        // search's order: incumbent, both T passes, then H.
-        if (err, rank) < (best.0, best.1) {
-            let mask = |v| _mm256_movemask_ps(_mm256_castsi256_ps(v)) as u32;
-            let mut selectors = 0;
-            for i in 0..2 {
-                let high = _mm256_cmpgt_epi32(front[i], back[i]);
-                let low = _mm256_blendv_epi8(
-                    _mm256_cmpgt_epi32(a[i], b[i]),
-                    _mm256_cmpgt_epi32(c[i], d[i]),
-                    high,
-                );
-                selectors |= (mask(low) | (mask(high) << 16)) << (8 * i);
-            }
-            best = (err, rank, selectors);
-        }
-    };
-    for (i, d) in super::DISTANCE_TABLE.into_iter().enumerate() {
-        let a = sq(c0.map(|c| (c + d).min(255)));
-        let b = sq(c0.map(|c| (c - d).max(0)));
-        let c = sq(c1.map(|c| (c + d).min(255)));
-        let d = sq(c1.map(|c| (c - d).max(0)));
-        consider(1 + i, [&e0, &c, &e1, &d]);
-        consider(1 + distances + i, [&e1, &a, &e0, &b]);
-        if q0 != q1 {
-            let pal = if (q0 > q1) == (i & 1 != 0) {
-                [&a, &b, &c, &d]
+
+    // SAFETY: loads the 32-byte distance table.
+    let distances = unsafe { _mm256_loadu_si256(super::DISTANCE_TABLE.as_ptr().cast()) };
+    let painted = |c: [i32; 3], negate: bool| {
+        Colours::new(c.map(|c| {
+            let c = _mm256_set1_epi32(c);
+            clamp_u8(if negate {
+                _mm256_sub_epi32(c, distances)
             } else {
-                [&c, &d, &a, &b]
-            };
-            consider(1 + 2 * distances + i, pal);
+                _mm256_add_epi32(c, distances)
+            })
+        }))
+    };
+    let around = [c0, c1].map(|c| [painted(c, false), painted(c, true)]);
+    let (fixed0, fixed1) = (Colours::splat(c0), Colours::splat(c1));
+
+    // Per distance lane: [T(base c0, paint c1), T(base c1, paint c0), H].
+    let mut totals = [_mm256_setzero_si256(); 3];
+    for row in rows {
+        // Both T palettes contain c0 and c1 themselves, whatever the distance.
+        let nearest_fixed = store8(_mm256_min_epi32(fixed0.error(row), fixed1.error(row)));
+        row.for_each_broadcast(|i, pixel| {
+            let [near0, near1] = around
+                .each_ref()
+                .map(|[plus, minus]| _mm256_min_epi32(plus.error(pixel), minus.error(pixel)));
+            let fixed = _mm256_set1_epi32(nearest_fixed[i]);
+            let scores = [
+                _mm256_min_epi32(fixed, near1),
+                _mm256_min_epi32(fixed, near0),
+                _mm256_min_epi32(near0, near1),
+            ];
+            for (total, score) in totals.iter_mut().zip(scores) {
+                *total = _mm256_add_epi32(*total, score);
+            }
+        });
+    }
+
+    let distance_count = super::DISTANCE_TABLE.len();
+    // H needs two distinct colours to encode its distance LSB.
+    let passes = if q0 == q1 { 2 } else { 3 };
+    let mut best = (limit, None);
+    for (pass, total) in totals.map(|v| store8(v)).iter().enumerate().take(passes) {
+        for (d, &relative) in total.iter().enumerate() {
+            let err = i64::from(own + relative);
+            if err < best.0 {
+                best = (err, Some((pass, d)));
+            }
         }
     }
-    let (err, rank, selectors) = best;
-    if rank == 0 {
-        return (incumbent, err);
+    let (err, Some((pass, d))) = best else {
+        return None;
+    };
+    debug_assert!(d < distance_count);
+
+    let distance = super::DISTANCE_TABLE[d];
+    let paint = |c: [i32; 3], delta: i32| c.map(|c| (c + delta).clamp(0, 255));
+    let h_first = (q0 > q1) == (d & 1 != 0);
+    let palette = match pass {
+        0 => [c0, paint(c1, distance), c1, paint(c1, -distance)],
+        1 => [c1, paint(c0, distance), c0, paint(c0, -distance)],
+        _ => {
+            let (a, b) = if h_first { (c0, c1) } else { (c1, c0) };
+            [
+                paint(a, distance),
+                paint(a, -distance),
+                paint(b, distance),
+                paint(b, -distance),
+            ]
+        }
     }
-    let d = (rank - 1) % distances;
-    let packed = match (rank - 1) / distances {
+    .map(|colour| Colours::splat(colour));
+    let mut selectors = 0;
+    for (i, row) in rows.into_iter().enumerate() {
+        let (low, high) = select(palette.each_ref().map(|colour| colour.error(row)));
+        selectors |= (low | (high << 16)) << (8 * i);
+    }
+    let packed = match pass {
         0 => super::pack_t(q0, q1, d, selectors),
         1 => super::pack_t(q1, q0, d, selectors),
-        _ if (q0 > q1) == (d & 1 != 0) => super::pack_h(q0, q1, d, selectors),
+        _ if h_first => super::pack_h(q0, q1, d, selectors),
         _ => super::pack_h(q1, q0, d, selectors),
     };
-    (packed, err)
+    Some((packed, err))
 }
 
-/// Exact ETC palette scoring with eight pixels in ETC selector order.
+/// Exact ETC palette scoring of one sub-block against the first `tables`
+/// modifier tables, with eight pixels in ETC selector order.
+///
+/// All eight tables are scored at once, one per lane, while the pixels are
+/// broadcast in turn; that needs no horizontal sums and makes clamped and
+/// unclamped palettes cost the same.
 #[target_feature(enable = "avx2")]
 pub(super) fn subblock(
     split: &Split,
     flip: bool,
     second: bool,
     base: [i32; 3],
-    tables: &[[i32; 4]],
+    tables: usize,
 ) -> (usize, i64, u32) {
-    let [r, g, b] = split
-        .0
-        .map(|c| _mm256_cvtepu8_epi32(if second { _mm_srli_si128::<8>(c) } else { c }));
-    let error = |m: i32| {
-        let delta = |p, base: i32| _mm256_sub_epi32(p, _mm256_set1_epi32((base + m).clamp(0, 255)));
-        let sq = |v| _mm256_mullo_epi32(v, v);
-        let (r, g, b) = (
-            sq(delta(r, base[0])),
-            sq(delta(g, base[1])),
-            sq(delta(b, base[2])),
-        );
-        _mm256_add_epi32(
-            _mm256_add_epi32(r, _mm256_slli_epi32::<1>(r)),
-            _mm256_add_epi32(
-                _mm256_add_epi32(g, _mm256_slli_epi32::<2>(g)),
-                _mm256_slli_epi32::<1>(b),
-            ),
-        )
-    };
-    let mut best = (0, i32::MAX);
-    let mut low = _mm256_setzero_si256();
-    let mut high = _mm256_setzero_si256();
-    let headroom = base.into_iter().map(|c| c.min(255 - c)).min().unwrap_or(0);
-    let unclipped = tables
-        .iter()
-        .take_while(|table| table[1] <= headroom)
-        .count();
-    if unclipped > 0 {
-        let dr = _mm256_sub_epi32(r, _mm256_set1_epi32(base[0]));
-        let dg = _mm256_sub_epi32(g, _mm256_set1_epi32(base[1]));
-        let db = _mm256_sub_epi32(b, _mm256_set1_epi32(base[2]));
-        let luma = _mm256_add_epi32(
-            _mm256_add_epi32(dr, _mm256_slli_epi32::<1>(dr)),
-            _mm256_add_epi32(
-                _mm256_add_epi32(dg, _mm256_slli_epi32::<2>(dg)),
-                _mm256_slli_epi32::<1>(db),
-            ),
-        );
-        let abs = _mm256_abs_epi32(luma);
-        let base_err = sum(error(0));
-        high = _mm256_cmpgt_epi32(_mm256_setzero_si256(), luma);
-        let adjust = |m| {
-            _mm256_sub_epi32(
-                _mm256_set1_epi32(10 * m * m),
-                _mm256_mullo_epi32(abs, _mm256_set1_epi32(2 * m)),
-            )
-        };
-        for (cw, &[small, large, _, _]) in tables[..unclipped].iter().enumerate() {
-            let narrow = adjust(small);
-            let wide = adjust(large);
-            let err = sum(_mm256_min_epi32(narrow, wide)) + base_err;
-            if err < best.1 {
-                low = _mm256_cmpgt_epi32(narrow, wide);
-                best = (cw, err);
-            }
+    let pixels = Pixels::new(split.0.map(|c| {
+        if second {
+            _mm_srli_si128::<8>(c)
+        } else {
+            c
+        }
+    }));
+    let own = sum(pixels.energy());
+    let base = base.map(|c| _mm256_set1_epi32(c));
+    // candidates[k]: the colour selector `k` paints, for each table.
+    let candidates: [Colours; 4] = std::array::from_fn(|k| {
+        // SAFETY: loads one 32-byte row of the static table.
+        let modifiers = unsafe { _mm256_loadu_si256(SELECTOR_MODIFIERS[k].as_ptr().cast()) };
+        Colours::new(base.map(|c| clamp_u8(_mm256_add_epi32(c, modifiers))))
+    });
+    let mut totals = _mm256_setzero_si256();
+    pixels.for_each_broadcast(|_, pixel| {
+        let [a, b, c, d] = candidates.each_ref().map(|colour| colour.error(pixel));
+        let nearest = _mm256_min_epi32(_mm256_min_epi32(a, b), _mm256_min_epi32(c, d));
+        totals = _mm256_add_epi32(totals, nearest);
+    });
+    // First minimum, like the portable search.
+    let totals = store8(totals);
+    let mut best = 0;
+    for cw in 1..tables {
+        if totals[cw] < totals[best] {
+            best = cw;
         }
     }
-    for (cw, &[a, b, c, d]) in tables.iter().enumerate().skip(unclipped) {
-        let (ea, eb, ec, ed) = (error(a), error(b), error(c), error(d));
-        let ab = _mm256_min_epi32(ea, eb);
-        let cd = _mm256_min_epi32(ec, ed);
-        let err = sum(_mm256_min_epi32(ab, cd));
-        if err < best.1 {
-            high = _mm256_cmpgt_epi32(ab, cd);
-            low = _mm256_blendv_epi8(_mm256_cmpgt_epi32(ea, eb), _mm256_cmpgt_epi32(ec, ed), high);
-            best = (cw, err);
-        }
-    }
-    let pack = |bits| {
-        deposit(
-            _mm256_movemask_ps(_mm256_castsi256_ps(bits)) as u32,
-            flip,
-            second,
-        )
-    };
-    (best.0, i64::from(best.1), pack(low) | (pack(high) << 16))
+    let (low, high) = select(
+        candidates
+            .each_ref()
+            .map(|colour| colour.lane(best).error(pixels)),
+    );
+    (
+        best,
+        i64::from(own + totals[best]),
+        deposit(low, flip, second) | (deposit(high, flip, second) << 16),
+    )
 }

@@ -167,8 +167,12 @@ pub struct BrainState {
     pub watch: Arc<watch::WatchService>,
     /// LAN stream-start accelerator: striped WAN head/Cues prefetch and LAN HTTP relay.
     pub lan_ignition: Arc<lan_ignition::LanIgnitionService>,
-    /// Limits concurrent lazy ETC2 transcode jobs on the blocking pool.
+    /// Limits concurrent lazy ETC2 transcode jobs on the blocking pool
+    /// ([`etc2_permits`]).
     pub(crate) etc2_semaphore: Arc<tokio::sync::Semaphore>,
+    /// Lazy ETC2 transcodes started.
+    #[cfg(test)]
+    pub(crate) etc2_encodes: Arc<AtomicU64>,
     /// Wave 3A: which (TV, film) pairs last resolved to a verified cached
     /// 2160p print ("4K ready" on Tonight reason lines and walls).
     pub prints: connections::PrintLedger,
@@ -288,6 +292,14 @@ impl std::fmt::Display for PairingError {
             Self::Storage(err) => write!(f, "failed to store enrollment: {err}"),
         }
     }
+}
+
+/// How many lazy ETC2 transcodes may run at once: half the cores, so the rest
+/// stay free for playback and remuxing, but never fewer than 2. Capped at 4:
+/// past that, a wall of posters finishes only milliseconds sooner on a SIMD
+/// host (`etc2_bench`, `burst20`).
+fn etc2_permits() -> usize {
+    std::thread::available_parallelism().map_or(2, |cores| (cores.get() / 2).clamp(2, 4))
 }
 
 impl BrainState {
@@ -481,7 +493,9 @@ impl BrainState {
             subsync: Arc::new(subsync::SubSyncService::new()),
             watch,
             lan_ignition,
-            etc2_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
+            etc2_semaphore: Arc::new(tokio::sync::Semaphore::new(etc2_permits())),
+            #[cfg(test)]
+            etc2_encodes: Default::default(),
         })
     }
 

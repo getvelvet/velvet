@@ -47,6 +47,7 @@ use velvet_proto::{
     TrailerResponse, WatchProgress,
 };
 
+use crate::anime::{SingleFlight, enter_single_flight};
 use crate::{BrainState, ClientAccess, DeviceRegistration};
 use payload::Payload;
 
@@ -3102,43 +3103,20 @@ async fn artwork(
     }
 
     if let Some(etc2_path) = etc2_path {
-        if let Ok(permit) = state.etc2_semaphore.clone().acquire_owned().await {
-            if let Ok(etc2_bytes) = tokio::fs::read(&etc2_path).await
-                && parse_container_header(&etc2_bytes).is_some()
-            {
-                return Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, ETC2_CONTENT_TYPE)
-                    .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
-                    .body(Body::from(etc2_bytes))
-                    .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err));
-            }
-            let src_bytes = bytes.clone();
-            let src_path = path.clone();
-            let encoded = tokio::task::spawn_blocking(move || {
-                // Keep the semaphore permit inside the blocking job so HTTP
-                // cancellation cannot release it while encoding is still running.
-                let _permit = permit;
-                let container = container_from_artwork_bytes(&src_bytes, variant)?;
-                let published =
-                    publish_etc2_sibling_if_unchanged(&src_path, &src_bytes, &container)
-                        .unwrap_or(false);
-                Ok::<(Vec<u8>, bool), anyhow::Error>((container, published))
-            })
-            .await;
-            if let Ok(Ok((etc2_bytes, published))) = encoded {
-                let cache_control = if published {
-                    "public, max-age=31536000, immutable"
-                } else {
-                    "no-store"
-                };
-                return Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, ETC2_CONTENT_TYPE)
-                    .header(header::CACHE_CONTROL, cache_control)
-                    .body(Body::from(etc2_bytes))
-                    .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err));
-            }
+        if let Some((etc2_bytes, published)) =
+            etc2_container(&state, &path, &etc2_path, variant, &bytes).await
+        {
+            let cache_control = if published {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-store"
+            };
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, ETC2_CONTENT_TYPE)
+                .header(header::CACHE_CONTROL, cache_control)
+                .body(Body::from(etc2_bytes))
+                .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err));
         }
         // Transient ETC2 encode failure: fall back to JPEG without pinning it
         // under the `?fmt=etc2` URL for a year.
@@ -3156,6 +3134,63 @@ async fn artwork(
         .header(header::CACHE_CONTROL, "public, max-age=31536000, immutable")
         .body(Body::from(bytes))
         .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
+}
+
+/// Lazily transcode cached artwork (`source`, the bytes at `path`) to a `VET2`
+/// container: one encode per artwork however many requests ask for it, and a
+/// bounded number of encodes at once.
+///
+/// Returns the container and whether it is the published `.etc2` sibling, so
+/// may be cached for good. `None` if it could not be encoded.
+async fn etc2_container(
+    state: &BrainState,
+    path: &std::path::Path,
+    etc2_path: &std::path::Path,
+    variant: ArtworkVariant,
+    source: &[u8],
+) -> Option<(Vec<u8>, bool)> {
+    let published = || async {
+        let bytes = tokio::fs::read(etc2_path).await.ok()?;
+        parse_container_header(&bytes).is_some().then_some((bytes, true))
+    };
+    let key = format!("etc2:{}", etc2_path.display());
+    let flight = loop {
+        match enter_single_flight(state, &key) {
+            SingleFlight::Leader(flight) => break flight,
+            SingleFlight::Follower(landed) => {
+                landed.await;
+                // The leader publishes before it lands. If it could not (its
+                // request was cancelled in the queue, the source was replaced,
+                // the encode failed), go round again and lead.
+                if let Some(hit) = published().await {
+                    return Some(hit);
+                }
+            }
+        }
+    };
+    let permit = state.etc2_semaphore.clone().acquire_owned().await.ok()?;
+    // An earlier flight may have landed after this request first looked.
+    if let Some(hit) = published().await {
+        return Some(hit);
+    }
+    let (source, path) = (source.to_vec(), path.to_path_buf());
+    #[cfg(test)]
+    let encodes = state.etc2_encodes.clone();
+    tokio::task::spawn_blocking(move || {
+        // The job owns the permit and the flight: cancelling the request
+        // neither frees a slot mid-encode nor wakes followers before the
+        // sibling is published.
+        let (_permit, _flight) = (permit, flight);
+        #[cfg(test)]
+        encodes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let container = container_from_artwork_bytes(&source, variant).ok()?;
+        let published =
+            publish_etc2_sibling_if_unchanged(&path, &source, &container).unwrap_or(false);
+        Some((container, published))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[derive(Deserialize)]
@@ -3806,6 +3841,117 @@ mod tests {
             let _ = serve(listener, server_state).await;
         });
         (format!("http://{addr}"), state, dir)
+    }
+
+    /// Cached poster artwork for `hash`, as `fetch_and_cache` would leave it.
+    fn seed_poster(dir: &std::path::Path, hash: &str) -> std::path::PathBuf {
+        use velvet_artwork::image::{DynamicImage, Rgb, RgbImage};
+        let image = RgbImage::from_fn(300, 450, |x, y| Rgb([x as u8, y as u8, (x ^ y) as u8]));
+        let jpeg = velvet_artwork::encode_artwork(&DynamicImage::ImageRgb8(image), ArtworkVariant::Poster).unwrap();
+        let path = artwork_cache_path(dir, ArtworkVariant::Poster, hash);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, jpeg).unwrap();
+        path
+    }
+
+    /// Waits until a flight for `etc2_path` is queued, then for `others` to pile up behind it.
+    async fn etc2_flight_queued(state: &BrainState, etc2_path: &std::path::Path, others: impl Fn() -> bool) {
+        let key = format!("etc2:{}", etc2_path.display());
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !state.single_flight.lock().unwrap().contains_key(&key) || !others() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("an ETC2 flight is queued");
+    }
+
+    fn etc2_encodes(state: &BrainState) -> u64 {
+        state.etc2_encodes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_etc2_requests_for_one_artwork_encode_once() {
+        let (base, state, dir) = test_server().await;
+        let hash = "e".repeat(64);
+        let path = seed_poster(&dir, &hash);
+        let permits = state.etc2_semaphore.available_permits();
+        assert!((2..=4).contains(&permits), "{permits}");
+
+        // Hold every encode slot so all the requests overlap in the queue.
+        let held = state.etc2_semaphore.clone().acquire_many_owned(permits as u32).await.unwrap();
+        let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests: Vec<_> = (0..6)
+            .map(|_| {
+                let url = format!("{base}/api/v1/artwork/poster/{hash}.webp?fmt=etc2");
+                let arrived = arrived.clone();
+                tokio::spawn(async move {
+                    let client = reqwest::Client::new();
+                    let pending = client.get(url).send();
+                    arrived.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let response = pending.await.unwrap();
+                    assert_eq!(response.status(), StatusCode::OK);
+                    assert_eq!(response.headers()[header::CONTENT_TYPE], ETC2_CONTENT_TYPE);
+                    assert_eq!(
+                        response.headers()[header::CACHE_CONTROL],
+                        "public, max-age=31536000, immutable"
+                    );
+                    response.bytes().await.unwrap()
+                })
+            })
+            .collect();
+        etc2_flight_queued(&state, &etc2_cache_path(&path), || {
+            arrived.load(std::sync::atomic::Ordering::Relaxed) == 6
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(etc2_encodes(&state), 0);
+        drop(held);
+
+        let mut bodies = Vec::new();
+        for request in requests {
+            bodies.push(request.await.unwrap());
+        }
+        let header = parse_container_header(&bodies[0]).expect("valid VET2 container");
+        assert_eq!((header.width, header.height, header.levels), (300, 450, 9));
+        assert!(bodies.iter().all(|body| body == &bodies[0]));
+        assert_eq!(bodies[0], std::fs::read(etc2_cache_path(&path)).unwrap());
+        assert_eq!(etc2_encodes(&state), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn etc2_follower_takes_over_from_a_cancelled_leader() {
+        let (_, state, dir) = test_server().await;
+        let path = seed_poster(&dir, &"f".repeat(64));
+        let etc2_path = etc2_cache_path(&path);
+        let source = std::fs::read(&path).unwrap();
+        let request = || {
+            let (state, path, etc2_path, source) = (state.clone(), path.clone(), etc2_path.clone(), source.clone());
+            tokio::spawn(async move {
+                etc2_container(&state, &path, &etc2_path, ArtworkVariant::Poster, &source).await
+            })
+        };
+
+        let permits = state.etc2_semaphore.available_permits() as u32;
+        let held = state.etc2_semaphore.clone().acquire_many_owned(permits).await.unwrap();
+        let leader = request();
+        etc2_flight_queued(&state, &etc2_path, || true).await;
+        let follower = request();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        // The leader's request goes away while it is still queued for a slot.
+        leader.abort();
+        assert!(leader.await.unwrap_err().is_cancelled());
+        drop(held);
+
+        let (container, published) = follower.await.unwrap().expect("the follower encodes");
+        assert!(published);
+        assert!(parse_container_header(&container).is_some());
+        assert_eq!(container, std::fs::read(&etc2_path).unwrap());
+        assert_eq!(etc2_encodes(&state), 1);
+        assert!(state.single_flight.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
