@@ -1950,6 +1950,152 @@ button {
 .addon-help { display: flex; flex-direction: column; gap: 4px; }
 .addon-help .slot-desc { margin-top: 0; }
 
+/* Media sources: local libraries, media servers & plugins (#106, #102).
+   Same cards as Stream Sources; paths, origins, hashes and counts are hardware truth in Mono. */
+.source-list { display: flex; flex-direction: column; gap: 10px; }
+.source-list:empty { display: none; }
+.source-name { overflow-wrap: anywhere; }
+.source-mono { font-family: var(--font-mono); font-size: 12.5px; overflow-wrap: anywhere; }
+.source-mono-input { font-family: var(--font-mono); font-size: 16px; letter-spacing: -0.01em; }
+.source-stat {
+  font: 500 12.5px/1.4 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--body);
+}
+.source-toggle { min-height: 56px; background: var(--surface); }
+.source-confirm-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.source-confirm-detail { font-size: 12px; color: var(--muted); }
+
+/* Pill radiogroup (library kind, server kind): the sleep-pill material, 44px targets */
+.source-seg {
+  display: grid;
+  grid-template-columns: repeat(var(--seg-count, 4), minmax(0, 1fr));
+  gap: 5px;
+}
+.source-seg-btn {
+  min-height: 44px;
+  padding: 0 4px;
+  border-radius: 10px;
+  border: 1px solid var(--divider);
+  background: var(--control);
+  color: var(--muted);
+  font: 600 13px/1 var(--font-body);
+  touch-action: manipulation;
+  transition: transform var(--press) var(--ease-out), background-color var(--press), border-color var(--press), color var(--press);
+}
+.source-seg-btn[aria-checked="true"] {
+  background: var(--dye-with);
+  border-color: color-mix(in srgb, var(--dye-sheen) 60%, transparent);
+  color: var(--dye-ink);
+}
+.source-seg-btn:active { transform: scale(var(--press-md)); transition-duration: 0ms; }
+.source-seg-btn:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; }
+
+/* The brain's diagnosis: one plain fix, then the checks it ran */
+.source-diag, .source-test { display: flex; flex-direction: column; gap: 8px; }
+.source-fix {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgb(230 193 132 / 0.34);
+  background: rgb(230 193 132 / 0.06);
+}
+.source-fix[data-tone="error"] {
+  border-color: rgb(229 160 154 / 0.38);
+  background: rgb(229 160 154 / 0.06);
+}
+.source-fix-title { font: 600 14px/1.3 var(--font-body); color: var(--text); }
+.source-fix-body { font-size: 13px; line-height: 1.4; color: var(--body); }
+.source-fix-steps { font-size: 13px; line-height: 1.45; color: var(--muted); }
+.source-checks {
+  list-style: none;
+  margin: 0;
+  padding: 2px 0;
+  border-top: 1px solid var(--hairline);
+}
+.source-check {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 34px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 13px;
+  color: var(--body);
+}
+.source-check-state {
+  font: 500 11.5px/1 var(--font-mono);
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.source-check[data-status="passed"] .source-check-state { color: var(--online); }
+.source-check[data-status="warning"] .source-check-state { color: var(--warn); }
+.source-check[data-status="failed"] .source-check-state { color: var(--error); }
+
+/* Plugin capability disclosure */
+.source-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 0;
+  font-size: 12.5px;
+}
+.source-fact-term {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  padding-top: 1px;
+}
+.source-fact-value { margin: 0; color: var(--body); overflow-wrap: anywhere; }
+
+/* Removable-drive options stay folded until needed */
+.source-advanced { border-top: 1px solid var(--hairline); padding-top: 4px; }
+.source-advanced[open] { display: flex; flex-direction: column; gap: 8px; padding-bottom: 4px; }
+.source-advanced-summary {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--accent-text);
+  cursor: pointer;
+  list-style: none;
+}
+.source-advanced-summary::-webkit-details-marker { display: none; }
+.source-advanced-summary::after {
+  content: "";
+  width: 7px;
+  height: 7px;
+  margin-left: auto;
+  margin-right: 4px;
+  border-right: 1.5px solid var(--muted);
+  border-bottom: 1.5px solid var(--muted);
+  transform: rotate(45deg);
+  transition: transform 200ms var(--ease-out);
+}
+.source-advanced[open] .source-advanced-summary::after { transform: rotate(225deg); }
+.source-advanced-summary:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-radius: 8px; }
+.source-check-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 44px;
+  font-size: 14px;
+  color: var(--body);
+}
+.source-checkbox {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  accent-color: var(--dye-line);
+}
+.source-token-toggle { align-self: flex-start; min-height: 44px; }
+
 /* ---------- Diagnostics tab ---------- */
 .diag-toolbar {
   display: flex;
@@ -3820,6 +3966,7 @@ html[data-input="key"] .modebar::before,
 html[data-input="key"] .segmented::before,
 html[data-input="key"] .pad-switch [role="radio"],
 html[data-input="key"] .sleep-pill,
+html[data-input="key"] .source-seg-btn,
 html[data-input="key"] .sheet-tabs::before,
 html[data-input="key"] .filters::after,
 html[data-input="key"] .sheet,

@@ -4614,7 +4614,6 @@ test("v3 Stage 2: Velvet Pad switch toggles surfaces and inline bedside controls
   await settle();
 });
 
-
 test("v3 feedback: Browse filter load preserves grid height/tiles until swap and includes History shelf", async () => {
   let resolveSecond;
   const secondPage = new Promise((resolve) => { resolveSecond = resolve; });
@@ -4907,4 +4906,572 @@ test("v3 feedback round 2: logo tap + pull-to-refresh, TV dedup, zero-shift filt
   assert.match(html, /Subtitle preview/i);
   assert.match(html, /sub-preview-sfx/);
   assert.match(html, /sub-preview-speaker/);
+});
+
+/* ---------- Setup: local libraries, media servers & plugins (#106, #102) ---------- */
+
+const SETUP_TOKEN = "tok-secret-123";
+const tokenSession = (token) => ({
+  getItem: (k) => (k === "velvet.setup_token" ? token : null),
+  setItem() {},
+  removeItem() {},
+});
+
+function walk(node, visit) {
+  visit(node);
+  for (const child of node.children || []) walk(child, visit);
+}
+function textOf(node) {
+  const parts = [];
+  walk(node, (n) => { if (n.textContent) parts.push(n.textContent); });
+  return parts.join(" ");
+}
+function findAll(node, pred) {
+  const out = [];
+  walk(node, (n) => { if (pred(n)) out.push(n); });
+  return out;
+}
+const byClass = (node, cls) => findAll(node, (n) => String(n.className || "").split(" ").includes(cls));
+const byAction = (node, action) => findAll(node, (n) => n.dataset?.action === action)[0];
+const visibleFeedback = (node) => byClass(node, "slot-feedback").map((n) => ({ state: n.dataset.state, text: textOf(n) }));
+
+/** Every string the DOM holds: text, values, placeholders and attributes. */
+function domStrings(node) {
+  const out = [];
+  walk(node, (n) => {
+    for (const key of ["textContent", "value", "placeholder", "id", "name", "className"]) {
+      if (typeof n[key] === "string" && n[key]) out.push(n[key]);
+    }
+    for (const value of Object.values(n.dataset || {})) out.push(String(value));
+    for (const attr of ["aria-label", "aria-describedby", "title", "href", "data-value"]) {
+      const v = n.getAttribute?.(attr);
+      if (v) out.push(v);
+    }
+  });
+  return out.join("\n");
+}
+
+function sourcesRemote(routes, { token = null } = {}) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const method = init.method || "GET";
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    calls.push({ url: String(url), method, body, headers: init.headers || {} });
+    const handler = routes[`${method} ${url}`];
+    if (!handler) return jsonReply(404, {});
+    return typeof handler === "function" ? handler(body, calls) : handler;
+  };
+  const remote = loadRemoteHelpers({
+    fetchImpl,
+    dom: true,
+    globals: token ? { sessionStorage: tokenSession(token) } : {},
+  });
+  const [libraries, servers, plugins] = remote.api.ensureSourceSections();
+  return { remote, api: remote.api, calls, sections: { libraries, servers, plugins } };
+}
+
+const LIB_ONLINE = {
+  id: "movies",
+  name: "Movies",
+  path: "/Volumes/Media/Movies",
+  kind: "movies",
+  enabled: true,
+  removable: false,
+  sentinel: null,
+  status: "online",
+  diagnostic: { ok: true, status: "ready", os: "macos", checks: [], sentinel: { status: "not_configured" } },
+  counts: { indexed_files: 1204, matched_files: 1180, missing_files: 3 },
+  scan: { state: "idle", last_result: "online", last_scan_at: new Date(Date.now() - 4 * 60000).toISOString(), scan_ms: 8200 },
+};
+const MAC_PERMISSION = {
+  ok: false,
+  status: "blocked",
+  os: "macos",
+  checks: [
+    { id: "path_policy", status: "passed" },
+    { id: "safe_open", status: "failed", issue: { code: "permission_denied", message: "velvet-brain can’t open this folder" } },
+    { id: "mount", status: "skipped" },
+  ],
+  issue: {
+    code: "permission_denied",
+    message: "velvet-brain can’t open this folder",
+    remediation: "Grant velvet-brain access in System Settings → Privacy & Security → Files & Folders (or Full Disk Access for external drives), then restart the Velvet service.",
+  },
+  sentinel: { status: "not_configured" },
+};
+const LIB_BLOCKED = { ...LIB_ONLINE, id: "anime", name: "Anime", path: "/Volumes/Ext/Anime", kind: "anime", status: "pending", diagnostic: MAC_PERMISSION, counts: { indexed_files: 0, matched_files: 0, missing_files: 0 }, scan: { state: "idle" } };
+const LIB_OFF = { ...LIB_ONLINE, id: "kids", name: "Kids", path: "/Volumes/Media/Kids", enabled: false, status: "disabled" };
+
+test("Local Libraries: counts instead of a Ready badge, macOS Privacy & Security remediation, and Off for disabled folders", async () => {
+  const { api, sections } = sourcesRemote({
+    "GET /api/v1/setup/local-libraries": jsonReply(200, { libraries: [LIB_ONLINE, LIB_BLOCKED, LIB_OFF], config_writable: true, os: "macos" }),
+  });
+  await api.loadSource("libraries");
+  const section = sections.libraries;
+  assert.equal(section.hidden, false);
+  const cards = byClass(section, "source-card");
+  assert.equal(cards.length, 3);
+  const [online, blocked, off] = cards;
+
+  // Healthy: no status pill at all, just hardware-truth counts and the last scan.
+  assert.equal(byClass(online, "status-pill").length, 0);
+  assert.equal(byClass(online, "source-stat")[0].textContent, "1,204 files · 1,180 matched · 3 missing");
+  assert.match(textOf(online), /Last scan 4m ago · took 8s/);
+  assert.match(textOf(online), /\/Volumes\/Media\/Movies/);
+  assert.equal(online.dataset.configured, "true");
+
+  // Blocked: one pill, an OS-specific fix with the brain's own steps.
+  assert.equal(byClass(blocked, "status-pill")[0].textContent, "Needs attention");
+  const fix = byClass(blocked, "source-fix")[0];
+  assert.equal(fix.dataset.os, "macos");
+  assert.equal(byClass(fix, "source-fix-title")[0].textContent, "Allow access in macOS Privacy & Security");
+  assert.match(byClass(fix, "source-fix-steps")[0].textContent, /Full Disk Access/);
+
+  // Disabled: Off, no counts, Rescan disabled, switch unchecked.
+  assert.equal(byClass(off, "status-pill")[0].textContent, "Off");
+  assert.equal(byClass(off, "source-stat").length, 0);
+  assert.equal(byAction(off, "rescan").disabled, true);
+  assert.equal(byAction(off, "toggle").getAttribute("aria-checked"), "false");
+  assert.equal(byAction(off, "toggle").getAttribute("role"), "switch");
+});
+
+test("remediation titles and summaries follow the brain's OS and issue code", () => {
+  const { api } = loadRemoteHelpers();
+  assert.equal(api.remediationTitle("windows", "permission_denied"), "Give the brain access to this folder in Windows");
+  assert.equal(api.remediationTitle("linux", "permission_denied"), "Fix folder permissions");
+  assert.equal(api.remediationTitle("windows", "protected_root"), "Windows protects this folder");
+  assert.equal(api.remediationTitle("macos", "removable_not_mounted"), "Plug in the drive");
+  assert.equal(api.remediationTitle("linux", "sentinel_missing"), "Check the marker file");
+  assert.equal(api.remediationTitle("linux", "something_new"), "Needs attention");
+  assert.deepEqual(plain(api.diagnosticSummary({ status: "blocked" })), { state: "error", message: "Velvet can’t use this folder yet." });
+  assert.equal(api.diagnosticSummary({ status: "warning" }).state, "warn");
+  assert.equal(api.diagnosticSummary({ status: "ready" }).state, "ok");
+
+  const lib = (over) => api.readLibrariesResponse({ libraries: [{ ...LIB_ONLINE, ...over }] }).libraries[0];
+  assert.equal(api.libraryPill(lib({})), null);
+  assert.equal(api.libraryPill(lib({ scan: { state: "running" } })).label, "Scanning…");
+  assert.equal(api.libraryPill(lib({ status: "pending", diagnostic: null })).label, "Not scanned yet");
+  assert.equal(api.libraryPill(lib({ status: "offline", diagnostic: null })).label, "Offline");
+  assert.equal(api.libraryCountsLine(lib({ counts: { indexed_files: 1, matched_files: 0, missing_files: 0 } })), "1 file · 0 matched");
+});
+
+test("Add folder is test-before-save: a blocked folder shows its checks and fix, editing the path re-tests, and only a passing folder can be added", async () => {
+  const added = { ...LIB_ONLINE, id: "films", name: "Films", path: "/Volumes/Media/Films", status: "pending", scan: { state: "running" }, counts: { indexed_files: 0, matched_files: 0, missing_files: 0 } };
+  let testReply = jsonReply(200, MAC_PERMISSION);
+  const { api, calls, sections } = sourcesRemote({
+    "GET /api/v1/setup/local-libraries": jsonReply(200, { libraries: [], config_writable: true, os: "macos" }),
+    "POST /api/v1/setup/local-libraries/test": () => testReply,
+    "POST /api/v1/setup/local-libraries": jsonReply(201, { library: added, needs_setup: false, setup_completed: false }),
+  });
+  await api.loadSource("libraries");
+  const add = api.sourcesView().libraries.dom.add;
+  assert.equal(add.path.placeholder, "/Volumes/Media/Movies");
+  add.addBtn.dispatch("click");
+  assert.equal(add.form.hidden, false);
+
+  // Empty path: a calm inline error, no request.
+  add.form.dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(calls.filter((c) => c.method === "POST").length, 0);
+  assert.equal(add.path.getAttribute("aria-invalid"), "true");
+
+  add.path.value = "/Volumes/Ext/Anime";
+  add.path.dispatch("input");
+  add.form.dispatch("submit", { preventDefault() {} });
+  await settle();
+  const testCall = calls.find((c) => c.url.endsWith("/local-libraries/test"));
+  assert.deepEqual(testCall.body, { path: "/Volumes/Ext/Anime", removable: false });
+  assert.equal(add.save.dataset.step, "test", "a blocked folder can never be added");
+  assert.equal(add.testSlot.hidden, false);
+  assert.match(textOf(add.testSlot), /Velvet can’t use this folder yet/);
+  assert.match(textOf(add.testSlot), /Allow access in macOS Privacy & Security/);
+  const checks = byClass(add.testSlot, "source-check");
+  assert.deepEqual(checks.map((c) => c.dataset.status), ["passed", "failed", "skipped"]);
+  assert.match(textOf(checks[1]), /Opens safely/);
+  assert.equal(add.path.getAttribute("aria-invalid"), "true");
+
+  // A new path invalidates the old result; a passing folder unlocks Add and names itself.
+  add.path.value = "/Volumes/Media/Films";
+  add.path.dispatch("input");
+  assert.equal(add.testSlot.hidden, true);
+  testReply = jsonReply(200, { ok: true, status: "ready", os: "macos", checks: [{ id: "path_policy", status: "passed" }], sentinel: { status: "not_configured" } });
+  add.form.dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(add.save.dataset.step, "add");
+  assert.equal(add.name.value, "Films");
+
+  // Choosing a kind with the radiogroup, then Add.
+  const series = add.kind.buttons.find((b) => b.dataset.value === "series");
+  series.dispatch("click");
+  assert.equal(series.getAttribute("aria-checked"), "true");
+  assert.equal(series.tabIndex, 0);
+  add.form.dispatch("submit", { preventDefault() {} });
+  await settle();
+  const addCall = calls.find((c) => c.method === "POST" && c.url === "/api/v1/setup/local-libraries");
+  assert.deepEqual(addCall.body, { name: "Films", path: "/Volumes/Media/Films", kind: "series", removable: false });
+  assert.equal(add.form.hidden, true);
+  assert.equal(add.path.value, "");
+  const card = byClass(sections.libraries, "source-card")[0];
+  assert.deepEqual(visibleFeedback(card)[0], { state: "ok", text: "Films added Scanning it now. Titles appear as they’re matched." });
+  assert.equal(byClass(card, "status-pill")[0].textContent, "Scanning…");
+});
+
+test("removable drives send their marker file, and the brain's 409/422 codes read as plain sentences", async () => {
+  const { api, calls } = sourcesRemote({
+    "GET /api/v1/setup/local-libraries": jsonReply(200, { libraries: [], config_writable: true, os: "windows" }),
+    "POST /api/v1/setup/local-libraries/test": jsonReply(429, { code: "PREFLIGHT_BUSY", error: "another folder inspection is already in progress", hint: "Wait a moment and retry." }),
+  });
+  await api.loadSource("libraries");
+  const add = api.sourcesView().libraries.dom.add;
+  assert.equal(add.path.placeholder, "D:\\Movies");
+  add.addBtn.dispatch("click");
+  add.path.value = "E:\\Films";
+  add.removable.checked = true;
+  add.sentinel.value = ".velvet-library";
+  add.form.dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.deepEqual(calls.at(-1).body, { path: "E:\\Films", removable: true, sentinel: ".velvet-library" });
+  const fb = visibleFeedback(add.feedback)[0];
+  assert.equal(fb.state, "error");
+  assert.match(fb.text, /another folder inspection is already in progress Wait a moment and retry\./);
+
+  assert.equal(api.sourceErrorFeedback({ code: "LIBRARY_DISABLED" }, "x").message, "Turn the library on before rescanning it.");
+  assert.equal(api.sourceErrorFeedback({ code: "CHECKSUM_MISMATCH" }, "x").message, "The download didn’t match that SHA-256, so nothing was installed.");
+  assert.equal(api.sourceErrorFeedback({ code: "VALIDATION_FAILED", status: 502 }, "x").message, "Couldn’t reach that server.");
+});
+
+test("a library toggles with PATCH, rescans with live counts, and removes only after an inline confirm", async (t) => {
+  let scanState = "idle";
+  let counts = LIB_ONLINE.counts;
+  const libsReply = () => jsonReply(200, { libraries: [{ ...LIB_ONLINE, scan: { ...LIB_ONLINE.scan, state: scanState }, counts }], config_writable: true, os: "macos" });
+  const { api, calls, sections, remote } = sourcesRemote({
+    "GET /api/v1/setup/local-libraries": libsReply,
+    "PATCH /api/v1/setup/local-libraries/movies": (body) => jsonReply(200, { library: { ...LIB_ONLINE, enabled: body.enabled, status: body.enabled ? "online" : "disabled" }, needs_setup: false, setup_completed: false }),
+    "POST /api/v1/setup/local-libraries/movies/rescan": () => { scanState = "running"; return jsonReply(202, { id: "movies", job_id: "j1", state: "running", coalesced: false }); },
+    "DELETE /api/v1/setup/local-libraries/movies": jsonReply(200, { id: "movies", removed: true, needs_setup: false }),
+  });
+  api.setSourcePollMs(5);
+  remote.elementById("setup-sheet").showModal();
+  t.after(() => api.resetSourceForms());
+  await api.loadSource("libraries");
+  const card = () => byClass(sections.libraries, "source-card")[0];
+
+  byAction(card(), "toggle").dispatch("click");
+  await settle();
+  assert.deepEqual(calls.find((c) => c.method === "PATCH").body, { enabled: false });
+  assert.equal(byAction(card(), "toggle").getAttribute("aria-checked"), "false");
+  byAction(card(), "toggle").dispatch("click");
+  await settle();
+  assert.deepEqual(calls.filter((c) => c.method === "PATCH").at(-1).body, { enabled: true });
+
+  byAction(card(), "rescan").dispatch("click");
+  await settle();
+  assert.equal(visibleFeedback(card())[0].text.startsWith("Rescanning…"), true);
+  assert.equal(byAction(card(), "rescan").disabled, true);
+  // The brain finishes; the poller picks up the new count and says so in place.
+  scanState = "idle";
+  counts = { indexed_files: 1210, matched_files: 1190, missing_files: 0 };
+  await sleep(40);
+  await settle();
+  assert.deepEqual(visibleFeedback(card())[0], { state: "ok", text: "Scan finished 1,210 files · 1,190 matched" });
+
+  byAction(card(), "remove").dispatch("click");
+  const bar = byClass(card(), "confirm-bar")[0];
+  assert.match(textOf(bar), /Remove Movies\? Files stay on the drive\. Watch history is kept\./);
+  assert.equal(calls.some((c) => c.method === "DELETE"), false, "Remove alone never deletes");
+  byAction(card(), "confirm-remove").dispatch("click");
+  await settle();
+  assert.equal(calls.filter((c) => c.method === "DELETE").length, 1);
+});
+
+test("a brain without a velvet.toml shows folders read-only with the host command", async () => {
+  const { api, sections } = sourcesRemote({
+    "GET /api/v1/setup/local-libraries": jsonReply(200, { libraries: [LIB_ONLINE], config_writable: false, os: "linux" }),
+  });
+  await api.loadSource("libraries");
+  const view = api.sourcesView().libraries;
+  assert.equal(view.dom.add.card.hidden, true);
+  assert.equal(view.dom.notice.hidden, false);
+  assert.match(textOf(view.dom.notice), /velvet-brain library add <path>/);
+  const card = byClass(sections.libraries, "source-card")[0];
+  assert.equal(byAction(card, "toggle").disabled, true);
+  assert.equal(byAction(card, "remove"), undefined);
+});
+
+test("setup-token gating: locked without a token, hidden on older brains, and the token travels only in its header", async () => {
+  const locked = sourcesRemote({
+    "GET /api/v1/setup/local-libraries": jsonReply(401, { code: "SETUP_TOKEN_REQUIRED", error: "setup token required" }),
+    "GET /api/v1/setup/plugins": jsonReply(401, { code: "SETUP_TOKEN_REQUIRED", error: "setup token required" }),
+  });
+  await locked.api.loadSourceSections();
+  const libView = locked.api.sourcesView().libraries;
+  assert.equal(locked.sections.libraries.hidden, false);
+  assert.equal(libView.dom.locked.hidden, false);
+  assert.match(textOf(libView.dom.locked), /Local folders need a setup token/);
+  assert.equal(libView.dom.add.card.hidden, true);
+  // Adapters answered a bare 404: an older brain, so the section stays out of the way.
+  assert.equal(locked.sections.servers.hidden, true);
+  assert.equal(locked.api.isSourceRouteMissing({ status: 404, code: null }), true);
+  assert.equal(locked.api.isSourceRouteMissing({ status: 404, code: "LIBRARY_NOT_FOUND" }), false);
+
+  const unlocked = sourcesRemote({
+    "GET /api/v1/setup/local-libraries": jsonReply(200, { libraries: [LIB_ONLINE], config_writable: true, os: "macos" }),
+    "GET /api/v1/setup/adapters": jsonReply(200, { max_adapters: 8, adapters: [] }),
+    "GET /api/v1/setup/plugins": jsonReply(200, { max_plugins: 32, plugins: [] }),
+  }, { token: SETUP_TOKEN });
+  await unlocked.api.loadSourceSections();
+  for (const call of unlocked.calls) assert.equal(call.headers["X-Velvet-Setup-Token"], SETUP_TOKEN);
+  for (const section of Object.values(unlocked.sections)) {
+    assert.equal(section.hidden, false);
+    assert.equal(domStrings(section).includes(SETUP_TOKEN), false);
+  }
+});
+
+const PLUGIN_TMDB = { id: "tmdb", filename: "tmdb.component.wasm", name: "TMDb", version: "2.1.0", abi: "velvet:plugin@2.0.0", roles: ["catalog", "metadata"], allowed_hosts: ["api.themoviedb.org"], bundled: true, state: "loaded" };
+const PLUGIN_OPEN = { id: "opensubs", filename: "opensubs.component.wasm", name: "OpenSubtitles", version: "0.4.2", abi: "velvet:plugin@2.0.0", roles: ["subtitles"], allowed_hosts: ["api.opensubtitles.com", "dl.opensubtitles.org"], bundled: false, state: "loaded" };
+const DIGEST = "ABCDEF0123456789abcdef0123456789ABCDEF0123456789abcdef0123456789";
+
+test("Plugins: built-in core stays read-only, third-party cards disclose hosts and interface, and remove needs confirming", async () => {
+  const { api, calls, sections } = sourcesRemote({
+    "GET /api/v1/setup/plugins": jsonReply(200, { max_plugins: 32, plugins: [PLUGIN_TMDB, PLUGIN_OPEN, { id: "broken", filename: "broken.component.wasm", roles: [], allowed_hosts: [], bundled: false, state: "unloaded" }] }),
+    "DELETE /api/v1/setup/plugins/opensubs": jsonReply(200, { id: "opensubs", filename: "opensubs.component.wasm", removed: true, reloaded: true }),
+  });
+  await api.loadSource("plugins");
+  const view = api.sourcesView().plugins;
+  const cards = byClass(sections.plugins, "source-card");
+  assert.deepEqual(cards.map((c) => c.dataset.id), ["opensubs", "broken"], "only third-party plugins get removable cards");
+  assert.match(textOf(view.dom.notice), /Built-in plugins TMDb/);
+  assert.match(textOf(view.dom.notice), /can’t be removed here/);
+  assert.equal(byAction(view.dom.notice, "remove"), undefined);
+
+  const [open, broken] = cards;
+  assert.equal(byClass(open, "status-pill").length, 0);
+  assert.match(textOf(open), /Subtitles/);
+  assert.match(textOf(open), /opensubs · v0\.4\.2/);
+  const facts = byClass(open, "source-fact-value").map((n) => n.textContent);
+  assert.deepEqual(facts, ["api.opensubtitles.com  ·  dl.opensubtitles.org", "velvet:plugin@2.0.0", "opensubs.component.wasm"]);
+  assert.equal(byClass(broken, "status-pill")[0].textContent, "Not loaded");
+  assert.match(textOf(broken), /No network access/);
+
+  byAction(open, "remove").dispatch("click");
+  assert.equal(calls.some((c) => c.method === "DELETE"), false);
+  byAction(open, "confirm-remove").dispatch("click");
+  await settle();
+  assert.equal(calls.filter((c) => c.method === "DELETE")[0].url, "/api/v1/setup/plugins/opensubs");
+});
+
+test("plugin install checks the SHA-256 and link before any request, and says exactly how the download was verified", async () => {
+  let installReply = jsonReply(422, { code: "CHECKSUM_MISMATCH", error: "SHA-256 mismatch: checksum verification failed", hint: "Verify the expected SHA-256 digest and re-download from a trusted publisher." });
+  const { api, calls, sections } = sourcesRemote({
+    "GET /api/v1/setup/plugins": () => jsonReply(200, { max_plugins: 32, plugins: installReply.ok ? [PLUGIN_TMDB, PLUGIN_OPEN] : [PLUGIN_TMDB] }),
+    "POST /api/v1/setup/plugins/install": () => installReply,
+  });
+  await api.loadSource("plugins");
+  const add = api.sourcesView().plugins.dom.add;
+  add.addBtn.dispatch("click");
+  const submit = async () => { add.form.dispatch("submit", { preventDefault() {} }); await settle(); };
+  const posts = () => calls.filter((c) => c.method === "POST");
+
+  add.url.value = "https://example.com/opensubs.component.wasm";
+  add.sha.value = "not-a-digest";
+  await submit();
+  assert.equal(posts().length, 0);
+  assert.equal(add.sha.getAttribute("aria-invalid"), "true");
+  assert.match(visibleFeedback(add.feedback)[0].text, /64 characters/);
+
+  add.sha.value = "";
+  add.url.value = "http://example.com/opensubs.component.wasm";
+  await submit();
+  assert.match(visibleFeedback(add.feedback)[0].text, /must use https/);
+  add.url.value = "https://example.com/opensubs.component.wasm?token=1";
+  await submit();
+  assert.match(visibleFeedback(add.feedback)[0].text, /need the SHA-256/);
+  add.url.value = "https://example.com/readme.txt";
+  await submit();
+  assert.match(visibleFeedback(add.feedback)[0].text, /\.component\.wasm/);
+  assert.equal(posts().length, 0, "none of those reached the brain");
+
+  add.url.value = "https://example.com/opensubs.component.wasm?token=1";
+  add.sha.value = `sha256:${DIGEST}`;
+  await submit();
+  assert.deepEqual(posts()[0].body, { url: "https://example.com/opensubs.component.wasm?token=1", sha256: DIGEST.toLowerCase() });
+  assert.equal(add.sha.getAttribute("aria-invalid"), "true");
+  const mismatch = visibleFeedback(add.feedback)[0];
+  assert.equal(mismatch.state, "error");
+  assert.match(mismatch.text, /SHA-256 mismatch.*trusted publisher/);
+  assert.equal(add.form.hidden, false, "a failed install keeps the form so the viewer can fix the digest");
+
+  installReply = jsonReply(200, { installed: [PLUGIN_OPEN], filenames: ["opensubs.component.wasm"], sha256: DIGEST.toLowerCase(), verification: "explicit_sha256", source_origin: "https://example.com", reloaded: true });
+  await submit();
+  assert.equal(add.form.hidden, true);
+  assert.equal(add.url.value, "");
+  const card = byClass(sections.plugins, "source-card")[0];
+  assert.deepEqual(visibleFeedback(card)[0], { state: "ok", text: "OpenSubtitles installed Matched the SHA-256 you entered · abcdef01…23456789" });
+
+  assert.equal(api.pluginVerificationLine({ verification: "sha256sums_sibling" }), "Matched the publisher’s SHA256SUMS.txt");
+  assert.equal(api.normalizeSha256(" "), "");
+  assert.equal(api.normalizeSha256("abc"), null);
+  assert.equal(api.pluginUrlProblem("https://user:pw@example.com/a.zip", true), "Remove the username or password from the link.");
+  assert.equal(api.pluginUrlProblem("https://example.com:8443/a.tgz", true), "Plugin downloads must use the standard https port.");
+  assert.equal(api.pluginUrlProblem("https://example.com/pack.tar.gz", false), null);
+});
+
+const SERVER_JELLY = { id: "den-jellyfin", kind: "jellyfin", name: "Den", origin: "https://jf.example.com", private_network: false, from_env: false, managed_on_host: false, enabled: true, sync_watch_state: false, import_watch_state: false, signed_in: true, timeout_ms: 8000, status: "ok", item_count: 2310, matched_count: 2201, server_version: "10.9.11", libraries: ["Movies", "Shows"] };
+const PLEX_TOKEN = "plex-token-SECRET-xyz";
+
+test("Media Servers: Plex test, save, auto-sync and remove never echo the token back", async () => {
+  const plexInfo = { ...SERVER_JELLY, id: "attic", kind: "plex", name: "Attic", origin: "https://plex.example.com", item_count: undefined, matched_count: undefined, libraries: [] };
+  let servers = [SERVER_JELLY];
+  const { api, calls, sections } = sourcesRemote({
+    "GET /api/v1/setup/adapters": () => jsonReply(200, { max_adapters: 8, adapters: servers }),
+    "POST /api/v1/setup/adapters/validate": (body) => jsonReply(200, body.id
+      ? { id: body.id, valid: false, status: "unreachable", problem: "server did not respond", lan: false }
+      : { valid: true, status: "ok", server_name: "Attic", server_version: "1.41", libraries: ["Films"], lan: false }),
+    "POST /api/v1/setup/adapters": (body) => {
+      if (body.clear) {
+        servers = servers.filter((s) => s.id !== body.id);
+        return jsonReply(200, { id: body.id, adapter: null, removed: true, persisted: true });
+      }
+      servers = [...servers, plexInfo];
+      return jsonReply(200, { id: "attic", adapter: plexInfo, removed: false, persisted: true, validated: true });
+    },
+    "POST /api/v1/setup/adapters/attic/sync": jsonReply(200, { id: "attic", state: "ok", scanned: 512, matched: 498, unmatched: 14, started_at: "2026-12-04T10:00:00Z" }),
+  });
+  await api.loadSource("servers");
+  const jelly = byClass(sections.servers, "source-card")[0];
+  assert.equal(byClass(jelly, "status-pill").length, 0, "a healthy server shows counts, not a badge");
+  assert.match(byClass(jelly, "source-stat")[0].textContent, /^2,310 items · 2,201 matched$/);
+  assert.match(textOf(jelly), /Jellyfin · Emby/);
+  assert.match(textOf(jelly), /Version 10\.9\.11 · Libraries: Movies, Shows/);
+
+  // Check on a configured server reports the brain's verdict in place.
+  byAction(jelly, "check").dispatch("click");
+  await settle();
+  const checked = byClass(sections.servers, "source-card")[0];
+  assert.deepEqual(calls.find((c) => c.url.endsWith("/validate")).body, { id: "den-jellyfin" });
+  assert.equal(byClass(checked, "status-pill")[0].textContent, "Unreachable");
+  assert.match(visibleFeedback(checked)[0].text, /server did not respond/);
+
+  const add = api.sourcesView().servers.dom.add;
+  add.addBtn.dispatch("click");
+  add.kind.buttons.find((b) => b.dataset.value === "plex").dispatch("click");
+  assert.equal(add.tokenGroup.hidden, false);
+  assert.equal(add.usernameGroup.hidden, true);
+  assert.equal(add.check.hidden, false);
+  assert.equal(add.token.type, "password");
+
+  // http:// is refused on the phone with the honest host route, before any request.
+  add.url.value = "http://192.168.1.20:32400";
+  add.token.value = PLEX_TOKEN;
+  add.check.dispatch("click");
+  await settle();
+  assert.equal(calls.filter((c) => c.body?.kind).length, 0);
+  assert.match(visibleFeedback(add.feedback)[0].text, /https:\/\/ servers only.*brain host/);
+  assert.match(textOf(add.card), /--allow-private-network/);
+
+  add.url.value = "https://plex.example.com";
+  add.check.dispatch("click");
+  await settle();
+  assert.deepEqual(calls.filter((c) => c.url.endsWith("/validate")).at(-1).body, { kind: "plex", url: "https://plex.example.com", token: PLEX_TOKEN });
+  assert.match(textOf(add.testSlot), /Found “Attic” Version 1\.41 · Libraries: Films/);
+  assert.equal(add.name.value, "Attic");
+
+  add.form.dispatch("submit", { preventDefault() {} });
+  await settle();
+  const save = calls.find((c) => c.method === "POST" && c.url === "/api/v1/setup/adapters" && !c.body.clear);
+  assert.deepEqual(save.body, { kind: "plex", url: "https://plex.example.com", validate: true, token: PLEX_TOKEN, name: "Attic" });
+  assert.equal(add.token.value, "", "the token leaves the page as soon as the brain has it");
+  assert.equal(add.form.hidden, true);
+  assert.ok(calls.some((c) => c.url === "/api/v1/setup/adapters/attic/sync"), "a new server imports its titles straight away");
+  await settle();
+  const attic = byClass(sections.servers, "source-card").find((c) => c.dataset.id === "attic");
+  assert.deepEqual(visibleFeedback(attic)[0], { state: "ok", text: "Attic synced 512 scanned · 498 matched · 14 unmatched" });
+  for (const section of Object.values(sections)) assert.equal(domStrings(section).includes(PLEX_TOKEN), false);
+
+  byAction(attic, "remove").dispatch("click");
+  assert.match(textOf(attic), /Nothing changes on the server/);
+  byAction(attic, "confirm-remove").dispatch("click");
+  await settle();
+  assert.deepEqual(calls.find((c) => c.body?.clear).body, { id: "attic", clear: true });
+  assert.deepEqual(byClass(sections.servers, "source-card").map((c) => c.dataset.id), ["den-jellyfin"]);
+});
+
+test("Emby signs in through the Jellyfin protocol on save, and a failed sign-in clears the password", async () => {
+  const { api, calls } = sourcesRemote({
+    "GET /api/v1/setup/adapters": jsonReply(200, { max_adapters: 8, adapters: [] }),
+    "POST /api/v1/setup/adapters": jsonReply(422, { code: "VALIDATION_FAILED", error: "adapter check failed: sign-in rejected", hint: "Check the server URL and credentials." }),
+  });
+  await api.loadSource("servers");
+  const add = api.sourcesView().servers.dom.add;
+  add.addBtn.dispatch("click");
+  add.kind.buttons.find((b) => b.dataset.value === "emby").dispatch("click");
+  assert.equal(add.check.hidden, true, "a password can only be checked by signing in, which Save does");
+  assert.equal(add.usernameGroup.hidden, false);
+  assert.match(add.credHelp.textContent, /never stored\. Emby checks it when you save/);
+
+  add.url.value = "https://emby.example.com";
+  add.username.value = "bread";
+  add.form.dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.equal(calls.filter((c) => c.method === "POST").length, 0);
+  assert.equal(add.password.getAttribute("aria-invalid"), "true");
+
+  add.password.value = "hunter2";
+  add.form.dispatch("submit", { preventDefault() {} });
+  await settle();
+  assert.deepEqual(calls.find((c) => c.method === "POST").body, { kind: "jellyfin", url: "https://emby.example.com", validate: true, username: "bread", password: "hunter2" });
+  assert.equal(add.password.value, "");
+  assert.equal(add.form.hidden, false);
+  assert.match(visibleFeedback(add.feedback)[0].text, /sign-in rejected Check the server URL and credentials\./);
+
+  // The API-key route swaps fields and re-enables Test connection.
+  add.tokenToggle.dispatch("click");
+  assert.equal(add.tokenGroup.hidden, false);
+  assert.equal(add.usernameGroup.hidden, true);
+  assert.equal(add.check.hidden, false);
+});
+
+test("sync receipts and server pills read plainly", () => {
+  const { api } = loadRemoteHelpers();
+  assert.deepEqual(plain(api.syncReceiptFeedback({ state: "error", error: "server returned HTTP 500" }, "Den")), { state: "error", message: "server returned HTTP 500", hint: "Check the server, then try Sync now again." });
+  const s = (over) => api.readServersResponse({ adapters: [{ ...SERVER_JELLY, ...over }] }).servers[0];
+  assert.equal(api.serverPill(s({})), null);
+  assert.equal(api.serverPill(s({ enabled: false })).label, "Off");
+  assert.equal(api.serverPill(s({ status: "missing" })).label, "Not signed in");
+  assert.equal(api.serverPill(s({ status: "invalid" })).tone, "error");
+  assert.equal(api.serverCountsLine(s({ item_count: undefined, matched_count: undefined })), null);
+});
+
+test("names and paths from the brain render as text, never markup, and the setup sources code never parses HTML", async () => {
+  const evil = "<img src=x onerror=alert(1)>";
+  const { api, sections } = sourcesRemote({
+    "GET /api/v1/setup/local-libraries": jsonReply(200, { libraries: [{ ...LIB_ONLINE, name: evil, path: `/srv/${evil}` }], config_writable: true, os: "linux" }),
+    "GET /api/v1/setup/adapters": jsonReply(200, { max_adapters: 8, adapters: [{ ...SERVER_JELLY, name: evil, problem: evil }] }),
+    "GET /api/v1/setup/plugins": jsonReply(200, { max_plugins: 32, plugins: [{ ...PLUGIN_OPEN, name: evil, allowed_hosts: [evil] }] }),
+  });
+  await api.loadSourceSections();
+  for (const section of Object.values(sections)) {
+    const name = byClass(section, "source-name")[0];
+    assert.equal(name.textContent, evil);
+    assert.equal(name.children.length, 0);
+  }
+  const source = fs.readFileSync(path.join(HERE, "app.js"), "utf8");
+  const start = source.indexOf("/* ---------- Media sources: local libraries");
+  const end = source.indexOf("/* ---------- Live Diagnostics & TV Audio Tuning");
+  assert.ok(start > 0 && end > start);
+  const block = source.slice(start, end);
+  assert.doesNotMatch(block, /innerHTML|outerHTML|insertAdjacentHTML|document\.write|console\.(log|info|debug|warn|error)/);
+});
+
+test("setup sources styles stay on Nap × Oxblood tokens with 44px targets and no retired colors", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  const start = css.indexOf("/* Media sources: local libraries");
+  const end = css.indexOf("/* ---------- Diagnostics tab");
+  const block = css.slice(start, end).replace(/\/\*[\s\S]*?\*\//g, "");
+  assert.ok(start > 0 && end > start);
+  assert.doesNotMatch(block.toLowerCase(), /#e9dabb|#8b7cff|#06050c/);
+  assert.doesNotMatch(block, /#[0-9a-f]{3,8}\b/i, "colors come from tokens, not raw hexes");
+  assert.match(block, /\.source-seg-btn \{[^}]*min-height: 44px/);
+  assert.match(block, /\.source-mono \{[^}]*var\(--font-mono\)/);
+  assert.match(block, /\.source-seg-btn:focus-visible \{ outline: 2px solid var\(--focus-ring\)/);
 });

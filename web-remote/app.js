@@ -7356,14 +7356,9 @@
     // Stream sources keep one persistent node so a half-typed addon link survives re-renders.
     fragments.push(ensureAddonSection());
     populateAddonSection();
-
-    // Brain parity sections: Local Libraries, Media Servers (Jellyfin/Plex/WebDAV), Plugins.
-    fragments.push(ensureLocalLibrariesSection());
-    populateLocalLibrariesSection();
-    fragments.push(ensureAdaptersSection());
-    populateAdaptersSection();
-    fragments.push(ensurePluginsSection());
-    populatePluginsSection();
+    // Local libraries, media servers and plugins also keep persistent nodes (#106, #102).
+    fragments.push(...ensureSourceSections());
+    populateSourceSections();
 
     if (extraSlots.length > 0) {
       const section = element("section", "setup-section");
@@ -7386,9 +7381,7 @@
     // Viewer-initiated loads (open, tab switch, unlock) refresh stream sources & Brain sections alongside.
     if (!silent && setupSheet.open) {
       loadAddons();
-      loadSetupLocalLibraries();
-      loadSetupAdapters();
-      loadSetupPlugins();
+      loadSourceSections();
     }
 
     try {
@@ -8281,6 +8274,2030 @@
     if (addonDom?.section.isConnected) populateAddonSection();
   }
 
+  /* ---------- Media sources: local libraries, media servers & plugins (#106, #102) ---------- */
+  //
+  // Three setup sections that follow the Stream Sources pattern: one persistent node per
+  // section (so half-typed forms and focus survive refreshes), keyed cards that rebuild only
+  // when their data changes, test-before-save forms, and an inline confirm before anything is
+  // removed. Every route here needs the setup token (never first-run LAN). Credentials typed
+  // into these forms are sent once, cleared right after, and never rendered back.
+
+  const SOURCE_KEYS = ["libraries", "servers", "plugins"];
+  const SOURCE_PATHS = {
+    libraries: "/api/v1/setup/local-libraries",
+    servers: "/api/v1/setup/adapters",
+    plugins: "/api/v1/setup/plugins",
+  };
+  const SOURCE_NAME_MAX = 64;
+  const LIBRARY_KINDS = [
+    { value: "movies", label: "Movies" },
+    { value: "series", label: "Series" },
+    { value: "anime", label: "Anime" },
+    { value: "mixed", label: "Mixed" },
+  ];
+  // Emby speaks the Jellyfin protocol; the brain stores both as `jellyfin`.
+  const SERVER_KINDS = [
+    { value: "jellyfin", label: "Jellyfin", wire: "jellyfin" },
+    { value: "emby", label: "Emby", wire: "jellyfin" },
+    { value: "plex", label: "Plex", wire: "plex" },
+    { value: "webdav", label: "WebDAV", wire: "webdav" },
+  ];
+  const PLUGIN_ROLE_LABELS = {
+    catalog: "Catalog",
+    metadata: "Metadata",
+    scraper: "Scraper",
+    stream: "Streams",
+    debrid: "Debrid",
+    subtitles: "Subtitles",
+    subtitle: "Subtitles",
+  };
+  const CHECK_LABELS = {
+    path_policy: "Allowed location",
+    safe_open: "Opens safely",
+    mount: "Drive & mount",
+    enumeration: "Can list files",
+    sentinel: "Marker file",
+  };
+  const CHECK_STATUS_LABELS = { passed: "Passed", warning: "Warning", failed: "Failed", skipped: "Skipped" };
+  let sourcePollMs = 2000;
+  const SOURCE_POLL_LIMIT_MS = 3 * 60 * 1000;
+
+  function newSourceState() {
+    return {
+      data: null,
+      unsupported: false,
+      locked: null,
+      error: null,
+      reqId: 0,
+      ui: new Map(),
+      cards: new Map(),
+      signatures: new WeakMap(),
+      order: "",
+      dom: null,
+      form: { open: false, busy: null, feedback: null, gen: 0, kind: null, test: null, testKey: null, useToken: false },
+    };
+  }
+
+  const sources = {
+    libraries: newSourceState(),
+    servers: newSourceState(),
+    plugins: newSourceState(),
+  };
+  sources.libraries.form.kind = "movies";
+  sources.servers.form.kind = "jellyfin";
+  let libraryPoll = { timer: 0, until: 0 };
+  let diagSeq = 0;
+
+  /* --- Pure view helpers (exported for tests) --- */
+
+  function cleanList(value, max = 64) {
+    return (Array.isArray(value) ? value : []).map(cleanText).filter(Boolean).slice(0, max);
+  }
+
+  function countOf(value) {
+    return Number.isFinite(value) && value >= 0 ? Math.floor(value) : null;
+  }
+
+  function formatCount(value) {
+    const n = countOf(value) ?? 0;
+    return n.toLocaleString("en-US");
+  }
+
+  function toLibraryInfo(raw) {
+    const id = cleanText(raw?.id);
+    if (!id) return null;
+    const diag = raw.diagnostic && typeof raw.diagnostic === "object" ? raw.diagnostic : null;
+    const scan = raw.scan && typeof raw.scan === "object" ? raw.scan : {};
+    return {
+      id,
+      name: cleanText(raw.name) || id,
+      path: cleanText(raw.path) || "",
+      kind: cleanText(raw.kind) || "mixed",
+      enabled: raw.enabled !== false,
+      removable: raw.removable === true,
+      sentinel: cleanText(raw.sentinel),
+      status: (cleanText(raw.status) || "pending").toLowerCase(),
+      diagnostic: diag ? toDiagnostic(diag) : null,
+      counts: {
+        indexed: countOf(raw.counts?.indexed_files) ?? 0,
+        matched: countOf(raw.counts?.matched_files) ?? 0,
+        missing: countOf(raw.counts?.missing_files) ?? 0,
+      },
+      scan: {
+        state: (cleanText(scan.state) || "idle").toLowerCase(),
+        lastResult: cleanText(scan.last_result),
+        lastScanAt: cleanText(scan.last_scan_at),
+        scanMs: countOf(scan.scan_ms),
+      },
+    };
+  }
+
+  function toIssue(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    const code = cleanText(raw.code);
+    const message = cleanText(raw.message);
+    if (!code && !message) return null;
+    return { code: code || "unknown", message: message || "", remediation: cleanText(raw.remediation) };
+  }
+
+  function toDiagnostic(raw) {
+    return {
+      ok: raw?.ok === true,
+      status: (cleanText(raw?.status) || "unchecked").toLowerCase(),
+      os: cleanText(raw?.os) || "other",
+      checks: (Array.isArray(raw?.checks) ? raw.checks : [])
+        .map((c) => ({ id: cleanText(c?.id) || "check", status: (cleanText(c?.status) || "skipped").toLowerCase(), issue: toIssue(c?.issue) })),
+      issue: toIssue(raw?.issue),
+      fsInfo: raw?.fs_info && typeof raw.fs_info === "object"
+        ? { networkFs: raw.fs_info.network_fs === true, stableInodes: raw.fs_info.stable_inodes }
+        : null,
+      sentinel: {
+        name: cleanText(raw?.sentinel?.name),
+        status: (cleanText(raw?.sentinel?.status) || "not_configured").toLowerCase(),
+      },
+    };
+  }
+
+  function readLibrariesResponse(data) {
+    return {
+      libraries: (Array.isArray(data?.libraries) ? data.libraries : []).map(toLibraryInfo).filter(Boolean),
+      configWritable: data?.config_writable !== false,
+      os: cleanText(data?.os) || "other",
+    };
+  }
+
+  function toServerInfo(raw) {
+    const id = cleanText(raw?.id);
+    if (!id) return null;
+    return {
+      id,
+      kind: (cleanText(raw.kind) || "jellyfin").toLowerCase(),
+      name: cleanText(raw.name) || id,
+      origin: cleanText(raw.origin),
+      privateNetwork: raw.private_network === true,
+      fromEnv: raw.from_env === true,
+      managed: raw.managed_on_host === true,
+      enabled: raw.enabled !== false,
+      signedIn: raw.signed_in === true,
+      status: (cleanText(raw.status) || "unchecked").toLowerCase(),
+      problem: cleanText(raw.problem),
+      items: countOf(raw.item_count),
+      matched: countOf(raw.matched_count),
+      lastSyncAt: cleanText(raw.last_sync_at),
+      version: cleanText(raw.server_version),
+      libraries: cleanList(raw.libraries),
+    };
+  }
+
+  function readServersResponse(data) {
+    const max = Number.isInteger(data?.max_adapters) && data.max_adapters > 0 ? data.max_adapters : 8;
+    return {
+      max,
+      servers: (Array.isArray(data?.adapters) ? data.adapters : []).map(toServerInfo).filter(Boolean),
+    };
+  }
+
+  function toPluginInfo(raw) {
+    const id = cleanText(raw?.id);
+    if (!id) return null;
+    return {
+      id,
+      filename: cleanText(raw.filename) || `${id}.component.wasm`,
+      name: cleanText(raw.name) || id,
+      version: cleanText(raw.version),
+      abi: cleanText(raw.abi),
+      roles: cleanList(raw.roles, 8).map((r) => r.toLowerCase()),
+      hosts: cleanList(raw.allowed_hosts),
+      bundled: raw.bundled === true,
+      loaded: (cleanText(raw.state) || "loaded").toLowerCase() === "loaded",
+    };
+  }
+
+  function readPluginsResponse(data) {
+    const max = Number.isInteger(data?.max_plugins) && data.max_plugins > 0 ? data.max_plugins : 32;
+    const plugins = (Array.isArray(data?.plugins) ? data.plugins : []).map(toPluginInfo).filter(Boolean);
+    return { max, builtin: plugins.filter((p) => p.bundled), installed: plugins.filter((p) => !p.bundled) };
+  }
+
+  function libraryKindLabel(kind) {
+    return LIBRARY_KINDS.find((k) => k.value === kind)?.label || "Mixed";
+  }
+
+  function serverKindLabel(kind) {
+    if (kind === "jellyfin") return "Jellyfin · Emby";
+    return SERVER_KINDS.find((k) => k.value === kind)?.label || "Media server";
+  }
+
+  function pluginRoleLabel(role) {
+    return PLUGIN_ROLE_LABELS[role] || (role ? role.charAt(0).toUpperCase() + role.slice(1) : "Plugin");
+  }
+
+  /** One pill only when it tells the viewer something; a healthy library shows its counts instead. */
+  function libraryPill(lib) {
+    if (!lib.enabled) return { label: "Off", tone: "muted" };
+    if (lib.scan.state === "running") return { label: "Scanning…", tone: "accent" };
+    if (lib.scan.state === "queued") return { label: "Queued", tone: "accent" };
+    const diag = lib.diagnostic?.status;
+    if (diag === "blocked") return { label: "Needs attention", tone: "error" };
+    if (diag === "warning") return { label: "Check folder", tone: "warn" };
+    if (lib.status === "online") return null;
+    if (lib.status === "pending") return { label: "Not scanned yet", tone: "muted" };
+    return { label: "Offline", tone: "warn" };
+  }
+
+  function libraryCountsLine(lib) {
+    const { indexed, matched, missing } = lib.counts;
+    if (indexed === 0 && missing === 0) return lib.status === "online" ? "No video files found yet" : null;
+    const parts = [`${formatCount(indexed)} ${indexed === 1 ? "file" : "files"}`, `${formatCount(matched)} matched`];
+    if (missing > 0) parts.push(`${formatCount(missing)} missing`);
+    return parts.join(" · ");
+  }
+
+  function libraryScanLine(lib) {
+    if (lib.scan.state === "running") return "Scanning now…";
+    if (lib.scan.state === "queued") return "Waiting for the current scan to finish…";
+    if (!lib.scan.lastScanAt) return null;
+    const when = formatTimestamp(lib.scan.lastScanAt);
+    const secs = lib.scan.scanMs !== null ? Math.max(1, Math.round(lib.scan.scanMs / 1000)) : null;
+    return secs !== null ? `Last scan ${when} · took ${secs}s` : `Last scan ${when}`;
+  }
+
+  /** A short title for the brain's remediation, written for the OS the brain runs on. */
+  function remediationTitle(os, code) {
+    switch (code) {
+      case "permission_denied":
+        if (os === "macos") return "Allow access in macOS Privacy & Security";
+        if (os === "windows") return "Give the brain access to this folder in Windows";
+        return "Fix folder permissions";
+      case "protected_root":
+        if (os === "windows") return "Windows protects this folder";
+        if (os === "macos") return "macOS protects this folder";
+        return "This folder is protected";
+      case "removable_not_mounted": return "Plug in the drive";
+      case "mount_conflict": return "The drive isn’t mounted where expected";
+      case "sentinel_missing":
+      case "sentinel_invalid":
+      case "sentinel_empty":
+      case "invalid_sentinel": return "Check the marker file";
+      case "not_found": return "Folder not found";
+      case "not_a_directory": return "That path is a file, not a folder";
+      case "symlink_refused": return "Symlinks and shortcuts aren’t followed";
+      case "network_fs": return "This folder is on a network drive";
+      case "overlapping_root": return "Overlaps another library";
+      case "duplicate_id": return "A library with this name already exists";
+      case "unsupported_path":
+      case "invalid_path": return "Velvet can’t use this path";
+      case "unreadable": return "Couldn’t read this folder";
+      default: return "Needs attention";
+    }
+  }
+
+  function diagnosticSummary(diag) {
+    switch (diag?.status) {
+      case "ready": return { state: "ok", message: "This folder is ready." };
+      case "warning": return { state: "warn", message: "This folder works, with one caveat." };
+      case "blocked": return { state: "error", message: "Velvet can’t use this folder yet." };
+      default: return { state: "info", message: "This folder hasn’t been checked yet." };
+    }
+  }
+
+  function sentinelLine(sentinel) {
+    if (!sentinel?.name) return null;
+    const lines = {
+      present: "Marker file found",
+      empty: "Marker file is empty",
+      missing: "Marker file is missing",
+      mismatch: "Marker file belongs to a different drive",
+      unreadable: "Marker file can’t be read",
+      unchecked: "Marker file not checked yet",
+    };
+    return lines[sentinel.status] ? `${lines[sentinel.status]}: ${sentinel.name}` : null;
+  }
+
+  function serverPill(server) {
+    if (!server.enabled) return { label: "Off", tone: "muted" };
+    switch (server.status) {
+      case "ok": return null;
+      case "missing": return { label: "Not signed in", tone: "warn" };
+      case "invalid": return { label: "Needs attention", tone: "error" };
+      case "unreachable": return { label: "Unreachable", tone: "warn" };
+      default: return null;
+    }
+  }
+
+  function serverCountsLine(server) {
+    const parts = [];
+    if (server.items !== null) parts.push(`${formatCount(server.items)} ${server.items === 1 ? "item" : "items"}`);
+    if (server.matched !== null) parts.push(`${formatCount(server.matched)} matched`);
+    if (server.lastSyncAt) parts.push(`synced ${formatTimestamp(server.lastSyncAt)}`);
+    return parts.length ? parts.join(" · ") : null;
+  }
+
+  function syncReceiptFeedback(receipt, name) {
+    const state = cleanText(receipt?.state);
+    const error = cleanText(receipt?.error);
+    if (state === "error" || error) {
+      return { state: "error", message: error || `${name} didn’t finish syncing.`, hint: "Check the server, then try Sync now again." };
+    }
+    const scanned = countOf(receipt?.scanned) ?? 0;
+    const matched = countOf(receipt?.matched) ?? 0;
+    const unmatched = countOf(receipt?.unmatched) ?? 0;
+    if (state === "syncing") return { state: "info", message: `${name} is syncing…` };
+    return {
+      state: "ok",
+      message: `${name} synced`,
+      hint: `${formatCount(scanned)} scanned · ${formatCount(matched)} matched · ${formatCount(unmatched)} unmatched`,
+    };
+  }
+
+  /** Accepts `sha256:…`, spaces and either case; returns the 64-char lowercase digest, "" when blank, or null. */
+  function normalizeSha256(raw) {
+    const compact = String(raw ?? "").replace(/\s+/g, "").replace(/^sha256[:=]/i, "");
+    if (!compact) return "";
+    return /^[0-9a-f]{64}$/i.test(compact) ? compact.toLowerCase() : null;
+  }
+
+  /** Mirrors the brain's own URL policy so the obvious mistakes are caught before a round trip. */
+  function pluginUrlProblem(raw, hasSha) {
+    const value = String(raw ?? "").trim();
+    if (!value) return "Paste the plugin’s download link first.";
+    let url;
+    try { url = new URL(value); } catch { return "That isn’t a valid link."; }
+    if (url.protocol !== "https:") return "Plugin downloads must use https://.";
+    if (url.username || url.password) return "Remove the username or password from the link.";
+    if (url.port && url.port !== "443") return "Plugin downloads must use the standard https port.";
+    if (url.hash) return "Remove the # part from the link.";
+    if (url.pathname.includes("%")) return "The file name can’t contain percent-encoded characters.";
+    const file = url.pathname.split("/").pop() || "";
+    if (!/\.(component\.wasm|tar\.gz|tgz|zip)$/i.test(file)) {
+      return "Link to a .component.wasm file or a .tar.gz, .tgz or .zip pack.";
+    }
+    if (url.search && !hasSha) return "Links with a ? need the SHA-256 digest too.";
+    return null;
+  }
+
+  function shortDigest(digest) {
+    const d = cleanText(digest);
+    return d && d.length > 16 ? `${d.slice(0, 8)}…${d.slice(-8)}` : d;
+  }
+
+  function pluginVerificationLine(outcome) {
+    const digest = shortDigest(outcome?.sha256);
+    const mode = cleanText(outcome?.verification);
+    const how = mode === "explicit_sha256"
+      ? "Matched the SHA-256 you entered"
+      : mode === "sha256sums_sibling"
+        ? "Matched the publisher’s SHA256SUMS.txt"
+        : "Verified on the brain host";
+    return digest ? `${how} · ${digest}` : how;
+  }
+
+  function sourceErrorFeedback(err, fallback) {
+    const fallbacks = {
+      RATE_LIMITED: "Too many checks in a row. Wait a minute, then try again.",
+      PREFLIGHT_BUSY: "Another folder check is running. Try again in a moment.",
+      CONFIG_NOT_FILE_BACKED: "Folders can’t be changed from here on this brain.",
+      LIBRARY_DISABLED: "Turn the library on before rescanning it.",
+      LIBRARY_NOT_FOUND: "That library is no longer on your brain.",
+      LIBRARY_EXISTS: "A library with that name already exists.",
+      LIBRARY_LIMIT: "Your brain has the most libraries it can hold. Remove one first.",
+      INVALID_LIBRARY: "Check the folder path and name.",
+      INVALID_ADAPTER: "Check the server link.",
+      VALIDATION_FAILED: err?.status === 502 ? "Couldn’t reach that server." : "That server didn’t accept the sign-in.",
+      ADAPTER_NOT_FOUND: "That server is no longer on your brain.",
+      ADAPTER_MANAGED_ON_HOST: "That server is managed on the brain host.",
+      ADAPTER_LIMIT: "Your brain has the most media servers it can hold. Remove one first.",
+      ADAPTER_REAUTH_REQUIRED: "Sign in again to change this server.",
+      INVALID_URL: "Check the plugin link and SHA-256.",
+      CHECKSUM_MISMATCH: "The download didn’t match that SHA-256, so nothing was installed.",
+      SUMS_UNAVAILABLE: "The publisher has no SHA256SUMS.txt next to this file. Paste the SHA-256 instead.",
+      DOWNLOAD_FAILED: "Couldn’t download that plugin.",
+      TOO_LARGE: "That plugin is too large to install.",
+      INVALID_ARCHIVE: "That pack isn’t a valid plugin archive.",
+      NOT_A_COMPONENT: "That file isn’t a Velvet plugin.",
+      ID_MISMATCH: "The plugin’s file name doesn’t match its id.",
+      ID_RESERVED: "That plugin id is reserved for a built-in plugin.",
+      ID_COLLISION: "A plugin or addon already uses that id.",
+      PLUGIN_LIMIT: "Your brain has the most plugins it can hold. Remove one first.",
+      PLUGIN_BUNDLED: "Built-in plugins are managed on the brain host.",
+      PLUGIN_NOT_FOUND: "That plugin is no longer on your brain.",
+      INSTALL_IN_PROGRESS: "Another plugin change is running. Try again in a moment.",
+      ROLLED_BACK: "That plugin failed to load, so your previous plugins were restored.",
+    };
+    return {
+      state: "error",
+      message: err?.detail || fallbacks[err?.code] || fallback,
+      hint: err?.hint || null,
+    };
+  }
+
+  /** 404 with a *_NOT_FOUND code is a real answer; a bare 404/405 means an older brain. */
+  function isSourceRouteMissing(err) {
+    return isUnsupportedError(err) && !/_NOT_FOUND$/.test(err?.code || "");
+  }
+
+  function libraryPathPlaceholder(os) {
+    if (os === "windows") return "D:\\Movies";
+    if (os === "macos") return "/Volumes/Media/Movies";
+    return "/srv/media/movies";
+  }
+
+  /* --- State --- */
+
+  function getSourceUi(key, id) {
+    const src = sources[key];
+    let state = src.ui.get(id);
+    if (!state) {
+      state = { busy: null, confirmRemove: false, feedback: null, focusAction: null, watchScan: false, buttons: {} };
+      src.ui.set(id, state);
+    }
+    return state;
+  }
+
+  function sourceItems(key) {
+    const data = sources[key].data;
+    if (!data) return [];
+    if (key === "libraries") return data.libraries;
+    if (key === "servers") return data.servers;
+    return data.installed;
+  }
+
+  function findSourceItem(key, id) {
+    return sourceItems(key).find((item) => item.id === id) || null;
+  }
+
+  function readSource(key, data) {
+    if (key === "libraries") return readLibrariesResponse(data);
+    if (key === "servers") return readServersResponse(data);
+    return readPluginsResponse(data);
+  }
+
+  async function loadSource(key) {
+    const src = sources[key];
+    const reqId = ++src.reqId;
+    try {
+      const data = await apiJson(SOURCE_PATHS[key], { timeoutMs: 12000 });
+      if (reqId !== src.reqId) return;
+      src.unsupported = false;
+      src.locked = null;
+      src.error = null;
+      src.data = readSource(key, data);
+      const ids = new Set(sourceItems(key).map((item) => item.id));
+      for (const id of [...src.ui.keys()]) {
+        if (!ids.has(id)) src.ui.delete(id);
+      }
+      if (key === "libraries") settleLibraryScans();
+    } catch (err) {
+      if (reqId !== src.reqId) return;
+      if (isSourceRouteMissing(err)) {
+        src.unsupported = true;
+        src.data = null;
+        src.locked = null;
+        src.error = null;
+      } else if (isSetupTokenError(err)) {
+        src.data = null;
+        src.error = null;
+        if (setupToken) {
+          src.locked = null;
+          handleSetupAuthFailure(err);
+        } else {
+          src.locked = err;
+        }
+      } else {
+        src.error = { message: err.detail || "Couldn’t load this section.", hint: err.hint || null };
+      }
+    }
+    renderSource(key);
+  }
+
+  function loadSourceSections() {
+    return Promise.all(SOURCE_KEYS.map((key) => loadSource(key)));
+  }
+
+  function resetSourceForms() {
+    for (const key of SOURCE_KEYS) {
+      const form = sources[key].form;
+      form.gen += 1;
+      form.open = false;
+      form.busy = null;
+      form.feedback = null;
+      form.test = null;
+      form.testKey = null;
+      form.useToken = false;
+      clearSourceInputs(key, { all: true });
+    }
+    clearTimeout(libraryPoll.timer);
+    libraryPoll = { timer: 0, until: 0 };
+  }
+
+  /** Secrets leave the page as soon as the brain has them (or the sheet closes). */
+  function clearSourceInputs(key, { all = false } = {}) {
+    const add = sources[key].dom?.add;
+    if (!add) return;
+    for (const input of add.secretInputs || []) {
+      input.value = "";
+      input.removeAttribute("aria-invalid");
+    }
+    if (all) {
+      for (const input of add.plainInputs || []) {
+        input.value = "";
+        input.removeAttribute("aria-invalid");
+      }
+    }
+  }
+
+  /* --- Shared DOM pieces --- */
+
+  function busyLabel(button, busy, busyText, idleText) {
+    button.textContent = "";
+    if (busy) {
+      button.setAttribute("aria-busy", "true");
+      button.replaceChildren(element("span", "spinner"), element("span", "", busyText));
+    } else {
+      button.removeAttribute("aria-busy");
+      button.replaceChildren(element("span", "", idleText));
+    }
+  }
+
+  function hostCommandLine(before, command, after) {
+    const line = element("p", "slot-desc");
+    line.append(element("span", "", before), element("code", "mono-inline", command), element("span", "", after));
+    return line;
+  }
+
+  function sourceField({ id, label, type = "text", placeholder = "", mono = false, secret = false, maxLength = 0, inputMode = "" }) {
+    const group = element("div", "secret-field-group");
+    const lab = element("label", "field-label", label);
+    lab.htmlFor = id;
+    const input = element("input", mono ? "secret-input source-mono-input" : "secret-input");
+    input.id = id;
+    input.name = id.replace(/-/g, "_");
+    input.type = type;
+    input.autocomplete = secret ? "new-password" : "off";
+    input.setAttribute("autocapitalize", "off");
+    input.setAttribute("autocorrect", "off");
+    input.spellcheck = false;
+    if (inputMode) input.inputMode = inputMode;
+    if (maxLength) input.maxLength = maxLength;
+    if (placeholder) input.placeholder = placeholder;
+    if (secret) {
+      // Not a login for this site: keep password managers from offering to save it.
+      for (const attr of ["data-1p-ignore", "data-lpignore", "data-bwignore"]) input.setAttribute(attr, "true");
+      input.setAttribute("data-form-type", "other");
+    }
+    group.append(lab, input);
+    return { group, input, label: lab };
+  }
+
+  /** Roving radiogroup of pills: arrows move and choose, Tab leaves, every pill is ≥44px. */
+  function segmentedControl({ id, label, options, value, onChange }) {
+    const wrap = element("div", "secret-field-group");
+    const lab = element("span", "field-label", label);
+    lab.id = `${id}-label`;
+    const group = element("div", "source-seg");
+    group.setAttribute("role", "radiogroup");
+    group.setAttribute("aria-labelledby", lab.id);
+    group.style.setProperty("--seg-count", String(options.length));
+    const buttons = options.map((opt) => {
+      const btn = element("button", "source-seg-btn", opt.label);
+      btn.type = "button";
+      btn.setAttribute("role", "radio");
+      btn.dataset.value = opt.value;
+      return btn;
+    });
+    const select = (next, focus = false) => {
+      for (const btn of buttons) {
+        const on = btn.dataset.value === next;
+        btn.setAttribute("aria-checked", String(on));
+        btn.tabIndex = on ? 0 : -1;
+        if (on && focus) btn.focus();
+      }
+    };
+    buttons.forEach((btn, index) => {
+      btn.addEventListener("click", () => {
+        haptic(6);
+        select(btn.dataset.value);
+        onChange(btn.dataset.value);
+      });
+      btn.addEventListener("keydown", (event) => {
+        const step = event.key === "ArrowRight" || event.key === "ArrowDown" ? 1
+          : event.key === "ArrowLeft" || event.key === "ArrowUp" ? -1 : 0;
+        if (!step) return;
+        event.preventDefault?.();
+        const next = buttons[(index + step + buttons.length) % buttons.length];
+        select(next.dataset.value, true);
+        onChange(next.dataset.value);
+      });
+    });
+    group.append(...buttons);
+    wrap.append(lab, group);
+    select(value);
+    return { wrap, group, buttons, select };
+  }
+
+  function sourceSectionHead(title, sub) {
+    const head = element("div", "setup-section-head");
+    head.append(element("h3", "setup-section-title", title), element("span", "setup-section-sub", sub));
+    return head;
+  }
+
+  function sourceCardHead({ name, tags = [], sub = null, pill = null }) {
+    const head = element("div", "slot-head");
+    const titleCol = element("div", "slot-title-col");
+    const nameRow = element("div", "slot-name-row");
+    nameRow.append(element("h4", "slot-name source-name", name));
+    for (const tag of tags) nameRow.append(element("span", "slot-tag", tag));
+    titleCol.append(nameRow);
+    if (sub) titleCol.append(element("p", "slot-desc source-mono", sub));
+    head.append(titleCol);
+    if (pill) {
+      const node = element("span", "status-pill", pill.label);
+      node.dataset.tone = pill.tone;
+      head.append(node);
+    }
+    return head;
+  }
+
+  function sourceActionButton(key, id, ui, { action, label, busyText, className = "btn-secondary btn-compact", disabled = false, onClick }) {
+    const btn = element("button", className);
+    btn.type = "button";
+    btn.dataset.action = action;
+    btn.disabled = Boolean(ui.busy) || disabled;
+    busyLabel(btn, ui.busy === action, busyText, label);
+    btn.addEventListener("click", () => {
+      haptic();
+      onClick();
+    });
+    ui.buttons[action] = btn;
+    return btn;
+  }
+
+  function sourceRemoveControls(key, item, ui, { confirmText, detail }) {
+    const removeBtn = sourceActionButton(key, item.id, ui, {
+      action: "remove",
+      label: "Remove",
+      busyText: "Removing…",
+      className: "btn-ghost danger btn-compact",
+      onClick: () => {
+        ui.confirmRemove = !ui.confirmRemove;
+        rerenderSourceCard(key, item.id);
+      },
+    });
+    if (!ui.confirmRemove) return { removeBtn, confirmBar: null };
+    const confirmBar = element("div", "confirm-bar");
+    const copy = element("div", "source-confirm-copy");
+    copy.append(element("span", "confirm-text", confirmText));
+    if (detail) copy.append(element("span", "source-confirm-detail", detail));
+    const confirmActions = element("div", "confirm-actions");
+    const keepBtn = element("button", "btn-ghost btn-compact", "Keep");
+    keepBtn.type = "button";
+    keepBtn.addEventListener("click", () => {
+      haptic(6);
+      ui.confirmRemove = false;
+      ui.focusAction = "remove";
+      rerenderSourceCard(key, item.id);
+    });
+    const yesBtn = element("button", "btn-ghost danger btn-compact", "Confirm remove");
+    yesBtn.type = "button";
+    yesBtn.dataset.action = "confirm-remove";
+    yesBtn.addEventListener("click", () => {
+      haptic(12);
+      removeSourceItem(key, item);
+    });
+    ui.buttons.keep = keepBtn;
+    ui.buttons["confirm-remove"] = yesBtn;
+    confirmActions.append(keepBtn, yesBtn);
+    confirmBar.append(copy, confirmActions);
+    return { removeBtn, confirmBar };
+  }
+
+  /** The brain's diagnosis, its OS-specific fix, and each check it ran. */
+  function buildDiagnosticPanel(diag, os, { showChecks = true, showSummary = true } = {}) {
+    const panel = element("div", "source-diag");
+    if (showSummary) {
+      const summary = diagnosticSummary(diag);
+      const fb = buildFeedbackNode(summary, `diag-${++diagSeq}`);
+      if (fb) panel.append(fb);
+    }
+    const issue = diag.issue;
+    if (issue && diag.status !== "ready") {
+      const fix = element("div", "source-fix");
+      fix.dataset.tone = diag.status === "blocked" ? "error" : "warn";
+      fix.dataset.os = os;
+      fix.append(element("p", "source-fix-title", remediationTitle(os, issue.code)));
+      if (issue.message) fix.append(element("p", "source-fix-body", issue.message));
+      if (issue.remediation) fix.append(element("p", "source-fix-steps", issue.remediation));
+      panel.append(fix);
+    }
+    if (showChecks && diag.checks.length) {
+      const list = element("ul", "source-checks");
+      list.setAttribute("aria-label", "Folder checks");
+      for (const check of diag.checks) {
+        const row = element("li", "source-check");
+        row.dataset.status = check.status;
+        row.append(
+          element("span", "source-check-label", CHECK_LABELS[check.id] || check.id),
+          element("span", "source-check-state", CHECK_STATUS_LABELS[check.status] || check.status),
+        );
+        list.append(row);
+      }
+      panel.append(list);
+    }
+    const notes = [];
+    if (diag.fsInfo?.networkFs) notes.push("On a network drive: scans take longer, and titles go missing while it’s offline.");
+    if (diag.fsInfo && diag.fsInfo.stableInodes === false) notes.push("This drive doesn’t keep stable file IDs, so renamed files rescan as new.");
+    const sentinel = sentinelLine(diag.sentinel);
+    if (sentinel) notes.push(sentinel);
+    for (const note of notes) panel.append(element("p", "slot-desc", note));
+    return panel;
+  }
+
+  function restoreSourceFocus(card, ui) {
+    if (!ui.focusAction) return;
+    const active = document.activeElement;
+    if (active && active !== document.body && !card.contains(active)) {
+      ui.focusAction = null;
+      return;
+    }
+    const target = ui.buttons[ui.focusAction];
+    if (!target) {
+      ui.focusAction = null;
+    } else if (!target.disabled) {
+      target.focus({ preventScroll: true });
+      ui.focusAction = null;
+    }
+  }
+
+  /* --- Cards --- */
+
+  function populateLibraryCard(card, lib, ui) {
+    const data = sources.libraries.data;
+    const writable = data.configWritable;
+    const pill = libraryPill(lib);
+    card.dataset.configured = String(lib.enabled && lib.status === "online" && !pill);
+    const tags = [libraryKindLabel(lib.kind)];
+    if (lib.removable) tags.push("Removable");
+    card.append(sourceCardHead({ name: lib.name, tags, sub: lib.path, pill }));
+
+    const counts = lib.enabled ? libraryCountsLine(lib) : null;
+    if (counts) card.append(element("p", "source-stat", counts));
+    const scanLine = lib.enabled ? libraryScanLine(lib) : null;
+    if (scanLine) card.append(element("p", "slot-desc", scanLine));
+
+    if (lib.enabled && lib.diagnostic && lib.diagnostic.status !== "ready" && lib.diagnostic.issue) {
+      card.append(buildDiagnosticPanel(lib.diagnostic, data.os, { showChecks: false, showSummary: false }));
+    }
+
+    const toggle = element("button", "watch-night watch-night-inline source-toggle");
+    toggle.type = "button";
+    toggle.setAttribute("role", "switch");
+    toggle.setAttribute("aria-checked", String(lib.enabled));
+    toggle.dataset.action = "toggle";
+    toggle.disabled = Boolean(ui.busy) || !writable;
+    const copy = element("span", "watch-night-copy");
+    const toggleTitle = element("span", "watch-night-title", ui.busy === "toggle" ? (lib.enabled ? "Turning off…" : "Turning on…") : "Show in Velvet");
+    const toggleDetail = element("span", "watch-night-detail", lib.enabled
+      ? "Turn off to hide this folder’s titles. Watch history stays."
+      : "Off. Its titles are hidden, and watch history is kept.");
+    toggleTitle.id = `library-toggle-${lib.id}`;
+    toggleDetail.id = `library-toggle-${lib.id}-detail`;
+    toggle.setAttribute("aria-labelledby", toggleTitle.id);
+    toggle.setAttribute("aria-describedby", toggleDetail.id);
+    copy.append(toggleTitle, toggleDetail);
+    const sw = element("span", "watch-switch");
+    sw.setAttribute("aria-hidden", "true");
+    toggle.append(copy, sw);
+    toggle.addEventListener("click", () => {
+      haptic(8);
+      toggleLibrary(lib);
+    });
+    ui.buttons.toggle = toggle;
+    card.append(toggle);
+
+    const actions = element("div", "action-row");
+    actions.append(sourceActionButton("libraries", lib.id, ui, {
+      action: "rescan",
+      label: "Rescan",
+      busyText: "Starting…",
+      disabled: !lib.enabled || lib.scan.state === "running" || lib.scan.state === "queued",
+      onClick: () => rescanLibrary(lib),
+    }));
+    let confirmBar = null;
+    if (writable) {
+      const controls = sourceRemoveControls("libraries", lib, ui, {
+        confirmText: `Remove ${lib.name}?`,
+        detail: "Files stay on the drive. Watch history is kept.",
+      });
+      actions.append(controls.removeBtn);
+      confirmBar = controls.confirmBar;
+    }
+    card.append(actions);
+    if (confirmBar) card.append(confirmBar);
+  }
+
+  function populateServerCard(card, server, ui) {
+    const pill = serverPill(server);
+    card.dataset.configured = String(server.enabled && server.status === "ok");
+    const tags = [serverKindLabel(server.kind)];
+    if (server.privateNetwork) tags.push("LAN");
+    if (server.managed) tags.push("Host-managed");
+    if (server.fromEnv) tags.push("Env");
+    card.append(sourceCardHead({ name: server.name, tags, sub: server.origin, pill }));
+
+    const counts = serverCountsLine(server);
+    if (counts) card.append(element("p", "source-stat", counts));
+    const meta = [server.version ? `Version ${server.version}` : null, server.libraries.length ? `Libraries: ${server.libraries.join(", ")}` : null]
+      .filter(Boolean).join(" · ");
+    if (meta) card.append(element("p", "slot-desc", meta));
+    if (server.problem) card.append(element("p", "field-error", server.problem));
+    if (!server.signedIn && server.kind !== "webdav" && server.status !== "missing") {
+      card.append(element("p", "slot-desc", "No sign-in saved for this server."));
+    }
+    if (server.managed) {
+      card.append(server.fromEnv
+        ? hostCommandLine("Set by ", "VELVET_ADAPTER_*", " on the brain host, so change or remove it there.")
+        : hostCommandLine("Managed on the brain host. Change or remove it there with ", "velvet-brain adapter", "."));
+    }
+
+    const actions = element("div", "action-row");
+    actions.append(
+      sourceActionButton("servers", server.id, ui, {
+        action: "sync",
+        label: "Sync now",
+        busyText: "Syncing…",
+        disabled: !server.enabled,
+        onClick: () => syncServer(server),
+      }),
+      sourceActionButton("servers", server.id, ui, {
+        action: "check",
+        label: "Check",
+        busyText: "Checking…",
+        onClick: () => checkServer(server),
+      }),
+    );
+    let confirmBar = null;
+    if (!server.managed) {
+      const controls = sourceRemoveControls("servers", server, ui, {
+        confirmText: `Remove ${server.name}?`,
+        detail: "Its titles leave Velvet. Nothing changes on the server.",
+      });
+      actions.append(controls.removeBtn);
+      confirmBar = controls.confirmBar;
+    }
+    card.append(actions);
+    if (confirmBar) card.append(confirmBar);
+  }
+
+  function pluginDetailRows(plugin) {
+    const rows = element("dl", "source-facts");
+    const add = (term, value, mono = true) => {
+      rows.append(element("dt", "source-fact-term", term), element("dd", mono ? "source-fact-value source-mono" : "source-fact-value", value));
+    };
+    add("Can reach", plugin.hosts.length ? plugin.hosts.join("  ·  ") : "No network access", plugin.hosts.length > 0);
+    if (plugin.abi) add("Interface", plugin.abi);
+    add("File", plugin.filename);
+    return rows;
+  }
+
+  function populatePluginCard(card, plugin, ui) {
+    const pill = plugin.loaded ? null : { label: "Not loaded", tone: "warn" };
+    card.dataset.configured = String(plugin.loaded);
+    const sub = plugin.version ? `${plugin.id} · v${plugin.version}` : plugin.id;
+    card.append(sourceCardHead({ name: plugin.name, tags: plugin.roles.map(pluginRoleLabel), sub, pill }));
+    if (!plugin.loaded) {
+      card.append(element("p", "slot-desc", "The file is on your brain but didn’t load. Reinstall it, or check the brain’s log on the host."));
+    }
+    card.append(pluginDetailRows(plugin));
+    const actions = element("div", "action-row");
+    const controls = sourceRemoveControls("plugins", plugin, ui, {
+      confirmText: `Remove ${plugin.name}?`,
+      detail: "The brain reloads its plugins right away.",
+    });
+    actions.append(controls.removeBtn);
+    card.append(actions);
+    if (controls.confirmBar) card.append(controls.confirmBar);
+  }
+
+  function populateSourceCard(key, card, item) {
+    const src = sources[key];
+    const ui = getSourceUi(key, item.id);
+    const signature = JSON.stringify([item, ui.busy, ui.confirmRemove, ui.feedback, key === "libraries" ? [src.data.configWritable, src.data.os] : null]);
+    if (src.signatures.get(card) === signature) return;
+    src.signatures.set(card, signature);
+    const active = document.activeElement;
+    if (active && card.contains(active) && active.dataset?.action) ui.focusAction = active.dataset.action;
+    ui.buttons = {};
+    card.replaceChildren();
+    if (key === "libraries") populateLibraryCard(card, item, ui);
+    else if (key === "servers") populateServerCard(card, item, ui);
+    else populatePluginCard(card, item, ui);
+    const fb = buildFeedbackNode(ui.feedback, `${key}-${item.id}`);
+    if (fb) card.append(fb);
+    restoreSourceFocus(card, ui);
+  }
+
+  function rerenderSourceCard(key, id) {
+    const item = findSourceItem(key, id);
+    const card = sources[key].cards.get(id);
+    if (!item || !card) {
+      renderSource(key);
+      return;
+    }
+    populateSourceCard(key, card, item);
+  }
+
+  /* --- Add forms --- */
+
+  function sourceFormShell(key, { title, desc, addLabel }) {
+    const card = element("article", "slot-card source-add");
+    const head = element("div", "slot-head");
+    const titleCol = element("div", "slot-title-col");
+    titleCol.append(element("h4", "slot-name", title), element("p", "slot-desc", desc));
+    head.append(titleCol);
+    const addRow = element("div", "action-row");
+    const addBtn = element("button", "btn-secondary btn-compact", addLabel);
+    addBtn.type = "button";
+    addRow.append(addBtn);
+    const limitNote = element("p", "slot-desc");
+    limitNote.hidden = true;
+    const form = element("form", "secret-form");
+    form.noValidate = true;
+    form.hidden = true;
+    const feedback = element("div", "source-form-feedback");
+    card.append(head, addRow, limitNote, form);
+    addBtn.addEventListener("click", () => {
+      haptic(6);
+      const f = sources[key].form;
+      f.open = true;
+      f.feedback = null;
+      updateSourceForm(key);
+      sources[key].dom.add.firstInput?.focus();
+    });
+    return { card, addRow, addBtn, limitNote, form, feedback, feedbackFor: undefined, testFor: undefined };
+  }
+
+  function sourceFormActions(key, { primary, secondary = null, onSecondary = null }) {
+    const actions = element("div", "action-row");
+    const save = element("button", "btn-primary", primary);
+    save.type = "submit";
+    const check = secondary ? element("button", "btn-secondary", secondary) : null;
+    if (check) {
+      check.type = "button";
+      check.addEventListener("click", () => {
+        haptic();
+        onSecondary();
+      });
+    }
+    const cancel = element("button", "btn-ghost", "Cancel");
+    cancel.type = "button";
+    cancel.addEventListener("click", () => {
+      haptic(6);
+      const f = sources[key].form;
+      f.gen += 1;
+      f.open = false;
+      f.busy = null;
+      f.feedback = null;
+      f.test = null;
+      f.testKey = null;
+      clearSourceInputs(key, { all: true });
+      updateSourceForm(key);
+      sources[key].dom.add.addBtn.focus();
+    });
+    actions.append(...[save, check, cancel].filter(Boolean));
+    return { actions, save, check, cancel };
+  }
+
+  function buildLibraryAddCard() {
+    const shell = sourceFormShell("libraries", {
+      title: "Add a folder",
+      desc: "Movies or shows already on a drive your brain can see.",
+      addLabel: "Add folder",
+    });
+    const form = sources.libraries.form;
+    const name = sourceField({ id: "library-name", label: "Name", placeholder: "Movies", maxLength: SOURCE_NAME_MAX });
+    const path = sourceField({ id: "library-path", label: "Folder on the brain", placeholder: libraryPathPlaceholder("other"), mono: true });
+    path.input.setAttribute("aria-describedby", "library-path-help");
+    const pathHelp = element("p", "slot-desc");
+    pathHelp.id = "library-path-help";
+    pathHelp.textContent = "The full path as the brain sees it, not this phone.";
+    const kind = segmentedControl({
+      id: "library-kind",
+      label: "What’s inside",
+      options: LIBRARY_KINDS,
+      value: form.kind,
+      onChange: (value) => { form.kind = value; },
+    });
+
+    const advanced = element("details", "source-advanced");
+    const advSummary = element("summary", "source-advanced-summary", "Removable drive");
+    const removableRow = element("label", "source-check-row");
+    const removable = element("input", "source-checkbox");
+    removable.type = "checkbox";
+    removable.id = "library-removable";
+    removableRow.append(removable, element("span", "", "This folder is on a drive that gets unplugged"));
+    const sentinel = sourceField({ id: "library-sentinel", label: "Marker file (optional)", placeholder: ".velvet-library", mono: true, maxLength: 255 });
+    const sentinelHelp = element("p", "slot-desc", "A file at the top of the folder that proves the right drive is plugged in. Velvet waits for it instead of marking titles missing.");
+    advanced.append(advSummary, removableRow, sentinel.group, sentinelHelp);
+
+    const actions = sourceFormActions("libraries", { primary: "Test folder" });
+    const testSlot = element("div", "source-test");
+    testSlot.hidden = true;
+    shell.form.append(path.group, pathHelp, name.group, kind.wrap, advanced, actions.actions, testSlot, shell.feedback);
+
+    const invalidateTest = () => {
+      path.input.removeAttribute("aria-invalid");
+      if (form.testKey && form.testKey !== libraryTestKey()) {
+        form.test = null;
+        form.testKey = null;
+        updateSourceForm("libraries");
+      }
+    };
+    path.input.addEventListener("input", invalidateTest);
+    sentinel.input.addEventListener("input", invalidateTest);
+    removable.addEventListener("change", invalidateTest);
+    shell.form.addEventListener("submit", (event) => {
+      event.preventDefault?.();
+      haptic();
+      submitLibraryForm();
+    });
+    return {
+      ...shell,
+      ...actions,
+      name: name.input,
+      path: path.input,
+      removable,
+      sentinel: sentinel.input,
+      kind,
+      advanced,
+      testSlot,
+      firstInput: path.input,
+      secretInputs: [],
+      plainInputs: [name.input, path.input, sentinel.input],
+    };
+  }
+
+  function libraryTestKey() {
+    const add = sources.libraries.dom?.add;
+    if (!add) return null;
+    return JSON.stringify([add.path.value.trim(), add.removable.checked === true, add.sentinel.value.trim()]);
+  }
+
+  function buildServerAddCard() {
+    const shell = sourceFormShell("servers", {
+      title: "Add a media server",
+      desc: "Play what’s already on your Jellyfin, Emby, Plex or WebDAV server.",
+      addLabel: "Add server",
+    });
+    const form = sources.servers.form;
+    const kind = segmentedControl({
+      id: "server-kind",
+      label: "Server",
+      options: SERVER_KINDS,
+      value: form.kind,
+      onChange: (value) => {
+        form.kind = value;
+        form.feedback = null;
+        form.test = null;
+        clearSourceInputs("servers");
+        updateSourceForm("servers");
+      },
+    });
+    const name = sourceField({ id: "server-name", label: "Name (optional)", placeholder: "Uses the server’s own name", maxLength: SOURCE_NAME_MAX });
+    const url = sourceField({ id: "server-url", label: "Server link", type: "url", placeholder: "https://media.example.com", mono: true, inputMode: "url" });
+    const username = sourceField({ id: "server-username", label: "Username" });
+    const password = sourceField({ id: "server-password", label: "Password", type: "password", secret: true });
+    const token = sourceField({ id: "server-token", label: "API key", type: "password", secret: true });
+    const tokenToggle = element("button", "text-button compact-link source-token-toggle");
+    tokenToggle.type = "button";
+    tokenToggle.addEventListener("click", () => {
+      haptic(6);
+      form.useToken = !form.useToken;
+      form.feedback = null;
+      form.test = null;
+      clearSourceInputs("servers");
+      updateSourceForm("servers");
+      (form.useToken ? token.input : username.input).focus();
+    });
+    const credHelp = element("p", "slot-desc");
+    credHelp.id = "server-cred-help";
+    const lanHelp = hostCommandLine(
+      "Servers on your home network (http://192.168…) are added on the brain host with ",
+      "velvet-brain adapter add <id> --kind <kind> --url <link> --allow-private-network",
+      ".",
+    );
+    const actions = sourceFormActions("servers", { primary: "Save & Verify", secondary: "Test connection", onSecondary: testServerForm });
+    const testSlot = element("div", "source-test");
+    testSlot.hidden = true;
+    shell.form.append(kind.wrap, name.group, url.group, username.group, password.group, token.group, tokenToggle, credHelp, lanHelp, actions.actions, testSlot, shell.feedback);
+    for (const input of [url.input, username.input, password.input, token.input]) {
+      input.addEventListener("input", () => {
+        input.removeAttribute("aria-invalid");
+        if (form.test) {
+          form.test = null;
+          updateSourceForm("servers");
+        }
+      });
+    }
+    shell.form.addEventListener("submit", (event) => {
+      event.preventDefault?.();
+      haptic();
+      saveServerForm();
+    });
+    return {
+      ...shell,
+      ...actions,
+      kind,
+      name: name.input,
+      url: url.input,
+      username: username.input,
+      password: password.input,
+      token: token.input,
+      usernameGroup: username.group,
+      passwordGroup: password.group,
+      tokenGroup: token.group,
+      tokenLabel: token.label,
+      tokenToggle,
+      credHelp,
+      testSlot,
+      firstInput: url.input,
+      secretInputs: [password.input, token.input],
+      plainInputs: [name.input, url.input, username.input],
+    };
+  }
+
+  function buildPluginAddCard() {
+    const shell = sourceFormShell("plugins", {
+      title: "Install a plugin",
+      desc: "A Velvet Wasm component from a publisher you trust.",
+      addLabel: "Install plugin",
+    });
+    const url = sourceField({ id: "plugin-url", label: "Download link", type: "url", placeholder: "https://…/plugin.component.wasm", mono: true, inputMode: "url" });
+    const sha = sourceField({ id: "plugin-sha256", label: "SHA-256", placeholder: "64 hex characters", mono: true, maxLength: 80 });
+    sha.input.setAttribute("aria-describedby", "plugin-sha-help");
+    const help = element("div", "addon-help");
+    const shaHelp = element("p", "slot-desc", "The brain checks the download against this digest before anything runs. Leave it blank only if the publisher hosts a SHA256SUMS.txt next to the file.");
+    shaHelp.id = "plugin-sha-help";
+    help.append(
+      shaHelp,
+      element("p", "slot-desc", "Plugins run sandboxed and can only reach the hosts they declare, listed on each card after install."),
+      hostCommandLine("Files on the brain itself install with ", "velvet-brain plugin install <file>", " on the host."),
+    );
+    const actions = sourceFormActions("plugins", { primary: "Verify & install" });
+    for (const input of [url.input, sha.input]) input.addEventListener("input", () => input.removeAttribute("aria-invalid"));
+    shell.form.append(url.group, sha.group, help, actions.actions, shell.feedback);
+    shell.form.addEventListener("submit", (event) => {
+      event.preventDefault?.();
+      haptic();
+      installPluginForm();
+    });
+    return { ...shell, ...actions, url: url.input, sha: sha.input, firstInput: url.input, secretInputs: [], plainInputs: [url.input, sha.input] };
+  }
+
+  function sourceAtLimit(key) {
+    const data = sources[key].data;
+    if (!data) return false;
+    if (key === "servers") return data.servers.length >= data.max;
+    if (key === "plugins") return data.builtin.length + data.installed.length >= data.max;
+    return false;
+  }
+
+  function swapFormFeedback(key) {
+    const add = sources[key].dom.add;
+    const fb = sources[key].form.feedback;
+    if (add.feedbackFor === fb) return;
+    add.feedbackFor = fb;
+    const node = buildFeedbackNode(fb, `${key}-form`);
+    add.feedback.replaceChildren(...(node ? [node] : []));
+  }
+
+  function updateSourceForm(key) {
+    const src = sources[key];
+    const add = src.dom?.add;
+    if (!add) return;
+    const form = src.form;
+    const busy = form.busy;
+    const atLimit = sourceAtLimit(key);
+    add.addRow.hidden = form.open;
+    add.addBtn.disabled = atLimit;
+    add.form.hidden = !form.open;
+    add.limitNote.hidden = !atLimit;
+    if (atLimit) {
+      setText(add.limitNote, key === "servers"
+        ? `Your brain holds up to ${src.data.max} media servers. Remove one to add another.`
+        : `Your brain holds up to ${src.data.max} plugins. Remove one to install another.`);
+    }
+    add.cancel.disabled = Boolean(busy);
+
+    if (key === "libraries") {
+      const passed = Boolean(form.test && form.testKey === libraryTestKey() && form.test.status !== "blocked");
+      const label = passed ? "Add folder" : "Test folder";
+      add.save.disabled = Boolean(busy);
+      add.save.dataset.step = passed ? "add" : "test";
+      busyLabel(add.save, Boolean(busy), busy === "saving" ? "Adding…" : "Testing…", label);
+      add.path.placeholder = libraryPathPlaceholder(src.data?.os);
+      if (add.testFor !== form.test) {
+        add.testFor = form.test;
+        add.testSlot.hidden = !form.test;
+        add.testSlot.replaceChildren(...(form.test ? [buildDiagnosticPanel(form.test, src.data?.os || form.test.os)] : []));
+      }
+    } else if (key === "servers") {
+      const kind = form.kind;
+      const jellyfin = kind === "jellyfin" || kind === "emby";
+      const passwordMode = jellyfin && !form.useToken;
+      add.usernameGroup.hidden = !(passwordMode || kind === "webdav");
+      add.passwordGroup.hidden = !(passwordMode || kind === "webdav");
+      add.tokenGroup.hidden = !(kind === "plex" || (jellyfin && form.useToken));
+      setText(add.tokenLabel, kind === "plex" ? "Plex token" : "API key");
+      add.tokenToggle.hidden = !jellyfin;
+      setText(add.tokenToggle, form.useToken ? "Sign in with a password instead" : "Use an API key instead");
+      const help = kind === "plex"
+        ? "In Plex Web, open any title’s ⋯ menu, choose Get Info, then View XML. The link ends in X-Plex-Token=…"
+        : kind === "webdav"
+          ? "Leave both blank if the share is public. They’re stored on your brain and never shown again."
+          : passwordMode
+            ? `Your password is traded for a sign-in token and never stored. ${kind === "emby" ? "Emby" : "Jellyfin"} checks it when you save.`
+            : `Create a key in ${kind === "emby" ? "Emby" : "Jellyfin"}’s dashboard under API Keys. It stays on your brain.`;
+      setText(add.credHelp, help);
+      // A Jellyfin/Emby password can only be checked by signing in, which is what Save does.
+      add.check.hidden = passwordMode;
+      add.save.disabled = Boolean(busy) || atLimit;
+      add.check.disabled = Boolean(busy);
+      busyLabel(add.save, busy === "saving", passwordMode ? "Signing in…" : "Verifying…", passwordMode ? "Sign in & Verify" : "Save & Verify");
+      busyLabel(add.check, busy === "checking", "Testing…", "Test connection");
+      add.url.placeholder = kind === "webdav" ? "https://files.example.com/dav/movies" : "https://media.example.com";
+      if (add.testFor !== form.test) {
+        add.testFor = form.test;
+        add.testSlot.hidden = !form.test;
+        add.testSlot.replaceChildren(...(form.test ? [buildServerTestNode(form.test)] : []));
+      }
+    } else {
+      add.save.disabled = Boolean(busy) || atLimit;
+      busyLabel(add.save, busy === "installing", "Verifying…", "Verify & install");
+    }
+    swapFormFeedback(key);
+  }
+
+  function buildServerTestNode(res) {
+    if (res.valid) {
+      const found = res.server_name ? `Found “${res.server_name}”` : "This server answered";
+      const hintParts = [res.server_version ? `Version ${res.server_version}` : null];
+      if (res.libraries.length) hintParts.push(`Libraries: ${res.libraries.join(", ")}`);
+      const hint = [res.warning, ...hintParts].filter(Boolean).join(" · ") || null;
+      return buildFeedbackNode({ state: res.warning ? "warn" : "ok", message: found, hint }, "servers-test");
+    }
+    const hint = res.status === "unreachable"
+      ? "Check that the server is online and reachable from your brain."
+      : "Check the link and sign-in.";
+    return buildFeedbackNode({ state: "error", message: res.problem || "That server didn’t accept the connection.", hint }, "servers-test");
+  }
+
+  /* --- Sections --- */
+
+  function populateSourceLocked(card, key) {
+    const unlock = element("button", "btn-secondary btn-compact", "Unlock");
+    unlock.type = "button";
+    unlock.addEventListener("click", () => {
+      haptic(6);
+      if (sources[key].locked) requestSetupUnlock(sources[key].locked);
+    });
+    const row = element("div", "action-row");
+    row.append(unlock);
+    const what = key === "libraries" ? "Local folders" : key === "servers" ? "Media servers" : "Plugins";
+    card.replaceChildren(element("p", "slot-desc", `${what} need a setup token to view or change.`), row);
+  }
+
+  function ensureSourceSection(key) {
+    const src = sources[key];
+    if (src.dom) return src.dom.section;
+    const meta = {
+      libraries: ["Local Libraries", "Folders on your brain"],
+      servers: ["Media Servers", "Jellyfin, Emby, Plex & WebDAV"],
+      plugins: ["Plugins", "Sandboxed Wasm components"],
+    }[key];
+    const section = element("section", "setup-section source-section");
+    section.id = `${key}-section`;
+    section.dataset.source = key;
+    section.hidden = true;
+    const alert = element("div", "inline-alert");
+    alert.setAttribute("role", "alert");
+    alert.hidden = true;
+    const locked = element("article", "slot-card");
+    locked.hidden = true;
+    const notice = element("div", "source-notice");
+    notice.hidden = true;
+    const list = element("div", "source-list");
+    const add = key === "libraries" ? buildLibraryAddCard() : key === "servers" ? buildServerAddCard() : buildPluginAddCard();
+    add.card.hidden = true;
+    section.append(sourceSectionHead(meta[0], meta[1]), alert, locked, notice, list, add.card);
+    src.dom = { section, alert, locked, notice, list, add, noticeFor: undefined };
+    return section;
+  }
+
+  function ensureSourceSections() {
+    return SOURCE_KEYS.map((key) => ensureSourceSection(key));
+  }
+
+  function populateSourceNotice(key) {
+    const src = sources[key];
+    const dom = src.dom;
+    if (key === "libraries") {
+      const readOnly = src.data && !src.data.configWritable;
+      const sig = readOnly ? "ro" : "";
+      if (dom.noticeFor === sig) return;
+      dom.noticeFor = sig;
+      dom.notice.hidden = !readOnly;
+      dom.notice.replaceChildren(...(readOnly ? [(() => {
+        const card = element("article", "slot-card");
+        card.append(
+          element("p", "slot-desc", "This brain isn’t running from a velvet.toml file, so folders can’t be changed from your phone."),
+          hostCommandLine("Add one on the brain host with ", "velvet-brain library add <path>", "."),
+        );
+        return card;
+      })()] : []));
+      return;
+    }
+    if (key === "plugins") {
+      const builtin = src.data?.builtin || [];
+      const sig = JSON.stringify(builtin);
+      if (dom.noticeFor === sig) return;
+      dom.noticeFor = sig;
+      dom.notice.hidden = builtin.length === 0;
+      if (!builtin.length) {
+        dom.notice.replaceChildren();
+        return;
+      }
+      const details = element("details", "panel setup-optional source-builtin");
+      const summary = element("summary", "setup-optional-summary");
+      const left = element("span", "setup-optional-left");
+      left.append(
+        element("span", "setup-optional-title", "Built-in plugins"),
+        element("span", "setup-optional-meta", builtin.map((p) => p.name).join(", ")),
+      );
+      summary.append(left);
+      const listNode = element("div", "setup-optional-list");
+      for (const plugin of builtin) {
+        const card = element("article", "slot-card");
+        const sub = plugin.version ? `${plugin.id} · v${plugin.version}` : plugin.id;
+        card.append(
+          sourceCardHead({ name: plugin.name, tags: plugin.roles.map(pluginRoleLabel), sub, pill: plugin.loaded ? null : { label: "Not loaded", tone: "warn" } }),
+          pluginDetailRows(plugin),
+        );
+        listNode.append(card);
+      }
+      listNode.append(element("p", "slot-desc", "Built-in plugins update with the brain and can’t be removed here."));
+      details.append(summary, listNode);
+      dom.notice.replaceChildren(details);
+      return;
+    }
+    dom.notice.hidden = true;
+  }
+
+  function populateSource(key) {
+    const src = sources[key];
+    const dom = src.dom;
+    if (!dom) return;
+    const visible = !src.unsupported && Boolean(src.data || src.locked || src.error);
+    dom.section.hidden = !visible;
+    renderInlineAlert(dom.alert, visible ? src.error?.message || null : null, src.error?.hint || null);
+    dom.locked.hidden = !(visible && src.locked);
+    if (!dom.locked.hidden) populateSourceLocked(dom.locked, key);
+    const ready = visible && Boolean(src.data);
+    dom.add.card.hidden = !ready || (key === "libraries" && !src.data.configWritable);
+    if (!ready) {
+      dom.notice.hidden = true;
+      dom.noticeFor = undefined;
+      if (src.order) {
+        dom.list.replaceChildren();
+        src.cards.clear();
+        src.order = "";
+      }
+      return;
+    }
+    populateSourceNotice(key);
+    const items = sourceItems(key);
+    const wanted = new Set(items.map((item) => item.id));
+    for (const id of [...src.cards.keys()]) {
+      if (!wanted.has(id)) src.cards.delete(id);
+    }
+    const cards = items.map((item) => {
+      let card = src.cards.get(item.id);
+      if (!card) {
+        card = element("article", `slot-card source-card source-card-${key}`);
+        card.dataset.id = item.id;
+        src.cards.set(item.id, card);
+      }
+      return card;
+    });
+    // Reattach only when the set or order changes, so focus inside a card holds.
+    const order = items.map((item) => item.id).join("\n");
+    if (order !== src.order) {
+      dom.list.replaceChildren(...cards);
+      src.order = order;
+    }
+    items.forEach((item, index) => populateSourceCard(key, cards[index], item));
+    updateSourceForm(key);
+  }
+
+  function renderSource(key) {
+    populateSource(key);
+  }
+
+  function populateSourceSections() {
+    for (const key of SOURCE_KEYS) populateSource(key);
+  }
+
+  /* --- Local library actions --- */
+
+  function libraryAddRequest() {
+    const add = sources.libraries.dom.add;
+    const sentinel = add.sentinel.value.trim();
+    return {
+      path: add.path.value.trim(),
+      name: add.name.value.trim().slice(0, SOURCE_NAME_MAX),
+      kind: sources.libraries.form.kind,
+      removable: add.removable.checked === true,
+      sentinel: sentinel || null,
+    };
+  }
+
+  async function submitLibraryForm() {
+    const src = sources.libraries;
+    const form = src.form;
+    const add = src.dom.add;
+    if (form.busy) return;
+    const req = libraryAddRequest();
+    if (!req.path) {
+      form.feedback = { state: "error", message: "Type the folder’s path on the brain first." };
+      add.path.setAttribute("aria-invalid", "true");
+      updateSourceForm("libraries");
+      add.path.focus();
+      return;
+    }
+    const passed = form.test && form.testKey === libraryTestKey() && form.test.status !== "blocked";
+    if (passed) return addLibrary(req);
+    return testLibrary(req);
+  }
+
+  async function testLibrary(req) {
+    const src = sources.libraries;
+    const form = src.form;
+    const gen = form.gen;
+    const key = libraryTestKey();
+    form.busy = "testing";
+    form.feedback = null;
+    form.test = null;
+    form.testKey = null;
+    updateSourceForm("libraries");
+    try {
+      const body = { path: req.path, removable: req.removable };
+      if (req.sentinel) body.sentinel = req.sentinel;
+      const res = await apiJson(`${SOURCE_PATHS.libraries}/test`, { method: "POST", body, timeoutMs: 15000 });
+      if (gen !== form.gen) return;
+      form.test = toDiagnostic(res);
+      form.testKey = key;
+      haptic(form.test.status === "blocked" ? 18 : 12);
+      if (form.test.status !== "blocked" && !src.dom.add.name.value.trim()) {
+        const leaf = req.path.replace(/[\\/]+$/, "").split(/[\\/]/).pop();
+        if (leaf) src.dom.add.name.value = leaf.slice(0, SOURCE_NAME_MAX);
+      }
+      if (form.test.status === "blocked") src.dom.add.path.setAttribute("aria-invalid", "true");
+    } catch (err) {
+      if (gen !== form.gen) return;
+      if (isSourceRouteMissing(err)) {
+        form.busy = null;
+        src.unsupported = true;
+        renderSource("libraries");
+        return;
+      }
+      if (!requestSetupUnlock(err)) {
+        form.feedback = sourceErrorFeedback(err, "Couldn’t test this folder.");
+        if (err.code === "INVALID_LIBRARY" || err.status === 422) src.dom.add.path.setAttribute("aria-invalid", "true");
+      }
+    }
+    form.busy = null;
+    updateSourceForm("libraries");
+    if (form.test && form.test.status !== "blocked") src.dom.add.save.focus();
+  }
+
+  async function addLibrary(req) {
+    const src = sources.libraries;
+    const form = src.form;
+    const gen = form.gen;
+    form.busy = "saving";
+    form.feedback = null;
+    updateSourceForm("libraries");
+    try {
+      const body = { name: req.name || req.path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "Library", path: req.path, kind: req.kind, removable: req.removable };
+      if (req.sentinel) body.sentinel = req.sentinel;
+      const res = await apiJson(SOURCE_PATHS.libraries, { method: "POST", body, timeoutMs: 20000 });
+      const info = toLibraryInfo(res?.library);
+      if (info && src.data) {
+        const index = src.data.libraries.findIndex((l) => l.id === info.id);
+        if (index >= 0) src.data.libraries[index] = info;
+        else src.data.libraries.push(info);
+        const ui = getSourceUi("libraries", info.id);
+        ui.watchScan = info.enabled;
+        ui.feedback = { state: "ok", message: `${info.name} added`, hint: info.enabled ? "Scanning it now. Titles appear as they’re matched." : null };
+      }
+      if (gen === form.gen) {
+        form.open = false;
+        form.busy = null;
+        form.test = null;
+        form.testKey = null;
+        clearSourceInputs("libraries", { all: true });
+      }
+      haptic(14);
+      toast(`${info?.name || "Folder"} added`);
+      renderSource("libraries");
+      const newBtn = info ? getSourceUi("libraries", info.id).buttons.rescan : null;
+      (newBtn && !newBtn.disabled ? newBtn : src.dom.add.addBtn).focus();
+      if (res?.setup_completed) loadSetupStatus({ silent: true });
+      startLibraryPoll();
+    } catch (err) {
+      if (gen !== form.gen) return;
+      form.busy = null;
+      if (isSourceRouteMissing(err)) {
+        src.unsupported = true;
+        renderSource("libraries");
+        return;
+      }
+      if (!requestSetupUnlock(err)) {
+        form.feedback = sourceErrorFeedback(err, "Couldn’t add this folder.");
+        // The folder changed under us or a policy check failed: make the viewer test again.
+        form.test = null;
+        form.testKey = null;
+        if (err.code === "CONFIG_NOT_FILE_BACKED") loadSource("libraries");
+      }
+      updateSourceForm("libraries");
+    }
+  }
+
+  async function toggleLibrary(lib) {
+    const ui = getSourceUi("libraries", lib.id);
+    if (ui.busy) return;
+    const next = !lib.enabled;
+    ui.busy = "toggle";
+    ui.focusAction = "toggle";
+    ui.confirmRemove = false;
+    ui.feedback = null;
+    rerenderSourceCard("libraries", lib.id);
+    try {
+      const res = await apiJson(`${SOURCE_PATHS.libraries}/${encodeURIComponent(lib.id)}`, { method: "PATCH", body: { enabled: next }, timeoutMs: 15000 });
+      const info = toLibraryInfo(res?.library);
+      const data = sources.libraries.data;
+      if (info && data) {
+        const index = data.libraries.findIndex((l) => l.id === lib.id);
+        if (index >= 0) data.libraries[index] = info;
+      }
+      ui.busy = null;
+      ui.watchScan = next;
+      haptic(10);
+      toast(next ? `${lib.name} is on` : `${lib.name} is off`);
+      if (next) startLibraryPoll();
+    } catch (err) {
+      ui.busy = null;
+      if (!requestSetupUnlock(err)) {
+        ui.feedback = sourceErrorFeedback(err, next ? `Couldn’t turn on ${lib.name}.` : `Couldn’t turn off ${lib.name}.`);
+        if (err.code === "LIBRARY_NOT_FOUND") loadSource("libraries");
+      }
+    }
+    rerenderSourceCard("libraries", lib.id);
+  }
+
+  async function rescanLibrary(lib) {
+    const ui = getSourceUi("libraries", lib.id);
+    if (ui.busy) return;
+    ui.busy = "rescan";
+    ui.focusAction = "rescan";
+    ui.confirmRemove = false;
+    ui.feedback = null;
+    rerenderSourceCard("libraries", lib.id);
+    try {
+      const res = await apiJson(`${SOURCE_PATHS.libraries}/${encodeURIComponent(lib.id)}/rescan`, { method: "POST", timeoutMs: 15000 });
+      ui.busy = null;
+      const state = cleanText(res?.state) || "queued";
+      const current = findSourceItem("libraries", lib.id);
+      if (current) current.scan.state = state === "running" ? "running" : "queued";
+      ui.watchScan = true;
+      ui.feedback = {
+        state: "info",
+        message: res?.coalesced ? "Already scanning. Velvet will include this folder." : state === "running" ? "Rescanning…" : "Rescan queued",
+        hint: "Counts update here as files are matched.",
+      };
+      haptic(10);
+      startLibraryPoll();
+    } catch (err) {
+      ui.busy = null;
+      if (!requestSetupUnlock(err)) {
+        ui.feedback = sourceErrorFeedback(err, `Couldn’t rescan ${lib.name}.`);
+        if (err.code === "LIBRARY_NOT_FOUND" || err.code === "LIBRARY_DISABLED") loadSource("libraries");
+      }
+    }
+    rerenderSourceCard("libraries", lib.id);
+  }
+
+  function libraryScanActive() {
+    return sourceItems("libraries").some((l) => l.scan.state === "running" || l.scan.state === "queued");
+  }
+
+  /** Once a watched scan settles, say how it went in place of "Rescanning…". */
+  function settleLibraryScans() {
+    for (const lib of sourceItems("libraries")) {
+      const ui = sources.libraries.ui.get(lib.id);
+      if (!ui?.watchScan || lib.scan.state === "running" || lib.scan.state === "queued") continue;
+      ui.watchScan = false;
+      const counts = libraryCountsLine(lib);
+      if (lib.scan.lastResult === "superseded") continue;
+      ui.feedback = lib.status === "online"
+        ? { state: "ok", message: "Scan finished", hint: counts }
+        : { state: "warn", message: "Scan finished, but the folder isn’t online.", hint: lib.diagnostic?.issue?.remediation || null };
+    }
+  }
+
+  function startLibraryPoll() {
+    libraryPoll.until = Date.now() + SOURCE_POLL_LIMIT_MS;
+    if (!libraryPoll.timer) scheduleLibraryPoll();
+  }
+
+  function scheduleLibraryPoll() {
+    clearTimeout(libraryPoll.timer);
+    libraryPoll.timer = 0;
+    if (!setupSheet.open || Date.now() > libraryPoll.until) return;
+    libraryPoll.timer = setTimeout(async () => {
+      libraryPoll.timer = 0;
+      if (!setupSheet.open) return;
+      await loadSource("libraries");
+      const watching = [...sources.libraries.ui.values()].some((ui) => ui.watchScan);
+      if (libraryScanActive() || watching) scheduleLibraryPoll();
+    }, sourcePollMs);
+  }
+
+  /* --- Media server actions --- */
+
+  function serverCredentials() {
+    const add = sources.servers.dom.add;
+    const kind = sources.servers.form.kind;
+    const jellyfin = kind === "jellyfin" || kind === "emby";
+    const creds = {};
+    if ((jellyfin && !sources.servers.form.useToken) || kind === "webdav") {
+      const username = add.username.value.trim();
+      const password = add.password.value;
+      if (username) creds.username = username;
+      if (password) creds.password = password;
+    } else {
+      const token = add.token.value.trim();
+      if (token) creds.token = token;
+    }
+    return creds;
+  }
+
+  function serverFormProblem() {
+    const add = sources.servers.dom.add;
+    const kind = sources.servers.form.kind;
+    const url = add.url.value.trim();
+    if (!url) return { field: add.url, message: "Paste the server’s link first." };
+    let parsed = null;
+    try { parsed = new URL(url); } catch { /* handled below */ }
+    if (!parsed || (parsed.protocol !== "https:" && parsed.protocol !== "http:")) return { field: add.url, message: "That isn’t a valid server link." };
+    if (parsed.protocol !== "https:") {
+      return { field: add.url, message: "Your phone can add https:// servers only.", hint: "Home-network servers are added on the brain host (see below)." };
+    }
+    const jellyfin = kind === "jellyfin" || kind === "emby";
+    const creds = serverCredentials();
+    if (kind === "plex" && !creds.token) return { field: add.token, message: "Paste your Plex token." };
+    if (jellyfin && sources.servers.form.useToken && !creds.token) return { field: add.token, message: "Paste the API key." };
+    if (jellyfin && !sources.servers.form.useToken && (!creds.username || !creds.password)) {
+      return { field: creds.username ? add.password : add.username, message: "Enter your username and password." };
+    }
+    return null;
+  }
+
+  function serverKindWire(kind) {
+    return SERVER_KINDS.find((k) => k.value === kind)?.wire || "jellyfin";
+  }
+
+  async function testServerForm() {
+    const src = sources.servers;
+    const form = src.form;
+    const add = src.dom.add;
+    if (form.busy) return;
+    const problem = serverFormProblem();
+    if (problem) {
+      form.feedback = { state: "error", message: problem.message, hint: problem.hint || null };
+      problem.field.setAttribute("aria-invalid", "true");
+      updateSourceForm("servers");
+      problem.field.focus();
+      return;
+    }
+    const gen = form.gen;
+    form.busy = "checking";
+    form.feedback = null;
+    form.test = null;
+    updateSourceForm("servers");
+    try {
+      const body = { kind: serverKindWire(form.kind), url: add.url.value.trim(), ...serverCredentials() };
+      const res = await apiJson(`${SOURCE_PATHS.servers}/validate`, { method: "POST", body, timeoutMs: 25000 });
+      if (gen !== form.gen) return;
+      form.test = {
+        valid: res?.valid === true,
+        status: (cleanText(res?.status) || "").toLowerCase(),
+        problem: cleanText(res?.problem),
+        server_name: cleanText(res?.server_name),
+        server_version: cleanText(res?.server_version),
+        libraries: cleanList(res?.libraries),
+        warning: cleanText(res?.warning),
+      };
+      if (form.test.valid && form.test.server_name && !add.name.value.trim()) add.name.value = form.test.server_name.slice(0, SOURCE_NAME_MAX);
+      haptic(form.test.valid ? 12 : 18);
+    } catch (err) {
+      if (gen !== form.gen) return;
+      if (isSourceRouteMissing(err)) {
+        form.busy = null;
+        src.unsupported = true;
+        renderSource("servers");
+        return;
+      }
+      if (!requestSetupUnlock(err)) {
+        form.feedback = sourceErrorFeedback(err, "Couldn’t test this server.");
+        if (err.code === "INVALID_ADAPTER") add.url.setAttribute("aria-invalid", "true");
+      }
+    }
+    form.busy = null;
+    updateSourceForm("servers");
+  }
+
+  async function saveServerForm() {
+    const src = sources.servers;
+    const form = src.form;
+    const add = src.dom.add;
+    if (form.busy) return;
+    if (sourceAtLimit("servers")) {
+      updateSourceForm("servers");
+      return;
+    }
+    const problem = serverFormProblem();
+    if (problem) {
+      form.feedback = { state: "error", message: problem.message, hint: problem.hint || null };
+      problem.field.setAttribute("aria-invalid", "true");
+      updateSourceForm("servers");
+      problem.field.focus();
+      return;
+    }
+    const gen = form.gen;
+    form.busy = "saving";
+    form.feedback = null;
+    updateSourceForm("servers");
+    const body = { kind: serverKindWire(form.kind), url: add.url.value.trim(), validate: true, ...serverCredentials() };
+    const name = add.name.value.trim().slice(0, SOURCE_NAME_MAX);
+    if (name) body.name = name;
+    try {
+      const res = await apiJson(SOURCE_PATHS.servers, { method: "POST", body, timeoutMs: 30000 });
+      // The brain has the credentials now; scrub them from the page right away.
+      clearSourceInputs("servers");
+      const info = toServerInfo(res?.adapter);
+      if (info && src.data) {
+        const index = src.data.servers.findIndex((s) => s.id === info.id);
+        if (index >= 0) src.data.servers[index] = info;
+        else src.data.servers.push(info);
+        getSourceUi("servers", info.id).feedback = {
+          state: res?.warning ? "warn" : "ok",
+          message: res?.warning || (res?.validated === true ? `${info.name} added and verified` : `${info.name} added`),
+          hint: res?.persisted === false ? "Saved until the brain restarts. It couldn’t be written to the brain’s secrets file." : null,
+        };
+      }
+      if (gen === form.gen) {
+        form.open = false;
+        form.busy = null;
+        form.test = null;
+        form.useToken = false;
+        clearSourceInputs("servers", { all: true });
+      }
+      haptic(14);
+      toast(`${info?.name || "Server"} added`);
+      renderSource("servers");
+      const syncBtn = info ? getSourceUi("servers", info.id).buttons.sync : null;
+      (syncBtn && !syncBtn.disabled ? syncBtn : add.addBtn).focus();
+      loadSetupStatus({ silent: true });
+      // Import its titles straight away; the card shows progress and the receipt.
+      if (info?.enabled) syncServer(info);
+    } catch (err) {
+      if (gen !== form.gen) return;
+      form.busy = null;
+      clearSourceInputs("servers");
+      if (isSourceRouteMissing(err)) {
+        src.unsupported = true;
+        renderSource("servers");
+        return;
+      }
+      if (!requestSetupUnlock(err)) {
+        form.feedback = sourceErrorFeedback(err, "Couldn’t add this server.");
+        if (err.code === "INVALID_ADAPTER") add.url.setAttribute("aria-invalid", "true");
+        if (err.code === "ADAPTER_LIMIT") loadSource("servers");
+      }
+      updateSourceForm("servers");
+    }
+  }
+
+  async function syncServer(server) {
+    const ui = getSourceUi("servers", server.id);
+    if (ui.busy) return;
+    ui.busy = "sync";
+    ui.confirmRemove = false;
+    rerenderSourceCard("servers", server.id);
+    try {
+      const res = await apiJson(`${SOURCE_PATHS.servers}/${encodeURIComponent(server.id)}/sync`, { method: "POST", timeoutMs: 180000 });
+      ui.busy = null;
+      ui.feedback = syncReceiptFeedback(res, server.name);
+      haptic(ui.feedback.state === "error" ? 18 : 12);
+      loadSource("servers");
+    } catch (err) {
+      ui.busy = null;
+      if (!requestSetupUnlock(err)) {
+        ui.feedback = sourceErrorFeedback(err, `Couldn’t sync ${server.name}.`);
+        if (err.code === "ADAPTER_NOT_FOUND") loadSource("servers");
+      }
+    }
+    rerenderSourceCard("servers", server.id);
+  }
+
+  async function checkServer(server) {
+    const ui = getSourceUi("servers", server.id);
+    if (ui.busy) return;
+    ui.busy = "check";
+    ui.focusAction = "check";
+    ui.confirmRemove = false;
+    ui.feedback = null;
+    rerenderSourceCard("servers", server.id);
+    try {
+      const res = await apiJson(`${SOURCE_PATHS.servers}/validate`, { method: "POST", body: { id: server.id }, timeoutMs: 25000 });
+      ui.busy = null;
+      const valid = res?.valid === true;
+      const current = findSourceItem("servers", server.id);
+      if (current) {
+        current.status = (cleanText(res?.status) || (valid ? "ok" : "invalid")).toLowerCase();
+        current.problem = valid ? null : cleanText(res?.problem);
+      }
+      const libs = cleanList(res?.libraries);
+      ui.feedback = valid
+        ? { state: "ok", message: `${server.name} answered`, hint: [cleanText(res?.server_version) ? `Version ${res.server_version}` : null, libs.length ? `Libraries: ${libs.join(", ")}` : null].filter(Boolean).join(" · ") || null }
+        : { state: "error", message: cleanText(res?.problem) || `${server.name} didn’t pass the check.`, hint: res?.status === "unreachable" ? "Check that the server is online and reachable from your brain." : null };
+      haptic(valid ? 12 : 18);
+    } catch (err) {
+      ui.busy = null;
+      if (!requestSetupUnlock(err)) {
+        ui.feedback = sourceErrorFeedback(err, `Couldn’t check ${server.name}.`);
+        if (err.code === "ADAPTER_NOT_FOUND") loadSource("servers");
+      }
+    }
+    rerenderSourceCard("servers", server.id);
+  }
+
+  /* --- Plugin actions --- */
+
+  async function installPluginForm() {
+    const src = sources.plugins;
+    const form = src.form;
+    const add = src.dom.add;
+    if (form.busy) return;
+    const sha = normalizeSha256(add.sha.value);
+    if (sha === null) {
+      form.feedback = { state: "error", message: "A SHA-256 is 64 characters, 0–9 and a–f.", hint: "Copy it from the publisher’s release page." };
+      add.sha.setAttribute("aria-invalid", "true");
+      updateSourceForm("plugins");
+      add.sha.focus();
+      return;
+    }
+    if (sha) add.sha.value = sha;
+    const urlProblem = pluginUrlProblem(add.url.value, Boolean(sha));
+    if (urlProblem) {
+      form.feedback = { state: "error", message: urlProblem };
+      add.url.setAttribute("aria-invalid", "true");
+      updateSourceForm("plugins");
+      add.url.focus();
+      return;
+    }
+    if (sourceAtLimit("plugins")) {
+      updateSourceForm("plugins");
+      return;
+    }
+    const gen = form.gen;
+    form.busy = "installing";
+    form.feedback = null;
+    updateSourceForm("plugins");
+    const body = { url: add.url.value.trim() };
+    if (sha) body.sha256 = sha;
+    try {
+      const res = await apiJson(`${SOURCE_PATHS.plugins}/install`, { method: "POST", body, timeoutMs: 120000 });
+      const installed = (Array.isArray(res?.installed) ? res.installed : []).map(toPluginInfo).filter(Boolean);
+      const line = pluginVerificationLine(res);
+      for (const plugin of installed) {
+        getSourceUi("plugins", plugin.id).feedback = { state: "ok", message: `${plugin.name} installed`, hint: line };
+      }
+      if (src.data) {
+        for (const plugin of installed.filter((p) => !p.bundled)) {
+          const index = src.data.installed.findIndex((p) => p.id === plugin.id);
+          if (index >= 0) src.data.installed[index] = plugin;
+          else src.data.installed.push(plugin);
+        }
+      }
+      if (gen === form.gen) {
+        form.open = false;
+        form.busy = null;
+        clearSourceInputs("plugins", { all: true });
+      }
+      haptic(14);
+      toast(installed.length === 1 ? `${installed[0].name} installed` : `${installed.length} plugins installed`);
+      renderSource("plugins");
+      add.addBtn.focus();
+      loadSource("plugins");
+      loadSetupStatus({ silent: true });
+    } catch (err) {
+      if (gen !== form.gen) return;
+      form.busy = null;
+      if (isSourceRouteMissing(err)) {
+        src.unsupported = true;
+        renderSource("plugins");
+        return;
+      }
+      if (!requestSetupUnlock(err)) {
+        form.feedback = sourceErrorFeedback(err, "Couldn’t install this plugin.");
+        if (err.code === "CHECKSUM_MISMATCH" || (err.code === "INVALID_URL" && /sha256/i.test(err.detail || ""))) add.sha.setAttribute("aria-invalid", "true");
+        else if (err.code === "INVALID_URL") add.url.setAttribute("aria-invalid", "true");
+        if (err.code === "PLUGIN_LIMIT" || err.code === "ID_COLLISION") loadSource("plugins");
+      }
+      updateSourceForm("plugins");
+    }
+  }
+
+  /* --- Shared remove --- */
+
+  async function removeSourceItem(key, item) {
+    const src = sources[key];
+    const ui = getSourceUi(key, item.id);
+    if (ui.busy) return;
+    ui.busy = "remove";
+    ui.confirmRemove = false;
+    ui.feedback = null;
+    rerenderSourceCard(key, item.id);
+    const request = key === "servers"
+      ? apiJson(SOURCE_PATHS.servers, { method: "POST", body: { id: item.id, clear: true }, timeoutMs: 15000 })
+      : apiJson(`${SOURCE_PATHS[key]}/${encodeURIComponent(item.id)}`, { method: "DELETE", timeoutMs: key === "plugins" ? 30000 : 15000 });
+    try {
+      const res = await request;
+      if (src.data) {
+        if (key === "libraries") src.data.libraries = src.data.libraries.filter((l) => l.id !== item.id);
+        else if (key === "servers") src.data.servers = src.data.servers.filter((s) => s.id !== item.id);
+        else src.data.installed = src.data.installed.filter((p) => p.id !== item.id);
+      }
+      src.ui.delete(item.id);
+      haptic(10);
+      toast(res?.persisted === false ? `${item.name} removed until the brain restarts` : `${item.name} removed`);
+      renderSource(key);
+      if (!document.activeElement || document.activeElement === document.body) src.dom?.add.addBtn.focus({ preventScroll: true });
+      loadSource(key);
+      if (key === "libraries" && res?.needs_setup) loadSetupStatus({ silent: true });
+    } catch (err) {
+      ui.busy = null;
+      if (isSourceRouteMissing(err)) {
+        src.unsupported = true;
+        renderSource(key);
+        return;
+      }
+      if (!requestSetupUnlock(err)) {
+        ui.feedback = sourceErrorFeedback(err, `Couldn’t remove ${item.name}.`);
+        if (/_NOT_FOUND$|MANAGED_ON_HOST|BUNDLED|NOT_FILE_BACKED/.test(err.code || "")) loadSource(key);
+      }
+      rerenderSourceCard(key, item.id);
+    }
+  }
+
+  const setupSourcesTestHooks = {
+    sourcesView: () => sources,
+    loadSourceSections,
+    loadSource,
+    ensureSourceSections,
+    populateSourceSections,
+    resetSourceForms,
+    setSourcePollMs: (ms) => { sourcePollMs = ms; },
+    readLibrariesResponse,
+    readServersResponse,
+    readPluginsResponse,
+    toDiagnostic,
+    libraryPill,
+    libraryCountsLine,
+    libraryScanLine,
+    remediationTitle,
+    diagnosticSummary,
+    serverPill,
+    serverCountsLine,
+    syncReceiptFeedback,
+    normalizeSha256,
+    pluginUrlProblem,
+    pluginVerificationLine,
+    sourceErrorFeedback,
+    isSourceRouteMissing,
+  };
+
   /* ---------- Live Diagnostics & TV Audio Tuning ---------- */
 
   function updateDeviceAudioSegmentInPlace(segment, selectedValue, busy) {
@@ -8856,551 +10873,6 @@
     }
   }
 
-  /* ---------- Setup Parity: Local Libraries, Media Servers (Adapters), Plugins ---------- */
-
-  let localLibsData = null;
-  let localLibsLocked = null;
-  let localLibsUnsupported = false;
-  let localLibsSection = null;
-  let localLibsOpenForm = false;
-  let localLibsFeedback = null;
-
-  let adaptersData = null;
-  let adaptersLocked = null;
-  let adaptersUnsupported = false;
-  let adaptersSection = null;
-  let adaptersOpenForm = false;
-  let adaptersFeedback = null;
-
-  let pluginsData = null;
-  let pluginsLocked = null;
-  let pluginsUnsupported = false;
-  let pluginsSection = null;
-  let pluginsOpenForm = false;
-  let pluginsFeedback = null;
-
-  async function loadSetupLocalLibraries() {
-    try {
-      const data = await apiJson("/api/v1/setup/local-libraries", { timeoutMs: 10000 });
-      localLibsUnsupported = false;
-      localLibsLocked = null;
-      localLibsData = data;
-    } catch (err) {
-      if (isUnsupportedError(err)) localLibsUnsupported = true;
-      else if (isSetupTokenError(err)) localLibsLocked = err;
-    }
-    populateLocalLibrariesSection();
-  }
-
-  function ensureLocalLibrariesSection() {
-    if (!localLibsSection) localLibsSection = element("section", "setup-section");
-    return localLibsSection;
-  }
-
-  function populateLocalLibrariesSection() {
-    const section = localLibsSection;
-    if (!section) return;
-    if (localLibsUnsupported) {
-      section.hidden = true;
-      section.replaceChildren();
-      return;
-    }
-    section.hidden = false;
-    const nodes = [];
-    const head = element("div", "setup-section-head");
-    head.append(
-      element("h3", "setup-section-title", "Local Libraries"),
-      element("span", "setup-section-sub", "Folders on your Brain host"),
-    );
-    nodes.push(head);
-
-    if (localLibsLocked && !setupSessionUnlocked()) {
-      const card = element("article", "slot-card");
-      card.append(element("p", "slot-desc", "Unlock Brain settings above to view or manage local folders."));
-      const btn = element("button", "btn-secondary btn-compact", "Unlock");
-      btn.type = "button";
-      btn.addEventListener("click", () => { haptic(6); requestSetupUnlock(localLibsLocked); });
-      const row = element("div", "action-row");
-      row.append(btn);
-      card.append(row);
-      nodes.push(card);
-      section.replaceChildren(...nodes);
-      return;
-    }
-
-    const libs = Array.isArray(localLibsData?.libraries) ? localLibsData.libraries : [];
-    for (const lib of libs) {
-      const card = element("article", "slot-card");
-      card.dataset.configured = String(lib.enabled !== false && lib.status === "ok");
-      const top = element("div", "slot-head");
-      const col = element("div", "slot-title-col");
-      const nameRow = element("div", "slot-name-row");
-      nameRow.append(element("h4", "slot-name", lib.name || lib.id));
-      if (lib.kind) nameRow.append(element("span", "slot-tag", lib.kind));
-      col.append(nameRow);
-      if (lib.path) col.append(element("p", "setup-meta-line", lib.path));
-      const count = Number(lib.counts?.matched ?? lib.counts?.items ?? 0);
-      const subParts = [count ? `${count} item${count === 1 ? "" : "s"}` : null, lib.scan?.scanning ? "Scanning…" : null].filter(Boolean);
-      if (subParts.length) col.append(element("p", "slot-desc", subParts.join(" · ")));
-      top.append(col);
-      if (lib.status && lib.status !== "ok") {
-        const pill = element("span", "status-pill", lib.status);
-        pill.dataset.tone = "warn";
-        top.append(pill);
-      }
-      card.append(top);
-      const actions = element("div", "action-row");
-      const rescan = element("button", "btn-secondary btn-compact", "Rescan");
-      rescan.type = "button";
-      rescan.addEventListener("click", async () => {
-        haptic();
-        rescan.disabled = true;
-        try {
-          await apiJson(`/api/v1/setup/local-libraries/${encodeURIComponent(lib.id)}/rescan`, { method: "POST", body: {}, timeoutMs: 15000 });
-          toast(`Rescanning ${lib.name || lib.id}`);
-          loadSetupLocalLibraries();
-        } catch (err) {
-          if (!requestSetupUnlock(err)) toast(err.detail || "Couldn’t start rescan");
-        } finally {
-          rescan.disabled = false;
-        }
-      });
-      const remove = element("button", "btn-ghost danger btn-compact", "Remove");
-      remove.type = "button";
-      remove.addEventListener("click", async () => {
-        haptic(8);
-        remove.disabled = true;
-        try {
-          await apiJson(`/api/v1/setup/local-libraries/${encodeURIComponent(lib.id)}`, { method: "DELETE", timeoutMs: 15000 });
-          toast(`Removed ${lib.name || lib.id}`);
-          loadSetupLocalLibraries();
-          loadSetupStatus({ silent: true });
-        } catch (err) {
-          if (!requestSetupUnlock(err)) toast(err.detail || "Couldn’t remove library");
-          remove.disabled = false;
-        }
-      });
-      actions.append(rescan, remove);
-      card.append(actions);
-      nodes.push(card);
-    }
-
-    const addCard = element("article", "slot-card");
-    if (!localLibsOpenForm) {
-      const btn = element("button", "btn-secondary btn-compact", "Add local folder");
-      btn.type = "button";
-      btn.addEventListener("click", () => { haptic(6); localLibsOpenForm = true; localLibsFeedback = null; populateLocalLibrariesSection(); });
-      const row = element("div", "action-row");
-      row.append(btn);
-      addCard.append(row);
-    } else {
-      const form = element("form", "setup-manage-form");
-      form.noValidate = true;
-      const nameIn = element("input", "secret-input");
-      nameIn.placeholder = "Folder name (e.g. Movies)";
-      const pathIn = element("input", "secret-input");
-      pathIn.placeholder = "Path on Brain host (e.g. /media/movies)";
-      const kindSel = element("select", "setup-select");
-      for (const [val, lbl] of [["movies", "Movies"], ["tv", "Series"], ["anime", "Anime"], ["mixed", "Mixed"]]) {
-        const opt = element("option", "", lbl);
-        opt.value = val;
-        kindSel.append(opt);
-      }
-      const actions = element("div", "action-row");
-      const saveBtn = element("button", "btn-primary btn-compact", "Add folder");
-      saveBtn.type = "submit";
-      const testBtn = element("button", "btn-secondary btn-compact", "Test path");
-      testBtn.type = "button";
-      const cancelBtn = element("button", "btn-ghost btn-compact", "Cancel");
-      cancelBtn.type = "button";
-      cancelBtn.addEventListener("click", () => { haptic(6); localLibsOpenForm = false; localLibsFeedback = null; populateLocalLibrariesSection(); });
-      testBtn.addEventListener("click", async () => {
-        haptic();
-        const path = pathIn.value.trim();
-        if (!path) { localLibsFeedback = { state: "error", message: "Enter a folder path first." }; populateLocalLibrariesSection(); return; }
-        testBtn.disabled = true;
-        try {
-          const res = await apiJson("/api/v1/setup/local-libraries/test", { method: "POST", body: { path }, timeoutMs: 12000 });
-          localLibsFeedback = { state: res?.ok !== false ? "ok" : "warn", message: res?.message || (res?.ok !== false ? "Folder is readable." : "Folder check returned a warning.") };
-        } catch (err) {
-          if (!requestSetupUnlock(err)) localLibsFeedback = { state: "error", message: err.detail || "Path check failed.", hint: err.hint || null };
-        } finally {
-          testBtn.disabled = false;
-          populateLocalLibrariesSection();
-        }
-      });
-      form.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        haptic();
-        const name = nameIn.value.trim();
-        const path = pathIn.value.trim();
-        if (!name || !path) { localLibsFeedback = { state: "error", message: "Enter both a name and folder path." }; populateLocalLibrariesSection(); return; }
-        saveBtn.disabled = true;
-        try {
-          await apiJson("/api/v1/setup/local-libraries", { method: "POST", body: { name, path, kind: kindSel.value }, timeoutMs: 15000 });
-          localLibsOpenForm = false;
-          localLibsFeedback = null;
-          toast(`Added ${name}`);
-          loadSetupLocalLibraries();
-          loadSetupStatus({ silent: true });
-        } catch (err) {
-          if (!requestSetupUnlock(err)) localLibsFeedback = { state: "error", message: err.detail || "Couldn’t add folder.", hint: err.hint || null };
-          saveBtn.disabled = false;
-          populateLocalLibrariesSection();
-        }
-      });
-      actions.append(saveBtn, testBtn, cancelBtn);
-      form.append(nameIn, pathIn, kindSel, actions);
-      addCard.append(form);
-    }
-    const fb = buildFeedbackNode(localLibsFeedback, "locallibs");
-    if (fb) addCard.append(fb);
-    nodes.push(addCard);
-    section.replaceChildren(...nodes);
-  }
-
-  async function loadSetupAdapters() {
-    try {
-      const data = await apiJson("/api/v1/setup/adapters", { timeoutMs: 10000 });
-      adaptersUnsupported = false;
-      adaptersLocked = null;
-      adaptersData = data;
-    } catch (err) {
-      if (isUnsupportedError(err)) adaptersUnsupported = true;
-      else if (isSetupTokenError(err)) adaptersLocked = err;
-    }
-    populateAdaptersSection();
-  }
-
-  function ensureAdaptersSection() {
-    if (!adaptersSection) adaptersSection = element("section", "setup-section");
-    return adaptersSection;
-  }
-
-  function populateAdaptersSection() {
-    const section = adaptersSection;
-    if (!section) return;
-    if (adaptersUnsupported) {
-      section.hidden = true;
-      section.replaceChildren();
-      return;
-    }
-    section.hidden = false;
-    const nodes = [];
-    const head = element("div", "setup-section-head");
-    head.append(
-      element("h3", "setup-section-title", "Media Servers"),
-      element("span", "setup-section-sub", "Jellyfin · Plex · WebDAV"),
-    );
-    nodes.push(head);
-
-    if (adaptersLocked && !setupSessionUnlocked()) {
-      const card = element("article", "slot-card");
-      card.append(element("p", "slot-desc", "Unlock Brain settings above to view or connect Jellyfin, Plex, or WebDAV servers."));
-      const btn = element("button", "btn-secondary btn-compact", "Unlock");
-      btn.type = "button";
-      btn.addEventListener("click", () => { haptic(6); requestSetupUnlock(adaptersLocked); });
-      const row = element("div", "action-row");
-      row.append(btn);
-      card.append(row);
-      nodes.push(card);
-      section.replaceChildren(...nodes);
-      return;
-    }
-
-    const list = Array.isArray(adaptersData?.adapters) ? adaptersData.adapters : [];
-    for (const adapter of list) {
-      const card = element("article", "slot-card");
-      card.dataset.configured = String(adapter.status === "ok" || adapter.enabled !== false);
-      const top = element("div", "slot-head");
-      const col = element("div", "slot-title-col");
-      const nameRow = element("div", "slot-name-row");
-      nameRow.append(element("h4", "slot-name", adapter.name || adapter.id));
-      if (adapter.kind) nameRow.append(element("span", "slot-tag", adapter.kind));
-      col.append(nameRow);
-      if (adapter.origin) col.append(element("p", "setup-meta-line", adapter.origin));
-      if (adapter.problem) col.append(element("p", "field-error", adapter.problem));
-      top.append(col);
-      if (adapter.status === "invalid" || adapter.status === "unreachable") {
-        const info = formatStatusPill(adapter.status);
-        const pill = element("span", "status-pill", info.label);
-        pill.dataset.tone = info.tone;
-        top.append(pill);
-      }
-      card.append(top);
-      const actions = element("div", "action-row");
-      const syncBtn = element("button", "btn-secondary btn-compact", "Sync");
-      syncBtn.type = "button";
-      syncBtn.addEventListener("click", async () => {
-        haptic();
-        syncBtn.disabled = true;
-        try {
-          await apiJson(`/api/v1/setup/adapters/${encodeURIComponent(adapter.id)}/sync`, { method: "POST", body: {}, timeoutMs: 25000 });
-          toast(`Synced ${adapter.name || adapter.id}`);
-          loadSetupAdapters();
-        } catch (err) {
-          if (!requestSetupUnlock(err)) toast(err.detail || "Couldn’t sync server");
-        } finally {
-          syncBtn.disabled = false;
-        }
-      });
-      const testBtn = element("button", "btn-ghost btn-compact", "Test");
-      testBtn.type = "button";
-      testBtn.addEventListener("click", async () => {
-        haptic();
-        testBtn.disabled = true;
-        try {
-          const res = await apiJson("/api/v1/setup/adapters/validate", { method: "POST", body: { id: adapter.id }, timeoutMs: 15000 });
-          toast(res?.valid ? `Connected to ${res.server_name || adapter.name}` : (res?.problem || "Server check failed"));
-          loadSetupAdapters();
-        } catch (err) {
-          if (!requestSetupUnlock(err)) toast(err.detail || "Server check failed");
-        } finally {
-          testBtn.disabled = false;
-        }
-      });
-      const rmBtn = element("button", "btn-ghost danger btn-compact", "Remove");
-      rmBtn.type = "button";
-      rmBtn.addEventListener("click", async () => {
-        haptic(8);
-        rmBtn.disabled = true;
-        try {
-          await apiJson("/api/v1/setup/adapters", { method: "POST", body: { id: adapter.id, clear: true, validate: false }, timeoutMs: 15000 });
-          toast(`Removed ${adapter.name || adapter.id}`);
-          loadSetupAdapters();
-          loadSetupStatus({ silent: true });
-        } catch (err) {
-          if (!requestSetupUnlock(err)) toast(err.detail || "Couldn’t remove server");
-          rmBtn.disabled = false;
-        }
-      });
-      actions.append(syncBtn, testBtn, rmBtn);
-      card.append(actions);
-      nodes.push(card);
-    }
-
-    const addCard = element("article", "slot-card");
-    if (!adaptersOpenForm) {
-      const btn = element("button", "btn-secondary btn-compact", "Connect media server");
-      btn.type = "button";
-      btn.addEventListener("click", () => { haptic(6); adaptersOpenForm = true; adaptersFeedback = null; populateAdaptersSection(); });
-      const row = element("div", "action-row");
-      row.append(btn);
-      addCard.append(row);
-    } else {
-      const form = element("form", "setup-manage-form");
-      form.noValidate = true;
-      const kindSel = element("select", "setup-select");
-      for (const [val, lbl] of [["jellyfin", "Jellyfin"], ["plex", "Plex"], ["webdav", "WebDAV"]]) {
-        const opt = element("option", "", lbl);
-        opt.value = val;
-        kindSel.append(opt);
-      }
-      const nameIn = element("input", "secret-input");
-      nameIn.placeholder = "Server name (optional)";
-      const urlIn = element("input", "secret-input");
-      urlIn.placeholder = "Server URL (e.g. http://192.168.1.10:8096)";
-      const tokenIn = element("input", "secret-input");
-      tokenIn.type = "password";
-      tokenIn.placeholder = "API key / Plex token (or leave blank for WebDAV)";
-      const userIn = element("input", "secret-input");
-      userIn.placeholder = "WebDAV username (optional)";
-      const passIn = element("input", "secret-input");
-      passIn.type = "password";
-      passIn.placeholder = "WebDAV password (optional)";
-      const syncCredFields = () => {
-        const isDav = kindSel.value === "webdav";
-        tokenIn.hidden = isDav;
-        userIn.hidden = !isDav;
-        passIn.hidden = !isDav;
-      };
-      kindSel.addEventListener("change", syncCredFields);
-      syncCredFields();
-      const actions = element("div", "action-row");
-      const saveBtn = element("button", "btn-primary btn-compact", "Save & Verify");
-      saveBtn.type = "submit";
-      const cancelBtn = element("button", "btn-ghost btn-compact", "Cancel");
-      cancelBtn.type = "button";
-      cancelBtn.addEventListener("click", () => { haptic(6); adaptersOpenForm = false; adaptersFeedback = null; populateAdaptersSection(); });
-      form.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        haptic();
-        const url = urlIn.value.trim();
-        if (!url) { adaptersFeedback = { state: "error", message: "Enter a server URL first." }; populateAdaptersSection(); return; }
-        const body = { kind: kindSel.value, url, validate: true, persist: true };
-        if (nameIn.value.trim()) body.name = nameIn.value.trim();
-        if (kindSel.value === "webdav") {
-          if (userIn.value.trim()) body.username = userIn.value.trim();
-          if (passIn.value.trim()) body.password = passIn.value.trim();
-        } else if (tokenIn.value.trim()) {
-          body.token = tokenIn.value.trim();
-        }
-        saveBtn.disabled = true;
-        try {
-          await apiJson("/api/v1/setup/adapters", { method: "POST", body, timeoutMs: 25000 });
-          tokenIn.value = "";
-          passIn.value = "";
-          adaptersOpenForm = false;
-          adaptersFeedback = null;
-          toast("Media server connected");
-          loadSetupAdapters();
-          loadSetupStatus({ silent: true });
-        } catch (err) {
-          if (!requestSetupUnlock(err)) adaptersFeedback = { state: "error", message: err.detail || "Couldn’t connect media server.", hint: err.hint || null };
-          saveBtn.disabled = false;
-          populateAdaptersSection();
-        }
-      });
-      actions.append(saveBtn, cancelBtn);
-      form.append(kindSel, nameIn, urlIn, tokenIn, userIn, passIn, actions);
-      addCard.append(form);
-    }
-    const fb = buildFeedbackNode(adaptersFeedback, "adapters");
-    if (fb) addCard.append(fb);
-    nodes.push(addCard);
-    section.replaceChildren(...nodes);
-  }
-
-  async function loadSetupPlugins() {
-    try {
-      const data = await apiJson("/api/v1/setup/plugins", { timeoutMs: 10000 });
-      pluginsUnsupported = false;
-      pluginsLocked = null;
-      pluginsData = data;
-    } catch (err) {
-      if (isUnsupportedError(err)) pluginsUnsupported = true;
-      else if (isSetupTokenError(err)) pluginsLocked = err;
-    }
-    populatePluginsSection();
-  }
-
-  function ensurePluginsSection() {
-    if (!pluginsSection) pluginsSection = element("section", "setup-section");
-    return pluginsSection;
-  }
-
-  function populatePluginsSection() {
-    const section = pluginsSection;
-    if (!section) return;
-    if (pluginsUnsupported) {
-      section.hidden = true;
-      section.replaceChildren();
-      return;
-    }
-    section.hidden = false;
-    const nodes = [];
-    const head = element("div", "setup-section-head");
-    const list = Array.isArray(pluginsData?.plugins) ? pluginsData.plugins : [];
-    head.append(
-      element("h3", "setup-section-title", "Plugins"),
-      element("span", "setup-section-sub", list.length ? `${list.length} installed` : "Wasm components"),
-    );
-    nodes.push(head);
-
-    if (pluginsLocked && !setupSessionUnlocked()) {
-      const card = element("article", "slot-card");
-      card.append(element("p", "slot-desc", "Unlock Brain settings above to view or install Wasm plugins."));
-      const btn = element("button", "btn-secondary btn-compact", "Unlock");
-      btn.type = "button";
-      btn.addEventListener("click", () => { haptic(6); requestSetupUnlock(pluginsLocked); });
-      const row = element("div", "action-row");
-      row.append(btn);
-      card.append(row);
-      nodes.push(card);
-      section.replaceChildren(...nodes);
-      return;
-    }
-
-    if (list.length > 0) {
-      const details = element("details", "panel setup-optional");
-      const summary = element("summary", "setup-optional-summary");
-      const left = element("span", "setup-optional-left");
-      left.append(element("span", "setup-optional-title", "Installed plugins"), element("span", "setup-optional-meta", `${list.length}`));
-      summary.append(left);
-      const ul = element("ul", "plugin-list");
-      for (const p of list) {
-        const li = element("li", "plugin-item");
-        const label = p.version ? `${p.name || p.id} · v${p.version}` : (p.name || p.id);
-        li.append(element("span", "", label));
-        const right = element("span", "plugin-roles");
-        for (const role of p.roles || []) right.append(element("span", "micro-chip", role));
-        if (p.removable === true) {
-          const rm = element("button", "text-button compact-link", "Remove");
-          rm.type = "button";
-          rm.addEventListener("click", async () => {
-            haptic(8);
-            rm.disabled = true;
-            try {
-              await apiJson(`/api/v1/setup/plugins/${encodeURIComponent(p.id)}`, { method: "DELETE", timeoutMs: 20000 });
-              toast(`Removed ${p.name || p.id}`);
-              loadSetupPlugins();
-              loadSetupStatus({ silent: true });
-            } catch (err) {
-              if (!requestSetupUnlock(err)) toast(err.detail || "Couldn’t remove plugin");
-              rm.disabled = false;
-            }
-          });
-          right.append(rm);
-        }
-        li.append(right);
-        ul.append(li);
-      }
-      details.append(summary, ul);
-      nodes.push(details);
-    }
-
-    const addCard = element("article", "slot-card");
-    if (!pluginsOpenForm) {
-      const btn = element("button", "btn-secondary btn-compact", "Install plugin or pack");
-      btn.type = "button";
-      btn.addEventListener("click", () => { haptic(6); pluginsOpenForm = true; pluginsFeedback = null; populatePluginsSection(); });
-      const row = element("div", "action-row");
-      row.append(btn);
-      addCard.append(row);
-    } else {
-      const form = element("form", "setup-manage-form");
-      form.noValidate = true;
-      const urlIn = element("input", "secret-input");
-      urlIn.placeholder = "HTTPS plugin or .tar.gz release URL";
-      const shaIn = element("input", "secret-input");
-      shaIn.placeholder = "SHA-256 checksum (optional for GitHub releases)";
-      const actions = element("div", "action-row");
-      const saveBtn = element("button", "btn-primary btn-compact", "Install");
-      saveBtn.type = "submit";
-      const cancelBtn = element("button", "btn-ghost btn-compact", "Cancel");
-      cancelBtn.type = "button";
-      cancelBtn.addEventListener("click", () => { haptic(6); pluginsOpenForm = false; pluginsFeedback = null; populatePluginsSection(); });
-      form.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        haptic();
-        const url = urlIn.value.trim();
-        if (!url) { pluginsFeedback = { state: "error", message: "Enter an HTTPS plugin URL first." }; populatePluginsSection(); return; }
-        const body = { url };
-        if (shaIn.value.trim()) body.sha256 = shaIn.value.trim();
-        saveBtn.disabled = true;
-        try {
-          await apiJson("/api/v1/setup/plugins/install", { method: "POST", body, timeoutMs: 45000 });
-          pluginsOpenForm = false;
-          pluginsFeedback = null;
-          toast("Plugin installed");
-          loadSetupPlugins();
-          loadSetupStatus({ silent: true });
-        } catch (err) {
-          if (!requestSetupUnlock(err)) pluginsFeedback = { state: "error", message: err.detail || "Plugin install failed.", hint: err.hint || null };
-          saveBtn.disabled = false;
-          populatePluginsSection();
-        }
-      });
-      actions.append(saveBtn, cancelBtn);
-      form.append(urlIn, shaIn, actions);
-      addCard.append(form);
-    }
-    const fb = buildFeedbackNode(pluginsFeedback, "plugins");
-    if (fb) addCard.append(fb);
-    nodes.push(addCard);
-    section.replaceChildren(...nodes);
-  }
-
   /* ---------- Household Playback & Subtitle Preferences ---------- */
 
   const PLAYBACK_PREFS_PATH = "/api/v1/playback/prefs";
@@ -9794,9 +11266,7 @@
       } else {
         renderSetupTab();
         loadAddons();
-        loadSetupLocalLibraries();
-        loadSetupAdapters();
-        loadSetupPlugins();
+        loadSourceSections();
       }
     } catch (err) {
       setSetupToken(null);
@@ -9858,6 +11328,7 @@
     cancelAllOAuth();
     clearAllSetupPasswords();
     resetAddonForm();
+    resetSourceForms();
     for (const ui of addonUiState.values()) ui.confirmRemove = false;
     renderAddonSection();
     if (/^#(setup|diagnostics)(\?|$|&)/i.test(location.hash)) {
@@ -13249,6 +14720,7 @@
       openConnection,
       loadFeed,
       ...phoneTestHooks,
+      ...setupSourcesTestHooks,
       renderShelfGroups,
       SWATCH_BOOK,
       oklchOf,
