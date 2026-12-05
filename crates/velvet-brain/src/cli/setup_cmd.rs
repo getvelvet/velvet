@@ -797,15 +797,15 @@ mod tests {
 
     #[test]
     fn service_config_extraction_avoids_substring_false_positives() {
-        let plist = "<array><string>/bin/velvet-brain</string><string>serve</string><string>--config</string><string>/home/u/.config/velvet/velvet.toml.backup</string></array>";
+        let plist = "<array><string>/bin/velvet-brain</string><string>serve</string><string>--config</string><string>/home/user/.config/velvet/velvet.toml.backup</string></array>";
         assert_eq!(
             extract_service_config_arg(plist).as_deref(),
-            Some("/home/u/.config/velvet/velvet.toml.backup")
+            Some("/home/user/.config/velvet/velvet.toml.backup")
         );
-        let systemd = "ExecStart=\"/usr/local/bin/velvet-brain\" serve --config \"/home/u/.config/velvet/velvet.toml\"\n";
+        let systemd = "ExecStart=\"/usr/local/bin/velvet-brain\" serve --config \"/home/user/.config/velvet/velvet.toml\"\n";
         assert_eq!(
             extract_service_config_arg(systemd).as_deref(),
-            Some("/home/u/.config/velvet/velvet.toml")
+            Some("/home/user/.config/velvet/velvet.toml")
         );
         let xml = "<Arguments>serve --config &quot;C:\\Users\\a\\AppData\\Roaming\\Velvet\\velvet.toml&quot;</Arguments>";
         assert_eq!(
