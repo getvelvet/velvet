@@ -10,7 +10,9 @@ use anyhow::Result;
 use serde::Serialize;
 use turso::{Connection, Row, params};
 
-use crate::{ReleaseFactsRow, VelvetDb, commit_or_rollback, releases::write_facts};
+use crate::{
+    ReleaseFactsRow, VelvetDb, check_failpoint, releases::write_facts,
+};
 
 pub fn normalize_title(title: &str) -> String {
     crate::works::normalize_title(title)
@@ -119,6 +121,20 @@ pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
             (),
         )
         .await;
+    // Digest of the last published item content (unchanged items skip writes).
+    let mut has_digest = false;
+    {
+        let mut columns = conn.query("PRAGMA table_info(adapter_items)", ()).await?;
+        while let Some(row) = columns.next().await? {
+            if row.get::<String>(1)? == "sync_digest" {
+                has_digest = true;
+            }
+        }
+    }
+    if !has_digest {
+        conn.execute("ALTER TABLE adapter_items ADD COLUMN sync_digest TEXT", ())
+            .await?;
+    }
     Ok(())
 }
 
@@ -379,22 +395,20 @@ impl VelvetDb {
         seen_variant_uids: &HashSet<String>,
         complete: bool,
     ) -> Result<()> {
-        let conn = self.lock_conn().await?;
-        conn.execute("BEGIN IMMEDIATE", ()).await?;
-        let write = write_adapter_sync(
-            &conn,
-            scope,
-            updates,
-            seen_item_uids,
-            seen_variant_uids,
-            complete,
-        )
-        .await;
-        if write.is_err() {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            return write;
-        }
-        commit_or_rollback(&conn, "failed to commit adapter sync").await
+        let fail_after = self.adapter_sync_fail_limit();
+        self.bulk_write_tx("failed to commit adapter sync", async |conn: &Connection| {
+            write_adapter_sync(
+                conn,
+                fail_after,
+                scope,
+                updates,
+                seen_item_uids,
+                seen_variant_uids,
+                complete,
+            )
+            .await
+        })
+        .await
     }
 
     /// Record a failed sync attempt on `adapter_scopes` without touching any
@@ -405,7 +419,7 @@ impl VelvetDb {
         kind: &str,
         error: &str,
     ) -> Result<()> {
-        let conn = self.lock_conn().await?;
+        let (_gate, conn) = self.lock_write_conn().await?;
         conn.execute(
             "INSERT INTO adapter_scopes (adapter_id, kind, status, last_error)
              VALUES (?1, ?2, 'error', ?3)
@@ -419,46 +433,43 @@ impl VelvetDb {
     /// Delete all inventory rows for an adapter (e.g. on `adapter remove`).
     /// Never touches Velvet watch history or canonical works.
     pub async fn delete_adapter_inventory(&self, adapter_id: &str) -> Result<()> {
-        let conn = self.lock_conn().await?;
-        conn.execute("BEGIN IMMEDIATE", ()).await?;
-        let res: Result<()> = async {
-            conn.execute(
-                "DELETE FROM adapter_sidecars WHERE variant_uid IN (
-                    SELECT variant_uid FROM adapter_variants WHERE adapter_id = ?1
-                )",
-                (adapter_id,),
-            )
-            .await?;
-            conn.execute(
-                "DELETE FROM adapter_variants WHERE adapter_id = ?1",
-                (adapter_id,),
-            )
-            .await?;
-            conn.execute(
-                "DELETE FROM adapter_item_units WHERE item_uid IN (
-                    SELECT item_uid FROM adapter_items WHERE adapter_id = ?1
-                )",
-                (adapter_id,),
-            )
-            .await?;
-            conn.execute(
-                "DELETE FROM adapter_items WHERE adapter_id = ?1",
-                (adapter_id,),
-            )
-            .await?;
-            conn.execute(
-                "DELETE FROM adapter_scopes WHERE adapter_id = ?1",
-                (adapter_id,),
-            )
-            .await?;
-            Ok(())
-        }
-        .await;
-        if res.is_err() {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            return res;
-        }
-        commit_or_rollback(&conn, "failed to delete adapter inventory").await
+        let adapter_id = adapter_id.to_owned();
+        self.bulk_write_tx(
+            "failed to delete adapter inventory",
+            async move |conn: &Connection| {
+                conn.execute(
+                    "DELETE FROM adapter_sidecars WHERE variant_uid IN (
+                        SELECT variant_uid FROM adapter_variants WHERE adapter_id = ?1
+                    )",
+                    (adapter_id.as_str(),),
+                )
+                .await?;
+                conn.execute(
+                    "DELETE FROM adapter_variants WHERE adapter_id = ?1",
+                    (adapter_id.as_str(),),
+                )
+                .await?;
+                conn.execute(
+                    "DELETE FROM adapter_item_units WHERE item_uid IN (
+                        SELECT item_uid FROM adapter_items WHERE adapter_id = ?1
+                    )",
+                    (adapter_id.as_str(),),
+                )
+                .await?;
+                conn.execute(
+                    "DELETE FROM adapter_items WHERE adapter_id = ?1",
+                    (adapter_id.as_str(),),
+                )
+                .await?;
+                conn.execute(
+                    "DELETE FROM adapter_scopes WHERE adapter_id = ?1",
+                    (adapter_id.as_str(),),
+                )
+                .await?;
+                Ok(())
+            },
+        )
+        .await
     }
 
     pub async fn adapter_lookup(
@@ -780,8 +791,252 @@ impl VelvetDb {
     }
 }
 
+const UPSERT_SCOPE: &str = "INSERT INTO adapter_scopes
+     (adapter_id, kind, server_id, server_name, server_version, status,
+      last_sync_at, sync_ms, item_count, matched_count, unmatched_count,
+      libraries_json, last_error, scope_key)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
+     ON CONFLICT(adapter_id) DO UPDATE SET
+       kind=excluded.kind,
+       server_id=excluded.server_id,
+       server_name=excluded.server_name,
+       server_version=excluded.server_version,
+       status=excluded.status,
+       last_sync_at=excluded.last_sync_at,
+       sync_ms=excluded.sync_ms,
+       item_count=excluded.item_count,
+       matched_count=excluded.matched_count,
+       unmatched_count=excluded.unmatched_count,
+       libraries_json=excluded.libraries_json,
+       last_error=excluded.last_error,
+       scope_key=excluded.scope_key";
+
+// Never `INSERT OR REPLACE`: replacing a row would cascade-delete its
+// variants/units/sidecars. Art paths COALESCE so a skipped fetch keeps the
+// cached path.
+const UPSERT_ITEM: &str = "INSERT INTO adapter_items
+     (item_uid, adapter_id, upstream_id, parent_upstream_id, media_kind, title, norm_title,
+      year, overview, genres_json, runtime_mins, tmdb_id, imdb_id, tvdb_id, work_id,
+      match_state, poster_path, backdrop_path, landscape_path, clearlogo_path,
+      poster_has_title, art_tag, date_added, missing_since, indexed_at, sync_digest)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,NULL,?24,?25)
+     ON CONFLICT(item_uid) DO UPDATE SET
+       upstream_id=excluded.upstream_id,
+       parent_upstream_id=excluded.parent_upstream_id,
+       media_kind=excluded.media_kind,
+       title=excluded.title,
+       norm_title=excluded.norm_title,
+       year=excluded.year,
+       overview=excluded.overview,
+       genres_json=excluded.genres_json,
+       runtime_mins=excluded.runtime_mins,
+       tmdb_id=excluded.tmdb_id,
+       imdb_id=excluded.imdb_id,
+       tvdb_id=excluded.tvdb_id,
+       work_id=excluded.work_id,
+       match_state=excluded.match_state,
+       poster_path=COALESCE(excluded.poster_path, adapter_items.poster_path),
+       backdrop_path=COALESCE(excluded.backdrop_path, adapter_items.backdrop_path),
+       landscape_path=COALESCE(excluded.landscape_path, adapter_items.landscape_path),
+       clearlogo_path=COALESCE(excluded.clearlogo_path, adapter_items.clearlogo_path),
+       poster_has_title=excluded.poster_has_title,
+       art_tag=excluded.art_tag,
+       date_added=excluded.date_added,
+       missing_since=NULL,
+       indexed_at=excluded.indexed_at,
+       sync_digest=excluded.sync_digest";
+
+const DELETE_UNITS: &str = "DELETE FROM adapter_item_units WHERE item_uid = ?1";
+const INSERT_UNIT: &str = "INSERT INTO adapter_item_units (item_uid, season, episode, abs_episode)
+     VALUES (?1, ?2, ?3, ?4)";
+
+const UPSERT_VARIANT: &str = "INSERT INTO adapter_variants
+     (variant_uid, item_uid, adapter_id, locator_kind, locator_value, filename,
+      container, size_bytes, duration_ms, bitrate_bps, revision, facts_hash,
+      missing_since, indexed_at)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,NULL,?13)
+     ON CONFLICT(variant_uid) DO UPDATE SET
+       item_uid=excluded.item_uid,
+       locator_kind=excluded.locator_kind,
+       locator_value=excluded.locator_value,
+       filename=excluded.filename,
+       container=excluded.container,
+       size_bytes=excluded.size_bytes,
+       duration_ms=excluded.duration_ms,
+       bitrate_bps=excluded.bitrate_bps,
+       revision=excluded.revision,
+       facts_hash=excluded.facts_hash,
+       missing_since=NULL,
+       indexed_at=excluded.indexed_at";
+
+const DELETE_SIDECARS: &str = "DELETE FROM adapter_sidecars WHERE variant_uid = ?1";
+const INSERT_SIDECAR: &str = "INSERT INTO adapter_sidecars
+     (variant_uid, idx, locator_value, format, lang, forced, sdh, is_default, revision)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)";
+
+const ITEM_DIGESTS: &str = "SELECT item_uid, sync_digest, missing_since IS NULL FROM adapter_items
+     WHERE adapter_id = ?1";
+const VARIANT_STATES: &str = "SELECT variant_uid, item_uid, missing_since IS NULL FROM adapter_variants
+     WHERE adapter_id = ?1";
+const CLEAR_ITEM_DIGEST: &str = "UPDATE adapter_items SET sync_digest = NULL WHERE item_uid = ?1";
+const REFRESH_LIVE_INDEXED_AT: &str =
+    "UPDATE adapter_items SET indexed_at = ?1 WHERE adapter_id = ?2 AND missing_since IS NULL";
+
+/// Rows per `IN (...)` statement when marking unseen rows missing.
+const MISSING_CHUNK: usize = 500;
+
+/// Length-prefixed SHA-256 over everything a publish would write for one item
+/// (item, units, variants, sidecars, release facts minus `probed_at`). Equal
+/// digests mean rewriting the item would change nothing but timestamps.
+pub(crate) fn update_digest(update: &AdapterItemUpdate) -> String {
+    use sha2::{Digest, Sha256};
+
+    struct W(Sha256);
+    impl W {
+        fn s(&mut self, v: &str) {
+            self.0.update((v.len() as u64).to_le_bytes());
+            self.0.update(v.as_bytes());
+        }
+        fn os(&mut self, v: Option<&str>) {
+            match v {
+                Some(v) => {
+                    self.0.update([1]);
+                    self.s(v);
+                }
+                None => self.0.update([0]),
+            }
+        }
+        fn i(&mut self, v: i64) {
+            self.0.update(v.to_le_bytes());
+        }
+        fn oi(&mut self, v: Option<i64>) {
+            match v {
+                Some(v) => {
+                    self.0.update([1]);
+                    self.i(v);
+                }
+                None => self.0.update([0]),
+            }
+        }
+        fn b(&mut self, v: bool) {
+            self.0.update([u8::from(v)]);
+        }
+    }
+
+    let mut w = W(Sha256::new());
+    w.s("velvet adapter item v1");
+    let i = &update.item;
+    for v in [&i.item_uid, &i.adapter_id, &i.upstream_id, &i.media_kind, &i.title, &i.norm_title, &i.overview] {
+        w.s(v);
+    }
+    w.os(i.parent_upstream_id.as_deref());
+    w.i(i.genres.len() as i64);
+    for g in &i.genres {
+        w.s(g);
+    }
+    for v in [i.year, i.runtime_mins, i.tmdb_id, i.tvdb_id, i.work_id] {
+        w.oi(v);
+    }
+    w.i(i.match_state);
+    for v in [&i.imdb_id, &i.poster_path, &i.backdrop_path, &i.landscape_path, &i.clearlogo_path, &i.art_tag, &i.date_added] {
+        w.os(v.as_deref());
+    }
+    w.b(i.poster_has_title);
+    let mut unit_keys: Vec<(i64, i64, Option<i64>)> = update
+        .units
+        .iter()
+        .map(|u| (u.season, u.episode, u.abs_episode))
+        .collect();
+    unit_keys.sort_unstable();
+    w.i(unit_keys.len() as i64);
+    for (season, episode, abs_episode) in unit_keys {
+        w.i(season);
+        w.i(episode);
+        w.oi(abs_episode);
+    }
+    let mut variant_order: Vec<usize> = (0..update.variants.len()).collect();
+    variant_order.sort_by(|&a, &b| {
+        update.variants[a]
+            .variant
+            .variant_uid
+            .cmp(&update.variants[b].variant.variant_uid)
+    });
+    w.i(variant_order.len() as i64);
+    for idx in variant_order {
+        let vu = &update.variants[idx];
+        let v = &vu.variant;
+        for s in [&v.variant_uid, &v.item_uid, &v.adapter_id, &v.locator_kind, &v.locator_value, &v.filename, &v.revision, &v.facts_hash] {
+            w.s(s);
+        }
+        w.os(v.container.as_deref());
+        w.i(v.size_bytes);
+        w.oi(v.duration_ms);
+        w.oi(v.bitrate_bps);
+        let mut sc_order: Vec<usize> = (0..vu.sidecars.len()).collect();
+        sc_order.sort_by_key(|&k| vu.sidecars[k].idx);
+        w.i(sc_order.len() as i64);
+        for sc_idx in sc_order {
+            let sc = &vu.sidecars[sc_idx];
+            w.i(sc.idx);
+            w.s(&sc.locator_value);
+            w.s(&sc.format);
+            w.os(sc.lang.as_deref());
+            w.b(sc.forced);
+            w.b(sc.sdh);
+            w.b(sc.is_default);
+            w.s(&sc.revision);
+        }
+        match &vu.facts {
+            None => w.b(false),
+            Some(f) => {
+                w.b(true);
+                w.s(&f.info_hash);
+                w.i(f.file_idx);
+                w.s(&f.container);
+                for v in [f.duration_ms, f.width, f.height, f.bit_depth, f.fps_num, f.fps_den, f.dv_profile, f.dv_bl_compat, f.size_bytes] {
+                    w.oi(v);
+                }
+                for v in [&f.vcodec, &f.hdr, &f.os_file_hash] {
+                    w.os(v.as_deref());
+                }
+                w.b(f.dv_has_el);
+                w.i(f.has_cues);
+                w.b(f.has_font_attachments);
+                w.i(f.attachment_bytes);
+                w.b(f.has_ordered_chapters);
+                w.s(&f.audio_tracks_json);
+                w.s(&f.sub_tracks_json);
+                w.i(f.evidence);
+            }
+        }
+    }
+    let out = w.0.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &out[..16] {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+/// Mark `uids` missing in `IN` chunks (one cached statement shape per chunk size).
+async fn mark_missing(conn: &Connection, table: &str, key: &str, uids: &[&str], now: &str) -> Result<()> {
+    for chunk in uids.chunks(MISSING_CHUNK) {
+        let list: Vec<String> = (0..chunk.len()).map(|n| format!("?{}", n + 2)).collect();
+        let sql = format!(
+            "UPDATE {table} SET missing_since = ?1 WHERE missing_since IS NULL AND {key} IN ({})",
+            list.join(",")
+        );
+        let mut params: Vec<turso::Value> = Vec::with_capacity(chunk.len() + 1);
+        params.push(turso::Value::Text(now.to_owned()));
+        params.extend(chunk.iter().map(|u| turso::Value::Text((*u).to_owned())));
+        conn.prepare_cached(&sql).await?.execute(params).await?;
+    }
+    Ok(())
+}
+
 async fn write_adapter_sync(
     conn: &Connection,
+    fail_after: usize,
     scope: &AdapterScope,
     updates: &[AdapterItemUpdate],
     seen_item_uids: &HashSet<String>,
@@ -790,27 +1045,9 @@ async fn write_adapter_sync(
 ) -> Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
     let libs_json = serde_json::to_string(&scope.libraries).unwrap_or_else(|_| "[]".into());
-    conn.execute(
-        "INSERT INTO adapter_scopes
-         (adapter_id, kind, server_id, server_name, server_version, status,
-          last_sync_at, sync_ms, item_count, matched_count, unmatched_count,
-          libraries_json, last_error, scope_key)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)
-         ON CONFLICT(adapter_id) DO UPDATE SET
-           kind=excluded.kind,
-           server_id=excluded.server_id,
-           server_name=excluded.server_name,
-           server_version=excluded.server_version,
-           status=excluded.status,
-           last_sync_at=excluded.last_sync_at,
-           sync_ms=excluded.sync_ms,
-           item_count=excluded.item_count,
-           matched_count=excluded.matched_count,
-           unmatched_count=excluded.unmatched_count,
-           libraries_json=excluded.libraries_json,
-           last_error=excluded.last_error,
-           scope_key=excluded.scope_key",
-        params![
+    conn.prepare_cached(UPSERT_SCOPE)
+        .await?
+        .execute(params![
             scope.adapter_id.as_str(),
             scope.kind.as_str(),
             scope.server_id.as_deref(),
@@ -825,45 +1062,75 @@ async fn write_adapter_sync(
             libs_json.as_str(),
             scope.last_error.as_deref(),
             scope.scope_key.as_str(),
-        ],
-    )
-    .await?;
+        ])
+        .await?;
 
-    for update in updates {
+    // Rows as of this transaction: digests let unchanged live items skip
+    // per-row writes; live uid + owner maps drive variant-reassignment safety
+    // and set-based missing marking below.
+    // Children (units, sidecars) are FK-bound to an existing row, so a uid
+    // with no row at all (live, missing, or written earlier in this same tx)
+    // has none and skips the DELETEs.
+    let mut live_items: HashMap<String, Option<String>> = HashMap::new();
+    let mut missing_items: HashSet<String> = HashSet::new();
+    {
+        let mut rows = conn
+            .prepare_cached(ITEM_DIGESTS)
+            .await?
+            .query((scope.adapter_id.as_str(),))
+            .await?;
+        while let Some(r) = rows.next().await? {
+            if r.get::<i64>(2)? != 0 {
+                live_items.insert(r.get(0)?, r.get(1)?);
+            } else {
+                missing_items.insert(r.get(0)?);
+            }
+        }
+    }
+    let mut live_variants: HashMap<String, String> = HashMap::new();
+    let mut missing_variants: HashSet<String> = HashSet::new();
+    {
+        let mut rows = conn
+            .prepare_cached(VARIANT_STATES)
+            .await?
+            .query((scope.adapter_id.as_str(),))
+            .await?;
+        while let Some(r) = rows.next().await? {
+            let uid: String = r.get(0)?;
+            let owner: String = r.get(1)?;
+            if r.get::<i64>(2)? != 0 {
+                live_variants.insert(uid, owner);
+            } else {
+                missing_variants.insert(uid);
+            }
+        }
+    }
+
+    let mut written_items: HashSet<String> = HashSet::new();
+    let mut written_variants: HashSet<String> = HashSet::new();
+    let mut stolen_from_items: HashSet<String> = HashSet::new();
+    let mut skipped_items: Vec<&str> = Vec::new();
+
+    for (written, update) in updates.iter().enumerate() {
+        check_failpoint(fail_after, written)?;
         let i = &update.item;
+        let digest = update_digest(update);
+        let unchanged = live_items
+            .get(&i.item_uid)
+            .is_some_and(|d| d.as_deref() == Some(digest.as_str()))
+            && update.variants.iter().all(|v| {
+                live_variants
+                    .get(&v.variant.variant_uid)
+                    .is_some_and(|owner| owner == &i.item_uid)
+            });
+        if unchanged {
+            skipped_items.push(i.item_uid.as_str());
+            continue;
+        }
         let genres_json = serde_json::to_string(&i.genres).unwrap_or_else(|_| "[]".into());
-        conn.execute(
-            "INSERT INTO adapter_items
-             (item_uid, adapter_id, upstream_id, parent_upstream_id, media_kind, title, norm_title,
-              year, overview, genres_json, runtime_mins, tmdb_id, imdb_id, tvdb_id, work_id,
-              match_state, poster_path, backdrop_path, landscape_path, clearlogo_path,
-              poster_has_title, art_tag, date_added, missing_since, indexed_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,NULL,?24)
-             ON CONFLICT(item_uid) DO UPDATE SET
-               upstream_id=excluded.upstream_id,
-               parent_upstream_id=excluded.parent_upstream_id,
-               media_kind=excluded.media_kind,
-               title=excluded.title,
-               norm_title=excluded.norm_title,
-               year=excluded.year,
-               overview=excluded.overview,
-               genres_json=excluded.genres_json,
-               runtime_mins=excluded.runtime_mins,
-               tmdb_id=excluded.tmdb_id,
-               imdb_id=excluded.imdb_id,
-               tvdb_id=excluded.tvdb_id,
-               work_id=excluded.work_id,
-               match_state=excluded.match_state,
-               poster_path=COALESCE(excluded.poster_path, adapter_items.poster_path),
-               backdrop_path=COALESCE(excluded.backdrop_path, adapter_items.backdrop_path),
-               landscape_path=COALESCE(excluded.landscape_path, adapter_items.landscape_path),
-               clearlogo_path=COALESCE(excluded.clearlogo_path, adapter_items.clearlogo_path),
-               poster_has_title=excluded.poster_has_title,
-               art_tag=excluded.art_tag,
-               date_added=excluded.date_added,
-               missing_since=NULL,
-               indexed_at=excluded.indexed_at",
-            params![
+        conn.prepare_cached(UPSERT_ITEM)
+            .await?
+            .execute(params![
                 i.item_uid.as_str(),
                 i.adapter_id.as_str(),
                 i.upstream_id.as_str(),
@@ -888,46 +1155,38 @@ async fn write_adapter_sync(
                 i.art_tag.as_deref(),
                 i.date_added.as_deref(),
                 now.as_str(),
-            ],
-        )
-        .await?;
-
-        conn.execute(
-            "DELETE FROM adapter_item_units WHERE item_uid = ?1",
-            (i.item_uid.as_str(),),
-        )
-        .await?;
-        for u in &update.units {
-            conn.execute(
-                "INSERT INTO adapter_item_units (item_uid, season, episode, abs_episode)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![i.item_uid.as_str(), u.season, u.episode, u.abs_episode],
-            )
+                digest.as_str(),
+            ])
             .await?;
-        }
 
+        if live_items.contains_key(&i.item_uid)
+            || missing_items.contains(&i.item_uid)
+            || written_items.contains(&i.item_uid)
+        {
+            conn.prepare_cached(DELETE_UNITS)
+                .await?
+                .execute((i.item_uid.as_str(),))
+                .await?;
+        }
+        for u in &update.units {
+            conn.prepare_cached(INSERT_UNIT)
+                .await?
+                .execute(params![i.item_uid.as_str(), u.season, u.episode, u.abs_episode])
+                .await?;
+        }
+        written_items.insert(i.item_uid.clone());
+
+        let mut facts_stale = false;
         for vu in &update.variants {
             let v = &vu.variant;
-            conn.execute(
-                "INSERT INTO adapter_variants
-                 (variant_uid, item_uid, adapter_id, locator_kind, locator_value, filename,
-                  container, size_bytes, duration_ms, bitrate_bps, revision, facts_hash,
-                  missing_since, indexed_at)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,NULL,?13)
-                 ON CONFLICT(variant_uid) DO UPDATE SET
-                   item_uid=excluded.item_uid,
-                   locator_kind=excluded.locator_kind,
-                   locator_value=excluded.locator_value,
-                   filename=excluded.filename,
-                   container=excluded.container,
-                   size_bytes=excluded.size_bytes,
-                   duration_ms=excluded.duration_ms,
-                   bitrate_bps=excluded.bitrate_bps,
-                   revision=excluded.revision,
-                   facts_hash=excluded.facts_hash,
-                   missing_since=NULL,
-                   indexed_at=excluded.indexed_at",
-                params![
+            if let Some(prev_owner) = live_variants.get(&v.variant_uid)
+                && prev_owner != &v.item_uid
+            {
+                stolen_from_items.insert(prev_owner.clone());
+            }
+            conn.prepare_cached(UPSERT_VARIANT)
+                .await?
+                .execute(params![
                     v.variant_uid.as_str(),
                     v.item_uid.as_str(),
                     v.adapter_id.as_str(),
@@ -941,21 +1200,22 @@ async fn write_adapter_sync(
                     v.revision.as_str(),
                     v.facts_hash.as_str(),
                     now.as_str(),
-                ],
-            )
-            .await?;
+                ])
+                .await?;
 
-            conn.execute(
-                "DELETE FROM adapter_sidecars WHERE variant_uid = ?1",
-                (v.variant_uid.as_str(),),
-            )
-            .await?;
+            if live_variants.contains_key(&v.variant_uid)
+                || missing_variants.contains(&v.variant_uid)
+                || written_variants.contains(&v.variant_uid)
+            {
+                conn.prepare_cached(DELETE_SIDECARS)
+                    .await?
+                    .execute((v.variant_uid.as_str(),))
+                    .await?;
+            }
             for s in &vu.sidecars {
-                conn.execute(
-                    "INSERT INTO adapter_sidecars
-                     (variant_uid, idx, locator_value, format, lang, forced, sdh, is_default, revision)
-                     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                    params![
+                conn.prepare_cached(INSERT_SIDECAR)
+                    .await?
+                    .execute(params![
                         v.variant_uid.as_str(),
                         s.idx,
                         s.locator_value.as_str(),
@@ -965,62 +1225,598 @@ async fn write_adapter_sync(
                         i64::from(s.sdh),
                         i64::from(s.is_default),
                         s.revision.as_str(),
-                    ],
-                )
-                .await?;
+                    ])
+                    .await?;
             }
+            written_variants.insert(v.variant_uid.clone());
+            live_variants.insert(v.variant_uid.clone(), v.item_uid.clone());
+            missing_variants.remove(&v.variant_uid);
 
-            if let Some(facts) = &vu.facts {
-                write_facts(conn, facts).await?;
+            if let Some(facts) = &vu.facts
+                && !write_facts(conn, facts).await?
+            {
+                facts_stale = true;
             }
+        }
+
+        if facts_stale {
+            // Do not cache the digest when a newer `release_facts.probed_at`
+            // rejected our upsert: a subsequent publish with identical facts
+            // and a newer `probed_at` must not skip `write_facts`.
+            conn.prepare_cached(CLEAR_ITEM_DIGEST)
+                .await?
+                .execute((i.item_uid.as_str(),))
+                .await?;
+            live_items.insert(i.item_uid.clone(), None);
+        } else {
+            live_items.insert(i.item_uid.clone(), Some(digest));
+        }
+        missing_items.remove(&i.item_uid);
+    }
+
+    // Invalidate digests for any prior owner whose variant moved to another
+    // item in this transaction and was not itself rewritten.
+    for prev_owner in &stolen_from_items {
+        if !written_items.contains(prev_owner) {
+            conn.prepare_cached(CLEAR_ITEM_DIGEST)
+                .await?
+                .execute((prev_owner.as_str(),))
+                .await?;
         }
     }
 
     if complete {
-        let mut existing_items = Vec::new();
-        {
-            let mut rows = conn
-                .query(
-                    "SELECT item_uid FROM adapter_items WHERE adapter_id = ?1 AND missing_since IS NULL",
-                    (scope.adapter_id.as_str(),),
-                )
+        let unseen_items: Vec<&str> = live_items
+            .keys()
+            .filter(|uid| !seen_item_uids.contains(*uid))
+            .map(String::as_str)
+            .collect();
+        mark_missing(conn, "adapter_items", "item_uid", &unseen_items, &now).await?;
+        let unseen_variants: Vec<&str> = live_variants
+            .keys()
+            .filter(|uid| !seen_variant_uids.contains(*uid))
+            .map(String::as_str)
+            .collect();
+        mark_missing(conn, "adapter_variants", "variant_uid", &unseen_variants, &now).await?;
+        if !skipped_items.is_empty() {
+            conn.prepare_cached(REFRESH_LIVE_INDEXED_AT)
+                .await?
+                .execute((now.as_str(), scope.adapter_id.as_str()))
                 .await?;
-            while let Some(r) = rows.next().await? {
-                existing_items.push(r.get::<String>(0)?);
-            }
         }
-        for uid in existing_items {
-            if !seen_item_uids.contains(&uid) {
-                conn.execute(
-                    "UPDATE adapter_items SET missing_since = COALESCE(missing_since, ?2) WHERE item_uid = ?1",
-                    (uid.as_str(), now.as_str()),
-                )
-                .await?;
-            }
-        }
-
-        let mut existing_variants = Vec::new();
-        {
-            let mut rows = conn
-                .query(
-                    "SELECT variant_uid FROM adapter_variants WHERE adapter_id = ?1 AND missing_since IS NULL",
-                    (scope.adapter_id.as_str(),),
-                )
-                .await?;
-            while let Some(r) = rows.next().await? {
-                existing_variants.push(r.get::<String>(0)?);
-            }
-        }
-        for uid in existing_variants {
-            if !seen_variant_uids.contains(&uid) {
-                conn.execute(
-                    "UPDATE adapter_variants SET missing_since = COALESCE(missing_since, ?2) WHERE variant_uid = ?1",
-                    (uid.as_str(), now.as_str()),
-                )
-                .await?;
-            }
+    } else if !skipped_items.is_empty() {
+        for chunk in skipped_items.chunks(MISSING_CHUNK) {
+            let list: Vec<String> = (0..chunk.len()).map(|n| format!("?{}", n + 2)).collect();
+            let sql = format!(
+                "UPDATE adapter_items SET indexed_at = ?1 WHERE item_uid IN ({})",
+                list.join(",")
+            );
+            let mut params: Vec<turso::Value> = Vec::with_capacity(chunk.len() + 1);
+            params.push(turso::Value::Text(now.clone()));
+            params.extend(chunk.iter().map(|u| turso::Value::Text((*u).to_owned())));
+            conn.prepare_cached(&sql).await?.execute(params).await?;
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDb(std::path::PathBuf);
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn test_db(name: &str) -> (VelvetDb, TempDb) {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("velvet-db-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = VelvetDb::open(dir.join("velvet.db")).await.unwrap();
+        (db, TempDb(dir))
+    }
+
+    fn scope(count: i64) -> AdapterScope {
+        AdapterScope {
+            adapter_id: "jf".into(),
+            kind: "jellyfin".into(),
+            server_id: Some("srv".into()),
+            server_name: None,
+            server_version: None,
+            status: "ok".into(),
+            last_sync_at: None,
+            sync_ms: None,
+            item_count: count,
+            matched_count: count,
+            unmatched_count: 0,
+            libraries: vec!["Shows".into()],
+            last_error: None,
+            scope_key: "k".into(),
+        }
+    }
+
+    fn sidecar(idx: i64, path: &str) -> AdapterSidecar {
+        AdapterSidecar {
+            idx,
+            locator_value: path.into(),
+            format: "srt".into(),
+            lang: Some("en".into()),
+            forced: false,
+            sdh: false,
+            is_default: false,
+            revision: "r".into(),
+        }
+    }
+
+    fn update(n: u32, title: &str, poster: Option<&str>, units: &[(i64, i64)], sidecars: &[&str]) -> AdapterItemUpdate {
+        let uid = format!("item{n}");
+        AdapterItemUpdate {
+            item: AdapterItem {
+                item_uid: uid.clone(),
+                adapter_id: "jf".into(),
+                upstream_id: format!("up{n}"),
+                parent_upstream_id: None,
+                media_kind: "series".into(),
+                title: title.into(),
+                norm_title: normalize_title(title),
+                year: Some(2020),
+                overview: String::new(),
+                genres: vec!["Drama".into()],
+                runtime_mins: None,
+                tmdb_id: Some(1000 + i64::from(n)),
+                imdb_id: None,
+                tvdb_id: None,
+                work_id: None,
+                match_state: 1,
+                poster_path: poster.map(str::to_owned),
+                backdrop_path: None,
+                landscape_path: None,
+                clearlogo_path: None,
+                poster_has_title: true,
+                art_tag: Some("t".into()),
+                date_added: None,
+                missing_since: None,
+            },
+            units: units
+                .iter()
+                .map(|&(season, episode)| AdapterUnit { season, episode, abs_episode: None })
+                .collect(),
+            variants: vec![AdapterVariantUpdate {
+                variant: AdapterVariant {
+                    variant_uid: format!("var{n}"),
+                    item_uid: uid,
+                    adapter_id: "jf".into(),
+                    locator_kind: "jellyfin_source".into(),
+                    locator_value: format!("up{n}:src"),
+                    filename: format!("{n}.mkv"),
+                    container: Some("mkv".into()),
+                    size_bytes: 10,
+                    duration_ms: None,
+                    bitrate_bps: None,
+                    revision: format!("rev-{title}"),
+                    facts_hash: format!("fh{n}"),
+                    missing_since: None,
+                },
+                sidecars: sidecars
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| sidecar(i as i64, p))
+                    .collect(),
+                facts: None,
+            }],
+        }
+    }
+
+    async fn publish(db: &VelvetDb, updates: &[AdapterItemUpdate], complete: bool) -> Result<()> {
+        let items = updates.iter().map(|u| u.item.item_uid.clone()).collect();
+        let variants = updates
+            .iter()
+            .flat_map(|u| u.variants.iter().map(|v| v.variant.variant_uid.clone()))
+            .collect();
+        db.publish_adapter_sync(&scope(updates.len() as i64), updates, &items, &variants, complete)
+            .await
+    }
+
+    async fn units(db: &VelvetDb, tmdb: i64) -> Vec<(i64, i64)> {
+        db.adapter_series_units_by_tmdb(tmdb, &["jf".into()])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, u)| (u.season, u.episode))
+            .collect()
+    }
+
+    async fn sidecar_paths(db: &VelvetDb, variant: &str) -> Vec<String> {
+        db.adapter_sidecars(variant)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.locator_value)
+            .collect()
+    }
+
+    fn uid_sets(updates: &[AdapterItemUpdate]) -> (HashSet<String>, HashSet<String>) {
+        let items = updates.iter().map(|u| u.item.item_uid.clone()).collect();
+        let variants = updates
+            .iter()
+            .flat_map(|u| u.variants.iter().map(|v| v.variant.variant_uid.clone()))
+            .collect();
+        (items, variants)
+    }
+
+    /// Hold a bulk publish transaction open after writing `next`, signalling
+    /// `written` and then waiting for `release` (or forever).
+    fn spawn_open_publish(
+        db: &VelvetDb,
+        next: Vec<AdapterItemUpdate>,
+        written: tokio::sync::oneshot::Sender<()>,
+        release: Option<tokio::sync::oneshot::Receiver<()>>,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        let db = db.clone();
+        tokio::spawn(async move {
+            let (items, variants) = uid_sets(&next);
+            db.bulk_write_tx("test publish", async |conn: &Connection| {
+                write_adapter_sync(conn, usize::MAX, &scope(next.len() as i64), &next, &items, &variants, true)
+                    .await?;
+                let _ = written.send(());
+                match release {
+                    Some(rx) => {
+                        let _ = rx.await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+                Ok(())
+            })
+            .await
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn bulk_publish_keeps_foreground_reads_on_the_last_snapshot() {
+        use std::time::Duration;
+        let (db, _dir) = test_db("bulk-snapshot").await;
+        assert!(db.bulk.lock().await.is_some(), "file-backed databases get a bulk connection");
+        publish(&db, &[update(1, "Show One", Some("/p1"), &[(1, 1)], &[])], true).await.unwrap();
+
+        let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let next = vec![
+            update(1, "Show One Renamed", None, &[(1, 2)], &[]),
+            update(2, "Show Two", None, &[], &[]),
+        ];
+        let writer = spawn_open_publish(&db, next, written_tx, Some(release_rx));
+        written_rx.await.unwrap();
+
+        // Mid-publish, foreground reads neither block nor see partial rows.
+        let item = tokio::time::timeout(Duration::from_secs(2), db.adapter_item("item1"))
+            .await
+            .expect("foreground read must not wait for the bulk transaction")
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.title, "Show One");
+        assert_eq!(units(&db, 1001).await, [(1, 1)]);
+        assert!(db.adapter_item("item2").await.unwrap().is_none());
+
+        // A foreground write waits for the bulk commit instead of failing.
+        let fg_db = db.clone();
+        let fg = tokio::spawn(async move { fg_db.record_adapter_sync_error("plex", "plex", "boom").await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!fg.is_finished(), "foreground write is serialized behind the bulk writer");
+        release_tx.send(()).unwrap();
+        writer.await.unwrap().unwrap();
+        fg.await.unwrap().unwrap();
+
+        let item = db.adapter_item("item1").await.unwrap().unwrap();
+        assert_eq!(item.title, "Show One Renamed");
+        assert_eq!(item.poster_path.as_deref(), Some("/p1"));
+        assert_eq!(units(&db, 1001).await, [(1, 2)]);
+        assert!(db.adapter_item("item2").await.unwrap().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_bulk_publish_rolls_back_and_releases_the_write_lock() {
+        use std::time::Duration;
+        let (db, _dir) = test_db("bulk-cancel").await;
+        publish(&db, &[update(1, "Show One", Some("/p1"), &[(1, 1)], &[])], true).await.unwrap();
+
+        let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+        let next = vec![update(1, "Half Written", None, &[(9, 9)], &[])];
+        let writer = spawn_open_publish(&db, next, written_tx, None);
+        written_rx.await.unwrap();
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+
+        // Well inside the foreground busy timeout: the lock was released.
+        tokio::time::timeout(Duration::from_secs(3), db.record_adapter_sync_error("plex", "plex", "x"))
+            .await
+            .expect("write lock released after cancellation")
+            .unwrap();
+        let item = db.adapter_item("item1").await.unwrap().unwrap();
+        assert_eq!(item.title, "Show One", "abandoned publish rolled back");
+        assert_eq!(units(&db, 1001).await, [(1, 1)]);
+
+        // The bulk connection is reusable afterwards.
+        publish(&db, &[update(1, "Show One Again", None, &[(1, 1)], &[])], true).await.unwrap();
+        assert_eq!(db.adapter_item("item1").await.unwrap().unwrap().title, "Show One Again");
+    }
+
+    #[tokio::test]
+    async fn publish_preserves_art_replaces_children_and_marks_missing() {
+        let (db, _dir) = test_db("adapter-publish").await;
+        publish(
+            &db,
+            &[
+                update(1, "Show One", Some("/p1"), &[(1, 1), (1, 2)], &["a.srt", "b.srt"]),
+                update(2, "Show Two", Some("/p2"), &[(1, 1)], &["old2.srt"]),
+            ],
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(units(&db, 1001).await, [(1, 1), (1, 2)]);
+        assert_eq!(sidecar_paths(&db, "var1").await, ["a.srt", "b.srt"]);
+
+        let mut one = update(1, "Show One Renamed", None, &[(1, 3)], &["c.srt"]);
+        one.item.backdrop_path = Some("/b1".into());
+        publish(&db, &[one, update(3, "Show Three", None, &[], &[])], true)
+            .await
+            .unwrap();
+
+        let item = db.adapter_item("item1").await.unwrap().unwrap();
+        assert_eq!(item.title, "Show One Renamed");
+        assert_eq!(item.poster_path.as_deref(), Some("/p1"), "missing art keeps cached path");
+        assert_eq!(item.backdrop_path.as_deref(), Some("/b1"));
+        assert_eq!(units(&db, 1001).await, [(1, 3)], "units are replaced, not merged");
+        assert_eq!(sidecar_paths(&db, "var1").await, ["c.srt"], "sidecars are replaced");
+        assert!(db.adapter_item("item2").await.unwrap().is_none(), "unseen item marked missing");
+        assert!(db.adapter_variant("var2").await.unwrap().is_none(), "unseen variant marked missing");
+        assert!(db.adapter_item("item3").await.unwrap().is_some());
+        let revs = db.adapter_variant_revisions("jf").await.unwrap();
+        assert_eq!(revs.len(), 2);
+        assert!(!revs.contains_key(&("jellyfin_source".into(), "up2:src".into())));
+
+        // Incomplete publishes never mark anything missing.
+        publish(&db, &[update(3, "Show Three", None, &[], &[])], false)
+            .await
+            .unwrap();
+        assert!(db.adapter_item("item1").await.unwrap().is_some());
+
+        // A previously missing item reappears with its art still cached and
+        // the children it had while missing replaced, not merged.
+        publish(&db, &[update(2, "Show Two", None, &[(2, 5)], &["new2.srt"])], true)
+            .await
+            .unwrap();
+        let back = db.adapter_item("item2").await.unwrap().unwrap();
+        assert_eq!(back.poster_path.as_deref(), Some("/p2"));
+        assert!(back.missing_since.is_none());
+        assert!(db.adapter_variant("var2").await.unwrap().is_some());
+        assert_eq!(units(&db, 1002).await, [(2, 5)]);
+        assert_eq!(sidecar_paths(&db, "var2").await, ["new2.srt"]);
+        assert!(db.adapter_item("item1").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn publish_rolls_back_on_mid_write_failure() {
+        let (db, _dir) = test_db("adapter-rollback").await;
+        let seed: Vec<_> = (0..40)
+            .map(|n| update(n, &format!("Old {n}"), Some("/old"), &[(1, 1)], &["old.srt"]))
+            .collect();
+        publish(&db, &seed, true).await.unwrap();
+        let before = db.adapter_feed(None, 100, 0).await.unwrap();
+
+        let next: Vec<_> = (20..70)
+            .map(|n| update(n, &format!("New {n}"), Some("/new"), &[(2, 2)], &["new.srt"]))
+            .collect();
+        for fail_after in [0, 1, 32] {
+            db.set_adapter_sync_failpoint(Some(fail_after));
+            assert!(publish(&db, &next, true).await.is_err());
+            db.set_adapter_sync_failpoint(None);
+            let after = db.adapter_feed(None, 100, 0).await.unwrap();
+            assert_eq!(
+                after.iter().map(|i| (&i.item_uid, &i.title, &i.poster_path)).collect::<Vec<_>>(),
+                before.iter().map(|i| (&i.item_uid, &i.title, &i.poster_path)).collect::<Vec<_>>(),
+            );
+            assert_eq!(db.adapter_scope("jf").await.unwrap().unwrap().item_count, 40);
+            assert_eq!(units(&db, 1021).await, [(1, 1)]);
+            assert_eq!(sidecar_paths(&db, "var21").await, ["old.srt"]);
+        }
+        publish(&db, &next, true).await.unwrap();
+        assert_eq!(db.adapter_feed(None, 100, 0).await.unwrap().len(), 50);
+        assert_eq!(units(&db, 1021).await, [(2, 2)]);
+    }
+
+    #[tokio::test]
+    async fn unchanged_items_skip_writes_but_missing_rows_revive() {
+        let (db, _dir) = test_db("adapter-digest").await;
+        let one = update(1, "Show One", Some("/p1"), &[(1, 1)], &["a.srt"]);
+        let two = update(2, "Show Two", None, &[(1, 2)], &[]);
+        publish(&db, &[one.clone(), two.clone()], true).await.unwrap();
+        let indexed = |db: &VelvetDb, uid: &'static str| {
+            let db = db.clone();
+            async move {
+                let conn = db.lock_conn().await.unwrap();
+                let mut rows = conn
+                    .query("SELECT indexed_at, sync_digest FROM adapter_items WHERE item_uid = ?1", (uid,))
+                    .await
+                    .unwrap();
+                let row = rows.next().await.unwrap().unwrap();
+                (row.get::<String>(0).unwrap(), row.get::<Option<String>>(1).unwrap())
+            }
+        };
+        let var_indexed = |db: &VelvetDb, uid: &'static str| {
+            let db = db.clone();
+            async move {
+                let conn = db.lock_conn().await.unwrap();
+                let mut rows = conn
+                    .query("SELECT indexed_at FROM adapter_variants WHERE variant_uid = ?1", (uid,))
+                    .await
+                    .unwrap();
+                rows.next().await.unwrap().unwrap().get::<String>(0).unwrap()
+            }
+        };
+        let (first_seen, digest) = indexed(&db, "item1").await;
+        let first_var_seen = var_indexed(&db, "var1").await;
+        assert_eq!(digest.as_deref(), Some(update_digest(&one).as_str()));
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+
+        let mut two_changed = two.clone();
+        two_changed.item.title = "Show Two Renamed".into();
+        publish(&db, &[one.clone(), two_changed], true).await.unwrap();
+        // Variant timestamp proves unchanged item skipped per-row child rewrites,
+        // while item `indexed_at` stays aligned with edited peers in the snapshot.
+        assert_eq!(var_indexed(&db, "var1").await, first_var_seen, "unchanged variant is not rewritten");
+        assert_eq!(indexed(&db, "item1").await.0, indexed(&db, "item2").await.0);
+        assert_ne!(indexed(&db, "item2").await.0, first_seen);
+        assert_eq!(sidecar_paths(&db, "var1").await, ["a.srt"]);
+        assert_eq!(units(&db, 1001).await, [(1, 1)]);
+
+        // Unseen -> missing; the identical content later revives it.
+        publish(&db, std::slice::from_ref(&two), true).await.unwrap();
+        assert!(db.adapter_item("item1").await.unwrap().is_none());
+        assert!(db.adapter_variant("var1").await.unwrap().is_none());
+        publish(&db, &[one, two], true).await.unwrap();
+        assert!(db.adapter_item("item1").await.unwrap().is_some());
+        assert!(db.adapter_variant("var1").await.unwrap().is_some());
+        assert_eq!(sidecar_paths(&db, "var1").await, ["a.srt"]);
+    }
+
+    #[tokio::test]
+    async fn first_sync_duplicate_uid_replaces_children_without_pk_conflict() {
+        let (db, _dir) = test_db("adapter-dup-first-sync").await;
+        let first = update(1, "Movie First", None, &[(1, 1)], &["first.srt"]);
+        let second = update(1, "Movie Second", None, &[(1, 1)], &["second.srt"]);
+        publish(&db, &[first, second], true).await.unwrap();
+        assert_eq!(db.adapter_item("item1").await.unwrap().unwrap().title, "Movie Second");
+        assert_eq!(units(&db, 1001).await, [(1, 1)]);
+        assert_eq!(sidecar_paths(&db, "var1").await, ["second.srt"]);
+    }
+
+    #[tokio::test]
+    async fn variant_ownership_transfer_and_reclaim_bypasses_stale_digest() {
+        let (db, _dir) = test_db("adapter-variant-reclaim").await;
+        let a = update(1, "Item A", None, &[(1, 1)], &["a.srt"]);
+        publish(&db, std::slice::from_ref(&a), true).await.unwrap();
+        assert_eq!(db.adapter_variant("var1").await.unwrap().unwrap().variant.item_uid, "item1");
+
+        // Incremental publish moves var1 to item2 while item1 stays live.
+        let mut b = update(2, "Item B", None, &[(1, 2)], &["b.srt"]);
+        b.variants[0].variant.variant_uid = "var1".into();
+        publish(&db, std::slice::from_ref(&b), false).await.unwrap();
+        assert_eq!(db.adapter_variant("var1").await.unwrap().unwrap().variant.item_uid, "item2");
+
+        // Publishing A's original payload again must NOT skip via stale digest.
+        publish(&db, std::slice::from_ref(&a), false).await.unwrap();
+        assert_eq!(db.adapter_variant("var1").await.unwrap().unwrap().variant.item_uid, "item1");
+        assert_eq!(sidecar_paths(&db, "var1").await, ["a.srt"]);
+    }
+
+    #[tokio::test]
+    async fn stale_release_facts_does_not_freeze_sync_digest() {
+        let (db, _dir) = test_db("adapter-facts-stale-digest").await;
+        let t_old = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let t_mid = chrono::DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let t_new = chrono::DateTime::parse_from_rfc3339("2026-12-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+
+        let make_facts = |vcodec: &str, probed_at| crate::ReleaseFactsRow {
+            info_hash: "a".repeat(40),
+            file_idx: 0,
+            container: "mkv".into(),
+            duration_ms: Some(120_000),
+            vcodec: Some(vcodec.into()),
+            width: Some(1920),
+            height: Some(1080),
+            bit_depth: Some(8),
+            fps_num: None,
+            fps_den: None,
+            hdr: None,
+            dv_profile: None,
+            dv_bl_compat: None,
+            dv_has_el: false,
+            has_cues: 1,
+            has_font_attachments: false,
+            attachment_bytes: 0,
+            has_ordered_chapters: false,
+            os_file_hash: None,
+            size_bytes: Some(1000),
+            audio_tracks_json: "[]".into(),
+            sub_tracks_json: "[]".into(),
+            evidence: 1,
+            probed_at,
+        };
+
+        // Pre-seed newer release_facts with vcodec = "h264" at t_mid.
+        db.upsert_release_facts(&make_facts("h264", t_mid)).await.unwrap();
+
+        // Publish with identical payload (hevc) at older t_old: facts upsert loses.
+        let mut u_old = update(1, "Facts Item", None, &[(1, 1)], &[]);
+        u_old.variants[0].facts = Some(make_facts("hevc", t_old));
+        publish(&db, std::slice::from_ref(&u_old), true).await.unwrap();
+        let got = db.release_facts(&[("a".repeat(40), 0)]).await.unwrap();
+        assert_eq!(got[&("a".repeat(40), 0)].vcodec.as_deref(), Some("h264"));
+
+        // Publish again with identical facts fields but newer t_new: MUST NOT skip!
+        let mut u_new = u_old.clone();
+        u_new.variants[0].facts = Some(make_facts("hevc", t_new));
+        publish(&db, std::slice::from_ref(&u_new), true).await.unwrap();
+        let got = db.release_facts(&[("a".repeat(40), 0)]).await.unwrap();
+        assert_eq!(got[&("a".repeat(40), 0)].vcodec.as_deref(), Some("hevc"));
+    }
+
+    #[tokio::test]
+    async fn foreground_writer_waiting_on_bulk_publish_does_not_block_reads() {
+        let (db, _dir) = test_db("adapter-write-gate-reads").await;
+        db.kv_set("probe_key", "initial").await.unwrap();
+
+        // Hold the bulk write transaction open on the bulk connection.
+        let entered = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        let bulk_db = db.clone();
+        let e2 = entered.clone();
+        let r2 = release.clone();
+        let bulk_task = tokio::spawn(async move {
+            bulk_db
+                .bulk_write_tx("hold bulk tx", async move |_conn| {
+                    e2.notify_one();
+                    r2.notified().await;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        entered.notified().await;
+
+        // Start a foreground writer; it must queue on `write_gate`, NOT hold `conn`.
+        let w_db = db.clone();
+        let writer_task = tokio::spawn(async move {
+            w_db.kv_set("probe_key", "updated").await.unwrap();
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        // Foreground read must complete immediately while bulk + queued writer wait.
+        let val = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            db.kv_get("probe_key"),
+        )
+        .await
+        .expect("foreground read must not stall behind queued writer")
+        .unwrap();
+        assert_eq!(val.as_deref(), Some("initial"));
+
+        release.notify_one();
+        bulk_task.await.unwrap();
+        writer_task.await.unwrap();
+        assert_eq!(db.kv_get("probe_key").await.unwrap().as_deref(), Some("updated"));
+    }
 }

@@ -1,13 +1,9 @@
 use std::path::Path;
 use std::sync::LazyLock;
 
-use anyhow::Result;
 use regex::Regex;
-use velvet_db::EpisodeHint;
-use velvet_db::{
-    VelvetDb,
-    local::{LocalFile, LocalUnit},
-};
+use velvet_db::local::{LocalFile, LocalUnit};
+use velvet_db::{EpisodeHint, IdentityMatch, IdentityQuery};
 use velvet_proto::MediaKind;
 
 use super::{LocalLibraryKind, fs_safe};
@@ -180,75 +176,41 @@ pub fn parse(path: &Path, configured: LocalLibraryKind) -> Parsed {
     }
 }
 
-pub async fn match_file(db: &VelvetDb, file: &mut LocalFile, parsed: &Parsed) -> Result<()> {
-    let domain = match parsed.kind {
-        MediaKind::Movie => "movie",
-        MediaKind::Series => "tv",
-        MediaKind::Anime => "anime",
+/// The canonical-identity lookup for one parsed local file.
+pub fn identity_query(parsed: &Parsed) -> IdentityQuery {
+    let (domain, entity) = match parsed.kind {
+        MediaKind::Movie => ("movie", "movie"),
+        MediaKind::Series => ("tv", "tv"),
+        MediaKind::Anime => ("anime", "tv"),
     };
-    let entity = if parsed.kind == MediaKind::Movie {
-        "movie"
-    } else {
-        "tv"
-    };
-    let hint = parsed.units.first().and_then(|u| {
-        Some(EpisodeHint {
-            season: Some(u16::try_from(u.season).ok()?),
-            episode: Some(u32::try_from(u.episode).ok()?),
-        })
-    });
-    let mut work = None;
-    if let Some(tmdb) = parsed.tmdb {
-        work = db
-            .resolve_work_id("tmdb", entity, &tmdb.to_string(), hint)
-            .await?;
+    IdentityQuery {
+        entity,
+        domain,
+        tmdb: parsed.tmdb,
+        imdb: parsed.imdb.clone(),
+        // Local files never carry TVDb ids.
+        tvdb: None,
+        title: parsed.title.clone(),
+        year: parsed.year,
+        hint: parsed.units.first().and_then(|u| {
+            Some(EpisodeHint {
+                season: Some(u16::try_from(u.season).ok()?),
+                episode: Some(u32::try_from(u.episode).ok()?),
+            })
+        }),
     }
-    if let Some(imdb) = &parsed.imdb {
-        let imdb_work = db.resolve_work_id("imdb", entity, imdb, hint).await?;
-        if work.is_some() && imdb_work.is_some() && work != imdb_work {
-            file.match_state = 0;
-            file.work_id = None;
-            return Ok(());
-        }
-        work = work.or(imdb_work);
+}
+
+/// Apply a resolved identity to a file whose title/year/kind came from its
+/// parse (a TMDb/IMDb conflict quarantines it).
+pub fn apply_identity_fields(file: &mut LocalFile, found: &IdentityMatch) {
+    if found.conflict {
+        file.match_state = 0;
+        file.work_id = None;
+        return;
     }
-    if parsed.tmdb.is_none()
-        && parsed.imdb.is_none()
-        && let [id] = db
-            .local_title_works(&parsed.title, domain, parsed.year)
-            .await?
-            .as_slice()
-    {
-        work = Some(*id);
-    }
-    file.title.clone_from(&parsed.title);
-    file.year = parsed.year;
-    file.media_kind = parsed.kind.as_str().into();
-    file.tmdb_id = parsed.tmdb;
-    file.imdb_id.clone_from(&parsed.imdb);
-    file.work_id = work;
-    if let Some(work_id) = work {
-        let aliases = db.get_aliases_for_work(work_id).await?;
-        let unambiguous = |namespace| {
-            let mut ids = aliases
-                .iter()
-                .filter(|alias| {
-                    alias.namespace == namespace
-                        && alias.entity_kind == entity
-                        && alias.span.is_none()
-                        && alias.state == velvet_proto::works::AliasState::Confirmed
-                })
-                .map(|alias| alias.external_id.as_str());
-            let first = ids.next()?;
-            ids.all(|id| id == first).then_some(first)
-        };
-        file.tmdb_id = file
-            .tmdb_id
-            .or_else(|| unambiguous("tmdb").and_then(positive));
-        if file.imdb_id.is_none() {
-            file.imdb_id = unambiguous("imdb").map(str::to_owned);
-        }
-    }
-    file.match_state = i64::from(work.is_some() || parsed.tmdb.is_some() || parsed.imdb.is_some());
-    Ok(())
+    file.tmdb_id = found.tmdb;
+    file.imdb_id.clone_from(&found.imdb);
+    file.work_id = found.work_id;
+    file.match_state = i64::from(found.matched());
 }

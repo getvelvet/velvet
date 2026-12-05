@@ -25,7 +25,7 @@ use chrono::{DateTime, Utc};
 use ring::hmac;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use velvet_db::VelvetDb;
 use velvet_db::adapters::{
     AdapterCandidateRow, AdapterItem, AdapterLookup, AdapterSidecar, AdapterUnit,
@@ -51,6 +51,9 @@ pub use sync::ScrobbleEvent;
 
 use crate::BrainState;
 use crate::http::{ApiError, api_error, coded_error};
+
+/// Upper bound on one adapter's in-flight sync requests (crawl + artwork).
+const MAX_SYNC_REQUESTS_PER_ADAPTER: usize = 8;
 
 const UID_KEY_FILE: &str = "adapter-uid.key";
 const ADAPTER_CANDIDATE_PREFIX: &str = "adapter:";
@@ -236,6 +239,10 @@ pub struct AdaptersService {
     next_generation: AtomicU64,
     runtimes: RwLock<BTreeMap<String, Arc<AdapterRuntime>>>,
     sync_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    /// Per-adapter cap on concurrent upstream requests issued by inventory
+    /// syncs (crawl pages, PROPFINDs, artwork). Deliberately separate from the
+    /// playback `per_adapter_relays` so a sync can never starve playback.
+    sync_slots: Mutex<HashMap<String, Arc<Semaphore>>>,
     publish_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     sync_receipts: Mutex<HashMap<String, AdapterSyncReceipt>>,
     scrobble_tx: RwLock<Option<mpsc::Sender<ScrobbleEvent>>>,
@@ -297,6 +304,7 @@ impl AdaptersService {
             next_generation: AtomicU64::new(1),
             runtimes: RwLock::new(BTreeMap::new()),
             sync_locks: Mutex::new(HashMap::new()),
+            sync_slots: Mutex::new(HashMap::new()),
             publish_locks: Mutex::new(HashMap::new()),
             sync_receipts: Mutex::new(HashMap::new()),
             scrobble_tx: RwLock::new(None),
@@ -456,6 +464,15 @@ impl AdaptersService {
         msg.extend_from_slice(locator_value.as_bytes());
         let tag = hmac::sign(&self.uid_key, &msg);
         format!("{adapter_id}.{}", hex::encode(&tag.as_ref()[..16]))
+    }
+
+    /// Semaphore bounding one adapter's concurrent sync requests.
+    pub(crate) fn sync_slots(&self, adapter_id: &str) -> Arc<Semaphore> {
+        let mut slots = self.sync_slots.lock().unwrap();
+        slots
+            .entry(adapter_id.to_owned())
+            .or_insert_with(|| Arc::new(Semaphore::new(MAX_SYNC_REQUESTS_PER_ADAPTER)))
+            .clone()
     }
 
     pub(crate) fn sync_lock(&self, adapter_id: &str) -> Arc<AsyncMutex<()>> {
@@ -1249,14 +1266,20 @@ async fn update_adapter(
         }
         let pub_lock = state.adapters.publish_lock(&id);
         let _pub_guard = pub_lock.lock().await;
-        let _ = state.db.delete_adapter_inventory(&id).await;
+        let warning = match state.db.delete_adapter_inventory(&id).await {
+            Ok(()) => None,
+            Err(err) => {
+                tracing::warn!(adapter_id = %id, error = %err, "failed to clear removed adapter inventory");
+                Some("Adapter was removed, but clearing its cached inventory failed; retry or restart Brain to complete cleanup.".into())
+            }
+        };
         return Ok(Json(SetupAdapterUpdateResponse {
             id,
             adapter: None,
             removed: true,
             persisted: persist,
             validated: None,
-            warning: None,
+            warning,
         }));
     }
 

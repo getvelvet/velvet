@@ -13,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use axum::http::Method;
+use futures::StreamExt;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use velvet_artwork::ArtworkVariant;
@@ -529,6 +530,7 @@ pub async fn sync_inventory(
     http: &AdapterHttp,
     secret: &AdapterSecret,
     device_id: &str,
+    slots: &tokio::sync::Semaphore,
 ) -> Result<(AdapterProbeResult, Vec<RawAdapterItem>, bool), AdapterError> {
     let probe_res = probe(http, secret, device_id).await?;
     let base = AdapterUrl::parse(&secret.url, secret.scope())?;
@@ -565,129 +567,62 @@ pub async fn sync_inventory(
         .map(|l| l.trim().to_ascii_lowercase())
         .collect();
 
+    let wanted: Vec<_> = sections
+        .into_iter()
+        .filter(|section| {
+            matches!(section.section_type.as_str(), "movie" | "show")
+                && valid_plex_key(&section.key)
+                && (filter.is_empty()
+                    || filter.contains(&section.title.trim().to_ascii_lowercase())
+                    || filter.contains(&section.key))
+        })
+        .collect();
+
+    // Sections download concurrently but are consumed in server order, so
+    // dedupe, MAX_ITEMS capping and the first error win exactly as before.
+    let ctx = SectionCtx { http, base: &base, scope: secret.scope(), headers: &headers, timeout, slots };
+    let ctx = &ctx;
+    let mut fetched = futures::stream::iter(wanted)
+        .map(|section| async move { fetch_section(ctx, section).await })
+        .buffered(SECTION_CONCURRENCY);
+
     let mut raw_items = Vec::new();
     let mut seen_keys = HashSet::new();
     let mut complete = true;
 
-    for section in sections {
-        if !matches!(section.section_type.as_str(), "movie" | "show") {
-            continue;
-        }
-        if !valid_plex_key(&section.key) {
-            continue;
-        }
-        if !filter.is_empty()
-            && !filter.contains(&section.title.trim().to_ascii_lowercase())
-            && !filter.contains(&section.key)
-        {
-            continue;
-        }
-
-        if section.section_type == "movie" {
-            let (movies, sec_complete) = fetch_paged_metadata(
-                http,
-                &base,
-                secret.scope(),
-                &headers,
-                &["library", "sections", &section.key, "all"],
-                timeout,
-            )
-            .await?;
-            complete &= sec_complete;
-            for item in movies {
-                if !valid_plex_key(&item.rating_key) || !seen_keys.insert(item.rating_key.clone()) {
-                    continue;
-                }
-                if let Some(raw) = convert_plex_item(item, None, secret.import_watch_state) {
-                    raw_items.push(raw);
-                    if raw_items.len() >= MAX_ITEMS {
-                        complete = false;
-                        break;
+    while let Some(section) = fetched.next().await {
+        match section? {
+            SectionFetch::Movies { movies, complete: sec_complete } => {
+                complete &= sec_complete;
+                for item in movies {
+                    if !valid_plex_key(&item.rating_key) || !seen_keys.insert(item.rating_key.clone()) {
+                        continue;
                     }
-                }
-            }
-        } else {
-            // Show section: first fetch show metadata for show-level GUIDs + genres.
-            let (shows, shows_complete) = fetch_paged_metadata(
-                http,
-                &base,
-                secret.scope(),
-                &headers,
-                &["library", "sections", &section.key, "all"],
-                timeout,
-            )
-            .await?;
-            complete &= shows_complete;
-
-            let mut show_map: HashMap<String, ShowMeta> = HashMap::new();
-            let mut show_keys = Vec::new();
-            for show in shows {
-                if !valid_plex_key(&show.rating_key) {
-                    continue;
-                }
-                let ids = parse_plex_guids(show.guid.as_deref(), &show.guids);
-                let genres: Vec<String> = show
-                    .genres
-                    .into_iter()
-                    .filter_map(|g| sanitize_label(&g.tag))
-                    .collect();
-                show_keys.push(show.rating_key.clone());
-                show_map.insert(show.rating_key, (ids.0, ids.1, ids.2, genres));
-            }
-
-            // Try section-level allLeaves first (1 round trip instead of N per-show calls).
-            let episodes_res = fetch_paged_metadata(
-                http,
-                &base,
-                secret.scope(),
-                &headers,
-                &["library", "sections", &section.key, "allLeaves"],
-                timeout,
-            )
-            .await;
-
-            let (episodes, ep_complete) = match episodes_res {
-                Ok((eps, c)) if !eps.is_empty() || show_keys.is_empty() => (eps, c),
-                _ => {
-                    // Fallback: per-show /library/metadata/{ratingKey}/allLeaves.
-                    let mut all_eps = Vec::new();
-                    let mut all_ok = true;
-                    for key in &show_keys {
-                        match fetch_paged_metadata(
-                            http,
-                            &base,
-                            secret.scope(),
-                            &headers,
-                            &["library", "metadata", key, "allLeaves"],
-                            timeout,
-                        )
-                        .await
-                        {
-                            Ok((eps, c)) => {
-                                all_eps.extend(eps);
-                                all_ok &= c;
-                            }
-                            Err(_) => all_ok = false,
+                    if let Some(raw) = convert_plex_item(item, None, secret.import_watch_state) {
+                        raw_items.push(raw);
+                        if raw_items.len() >= MAX_ITEMS {
+                            complete = false;
+                            break;
                         }
                     }
-                    (all_eps, all_ok)
                 }
-            };
-            complete &= ep_complete;
-
-            for ep in episodes {
-                if !valid_plex_key(&ep.rating_key) || !seen_keys.insert(ep.rating_key.clone()) {
-                    continue;
-                }
-                let parent = ep
-                    .grandparent_rating_key
-                    .as_deref()
-                    .and_then(|k| show_map.get(k));
-                if let Some(raw) = convert_plex_item(ep, parent, secret.import_watch_state) {
-                    raw_items.push(raw);
-                    if raw_items.len() >= MAX_ITEMS {
-                        complete = false;
-                        break;
+            }
+            SectionFetch::Shows { show_map, episodes, complete: sec_complete } => {
+                complete &= sec_complete;
+                for ep in episodes {
+                    if !valid_plex_key(&ep.rating_key) || !seen_keys.insert(ep.rating_key.clone()) {
+                        continue;
+                    }
+                    let parent = ep
+                        .grandparent_rating_key
+                        .as_deref()
+                        .and_then(|k| show_map.get(k));
+                    if let Some(raw) = convert_plex_item(ep, parent, secret.import_watch_state) {
+                        raw_items.push(raw);
+                        if raw_items.len() >= MAX_ITEMS {
+                            complete = false;
+                            break;
+                        }
                     }
                 }
             }
@@ -698,6 +633,92 @@ pub async fn sync_inventory(
     }
 
     Ok((probe_res, raw_items, complete))
+}
+
+/// Library sections downloaded concurrently (consumed in order).
+const SECTION_CONCURRENCY: usize = 2;
+/// Concurrent per-show `allLeaves` requests when a section-level listing fails.
+const SHOW_FALLBACK_CONCURRENCY: usize = 6;
+
+struct SectionCtx<'a> {
+    http: &'a AdapterHttp,
+    base: &'a AdapterUrl,
+    scope: velvet_plugins::NetworkScope,
+    headers: &'a [(String, String)],
+    timeout: Duration,
+    slots: &'a tokio::sync::Semaphore,
+}
+
+impl SectionCtx<'_> {
+    async fn paged(&self, segments: &[&str]) -> Result<(Vec<PlexMetadata>, bool), AdapterError> {
+        let _slot = self.slots.acquire().await;
+        fetch_paged_metadata(self.http, self.base, self.scope, self.headers, segments, self.timeout).await
+    }
+}
+
+enum SectionFetch {
+    Movies { movies: Vec<PlexMetadata>, complete: bool },
+    Shows { show_map: HashMap<String, ShowMeta>, episodes: Vec<PlexMetadata>, complete: bool },
+}
+
+async fn fetch_section(ctx: &SectionCtx<'_>, section: PlexDirectory) -> Result<SectionFetch, AdapterError> {
+    if section.section_type == "movie" {
+        let (movies, complete) = ctx.paged(&["library", "sections", &section.key, "all"]).await?;
+        return Ok(SectionFetch::Movies { movies, complete });
+    }
+    // Show section: show metadata (show-level GUIDs + genres) and the
+    // section-level allLeaves listing (1 round trip instead of N per-show
+    // calls) are independent requests.
+    let all = ["library", "sections", section.key.as_str(), "all"];
+    let all_leaves = ["library", "sections", section.key.as_str(), "allLeaves"];
+    let (shows, leaves) = tokio::join!(ctx.paged(&all), ctx.paged(&all_leaves));
+    let (shows, shows_complete) = shows?;
+
+    let mut show_map: HashMap<String, ShowMeta> = HashMap::new();
+    let mut show_keys = Vec::new();
+    for show in shows {
+        if !valid_plex_key(&show.rating_key) {
+            continue;
+        }
+        let ids = parse_plex_guids(show.guid.as_deref(), &show.guids);
+        let genres: Vec<String> = show
+            .genres
+            .into_iter()
+            .filter_map(|g| sanitize_label(&g.tag))
+            .collect();
+        show_keys.push(show.rating_key.clone());
+        show_map.insert(show.rating_key, (ids.0, ids.1, ids.2, genres));
+    }
+
+    let (episodes, ep_complete) = match leaves {
+        Ok((eps, c)) if !eps.is_empty() || show_keys.is_empty() => (eps, c),
+        _ => {
+            // Fallback: bounded concurrent per-show allLeaves, kept in show order.
+            // Index-based so the stream closure takes no borrowed argument
+            // (keeps the sync future provably `Send`).
+            let show_keys = &show_keys;
+            let per_show: Vec<_> = futures::stream::iter(0..show_keys.len())
+                .map(|i| async move {
+                    ctx.paged(&["library", "metadata", show_keys[i].as_str(), "allLeaves"]).await
+                })
+                .buffered(SHOW_FALLBACK_CONCURRENCY)
+                .collect()
+                .await;
+            let mut all_eps = Vec::new();
+            let mut all_ok = true;
+            for res in per_show {
+                match res {
+                    Ok((eps, c)) => {
+                        all_eps.extend(eps);
+                        all_ok &= c;
+                    }
+                    Err(_) => all_ok = false,
+                }
+            }
+            (all_eps, all_ok)
+        }
+    };
+    Ok(SectionFetch::Shows { show_map, episodes, complete: shows_complete && ep_complete })
 }
 
 async fn fetch_paged_metadata(

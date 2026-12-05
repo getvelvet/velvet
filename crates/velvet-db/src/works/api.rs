@@ -583,29 +583,11 @@ impl VelvetDb {
 
     /// Aliases grouped by work, in the same order as `get_aliases_for_work`.
     pub async fn get_aliases_for_works(&self, work_ids: &[i64]) -> Result<HashMap<i64, Vec<EntityAlias>>> {
-        let mut unique = work_ids.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
-        let mut out: HashMap<i64, Vec<EntityAlias>> = HashMap::with_capacity(unique.len());
-        if unique.is_empty() {
-            return Ok(out);
+        if work_ids.is_empty() {
+            return Ok(HashMap::new());
         }
         let conn = self.lock_conn().await?;
-        for chunk in unique.chunks(IN_CHUNK) {
-            let mut params: Vec<TursoValue> = chunk.iter().copied().map(int).collect();
-            let sql = format!(
-                "SELECT {ALIAS_COLS} FROM entity_aliases WHERE work_id {} \
-                 ORDER BY work_id, namespace, entity_kind, external_id, alias_id",
-                padded_in(1, chunk.len(), &mut params)
-            );
-            let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
-            while let Some(row) = rows.next().await? {
-                if let Some(alias) = decode_alias(&row)? {
-                    out.entry(alias.work_id).or_default().push(alias);
-                }
-            }
-        }
-        Ok(out)
+        aliases_for_works_conn(&conn, work_ids).await
     }
 
     /// Every alias of one external id (all works, all spans, all states).
@@ -627,35 +609,28 @@ impl VelvetDb {
         entity_kind: &str,
         external_ids: &[&str],
     ) -> Result<HashMap<String, Vec<EntityAlias>>> {
-        let mut out: HashMap<String, Vec<EntityAlias>> = HashMap::new();
         if external_ids.is_empty() {
-            return Ok(out);
+            return Ok(HashMap::new());
         }
-        let mut ids: Vec<_> = external_ids
-            .iter()
-            .map(|id| normalize_external_id(namespace, id))
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
         let conn = self.lock_conn().await?;
-        for chunk in ids.chunks(IN_CHUNK) {
-            let mut params = vec![text(namespace), text(entity_kind)];
-            params.extend(chunk.iter().map(|id| text(id.as_str())));
-            let sql = format!(
-                "SELECT {ALIAS_COLS} FROM entity_aliases \
-                 WHERE namespace = ?1 AND entity_kind = ?2 AND external_id {} \
-                 ORDER BY external_id, alias_id",
-                padded_in(3, chunk.len(), &mut params)
-            );
-            let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
-            while let Some(row) = rows.next().await? {
-                if let Some(alias) = decode_alias(&row)? {
-                    out.entry(alias.external_id.clone()).or_default().push(alias);
-                }
-            }
+        aliases_for_externals_conn(&conn, namespace, entity_kind, external_ids).await
+    }
+
+    /// Resolve many items onto canonical works with exactly the rules of the
+    /// per-item path (TMDb, then IMDb with conflict quarantine, then TVDb,
+    /// then a unique exact-title match only when no TMDb/IMDb id is known;
+    /// unambiguous confirmed span-less aliases fill missing TMDb/IMDb ids),
+    /// holding the connection for at most `IDENTITY_CHUNK` items at a time and
+    /// deduplicating every alias and title lookup within a chunk.
+    pub async fn resolve_identities(&self, queries: &[IdentityQuery]) -> Result<Vec<IdentityMatch>> {
+        let mut out = Vec::with_capacity(queries.len());
+        for chunk in queries.chunks(IDENTITY_CHUNK) {
+            let conn = self.lock_conn().await?;
+            out.extend(resolve_identity_chunk(&conn, chunk).await?);
         }
         Ok(out)
     }
+
 
     /// Resolve an external id to a canonical work. See [`choose_alias`] for
     /// the ranking; ambiguity is reported, never guessed.
@@ -3124,4 +3099,202 @@ fn native_receipt_upsert_sql() -> String {
             OR watch_receipts.source_print IS NOT excluded.source_print \
             OR watch_receipts.last_played IS NOT excluded.last_played)"
     )
+}
+
+/// Items resolved per connection-lock acquisition in [`VelvetDb::resolve_identities`].
+pub(crate) const IDENTITY_CHUNK: usize = 256;
+
+async fn aliases_for_externals_conn(
+    conn: &Connection,
+    namespace: &str,
+    entity_kind: &str,
+    external_ids: &[&str],
+) -> Result<HashMap<String, Vec<EntityAlias>>> {
+    let mut out: HashMap<String, Vec<EntityAlias>> = HashMap::new();
+    if external_ids.is_empty() {
+        return Ok(out);
+    }
+    let mut ids: Vec<_> = external_ids
+        .iter()
+        .map(|id| normalize_external_id(namespace, id))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    for chunk in ids.chunks(IN_CHUNK) {
+        let mut params = vec![text(namespace), text(entity_kind)];
+        params.extend(chunk.iter().map(|id| text(id.as_str())));
+        let sql = format!(
+            "SELECT {ALIAS_COLS} FROM entity_aliases \
+             WHERE namespace = ?1 AND entity_kind = ?2 AND external_id {} \
+             ORDER BY external_id, alias_id",
+            padded_in(3, chunk.len(), &mut params)
+        );
+        let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
+        while let Some(row) = rows.next().await? {
+            if let Some(alias) = decode_alias(&row)? {
+                out.entry(alias.external_id.clone()).or_default().push(alias);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Aliases of `work_ids` grouped by work (same order as `get_aliases_for_work`).
+async fn aliases_for_works_conn(conn: &Connection, work_ids: &[i64]) -> Result<HashMap<i64, Vec<EntityAlias>>> {
+    let mut unique = work_ids.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    let mut out: HashMap<i64, Vec<EntityAlias>> = HashMap::with_capacity(unique.len());
+    for chunk in unique.chunks(IN_CHUNK) {
+        let mut params: Vec<TursoValue> = chunk.iter().copied().map(int).collect();
+        let sql = format!(
+            "SELECT {ALIAS_COLS} FROM entity_aliases WHERE work_id {} \
+             ORDER BY work_id, namespace, entity_kind, external_id, alias_id",
+            padded_in(1, chunk.len(), &mut params)
+        );
+        let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
+        while let Some(row) = rows.next().await? {
+            if let Some(alias) = decode_alias(&row)? {
+                out.entry(alias.work_id).or_default().push(alias);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve one chunk of identity queries on a held connection. Every lookup
+/// a per-item resolution would issue is fetched once (grouped by namespace and
+/// entity kind), then each item runs the per-item decision rules in memory.
+async fn resolve_identity_chunk(conn: &Connection, queries: &[IdentityQuery]) -> Result<Vec<IdentityMatch>> {
+    type Lookup = HashMap<(&'static str, String), Vec<EntityAlias>>;
+    async fn fetch(conn: &Connection, ns: &'static str, wanted: Vec<(&'static str, String)>) -> Result<Lookup> {
+        let mut by_entity: HashMap<&'static str, Vec<String>> = HashMap::new();
+        for (entity, id) in wanted {
+            by_entity.entry(entity).or_default().push(id);
+        }
+        let mut out = Lookup::new();
+        for (entity, ids) in by_entity {
+            let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+            for (id, aliases) in aliases_for_externals_conn(conn, ns, entity, &refs).await? {
+                out.insert((entity, id), aliases);
+            }
+        }
+        Ok(out)
+    }
+    let resolve = |lookup: &Lookup, ns: &str, entity: &'static str, raw: &str, hint: Option<EpisodeHint>| {
+        let key = (entity, normalize_external_id(ns, raw));
+        choose_alias(lookup.get(&key).cloned().unwrap_or_default(), hint).work_id()
+    };
+
+    let tmdb_ids: Vec<_> = queries
+        .iter()
+        .filter_map(|q| q.tmdb.map(|t| (q.entity, t.to_string())))
+        .collect();
+    let imdb_ids: Vec<_> = queries
+        .iter()
+        .filter_map(|q| q.imdb.clone().map(|i| (q.entity, i)))
+        .collect();
+    let tmdb = fetch(conn, "tmdb", tmdb_ids).await?;
+    let imdb = fetch(conn, "imdb", imdb_ids).await?;
+
+    // TMDb, then IMDb (a disagreement quarantines the item).
+    let mut works: Vec<Option<i64>> = Vec::with_capacity(queries.len());
+    let mut conflict = vec![false; queries.len()];
+    for (n, q) in queries.iter().enumerate() {
+        let mut work = q.tmdb.and_then(|t| resolve(&tmdb, "tmdb", q.entity, &t.to_string(), q.hint));
+        if let Some(i) = q.imdb.as_deref() {
+            let imdb_work = resolve(&imdb, "imdb", q.entity, i, q.hint);
+            if work.is_some() && imdb_work.is_some() && work != imdb_work {
+                conflict[n] = true;
+            }
+            work = work.or(imdb_work);
+        }
+        works.push(work);
+    }
+
+    // TVDb only for items TMDb/IMDb left unresolved.
+    let tvdb_ids: Vec<_> = queries
+        .iter()
+        .zip(&works)
+        .zip(&conflict)
+        .filter(|((q, w), c)| w.is_none() && !**c && q.tvdb.is_some())
+        .map(|((q, _), _)| (q.entity, q.tvdb.unwrap_or_default().to_string()))
+        .collect();
+    if !tvdb_ids.is_empty() {
+        let tvdb = fetch(conn, "tvdb", tvdb_ids).await?;
+        for (n, q) in queries.iter().enumerate() {
+            if works[n].is_none() && !conflict[n]
+                && let Some(t) = q.tvdb
+            {
+                works[n] = resolve(&tvdb, "tvdb", q.entity, &t.to_string(), q.hint);
+            }
+        }
+    }
+
+    // A unique exact title only when no TMDb/IMDb id is known at all.
+    let mut titles: HashMap<(String, &'static str, Option<i64>), Option<i64>> = HashMap::new();
+    for (n, q) in queries.iter().enumerate() {
+        if works[n].is_some() || conflict[n] || q.tmdb.is_some() || q.imdb.is_some() {
+            continue;
+        }
+        let key = (q.title.clone(), q.domain, q.year);
+        let work = match titles.get(&key) {
+            Some(found) => *found,
+            None => {
+                let found = match crate::local::title_works_conn(conn, &q.title, q.domain, q.year)
+                    .await?
+                    .as_slice()
+                {
+                    [one] => Some(*one),
+                    _ => None,
+                };
+                titles.insert(key, found);
+                found
+            }
+        };
+        works[n] = work;
+    }
+
+    let resolved: Vec<i64> = works
+        .iter()
+        .zip(&conflict)
+        .filter(|(_, c)| !**c)
+        .filter_map(|(w, _)| *w)
+        .collect();
+    let aliases = aliases_for_works_conn(conn, &resolved).await?;
+    Ok(queries
+        .iter()
+        .enumerate()
+        .map(|(n, q)| {
+            if conflict[n] {
+                return IdentityMatch { conflict: true, ..IdentityMatch::default() };
+            }
+            let work_id = works[n];
+            let mut tmdb_out = q.tmdb;
+            let mut imdb_out = q.imdb.clone();
+            if let Some(wid) = work_id {
+                let empty = Vec::new();
+                let list = aliases.get(&wid).unwrap_or(&empty);
+                let unambiguous = |ns: &str| {
+                    let mut ids = list
+                        .iter()
+                        .filter(|a| {
+                            a.namespace == ns
+                                && a.entity_kind == q.entity
+                                && a.span.is_none()
+                                && a.state == velvet_proto::works::AliasState::Confirmed
+                        })
+                        .map(|a| a.external_id.as_str());
+                    let first = ids.next()?;
+                    ids.all(|id| id == first).then_some(first)
+                };
+                tmdb_out = tmdb_out
+                    .or_else(|| unambiguous("tmdb").and_then(|s| s.trim().parse::<i64>().ok().filter(|&n| n > 0)));
+                if imdb_out.is_none() {
+                    imdb_out = unambiguous("imdb").map(str::to_owned);
+                }
+            }
+            IdentityMatch { work_id, tmdb: tmdb_out, imdb: imdb_out, conflict: false }
+        })
+        .collect())
 }

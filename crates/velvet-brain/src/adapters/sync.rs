@@ -7,14 +7,13 @@ use std::sync::Weak;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use futures::StreamExt;
 use chrono::Utc;
 use tokio::sync::mpsc;
 use velvet_artwork::ArtworkVariant;
 use velvet_db::adapters::{AdapterItem, AdapterItemUpdate, AdapterScope, AdapterVariant, AdapterVariantUpdate};
-use velvet_db::{EpisodeHint, VelvetDb};
-use velvet_proto::{
-    AdapterKind, AdapterSyncReceipt, AdapterSyncState, AdaptivePalette, MediaKind, WatchProgress,
-};
+use velvet_db::{EpisodeHint, IdentityQuery, VelvetDb};
+use velvet_proto::{AdapterKind, AdapterSyncReceipt, AdapterSyncState, MediaKind, WatchProgress};
 
 use super::proxy::{AdapterError, MAX_ART_RESPONSE_BYTES};
 use super::{AdaptersService, RawAdapterItem, jellyfin, plex, webdav};
@@ -335,10 +334,33 @@ impl Drop for ReceiptGuard<'_> {
     }
 }
 
+/// Wall-clock phase breakdown of one `sync_adapter` run (bench/diagnostics only).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SyncPhaseTimes {
+    pub crawl_ms: f64,
+    pub identity_ms: f64,
+    pub art_ms: f64,
+    pub publish_ms: f64,
+}
+
+fn ms_since(t: Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
 /// Run a single-flight full or incremental inventory sync for one adapter.
 pub(crate) async fn sync_adapter(
     state: &BrainState,
     adapter_id: &str,
+) -> Result<AdapterSyncReceipt, AdapterError> {
+    sync_adapter_timed(state, adapter_id, &mut SyncPhaseTimes::default()).await
+}
+
+/// [`sync_adapter`] recording its phase wall times into `times`.
+pub(crate) async fn sync_adapter_timed(
+    state: &BrainState,
+    adapter_id: &str,
+    times: &mut SyncPhaseTimes,
 ) -> Result<AdapterSyncReceipt, AdapterError> {
     // Acquire the per-adapter sync lock BEFORE snapshotting runtime credentials/generation.
     let lock = state.adapters.sync_lock(adapter_id);
@@ -374,16 +396,21 @@ pub(crate) async fn sync_adapter(
         .await
         .unwrap_or_default();
 
+    let slots = state.adapters.sync_slots(adapter_id);
+    let crawl_started = Instant::now();
     let crawled = match secret.kind {
         AdapterKind::Jellyfin => {
-            jellyfin::sync_inventory(&state.adapters.http, &secret, &device_id).await
+            jellyfin::sync_inventory(&state.adapters.http, &secret, &device_id, &slots).await
         }
-        AdapterKind::Plex => plex::sync_inventory(&state.adapters.http, &secret, &device_id).await,
+        AdapterKind::Plex => {
+            plex::sync_inventory(&state.adapters.http, &secret, &device_id, &slots).await
+        }
         AdapterKind::Webdav => {
-            webdav::sync_inventory(&state.adapters.http, &secret, &existing_revs).await
+            webdav::sync_inventory(&state.adapters.http, &secret, &slots, &existing_revs).await
         }
     };
 
+    times.crawl_ms = ms_since(crawl_started);
     let (probe_res, raw_items, complete) = match crawled {
         Ok(res) => res,
         Err(err) => {
@@ -445,79 +472,67 @@ pub(crate) async fn sync_adapter(
     let mut watch_imports: Vec<(WatchProgress, bool)> = Vec::new();
     let mut matched_count = 0u64;
     let mut unmatched_count = 0u64;
-    let mut art_attempts = 0usize;
+    // Artwork downloads (network-bound) and canonical identity resolution
+    // (Turso-bound) are independent, so they run concurrently before publish.
+    let item_uids: Vec<String> = raw_items
+        .iter()
+        .map(|raw| state.adapters.mint_item_uid(adapter_id, &raw.upstream_id))
+        .collect();
+    let art_jobs = plan_art_jobs(secret.kind, &raw_items, &item_uids);
+    let ctx = ArtContext {
+        state,
+        adapter_id,
+        secret: &secret,
+        device_id: &device_id,
+        slots: &slots,
+        decode: tokio::sync::Semaphore::new(ART_DECODE_CONCURRENCY),
+    };
+    let identity_fut = async {
+        let t = Instant::now();
+        let ids = resolve_identities(&state.db, &raw_items).await;
+        (ids, ms_since(t))
+    };
+    let ctx = &ctx;
+    let art_fut = async {
+        let t = Instant::now();
+        // Index-based so the stream closure takes no borrowed argument
+        // (keeps the sync future provably `Send`).
+        let art_jobs = &art_jobs;
+        let fetched: Vec<_> = futures::stream::iter(0..art_jobs.len())
+            .map(|i| async move { (i, fetch_and_cache_art(ctx, &art_jobs[i]).await) })
+            .buffer_unordered(ART_FETCH_CONCURRENCY)
+            .collect()
+            .await;
+        (fetched, ms_since(t))
+    };
+    let ((identities, identity_ms), (fetched, art_ms)) = tokio::join!(identity_fut, art_fut);
+    times.identity_ms = identity_ms;
+    times.art_ms = art_ms;
+    let mut art: HashMap<usize, ItemArt> = HashMap::with_capacity(fetched.len());
+    for (i, path) in fetched {
+        let job = &art_jobs[i];
+        if let Some(path) = path {
+            let slot = art.entry(job.idx).or_default();
+            match job.variant {
+                ArtworkVariant::Poster => slot.poster = Some(path),
+                ArtworkVariant::Backdrop | ArtworkVariant::Landscape => slot.backdrop = Some(path),
+                ArtworkVariant::Clearlogo => slot.clearlogo = Some(path),
+            }
+        }
+    }
 
-    for raw in raw_items {
-        let item_uid = state.adapters.mint_item_uid(adapter_id, &raw.upstream_id);
-        let (work_id, tmdb_id, imdb_id, match_state) =
-            resolve_canonical_identity(&state.db, &raw).await;
+    for (idx, ((raw, (work_id, tmdb_id, imdb_id, match_state)), item_uid)) in
+        raw_items.into_iter().zip(identities).zip(item_uids).enumerate()
+    {
         if match_state != 0 {
             matched_count += 1;
         } else {
             unmatched_count += 1;
         }
 
-        // Cache artwork through velvet-artwork for Jellyfin/Plex items (capped by attempts per sync).
-        let mut poster_path = None;
-        let mut backdrop_path = None;
-        let mut landscape_path = None;
-        let mut clearlogo_path = None;
-
-        if secret.kind != AdapterKind::Webdav && art_attempts < MAX_ART_FETCHES_PER_SYNC {
-            let tag = raw.art_tag.as_deref().unwrap_or("");
-            if raw.has_poster && art_attempts < MAX_ART_FETCHES_PER_SYNC {
-                art_attempts += 1;
-                if let Some((path, _)) = fetch_and_cache_art(
-                    state,
-                    adapter_id,
-                    &secret,
-                    &device_id,
-                    &item_uid,
-                    &raw.upstream_id,
-                    ArtworkVariant::Poster,
-                    tag,
-                )
-                .await
-                {
-                    poster_path = Some(path);
-                }
-            }
-            if raw.has_backdrop && art_attempts < MAX_ART_FETCHES_PER_SYNC {
-                art_attempts += 1;
-                if let Some((path, _)) = fetch_and_cache_art(
-                    state,
-                    adapter_id,
-                    &secret,
-                    &device_id,
-                    &item_uid,
-                    &raw.upstream_id,
-                    ArtworkVariant::Backdrop,
-                    tag,
-                )
-                .await
-                {
-                    backdrop_path = Some(path.clone());
-                    landscape_path = Some(path);
-                }
-            }
-            if raw.has_logo && art_attempts < MAX_ART_FETCHES_PER_SYNC {
-                art_attempts += 1;
-                if let Some((path, _)) = fetch_and_cache_art(
-                    state,
-                    adapter_id,
-                    &secret,
-                    &device_id,
-                    &item_uid,
-                    &raw.upstream_id,
-                    ArtworkVariant::Clearlogo,
-                    tag,
-                )
-                .await
-                {
-                    clearlogo_path = Some(path);
-                }
-            }
-        }
+        let ItemArt { poster: poster_path, backdrop: backdrop_path, clearlogo: clearlogo_path } =
+            art.remove(&idx).unwrap_or_default();
+        let landscape_path = backdrop_path.clone();
 
         let mut variant_updates = Vec::with_capacity(raw.variants.len());
         for rv in raw.variants {
@@ -643,6 +658,7 @@ pub(crate) async fn sync_adapter(
 
     // Serialize final generation check + atomic DB publication + watch imports with
     // concurrent adapter removal/repointing so a stale sync can never resurrect rows.
+    let publish_started = Instant::now();
     let pub_lock = state.adapters.publish_lock(adapter_id);
     let _pub_guard = pub_lock.lock().await;
     if !state.adapters.is_generation_live(adapter_id, start_gen) {
@@ -655,9 +671,8 @@ pub(crate) async fn sync_adapter(
         .await
         .map_err(|_| AdapterError::InvalidResponse)?;
 
-    for (progress, dated) in &watch_imports {
-        let _ = state.db.import_adapter_watch_state(progress, *dated).await;
-    }
+    state.db.import_adapter_watch_states(&watch_imports).await;
+    times.publish_ms = ms_since(publish_started);
 
     let receipt = receipt_guard.finish(AdapterSyncReceipt {
         id: adapter_id.to_owned(),
@@ -672,10 +687,56 @@ pub(crate) async fn sync_adapter(
     Ok(receipt)
 }
 
-async fn resolve_canonical_identity(
-    db: &VelvetDb,
-    raw: &RawAdapterItem,
-) -> (Option<i64>, Option<i64>, Option<String>, i64) {
+type Identity = (Option<i64>, Option<i64>, Option<String>, i64);
+
+fn identity_query(raw: &RawAdapterItem) -> IdentityQuery {
+    let (domain, entity) = match raw.media_kind {
+        MediaKind::Movie => ("movie", "movie"),
+        MediaKind::Series => ("tv", "tv"),
+        MediaKind::Anime => ("anime", "tv"),
+    };
+    IdentityQuery {
+        entity,
+        domain,
+        tmdb: raw.tmdb_id,
+        imdb: raw.imdb_id.clone(),
+        tvdb: raw.tvdb_id,
+        title: raw.title.clone(),
+        year: raw.year,
+        hint: raw.units.first().and_then(|u| {
+            Some(EpisodeHint {
+                season: Some(u16::try_from(u.season).ok()?),
+                episode: Some(u32::try_from(u.episode).ok()?),
+            })
+        }),
+    }
+}
+
+/// Canonical identities for every crawled item in chunked, deduplicated
+/// lookups. A failing batch falls back to the per-item path, whose lookup
+/// errors degrade to "unmatched" exactly as before.
+async fn resolve_identities(db: &VelvetDb, raw_items: &[RawAdapterItem]) -> Vec<Identity> {
+    let queries: Vec<IdentityQuery> = raw_items.iter().map(identity_query).collect();
+    match db.resolve_identities(&queries).await {
+        Ok(found) => found
+            .into_iter()
+            .map(|m| {
+                let matched = i64::from(m.matched());
+                (m.work_id, m.tmdb, m.imdb, matched)
+            })
+            .collect(),
+        Err(err) => {
+            tracing::warn!(error = %format!("{err:#}"), "batched adapter identity resolution failed; resolving per item");
+            let mut out = Vec::with_capacity(raw_items.len());
+            for raw in raw_items {
+                out.push(resolve_canonical_identity(db, raw).await);
+            }
+            out
+        }
+    }
+}
+
+async fn resolve_canonical_identity(db: &VelvetDb, raw: &RawAdapterItem) -> Identity {
     let domain = match raw.media_kind {
         MediaKind::Movie => "movie",
         MediaKind::Series => "tv",
@@ -754,47 +815,113 @@ async fn resolve_canonical_identity(
     (work, tmdb, imdb, matched)
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn fetch_and_cache_art(
-    state: &BrainState,
-    adapter_id: &str,
-    secret: &velvet_plugins::AdapterSecret,
-    device_id: &str,
-    item_uid: &str,
-    upstream_id: &str,
+/// Concurrent artwork downloads per sync (network-bound).
+const ART_FETCH_CONCURRENCY: usize = 6;
+/// Concurrent blocking decode/resize/encode jobs per sync (CPU-bound).
+const ART_DECODE_CONCURRENCY: usize = 3;
+
+/// Cached artwork paths for one adapter item.
+#[derive(Default)]
+struct ItemArt {
+    poster: Option<String>,
+    backdrop: Option<String>,
+    clearlogo: Option<String>,
+}
+
+/// One artwork attempt: item index into the crawl, variant and cache key inputs.
+struct ArtJob<'a> {
+    idx: usize,
     variant: ArtworkVariant,
-    tag: &str,
-) -> Option<(String, Option<AdaptivePalette>)> {
-    let req = match secret.kind {
-        AdapterKind::Jellyfin => jellyfin::build_art_request(secret, device_id, upstream_id, variant).ok()?,
-        AdapterKind::Plex => plex::build_art_request(secret, device_id, upstream_id, variant).ok()?,
+    upstream_id: &'a str,
+    item_uid: &'a str,
+    tag: &'a str,
+}
+
+struct ArtContext<'a> {
+    state: &'a BrainState,
+    adapter_id: &'a str,
+    secret: &'a velvet_plugins::AdapterSecret,
+    device_id: &'a str,
+    slots: &'a tokio::sync::Semaphore,
+    decode: tokio::sync::Semaphore,
+}
+
+/// Plan artwork attempts in crawl order (poster, backdrop, logo per item),
+/// capped at [`MAX_ART_FETCHES_PER_SYNC`] so the same items get art as before.
+fn plan_art_jobs<'a>(
+    kind: AdapterKind,
+    raw_items: &'a [RawAdapterItem],
+    item_uids: &'a [String],
+) -> Vec<ArtJob<'a>> {
+    let mut jobs = Vec::new();
+    if kind == AdapterKind::Webdav {
+        return jobs;
+    }
+    'items: for (idx, (raw, item_uid)) in raw_items.iter().zip(item_uids).enumerate() {
+        let tag = raw.art_tag.as_deref().unwrap_or("");
+        for (wanted, variant) in [
+            (raw.has_poster, ArtworkVariant::Poster),
+            (raw.has_backdrop, ArtworkVariant::Backdrop),
+            (raw.has_logo, ArtworkVariant::Clearlogo),
+        ] {
+            if jobs.len() >= MAX_ART_FETCHES_PER_SYNC {
+                break 'items;
+            }
+            if wanted {
+                jobs.push(ArtJob { idx, variant, upstream_id: &raw.upstream_id, item_uid, tag });
+            }
+        }
+    }
+    jobs
+}
+
+async fn fetch_and_cache_art(ctx: &ArtContext<'_>, job: &ArtJob<'_>) -> Option<String> {
+    let variant = job.variant;
+    let key = format!("adapter:{}:{}:{}:{}", ctx.adapter_id, job.item_uid, variant.as_str(), job.tag);
+    let sha256 = velvet_artwork::sha256_hex(key.as_bytes());
+    let path = format!("/api/v1/artwork/{}/{sha256}.webp", variant.as_str());
+    let data_dir = ctx.state.config.data_dir.clone();
+
+    // A valid cache file for this key short-circuits the download: an existing
+    // file is served as-is regardless of the bytes, so re-fetching changes nothing.
+    let cache_file = velvet_artwork::artwork_cache_path(&data_dir, variant, &sha256);
+    let cached = tokio::task::spawn_blocking(move || {
+        matches!(
+            velvet_artwork::inspect_cached_artwork(&cache_file, variant),
+            velvet_artwork::CachedProbe::Valid(..)
+        )
+    })
+    .await
+    .unwrap_or(false);
+    if cached {
+        return Some(path);
+    }
+
+    let req = match ctx.secret.kind {
+        AdapterKind::Jellyfin => jellyfin::build_art_request(ctx.secret, ctx.device_id, job.upstream_id, variant).ok()?,
+        AdapterKind::Plex => plex::build_art_request(ctx.secret, ctx.device_id, job.upstream_id, variant).ok()?,
         AdapterKind::Webdav => return None,
     };
-    let resp = state
-        .adapters
-        .http
-        .execute_capped(secret.scope(), req, MAX_ART_RESPONSE_BYTES)
-        .await
-        .ok()?;
+    let resp = {
+        let _slot = ctx.slots.acquire().await.ok()?;
+        ctx.state
+            .adapters
+            .http
+            .execute_capped(ctx.secret.scope(), req, MAX_ART_RESPONSE_BYTES)
+            .await
+            .ok()?
+    };
     if !(200..300).contains(&resp.status) || resp.body.is_empty() {
         return None;
     }
-    let key = format!("adapter:{adapter_id}:{item_uid}:{}:{tag}", variant.as_str());
-    let data_dir = state.config.data_dir.clone();
-    let extract_palette = variant == ArtworkVariant::Poster;
+    let _permit = ctx.decode.acquire().await.ok()?;
     tokio::task::spawn_blocking(move || {
-        let cached = velvet_artwork::cache_image_bytes(&data_dir, variant, key.as_bytes(), &resp.body).ok()?;
-        let pal = if extract_palette {
-            velvet_artwork::extract_adaptive_palette_from_path(&cached.path).ok()
-        } else {
-            None
-        };
-        let path = format!("/api/v1/artwork/{}/{}.webp", variant.as_str(), cached.sha256);
-        Some((path, pal))
+        velvet_artwork::cache_image_bytes(&data_dir, variant, key.as_bytes(), &resp.body).ok()
     })
     .await
     .ok()
     .flatten()
+    .map(|_| path)
 }
 
 pub(crate) fn canonical_media_id(item: &AdapterItem) -> String {

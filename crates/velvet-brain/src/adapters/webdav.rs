@@ -16,6 +16,9 @@ use std::path::Path;
 use std::time::Duration;
 
 use axum::http::Method;
+use futures::StreamExt;
+use futures::stream::FuturesOrdered;
+use tokio::sync::Semaphore;
 use velvet_db::adapters::{AdapterSidecar, AdapterUnit};
 use velvet_plugins::{AdapterSecret, adapter_timeout_ms};
 use velvet_proto::AdapterKind;
@@ -32,6 +35,8 @@ const MAX_DIRS: usize = 2_000;
 const MAX_ITEMS: usize = 50_000;
 const MAX_RESPONSES_PER_PAGE: usize = 10_000;
 const MAX_DECODED_PATH_BYTES: usize = 4096;
+/// PROPFIND listings requested ahead of the in-order BFS consumer.
+const PROPFIND_CONCURRENCY: usize = 8;
 
 const PROPFIND_BODY: &[u8] = br#"<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:">
@@ -369,6 +374,7 @@ pub async fn probe(
 pub async fn sync_inventory(
     http: &AdapterHttp,
     secret: &AdapterSecret,
+    slots: &Semaphore,
     _existing_revisions: &HashMap<(String, String), String>,
 ) -> Result<(AdapterProbeResult, Vec<RawAdapterItem>, bool), AdapterError> {
     let base = AdapterUrl::parse(&secret.url, secret.scope())?;
@@ -389,15 +395,33 @@ pub async fn sync_inventory(
     queue.push_back((Vec::new(), 0));
     visited_dirs.insert(String::new());
 
+    // Up to `PROPFIND_CONCURRENCY` listings are requested ahead in queue
+    // order, but each result is consumed strictly in that same BFS order, so
+    // caps, cycle detection, item order and error precedence match a
+    // sequential crawl exactly. Listings requested past a stop are discarded.
+    let base_ref = &base;
+    let list = |dir_segs: Vec<String>, depth: usize| async move {
+        let _slot = slots.acquire().await;
+        let listing = propfind(http, base_ref, secret, &dir_segs, "1", timeout).await;
+        (dir_segs, depth, listing)
+    };
+    let mut in_flight = FuturesOrdered::new();
     let mut dirs_scanned = 0usize;
-    while let Some((dir_segs, depth)) = queue.pop_front() {
-        if dirs_scanned >= MAX_DIRS {
-            complete = false;
-            break;
+    loop {
+        while in_flight.len() < PROPFIND_CONCURRENCY && dirs_scanned + in_flight.len() < MAX_DIRS {
+            let Some((dir_segs, depth)) = queue.pop_front() else { break };
+            in_flight.push_back(list(dir_segs, depth));
         }
+        let Some((dir_segs, depth, listing)) = in_flight.next().await else {
+            if !queue.is_empty() {
+                // MAX_DIRS reached with directories still pending.
+                complete = false;
+            }
+            break;
+        };
         dirs_scanned += 1;
 
-        let (entries, listing_ok) = propfind(http, &base, secret, &dir_segs, "1", timeout).await?;
+        let (entries, listing_ok) = listing?;
         if !listing_ok {
             complete = false;
         }

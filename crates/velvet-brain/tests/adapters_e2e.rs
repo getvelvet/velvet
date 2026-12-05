@@ -1812,3 +1812,210 @@ fn goose_v2_owned_adapter_tie_break_and_veto_preservation() {
     assert_eq!(veto_pair[0].id, "rd-1", "compatible remote must beat vetoed owned file");
     assert_ne!(veto_pair[1].veto, 0, "veto bit must still be set on incompatible owned file");
 }
+
+// ===========================================================================
+// 5. CONCURRENT CRAWLS: speculative Jellyfin pages against a server that caps
+//    `Limit`, multi-page Plex sections + bounded per-show allLeaves fallback,
+//    and a wide WebDAV tree crawled with ordered PROPFIND prefetch must index
+//    every item exactly once, as a sequential crawl would.
+// ===========================================================================
+
+fn crawl_json(body: Value) -> Response {
+    let mut resp = Json(body).into_response();
+    resp.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp
+}
+
+fn crawl_qnum(q: &std::collections::HashMap<String, String>, key: &str) -> usize {
+    q.get(key).and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// Jellyfin mock that returns at most 7 items per page whatever `Limit` asks.
+async fn spawn_short_page_jellyfin(items_calls: Arc<AtomicUsize>) -> SocketAddr {
+    const MOVIES: usize = 40;
+    const SERVER_PAGE_CAP: usize = 7;
+    let app = Router::new()
+        .route("/System/Info", get(|| async { crawl_json(json!({"Id": "jf-order", "ServerName": "Order", "Version": "10.10.3"})) }))
+        .route("/Users/Me", get(|| async { crawl_json(json!({"Id": "user", "Policy": {"IsDisabled": false}})) }))
+        .route(
+            "/Users/user/Items",
+            get(move |Query(q): Query<std::collections::HashMap<String, String>>| {
+                let items_calls = items_calls.clone();
+                async move {
+                    if q.get("IncludeItemTypes").is_some_and(|t| t == "Series") {
+                        return crawl_json(json!({"Items": [], "TotalRecordCount": 0}));
+                    }
+                    items_calls.fetch_add(1, Ordering::SeqCst);
+                    let start = crawl_qnum(&q, "StartIndex");
+                    let take = crawl_qnum(&q, "Limit").clamp(1, SERVER_PAGE_CAP);
+                    let items: Vec<Value> = (start..MOVIES.min(start + take))
+                        .map(|i| {
+                            let id = format!("m{i:03}");
+                            json!({
+                                "Id": id, "Name": format!("Order Movie {i:03}"), "Type": "Movie",
+                                "ProductionYear": 2001, "ProviderIds": {"Tmdb": (700_000 + i).to_string()},
+                                "MediaSources": [{"Id": id, "Path": format!("/m/{i}.mkv"), "Container": "mkv",
+                                                  "Size": 1000, "MediaStreams": []}]
+                            })
+                        })
+                        .collect();
+                    crawl_json(json!({"Items": items, "TotalRecordCount": MOVIES}))
+                }
+            }),
+        );
+    spawn_router(app).await.0
+}
+
+/// Plex mock: movie sections paged 10 at a time, plus a show section whose
+/// section-level allLeaves 404s so episodes come from per-show fallbacks.
+async fn spawn_fallback_plex() -> SocketAddr {
+    const PAGE: usize = 10;
+    fn movie(key: usize) -> Value {
+        json!({
+            "ratingKey": key.to_string(), "type": "movie", "title": format!("Plex Order {key}"),
+            "year": 2002, "guid": format!("plex://movie/{key}"),
+            "Guid": [{"id": format!("tmdb://{}", 800_000 + key)}],
+            "Media": [{"id": key, "container": "mkv", "Part": [{"id": key, "key": format!("/library/parts/{key}/1/file.mkv"),
+                       "file": format!("/data/{key}.mkv"), "size": 1000, "container": "mkv"}]}]
+        })
+    }
+    fn page(q: &std::collections::HashMap<String, String>, keys: Vec<usize>, item: impl Fn(usize) -> Value) -> Response {
+        let start = crawl_qnum(q, "X-Plex-Container-Start");
+        let size = crawl_qnum(q, "X-Plex-Container-Size").clamp(1, PAGE);
+        let total = keys.len();
+        let items: Vec<Value> = keys.into_iter().skip(start).take(size).map(item).collect();
+        let mut resp = crawl_json(json!({"MediaContainer": {"totalSize": total, "size": items.len(), "Metadata": items}}));
+        resp.headers_mut().insert("X-Plex-Container-Start", HeaderValue::from_str(&start.to_string()).unwrap());
+        resp.headers_mut().insert("X-Plex-Container-Total-Size", HeaderValue::from_str(&total.to_string()).unwrap());
+        resp
+    }
+    let app = Router::new()
+        .route("/", get(|| async {
+            crawl_json(json!({"MediaContainer": {"friendlyName": "Order Plex", "version": "1.40.0", "machineIdentifier": "order-plex"}}))
+        }))
+        .route("/library/sections", get(|| async {
+            crawl_json(json!({"MediaContainer": {"Directory": [
+                {"key": "1", "title": "Movies", "type": "movie"},
+                {"key": "2", "title": "Shows", "type": "show"},
+                {"key": "3", "title": "More Movies", "type": "movie"}
+            ]}}))
+        }))
+        .route(
+            "/library/sections/{section}/{what}",
+            get(|AxumPath((section, what)): AxumPath<(String, String)>, Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                match (section.as_str(), what.as_str()) {
+                    ("1", "all") => page(&q, (1000..1025).collect(), movie),
+                    ("3", "all") => page(&q, (3000..3012).collect(), movie),
+                    ("2", "all") => page(&q, (2000..2009).collect(), |key| json!({
+                        "ratingKey": key.to_string(), "type": "show", "title": format!("Order Show {key}"),
+                        "guid": format!("plex://show/{key}"), "Guid": [{"id": format!("tmdb://{}", 900_000 + key)}]
+                    })),
+                    _ => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        )
+        .route(
+            "/library/metadata/{key}/allLeaves",
+            get(|AxumPath(key): AxumPath<usize>, Query(q): Query<std::collections::HashMap<String, String>>| async move {
+                if !(2000..2009).contains(&key) {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                let eps: Vec<usize> = (0..3).map(|e| 50_000 + (key - 2000) * 3 + e).collect();
+                page(&q, eps, |ep| {
+                    let n = ep - 50_000;
+                    json!({
+                        "ratingKey": ep.to_string(), "type": "episode", "title": format!("Episode {}", n % 3 + 1),
+                        "grandparentRatingKey": key.to_string(), "parentIndex": 1, "index": n % 3 + 1,
+                        "Media": [{"id": ep, "container": "mkv", "Part": [{"id": ep, "key": format!("/library/parts/{ep}/1/file.mkv"),
+                                   "file": format!("/data/tv/{ep}.mkv"), "size": 1000, "container": "mkv"}]}]
+                    })
+                })
+            }),
+        );
+    spawn_router(app).await.0
+}
+
+/// WebDAV mock: 12 movie folders and 4 shows x 2 seasons x 3 episodes.
+async fn spawn_wide_webdav() -> SocketAddr {
+    fn entry(href: &str, collection: bool) -> String {
+        let rt = if collection { "<d:resourcetype><d:collection/></d:resourcetype>" } else { "<d:resourcetype/>" };
+        format!("<d:response><d:href>{href}</d:href><d:propstat><d:prop>{rt}<d:getetag>\"e\"</d:getetag>\
+                 <d:getcontentlength>1000</d:getcontentlength></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>")
+    }
+    let app = Router::new().fallback(any(|method: Method, uri: axum::http::Uri| async move {
+        if method.as_str() != "PROPFIND" {
+            return StatusCode::METHOD_NOT_ALLOWED.into_response();
+        }
+        let path = uri.path().trim_end_matches('/').to_owned() + "/";
+        let segs: Vec<&str> = path.trim_start_matches("/dav").split('/').filter(|s| !s.is_empty()).collect();
+        let children: Vec<(String, bool)> = match segs.as_slice() {
+            [] => vec![("Movies".into(), true), ("Shows".into(), true)],
+            ["Movies"] => (0..12).map(|i| (format!("Order.Film.{i:02}.2003"), true)).collect(),
+            ["Movies", dir] => vec![(format!("{dir}.1080p.mkv"), false)],
+            ["Shows"] => (0..4).map(|i| (format!("Order.Show.{i}"), true)).collect(),
+            ["Shows", _] => (1..=2).map(|k| (format!("Season.{k}"), true)).collect(),
+            ["Shows", show, season] => {
+                let k = season.trim_start_matches("Season.");
+                (1..=3).map(|e| (format!("{show}.S0{k}E0{e}.mkv"), false)).collect()
+            }
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        };
+        let mut body = String::from("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\">");
+        body.push_str(&entry(&path, true));
+        for (name, collection) in children {
+            let href = if collection { format!("{path}{name}/") } else { format!("{path}{name}") };
+            body.push_str(&entry(&href, collection));
+        }
+        body.push_str("</d:multistatus>");
+        (StatusCode::from_u16(207).unwrap(), [(header::CONTENT_TYPE, "application/xml")], body).into_response()
+    }));
+    spawn_router(app).await.0
+}
+
+#[tokio::test]
+async fn concurrent_crawls_index_every_item_exactly_once() {
+    let jf_calls = Arc::new(AtomicUsize::new(0));
+    let jf = spawn_short_page_jellyfin(jf_calls.clone()).await;
+    let plex = spawn_fallback_plex().await;
+    let dav = spawn_wide_webdav().await;
+    let mut adapters = BTreeMap::new();
+    let secret = |kind, url: String| AdapterSecret {
+        kind,
+        url,
+        token: Some("order-token".into()),
+        allow_private_network: true,
+        enabled: true,
+        ..Default::default()
+    };
+    adapters.insert("jf-order".into(), secret(AdapterKind::Jellyfin, format!("http://{jf}")));
+    adapters.insert("plex-order".into(), secret(AdapterKind::Plex, format!("http://{plex}")));
+    adapters.insert("dav-order".into(), secret(AdapterKind::Webdav, format!("http://{dav}/dav")));
+    let brain = spawn_brain(adapters).await;
+
+    let sync = |id: &'static str| {
+        let req = brain
+            .client
+            .post(format!("{}/api/v1/setup/adapters/{id}/sync", brain.base_url))
+            .header("x-velvet-admin-token", &brain.admin_token);
+        async move {
+            let resp = req.send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{id} sync");
+            resp.json::<AdapterSyncReceipt>().await.unwrap()
+        }
+    };
+
+    let jf_receipt = sync("jf-order").await;
+    assert_eq!(jf_receipt.state, AdapterSyncState::Ok);
+    assert_eq!(jf_receipt.scanned, 40, "short server pages: every movie exactly once");
+    assert!(jf_calls.load(Ordering::SeqCst) >= 6, "40 items at <=7 per page need >=6 pages");
+
+    let plex_receipt = sync("plex-order").await;
+    assert_eq!(plex_receipt.state, AdapterSyncState::Ok);
+    assert_eq!(plex_receipt.scanned, 25 + 9 * 3 + 12, "paged movies + per-show episodes + second section");
+    assert_eq!(plex_receipt.matched, plex_receipt.scanned, "episodes inherit their show's TMDb id");
+
+    let dav_receipt = sync("dav-order").await;
+    assert_eq!(dav_receipt.state, AdapterSyncState::Ok);
+    assert_eq!(dav_receipt.scanned, 12 + 4 * 2 * 3, "every folder listed once");
+}

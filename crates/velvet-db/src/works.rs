@@ -2146,6 +2146,39 @@ impl EpisodeHint {
     }
 }
 
+/// One media item to map onto a canonical work (adapter sync / local scan).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityQuery {
+    /// Alias entity kind: `movie` or `tv`.
+    pub entity: &'static str,
+    /// Work domain for exact-title recall: `movie`, `tv` or `anime`.
+    pub domain: &'static str,
+    pub tmdb: Option<i64>,
+    pub imdb: Option<String>,
+    /// Consulted only when TMDb/IMDb resolve nothing (adapters only).
+    pub tvdb: Option<i64>,
+    pub title: String,
+    pub year: Option<i64>,
+    pub hint: Option<EpisodeHint>,
+}
+
+/// Outcome of [`IdentityQuery`]: the canonical work plus external ids filled
+/// from unambiguous confirmed aliases. `conflict` means TMDb and IMDb named
+/// different works: the item is quarantined (no work, no ids).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdentityMatch {
+    pub work_id: Option<i64>,
+    pub tmdb: Option<i64>,
+    pub imdb: Option<String>,
+    pub conflict: bool,
+}
+
+impl IdentityMatch {
+    pub fn matched(&self) -> bool {
+        self.work_id.is_some() || self.tmdb.is_some() || self.imdb.is_some()
+    }
+}
+
 /// A resolved external id.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedWork {

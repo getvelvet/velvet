@@ -11,6 +11,8 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use axum::http::Method;
+use futures::StreamExt;
+use futures::stream::FuturesOrdered;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
@@ -485,6 +487,7 @@ pub async fn sync_inventory(
     http: &AdapterHttp,
     secret: &AdapterSecret,
     device_id: &str,
+    slots: &tokio::sync::Semaphore,
 ) -> Result<(AdapterProbeResult, Vec<RawAdapterItem>, bool), AdapterError> {
     let probe_res = probe(http, secret, device_id).await?;
     let base = AdapterUrl::parse(&secret.url, secret.scope())?;
@@ -586,46 +589,32 @@ pub async fn sync_inventory(
         if !complete {
             break;
         }
+        let query = ItemsQuery {
+            http,
+            base: &base,
+            secret,
+            user_id,
+            headers: &headers,
+            timeout,
+            parent_id: parent_id.as_deref(),
+            slots,
+            enable_user_data: if secret.import_watch_state { "true" } else { "false" },
+        };
+        let query = &query;
+        // Pages are requested ahead (tagged with their StartIndex) but consumed
+        // strictly in order; a page whose StartIndex is not the one the
+        // sequential walk needs (short server page) drops the speculation.
+        let mut ahead = FuturesOrdered::new();
+        let mut spec_next = 0usize;
         let mut start = 0usize;
         for page_idx in 0..MAX_PAGES {
-            let start_s = start.to_string();
-            let limit_s = PAGE_SIZE.to_string();
-            let enable_user_data = if secret.import_watch_state { "true" } else { "false" };
-            let mut query = vec![
-                ("Recursive", "true"),
-                ("IncludeItemTypes", "Movie,Episode"),
-                ("Fields", "ProviderIds,MediaSources,MediaStreams,Path,Overview,Genres,DateCreated"),
-                ("EnableUserData", enable_user_data),
-                ("StartIndex", start_s.as_str()),
-                ("Limit", limit_s.as_str()),
-            ];
-            if let Some(pid) = parent_id.as_deref() {
-                query.push(("ParentId", pid));
-            }
-            let url = base.join_segments(&["Users", user_id, "Items"], &query)?;
-            let resp = http
-                .execute_capped(
-                    secret.scope(),
-                    AdapterRequest {
-                        method: Method::GET,
-                        url,
-                        headers: headers.clone(),
-                        body: None,
-                        timeout,
-                        allow_public_media_redirect: false,
-                        webdav_root_prefix: None,
-                    },
-                    MAX_API_BYTES,
-                )
-                .await?;
-            if resp.status == 401 || resp.status == 403 {
-                return Err(AdapterError::Unauthorized);
-            }
-            if !(200..300).contains(&resp.status) {
-                return Err(AdapterError::Status(resp.status));
-            }
-            let page: ItemsResponse =
-                serde_json::from_slice(&resp.body).map_err(|_| AdapterError::InvalidResponse)?;
+            let page = loop {
+                match ahead.next().await {
+                    Some((s, res)) if s == start => break res?,
+                    Some(_) => ahead = FuturesOrdered::new(),
+                    None => break query.page(start).await?,
+                }
+            };
             let got = page.items.len();
             if got == 0 {
                 break;
@@ -652,11 +641,82 @@ pub async fn sync_inventory(
             start += got;
             if page_idx + 1 == MAX_PAGES {
                 complete = false;
+                break;
+            }
+            if ahead.is_empty() {
+                spec_next = start;
+            }
+            while ahead.len() < PAGE_PREFETCH
+                && spec_next < page.total_record_count
+                && page_idx + 1 + ahead.len() < MAX_PAGES
+            {
+                let s = spec_next;
+                ahead.push_back(async move { (s, query.page(s).await) });
+                spec_next += got;
             }
         }
     }
 
     Ok((probe_res, raw_items, complete))
+}
+
+/// Movie/Episode pages requested ahead of the in-order consumer.
+const PAGE_PREFETCH: usize = 3;
+
+struct ItemsQuery<'a> {
+    http: &'a AdapterHttp,
+    base: &'a AdapterUrl,
+    secret: &'a AdapterSecret,
+    user_id: &'a str,
+    headers: &'a [(String, String)],
+    timeout: Duration,
+    parent_id: Option<&'a str>,
+    slots: &'a tokio::sync::Semaphore,
+    enable_user_data: &'static str,
+}
+
+impl ItemsQuery<'_> {
+    /// One `Movie,Episode` page starting at `start`.
+    async fn page(&self, start: usize) -> Result<ItemsResponse, AdapterError> {
+        let start_s = start.to_string();
+        let limit_s = PAGE_SIZE.to_string();
+        let mut query = vec![
+            ("Recursive", "true"),
+            ("IncludeItemTypes", "Movie,Episode"),
+            ("Fields", "ProviderIds,MediaSources,MediaStreams,Path,Overview,Genres,DateCreated"),
+            ("EnableUserData", self.enable_user_data),
+            ("StartIndex", start_s.as_str()),
+            ("Limit", limit_s.as_str()),
+        ];
+        if let Some(pid) = self.parent_id {
+            query.push(("ParentId", pid));
+        }
+        let url = self.base.join_segments(&["Users", self.user_id, "Items"], &query)?;
+        let _slot = self.slots.acquire().await;
+        let resp = self
+            .http
+            .execute_capped(
+                self.secret.scope(),
+                AdapterRequest {
+                    method: Method::GET,
+                    url,
+                    headers: self.headers.to_vec(),
+                    body: None,
+                    timeout: self.timeout,
+                    allow_public_media_redirect: false,
+                    webdav_root_prefix: None,
+                },
+                MAX_API_BYTES,
+            )
+            .await?;
+        if resp.status == 401 || resp.status == 403 {
+            return Err(AdapterError::Unauthorized);
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(AdapterError::Status(resp.status));
+        }
+        serde_json::from_slice(&resp.body).map_err(|_| AdapterError::InvalidResponse)
+    }
 }
 
 fn extract_provider_ids(

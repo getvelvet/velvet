@@ -46,6 +46,9 @@ pub mod watch;
 mod watched;
 pub mod wrestling;
 
+#[doc(hidden)]
+pub use local::LocalScanPhaseTimes;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
@@ -521,6 +524,30 @@ impl BrainState {
                 }
             }
         });
+    }
+
+    /// Bench hook: run the real adapter sync (identity, artwork, generation-fenced
+    /// atomic publish) and return its receipt plus phase wall times.
+    #[doc(hidden)]
+    pub async fn sync_adapter_bench(
+        &self,
+        adapter_id: &str,
+    ) -> std::result::Result<
+        (velvet_proto::AdapterSyncReceipt, adapters::sync::SyncPhaseTimes),
+        adapters::AdapterError,
+    > {
+        let mut times = adapters::sync::SyncPhaseTimes::default();
+        let receipt = adapters::sync::sync_adapter_timed(self, adapter_id, &mut times).await?;
+        Ok((receipt, times))
+    }
+
+    /// Bench hook: run the real periodic (non-forced) local library scan and
+    /// return its phase wall times.
+    #[doc(hidden)]
+    pub async fn scan_local_libraries_bench(&self) -> Result<LocalScanPhaseTimes> {
+        let mut phases = LocalScanPhaseTimes::default();
+        self.scan_local_libraries_timed(&mut phases).await?;
+        Ok(phases)
     }
 
     /// Let preflight probe loopback/LAN stream URLs (local fixtures and tests).

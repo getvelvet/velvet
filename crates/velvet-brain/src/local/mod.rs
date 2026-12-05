@@ -30,6 +30,16 @@ use velvet_proto::{OpticalAudioBadge, StreamCandidate, StreamResolveRequest};
 use crate::BrainState;
 use config_edit::{LibraryEditError, LibraryPatch, TomlOp, commit_toml_edit, rollback_toml_edit};
 
+/// Wall-clock phase breakdown of one local scan (bench/diagnostics only).
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LocalScanPhaseTimes {
+    /// Walk, probe, identity matching, and pre-commit root verification.
+    pub walk_probe_ms: f64,
+    /// Atomic Turso publication of the verified snapshot.
+    pub publish_ms: f64,
+}
+
 /// Maximum pre-flight directory test calls allowed per minute.
 pub(crate) const PREFLIGHT_TESTS_PER_MINUTE: usize = 20;
 
@@ -620,9 +630,18 @@ impl BrainState {
     }
 
     pub(crate) async fn scan_local_libraries(&self) -> Result<()> {
+        self.scan_local_libraries_timed(&mut LocalScanPhaseTimes::default())
+            .await
+    }
+
+    /// [`Self::scan_local_libraries`] recording its phase wall times.
+    pub(crate) async fn scan_local_libraries_timed(
+        &self,
+        phases: &mut LocalScanPhaseTimes,
+    ) -> Result<()> {
         let mut cache = self.local.scan.lock().await;
         let (live_gen, configs) = self.local_generation_and_configs();
-        self.run_local_scan_scoped(&mut cache, configs, None, false, live_gen, None)
+        self.run_local_scan_scoped(&mut cache, configs, None, false, live_gen, None, phases)
             .await
     }
 
@@ -747,6 +766,7 @@ impl BrainState {
                         force,
                         live_gen,
                         Some(&job_step),
+                        &mut LocalScanPhaseTimes::default(),
                     )
                     .await
             })
@@ -798,6 +818,7 @@ impl BrainState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_local_scan_scoped(
         &self,
         cache: &mut scanner::ScanCache,
@@ -806,7 +827,9 @@ impl BrainState {
         force: bool,
         captured_gen: u64,
         job_id: Option<&str>,
+        phases: &mut LocalScanPhaseTimes,
     ) -> Result<()> {
+        let walk_started = Instant::now();
         // Extract only the selected libraries' cache entries so an error or
         // superseded scan never discards unselected libraries' fast-scan caches.
         let mut selected_caches = scanner::ScanCache::new();
@@ -820,6 +843,7 @@ impl BrainState {
         let prepared =
             scanner::prepare_scoped_scan(&self.db, configs, target_ids, selected_caches, force)
                 .await?;
+        phases.walk_probe_ms = walk_started.elapsed().as_secs_f64() * 1000.0;
 
         // Coordinate DB commit + cache + issue publication with live config
         // mutations under `publish_gate` so a superseded scan can never
@@ -830,7 +854,9 @@ impl BrainState {
         let superseded = captured_gen != live_gen;
 
         if !superseded {
+            let publish_started = Instant::now();
             scanner::commit_prepared_scan(&self.db, &prepared).await?;
+            phases.publish_ms = publish_started.elapsed().as_secs_f64() * 1000.0;
             for (id, entry) in prepared.scanned_caches {
                 if live_ids.contains(id.as_str()) {
                     cache.insert(id, entry);

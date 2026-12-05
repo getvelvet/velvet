@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use velvet_db::VelvetDb;
-use velvet_db::local::{FileRevision, LocalFile, LocalFileUpdate, LocalLibrary, LocalSidecar};
+use velvet_db::local::{FileRevision, LocalFile, LocalFileUpdate, LocalLibrary, LocalSidecar, LocalUnit};
 
 use super::{LocalLibraryConfig, RootIssue, fs_safe, matcher, probe};
 use crate::preflight::{ProbeReport, facts_row};
@@ -714,6 +714,8 @@ pub async fn prepare_scoped_scan(
     let mut claimed = HashSet::new();
     let old_sidecars = db.local_sidecar_inventory().await?;
     let mut updates = Vec::new();
+    let mut to_match = Vec::new();
+    let mut rematch_old: HashMap<usize, Option<LocalFile>> = HashMap::new();
     for (cfg, scan) in &scans {
         for seen in &scan.seen {
             let path = (cfg.id.clone(), seen.path.clone());
@@ -741,20 +743,23 @@ pub async fn prepare_scoped_scan(
                 .or(same_path_copy)
                 .or(copied)
                 .filter(|f| claimed.insert(f.file_id.clone()));
-            let unchanged = old.is_some_and(|f| {
+            let same_file = old.is_some_and(|f| {
                 f.library_id == cfg.id
                     && f.rel_path == seen.path
                     && f.revision == seen.revision
                     && f.missing_since.is_none()
-                    && f.match_state != 0
                     && seen.report.is_none()
                     && old_sidecars.get(&f.file_id).map_or(&[][..], Vec::as_slice) == seen.sidecars
                     && (cfg.kind == super::LocalLibraryKind::Mixed
                         || cfg.kind.media_kind() == f.media_kind)
             });
+            let unchanged = same_file && old.is_some_and(|f| f.match_state != 0);
             if unchanged && !force {
                 continue;
             }
+            // Unmatched files are re-matched every scan; if the identity comes
+            // back the same, the row would be rewritten unchanged.
+            let rematch_only = same_file && !force;
             let (file_id, uid) = match old {
                 Some(f) => (f.file_id.clone(), f.uid.clone()),
                 None => {
@@ -796,7 +801,7 @@ pub async fn prepare_scoped_scan(
                 file.work_id = old.work_id;
                 file.match_state = old.match_state;
             } else {
-                matcher::match_file(db, &mut file, &parsed).await?;
+                to_match.push((updates.len(), matcher::identity_query(&parsed)));
             }
             let facts = seen
                 .report
@@ -820,6 +825,9 @@ pub async fn prepare_scoped_scan(
                 }
                 sidecars.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
             }
+            if rematch_only {
+                rematch_old.insert(updates.len(), old.cloned());
+            }
             updates.push(LocalFileUpdate {
                 file,
                 units: parsed.units,
@@ -828,6 +836,53 @@ pub async fn prepare_scoped_scan(
             });
         }
     }
+    // Canonical identities for every new/changed/unmatched file in chunked,
+    // deduplicated lookups (same rules as one-at-a-time matching).
+    let queries: Vec<_> = to_match.iter().map(|(_, q)| q.clone()).collect();
+    let found = db.resolve_identities(&queries).await?;
+    for ((index, _), found) in to_match.iter().zip(&found) {
+        matcher::apply_identity_fields(&mut updates[*index].file, found);
+    }
+    // Drop re-matched rows whose stored identity and persisted units did not change.
+    let rematch_unit_ids: Vec<&str> = rematch_old
+        .values()
+        .filter_map(|old| old.as_ref().map(|f| f.file_id.as_str()))
+        .collect();
+    let persisted_units = db.local_units_for_files(&rematch_unit_ids).await?;
+    let unit_key = |u: &LocalUnit| (u.season, u.episode, u.abs_episode);
+    let mut index = 0;
+    updates.retain(|update| {
+        let keep = match rematch_old.get(&index) {
+            Some(Some(old)) => {
+                let f = &update.file;
+                let units_same = {
+                    let mut incoming: Vec<_> = update.units.iter().map(unit_key).collect();
+                    incoming.sort_unstable();
+                    let mut existing: Vec<_> = persisted_units
+                        .get(&old.file_id)
+                        .map(|v| v.iter().map(unit_key).collect())
+                        .unwrap_or_default();
+                    existing.sort_unstable();
+                    incoming == existing
+                };
+                !(f.file_id == old.file_id
+                    && f.media_kind == old.media_kind
+                    && f.title == old.title
+                    && f.year == old.year
+                    && f.tmdb_id == old.tmdb_id
+                    && f.imdb_id == old.imdb_id
+                    && f.work_id == old.work_id
+                    && f.match_state == old.match_state
+                    && f.os_hash == old.os_hash
+                    && f.probed_fp == old.probed_fp
+                    && update.facts.is_none()
+                    && units_same)
+            }
+            _ => true,
+        };
+        index += 1;
+        keep
+    });
     let missing: Vec<_> = previous
         .values()
         .filter(|f| checked(f) && f.missing_since.is_none() && !claimed.contains(&f.file_id))
@@ -981,6 +1036,50 @@ mod tests {
                 .iter()
                 .any(|f| f.rel_path == "Vanished.mp4" && f.missing_since.is_some())
         );
+    }
+
+    #[tokio::test]
+    async fn wide_directory_keeps_valid_rejected_and_nested_videos() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = config(&dir);
+        fs::create_dir(&cfg.path).unwrap();
+        fs::write(cfg.path.join(".mounted"), "").unwrap();
+        // A wide directory interleaving valid and corrupt videos, with a
+        // subdirectory listed between them.
+        let total = 71;
+        let mut valid = Vec::new();
+        for i in 0..total {
+            let name = format!("Clip.{i:03}.mp4");
+            let path = cfg.path.join(&name);
+            if i % 5 == 3 {
+                fs::File::create(&path).unwrap().set_len(fs_safe::MIN_VIDEO as u64).unwrap();
+            } else {
+                fs::write(&path, mp4::local_fixture()).unwrap();
+                valid.push(name);
+            }
+        }
+        fs::create_dir(cfg.path.join("Clip.040.extras")).unwrap();
+        fs::write(cfg.path.join("Clip.040.extras").join("Nested.mp4"), mp4::local_fixture()).unwrap();
+        valid.push("Clip.040.extras/Nested.mp4".into());
+
+        let brain = state(&dir, cfg.clone(), false).await;
+        let indexed = |inventory: Vec<LocalFile>| {
+            let mut paths: Vec<String> = inventory
+                .into_iter()
+                .filter(|f| f.missing_since.is_none())
+                .map(|f| f.rel_path)
+                .collect();
+            paths.sort();
+            paths
+        };
+        valid.sort();
+        assert_eq!(indexed(brain.db.local_inventory().await.unwrap()), valid);
+        let rejected = brain.local.scan.lock().await[&cfg.id].rejected.len();
+        assert_eq!(rejected, (0..total).filter(|i| i % 5 == 3).count());
+
+        // A warm rescan reuses cached probes and yields the same inventory.
+        brain.scan_local_libraries().await.unwrap();
+        assert_eq!(indexed(brain.db.local_inventory().await.unwrap()), valid);
     }
 
     #[tokio::test]

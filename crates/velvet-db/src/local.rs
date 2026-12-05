@@ -6,7 +6,46 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use turso::{Connection, Row, params};
 
-use crate::{ReleaseFactsRow, VelvetDb, commit_or_rollback, releases::write_facts};
+use crate::{
+    ReleaseFactsRow, VelvetDb, check_failpoint, commit_or_rollback, releases::write_facts,
+};
+
+/// Exact normalized title recall on a held connection (at most two ids).
+pub(crate) async fn title_works_conn(
+    conn: &Connection,
+    title: &str,
+    domain: &str,
+    year: Option<i64>,
+) -> Result<Vec<i64>> {
+    let norm = crate::works::normalize_title(title);
+    let mut tokens = Vec::new();
+    crate::works::title_tokens(&norm, &mut tokens);
+    let Some(token) = tokens.into_iter().max_by_key(String::len) else {
+        return Ok(Vec::new());
+    };
+    let mut rows = conn
+        .prepare_cached(
+            "SELECT w.work_id, w.canonical_title,
+                    EXISTS (SELECT 1 FROM work_titles n WHERE n.work_id=w.work_id AND n.norm_title=?2)
+             FROM work_title_tokens t JOIN works w USING(work_id)
+             WHERE t.token=?1 AND w.domain=?3 AND (?4 IS NULL OR w.year=?4)
+               AND w.entity_kind NOT IN ('franchise','extra')
+             ORDER BY w.work_id",
+        )
+        .await?
+        .query(params![token, norm.as_str(), domain, year])
+        .await?;
+    let mut ids = Vec::new();
+    while let Some(row) = rows.next().await? {
+        if row.get::<i64>(2)? != 0 || crate::works::normalize_title(&row.get::<String>(1)?) == norm {
+            ids.push(row.get(0)?);
+            if ids.len() == 2 {
+                break;
+            }
+        }
+    }
+    Ok(ids)
+}
 
 pub(crate) async fn init_schema(conn: &Connection) -> Result<()> {
     conn.execute_batch(
@@ -205,34 +244,8 @@ impl VelvetDb {
         domain: &str,
         year: Option<i64>,
     ) -> Result<Vec<i64>> {
-        let norm = crate::works::normalize_title(title);
-        let mut tokens = Vec::new();
-        crate::works::title_tokens(&norm, &mut tokens);
-        let Some(token) = tokens.into_iter().max_by_key(String::len) else {
-            return Ok(Vec::new());
-        };
         let conn = self.lock_conn().await?;
-        let mut rows = conn.query(
-            "SELECT w.work_id, w.canonical_title,
-                    EXISTS (SELECT 1 FROM work_titles n WHERE n.work_id=w.work_id AND n.norm_title=?2)
-             FROM work_title_tokens t JOIN works w USING(work_id)
-             WHERE t.token=?1 AND w.domain=?3 AND (?4 IS NULL OR w.year=?4)
-               AND w.entity_kind NOT IN ('franchise','extra')
-             ORDER BY w.work_id",
-            params![token, norm.as_str(), domain, year],
-        ).await?;
-        let mut ids = Vec::new();
-        while let Some(row) = rows.next().await? {
-            if row.get::<i64>(2)? != 0
-                || crate::works::normalize_title(&row.get::<String>(1)?) == norm
-            {
-                ids.push(row.get(0)?);
-                if ids.len() == 2 {
-                    break;
-                }
-            }
-        }
-        Ok(ids)
+        title_works_conn(&conn, title, domain, year).await
     }
 
     pub async fn local_libraries(&self) -> Result<Vec<LocalLibrary>> {
@@ -332,6 +345,39 @@ impl VelvetDb {
             });
         }
         Ok(units)
+    }
+
+    pub async fn local_units_for_files(
+        &self,
+        file_ids: &[&str],
+    ) -> Result<HashMap<String, Vec<LocalUnit>>> {
+        let mut out: HashMap<String, Vec<LocalUnit>> = HashMap::new();
+        if file_ids.is_empty() {
+            return Ok(out);
+        }
+        let conn = self.lock_conn().await?;
+        for chunk in file_ids.chunks(500) {
+            let placeholders: Vec<String> = (1..=chunk.len()).map(|n| format!("?{n}")).collect();
+            let sql = format!(
+                "SELECT file_id, season, episode, abs_episode FROM local_file_units
+                 WHERE file_id IN ({}) ORDER BY file_id, season, episode",
+                placeholders.join(",")
+            );
+            let params: Vec<turso::Value> = chunk
+                .iter()
+                .map(|id| turso::Value::Text((*id).to_owned()))
+                .collect();
+            let mut rows = conn.prepare_cached(&sql).await?.query(params).await?;
+            while let Some(r) = rows.next().await? {
+                let fid: String = r.get(0)?;
+                out.entry(fid).or_default().push(LocalUnit {
+                    season: r.get(1)?,
+                    episode: r.get(2)?,
+                    abs_episode: r.get(3)?,
+                });
+            }
+        }
+        Ok(out)
     }
 
     pub async fn local_sidecars(&self, file_id: &str) -> Result<Vec<LocalSidecar>> {
@@ -698,34 +744,49 @@ impl VelvetDb {
         updates: &[LocalFileUpdate],
         missing: &[String],
     ) -> Result<()> {
-        let conn = self.lock_conn().await?;
-        conn.execute("BEGIN IMMEDIATE", ()).await?;
-        let write = write_scan(&conn, libraries, updates, missing).await;
-        if write.is_err() {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            return write;
-        }
-        commit_or_rollback(&conn, "failed to commit local inventory").await
+        let fail_after = self.local_scan_fail_limit();
+        self.bulk_write_tx("failed to commit local inventory", async |conn: &Connection| {
+            write_scan(conn, fail_after, libraries, updates, missing).await
+        })
+        .await
     }
 }
 
+const UPSERT_LIBRARY: &str = "INSERT INTO local_libraries
+     (library_id,root_path,kind,root_dev,root_ino,status,last_scan_at,scan_ms,sentinel_stamp)
+     VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
+     ON CONFLICT(library_id) DO UPDATE SET root_path=excluded.root_path, kind=excluded.kind,
+     root_dev=excluded.root_dev, root_ino=excluded.root_ino, status=excluded.status,
+     last_scan_at=excluded.last_scan_at, scan_ms=excluded.scan_ms,
+     sentinel_stamp=excluded.sentinel_stamp";
+const VACATE_PATH: &str = "UPDATE local_files SET rel_path='/' || file_id, missing_since=COALESCE(missing_since,?4)
+     WHERE (file_id=?1 AND (library_id!=?2 OR rel_path!=?3))
+        OR (library_id=?2 AND rel_path=?3 AND file_id!=?1)";
+const UPSERT_FILE: &str = "INSERT INTO local_files VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,NULL,?18)
+     ON CONFLICT(file_id) DO UPDATE SET library_id=excluded.library_id, rel_path=excluded.rel_path,
+     dev=excluded.dev, ino=excluded.ino, size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns,
+     os_hash=excluded.os_hash, probed_fp=excluded.probed_fp, media_kind=excluded.media_kind, title=excluded.title,
+     year=excluded.year, tmdb_id=excluded.tmdb_id, imdb_id=excluded.imdb_id, work_id=excluded.work_id,
+     match_state=excluded.match_state, missing_since=NULL, indexed_at=excluded.indexed_at";
+const DELETE_FILE_UNITS: &str = "DELETE FROM local_file_units WHERE file_id=?1";
+const INSERT_FILE_UNIT: &str = "INSERT INTO local_file_units VALUES (?1,?2,?3,?4)";
+const DELETE_FILE_SIDECARS: &str = "DELETE FROM local_sidecars WHERE file_id=?1";
+const INSERT_FILE_SIDECAR: &str = "INSERT INTO local_sidecars VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)";
+/// Ids per `IN (...)` statement when marking files missing.
+const MISSING_CHUNK: usize = 500;
+
 async fn write_scan(
     conn: &Connection,
+    fail_after: usize,
     libraries: &[LocalLibrary],
     updates: &[LocalFileUpdate],
     missing: &[String],
 ) -> Result<()> {
     let now = chrono::Utc::now().to_rfc3339();
     for l in libraries {
-        conn.execute(
-            "INSERT INTO local_libraries
-             (library_id,root_path,kind,root_dev,root_ino,status,last_scan_at,scan_ms,sentinel_stamp)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
-             ON CONFLICT(library_id) DO UPDATE SET root_path=excluded.root_path, kind=excluded.kind,
-             root_dev=excluded.root_dev, root_ino=excluded.root_ino, status=excluded.status,
-             last_scan_at=excluded.last_scan_at, scan_ms=excluded.scan_ms,
-             sentinel_stamp=excluded.sentinel_stamp",
-            params![
+        conn.prepare_cached(UPSERT_LIBRARY)
+            .await?
+            .execute(params![
                 l.library_id.as_str(),
                 l.root_path.as_str(),
                 l.kind.as_str(),
@@ -735,62 +796,56 @@ async fn write_scan(
                 l.last_scan_at.as_deref(),
                 l.scan_ms,
                 l.sentinel_stamp.as_deref(),
-            ],
-        )
-        .await?;
+            ])
+            .await?;
     }
-    for id in missing {
-        conn.execute(
-            "UPDATE local_files SET missing_since=COALESCE(missing_since,?2) WHERE file_id=?1",
-            (id.as_str(), now.as_str()),
-        )
-        .await?;
+    for chunk in missing.chunks(MISSING_CHUNK) {
+        let list: Vec<String> = (0..chunk.len()).map(|n| format!("?{}", n + 2)).collect();
+        let sql = format!(
+            "UPDATE local_files SET missing_since=COALESCE(missing_since,?1) WHERE file_id IN ({})",
+            list.join(",")
+        );
+        let mut values: Vec<turso::Value> = Vec::with_capacity(chunk.len() + 1);
+        values.push(turso::Value::Text(now.clone()));
+        values.extend(chunk.iter().map(|id| turso::Value::Text(id.clone())));
+        conn.prepare_cached(&sql).await?.execute(values).await?;
     }
     // Vacate paths before filling them, including both sides of filename swaps.
     for update in updates {
         let f = &update.file;
-        conn.execute(
-            "UPDATE local_files SET rel_path='/' || file_id, missing_since=COALESCE(missing_since,?4)
-             WHERE (file_id=?1 AND (library_id!=?2 OR rel_path!=?3))
-                OR (library_id=?2 AND rel_path=?3 AND file_id!=?1)",
-            (f.file_id.as_str(), f.library_id.as_str(), f.rel_path.as_str(), now.as_str()),
-        ).await?;
+        conn.prepare_cached(VACATE_PATH)
+            .await?
+            .execute((f.file_id.as_str(), f.library_id.as_str(), f.rel_path.as_str(), now.as_str()))
+            .await?;
     }
-    for update in updates {
+    for (written, update) in updates.iter().enumerate() {
+        check_failpoint(fail_after, written)?;
         let f = &update.file;
         let r = f.revision;
-        conn.execute(
-            "INSERT INTO local_files VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,NULL,?18)
-             ON CONFLICT(file_id) DO UPDATE SET library_id=excluded.library_id, rel_path=excluded.rel_path,
-             dev=excluded.dev, ino=excluded.ino, size_bytes=excluded.size_bytes, mtime_ns=excluded.mtime_ns,
-             os_hash=excluded.os_hash, probed_fp=excluded.probed_fp, media_kind=excluded.media_kind, title=excluded.title,
-             year=excluded.year, tmdb_id=excluded.tmdb_id, imdb_id=excluded.imdb_id, work_id=excluded.work_id,
-             match_state=excluded.match_state, missing_since=NULL, indexed_at=excluded.indexed_at",
-            params![f.file_id.as_str(), f.uid.as_str(), f.library_id.as_str(), f.rel_path.as_str(),
+        conn.prepare_cached(UPSERT_FILE)
+            .await?
+            .execute(params![f.file_id.as_str(), f.uid.as_str(), f.library_id.as_str(), f.rel_path.as_str(),
                 r.dev,r.ino,r.size_bytes,r.mtime_ns,f.os_hash.as_deref(),f.probed_fp,f.media_kind.as_str(),
-                f.title.as_str(),f.year,f.tmdb_id,f.imdb_id.as_deref(),f.work_id,f.match_state,now.as_str()],
-        ).await?;
-        conn.execute(
-            "DELETE FROM local_file_units WHERE file_id=?1",
-            (f.file_id.as_str(),),
-        )
-        .await?;
-        for u in &update.units {
-            conn.execute(
-                "INSERT INTO local_file_units VALUES (?1,?2,?3,?4)",
-                (f.file_id.as_str(), u.season, u.episode, u.abs_episode),
-            )
+                f.title.as_str(),f.year,f.tmdb_id,f.imdb_id.as_deref(),f.work_id,f.match_state,now.as_str()])
             .await?;
+        conn.prepare_cached(DELETE_FILE_UNITS)
+            .await?
+            .execute((f.file_id.as_str(),))
+            .await?;
+        for u in &update.units {
+            conn.prepare_cached(INSERT_FILE_UNIT)
+                .await?
+                .execute((f.file_id.as_str(), u.season, u.episode, u.abs_episode))
+                .await?;
         }
-        conn.execute(
-            "DELETE FROM local_sidecars WHERE file_id=?1",
-            (f.file_id.as_str(),),
-        )
-        .await?;
+        conn.prepare_cached(DELETE_FILE_SIDECARS)
+            .await?
+            .execute((f.file_id.as_str(),))
+            .await?;
         for s in &update.sidecars {
-            conn.execute(
-                "INSERT INTO local_sidecars VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
-                params![
+            conn.prepare_cached(INSERT_FILE_SIDECAR)
+                .await?
+                .execute(params![
                     f.file_id.as_str(),
                     s.rel_path.as_str(),
                     s.format.as_str(),
@@ -800,13 +855,125 @@ async fn write_scan(
                     i64::from(s.is_default),
                     s.size_bytes,
                     s.mtime_ns
-                ],
-            )
-            .await?;
+                ])
+                .await?;
         }
         if let Some(facts) = &update.facts {
-            write_facts(conn, facts).await?;
+            let _ = write_facts(conn, facts).await?;
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDb(std::path::PathBuf);
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    async fn test_db(name: &str) -> (VelvetDb, TempDb) {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("velvet-db-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = VelvetDb::open(dir.join("velvet.db")).await.unwrap();
+        (db, TempDb(dir))
+    }
+
+    fn library() -> LocalLibrary {
+        LocalLibrary {
+            library_id: "lib".into(),
+            root_path: "/media".into(),
+            kind: "series".into(),
+            root: Some((1, 1)),
+            sentinel_stamp: None,
+            status: "online".into(),
+            last_scan_at: None,
+            scan_ms: None,
+        }
+    }
+
+    fn file(n: i64, label: &str, sidecars: &[&str]) -> LocalFileUpdate {
+        LocalFileUpdate {
+            file: LocalFile {
+                file_id: format!("f{n:03}"),
+                uid: format!("loc:{n:03}"),
+                library_id: "lib".into(),
+                rel_path: format!("Show/{label}.S01E{n:02}.mkv"),
+                revision: FileRevision { dev: 1, ino: n + 10, size_bytes: 1 << 20, mtime_ns: 7 },
+                os_hash: Some(format!("{label}{n:012}")),
+                probed_fp: 1,
+                media_kind: "series".into(),
+                title: label.into(),
+                year: None,
+                tmdb_id: Some(5),
+                imdb_id: None,
+                work_id: None,
+                match_state: 1,
+                missing_since: None,
+            },
+            units: vec![LocalUnit { season: 1, episode: n, abs_episode: None }],
+            sidecars: sidecars
+                .iter()
+                .map(|p| LocalSidecar {
+                    rel_path: (*p).into(),
+                    format: "srt".into(),
+                    lang: None,
+                    forced: false,
+                    sdh: false,
+                    is_default: false,
+                    size_bytes: 1,
+                    mtime_ns: 1,
+                })
+                .collect(),
+            facts: None,
+        }
+    }
+
+    async fn snapshot(db: &VelvetDb) -> Vec<(String, String, Option<String>, Option<String>, usize)> {
+        let sidecars = db.local_sidecar_inventory().await.unwrap();
+        let mut out: Vec<_> = db
+            .local_inventory()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| {
+                let n = sidecars.get(&f.file_id).map_or(0, Vec::len);
+                (f.file_id, f.rel_path, f.os_hash, f.missing_since, n)
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[tokio::test]
+    async fn local_scan_rolls_back_and_replaces_children() {
+        let (db, _dir) = test_db("local-scan").await;
+        let seed: Vec<_> = (1..=40).map(|n| file(n, "Old", &["Show/a.srt"])).collect();
+        db.apply_local_scan(&[library()], &seed, &[]).await.unwrap();
+        let before = snapshot(&db).await;
+
+        let next: Vec<_> = (20..=60).map(|n| file(n, "New", &[])).collect();
+        let missing: Vec<String> = (1..=5).map(|n| format!("f{n:03}")).collect();
+        for fail_after in [0, 1, 32] {
+            db.set_local_scan_failpoint(Some(fail_after));
+            assert!(db.apply_local_scan(&[library()], &next, &missing).await.is_err());
+            db.set_local_scan_failpoint(None);
+            assert_eq!(snapshot(&db).await, before);
+        }
+
+        db.apply_local_scan(&[library()], &next, &missing).await.unwrap();
+        let after = snapshot(&db).await;
+        assert_eq!(after.iter().filter(|f| f.3.is_none()).count(), 55);
+        let renamed = after.iter().find(|f| f.0 == "f020").unwrap();
+        assert_eq!(renamed.1, "Show/New.S01E20.mkv");
+        assert_eq!(renamed.4, 0, "sidecars replaced");
+        assert_eq!(db.local_units("f020").await.unwrap().len(), 1);
+    }
 }

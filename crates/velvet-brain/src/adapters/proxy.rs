@@ -355,7 +355,9 @@ impl AdapterHttp {
         {
             return Err(AdapterError::TooLarge);
         }
-        let mut buf = Vec::new();
+        // Content-Length is untrusted but already bounded by `cap` above.
+        let declared = resp.content_length().map_or(0, |len| len as usize);
+        let mut buf = Vec::with_capacity(declared.min(cap));
         while let Some(chunk) = resp.chunk().await.map_err(map_reqwest_err)? {
             if buf.len().saturating_add(chunk.len()) > cap {
                 return Err(AdapterError::TooLarge);

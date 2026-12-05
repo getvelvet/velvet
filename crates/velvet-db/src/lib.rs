@@ -31,7 +31,8 @@ pub use works::playheads::{
     PlayheadKey, ProgressFence,
 };
 pub use works::{
-    ConnectionMembers, EpisodeHint, FranchiseSpine, LEGACY_NAMESPACE, MAX_RECALL_HOPS,
+    ConnectionMembers, EpisodeHint, FranchiseSpine, IdentityMatch, IdentityQuery,
+    LEGACY_NAMESPACE, MAX_RECALL_HOPS,
     MAX_SPINE_WORKS, MatchTier, NextUnit, NextUnitPolicy, RecallHits, RecallVia, RecallWork,
     ReconcileReport, Resolution, ResolvedWork, ResumePoint, SpineEntry, WorkSearchHit,
 };
@@ -108,7 +109,7 @@ const DEVICE_MEMO_CAPACITY: usize = 1024;
 /// changing DDL or any migration fixup, including migrations in submodules.
 /// The low half stores the engine's schema cookie, so even out-of-band DDL
 /// with our stamp intact forces the compatibility pass.
-const SCHEMA_EPOCH: i64 = 0x5602;
+const SCHEMA_EPOCH: i64 = 0x5603;
 
 /// Connection tuning: a bounded 8 MiB page cache and in-memory temp B-trees.
 const PRAGMAS: &[&str] = &[
@@ -129,6 +130,18 @@ pub struct CommittedRevision((u32, u64));
 #[derive(Clone)]
 pub struct VelvetDb {
     conn: Arc<Mutex<Connection>>,
+    /// Database handle retained for file-backed DBs so the bulk connection can
+    /// reconnect lazily if a cancelled transaction or failed rollback evicts it.
+    bulk_db: Option<Arc<turso::Database>>,
+    /// Second connection reserved for long bulk publish transactions (adapter
+    /// syncs, local scans, inventory deletes) so foreground reads on `conn`
+    /// keep running against the last committed snapshot while a publish is in
+    /// flight. `None` for in-memory databases or while evicted.
+    bulk: Arc<Mutex<Option<Connection>>>,
+    /// Writer gate acquired BEFORE `conn` or `bulk` by foreground writers and
+    /// bulk publishes. Prevents a foreground writer from holding `conn` while
+    /// waiting on `busy_timeout`, keeping foreground reads unblocked.
+    write_gate: Arc<Mutex<()>>,
     cache: Arc<DbCache>,
 }
 
@@ -169,6 +182,43 @@ struct DbCache {
     /// when the next holder takes the connection lock means the holder was
     /// cancelled mid-commit: the caches are reloaded from disk.
     publishing: AtomicBool,
+    /// Bench/test write failpoints (row counts; `usize::MAX` = disabled).
+    failpoints: WriteFailpoints,
+}
+
+/// Inject a write error after N rows of a bulk publish (bench/tests only), so
+/// rollback atomicity can be verified against the real transaction code.
+#[derive(Debug)]
+pub(crate) struct Failpoint(std::sync::atomic::AtomicUsize);
+
+impl Default for Failpoint {
+    fn default() -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(usize::MAX))
+    }
+}
+
+impl Failpoint {
+    fn limit(&self) -> usize {
+        self.0.load(AtomicOrdering::Relaxed)
+    }
+
+    fn set(&self, after: Option<usize>) {
+        self.0.store(after.unwrap_or(usize::MAX), AtomicOrdering::Relaxed);
+    }
+}
+
+/// Fail with an injected error once `written` rows reach `limit`.
+pub(crate) fn check_failpoint(limit: usize, written: usize) -> Result<()> {
+    if written >= limit {
+        anyhow::bail!("injected write failure after {written} rows");
+    }
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct WriteFailpoints {
+    adapter_sync: Failpoint,
+    local_scan: Failpoint,
 }
 
 fn read<T>(lock: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -273,8 +323,16 @@ impl VelvetDb {
             .connect()
             .context("failed to connect to Turso database")?;
         configure_conn(&conn).await?;
+        // Foreground writes that collide with a bulk publish wait for its
+        // commit (previously they queued on the shared mutex indefinitely).
+        conn.busy_timeout(FOREGROUND_BUSY_TIMEOUT)?;
+        let is_file_backed = works::search::file_id(&filename).is_some();
+        let bulk_db = is_file_backed.then(|| Arc::new(db));
         let this = Self {
             conn: Arc::new(Mutex::new(conn)),
+            bulk_db,
+            bulk: Arc::new(Mutex::new(None)),
+            write_gate: Arc::new(Mutex::new(())),
             cache: Arc::new(DbCache {
                 search: works::search::SearchCache::new(&filename, file_id),
                 ..DbCache::default()
@@ -283,7 +341,92 @@ impl VelvetDb {
         this.migrate().await?;
         this.load_caches().await?;
         this.reconcile_works().await?;
+        // Connect the bulk writer only after migrations so it never caches a
+        // pre-migration schema.
+        if let Some(ref db) = this.bulk_db {
+            let bulk = connect_bulk(db).await?;
+            *this.bulk.lock().await = Some(bulk);
+        }
         Ok(this)
+    }
+
+    /// Acquire the writer gate before `conn`, so a foreground write waiting on
+    /// an active bulk publish never holds `conn` and stalls foreground reads.
+    /// Lock ordering: always `write_gate` -> `conn` (or `write_gate` -> `bulk`).
+    pub(crate) async fn lock_write_conn(
+        &self,
+    ) -> Result<(
+        tokio::sync::OwnedMutexGuard<()>,
+        tokio::sync::MutexGuard<'_, Connection>,
+    )> {
+        let gate = self.write_gate.clone().lock_owned().await;
+        let conn = self.lock_conn().await?;
+        Ok((gate, conn))
+    }
+
+    /// Run `write` inside one `BEGIN IMMEDIATE` transaction on the bulk
+    /// connection (or the shared one for in-memory databases), committing on
+    /// `Ok` and rolling back on `Err`. Readers on the shared connection see
+    /// either the previous snapshot or the whole commit, never a partial one.
+    ///
+    /// A cancelled caller or failed rollback evicts any connection left inside
+    /// an open transaction so a surviving `VelvetDb` clone can never reuse a
+    /// dirty bulk connection, and the next publish reconnects cleanly.
+    pub(crate) async fn bulk_write_tx<T>(
+        &self,
+        context: &'static str,
+        write: impl AsyncFnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        let gate = self.write_gate.clone().lock_owned().await;
+        let Some(ref db) = self.bulk_db else {
+            let conn = self.lock_conn().await?;
+            return run_write_tx(&conn, context, write).await;
+        };
+        let mut guard = self.bulk.clone().lock_owned().await;
+        // Heal or evict any leftover open transaction before starting.
+        if let Some(conn) = guard.as_ref()
+            && !conn.is_autocommit().unwrap_or(true)
+            && conn.execute("ROLLBACK", ()).await.is_err()
+        {
+            *guard = None;
+        }
+        if guard.is_none() {
+            *guard = Some(connect_bulk(db).await?);
+        }
+        let mut tx = BulkTxGuard(Some((guard, gate)));
+        let result = run_write_tx(tx.conn(), context, write).await;
+        if let Some((mut guard, _gate)) = tx.0.take()
+            && result.is_err()
+            && guard
+                .as_ref()
+                .is_some_and(|c| !c.is_autocommit().unwrap_or(true))
+        {
+            tracing::warn!("evicting bulk connection after failed rollback");
+            *guard = None;
+        }
+        result
+    }
+
+    /// Bench/test hook: make `publish_adapter_sync` fail (and roll back)
+    /// once it has written `after` item rows. `None` disables it.
+    #[doc(hidden)]
+    pub fn set_adapter_sync_failpoint(&self, after: Option<usize>) {
+        self.cache.failpoints.adapter_sync.set(after);
+    }
+
+    /// Bench/test hook: make `apply_local_scan` fail (and roll back) once it
+    /// has written `after` file rows. `None` disables it.
+    #[doc(hidden)]
+    pub fn set_local_scan_failpoint(&self, after: Option<usize>) {
+        self.cache.failpoints.local_scan.set(after);
+    }
+
+    pub(crate) fn adapter_sync_fail_limit(&self) -> usize {
+        self.cache.failpoints.adapter_sync.limit()
+    }
+
+    pub(crate) fn local_scan_fail_limit(&self) -> usize {
+        self.cache.failpoints.local_scan.limit()
     }
 
     /// Lock the shared connection, first undoing whatever a cancelled holder
@@ -598,7 +741,7 @@ impl VelvetDb {
     }
 
     pub async fn upsert_watch_progress(&self, progress: &WatchProgress) -> Result<u64> {
-        let conn = self.lock_conn().await?;
+        let (_gate, conn) = self.lock_write_conn().await?;
         self.upsert_watch_progress_locked(&conn, progress).await
     }
 
@@ -612,18 +755,47 @@ impl VelvetDb {
         progress: &WatchProgress,
         dated: bool,
     ) -> Result<bool> {
-        let conn = self.lock_conn().await?;
+        let (_gate, conn) = self.lock_write_conn().await?;
+        self.import_adapter_watch_state_locked(&conn, progress, dated).await
+    }
+
+    /// [`Self::import_adapter_watch_state`] for many observations, holding the
+    /// connection for at most 256 at a time. Each observation is applied
+    /// independently (a failing one is skipped, exactly like individual calls).
+    /// Returns how many rows changed.
+    pub async fn import_adapter_watch_states(&self, observations: &[(WatchProgress, bool)]) -> usize {
+        let mut changed = 0;
+        for chunk in observations.chunks(256) {
+            let Ok((_gate, conn)) = self.lock_write_conn().await else {
+                continue;
+            };
+            for (progress, dated) in chunk {
+                if let Ok(true) = self.import_adapter_watch_state_locked(&conn, progress, *dated).await {
+                    changed += 1;
+                }
+            }
+        }
+        changed
+    }
+
+    async fn import_adapter_watch_state_locked(
+        &self,
+        conn: &Connection,
+        progress: &WatchProgress,
+        dated: bool,
+    ) -> Result<bool> {
         let season = progress.season.map(i64::from).unwrap_or(-1);
         let episode = progress.episode.map(i64::from).unwrap_or(-1);
         let existing = {
             let mut rows = conn
-                .query(
+                .prepare_cached(
                     "SELECT media_id, kind, title, season, episode, position_secs, duration_secs,
                             percent, watched, last_played
                      FROM watch_progress
                      WHERE media_id = ?1 AND season = ?2 AND episode = ?3",
-                    (progress.media_id.as_str(), season, episode),
                 )
+                .await?
+                .query((progress.media_id.as_str(), season, episode))
                 .await?;
             match rows.next().await? {
                 Some(row) => Some(raw_row_to_progress(&row)?),
@@ -631,7 +803,7 @@ impl VelvetDb {
             }
         };
         let Some(local) = existing else {
-            return Ok(self.upsert_watch_progress_locked(&conn, progress).await? > 0);
+            return Ok(self.upsert_watch_progress_locked(conn, progress).await? > 0);
         };
         if local.watched {
             return Ok(false);
@@ -647,7 +819,7 @@ impl VelvetDb {
             } else {
                 local.last_played
             };
-            return Ok(self.upsert_watch_progress_locked(&conn, &merged).await? > 0);
+            return Ok(self.upsert_watch_progress_locked(conn, &merged).await? > 0);
         }
         if dated
             && progress.last_played >= local.last_played
@@ -658,7 +830,7 @@ impl VelvetDb {
             merged.duration_secs = progress.duration_secs.or(local.duration_secs);
             merged.percent = local.percent.max(progress.percent);
             merged.last_played = local.last_played.max(progress.last_played);
-            return Ok(self.upsert_watch_progress_locked(&conn, &merged).await? > 0);
+            return Ok(self.upsert_watch_progress_locked(conn, &merged).await? > 0);
         }
         Ok(false)
     }
@@ -727,7 +899,7 @@ impl VelvetDb {
         if items.is_empty() {
             return Ok(0);
         }
-        let conn = self.lock_conn().await?;
+        let (_gate, conn) = self.lock_write_conn().await?;
         let eligible: Vec<&WatchProgress> = {
             let map = read(&self.cache.tombstones);
             if map.is_empty() {
@@ -1709,7 +1881,7 @@ impl VelvetDb {
     }
 
     pub async fn kv_set(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.lock_conn().await?;
+        let (_gate, conn) = self.lock_write_conn().await?;
         conn
             .execute(
                 r#"
@@ -1739,7 +1911,7 @@ impl VelvetDb {
     }
 
     pub async fn kv_delete(&self, key: &str) -> Result<()> {
-        let conn = self.lock_conn().await?;
+        let (_gate, conn) = self.lock_write_conn().await?;
         conn.execute("DELETE FROM brain_kv WHERE key = ?1", (key.to_string(),))
             .await
             .context("failed to delete brain key/value entry")?;
@@ -3782,6 +3954,91 @@ pub fn merge_catalog_item(existing: MediaItem, mut incoming: MediaItem) -> Media
         incoming.palette = existing.palette;
     }
     incoming
+}
+
+/// Busy timeout for the bulk publish connection.
+const BULK_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// Busy timeout for the shared connection: long enough to outlast a large
+/// first-scan publish on the bulk connection.
+const FOREGROUND_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+async fn run_write_tx<T>(
+    conn: &Connection,
+    context: &'static str,
+    write: impl AsyncFnOnce(&Connection) -> Result<T>,
+) -> Result<T> {
+    conn.execute("BEGIN IMMEDIATE", ()).await?;
+    match write(conn).await {
+        Ok(value) => {
+            commit_or_rollback(conn, context).await?;
+            Ok(value)
+        }
+        Err(err) => {
+            let _ = conn.execute("ROLLBACK", ()).await;
+            Err(err)
+        }
+    }
+}
+
+async fn connect_bulk(db: &turso::Database) -> Result<Connection> {
+    let bulk = db
+        .connect()
+        .context("failed to connect bulk Turso connection")?;
+    configure_conn(&bulk).await?;
+    // Bulk publishes are background work: wait out foreground writers.
+    bulk.busy_timeout(BULK_BUSY_TIMEOUT)?;
+    Ok(bulk)
+}
+
+/// Holds the bulk connection and writer gate for one transaction; if dropped
+/// mid-transaction (cancelled caller) it rolls back on the Tokio runtime (or
+/// evicts and drops the connection synchronously if no runtime is available),
+/// so the write lock is released promptly and nobody reuses a dirty connection.
+struct BulkTxGuard(
+    Option<(
+        tokio::sync::OwnedMutexGuard<Option<Connection>>,
+        tokio::sync::OwnedMutexGuard<()>,
+    )>,
+);
+
+impl BulkTxGuard {
+    fn conn(&self) -> &Connection {
+        self.0
+            .as_ref()
+            .and_then(|(g, _)| g.as_ref())
+            .expect("bulk connection present")
+    }
+}
+
+impl Drop for BulkTxGuard {
+    fn drop(&mut self) {
+        let Some((mut guard, gate)) = self.0.take() else {
+            return;
+        };
+        let dirty = guard
+            .as_ref()
+            .is_some_and(|c| !c.is_autocommit().unwrap_or(true));
+        if !dirty {
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                let _gate = gate;
+                if let Some(conn) = guard.as_ref() {
+                    tracing::warn!(
+                        "rolling back a bulk transaction abandoned by a cancelled caller"
+                    );
+                    if conn.execute("ROLLBACK", ()).await.is_err() {
+                        *guard = None;
+                    }
+                }
+            });
+        } else {
+            // Runtime shutting down: drop the connection immediately so no
+            // surviving VelvetDb clone can observe an open transaction.
+            *guard = None;
+        }
+    }
 }
 
 /// `COMMIT` the open transaction; if that fails, `ROLLBACK` so the shared

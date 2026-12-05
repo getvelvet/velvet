@@ -4142,3 +4142,137 @@ mod wave3a {
         cleanup(&path);
     }
 }
+
+/// The original one-item-at-a-time adapter/local identity rules, used as the
+/// reference for [`VelvetDb::resolve_identities`].
+async fn reference_identity(db: &VelvetDb, q: &IdentityQuery) -> IdentityMatch {
+    let mut work = None;
+    if let Some(tmdb) = q.tmdb {
+        work = db.resolve_work_id("tmdb", q.entity, &tmdb.to_string(), q.hint).await.unwrap();
+    }
+    if let Some(imdb) = q.imdb.as_deref() {
+        let imdb_work = db.resolve_work_id("imdb", q.entity, imdb, q.hint).await.unwrap();
+        if work.is_some() && imdb_work.is_some() && work != imdb_work {
+            return IdentityMatch { conflict: true, ..IdentityMatch::default() };
+        }
+        work = work.or(imdb_work);
+    }
+    if work.is_none()
+        && let Some(tvdb) = q.tvdb
+    {
+        work = db.resolve_work_id("tvdb", q.entity, &tvdb.to_string(), q.hint).await.unwrap();
+    }
+    if work.is_none() && q.tmdb.is_none() && q.imdb.is_none() {
+        let found = db.local_title_works(&q.title, q.domain, q.year).await.unwrap();
+        if found.len() == 1 {
+            work = Some(found[0]);
+        }
+    }
+    let mut tmdb = q.tmdb;
+    let mut imdb = q.imdb.clone();
+    if let Some(wid) = work {
+        let aliases = db.get_aliases_for_work(wid).await.unwrap();
+        let unambiguous = |ns: &str| {
+            let mut ids = aliases
+                .iter()
+                .filter(|a| {
+                    a.namespace == ns
+                        && a.entity_kind == q.entity
+                        && a.span.is_none()
+                        && a.state == velvet_proto::works::AliasState::Confirmed
+                })
+                .map(|a| a.external_id.as_str());
+            let first = ids.next()?;
+            ids.all(|id| id == first).then_some(first)
+        };
+        tmdb = tmdb.or_else(|| unambiguous("tmdb").and_then(|s| s.parse().ok().filter(|&n: &i64| n > 0)));
+        if imdb.is_none() {
+            imdb = unambiguous("imdb").map(str::to_owned);
+        }
+    }
+    IdentityMatch { work_id: work, tmdb, imdb, conflict: false }
+}
+
+#[tokio::test]
+async fn batched_identity_resolution_matches_per_item_rules() {
+    let (db, path) = open("batched-identity").await;
+    let mut film = WorkRecord::new(EntityKind::Movie, WorkDomain::Movie, "Bench Film");
+    film.year = Some(2001);
+    let film = db.create_work(&film).await.unwrap();
+    let other = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Other Film", None).await;
+    let twin_a = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Twin Title", None).await;
+    let _twin_b = new_work(&db, EntityKind::Movie, WorkDomain::Movie, "Twin Title", None).await;
+    let show = new_work(&db, EntityKind::Series, WorkDomain::Tv, "Bench Show", None).await;
+    let cour1 = new_work(&db, EntityKind::Cour, WorkDomain::Anime, "Bench Anime", Some(12)).await;
+    let cour2 = new_work(&db, EntityKind::Cour, WorkDomain::Anime, "Bench Anime 2", Some(12)).await;
+    let span = |s, a, b| {
+        Some(AliasSpan { season: Some(s), ep_start: Some(a), ep_end: Some(b), work_ep_start: None })
+    };
+    let mut spanned1 = EntityAlias::new("tmdb", "tv", "900", cour1);
+    spanned1.span = span(1, 1, 12);
+    let mut spanned2 = EntityAlias::new("tmdb", "tv", "900", cour2);
+    spanned2.span = span(2, 1, 12);
+    let mut proposed = EntityAlias::new("imdb", "movie", "tt0000777", other);
+    proposed.state = velvet_proto::works::AliasState::Proposed;
+    futures_lite(
+        &db,
+        &[
+            EntityAlias::new("tmdb", "movie", "500", film),
+            EntityAlias::new("imdb", "movie", "tt0000500", film),
+            EntityAlias::new("imdb", "movie", "tt0000999", other),
+            proposed,
+            EntityAlias::new("tmdb", "movie", "501", twin_a),
+            EntityAlias::new("tmdb", "tv", "700", show),
+            EntityAlias::new("tvdb", "tv", "800", show),
+            EntityAlias::new("imdb", "tv", "tt0000700", show),
+            spanned1,
+            spanned2,
+        ],
+    )
+    .await;
+
+    let q = |entity: &'static str, domain: &'static str, tmdb: Option<i64>, imdb: Option<&str>,
+             tvdb: Option<i64>, title: &str, year: Option<i64>, hint: Option<(u16, u32)>| IdentityQuery {
+        entity,
+        domain,
+        tmdb,
+        imdb: imdb.map(str::to_owned),
+        tvdb,
+        title: title.into(),
+        year,
+        hint: hint.map(|(s, e)| EpisodeHint::new(Some(s), Some(e))),
+    };
+    let base = vec![
+        q("movie", "movie", Some(500), None, None, "Whatever", None, None),
+        q("movie", "movie", None, Some("TT0000500"), None, "Whatever", None, None),
+        q("movie", "movie", Some(500), Some("tt0000999"), None, "Bench Film", None, None),
+        q("movie", "movie", Some(500), Some("tt0000500"), None, "Bench Film", None, None),
+        q("movie", "movie", None, None, None, "Bench Film", Some(2001), None),
+        q("movie", "movie", None, None, None, "Bench Film", Some(1999), None),
+        q("movie", "movie", None, None, None, "Twin Title", None, None),
+        q("movie", "movie", None, Some("tt0000777"), None, "Other Film", None, None),
+        q("movie", "movie", Some(999_999), None, None, "Bench Film", Some(2001), None),
+        q("tv", "tv", Some(700), None, None, "Bench Show", None, Some((1, 1))),
+        q("tv", "tv", None, None, Some(800), "Nope", None, None),
+        q("tv", "tv", Some(123), None, Some(800), "Nope", None, None),
+        q("tv", "anime", Some(900), None, None, "Bench Anime", None, Some((2, 3))),
+        q("tv", "anime", Some(900), None, None, "Bench Anime", None, Some((1, 5))),
+        q("tv", "anime", Some(900), None, None, "Bench Anime", None, None),
+        q("movie", "movie", Some(700), None, None, "Bench Show", None, None),
+    ];
+    // Repeat past one lock chunk to cover chunking and in-chunk dedup.
+    let queries: Vec<_> = base.iter().cycle().take(base.len() * 40).cloned().collect();
+    let batched = db.resolve_identities(&queries).await.unwrap();
+    assert_eq!(batched.len(), queries.len());
+    for (q, got) in queries.iter().zip(&batched) {
+        assert_eq!(got, &reference_identity(&db, q).await, "{q:?}");
+    }
+    assert_eq!(batched[0].work_id, Some(film));
+    assert_eq!(batched[1].tmdb, Some(500), "imdb hit fills tmdb from the confirmed alias");
+    assert!(batched[2].conflict);
+    assert_eq!(batched[4].work_id, Some(film));
+    assert_eq!(batched[6].work_id, None, "ambiguous title never guesses");
+    assert_eq!(batched[10].work_id, Some(show));
+    assert_eq!(batched[12].work_id, Some(cour2));
+    cleanup(&path);
+}
