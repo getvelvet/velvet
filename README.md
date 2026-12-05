@@ -211,8 +211,8 @@ BRAIN_URL="http://<brain-lan-ip>:7420" ./scripts/sideload-tv.sh
 
 ## License & brand
 
-- **Apps and core engine: [`AGPL-3.0-only`](LICENSE).** Covers `velvet-brain` and the other workspace crates, the provider plugins, the TV engine, the Android shell, and the Web Remote. If you modify Velvet and let other people use it over a network, the AGPL requires you to offer them your source.
-- **Protocol and plugin ABI: [MIT](docs/legal/LICENSE-MIT).** [`crates/velvet-proto`](crates/velvet-proto/LICENSE) and [`wit/`](wit/LICENSE) are MIT-licensed so independent clients and plugins can implement them under any license.
+- **Apps and core engine: [`AGPL-3.0-only`](LICENSE).** Covers `velvet-brain` and the other workspace crates, the core catalog plugins (`plugins/`), the TV engine, the Android and webOS shells, and the Web Remote. If you modify Velvet and let other people use it over a network, the AGPL requires you to offer them your source.
+- **Protocol, plugin ABI, and companion provider pack: [MIT](docs/legal/LICENSE-MIT).** [`crates/velvet-proto`](crates/velvet-proto/LICENSE), [`wit/`](wit/LICENSE), and [`provider-pack/`](provider-pack/LICENSE) are MIT-licensed so independent clients and plugins can implement them under any license.
 - **Brand: not open source.** The Velvet name, the Parted Curtain marks, and everything in [`assets/brand/`](assets/brand/BRAND.md) are excluded from both licenses. Forks are welcome; public ones need their own name and icons and must say they're unofficial. See [TRADEMARK.md](docs/legal/TRADEMARK.md).
 - **Contributing:** Read [CONTRIBUTING.md](.github/CONTRIBUTING.md) first. External PRs need a one-time 1-click sign of the [CLA](docs/legal/CLA.md). You keep your copyright.
 

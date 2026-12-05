@@ -46,7 +46,7 @@ An unsolicited large PR in one of these categories may be closed without review.
 
 ### Licensing and Brand
 
-Your contribution ships under the license of the code it touches: [`AGPL-3.0-only`](../LICENSE) for most of the repo, and [MIT](../docs/legal/LICENSE-MIT) for `crates/velvet-proto` and `wit/`. The [CLA](../docs/legal/CLA.md) also lets the maintainer ship it in official store and packaged builds. The Velvet name and the Parted Curtain marks aren't covered by either license. Public forks have to rebrand and say they're unofficial; see [TRADEMARK.md](../docs/legal/TRADEMARK.md).
+Your contribution ships under the license of the code it touches: [`AGPL-3.0-only`](../LICENSE) for most of the repo, and [MIT](../docs/legal/LICENSE-MIT) for `crates/velvet-proto`, `wit/`, and `provider-pack/`. The [CLA](../docs/legal/CLA.md) also lets the maintainer ship it in official store and packaged builds. The Velvet name and the Parted Curtain marks aren't covered by either license. Public forks have to rebrand and say they're unofficial; see [TRADEMARK.md](../docs/legal/TRADEMARK.md).
 
 ---
 

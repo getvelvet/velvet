@@ -1,0 +1,52 @@
+name: Hardware, codec, or audio compatibility
+description: Report a playback, HDR/Dolby Vision, subtitle, or optical/eARC audio issue on specific TV hardware.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        Hardware reports are easiest to fix when we know the exact device, audio path, and stream format.
+        **Never paste API keys, tokens, or custom addon URLs.**
+
+  - type: input
+    id: device
+    attributes:
+      label: TV / streaming box model & OS version
+      placeholder: e.g. Insignia Fire TV (AFTDCT31, Fire OS 7), Chromecast with Google TV 4K (Android 12), LG C3 (webOS 23)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: audio_profile
+    attributes:
+      label: Audio output setting
+      options:
+        - stereo_pcm
+        - optical_spdif
+        - hdmi_earc
+        - Unknown / default
+    validations:
+      required: true
+
+  - type: textarea
+    id: stream_details
+    attributes:
+      label: Stream format
+      description: Video codec, resolution, HDR/Dolby Vision profile (e.g. HEVC 4K DV P7/P8, HDR10, AV1), audio codec (e.g. TrueHD, EAC3, DTS-HD MA, AC3), container (MKV/MP4), and subtitle track type (SRT/ASS/PGS/VobSub).
+    validations:
+      required: true
+
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened vs. expected behavior
+      description: Did it fail to start, fall back to another source, drop HDR/DV, lose audio, stutter, or misrender subtitles?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Device logs or capture (sanitized)
+      description: Relevant `adb logcat` lines, `velvet-brain doctor --json`, or a short photo/clip showing the issue.
+      render: text

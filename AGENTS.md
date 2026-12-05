@@ -14,8 +14,8 @@ Contributor guide for coding agents working in `0xBreadguy/velvet`.
 | `crates/velvet-ranker` | Goose-compiled stream ranker (C11 via `cc`) |
 | `crates/velvet-artwork`, `crates/velvet-mcp` | Artwork cache/encoding (`VET2`/`ETC2`) and MCP server |
 | `crates/velvet-proto`, `wit/` | Wire types and WIT v2 plugin interface contracts (**MIT-licensed**) |
-| `plugins/` | Built-in MoonBit Wasm catalog/metadata plugins (TMDb, Trakt, MDBList) |
-| `provider-pack/` | Optional companion stream/debrid provider components |
+| `plugins/` | Built-in MoonBit Wasm catalog/metadata plugins (TMDb, Trakt, AniList) |
+| `provider-pack/` | Optional companion stream/debrid provider components (**MIT-licensed**) |
 | `client-tv/engine` | Zig (`0.14.1`) TV UI/layout/GL/Wasm core + desktop `velvet-sim` |
 | `client-tv/android` | Kotlin Android TV / Fire TV shell (Zero-GMS, Media3 ExoPlayer, JNI bridge) |
 | `client-tv/webos` | LG webOS TV shell (`wasm32` Zig core + retained-DOM shell) |
@@ -30,11 +30,11 @@ Contributor guide for coding agents working in `0xBreadguy/velvet`.
 
 ## Invariants
 
-- **License boundary:** Core repository code is `AGPL-3.0-only` ([LICENSE](LICENSE)); `crates/velvet-proto` and `wit/` are `MIT` ([docs/legal/LICENSE-MIT](docs/legal/LICENSE-MIT)). Do not pull AGPL code into MIT crates.
+- **License boundary:** Core repository code is `AGPL-3.0-only` ([LICENSE](LICENSE)); `crates/velvet-proto`, `wit/`, and `provider-pack/` are `MIT` ([docs/legal/LICENSE-MIT](docs/legal/LICENSE-MIT)). Do not pull AGPL code into MIT crates or components.
 - **Zero-GMS Android:** `client-tv/android` must never add Google Play Services or Firebase dependencies; it targets Fire TV and de-Googled Android TV as first-class devices.
 - **Native OS parity:** `velvet-brain` ships natively on Linux, macOS (`aarch64`/`x86_64`), and Windows (`x86_64-pc-windows-msvc`). Keep local library filesystem safety, service integration (`systemd` / `launchd` / Task Scheduler), and file-permission handling cross-platform.
 - **Cross-layer contracts & pins:** Any change to Kotlin/Zig JNI bindings, shared wire enums, Goose ranker sources, discovery catalogs, web-remote font budgets, or toolchain pins (`RUST_VERSION`, `ZIG_VERSION`, MoonBit, `wasm-tools`, `wit-bindgen`, Android NDK in [.github/workflows/ci.yml](.github/workflows/ci.yml)) must pass `python3 scripts/check-contracts.py`.
-- **Brand & TV aesthetic:** Follow the Parted Curtain visual language (`#060608` obsidian ground, `#B81D2E` velvet crimson, `#E0C38C` warm brass, Instrument Serif + Inter; never purple/neon). See [docs/BRAND-LANGUAGE.md](docs/BRAND-LANGUAGE.md).
+- **Brand & TV aesthetic:** Follow the Projection Room × Monolith / Parted Curtain visual language (`#0A0908` Mineral Obsidian ground, `#E9DABB` Quiet Champagne accent, Newsreader + Noto Sans on TV / Inter on Web Remote; reserve `#5C1420` Theatrical Oxblood strictly for external brand surfaces; never purple/neon). See [docs/BRAND-LANGUAGE.md](docs/BRAND-LANGUAGE.md).
 - **Repo hygiene:** Never commit local scratch directories, personal home paths, personal hostnames, secrets, or database files; `bash scripts/check-hygiene.sh` enforces this.
 
 ## Verification

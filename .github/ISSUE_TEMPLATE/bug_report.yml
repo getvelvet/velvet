@@ -1,0 +1,63 @@
+name: Bug report
+description: Report a bug or regression in Velvet Brain, TV clients, Web Remote, or plugins.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: >
+        **Never paste secrets** (`secrets.toml`, `admin.token`, API keys, or custom Stremio addon URLs).
+        For feature ideas or setup questions, use [GitHub Discussions](https://github.com/0xBreadguy/velvet/discussions) instead.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Affected component
+      options:
+        - Headless Brain (`velvet-brain` / `velvet-db`)
+        - Android TV / Fire TV client (`client-tv/android` + `client-tv/engine`)
+        - LG webOS client (`client-tv/webos`)
+        - Web Remote & Watch Here (`web-remote/`)
+        - Provider plugins / Stremio addons (`velvet-plugins` / `plugins/`)
+        - Stream ranker (`velvet-ranker`)
+        - CLI / MCP / Installer
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+        3. ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Brain OS/install method (Docker, Linux, macOS, Windows), Velvet version or commit, and client device/browser if applicable.
+      placeholder: |
+        - Brain host: e.g. Ubuntu 24.04 (Docker) / macOS 15 (arm64) / Windows 11
+        - Velvet version:
+        - Client / TV / Browser:
+    validations:
+      required: true
+
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics & logs (sanitized)
+      description: Paste output from `velvet-brain doctor --json` or relevant log lines. Remove any LAN hostnames, tokens, or addon URLs.
+      render: text
