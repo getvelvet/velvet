@@ -35,7 +35,7 @@ CLA_VERSION_SHA = ""
 #   TURNSTILE_SITE_KEY     Cloudflare Turnstile widget (DEPLOY.md step 3)
 GITHUB_APP_ID = ""
 GITHUB_OAUTH_CLIENT_ID = ""
-TURNSTILE_SITE_KEY = ""
+TURNSTILE_SITE_KEY = "0x4AAAAAAGiWvk7NG54R736Q"
 
 # Downloader by AFTVnews code that points at https://getvelvet.tv/apk (DEPLOY.md step 6).
 # Digits only. While empty, the site shows "Coming soon".
