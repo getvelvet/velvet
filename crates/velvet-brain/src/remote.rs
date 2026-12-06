@@ -258,6 +258,7 @@ impl RemoteHub {
                 self.send_to_connection(source, self.device_list_message());
             }
             RemoteEvent::HistoryRemoved { .. } => {}
+            RemoteEvent::SavedChanged { .. } => {}
             targeted => {
                 let target = target_device_id(&targeted).map(str::to_string);
                 if let Some(target) = target {
@@ -618,6 +619,28 @@ impl RemoteHub {
             .to_string()
         });
         self.broadcast_where(message, |connection| connection.device_id.is_some());
+    }
+
+    /// Notify all connected screens (TVs and Phone Remotes) that a title's Saved state changed.
+    pub fn broadcast_saved_changed(&self, media_id: &str, canonical_key: &str, saved: bool) {
+        if self.connection_count() == 0 {
+            return;
+        }
+        let message = serde_json::to_string(&RemoteEvent::SavedChanged {
+            media_id: media_id.to_string(),
+            canonical_key: canonical_key.to_string(),
+            saved,
+        })
+        .unwrap_or_else(|_| {
+            json!({
+                "type": "saved_changed",
+                "media_id": media_id,
+                "canonical_key": canonical_key,
+                "saved": saved,
+            })
+            .to_string()
+        });
+        self.broadcast_raw(message);
     }
 
     /// Household preferences changed: every screen hears it (TVs and phones

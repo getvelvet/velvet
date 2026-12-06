@@ -54,34 +54,32 @@ test "wrestling off: the drawer is exactly the five pre-wrestling sections in th
     try app.setHomeJson(HOME_JSON);
     try t.expect(!app.wrestling_enabled);
     const off = app.drawerSections();
-    try t.expectEqual(@as(usize, 5), off.len);
-    // Identical to the old `for (0..Section.count) |i| @enumFromInt(i)` drawer.
-    for (off, 0..) |sec, i| try t.expectEqual(i, @intFromEnum(sec));
+    try t.expectEqual(@as(usize, 6), off.len);
     var buf: [8][]const u8 = undefined;
-    const want = [_][]const u8{ "Movies", "TV Shows", "Anime", "Search", "Settings" };
+    const want = [_][]const u8{ "Movies", "TV Shows", "Anime", "Saved", "Search", "Settings" };
     for (labels(off, &buf), want) |got, w| try t.expectEqualStrings(w, got);
 
-    // D-pad walk: Down stops at Settings (index 4) and selecting index 3 is Search.
+    // D-pad walk: Down stops at Settings (index 5) and selecting index 4 is Search.
     app.onDpad(.left);
     try t.expect(app.drawerOpen());
     var i: usize = 0;
     while (i < 10) : (i += 1) app.onDpad(.down);
-    try t.expectEqual(@as(usize, 4), app.drawer_idx);
+    try t.expectEqual(@as(usize, 5), app.drawer_idx);
     app.onDpad(.up);
     app.onDpad(.select);
     try t.expectEqual(types.Section.search, app.section);
 }
 
-test "wrestling on: six drawer rows with Wrestling right after Anime" {
+test "wrestling on: seven drawer rows with Wrestling right after Anime" {
     var app = state.AppState.init(t.allocator);
     defer app.deinit();
     try app.setHomeJson(HOME_JSON);
     try app.setSettingsJson("{\"wrestling_enabled\":true}");
     try t.expect(app.wrestling_enabled);
     const on = app.drawerSections();
-    try t.expectEqual(@as(usize, 6), on.len);
+    try t.expectEqual(@as(usize, 7), on.len);
     var buf: [8][]const u8 = undefined;
-    const want = [_][]const u8{ "Movies", "TV Shows", "Anime", "Wrestling", "Search", "Settings" };
+    const want = [_][]const u8{ "Movies", "TV Shows", "Anime", "Wrestling", "Saved", "Search", "Settings" };
     for (labels(on, &buf), want) |got, w| try t.expectEqualStrings(w, got);
 
     app.onDpad(.left);
@@ -93,14 +91,14 @@ test "wrestling on: six drawer rows with Wrestling right after Anime" {
     // Its Continue Watching rail is the `continue-wrestling` rail.
     const rail = app.activeRail() orelse return error.MissingRail;
     try t.expectEqualStrings("continue-wrestling", rail.id);
-    // Reopening the drawer lands on the Wrestling row; Settings is now index 5.
+    // Reopening the drawer lands on the Wrestling row; Settings is now index 6.
     app.onDpad(.left);
     app.onDpad(.left);
     try t.expect(app.drawerOpen());
     try t.expectEqual(@as(usize, 3), app.drawer_idx);
     i = 0;
     while (i < 10) : (i += 1) app.onDpad(.down);
-    try t.expectEqual(@as(usize, 5), app.drawer_idx);
+    try t.expectEqual(@as(usize, 6), app.drawer_idx);
     // A settings sync without the key leaves the flag alone.
     try app.setSettingsJson("{\"auto_play_next\":true}");
     try t.expect(app.wrestling_enabled);
@@ -144,7 +142,7 @@ test "turning wrestling off mid-session lands on Movies with focus intact" {
     try t.expect(!app.wrestling_enabled);
     try t.expectEqual(types.Section.movies, app.section);
     try t.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
-    try t.expectEqual(@as(usize, 5), app.drawerSections().len);
+    try t.expectEqual(@as(usize, 6), app.drawerSections().len);
     try t.expectEqual(@as(usize, 0), app.drawer_idx);
     drain(&app);
 
@@ -153,10 +151,10 @@ test "turning wrestling off mid-session lands on Movies with focus intact" {
     app.onDpad(.left);
     i = 0;
     while (i < 10) : (i += 1) app.onDpad(.down);
-    try t.expectEqual(@as(usize, 5), app.drawer_idx);
+    try t.expectEqual(@as(usize, 6), app.drawer_idx);
     try app.setSettingsJson("{\"wrestling_enabled\":false}");
     try t.expect(app.drawerOpen());
-    try t.expectEqual(@as(usize, 4), app.drawer_idx);
+    try t.expectEqual(@as(usize, 5), app.drawer_idx);
     app.onDpad(.select);
     try t.expectEqual(types.Section.settings, app.section);
     // A sync never echoes a command back to the shell.
@@ -219,23 +217,24 @@ test "toggling wrestling with the drawer open keeps the highlight on the same se
     try app.setSettingsJson("{\"wrestling_enabled\":true}");
     app.onDpad(.left);
     try t.expect(app.drawerOpen());
-    // On: Movies, TV, Anime, Wrestling, Search, Settings. Highlight Search (row 4).
+    // On: Movies, TV, Anime, Wrestling, Saved, Search, Settings. Highlight Search (row 5).
     var i: usize = 0;
-    while (i < 4) : (i += 1) app.onDpad(.down);
+    while (i < 5) : (i += 1) app.onDpad(.down);
     try t.expectEqual(types.Section.search, app.drawerSections()[app.drawer_idx]);
 
-    // Disabled from another screen: Search is row 3 now and stays highlighted (never Settings).
+    // Disabled from another screen: Search is row 4 now and stays highlighted (never Settings).
     try app.setSettingsJson("{\"wrestling_enabled\":false}");
     try t.expect(app.drawerOpen());
-    try t.expectEqual(@as(usize, 3), app.drawer_idx);
-    try t.expectEqual(types.Section.search, app.drawerSections()[app.drawer_idx]);
-
-    // Re-enabled: Search moves back to row 4, still highlighted (never Wrestling).
-    try app.setSettingsJson("{\"wrestling_enabled\":true}");
     try t.expectEqual(@as(usize, 4), app.drawer_idx);
     try t.expectEqual(types.Section.search, app.drawerSections()[app.drawer_idx]);
 
+    // Re-enabled: Search moves back to row 5, still highlighted (never Wrestling).
+    try app.setSettingsJson("{\"wrestling_enabled\":true}");
+    try t.expectEqual(@as(usize, 5), app.drawer_idx);
+    try t.expectEqual(types.Section.search, app.drawerSections()[app.drawer_idx]);
+
     // A row before Wrestling never moves.
+    app.onDpad(.up);
     app.onDpad(.up);
     app.onDpad(.up);
     try t.expectEqual(types.Section.anime, app.drawerSections()[app.drawer_idx]);

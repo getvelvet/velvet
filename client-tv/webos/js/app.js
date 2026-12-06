@@ -401,6 +401,33 @@
         }
         break;
 
+      case "set_saved":
+        if (cmd.media_id && typeof cmd.saved === "boolean" && state.brain && state.brain.setSaved) {
+          (function (c) {
+            state.brain.setSaved(c.media_id, c.kind, c.title, c.saved, c.work_id)
+              .then(function (res) {
+                var ok = !!(res && res.ok !== false);
+                state.core.feed(ABI.FeedKind.history_action, JSON.stringify({
+                  action: "set_saved",
+                  ok: ok,
+                  media_id: c.media_id,
+                  saved: c.saved
+                }), 0);
+                requestFrame();
+              })
+              .catch(function () {
+                state.core.feed(ABI.FeedKind.history_action, JSON.stringify({
+                  action: "set_saved",
+                  ok: false,
+                  media_id: c.media_id,
+                  saved: c.saved
+                }), 0);
+                requestFrame();
+              });
+          })(cmd);
+        }
+        break;
+
       case "reconnect_brain":
         connectBrain(brain.baseUrl);
         break;
@@ -2030,18 +2057,27 @@
     state.captions = captions;
 
     brain.onEvent = function (ev) {
-      if (!ev || !ev.event) return;
-      if (ev.event === "dpad" && typeof ev.action === "string") {
+      var kind = ev && (ev.type || ev.event);
+      if (!kind) return;
+      if (kind === "dpad" && typeof ev.action === "string") {
         var code = ABI.DpadAction[ev.action];
         if (code !== undefined) { state.core.dpad(code, false); requestFrame(); }
-      } else if (ev.event === "play_pause") {
+      } else if (kind === "play_pause") {
         state.player.togglePause();
         requestFrame();
-      } else if (ev.event === "stop") {
+      } else if (kind === "stop") {
         state.player.stop(false);
         requestFrame();
-      } else if (ev.event === "wrestling_prefs" || ev.event === "household_prefs") {
+      } else if (kind === "wrestling_prefs" || kind === "household_prefs") {
         state.core.feed(ABI.FeedKind.settings, JSON.stringify(ev), 0);
+        requestFrame();
+      } else if (kind === "saved_changed" && typeof ev.media_id === "string" && typeof ev.saved === "boolean") {
+        state.core.feed(ABI.FeedKind.history_action, JSON.stringify({
+          action: "external_saved",
+          ok: true,
+          media_id: ev.media_id,
+          saved: ev.saved
+        }), 0);
         requestFrame();
       }
     };

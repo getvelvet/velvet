@@ -141,6 +141,7 @@
     search: 3,
     settings: 4,
     wrestling: 5,
+    saved: 6,
   }),
   FilterTab: Object.freeze({
     continue_watching: 0,

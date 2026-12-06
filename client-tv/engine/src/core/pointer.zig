@@ -109,13 +109,12 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             return true;
         },
         .top_tabs => {
-            if (index >= types.FilterTab.count) return false;
-            const target_tab: types.FilterTab = @enumFromInt(index);
+            if (index >= s.topTabCount()) return false;
             s.focus_zone = .top_tabs;
-            if (s.tab != target_tab) {
+            const cur = s.activeTopTabIndex();
+            if (cur != index) {
                 // Moving focus onto another tab switches to it cleanly on click;
                 // on hover, move tab selection identically to D-pad left/right.
-                const cur = @intFromEnum(s.tab);
                 if (index > cur) {
                     var step = cur;
                     while (step < index) : (step += 1) s.dispatchDpad(.right, false);
@@ -193,7 +192,7 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             return true;
         },
         .detail_actions => {
-            var buf: [6]types.DetailAction = undefined;
+            var buf: [7]types.DetailAction = undefined;
             const actions = s.detailActions(&buf);
             if (index >= actions.len) return false;
             s.focus_zone = .detail_actions;

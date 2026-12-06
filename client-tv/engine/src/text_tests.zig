@@ -357,10 +357,12 @@ test "settings screen and pairing modal emit balanced layout and QR element" {
     var app = core.AppState.init(alloc);
     defer app.deinit();
 
-    // Open Settings via Drawer row 4 and open Phone Pairing modal.
+    // Open Settings via the dynamic Drawer section lookup and open Phone Pairing modal.
     app.onDpad(.left);
-    while (app.drawer_idx < 4) app.onDpad(.down);
+    const settings_idx = std.mem.indexOfScalar(core.types.Section, app.drawerSections(), .settings) orelse return error.TestUnexpectedResult;
+    while (app.drawer_idx < settings_idx) app.onDpad(.down);
     app.onDpad(.select);
+    try std.testing.expectEqual(core.types.Section.settings, app.section);
     app.openPairingModal();
     for (0..20) |_| app.update(0.05);
 
@@ -671,7 +673,8 @@ test "Settings › About shows a quiet Brain update plate only when a newer rele
     defer app.deinit();
 
     app.onDpad(.left);
-    while (app.drawer_idx < 4) app.onDpad(.down);
+    const settings_idx = std.mem.indexOfScalar(core.types.Section, app.drawerSections(), .settings) orelse return error.TestUnexpectedResult;
+    while (app.drawer_idx < settings_idx) app.onDpad(.down);
     app.onDpad(.select);
     try std.testing.expectEqual(core.types.Section.settings, app.section);
     app.onDpad(.left); // rows -> category rail

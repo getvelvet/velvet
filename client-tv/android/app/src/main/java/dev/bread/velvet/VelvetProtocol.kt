@@ -305,6 +305,26 @@ sealed interface EngineCommand {
                 effectiveWorkId?.takeIf { it > 0 }?.let { put("work_id", it) }
             }
     }
+    /** Detail or Series header Save / Saved toggle (`POST /api/v1/saved`). */
+    data class SetSaved(
+        val mediaId: String,
+        val kind: String,
+        val title: String,
+        val saved: Boolean,
+        val workId: Long? = null,
+    ) : EngineCommand {
+        val notice: String
+            get() = if (saved) "Saved for later" else "Removed from Saved"
+
+        fun requestBody(): JSONObject = JSONObject()
+            .put("media_id", mediaId)
+            .put("kind", kind)
+            .put("title", title)
+            .put("saved", saved)
+            .apply {
+                workId?.takeIf { it > 0 }?.let { put("work_id", it) }
+            }
+    }
     /** Detail opened: fetch its Connection Strip. */
     data class LoadConnections(val mediaId: String) : EngineCommand
     /** A strip slot, wall sibling or Entity Hop was chosen: fetch that Connection Wall. */
@@ -346,6 +366,20 @@ sealed interface EngineCommand {
                 watched = watched,
                 season = if (scope == "title") null else season,
                 episode = if (scope == "episode") episode else null,
+                workId = o.longOrNull("work_id")?.takeIf { it > 0 },
+            )
+        }
+
+        /** `set_saved`: a media id and explicit desired `saved` boolean. */
+        fun parseSetSaved(o: JSONObject): SetSaved? {
+            val mediaId = o.str("media_id") ?: return null
+            val saved = o.opt("saved") as? Boolean ?: return null
+            val kind = o.str("kind")?.takeIf { it in MARK_KINDS } ?: MediaRef.parse(mediaId).kind
+            return SetSaved(
+                mediaId = mediaId,
+                kind = kind,
+                title = o.str("title").orEmpty(),
+                saved = saved,
                 workId = o.longOrNull("work_id")?.takeIf { it > 0 },
             )
         }
@@ -558,6 +592,7 @@ sealed interface EngineCommand {
                 )
                 "remove_history" -> o.str("media_id")?.let { RemoveHistory(it) }
                 "mark_watched" -> parseMarkWatched(o)
+                "set_saved" -> parseSetSaved(o)
                 "load_connections" -> o.str("media_id")?.takeIf { it.isNotEmpty() }?.let { LoadConnections(it) }
                 "open_connection" -> {
                     val kind = o.str("kind")?.takeIf { it in CONNECTION_KINDS }
@@ -654,6 +689,9 @@ sealed interface RemoteCommand {
     data class SearchText(val query: String) : RemoteCommand
     data class HistoryRemoved(val mediaId: String) : RemoteCommand
 
+    /** `saved_changed` (broadcast): another screen saved or unsaved a title. */
+    data class SavedChanged(val mediaId: String, val canonicalKey: String, val saved: Boolean) : RemoteCommand
+
     /** `velvet_proto::RemoteEvent::SkipSegment`: accept the TV's current [SkipOffer]. */
     data class SkipSegment(val playbackId: String, val offerId: String) : RemoteCommand
 
@@ -674,6 +712,12 @@ sealed interface RemoteCommand {
             // Broadcast event from the brain: applies to every connected TV, no target_device_id.
             if (type == "history_removed") {
                 return o.str("media_id")?.let { HistoryRemoved(it) }
+            }
+            if (type == "saved_changed") {
+                val mediaId = o.str("media_id") ?: return null
+                val saved = o.opt("saved") as? Boolean ?: return null
+                val key = o.str("canonical_key") ?: mediaId
+                return SavedChanged(mediaId = mediaId, canonicalKey = key, saved = saved)
             }
             if (type == "playhead_moved") {
                 val mediaId = o.str("media_id") ?: return null
@@ -1187,6 +1231,37 @@ object EnginePayloads {
             command.episode?.let { put("episode", it) }
         }
         .toString()
+
+    /** The Brain's verdict on a `set_saved`; `ok: false` rolls the engine's optimistic toggle back. */
+    fun setSavedResult(command: EngineCommand.SetSaved, ok: Boolean): String = JSONObject()
+        .put("action", "set_saved")
+        .put("ok", ok)
+        .put("media_id", command.mediaId)
+        .put("saved", command.saved)
+        .toString()
+
+    /** Cross-screen `saved_changed` WebSocket broadcast forwarded into the engine. */
+    fun externalSavedChanged(mediaId: String, saved: Boolean): String = JSONObject()
+        .put("action", "external_saved")
+        .put("ok", true)
+        .put("media_id", mediaId)
+        .put("saved", saved)
+        .toString()
+}
+
+/** `POST /api/v1/saved` answer. */
+data class SetSavedReply(val ok: Boolean, val mediaId: String, val canonicalKey: String, val saved: Boolean) {
+    companion object {
+        fun parse(body: String): SetSavedReply {
+            val o = JSONObject(body)
+            return SetSavedReply(
+                ok = o.optBoolean("ok", false),
+                mediaId = o.str("media_id").orEmpty(),
+                canonicalKey = o.str("canonical_key").orEmpty(),
+                saved = o.optBoolean("saved", false),
+            )
+        }
+    }
 }
 
 /** `POST /api/v1/watched` answer: `{ "ok": true, "watched": true, "updated": 3 }`. */

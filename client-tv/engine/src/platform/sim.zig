@@ -1261,7 +1261,8 @@ pub fn main() !void {
     // 9. On-screen Search (drawer -> Search, type "SA", results arrive)
     sim.dpad(.left);
     while (eng.state.focus_zone != .drawer) sim.dpad(.left);
-    while (eng.state.drawer_idx < 3) sim.dpad(.down);
+    const search_idx = std.mem.indexOfScalar(core.types.Section, eng.state.drawerSections(), .search) orelse return error.InvalidSection;
+    while (eng.state.drawer_idx < search_idx) sim.dpad(.down);
     sim.dpad(.select);
     for (0..3) |_| sim.dpad(.down); // S (row 3, col 0)
     sim.dpad(.select);
@@ -1274,7 +1275,8 @@ pub fn main() !void {
 
     // 10. Settings screens (Audio, Options ladder, Playback, Subtitles live preview, Remote & Brain, System) + Phone Pairing modal
     while (eng.state.focus_zone != .drawer) sim.dpad(.left);
-    while (eng.state.drawer_idx < 4) sim.dpad(.down);
+    const settings_idx = std.mem.indexOfScalar(core.types.Section, eng.state.drawerSections(), .settings) orelse return error.InvalidSection;
+    while (eng.state.drawer_idx < settings_idx) sim.dpad(.down);
     sim.dpad(.select); // Settings -> Audio category, Row 0 (Audio output)
     const SIM_PAIRING_JSON =
         \\{"brain_name":"Velvet Home Theater","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://velvet-brain.tailnet-9c2a.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}

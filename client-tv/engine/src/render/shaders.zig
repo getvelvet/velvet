@@ -879,6 +879,19 @@ pub const ICON_FRAG_SRC =
     \\        float t2 = sdSeg(p, vec2(-0.02, 0.30), vec2(-0.02, -0.26)) - 0.075;
     \\        float t3 = sdSeg(p, vec2(0.46, 0.30), vec2(0.46, -0.50)) - 0.075;
     \\        d = min(rail, min(t1, min(t2, t3)));
+    \\    } else if (uIcon == 25) {
+    \\        // Bookmark outline: ribbon with bottom V-notch (echoes the Notched Swatch)
+    \\        float top = sdSeg(p, vec2(-0.46, -0.68), vec2(0.46, -0.68));
+    \\        float left = sdSeg(p, vec2(-0.46, -0.68), vec2(-0.46, 0.68));
+    \\        float right = sdSeg(p, vec2(0.46, -0.68), vec2(0.46, 0.68));
+    \\        float nl = sdSeg(p, vec2(-0.46, 0.68), vec2(0.0, 0.24));
+    \\        float nr = sdSeg(p, vec2(0.0, 0.24), vec2(0.46, 0.68));
+    \\        d = min(top, min(min(left, right), min(nl, nr))) - 0.08;
+    \\    } else if (uIcon == 26) {
+    \\        // Bookmark filled: solid ribbon with crisp bottom V-notch cutout
+    \\        float box = sdBox(p, vec2(0.48, 0.70), 0.10);
+    \\        float notch = dot(vec2(abs(p.x), p.y - 0.26), normalize(vec2(-0.92, 1.0)));
+    \\        d = max(box, notch);
     \\    } else {
     \\        // Sources: 3 stacked horizontal layers
     \\        float l1 = sdBox(p - vec2(0.0, -0.46), vec2(0.68, 0.12), 0.06);

@@ -485,7 +485,7 @@ fn openDuneDetail(app: *state.AppState) !void {
 }
 
 fn focusDetail(app: *state.AppState, act: types.DetailAction) !void {
-    var abuf: [6]types.DetailAction = undefined;
+    var abuf: [7]types.DetailAction = undefined;
     const acts = app.detailActions(&abuf);
     for (acts, 0..) |a, i| {
         if (a == act) {
@@ -501,10 +501,11 @@ test "Mark watched: Movie Detail emits the title mark, flips progress at once an
     defer app.deinit();
     try openDuneDetail(&app);
 
-    var abuf: [6]types.DetailAction = undefined;
+    var abuf: [7]types.DetailAction = undefined;
     const acts = app.detailActions(&abuf);
-    // Play · Choose Source · From Beginning · Mark Watched · Remove (no trailer key, but a TMDb id → Trailer).
-    try t.expectEqual(types.DetailAction.mark_watched, acts[acts.len - 2]);
+    // Play · Choose Source · From Beginning · Trailer Audio · Mark Watched · Save · Remove
+    try t.expectEqual(types.DetailAction.mark_watched, acts[acts.len - 3]);
+    try t.expectEqual(types.DetailAction.toggle_saved, acts[acts.len - 2]);
     try t.expectEqual(types.DetailAction.remove_history, acts[acts.len - 1]);
 
     try focusDetail(&app, .mark_watched);
@@ -560,7 +561,7 @@ test "Mark watched: a failed title mark rolls Detail and the cached cards back t
     try t.expect(d.hasResume());
     try approx(30.0, d.progress.?.percent);
     try t.expect(app.home.?.rails[0].items[0].hasResume());
-    var abuf: [6]types.DetailAction = undefined;
+    var abuf: [7]types.DetailAction = undefined;
     const acts = app.detailActions(&abuf);
     try t.expectEqual(types.DetailAction.mark_watched, acts[app.detail_action_idx]);
 }
@@ -710,11 +711,13 @@ test "Mark watched: Up from the first episode reaches Mark season watched; it co
     for (app.series.episodes) |*e| try t.expect(!e.isWatched());
     try t.expectEqual(@as(u16, 0), app.series.seasons[0].watched_count);
 
-    // Down returns to the first row; Left from the chip goes to the season stack.
+    // Down returns to the first row; Left from Mark season watched steps to Save, then to the season stack.
     app.onDpad(.down);
     try t.expectEqual(types.SeriesEpisodeFocus.row, app.series_ep_focus);
     try t.expectEqual(@as(usize, 0), app.episode_idx);
     app.onDpad(.up);
+    app.onDpad(.left);
+    try t.expectEqual(types.SeriesEpisodeFocus.save_title, app.series_ep_focus);
     app.onDpad(.left);
     try t.expectEqual(types.FocusZone.series_seasons, app.focus_zone);
     try t.expectEqual(types.SeriesEpisodeFocus.row, app.series_ep_focus);
@@ -906,4 +909,68 @@ test "Brain address: brain_source runtime display state parses explicit, intent,
     try t.expect(app.runtime.brain_source.isManual());
     try app.setSettingsJson("{\"brain_url\":\"http://192.168.1.60:7420\",\"brain_source\":\"discovered\"}");
     try t.expectEqual(types.BrainSourceKind.discovered, app.runtime.brain_source);
+}
+
+test "Saved: left drawer section switches All / Movies / TV Shows / Anime feeds, optimistic Save rolls back on failure, and external_saved splices cleanly" {
+    var app = state.AppState.init(t.allocator);
+    defer app.deinit();
+    try app.setHomeJson(MARK_HOME_JSON);
+    drain(&app);
+
+    // Drawer row 3 is Saved (Movies=0, TV Shows=1, Anime=2, Saved=3, Search=4, Settings=5).
+    app.onDpad(.left);
+    for (0..3) |_| app.onDpad(.down);
+    app.onDpad(.select);
+    try t.expectEqual(types.Section.saved, app.section);
+    try t.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+    try t.expectEqual(@as(usize, 4), app.topTabCount());
+    try t.expectEqualStrings("All", app.topTabLabelAt(0));
+    try t.expectEqualStrings("Movies", app.topTabLabelAt(1));
+    try t.expectEqualStrings("TV Shows", app.topTabLabelAt(2));
+    try t.expectEqualStrings("Anime", app.topTabLabelAt(3));
+    try expectCmd(&app, "\"feed\":\"saved_all\"");
+
+    // Load saved_all feed and step right to Movies -> saved_movies.
+    try app.setFeedJson(
+        \\{"feed":"saved_all","title":"Saved","section":"saved","page":1,"has_more":false,"items":[
+        \\ {"id":"movie:693134","kind":"movie","title":"Dune: Part Two","year":2024,"overview":"","saved":true},
+        \\ {"id":"series:777","kind":"series","title":"Severance","year":2022,"overview":"","saved":true}
+        \\]}
+    , false);
+    try t.expectEqual(@as(usize, 2), app.gridCount());
+    try t.expect(app.gridItem(0).?.saved);
+
+    app.onDpad(.right);
+    try t.expectEqual(@as(usize, 1), app.activeTopTabIndex());
+    try expectCmd(&app, "\"feed\":\"saved_movies\"");
+    app.onDpad(.left);
+    try expectCmd(&app, "\"feed\":\"saved_all\"");
+    try app.setFeedJson(
+        \\{"feed":"saved_all","title":"Saved","section":"saved","page":1,"has_more":false,"items":[
+        \\ {"id":"movie:693134","kind":"movie","title":"Dune: Part Two","year":2024,"overview":"","saved":true},
+        \\ {"id":"series:777","kind":"series","title":"Severance","year":2022,"overview":"","saved":true}
+        \\]}
+    , false);
+
+    // Open Detail on Dune: Part Two and toggle Save off (optimistic + splice from saved_all).
+    app.onDpad(.down);
+    app.onDpad(.long_select);
+    drain(&app);
+    try t.expect(app.detail_item.?.saved);
+    try focusDetail(&app, .toggle_saved);
+    app.onDpad(.select);
+    try expectCmd(&app, "{\"cmd\":\"set_saved\",\"media_id\":\"movie:693134\",\"kind\":\"movie\",\"title\":\"Dune: Part Two\",\"saved\":false}");
+    try t.expect(!app.detail_item.?.saved);
+    try t.expectEqual(@as(usize, 1), app.feed.?.items.len);
+    try t.expectEqualStrings("series:777", app.feed.?.items[0].id);
+
+    // Shell failure rolls saved state back and schedules refresh on Detail close.
+    try app.setHistoryActionJson("{\"action\":\"set_saved\",\"ok\":false,\"media_id\":\"movie:693134\",\"saved\":false}");
+    try t.expect(app.detail_item.?.saved);
+    app.closeDetail();
+    try expectCmd(&app, "\"feed\":\"saved_all\"");
+
+    // Cross-screen external_saved unsaving splices series:777 out live.
+    try app.setHistoryActionJson("{\"action\":\"external_saved\",\"ok\":true,\"media_id\":\"series:777\",\"saved\":false}");
+    try t.expectEqual(@as(usize, 0), app.feed.?.items.len);
 }

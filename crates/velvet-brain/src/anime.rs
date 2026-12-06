@@ -998,6 +998,7 @@ pub(crate) async fn work_to_media_item(state: &BrainState, work: &WorkRecord, me
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        saved: false,
     }
 }
 
@@ -1106,6 +1107,7 @@ async fn lens_item_to_media_item(state: &BrainState, item: &LensItem) -> (MediaI
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        saved: false,
     };
     let mut warm = LensWarm::default();
     match ext.tmdb_link {
@@ -2147,16 +2149,18 @@ async fn fetch_work_detail_inner(
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        saved: false,
     };
     if let Some(art) = art {
         crate::anime_enrich::apply_tmdb_art(&mut raw_item, &art);
     }
-    let item = state
+    let mut item = state
         .materialize_catalog_items(vec![raw_item])
         .await
         .into_iter()
         .next()
         .ok_or_else(|| anyhow!("failed to materialize work item"))?;
+    state.db.stamp_saved_item(&mut item);
 
     Ok(WorkDetailResponse {
         work_id,

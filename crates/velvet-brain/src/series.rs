@@ -302,6 +302,10 @@ pub fn feed_meta(feed: &str) -> (String, String) {
         "history_movies" => return ("History".into(), "movies".into()),
         "history_tv" => return ("History".into(), "tv".into()),
         "history_anime" => return ("History".into(), "anime".into()),
+        "saved_all" => return ("Saved".into(), "all".into()),
+        "saved_movies" => return ("Saved Movies".into(), "movies".into()),
+        "saved_tv" => return ("Saved TV Shows".into(), "tv".into()),
+        "saved_anime" => return ("Saved Anime".into(), "anime".into()),
         _ => {}
     }
     if let Some(c) = discovery_catalog().categories.iter().find(|c| c.id == feed) {
@@ -335,6 +339,9 @@ pub async fn fetch_feed_page(
     let (title, section) = feed_meta(feed);
     if matches!(feed, "history_movies" | "history_tv" | "history_anime") {
         return fetch_history_feed_page(state, feed, &section, page).await;
+    }
+    if matches!(feed, "saved_all" | "saved_movies" | "saved_tv" | "saved_anime") {
+        return crate::saved::fetch_saved_feed_page(state, feed, &section, page).await;
     }
     let is_boxoffice = feed.eq_ignore_ascii_case("boxoffice_movies");
     // Box office is a single top-10 list: later pages would repeat page 1.
@@ -810,6 +817,7 @@ pub async fn fetch_series_detail(
     if wrestling_show.is_some() {
         crate::wrestling::tag_genre(&mut item);
     }
+    state.db.stamp_saved_item(&mut item);
     Ok(SeriesDetailResponse {
         item,
         seasons,
@@ -2429,6 +2437,7 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            saved: false,
         };
         let page = CachedFeedPage {
             has_more: true,
@@ -2525,6 +2534,7 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            saved: false,
         };
         let out = dedupe_by_id(vec![make("movie:1"), make("movie:2"), make("movie:1")]);
         let ids: Vec<&str> = out.iter().map(|i| i.id.as_str()).collect();
@@ -2576,6 +2586,7 @@ mod tests {
                 connections: Vec::new(),
                 run: None,
                 print_ready: None,
+                saved: false,
             }],
         };
         state

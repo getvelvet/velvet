@@ -93,9 +93,9 @@ test("Wasm32 core mirrors GET /api/v1/system/update into Settings › About, qui
   assert.equal(host.feed(ABI.FeedKind.home, homeJson, 0), 0);
   assert.equal(ABI.FeedKind.brain_update, 20);
 
-  // Drawer -> Settings (drawer row 4).
+  // Drawer -> Settings (drawer row 5).
   host.dpad(ABI.DpadAction.left, false);
-  for (let i = 0; i < 4; i++) host.dpad(ABI.DpadAction.down, false);
+  for (let i = 0; i < 5; i++) host.dpad(ABI.DpadAction.down, false);
   host.dpad(ABI.DpadAction.select, false);
   host.tick(0.016);
   assert.equal(host.u32("section"), ABI.Section.settings);
@@ -349,7 +349,7 @@ for (const wasmName of ["velvet_core.wasm", "velvet_core_simd.wasm"]) {
 
   test(`Wasm32 core (${wasmName}) reports a null grid and hero in Search and Settings`, async () => {
     const host = await wallHost(wasmName, 12, false);
-    for (const [row, section] of [[3, ABI.Section.search], [4, ABI.Section.settings]]) {
+    for (const [row, section] of [[4, ABI.Section.search], [5, ABI.Section.settings]]) {
       host.dpad(ABI.DpadAction.left, false);
       if (host.u32("focus_zone") !== ABI.FocusZone.drawer) host.dpad(ABI.DpadAction.left, false);
       for (let guard = 0; guard < 8 && host.u32("drawer_idx") > 0; guard++) host.dpad(ABI.DpadAction.up, false);

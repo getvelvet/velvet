@@ -251,6 +251,7 @@ fn mediaItem(r: *Cursor, out: *types.MediaItem) Error!void {
         backdrop_is_composed,
         run,
         print_ready,
+        saved,
         airing,
         ids,
         premiered,
@@ -281,6 +282,7 @@ fn mediaItem(r: *Cursor, out: *types.MediaItem) Error!void {
             var buf: [8]u8 = undefined;
             out.print_ready = s.len == buf.len and std.mem.eql(u8, s.view(&buf), "4K ready");
         },
+        .saved => out.saved = (try r.boolean()) orelse false,
         .airing => out.airing = try airing(r),
         .ids => try externalIds(r, &out.ids),
         .genres => try genres.read(r),

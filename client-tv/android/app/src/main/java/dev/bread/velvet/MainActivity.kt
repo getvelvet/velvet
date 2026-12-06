@@ -2186,6 +2186,7 @@ class MainActivity :
             is EngineCommand.RemoveHistory -> removeHistory(command)
             is EngineCommand.RestoreHistory -> restoreHistory(command)
             is EngineCommand.MarkWatched -> markWatched(command)
+            is EngineCommand.SetSaved -> setSaved(command)
             is EngineCommand.LoadConnections -> loadConnections(command.mediaId)
             is EngineCommand.OpenConnection -> openConnection(command)
             is EngineCommand.SetLightsOut -> setLightsOutFromTv(command.mins)
@@ -2642,6 +2643,7 @@ class MainActivity :
             is RemoteCommand.SearchText -> search(command.query)
             is RemoteCommand.SkipSegment -> remoteSkipSegment(command)
             is RemoteCommand.HistoryRemoved -> handleExternalHistoryRemoved(command.mediaId)
+            is RemoteCommand.SavedChanged -> handleExternalSavedChanged(command)
             is RemoteCommand.PlayheadMoved -> onPlayheadMoved(command)
             is RemoteCommand.ProgressUpdated -> onProgressBroadcast(command.progress)
             is RemoteCommand.WatchedChanged -> onWatchedChanged(command)
@@ -3522,6 +3524,25 @@ class MainActivity :
                 }
             }
         }
+    }
+
+    private fun setSaved(command: EngineCommand.SetSaved) {
+        showNotice(command.notice)
+        val generation = historyGeneration
+        brain.postSetSaved(command) { result ->
+            if (generation != historyGeneration) return@postSetSaved
+            result.onSuccess {
+                engine?.setHistoryActionJson(EnginePayloads.setSavedResult(command, ok = true))
+            }.onFailure { err ->
+                Log.w(TAG, "Set saved (${command.saved}) failed for ${command.mediaId}: ${err.message}")
+                engine?.setHistoryActionJson(EnginePayloads.setSavedResult(command, ok = false))
+                showNotice("Couldn’t reach your Velvet Brain — nothing changed")
+            }
+        }
+    }
+
+    private fun handleExternalSavedChanged(command: RemoteCommand.SavedChanged) {
+        engine?.setHistoryActionJson(EnginePayloads.externalSavedChanged(command.mediaId, command.saved))
     }
 
     /** Local indexes follow a confirmed mark so a later Play / Resume never sees stale progress. */

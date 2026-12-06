@@ -3806,6 +3806,10 @@ html.watch-rotated, body.watch-rotated { overflow: hidden; }
 .title-watched .icon { width: 18px; height: 18px; color: var(--muted); }
 .title-watched[data-watched="true"] { color: var(--accent-text); border-color: color-mix(in srgb, var(--dye-line) 48%, transparent); }
 .title-watched[data-watched="true"] .icon { color: var(--accent); }
+.title-saved { flex: 1 1 0; min-width: 0; min-height: 48px; border-radius: 14px; }
+.title-saved .icon { width: 18px; height: 18px; color: var(--muted); }
+.title-saved[data-saved="true"] { color: var(--accent-text); border-color: color-mix(in srgb, var(--dye-line) 48%, transparent); }
+.title-saved[data-saved="true"] .icon { color: var(--lamp, var(--accent)); fill: currentColor; }
 .title-poster { position: relative; }
 .episodes-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .episodes .episodes-head .rail-heading { margin: 4px 0 0; }

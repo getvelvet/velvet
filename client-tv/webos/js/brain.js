@@ -405,6 +405,17 @@
     return this.requestRaw("/api/v1/pairing");
   };
 
+  BrainClient.prototype.setSaved = function (mediaId, kind, title, saved, workId) {
+    var body = {
+      media_id: mediaId,
+      kind: kind || "movie",
+      title: title || "",
+      saved: !!saved
+    };
+    if (workId && workId > 0) body.work_id = workId;
+    return this.requestJson("/api/v1/saved", { method: "POST", body: body });
+  };
+
   // Lazy Brain release status (`GET /api/v1/system/update`, a cache-only read on the Brain).
   // Strict timeout, and deliberately NOT routed through requestRaw: a 401/404/offline answer
   // must never flip requireAuth or emit status, so failures stay invisible.

@@ -21,6 +21,7 @@ mod releases;
 mod works;
 pub mod pins;
 pub mod plans;
+pub mod saved;
 
 pub use releases::{
     CacheState, CacheStateRow, OutcomeReport, PlaybackOutcomeKind, ReleaseFactsRow,
@@ -109,7 +110,7 @@ const DEVICE_MEMO_CAPACITY: usize = 1024;
 /// changing DDL or any migration fixup, including migrations in submodules.
 /// The low half stores the engine's schema cookie, so even out-of-band DDL
 /// with our stamp intact forces the compatibility pass.
-const SCHEMA_EPOCH: i64 = 0x5603;
+const SCHEMA_EPOCH: i64 = 0x5604;
 
 /// Connection tuning: a bounded 8 MiB page cache and in-memory temp B-trees.
 const PRAGMAS: &[&str] = &[
@@ -169,6 +170,8 @@ struct DbCache {
     /// Per-title history removal tombstones (`canonical_history_key -> cleared_through`).
     /// Loaded once at open; maintained on remove, restore, and newer-play upserts.
     tombstones: RwLock<HashMap<String, DateTime<Utc>>>,
+    /// Household Saved ("save for later") titles, loaded once at open and maintained on write.
+    saved: RwLock<saved::SavedCache>,
     /// Legacy title key ↔ canonical work (Foundation 1), updated after COMMIT.
     works: RwLock<works::WorkIndex>,
     /// Legacy title keys (`show:<tmdb>`, `movie:<tmdb>`, `tt…`) whose new
@@ -561,10 +564,12 @@ impl VelvetDb {
                 }
             }
         }
+        let saved = saved::load_cache(conn).await?;
         *write(&self.cache.progress) = progress;
         *write(&self.cache.enrolled) = enrolled;
         *write(&self.cache.enrolled_tvs) = enrolled_tvs;
         *write(&self.cache.tombstones) = tombstones;
+        *write(&self.cache.saved) = saved;
         Ok(())
     }
 
@@ -730,6 +735,7 @@ impl VelvetDb {
         }
         works::migrate(conn).await?;
         pins::migrate(conn).await?;
+        saved::migrate(conn).await?;
         conn.execute_batch(plans::SCHEMA)
             .await
             .context("failed to migrate the plan schema")?;
@@ -1301,6 +1307,7 @@ impl VelvetDb {
 
     /// Synchronous core of [`Self::attach_latest_progress`] (memory only).
     fn attach_latest_progress_now(&self, items: &mut [MediaItem]) {
+        self.stamp_saved_items(items);
         let map = read(&self.cache.progress);
         if map.is_empty() {
             return;
@@ -1400,9 +1407,10 @@ impl VelvetDb {
             return Ok(None);
         };
         let payload: String = row.get(0)?;
-        serde_json::from_str(&payload)
-            .with_context(|| format!("catalog item {id} contains invalid JSON"))
-            .map(Some)
+        let mut item: MediaItem = serde_json::from_str(&payload)
+            .with_context(|| format!("catalog item {id} contains invalid JSON"))?;
+        self.stamp_saved_item(&mut item);
+        Ok(Some(item))
     }
 
     /// Fetch existing catalog items by id, skipping individually malformed payloads.
@@ -2226,6 +2234,9 @@ impl VelvetDb {
             }
         }
         rails.extend(sections);
+        for rail in &mut rails {
+            self.stamp_saved_items(&mut rail.items);
+        }
 
         Ok(HomeSnapshot {
             generated_at: Utc::now(),
@@ -2926,7 +2937,9 @@ impl VelvetDb {
             });
             let rel_start = offset - lo;
             let rel_end = (rel_start + page_size).min(entries.len());
-            return Ok((entries.drain(rel_start..rel_end).collect(), has_more));
+            let mut page_items: Vec<MediaItem> = entries.drain(rel_start..rel_end).collect();
+            self.stamp_saved_items(&mut page_items);
+            return Ok((page_items, has_more));
         }
 
         // TV / Anime: walk sorted show groups in bounded batches and stop once we
@@ -2972,7 +2985,8 @@ impl VelvetDb {
         }
         let end = offset.saturating_add(page_size).min(total);
         let has_more = end < total;
-        let page_items = matched.drain(offset..end).collect();
+        let mut page_items: Vec<MediaItem> = matched.drain(offset..end).collect();
+        self.stamp_saved_items(&mut page_items);
         Ok((page_items, has_more))
     }
 
@@ -3665,6 +3679,7 @@ fn fallback_item_for_progress(progress: &WatchProgress) -> MediaItem {
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        saved: false,
     }
 }
 
@@ -3710,6 +3725,7 @@ fn native_fallback_item(media_id: &str, work: &velvet_proto::works::WorkRecord) 
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        saved: false,
     }
 }
 
@@ -4250,6 +4266,7 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            saved: false,
         };
         db.upsert_catalog_item(&item).await.unwrap();
         assert_eq!(
@@ -5042,6 +5059,7 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            saved: false,
         };
         let mut items = vec![
             make("movie:693134", MediaKind::Movie),
@@ -5105,6 +5123,7 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            saved: false,
         };
         db.upsert_catalog_item(&hydrated).await.unwrap();
 
@@ -5145,6 +5164,7 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            saved: false,
         };
 
         // 1. Batch feed upsert preserves hydrated fields while applying non-empty updates.
@@ -5269,6 +5289,7 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            saved: false,
         }
     }
 

@@ -44,6 +44,8 @@ pub const IconKind = enum(u8) {
     remove = 22,
     undo = 23,
     chapters = 24,
+    bookmark = 25,
+    bookmark_filled = 26,
 };
 
 pub const CustomElement = struct {

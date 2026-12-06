@@ -278,6 +278,8 @@ pub const MediaItem = struct {
     run: ?SeriesRun = null,
     /// `print_ready == "4K ready"`: a verified cached 4K print exists for THIS TV.
     print_ready: bool = false,
+    /// Whether this title is in the household Saved ("save for later") list.
+    saved: bool = false,
     /// Wire-parsed items own their text and genre table together. `ids` keeps
     /// independent ownership; manually constructed items and clones use loose text.
     wire_text: ?[]align(@alignOf([]u8)) u8 = null,
@@ -323,6 +325,7 @@ pub const MediaItem = struct {
             .backdrop_is_composed = self.backdrop_is_composed,
             .run = self.run,
             .print_ready = self.print_ready,
+            .saved = self.saved,
             .ids = .{ .tmdb = self.ids.tmdb, .trakt = self.ids.trakt },
         };
         errdefer out.deinit(allocator);
@@ -586,11 +589,13 @@ pub const Section = enum(usize) {
     /// Opt-in (Stage 4B): appended so `search` / `settings` keep their values. Its drawer
     /// position (right after Anime) comes from `drawerSections`, never the enum value.
     wrestling = 5,
+    /// Household Saved ("save for later") wall, placed in the left drawer above Search.
+    saved = 6,
 
-    /// The drawer while wrestling is off: exactly the pre-wrestling five, in order.
-    pub const drawer_core = [_]Section{ .movies, .tv_shows, .anime, .search, .settings };
+    /// The drawer while wrestling is off.
+    pub const drawer_core = [_]Section{ .movies, .tv_shows, .anime, .saved, .search, .settings };
     /// The drawer once the household opts in: Wrestling joins the browsable group.
-    pub const drawer_with_wrestling = [_]Section{ .movies, .tv_shows, .anime, .wrestling, .search, .settings };
+    pub const drawer_with_wrestling = [_]Section{ .movies, .tv_shows, .anime, .wrestling, .saved, .search, .settings };
 
     pub fn drawerSections(wrestling_enabled: bool) []const Section {
         return if (wrestling_enabled) &drawer_with_wrestling else &drawer_core;
@@ -601,6 +606,7 @@ pub const Section = enum(usize) {
             .movies => "Movies",
             .tv_shows => "TV Shows",
             .anime => "Anime",
+            .saved => "Saved",
             .search => "Search",
             .settings => "Settings",
             .wrestling => "Wrestling",
@@ -608,7 +614,7 @@ pub const Section = enum(usize) {
     }
 
     pub fn isBrowsable(self: Section) bool {
-        return self == .movies or self == .tv_shows or self == .anime or self == .wrestling;
+        return self == .movies or self == .tv_shows or self == .anime or self == .wrestling or self == .saved;
     }
 
     pub fn railSectionKey(self: Section) []const u8 {
@@ -616,6 +622,7 @@ pub const Section = enum(usize) {
             .movies => "movies",
             .tv_shows => "tv",
             .anime => "anime",
+            .saved => "saved",
             .search => "search",
             .settings => "settings",
             .wrestling => "wrestling",
@@ -884,6 +891,8 @@ pub const DetailAction = enum {
     trailer_audio,
     /// Movies only: `Mark watched` / `Watched` (OK toggles; optimistic, Brain `POST /api/v1/watched`).
     mark_watched,
+    /// All titles: `Save` / `Saved` (OK toggles; optimistic, Brain `POST /api/v1/saved`).
+    toggle_saved,
     remove_history,
 };
 
@@ -912,6 +921,7 @@ pub const SeriesEpisodeFocus = enum {
     row,
     mark_episode,
     mark_season,
+    save_title,
 };
 
 pub const HistoryActionKind = enum {
@@ -920,12 +930,18 @@ pub const HistoryActionKind = enum {
     external_remove,
     /// Shell's verdict on a `mark_watched` command; `ok: false` rolls the optimistic mark back.
     mark_watched,
+    /// Shell's verdict on a `set_saved` command; `ok: false` rolls the optimistic save back.
+    set_saved,
+    /// Cross-screen WebSocket `saved_changed` broadcast.
+    external_saved,
 
     pub fn fromStr(s: []const u8) ?HistoryActionKind {
         if (std.mem.eql(u8, s, "remove")) return .remove;
         if (std.mem.eql(u8, s, "restore")) return .restore;
         if (std.mem.eql(u8, s, "external_remove")) return .external_remove;
         if (std.mem.eql(u8, s, "mark_watched")) return .mark_watched;
+        if (std.mem.eql(u8, s, "set_saved")) return .set_saved;
+        if (std.mem.eql(u8, s, "external_saved")) return .external_saved;
         return null;
     }
 };
@@ -940,6 +956,8 @@ pub const HistoryActionPayload = struct {
     latest_progress: ?WatchProgress = null,
     /// `mark_watched` verdicts: the value that was asked for, and what it targeted.
     watched: bool = false,
+    /// `set_saved` / `external_saved`: whether the title is saved.
+    saved: bool = false,
     scope: MarkWatchedScope = .title,
     season: ?u16 = null,
     episode: ?u16 = null,

@@ -399,6 +399,7 @@ async fn resolve_self_heals_wiped_imdb_despite_legacy_hydration_marker_and_survi
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        saved: false,
     };
     state.db.upsert_catalog_item(&bare_fool_night).await.unwrap();
     state.db.kv_set("hydrated:anime:326247", "1").await.unwrap();

@@ -702,6 +702,29 @@ pub const VelvetUi = struct {
         close();
     }
 
+    /// Quiet `Save` / `Saved` pill in the Series / Anime header beside `Mark season watched`.
+    fn saveChip(self: *VelvetUi, focused: bool, saved: bool, h: f32) void {
+        const glow: ?*anyopaque = if (focused) self.focusedButtonPill(h / 2.0, 16.0, 1.0) else null;
+        open(.{
+            .layout = .{
+                .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(h) },
+                .padding = .{ .left = 14, .right = 16 },
+                .childGap = 8,
+                .childAlignment = .{ .y = clay.CLAY_ALIGN_Y_CENTER },
+                .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
+            },
+            .backgroundColor = if (focused) theme.COLOR_TRANSPARENT else theme.rgba(242, 239, 234, 14),
+            .cornerRadius = clay_wrap.cornerRadius(h / 2.0),
+            .border = .{ .color = if (focused) theme.COLOR_TRANSPARENT else theme.withAlpha(theme.COLOR_INK, if (saved) 72 else 40), .width = clay_wrap.borderAll(1) },
+            .custom = .{ .customData = glow },
+        });
+        const fg = if (focused or saved) theme.COLOR_INK else theme.COLOR_STONE;
+        const ic: custom.IconKind = if (saved) .bookmark_filled else .bookmark;
+        self.icon(ic, 18, theme.norm(if (focused or saved) theme.COLOR_LAMP else theme.COLOR_STONE));
+        text(if (saved) "Saved" else "Save", if (focused) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_HINT, fg, @intFromFloat(h));
+        close();
+    }
+
     /// One generous metadata line: `2026 · R · 2h 53m · Ends at 11:35 PM` (or `★ 8.5` for series; History shows relative watch dates).
     fn buildMetaLine(self: *VelvetUi, app: *const core.AppState, item: *const core.MediaItem, size: u16, with_ends: bool) void {
         if (with_ends and app.screen_mode == .browse) {
@@ -980,7 +1003,9 @@ pub const VelvetUi = struct {
                 else => "Nothing watched yet",
             };
             const ends_before_empty = !waiting and !app.feed_failed and app.tonightLens() == .ends_before;
-            const msg: []const u8 = if (app.tab == .history)
+            const msg: []const u8 = if (app.section == .saved)
+                (if (waiting) "Gathering saved titles…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else app.savedEmptyHeadline())
+            else if (app.tab == .history)
                 (if (waiting) "Gathering history…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else empty_history_msg)
             else if (app.tab == .continue_watching)
                 (if (waiting) "Gathering titles…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else app.continueEmptyHeadline())
@@ -989,7 +1014,14 @@ pub const VelvetUi = struct {
             else
                 (if (waiting) "Gathering titles…" else if (app.feed_failed) "Couldn’t reach your Velvet Brain" else "Nothing here yet");
             var continue_hint_buf: [160]u8 = undefined;
-            const sub: []const u8 = if (app.tab == .history)
+            const sub: []const u8 = if (app.section == .saved)
+                (if (waiting)
+                    "Checking what you’ve saved on your Velvet Brain."
+                else if (app.feed_failed)
+                    "Press Down to try again."
+                else
+                    "Press Save on any title to keep it here for later.")
+            else if (app.tab == .history)
                 (if (waiting)
                     "Checking what you’ve watched on your Velvet Brain."
                 else if (app.feed_failed)
@@ -1040,10 +1072,10 @@ pub const VelvetUi = struct {
             .floating = rootFloat(PAD_X, TABS_Y, 10),
         });
         const tabs_focused = app.focus_zone == .top_tabs and !app.drawerOpen();
-        for (0..core.FilterTab.count) |i| {
-            const t: core.FilterTab = @enumFromInt(i);
-            const active = (app.tab == t);
-            const lbl = app.tabLabel(t);
+        const active_tab = app.activeTopTabIndex();
+        for (0..app.topTabCount()) |i| {
+            const active = (active_tab == i);
+            const lbl = app.topTabLabelAt(i);
             // Every cell is sized to its BOLD width so moving focus never reflows its neighbours.
             const cell_w = self.measure(lbl, theme.FONT_BOLD, theme.SIZE_TAB);
             open(.{ .layout = .{
@@ -3316,7 +3348,7 @@ pub const VelvetUi = struct {
         self.buildTopBar(app, "Details", .arrow_left, 10);
 
         // ---- Left column (540px, generous 122px gutter before the 16:9 stage)
-        var abuf: [6]core.types.DetailAction = undefined;
+        var abuf: [7]core.types.DetailAction = undefined;
         const actions = app.detailActions(&abuf);
         const has_remove = actions.len > 0 and actions[actions.len - 1] == .remove_history;
         const grid_count = if (has_remove) actions.len - 1 else actions.len;
@@ -3546,6 +3578,8 @@ pub const VelvetUi = struct {
             }
         else if (app.focus_zone == .detail_actions and actions.len > 0 and actions[sel] == .mark_watched)
             (if (item.isWatched()) "Mark unwatched" else "Mark watched")
+        else if (app.focus_zone == .detail_actions and actions.len > 0 and actions[sel] == .toggle_saved)
+            (if (item.saved) "Remove from Saved" else "Save for later")
         else
             "";
         if (app.trailBackLabel()) |trail| {
@@ -3823,6 +3857,7 @@ pub const VelvetUi = struct {
             .episodes => "Episodes",
             .trailer_audio => if (app.trailer_muted) "Unmute Trailer" else "Mute Trailer",
             .mark_watched => if (!item.isWatched()) "Mark Watched" else if (focused) "Mark Unwatched" else "Watched",
+            .toggle_saved => if (item.saved) "Saved" else "Save",
             .remove_history => switch (app.detail_history_state) {
                 .idle => "Remove from History",
                 .removing => "Removing…",
@@ -3837,6 +3872,7 @@ pub const VelvetUi = struct {
             .episodes => .episodes,
             .trailer_audio => if (app.trailer_muted) .speaker else .speaker_muted,
             .mark_watched => .check,
+            .toggle_saved => if (item.saved) .bookmark_filled else .bookmark,
             .remove_history => switch (app.detail_history_state) {
                 .idle, .removing => .remove,
                 .removed, .restoring => .undo,
@@ -3863,7 +3899,8 @@ pub const VelvetUi = struct {
         const icon_sz: f32 = if (ic == .restart) 24 else if (ic == .remove or ic == .undo) 22 else 20;
         const font = if (focused) theme.FONT_BOLD else theme.FONT_REGULAR;
         const fitted = self.fitText(label, font, theme.SIZE_BUTTON, 18, @max(64.0, width - 40.0 - icon_sz - 12.0));
-        self.icon(ic, icon_sz, theme.norm(fg));
+        const icon_col = if (act == .toggle_saved and item.saved) theme.COLOR_LAMP else fg;
+        self.icon(ic, icon_sz, theme.norm(icon_col));
         text(fitted.s, font, fitted.size, fg, 34);
         close();
     }
@@ -4019,20 +4056,29 @@ pub const VelvetUi = struct {
             microCaps(self.fmt("SEASON {d}  ·  {d} {s}", .{ series.active_season, n_eps, if (n_eps == 1) "EPISODE" else "EPISODES" }), theme.COLOR_PEWTER);
             close();
         }
-        // Season header `Mark season watched` (Up from the first episode), right-aligned on the caps line.
-        if (series.episodes.len > 0 and app.seasonHasAired()) {
-            const on = app.focus_zone == .series_episodes and app.series_ep_focus == .mark_season;
-            const all = app.seasonAllAiredWatched();
-            const label: []const u8 = if (!all) "Mark season watched" else if (on) "Mark season unwatched" else "Season watched";
+        // Series header chips (`Save` / `Saved` and `Mark season watched`), right-aligned on the caps line.
+        const show_mark_season = series.episodes.len > 0 and app.seasonHasAired();
+        const show_save_chip = series.item != null;
+        if (show_save_chip or show_mark_season) {
             open(.{
                 .layout = .{
-                    .sizing = fixed(420, 34),
+                    .sizing = fixed(560, 34),
+                    .childGap = 12,
                     .childAlignment = .{ .x = clay.CLAY_ALIGN_X_RIGHT, .y = clay.CLAY_ALIGN_Y_CENTER },
                     .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
                 },
-                .floating = rootFloat(EP_LIST_X + EP_LIST_W - 420, EP_LIST_TOP - 42, 10),
+                .floating = rootFloat(EP_LIST_X + EP_LIST_W - 560, EP_LIST_TOP - 42, 10),
             });
-            self.markChip(label, on, all, 34);
+            if (series.item) |it| {
+                const save_on = app.focus_zone == .series_episodes and app.series_ep_focus == .save_title;
+                self.saveChip(save_on, it.saved, 34);
+            }
+            if (show_mark_season) {
+                const on = app.focus_zone == .series_episodes and app.series_ep_focus == .mark_season;
+                const all = app.seasonAllAiredWatched();
+                const label: []const u8 = if (!all) "Mark season watched" else if (on) "Mark season unwatched" else "Season watched";
+                self.markChip(label, on, all, 34);
+            }
             close();
         }
 
@@ -4097,6 +4143,13 @@ pub const VelvetUi = struct {
                     "Back",
                     "Episodes",
                     if (app.seasonAllAiredWatched()) "Mark season unwatched" else "Mark season watched",
+                    "",
+                    10,
+                ),
+                .save_title => self.buildHintsEx(
+                    "Back",
+                    "Episodes",
+                    if (series.item != null and series.item.?.saved) "Remove from Saved" else "Save for later",
                     "",
                     10,
                 ),

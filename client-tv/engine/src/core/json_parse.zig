@@ -231,6 +231,7 @@ pub fn parseHistoryAction(allocator: std.mem.Allocator, json_bytes: []const u8) 
         .restored_rows = if (getU64(root, "restored_rows")) |n| @intCast(@min(n, std.math.maxInt(u32))) else 0,
         .latest_progress = parseProgress(root.get("latest_progress")),
         .watched = getBool(root, "watched"),
+        .saved = getBool(root, "saved"),
         .scope = if (getStr(root, "scope")) |sc| (types.MarkWatchedScope.fromStr(sc) orelse .title) else .title,
         .season = if (getU64(root, "season")) |n| std.math.cast(u16, n) else null,
         .episode = if (getU64(root, "episode")) |n| std.math.cast(u16, n) else null,
@@ -356,6 +357,7 @@ fn parseMediaItem(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.
         .poster_has_title = getBoolOpt(obj, "poster_has_title") orelse true,
         // Omitted means a real 16:9 backdrop; only explicit `true` prefers the landscape framing.
         .backdrop_is_composed = getBoolOpt(obj, "backdrop_is_composed") orelse false,
+        .saved = getBoolOpt(obj, "saved") orelse false,
         .run = parseSeriesRun(obj.get("run")),
         // Only the brain's exact per-TV label counts: a stray truthy value never claims 4K.
         .print_ready = if (getStr(obj, "print_ready")) |pr| std.mem.eql(u8, pr, "4K ready") else false,

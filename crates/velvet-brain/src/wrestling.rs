@@ -989,6 +989,9 @@ pub async fn fetch_feed(state: &Arc<BrainState>, feed: &str, page: u32) -> Resul
     if feed == "history_wrestling" {
         return history_feed(state, page).await;
     }
+    if feed == "saved_wrestling" {
+        return crate::saved::fetch_saved_wrestling_feed_page(state, page).await;
+    }
     let (title, cards) = feed_cards(feed, Utc::now().date_naive())
         .ok_or_else(|| anyhow::anyhow!("unknown wrestling feed"))?;
     let mut items = if page > 1 { Vec::new() } else { hydrate_cards(state, cards).await };
@@ -1233,6 +1236,9 @@ pub(crate) async fn serve_feed(state: &Arc<BrainState>, feed: &str, page: u32) -
         return hidden();
     }
     match fetch_feed(state, feed, page.max(1)).await {
+        Ok(page) if feed == "saved_wrestling" => {
+            ([(axum::http::header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response()
+        }
         Ok(page) => Json(page).into_response(),
         Err(err) => api_error(StatusCode::NOT_FOUND, err).into_response(),
     }

@@ -240,6 +240,10 @@ pub struct MediaItem {
     /// requesting TV. Per-device and never persisted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub print_ready: Option<String>,
+    /// Whether this title is in the household's Saved ("save for later") list.
+    /// Omitted from JSON when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,6 +336,28 @@ pub struct MarkWatchedResponse {
     pub watched: bool,
     /// Progress rows written (mark) or deleted (unmark).
     pub updated: usize,
+}
+
+/// `POST /api/v1/saved`: add or remove a title from the household's Saved ("save for later") list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetSavedRequest {
+    pub media_id: String,
+    pub kind: MediaKind,
+    #[serde(default)]
+    pub title: String,
+    pub saved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetSavedResponse {
+    pub ok: bool,
+    pub media_id: String,
+    pub canonical_key: String,
+    pub saved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -905,6 +931,12 @@ pub enum RemoteEvent {
     },
     HistoryRemoved {
         media_id: String,
+    },
+    /// A title was added to or removed from the household's Saved list.
+    SavedChanged {
+        media_id: String,
+        canonical_key: String,
+        saved: bool,
     },
     /// The playhead for one unit changed hands (fenced lease, see `docs/HANDOFF.md`).
     /// The household's goes to every screen; a named viewer's only to the TVs whose lease

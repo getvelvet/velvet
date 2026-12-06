@@ -610,13 +610,14 @@ test "detail sheet auto-trailer rect, actions, mute toggle, and Continue Watchin
     try expectCmd(&app, "{\"cmd\":\"play_trailer\",\"media_id\":\"movie:1\",\"muted\":false,\"rect\":[750,150,1080,608]}");
     try expectCmd(&app, "{\"cmd\":\"prepare_play\",\"media_id\":\"movie:1\"}");
 
-    var abuf: [6]types.DetailAction = undefined;
+    var abuf: [7]types.DetailAction = undefined;
     const acts = app.detailActions(&abuf);
-    try std.testing.expectEqual(@as(usize, 6), acts.len);
+    try std.testing.expectEqual(@as(usize, 7), acts.len);
     try std.testing.expectEqual(types.DetailAction.play_from_beginning, acts[2]);
     try std.testing.expectEqual(types.DetailAction.trailer_audio, acts[3]);
     try std.testing.expectEqual(types.DetailAction.mark_watched, acts[4]);
-    try std.testing.expectEqual(types.DetailAction.remove_history, acts[5]);
+    try std.testing.expectEqual(types.DetailAction.toggle_saved, acts[5]);
+    try std.testing.expectEqual(types.DetailAction.remove_history, acts[6]);
 
     // Shell reports the trailer surface live -> stage punches through
     app.setPlaybackState(false, false, 12.0, 138.0, "", "TRAILER");
@@ -687,7 +688,7 @@ test "on-screen search keyboard edits the query, emits search, and hands focus t
     try app.setHomeJson(MULTI_SECTION_JSON);
 
     app.onDpad(.left);
-    for (0..3) |_| app.onDpad(.down);
+    for (0..4) |_| app.onDpad(.down);
     app.onDpad(.select);
     try std.testing.expectEqual(types.Section.search, app.section);
     try std.testing.expectEqual(types.FocusZone.search_keyboard, app.focus_zone);
@@ -1313,10 +1314,10 @@ test "settings row 0 opens phone pairing modal while rows 1..3 keep toggle behav
     defer app.deinit();
     try app.setHomeJson(SAMPLE_HOME_JSON);
 
-    // Move focus to Drawer and select Settings (drawer_idx == 4).
+    // Move focus to Drawer and select Settings (drawer_idx == 5).
     app.onDpad(.left);
     try std.testing.expectEqual(types.FocusZone.drawer, app.focus_zone);
-    while (app.drawer_idx < 4) app.onDpad(.down);
+    while (app.drawer_idx < 5) app.onDpad(.down);
     app.onDpad(.select);
     try std.testing.expectEqual(types.Section.settings, app.section);
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
@@ -1658,7 +1659,7 @@ test "Settings subtitle controls cycle all options, tuck child rows dynamically,
 
     // Navigate to Settings -> Subtitles category via Left Rail
     app.onDpad(.left);
-    for (0..4) |_| app.onDpad(.down);
+    for (0..5) |_| app.onDpad(.down);
     app.onDpad(.select);
     app.onDpad(.left); // focus Category Rail (settings_tabs)
     app.onDpad(.down); // Playback
@@ -1806,7 +1807,7 @@ test "navigation sound defaults to velvet_felt, fires only on real focus moves, 
     _ = app.pollNavSound();
     app.onDpad(.left); // open drawer
     try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
-    for (0..4) |_| app.onDpad(.down);
+    for (0..5) |_| app.onDpad(.down);
     _ = app.pollNavSound();
     app.onDpad(.select); // enter Settings (select does not fire a move tick)
     try std.testing.expectEqual(types.NavSound.off, app.pollNavSound());
@@ -3492,6 +3493,13 @@ test "exiting drawer lands on top tabs across Movies, TV Shows, and Anime (categ
     try std.testing.expectEqual(types.Section.anime, app.section);
     try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
 
+    // Saved: lands on top_tabs.
+    app.onDpad(.left);
+    app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.Section.saved, app.section);
+    try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
+
     // Search -> search_keyboard; Settings -> content_grid.
     app.onDpad(.left);
     app.onDpad(.down);
@@ -4651,36 +4659,37 @@ test "6-action Detail D-pad navigation isolates full-width Remove row below 2-co
     app.openDetail(&ep_item);
     drainCmds(&app);
 
-    var abuf: [6]types.DetailAction = undefined;
+    var abuf: [7]types.DetailAction = undefined;
     const acts = app.detailActions(&abuf);
-    try std.testing.expectEqual(@as(usize, 6), acts.len);
-    try std.testing.expectEqual(types.DetailAction.remove_history, acts[5]);
+    try std.testing.expectEqual(@as(usize, 7), acts.len);
+    try std.testing.expectEqual(types.DetailAction.toggle_saved, acts[5]);
+    try std.testing.expectEqual(types.DetailAction.remove_history, acts[6]);
 
-    // Walk right column: 0 -> 1 -> 3 -> 4 (lone button in row 2) -> Right stays 4 -> Down lands on 5 (remove)
+    // Walk right column: 0 -> 1 -> 3 -> 5 (toggle_saved) -> Right stays 5 -> Down lands on 6 (remove)
     app.onDpad(.right);
     try std.testing.expectEqual(@as(usize, 1), app.detail_action_idx);
     app.onDpad(.down);
     try std.testing.expectEqual(@as(usize, 3), app.detail_action_idx);
     app.onDpad(.down);
-    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
-    app.onDpad(.right); // MUST NOT jump sideways onto bottom Remove row!
-    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
-    app.onDpad(.down);
     try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    app.onDpad(.right); // MUST NOT jump sideways onto bottom Remove row!
+    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    app.onDpad(.down);
+    try std.testing.expectEqual(@as(usize, 6), app.detail_action_idx);
     // Left/Right/Down on Remove row are no-ops
     app.onDpad(.left);
-    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    try std.testing.expectEqual(@as(usize, 6), app.detail_action_idx);
     app.onDpad(.right);
-    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    try std.testing.expectEqual(@as(usize, 6), app.detail_action_idx);
     app.onDpad(.down);
-    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    try std.testing.expectEqual(@as(usize, 6), app.detail_action_idx);
     // Up returns to last playback row (index 4)
     app.onDpad(.up);
     try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
     app.closeDetail();
 
-    // Case 2: 5 playback buttons + Remove (in-progress movie with trailer): Down from right col (3) drops onto the lone
-    // Mark Watched (4), then the Remove row (5); Up from Remove -> the last playback row (4)
+    // Case 2: 6 playback buttons (3 balanced rows) + Remove (in-progress movie with trailer):
+    // Down from right col (3) drops onto toggle_saved (5), then the Remove row (6); Up -> last playback row (4)
     var mov_item = types.MediaItem{
         .id = @constCast("movie:50"),
         .ids = .{ .tmdb = 50 },
@@ -4692,13 +4701,13 @@ test "6-action Detail D-pad navigation isolates full-width Remove row below 2-co
     };
     app.openDetail(&mov_item);
     drainCmds(&app);
-    try std.testing.expectEqual(@as(usize, 6), app.detailActions(&abuf).len);
+    try std.testing.expectEqual(@as(usize, 7), app.detailActions(&abuf).len);
     app.onDpad(.right); // 1
     app.onDpad(.down); // 3 (trailer_audio)
-    app.onDpad(.down); // 4 (mark_watched, lone on the last playback row)
-    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
-    app.onDpad(.down); // 5 (remove_history)
+    app.onDpad(.down); // 5 (toggle_saved)
     try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    app.onDpad(.down); // 6 (remove_history)
+    try std.testing.expectEqual(@as(usize, 6), app.detail_action_idx);
     app.onDpad(.up); // returns to last playback row (4)
     try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
     app.closeDetail();
@@ -4712,8 +4721,9 @@ test "6-action Detail D-pad navigation isolates full-width Remove row below 2-co
     };
     app.openDetail(&unwatched);
     const uw_acts = app.detailActions(&abuf);
-    try std.testing.expectEqual(@as(usize, 3), uw_acts.len);
+    try std.testing.expectEqual(@as(usize, 4), uw_acts.len);
     try std.testing.expectEqual(types.DetailAction.mark_watched, uw_acts[2]);
+    try std.testing.expectEqual(types.DetailAction.toggle_saved, uw_acts[3]);
     try std.testing.expect(uw_acts[uw_acts.len - 1] != .remove_history);
 }
 
@@ -4731,17 +4741,17 @@ test "Detail remove/undo re-targets action index on in-progress items, handles e
     try app.setHomeJson(MULTI_SECTION_JSON);
     drainCmds(&app);
 
-    // Open Detail on Continue Watching movie:1 (in-progress 40%, has trailer -> 6 actions)
+    // Open Detail on Continue Watching movie:1 (in-progress 40%, has trailer -> 7 actions)
     app.onDpad(.long_select);
     drainCmds(&app);
-    var abuf: [6]types.DetailAction = undefined;
-    try std.testing.expectEqual(@as(usize, 6), app.detailActions(&abuf).len);
+    var abuf: [7]types.DetailAction = undefined;
+    try std.testing.expectEqual(@as(usize, 7), app.detailActions(&abuf).len);
 
-    // Move focus to index 5 (.remove_history)
+    // Move focus to index 6 (.remove_history)
     app.onDpad(.down); // 2 (play_from_beginning)
     app.onDpad(.down); // 4 (mark_watched)
-    app.onDpad(.down); // 5 (remove_history)
-    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    app.onDpad(.down); // 6 (remove_history)
+    try std.testing.expectEqual(@as(usize, 6), app.detail_action_idx);
 
     // Select Remove -> .removing + emit remove_history; second OK is ignored while in-flight
     app.onDpad(.select);
@@ -4765,8 +4775,8 @@ test "Detail remove/undo re-targets action index on in-progress items, handles e
     try std.testing.expectEqualStrings("rm-42", app.detailHistoryRemovalId());
     try std.testing.expect(app.detail_item.?.progress == null);
     const after_rm = app.detailActions(&abuf);
-    try std.testing.expectEqual(@as(usize, 5), after_rm.len);
-    try std.testing.expectEqual(@as(usize, 4), app.detail_action_idx);
+    try std.testing.expectEqual(@as(usize, 6), after_rm.len);
+    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
     try std.testing.expectEqual(types.DetailAction.remove_history, after_rm[app.detail_action_idx]);
     // movie:1 was also spliced out of Continue Watching rail in self.home
     try std.testing.expectEqual(@as(usize, 0), app.home.?.rails[0].items.len);
@@ -4781,7 +4791,7 @@ test "Detail remove/undo re-targets action index on in-progress items, handles e
     try std.testing.expectEqual(state.DetailHistoryState.removed, app.detail_history_state);
     try std.testing.expectEqual(@as(?state.DetailHistoryError, .restore_failed), app.detail_history_error);
 
-    // Retry Undo -> succeed with latest_progress: null -> falls back to saved progress, focus re-targets back to 5!
+    // Retry Undo -> succeed with latest_progress: null -> falls back to saved progress, focus re-targets back to 6!
     app.onDpad(.select);
     drainCmds(&app);
     try app.setHistoryActionJson("{\"action\":\"restore\",\"ok\":true,\"media_id\":\"movie:1\",\"removal_id\":\"rm-42\",\"restored_rows\":1,\"latest_progress\":null}");
@@ -4789,8 +4799,8 @@ test "Detail remove/undo re-targets action index on in-progress items, handles e
     try std.testing.expectEqual(@as(?state.DetailHistoryError, null), app.detail_history_error);
     try std.testing.expect(app.detail_item.?.hasResume());
     const after_undo = app.detailActions(&abuf);
-    try std.testing.expectEqual(@as(usize, 6), after_undo.len);
-    try std.testing.expectEqual(@as(usize, 5), app.detail_action_idx);
+    try std.testing.expectEqual(@as(usize, 7), after_undo.len);
+    try std.testing.expectEqual(@as(usize, 6), app.detail_action_idx);
     try std.testing.expectEqual(types.DetailAction.remove_history, after_undo[app.detail_action_idx]);
 
     // Timeout guard for .removing -> .idle + .remove_failed
@@ -4887,7 +4897,7 @@ test "remove_history with removed_rows == 0 clears progress without offering a b
     defer app.deinit();
     try app.setHomeJson(SAMPLE_HOME_JSON);
     app.onDpad(.long_select);
-    var abuf: [6]types.DetailAction = undefined;
+    var abuf: [7]types.DetailAction = undefined;
     const before = app.detailActions(&abuf);
     try std.testing.expectEqual(types.DetailAction.remove_history, before[before.len - 1]);
     app.detail_action_idx = before.len - 1;
@@ -5285,7 +5295,7 @@ test "Continue Watching Up Next plays directly, survives detail Undo, and anchor
     app.onDpad(.back);
     drainCmds(&app);
 
-    var actions: [6]types.DetailAction = undefined;
+    var actions: [7]types.DetailAction = undefined;
     app.detail_action_idx = app.detailActions(&actions).len - 1;
     app.onDpad(.select);
     try expectCmd(&app, "\"cmd\":\"remove_history\"");

@@ -886,6 +886,10 @@
       applyWatchedChanged(event);
       return;
     }
+    if (event.type === "saved_changed") {
+      applySavedChanged(event);
+      return;
+    }
     if (event.type === "wrestling_prefs") {
       // The household turned the opt-in Wrestling section on or off (TV, another phone, or us).
       applyWrestling(wrestlingPrefsFrom(event));
@@ -2340,6 +2344,7 @@
       watched: resume.watched,
       progressSeason: progress ? positiveInt(progress.season) : null,
       progressEpisode: progress ? positiveInt(progress.episode) : null,
+      saved: item.saved === true,
     };
   }
 
@@ -3438,6 +3443,7 @@
       posterSlot.append(progressBar(title.progressPct));
     }
     renderTitleWatched();
+    renderTitleSaved();
     renderTitleExtraActions(title);
     const backdrop = $("title-backdrop");
     const url = artworkUrl(title.backdrop);
@@ -3484,6 +3490,9 @@
       ...(Object.hasOwn(item, "progress")
         ? { progressPct: fresh.progressPct, progressSecs: fresh.progressSecs, progressDurationSecs: fresh.progressDurationSecs, watched: fresh.watched }
         : {}),
+      // `MediaItem.saved` omits `false` on the wire (`skip_serializing_if = "Not::not"`),
+      // so the authoritative detail payload always carries the current saved boolean.
+      saved: fresh.saved,
     };
   }
 
@@ -4279,6 +4288,90 @@
     }
   }
 
+  /* ---------- Saved ("save for later"): add or remove any title from the phone ---------- */
+
+  function canonicalTitleKey(mediaId) {
+    if (typeof mediaId !== "string") return "";
+    const match = /^(?:series|anime|tv):(.+)$/.exec(mediaId.trim());
+    return match ? `show:${match[1]}` : mediaId.trim();
+  }
+
+  function postSaved(body) {
+    return apiJson("/api/v1/saved", { method: "POST", body, includeSetupToken: false, timeoutMs: 8000 });
+  }
+
+  function renderTitleSaved() {
+    const button = $("title-saved");
+    if (!button) return;
+    const title = detail.title;
+    const shown = Boolean(title);
+    button.hidden = !shown;
+    if (!shown) return;
+    const saved = title.saved === true;
+    button.dataset.saved = String(saved);
+    setText($("title-saved-label"), saved ? "Saved" : "Save");
+    setAttr(button, "aria-label", saved ? `Saved. Remove ${title.title} from Saved` : `Save ${title.title} for later`);
+  }
+
+  function applySavedChanged(event) {
+    const mediaId = cleanString(event?.media_id);
+    if (!mediaId || typeof event?.saved !== "boolean") return;
+    const key = cleanString(event.canonical_key) || canonicalTitleKey(mediaId);
+    const saved = event.saved;
+    if (detail.title && (detail.title.mediaId === mediaId || canonicalTitleKey(detail.title.mediaId) === key)) {
+      detail.title.saved = saved;
+      renderTitleSaved();
+    }
+    if (browse.feed?.startsWith("saved_")) {
+      if (!saved) {
+        const grid = $("browse-grid");
+        let removed = false;
+        for (const li of [...grid.children]) {
+          if (li.dataset.id === mediaId || canonicalTitleKey(li.dataset.id) === key) {
+            li.remove();
+            removed = true;
+          }
+        }
+        if (removed && !grid.children.length) {
+          setText($("browse-status"), "Nothing saved here yet. Tap Save on any title to keep it here.");
+        }
+      } else {
+        loadFeed(browse.feed);
+      }
+    }
+  }
+
+  async function toggleTitleSaved() {
+    const title = detail.title;
+    if (!title) return;
+    const prev = title.saved === true;
+    const saved = !prev;
+    haptic();
+    title.saved = saved;
+    renderTitleSaved();
+    if (!saved && browse.feed?.startsWith("saved_")) {
+      applySavedChanged({ media_id: title.mediaId, canonical_key: canonicalTitleKey(title.mediaId), saved: false });
+    }
+    try {
+      await postSaved({
+        media_id: title.mediaId,
+        kind: title.kind || "movie",
+        title: title.title || "",
+        saved,
+        ...(title.workId ? { work_id: title.workId } : {}),
+      });
+      toast(saved ? "Saved for later" : "Removed from Saved");
+      if (saved && browse.feed?.startsWith("saved_")) loadFeed(browse.feed);
+    } catch {
+      if (detail.title === title && title.saved === saved) {
+        title.saved = prev;
+        renderTitleSaved();
+      }
+      if (browse.feed?.startsWith("saved_")) loadFeed(browse.feed);
+      toast("Couldn’t update Saved");
+    }
+  }
+
   /** The season (or anime part) on screen, when it is one that has episodes to mark. */
   function markableSeason() {
     if (detail.mode === "movie") return null;
@@ -4796,6 +4889,7 @@
     resumeAsk = null;
   });
   $("title-watched").addEventListener("click", () => toggleTitleWatched());
+  $("title-saved")?.addEventListener("click", () => toggleTitleSaved());
   $("title-trailer")?.addEventListener("click", () => { haptic(); openTitleTrailer(); });
   $("title-remove-history")?.addEventListener("click", () => { haptic(); removeTitleFromHistory(); });
   $("title-pin-clear")?.addEventListener("click", () => { haptic(); clearWorkPin(); });
@@ -5074,6 +5168,7 @@
     anime: { trending: "trending_anime", trendingLabel: "Trending", history: "history_anime", groups: [["studio", "Studios"], ["genre", "Genres"], ["list", "Lists"]], season: true },
     // Opt-in: reachable only while the household has Wrestling on (see `applyWrestling`).
     wrestling: { trending: "wrestling_this_week", trendingLabel: "This Week", groups: [["promotion", "Promotions"], ["show", "Shows"], ["event", "Events"]] },
+    saved: { saved: true },
   };
 
   /**
@@ -5098,6 +5193,16 @@
     const tonightMins = lightsOut === null ? null : lightsOutMinsFrom(lightsOut) ?? DEFAULT_LIGHTS_OUT;
     const spec = BROWSE_SECTIONS[section];
     if (!spec) return [];
+    if (spec.saved) {
+      const groups = [
+        { key: "all", label: "All", chips: [], feed: "saved_all" },
+        { key: "movies", label: "Movies", chips: [], feed: "saved_movies" },
+        { key: "tv", label: "Series", chips: [], feed: "saved_tv" },
+        { key: "anime", label: "Anime", chips: [], feed: "saved_anime" },
+      ];
+      if (wrestling.enabled) groups.push({ key: "wrestling", label: "Wrestling", chips: [], feed: "saved_wrestling" });
+      return groups;
+    }
     const cats = (Array.isArray(categories) ? categories : [])
       .filter((c) => c && c.section === section && cleanString(c.id) && cleanString(c.label));
     const tonight = section === "movies" && cats.some((c) => c.id === TONIGHT_ENDS_BEFORE);
@@ -5430,7 +5535,7 @@
     row.hidden = group.chips.length === 0;
     row.setAttribute("aria-label", group.chipsLabel || group.label);
     const active = group.chips.find((c) => c.id === chipId)?.id || group.defaultChip || null;
-    const SECTION_NOUN = { movies: "movies", tv: "series", anime: "anime", wrestling: "wrestling" };
+    const SECTION_NOUN = { movies: "movies", tv: "series", anime: "anime", wrestling: "wrestling", saved: "saved" };
     const labelGrid = (id) => {
       const chipLabel = group.key === "tonight"
         ? id === "lights:off" ? "Tonight" : `Ending before ${group.chips.find((c) => c.id === id)?.label || ""}`
@@ -5703,6 +5808,7 @@
       // calm Tonight answer, not a shelf still waiting on picks.
       else if (feed.startsWith("tonight:fits:")) showTonightEmpty(savedLightsOut());
       else if (feed.startsWith("history_")) setText($("browse-status"), "Nothing watched here yet.");
+      else if (feed.startsWith("saved_")) setText($("browse-status"), "Nothing saved here yet. Tap Save on any title to keep it here.");
       else setText($("browse-status"), "Nothing on this shelf yet. Fresh picks arrive from your Velvet Brain in a moment.");
     } catch (error) {
       if (gen !== browse.gen || abort.signal.aborted) return;

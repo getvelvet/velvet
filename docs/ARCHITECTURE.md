@@ -92,6 +92,7 @@ Shared media and event JSON structs live in [`crates/velvet-proto/src/lib.rs`](.
 | `/api/v1/trailer/{kind}/{tmdb_id}` | `GET` | `TrailerResponse`: cached direct streamable MP4/WebM URL for inline hero/detail preview |
 | `/api/v1/progress` | `POST` | Upsert a single `WatchProgress` entry and broadcast the live delta over `/ws/remote` |
 | `/api/v1/progress/batch` | `POST` | Transactionally upsert up to 5,000 `WatchProgress` items idempotently (see [Watch History Import](HISTORY-IMPORT.md)) |
+| `/api/v1/saved` | `GET`/`POST` | Read (`?section=all\|movies\|tv\|anime\|wrestling&page=1`) or toggle (`SetSavedRequest` → `SetSavedResponse`) the household Saved ("save for later") list and broadcast `saved_changed` over `/ws/remote` (also served live via `/api/v1/feed/saved_*`) |
 | `/api/v1/devices/register` | `POST` | Register or update a `DeviceProfile` (`AFTDCT31` optical vs `sabrina` vs HDMI eARC) |
 | `/api/v1/artwork/{variant}/{filename}` | `GET` | Pre-sized artwork (JPEG q84 for `poster`, `landscape`, `backdrop`; lossless WebP for `clearlogo`) with immutable cache headers (auth-exempt, mounted outside CORS so caches keep one copy) |
 | `/ws/remote` | `WS` | Bidirectional `RemoteEvent` stream connecting TV clients and phone web remotes (up to 32 concurrent connections; enrolled TVs send an `Authorization: Bearer` header and paired browsers use `?ticket=…`) |

@@ -143,6 +143,8 @@ fn writeMediaItem(w: anytype, it: *const types.MediaItem) !void {
     try w.writeAll(if (it.poster_has_title) "true" else "false");
     try w.writeAll(",\"print_ready\":");
     try w.writeAll(if (it.print_ready) "true" else "false");
+    try w.writeAll(",\"saved\":");
+    try w.writeAll(if (it.saved) "true" else "false");
     try w.writeAll(",\"genres\":[");
     for (it.genres, 0..) |g, i| {
         if (i > 0) try w.writeByte(',');
@@ -334,13 +336,12 @@ fn writeBrowse(s: *const AppState, w: anytype) !void {
     try w.writeAll(",\"cols\":");
     try w.print("{d}", .{s.gridColumns()});
     try w.writeAll(",\"tab\":");
-    try w.print("{d}", .{@intFromEnum(s.tab)});
+    try w.print("{d}", .{s.activeTopTabIndex()});
     try w.writeAll(",\"tabs\":[");
-    for (0..types.FilterTab.count) |i| {
+    for (0..s.topTabCount()) |i| {
         if (i > 0) try w.writeByte(',');
-        const tab: types.FilterTab = @enumFromInt(i);
         try w.print("{{\"id\":{d},\"label\":", .{i});
-        try jstr(w, s.tabLabel(tab));
+        try jstr(w, s.topTabLabelAt(i));
         try w.writeByte('}');
     }
     try w.writeAll("],\"strip_idx\":");
@@ -413,7 +414,7 @@ fn writeDetail(s: *const AppState, w: anytype) !void {
     }
     try w.writeAll(",\"action_idx\":");
     try w.print("{d},\"actions\":[", .{s.detail_action_idx});
-    var act_buf: [6]types.DetailAction = undefined;
+    var act_buf: [7]types.DetailAction = undefined;
     const actions = s.detailActions(&act_buf);
     for (actions, 0..) |act, i| {
         if (i > 0) try w.writeByte(',');
@@ -445,6 +446,7 @@ fn detailActionLabel(s: *const AppState, act: types.DetailAction) []const u8 {
         .episodes => "Episodes",
         .trailer_audio => if (s.trailer_muted) "Unmute Trailer" else "Mute Trailer",
         .mark_watched => if (s.detail_item) |it| (if (it.progress) |p| (if (p.watched) "Mark Unwatched" else "Mark Watched") else "Mark Watched") else "Mark Watched",
+        .toggle_saved => if (s.detail_item) |it| (if (it.saved) "Saved" else "Save") else "Save",
         .remove_history => "Remove from History",
     };
 }

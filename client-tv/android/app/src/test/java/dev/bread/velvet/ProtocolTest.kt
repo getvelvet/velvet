@@ -540,4 +540,41 @@ class ProtocolTest {
         assertEquals(false, movie.has("season"))
         assertEquals(false, movie.has("episode"))
     }
+
+    @Test
+    fun setSavedCommandBroadcastAndResponseCacheBypassWorkCleanly() {
+        val cmd = EngineCommand.parse(
+            """{"cmd":"set_saved","media_id":"movie:603","kind":"movie","title":"The Matrix","saved":true}"""
+        ) as EngineCommand.SetSaved
+        assertEquals("movie:603", cmd.mediaId)
+        assertEquals("movie", cmd.kind)
+        assertEquals("The Matrix", cmd.title)
+        assertEquals(true, cmd.saved)
+        assertEquals("Saved for later", cmd.notice)
+        val body = cmd.requestBody()
+        assertEquals("movie:603", body.getString("media_id"))
+        assertEquals(true, body.getBoolean("saved"))
+
+        val verdict = JSONObject(EnginePayloads.setSavedResult(cmd, ok = false))
+        assertEquals("set_saved", verdict.getString("action"))
+        assertEquals(false, verdict.getBoolean("ok"))
+        assertEquals(true, verdict.getBoolean("saved"))
+
+        val broadcast = RemoteCommand.parse(
+            """{"type":"saved_changed","media_id":"series:1399","canonical_key":"show:1399","saved":false}""",
+            deviceId = "tv-1",
+        ) as RemoteCommand.SavedChanged
+        assertEquals("series:1399", broadcast.mediaId)
+        assertEquals("show:1399", broadcast.canonicalKey)
+        assertEquals(false, broadcast.saved)
+
+        val ext = JSONObject(EnginePayloads.externalSavedChanged(broadcast.mediaId, broadcast.saved))
+        assertEquals("external_saved", ext.getString("action"))
+        assertEquals(true, ext.getBoolean("ok"))
+        assertEquals(false, ext.getBoolean("saved"))
+
+        assertEquals(null, ResponseCache.feedCacheKey("saved_all", page = 1, append = false))
+        assertEquals(null, ResponseCache.feedCacheKey("saved_movies", page = 1, append = false))
+        assertEquals("feed:trending_movies", ResponseCache.feedCacheKey("trending_movies", page = 1, append = false))
+    }
 }

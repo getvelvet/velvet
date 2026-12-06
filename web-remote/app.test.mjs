@@ -5560,3 +5560,101 @@ test("Add another phone card prefers clean mDNS URL, toggles to LAN IP, and neve
   assert.equal(lanOnly.target, "lan");
   assert.equal(lanOnly.displayUrl, "http://192.168.1.50:7420");
 });
+
+test("Saved: Browse Saved section loads All/Movies/Series/Anime, Detail toggles optimistically with rollback, and WS saved_changed syncs live", async () => {
+  const posted = [];
+  let failNextPost = false;
+  const remote = loadRemoteHelpers({
+    dom: true,
+    fetchImpl: async (url, init = {}) => {
+      const path = String(url);
+      if (path === "/api/v1/saved" && init.method === "POST") {
+        const body = JSON.parse(init.body);
+        posted.push(body);
+        if (failNextPost) {
+          failNextPost = false;
+          return jsonReply(500, { error: "boom" });
+        }
+        return jsonReply(200, {
+          ok: true,
+          media_id: body.media_id,
+          canonical_key: body.media_id,
+          saved: body.saved,
+          saved_at: body.saved ? "2026-12-05T17:00:00Z" : null,
+        });
+      }
+      if (path.startsWith("/api/v1/feed/saved_all")) {
+        return jsonReply(200, {
+          feed: "saved_all",
+          title: "Saved",
+          section: "saved",
+          page: 1,
+          has_more: false,
+          items: [
+            { id: "movie:603", kind: "movie", title: "The Matrix", year: 1999, overview: "", saved: true },
+            { id: "series:1399", kind: "series", title: "Game of Thrones", year: 2011, overview: "", saved: true },
+          ],
+        });
+      }
+      if (path.startsWith("/api/v1/feed/saved_movies")) {
+        return jsonReply(200, {
+          feed: "saved_movies",
+          title: "Saved Movies",
+          section: "movies",
+          page: 1,
+          has_more: false,
+          items: [
+            { id: "movie:603", kind: "movie", title: "The Matrix", year: 1999, overview: "", saved: true },
+          ],
+        });
+      }
+      if (path === "/api/v1/media/movie%3A603") {
+        return jsonReply(200, { id: "movie:603", kind: "movie", title: "The Matrix", year: 1999, overview: "Red pill.", saved: true });
+      }
+      if (path === "/api/v1/media/movie%3A603/connections") {
+        return jsonReply(200, []);
+      }
+      return jsonReply(200, {});
+    },
+  });
+
+  // Select Saved section in Browse: groups are All / Movies / Series / Anime and feed loads saved_all.
+  remote.api.selectSection("saved", { force: true });
+  await new Promise((r) => setTimeout(r, 10));
+  const groupLabels = [...remote.elementById("shelf-groups").children].map((n) => n.textContent);
+  assert.deepEqual(groupLabels, ["All", "Movies", "Series", "Anime"]);
+  const grid = remote.elementById("browse-grid");
+  assert.equal(grid.children.length, 2);
+
+  // Open Title Detail on The Matrix -> Save button shows Saved.
+  remote.api.openTitle({ mediaId: "movie:603", kind: "movie", title: "The Matrix", year: 1999, saved: true, genres: [] });
+  await new Promise((r) => setTimeout(r, 10));
+  const saveBtn = remote.elementById("title-saved");
+  assert.equal(saveBtn.hidden, false);
+  assert.equal(saveBtn.dataset.saved, "true");
+  assert.equal(remote.elementById("title-saved-label").textContent, "Saved");
+
+  // Click Save -> unsave optimistically, POST /api/v1/saved, and splice tile out of saved_all grid.
+  saveBtn.dispatch("click");
+  assert.equal(saveBtn.dataset.saved, "false");
+  assert.equal(remote.elementById("title-saved-label").textContent, "Save");
+  assert.equal(grid.children.length, 1);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].media_id, "movie:603");
+  assert.equal(posted[0].saved, false);
+
+  // Failed re-save rolls back cleanly.
+  failNextPost = true;
+  saveBtn.dispatch("click");
+  assert.equal(saveBtn.dataset.saved, "true");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(saveBtn.dataset.saved, "false");
+
+  // Cross-screen WS `saved_changed` updates open Detail and removes matching tile from saved_all.
+  await remote.api.connect();
+  remote.socket.receive({ type: "saved_changed", media_id: "movie:603", canonical_key: "movie:603", saved: true });
+  assert.equal(saveBtn.dataset.saved, "true");
+  remote.socket.receive({ type: "saved_changed", media_id: "series:1399", canonical_key: "show:1399", saved: false });
+  assert.equal([...grid.children].some((li) => li.dataset.id === "series:1399"), false);
+});

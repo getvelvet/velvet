@@ -213,6 +213,13 @@ pub fn create_router(state: Arc<BrainState>) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(512 * 1024))
                 .layer(axum::middleware::map_response(no_store_async)),
         )
+        .route(
+            "/api/v1/saved",
+            get(list_saved)
+                .post(set_saved)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024))
+                .layer(axum::middleware::map_response(no_store_async)),
+        )
         .route("/api/v1/devices/register", post(register_device))
         .route("/api/v1/devices/{device_id}/audience", post(set_audience))
         .route("/api/v1/system/update", get(system_update))
@@ -849,6 +856,9 @@ async fn feed_page(
         let device = requesting_device(access.as_deref(), params.device.as_deref());
         state.prints.apply(device.as_deref(), &mut page.items);
     }
+    if feed.starts_with("saved_") {
+        return Ok(([(header::CACHE_CONTROL, "private, no-store")], Json(page)).into_response());
+    }
     Ok(Json(page).into_response())
 }
 
@@ -1378,6 +1388,7 @@ async fn media_detail(
     if let Ok(Some(progress)) = state.db.latest_media_progress(&item.id, item.kind).await {
         item.progress = Some(progress);
     }
+    state.db.stamp_saved_item(&mut item);
     crate::connections::attach_known_connections(&state, &mut item).await;
     Ok(Json(item).into_response())
 }
@@ -1521,6 +1532,7 @@ fn is_private_route(path: &str) -> bool {
         "/api/v1/local",
         "/api/v1/adapters",
         "/api/v1/wrestling",
+        "/api/v1/saved",
     ]
     .iter()
     .any(|prefix| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
@@ -3003,6 +3015,59 @@ async fn mark_watched(
         WatchedError::Upstream(message) => api_error(StatusCode::BAD_GATEWAY, message),
         WatchedError::Internal(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err),
     })
+}
+
+#[derive(Debug, Deserialize)]
+struct SavedListParams {
+    section: Option<String>,
+    page: Option<u32>,
+}
+
+async fn list_saved(
+    State(state): State<Arc<BrainState>>,
+    Query(params): Query<SavedListParams>,
+) -> Result<Json<velvet_proto::FeedPageResponse>, ApiError> {
+    let section = params.section.as_deref().unwrap_or("all");
+    let page = params.page.unwrap_or(1);
+    let feed = match section {
+        "all" => "saved_all",
+        "movies" => "saved_movies",
+        "tv" => "saved_tv",
+        "anime" => "saved_anime",
+        "wrestling" => {
+            if !state.wrestling_enabled() {
+                return Err(api_error(StatusCode::NOT_FOUND, "wrestling section is disabled"));
+            }
+            return crate::saved::fetch_saved_wrestling_feed_page(&state, page)
+                .await
+                .map(Json)
+                .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err));
+        }
+        _ => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "section must be all, movies, tv, anime, or wrestling",
+            ));
+        }
+    };
+    crate::saved::fetch_saved_feed_page(&state, feed, section, page)
+        .await
+        .map(Json)
+        .map_err(|err| api_error(StatusCode::INTERNAL_SERVER_ERROR, err))
+}
+
+async fn set_saved(
+    State(state): State<Arc<BrainState>>,
+    Json(request): Json<velvet_proto::SetSavedRequest>,
+) -> Result<Json<velvet_proto::SetSavedResponse>, ApiError> {
+    use crate::saved::SavedError;
+    crate::saved::set_saved(&state, request)
+        .await
+        .map(Json)
+        .map_err(|err| match err {
+            SavedError::BadRequest(message) => api_error(StatusCode::BAD_REQUEST, message),
+            SavedError::Internal(err) => api_error(StatusCode::INTERNAL_SERVER_ERROR, err),
+        })
 }
 
 async fn history_restore(
@@ -6254,6 +6319,7 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            saved: false,
         };
         state.db.upsert_catalog_item(&arrival).await.unwrap();
         // Another TV's verified print, which a forged `device_id` must never touch.

@@ -199,8 +199,8 @@ test "grid and hero are null outside browsable sections" {
     const core = try wallCore(12, false);
     defer core.deinit();
 
-    // Drawer -> Search (row 3) and Settings (row 4).
-    for ([_]struct { row: usize, section: u32 }{ .{ .row = 3, .section = SECTION_SEARCH }, .{ .row = 4, .section = SECTION_SETTINGS } }) |target| {
+    // Drawer -> Search (row 4) and Settings (row 5).
+    for ([_]struct { row: usize, section: u32 }{ .{ .row = 4, .section = SECTION_SEARCH }, .{ .row = 5, .section = SECTION_SETTINGS } }) |target| {
         core.onDpad(DPAD_LEFT, false);
         if (core.frame.focus_zone != 0) core.onDpad(DPAD_LEFT, false);
         while (core.state.drawer_idx > 0) core.onDpad(DPAD_UP, false);

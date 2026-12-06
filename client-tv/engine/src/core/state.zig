@@ -844,6 +844,23 @@ pub const IdBuf = struct {
     }
 };
 
+/// Optimistic rollback snapshot for a single in-flight `set_saved` command.
+const SavedUndo = struct {
+    active: bool = false,
+    media_id: IdBuf = .{},
+    wanted_saved: bool = false,
+    prev_saved: bool = false,
+
+    pub fn matches(self: *const SavedUndo, p: *const types.HistoryActionPayload) bool {
+        return self.active and mediaIdsMatch(self.media_id.get(), p.media_id) and self.wanted_saved == p.saved;
+    }
+
+    pub fn clear(self: *SavedUndo) void {
+        self.active = false;
+        self.media_id.clear();
+    }
+};
+
 /// Rollback for the newest optimistic Mark Watched / Unwatched. One is held at a time; an
 /// older mark that fails after a newer one replaced it is left to the shell's re-sync.
 pub const MarkUndo = struct {
@@ -1023,6 +1040,13 @@ pub const AppState = struct {
     history_spliced_dirty: bool = false,
     /// Deferred `history_*` reload after an in-place Undo while Detail is still open.
     history_needs_refresh_on_detail_close: bool = false,
+    /// Active filter tab inside the `Saved` left-drawer section (0=All, 1=Movies, 2=TV Shows, 3=Anime, 4=Wrestling).
+    saved_tab_idx: usize = 0,
+    /// Set when an item was locally spliced out of an active `saved_*` feed so pagination reloads cleanly.
+    saved_spliced_dirty: bool = false,
+    /// Deferred `saved_*` reload on Detail close after saving/unsaving while viewing Saved.
+    saved_needs_refresh_on_detail_close: bool = false,
+    saved_undo: SavedUndo = .{},
 
     // Seasons & Episodes
     series: SeriesState = .{},
@@ -1979,7 +2003,9 @@ pub const AppState = struct {
         if (append) {
             const feed: *types.HomeRail = if (self.feed) |*f| f else return;
             if (!std.mem.eql(u8, feed.id, page.feed)) return;
-            if (self.history_spliced_dirty and std.mem.startsWith(u8, feed.id, "history_")) {
+            if ((self.history_spliced_dirty and std.mem.startsWith(u8, feed.id, "history_")) or
+                (self.saved_spliced_dirty and std.mem.startsWith(u8, feed.id, "saved_")))
+            {
                 // A local removal shifted offsets while this append was in flight; drop the
                 // offset-shifted page and reload from page 1 so no title is skipped.
                 self.feed_loading = false;
@@ -2031,6 +2057,7 @@ pub const AppState = struct {
         self.feed_has_more = page.has_more;
         self.feed_loading = false;
         self.history_spliced_dirty = false;
+        self.saved_spliced_dirty = false;
         self.clampSelection();
         self.ensureValidBrowseFocus();
         self.syncFocusTargets(false);
@@ -2338,7 +2365,7 @@ pub const AppState = struct {
     }
 
     fn focusDetailRemoveAction(self: *AppState) void {
-        var abuf: [6]types.DetailAction = undefined;
+        var abuf: [7]types.DetailAction = undefined;
         const actions = self.detailActions(&abuf);
         for (actions, 0..) |act, i| {
             if (act == .remove_history) {
@@ -2484,7 +2511,7 @@ pub const AppState = struct {
                             self.detail_history_removed_rows = 0;
                             self.detail_history_removal_id_len = 0;
                             self.detail_dense_latched = false;
-                            var abuf: [6]types.DetailAction = undefined;
+                            var abuf: [7]types.DetailAction = undefined;
                             const actions = self.detailActions(&abuf);
                             if (actions.len == 0) {
                                 self.detail_action_idx = 0;
@@ -2557,12 +2584,32 @@ pub const AppState = struct {
                 if (!payload.ok) self.rollbackMark();
                 self.mark_undo.clear(self.allocator);
             },
+            .set_saved => {
+                if (!self.saved_undo.matches(&payload)) return;
+                if (!payload.ok) {
+                    const prev = self.saved_undo.prev_saved;
+                    self.mirrorTitleSaved(self.saved_undo.media_id.get(), prev);
+                    if (self.section == .saved) {
+                        if (self.screen_mode == .detail) {
+                            self.saved_needs_refresh_on_detail_close = true;
+                        } else {
+                            self.requestFeed(1, false);
+                        }
+                    }
+                }
+                self.saved_undo.clear();
+            },
+            .external_saved => {
+                if (payload.ok) {
+                    self.applyLocalSavedChange(payload.media_id, payload.saved);
+                }
+            },
             .external_remove => {
                 if (payload.ok) {
                     if (detail_matches and self.detail_history_state == .idle) {
                         self.detail_item.?.up_next = null;
                         self.detail_item.?.progress = null;
-                        var abuf: [6]types.DetailAction = undefined;
+                        var abuf: [7]types.DetailAction = undefined;
                         const actions = self.detailActions(&abuf);
                         if (actions.len == 0) {
                             self.detail_action_idx = 0;
@@ -2638,7 +2685,7 @@ pub const AppState = struct {
                     .settings_options => self.focusedSettingsRow().optionCount() > 0,
                     else => false,
                 },
-                .movies, .tv_shows, .anime, .wrestling => switch (z) {
+                .movies, .tv_shows, .anime, .wrestling, .saved => switch (z) {
                     .top_tabs => true,
                     .category_strip => self.tabHasCategoryStrip(self.tab),
                     .content_grid => self.gridCount() > 0,
@@ -3786,7 +3833,57 @@ pub const AppState = struct {
                 .lists => .{ .group = "event", .label = "Events", .noun = "event" },
                 else => null,
             },
-            .search, .settings => null,
+            .search, .settings, .saved => null,
+        };
+    }
+
+    pub fn topTabCount(self: *const AppState) usize {
+        if (self.section == .saved) return if (self.wrestling_enabled) 5 else 4;
+        return types.FilterTab.count;
+    }
+
+    pub fn activeTopTabIndex(self: *const AppState) usize {
+        if (self.section == .saved) return @min(self.saved_tab_idx, self.topTabCount() - 1);
+        return @intFromEnum(self.tab);
+    }
+
+    pub fn topTabLabelAt(self: *const AppState, idx: usize) []const u8 {
+        if (self.section == .saved) {
+            return switch (idx) {
+                0 => "All",
+                1 => "Movies",
+                2 => "TV Shows",
+                3 => "Anime",
+                4 => "Wrestling",
+                else => "All",
+            };
+        }
+        if (idx >= types.FilterTab.count) return "";
+        return self.tabLabel(@enumFromInt(idx));
+    }
+
+    pub fn setTopTabIndex(self: *AppState, idx: usize) void {
+        if (self.section == .saved) {
+            const count = self.topTabCount();
+            if (idx >= count or idx == self.saved_tab_idx) return;
+            self.stopTrailerIfActive();
+            self.saved_tab_idx = idx;
+            self.focused_item_idx = 0;
+            self.requestFeed(1, false);
+            self.syncFocusTargets(false);
+            self.snapGridScroll();
+            return;
+        }
+        if (idx < types.FilterTab.count) self.setTab(@enumFromInt(idx));
+    }
+
+    pub fn savedEmptyHeadline(self: *const AppState) []const u8 {
+        return switch (self.saved_tab_idx) {
+            1 => "No saved movies yet",
+            2 => "No saved shows yet",
+            3 => "No saved anime yet",
+            4 => "No saved wrestling yet",
+            else => "Nothing saved yet",
         };
     }
 
@@ -3805,6 +3902,7 @@ pub const AppState = struct {
     }
 
     pub fn tabHasCategoryStrip(self: *const AppState, tab: types.FilterTab) bool {
+        if (self.section == .saved) return false;
         return tab.hasCategoryStrip() or self.activeTabPromotion(tab) != null;
     }
 
@@ -3832,7 +3930,7 @@ pub const AppState = struct {
     /// True while the current browse surface is still waiting on its feed (as opposed to settled empty or failed).
     pub fn browseWaiting(self: *const AppState) bool {
         return self.feedPendingForCurrent() or
-            ((self.tabHasCategoryStrip(self.tab) or self.tab == .history) and self.activeRail() == null and !self.feed_failed);
+            ((self.section == .saved or self.tabHasCategoryStrip(self.tab) or self.tab == .history) and self.activeRail() == null and !self.feed_failed);
     }
 
     pub fn continueEmptyHeadline(self: *const AppState) []const u8 {
@@ -3883,6 +3981,18 @@ pub const AppState = struct {
     /// Writes the feed key the current (section, tab, category) wants into `buf`; "" for Continue Watching.
     pub fn desiredFeedKey(self: *const AppState, buf: []u8) []const u8 {
         if (!self.section.isBrowsable()) return "";
+        if (self.section == .saved) {
+            const key: []const u8 = switch (self.saved_tab_idx) {
+                1 => "saved_movies",
+                2 => "saved_tv",
+                3 => "saved_anime",
+                4 => if (self.wrestling_enabled) "saved_wrestling" else "saved_all",
+                else => "saved_all",
+            };
+            const n = @min(key.len, buf.len);
+            @memcpy(buf[0..n], key[0..n]);
+            return buf[0..n];
+        }
         const sec = self.section.railSectionKey();
         if (self.tabHasCategoryStrip(self.tab)) {
             const cat = self.selectedCategory(self.tab) orelse return "";
@@ -3993,13 +4103,13 @@ pub const AppState = struct {
             return null;
         }
 
-        if (self.tab != .continue_watching) {
+        if (self.section == .saved or self.tab != .continue_watching) {
             var key_buf: [96]u8 = undefined;
             const want = self.desiredFeedKey(&key_buf);
             if (self.feed) |*f| {
                 if (want.len > 0 and std.mem.eql(u8, f.id, want)) return f;
             }
-            if (self.tabHasCategoryStrip(self.tab) or self.tab == .history) return null; // awaiting feed; never fall through to warm Trending/Popular on History
+            if (self.section == .saved or self.tabHasCategoryStrip(self.tab) or self.tab == .history) return null; // awaiting feed; never fall through to warm Trending/Popular on History/Saved
         }
 
         const home = &(self.home orelse return null);
@@ -4050,11 +4160,12 @@ pub const AppState = struct {
     }
 
     pub fn isLandscapeMode(self: *const AppState) bool {
+        if (self.section == .saved) return false;
         return self.usesLandscapeRail(if (self.tab == .continue_watching) self.activeRail() else null);
     }
 
     pub fn usesLandscapeRail(self: *const AppState, rail: ?*const types.HomeRail) bool {
-        if (!self.section.isBrowsable()) return false;
+        if (!self.section.isBrowsable() or self.section == .saved) return false;
         if (self.tab == .continue_watching) {
             if (rail) |r| return r.card_style == .landscape or std.mem.indexOf(u8, r.id, "continue") != null;
             return true;
@@ -4124,7 +4235,7 @@ pub const AppState = struct {
         return self.focusedItem();
     }
 
-    pub fn detailActions(self: *const AppState, out: *[6]types.DetailAction) []const types.DetailAction {
+    pub fn detailActions(self: *const AppState, out: *[7]types.DetailAction) []const types.DetailAction {
         const item: *const types.MediaItem = if (self.detail_item) |*d| d else return out[0..0];
         var n: usize = 0;
         out[n] = .play;
@@ -4148,6 +4259,8 @@ pub const AppState = struct {
             out[n] = .mark_watched;
             n += 1;
         }
+        out[n] = .toggle_saved;
+        n += 1;
         if (item.hasHistory() or self.detail_history_state != .idle) {
             out[n] = .remove_history;
             n += 1;
@@ -4508,6 +4621,10 @@ pub const AppState = struct {
             self.changeSection(.movies);
             if (self.drawer.open) self.focus_zone = .drawer else self.focus_zone = self.sectionHomeZone();
         }
+        if (changed and !enabled and self.section == .saved and self.saved_tab_idx >= self.topTabCount()) {
+            self.saved_tab_idx = 0;
+            self.requestFeed(1, false);
+        }
         if (self.drawer.open) {
             const keep: types.Section = if (!enabled and highlighted == .wrestling) .movies else highlighted;
             self.drawer_idx = self.drawerIndexOf(keep);
@@ -4547,7 +4664,7 @@ pub const AppState = struct {
         return switch (self.section) {
             .search => .search_keyboard,
             .settings => .content_grid,
-            .movies, .tv_shows, .anime, .wrestling => .top_tabs,
+            .movies, .tv_shows, .anime, .wrestling, .saved => .top_tabs,
         };
     }
 
@@ -4594,7 +4711,7 @@ pub const AppState = struct {
         self.settings_option_idx = 0;
         self.settings_reset_armed = false;
         self.settings_scroll_y.snap(0.0);
-        if (next.isBrowsable() and self.tab != .continue_watching) self.requestFeed(1, false);
+        if (next == .saved or (next.isBrowsable() and self.tab != .continue_watching)) self.requestFeed(1, false);
         self.clampSelection();
         self.syncFocusTargets(false);
         self.snapGridScroll();
@@ -4621,13 +4738,14 @@ pub const AppState = struct {
     }
 
     fn handleTopTabsDpad(self: *AppState, action: types.DpadAction) void {
-        const cur = @intFromEnum(self.tab);
+        const cur = self.activeTopTabIndex();
+        const count = self.topTabCount();
         switch (action) {
             .left => {
-                if (cur > 0) self.setTab(@enumFromInt(cur - 1)) else self.openDrawer();
+                if (cur > 0) self.setTopTabIndex(cur - 1) else self.openDrawer();
             },
             .right => {
-                if (cur + 1 < types.FilterTab.count) self.setTab(@enumFromInt(cur + 1));
+                if (cur + 1 < count) self.setTopTabIndex(cur + 1);
             },
             .down, .select => {
                 if (self.tabHasCategoryStrip(self.tab)) {
@@ -4811,7 +4929,9 @@ pub const AppState = struct {
         const rows = (count + cols - 1) / cols;
         const row = self.focused_item_idx / cols;
         if (rows - 1 - @min(row, rows - 1) <= 2) {
-            if (self.history_spliced_dirty and self.tab == .history) {
+            if ((self.history_spliced_dirty and self.tab == .history) or
+                (self.saved_spliced_dirty and self.section == .saved))
+            {
                 // Local removals shifted server offsets; reload page 1 cleanly so no title is skipped.
                 self.requestFeed(1, false);
             } else {
@@ -4820,9 +4940,9 @@ pub const AppState = struct {
         }
     }
 
-    /// The current genre/list/trending feed never arrived (failed or timed out): ask again.
+    /// The current genre/list/trending/saved feed never arrived (failed or timed out): ask again.
     fn retryFeedIfMissing(self: *AppState) void {
-        if (self.tab == .continue_watching or !self.section.isBrowsable()) return;
+        if ((self.section != .saved and self.tab == .continue_watching) or !self.section.isBrowsable()) return;
         if (self.feedPendingForCurrent()) return;
         var key_buf: [96]u8 = undefined;
         const want = self.desiredFeedKey(&key_buf);
@@ -5769,6 +5889,10 @@ pub const AppState = struct {
             self.history_needs_refresh_on_detail_close = false;
             self.requestFeed(1, false);
         }
+        if (self.saved_needs_refresh_on_detail_close and self.section == .saved) {
+            self.saved_needs_refresh_on_detail_close = false;
+            self.requestFeed(1, false);
+        }
         self.syncFocusTargets(false);
     }
 
@@ -6454,7 +6578,7 @@ pub const AppState = struct {
     }
 
     fn handleDetailDpad(self: *AppState, action: types.DpadAction) void {
-        var abuf: [6]types.DetailAction = undefined;
+        var abuf: [7]types.DetailAction = undefined;
         const actions = self.detailActions(&abuf);
         if (actions.len == 0) {
             if (action == .back) self.closeDetail();
@@ -6546,10 +6670,11 @@ pub const AppState = struct {
                 }
             },
             .mark_watched => self.toggleDetailWatched(),
+            .toggle_saved => self.toggleDetailSaved(),
             .remove_history => {
                 switch (self.detail_history_state) {
                     .idle => {
-                        var abuf: [6]types.DetailAction = undefined;
+                        var abuf: [7]types.DetailAction = undefined;
                         const cur_actions = self.detailActions(&abuf);
                         const has_rem = cur_actions.len > 0 and cur_actions[cur_actions.len - 1] == .remove_history;
                         const grid_cnt = if (has_rem) cur_actions.len - 1 else cur_actions.len;
@@ -6621,7 +6746,7 @@ pub const AppState = struct {
     }
 
     fn focusDetailAction(self: *AppState, want: types.DetailAction) void {
-        var abuf: [6]types.DetailAction = undefined;
+        var abuf: [7]types.DetailAction = undefined;
         const actions = self.detailActions(&abuf);
         for (actions, 0..) |act, i| {
             if (act == want) {
@@ -6651,6 +6776,124 @@ pub const AppState = struct {
         self.mirrorTitleProgress(d.id, next);
         // `From Beginning` / `Remove from History` may come or go: OK stays on the same button.
         self.focusDetailAction(.mark_watched);
+    }
+
+    // ---------------------------------------------------------------- Saved ("save for later")
+    /// `{"cmd":"set_saved",...}` for the shell, which posts it to `POST /api/v1/saved`.
+    fn emitSetSaved(
+        self: *AppState,
+        media_id: []const u8,
+        kind: types.MediaKind,
+        title: []const u8,
+        saved: bool,
+        work_id: ?i64,
+    ) void {
+        var buf: [1024]u8 = undefined;
+        var fbs = std.io.fixedBufferStream(&buf);
+        const w = fbs.writer();
+        w.writeAll("{\"cmd\":\"set_saved\",\"media_id\":") catch return;
+        std.json.encodeJsonString(media_id, .{}, w) catch return;
+        std.fmt.format(w, ",\"kind\":\"{s}\",\"title\":", .{@tagName(kind)}) catch return;
+        std.json.encodeJsonString(title, .{}, w) catch return;
+        std.fmt.format(w, ",\"saved\":{s}", .{if (saved) "true" else "false"}) catch return;
+        if (work_id) |wid| {
+            if (wid > 0) std.fmt.format(w, ",\"work_id\":{d}", .{wid}) catch return;
+        }
+        w.writeAll("}") catch return;
+        self.pushCommand(fbs.getWritten());
+    }
+
+    fn toggleDetailSaved(self: *AppState) void {
+        const d = if (self.detail_item) |*d| d else return;
+        const prev = d.saved;
+        const want = !prev;
+        self.emitSetSaved(d.id, d.kind, d.title, want, d.work_id);
+        self.saved_undo = .{ .active = true, .wanted_saved = want, .prev_saved = prev };
+        self.saved_undo.media_id.set(d.id);
+        self.applyLocalSavedChange(d.id, want);
+    }
+
+    fn toggleSeriesSaved(self: *AppState) void {
+        const item = if (self.series.item) |*it| it else return;
+        const prev = item.saved;
+        const want = !prev;
+        self.emitSetSaved(item.id, item.kind, item.title, want, item.work_id);
+        self.saved_undo = .{ .active = true, .wanted_saved = want, .prev_saved = prev };
+        self.saved_undo.media_id.set(item.id);
+        self.applyLocalSavedChange(item.id, want);
+    }
+
+    fn mirrorTitleSaved(self: *AppState, media_id: []const u8, saved: bool) void {
+        if (self.detail_item) |*d| {
+            if (mediaIdsMatch(d.id, media_id)) d.saved = saved;
+        }
+        if (self.series.item) |*s| {
+            if (mediaIdsMatch(s.id, media_id)) s.saved = saved;
+        }
+        if (self.feed) |*f| {
+            for (f.items) |*it| {
+                if (mediaIdsMatch(it.id, media_id)) it.saved = saved;
+            }
+        }
+        if (self.home) |*h| {
+            for (h.rails) |*r| {
+                for (r.items) |*it| {
+                    if (mediaIdsMatch(it.id, media_id)) it.saved = saved;
+                }
+            }
+        }
+        const walls = [_]*?types.ConnectionWallData{ &self.wall.data, &self.wall.pending };
+        for (walls) |slot| {
+            const wd = if (slot.*) |*wd| wd else continue;
+            for (wd.items) |*it| {
+                if (mediaIdsMatch(it.id, media_id)) it.saved = saved;
+            }
+        }
+    }
+
+    fn applyLocalSavedChange(self: *AppState, media_id: []const u8, saved: bool) void {
+        self.mirrorTitleSaved(media_id, saved);
+        if (self.feed) |*f| {
+            if (std.mem.startsWith(u8, f.id, "saved_")) {
+                if (!saved) {
+                    const active_is_feed = self.activeRail() == @as(?*const types.HomeRail, f);
+                    const old_count = self.gridCount();
+                    var removed_before_focus: usize = 0;
+                    if (active_is_feed) {
+                        for (f.items, 0..) |*it, i| {
+                            if (i < self.focused_item_idx and mediaIdsMatch(it.id, media_id)) removed_before_focus += 1;
+                        }
+                    }
+                    const rem = spliceMatchingFromRail(self.allocator, f, media_id);
+                    if (rem != null) {
+                        self.saved_spliced_dirty = true;
+                        if (active_is_feed) {
+                            self.focused_item_idx -|= removed_before_focus;
+                            self.clampSelection();
+                            self.ensureValidBrowseFocus();
+                            const in_grid = self.focus_zone == .content_grid and self.section.isBrowsable();
+                            const new_count = self.gridCount();
+                            const focus_slot = cardSlot(self.focused_item_idx);
+                            const end_idx = @min(old_count, rem.? + MAX_CARD_ANIM);
+                            for (rem.?..end_idx) |k| {
+                                const slot = cardSlot(k);
+                                const is_focused = in_grid and new_count > 0 and slot == focus_slot;
+                                self.card_anims[slot].scale.setTarget(if (is_focused) FOCUS_SCALE_TARGET else 1.0, true);
+                                self.card_anims[slot].luminance.setTarget(if (is_focused) 1.0 else if (in_grid) UNFOCUSED_DIM else OUT_OF_GRID_DIM, true);
+                                self.card_anims[slot].halo.setTarget(if (is_focused) 1.0 else 0.0, true);
+                            }
+                            self.syncFocusTargets(false);
+                        }
+                    }
+                } else if (self.section == .saved) {
+                    if (self.screen_mode == .detail or self.screen_mode == .series_detail) {
+                        self.saved_needs_refresh_on_detail_close = true;
+                    } else {
+                        self.requestFeed(1, false);
+                    }
+                }
+            }
+        }
     }
 
     /// Mirrors a title's new progress onto every cached card (Home rails, the Browse feed, the
@@ -6949,11 +7192,14 @@ pub const AppState = struct {
 
     fn handleEpisodesDpad(self: *AppState, action: types.DpadAction) void {
         const n = self.series.episodes.len;
-        if (n == 0) self.series_ep_focus = .row;
+        if (n == 0 and self.series_ep_focus != .save_title) self.series_ep_focus = .row;
         switch (self.series_ep_focus) {
-            .mark_season => {
+            .save_title => {
                 switch (action) {
                     .down => self.series_ep_focus = .row,
+                    .right => {
+                        if (n > 0 and self.seasonHasAired()) self.series_ep_focus = .mark_season;
+                    },
                     .left => {
                         self.series_ep_focus = .row;
                         if (self.series.seasons.len > 0) {
@@ -6961,6 +7207,17 @@ pub const AppState = struct {
                             self.season_idx = self.series.activeSeasonIndex();
                         }
                     },
+                    .select => self.toggleSeriesSaved(),
+                    .back => self.series_ep_focus = .row,
+                    .trailer => if (self.series.item) |item| self.openDetailForTrailer(&item, .series_detail),
+                    else => {},
+                }
+                return;
+            },
+            .mark_season => {
+                switch (action) {
+                    .down => self.series_ep_focus = .row,
+                    .left => self.series_ep_focus = .save_title,
                     .select => self.toggleSeasonWatched(),
                     .back => self.series_ep_focus = .row,
                     .trailer => if (self.series.item) |item| self.openDetailForTrailer(&item, .series_detail),
@@ -7008,8 +7265,10 @@ pub const AppState = struct {
                     self.episode_idx -= 1;
                     self.syncSeriesTargets(false);
                 } else if (n > 0 and self.seasonHasAired()) {
-                    // Up from the first episode reaches the season header's `Mark season watched`.
+                    // Up from the first episode reaches the header's `Mark season watched` (and Left steps to `Save`).
                     self.series_ep_focus = .mark_season;
+                } else if (self.series.item != null) {
+                    self.series_ep_focus = .save_title;
                 }
             },
             .down => {

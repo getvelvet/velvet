@@ -1271,6 +1271,16 @@ class VelvetBrainClient(
         }
     }
 
+    /** `POST /api/v1/saved`: adds or removes a title from the household Saved list. */
+    fun postSetSaved(
+        command: EngineCommand.SetSaved,
+        done: (Result<SetSavedReply>) -> Unit,
+    ) {
+        post(api, "/api/v1/saved", command.requestBody(), parse = SetSavedReply::parse) { result ->
+            done(result.mapCatching { reply -> if (reply.ok) reply else throw IOException("Brain refused saved update") })
+        }
+    }
+
     fun restoreHistory(removalId: String, onResult: (Result<JSONObject>) -> Unit) {
         val body = JSONObject().put("removal_id", removalId)
         post(api, "/api/v1/history/restore", body, parse = ::JSONObject, done = onResult)

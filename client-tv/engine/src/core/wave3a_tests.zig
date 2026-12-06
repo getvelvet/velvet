@@ -119,9 +119,11 @@ test "Detail strip: Down from the bottom row or Right from the right column focu
     try openFilmDetail(&app);
     try t.expectEqual(@as(usize, 5), app.detailConnections().len);
 
-    // Play / Choose Source / Trailer / Mark Watched: Down, Down lands on the strip from the bottom row.
+    // Play / Choose Source / Trailer / Mark Watched / Save: Down, Down, Down lands on the strip from the bottom row.
     app.onDpad(.down);
     try t.expectEqual(@as(usize, 2), app.detail_action_idx);
+    app.onDpad(.down);
+    try t.expectEqual(@as(usize, 4), app.detail_action_idx);
     app.onDpad(.down);
     try t.expectEqual(types.FocusZone.detail_connections, app.focus_zone);
     try t.expectEqual(@as(usize, 0), app.detail_conn_idx);
@@ -130,7 +132,7 @@ test "Detail strip: Down from the bottom row or Right from the right column focu
     try t.expectEqual(@as(usize, 2), app.detail_conn_idx);
     app.onDpad(.up);
     try t.expectEqual(types.FocusZone.detail_actions, app.focus_zone);
-    try t.expectEqual(@as(usize, 2), app.detail_action_idx);
+    try t.expectEqual(@as(usize, 4), app.detail_action_idx);
 
     // Right from Choose Source (right column) also steps onto slot 0.
     app.detail_action_idx = 1;
@@ -172,6 +174,7 @@ test "Connection Wall: video hole first, merge keeps focus, Back trail restores 
     app.trailer_active = true;
     app.trailer_surface_ready = true;
     drain(&app);
+    app.onDpad(.down);
     app.onDpad(.down);
     app.onDpad(.down);
     app.onDpad(.right); // MUSIC BY
@@ -248,6 +251,7 @@ test "Connection Wall: video hole first, merge keeps focus, Back trail restores 
     try openFilmDetail(&app);
     app.onDpad(.down);
     app.onDpad(.down);
+    app.onDpad(.down);
     app.onDpad(.select); // Villeneuve
     try app.setConnectionWallJson(comptime wallJson("directed_by", "tmdb:person:137427", "Denis Villeneuve", VILLENEUVE_ITEMS));
     app.onDpad(.right);
@@ -263,6 +267,7 @@ test "Connection Wall: a strip chip swaps in place with a crossfade, no trail pu
     var app = state.AppState.init(t.allocator);
     defer app.deinit();
     try openFilmDetail(&app);
+    app.onDpad(.down);
     app.onDpad(.down);
     app.onDpad(.down);
     app.onDpad(.select); // Villeneuve
@@ -329,6 +334,7 @@ test "Connection Wall: needsNextFrame holds through a sibling swap until the new
     var app = state.AppState.init(t.allocator);
     defer app.deinit();
     try openFilmDetail(&app);
+    app.onDpad(.down);
     app.onDpad(.down);
     app.onDpad(.down);
     app.onDpad(.select); // Villeneuve

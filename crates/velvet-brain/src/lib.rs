@@ -31,6 +31,7 @@ pub mod readahead;
 #[doc(hidden)]
 pub mod resolve_bench_support;
 pub mod remote;
+pub(crate) mod saved;
 mod scrape_target;
 pub mod series;
 pub mod setup;
@@ -4709,6 +4710,7 @@ mod tests {
             connections: Vec::new(),
             run: None,
             print_ready: None,
+            saved: false,
         }
     }
 

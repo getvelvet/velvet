@@ -199,6 +199,7 @@ fn blank(id: String, kind: MediaKind, title: String) -> MediaItem {
         connections: Vec::new(),
         run: None,
         print_ready: None,
+        saved: false,
     }
 }
 
