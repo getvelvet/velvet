@@ -24,9 +24,7 @@ use super::model::{
 /// The driver's opening window.
 const FIRST_WINDOW: u64 = 64 * 1024;
 /// Window fetched at a position whose element header is not yet known.
-const PROBE_WINDOW: u64 = 64 * 1024;
-/// Segment Info usually fits in a few hundred bytes; larger elements get an exact follow-up.
-const INFO_PROBE_WINDOW: u64 = 4 * 1024;
+const PROBE_WINDOW: u64 = 4 * 1024;
 /// Enough for any EBML element header (4-byte ID + 8-byte size).
 const HEADER_PROBE: u64 = 12;
 /// Cap on a single `Need`.
@@ -520,6 +518,13 @@ struct SeekIndex {
     need: Option<(u64, u64)>,
 }
 
+pub(crate) fn seek_positions(bytes: &SparseBytes) -> [Option<u64>; 5] {
+    let Ok((seg_data, end)) = open_segment(bytes) else { return [None; 5] };
+    let scan = walk_segment(bytes, seg_data, end);
+    let index = read_seek_index(bytes, &scan, seg_data);
+    [index.info, index.tracks, index.chapters, index.attachments, index.cues_at]
+}
+
 fn read_seek_index(bytes: &SparseBytes, scan: &Scan, seg_data: u64) -> SeekIndex {
     let mut index = SeekIndex::default();
     let Some(primary) = scan.seekhead else {
@@ -633,8 +638,7 @@ fn fetch(bytes: &SparseBytes, at: u64, id: u32, cap: u64) -> (Got<'_>, Option<(u
     let avail = bytes.available_from(at);
     match read_header(avail) {
         Hdr::Short => {
-            let len = if id == ID_INFO { INFO_PROBE_WINDOW } else { PROBE_WINDOW };
-            (Got::Missing, need_window(bytes, at, len))
+            (Got::Missing, need_window(bytes, at, PROBE_WINDOW))
         }
         // A SeekHead entry pointing at the wrong element: nothing to fetch there.
         Hdr::Bad => (Got::Missing, None),

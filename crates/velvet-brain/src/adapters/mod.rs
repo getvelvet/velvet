@@ -2,6 +2,7 @@
 //! canonical work identity mapping, hardware-truth candidate ranking, zero-credential
 //! authenticated Range proxy, and opt-in watch-state sync.
 
+pub(crate) mod byte_truth;
 pub mod jellyfin;
 pub mod plex;
 pub mod proxy;
@@ -232,6 +233,7 @@ struct AdapterRuntime {
 /// Brain-owned registry, ticket issuer, HTTP transport, sync coordinator, and
 /// non-blocking scrobble dispatcher for Jellyfin, Plex, and WebDAV adapters.
 pub struct AdaptersService {
+    pub(crate) byte_truth: byte_truth::ByteTruthCache,
     uid_key: hmac::Key,
     brain_id: String,
     pub http: AdapterHttp,
@@ -297,6 +299,7 @@ impl AdaptersService {
     ) -> Result<Arc<Self>> {
         let uid_key_bytes = load_or_create_uid_key(data_dir)?;
         let service = Arc::new(Self {
+            byte_truth: byte_truth::ByteTruthCache::default(),
             uid_key: hmac::Key::new(hmac::HMAC_SHA256, &uid_key_bytes),
             brain_id,
             http: AdapterHttp::new()?,
@@ -341,6 +344,7 @@ impl AdaptersService {
                 if existing.fingerprint == fp {
                     existing.clone()
                 } else {
+                    self.byte_truth.purge_adapter(id);
                     Arc::new(AdapterRuntime {
                         secret: secret.clone(),
                         fingerprint: fp,
@@ -360,6 +364,7 @@ impl AdaptersService {
         }
         for old_id in map.keys() {
             if !next.contains_key(old_id) {
+                self.byte_truth.purge_adapter(old_id);
                 scope_changed.push(old_id.clone());
             }
         }
@@ -425,6 +430,7 @@ impl AdaptersService {
     pub fn bump_generation(&self, id: &str) {
         if let Some(rt) = self.runtimes.read().unwrap().get(id) {
             rt.generation.store(self.alloc_generation(), Ordering::Release);
+            self.byte_truth.purge_adapter(id);
         }
     }
 

@@ -7,6 +7,100 @@ use axum::response::{IntoResponse, Response};
 use velvet_db::{CacheState, CacheStateRow};
 use velvet_plugins::DebridCacheCheck;
 
+#[tokio::test(start_paused = true)]
+async fn settled_probe_skips_deferral_and_cancelled_play_never_stores_facts() {
+    let root = tempfile::tempdir().unwrap();
+    let db = velvet_db::VelvetDb::open(root.path().join("test.db")).await.unwrap();
+    let service = Arc::new(PreflightService::with_prober(Prober::for_local_testing()));
+    let cache = Arc::new(crate::prefetch::PrefetchCoordinator::new());
+    let settled_hash = "a".repeat(40);
+    let waiting_hash = "b".repeat(40);
+    let report = ProbeReport {
+        facts: ContainerFacts {
+            container: Container::Mkv,
+            tracks_complete: true,
+            cues: CuesState::Absent,
+            ..ContainerFacts::default()
+        },
+        os_file_hash: None,
+        windows: 1,
+        elapsed: Duration::ZERO,
+    };
+    db.upsert_release_facts(&facts_row(&settled_hash, 0, &report)).await.unwrap();
+    let job = |info_hash: String, attempt_id| ProbeJob {
+        url: "http://127.0.0.1:9/fixture.mkv".into(),
+        headers: Vec::new(),
+        info_hash,
+        file_key: 0,
+        attempt_id,
+        resolve_cache: cache.clone(),
+        stored: None,
+    };
+    service.spawn_probe(db.clone(), job(settled_hash, None)).await;
+    tokio::time::timeout(Duration::from_millis(100), async {
+        while !service.probing.lock().unwrap().keys.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    assert!(service.probing.lock().unwrap().keys.is_empty());
+
+    let attempt = service.register_attempt(&waiting_hash, 0, "fixture");
+    service.spawn_probe(db.clone(), job(waiting_hash.clone(), Some(attempt.clone()))).await;
+    assert_eq!(service.probing.lock().unwrap().keys.len(), 1);
+    service.playback_probe_signal(&attempt, true);
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !service.probing.lock().unwrap().keys.is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }).await.unwrap();
+    assert!(db.release_facts(&[(waiting_hash, 0)]).await.unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn background_budget_sheds_under_contention_while_preserving_foreground_reserve() {
+    use crate::preflight::budget::{DebridBudgetPool, Priority};
+
+    let pool = DebridBudgetPool::default();
+    let now = tokio::time::Instant::now();
+    let mut held = Vec::new();
+    // Hold 4 permits (out of 6 total, leaving exactly the 2 foreground reserve permits).
+    for _ in 0..4 {
+        held.push(
+            pool.acquire(&["realdebrid"], Priority::Background, 1.0, now)
+                .await
+                .expect("first 4 permits available"),
+        );
+    }
+    // 5th background request must shed immediately to protect the 2 reserved permits.
+    assert!(
+        pool.acquire(&["realdebrid"], Priority::Background, 1.0, now)
+            .await
+            .is_err(),
+        "background must shed when only reserved permits remain"
+    );
+    // Foreground interactive request still succeeds using reserved permits & tokens.
+    let fg = pool
+        .acquire(
+            &["realdebrid"],
+            Priority::Interactive,
+            1.0,
+            now + Duration::from_millis(50),
+        )
+        .await
+        .expect("interactive foreground must succeed under background saturation");
+    drop(fg);
+
+    // Simulate upstream 429 cooldown: background sheds immediately without waiting.
+    pool.penalize("realdebrid", Duration::from_secs(5));
+    assert!(
+        pool.acquire(&["realdebrid"], Priority::Background, 1.0, now)
+            .await
+            .is_err(),
+        "background must shed immediately during 429 cooldown"
+    );
+    drop(held);
+}
+
 // ---------------------------------------------------------------------------
 // A tiny EBML writer (8-byte sizes keep layouts easy to compute)
 // ---------------------------------------------------------------------------

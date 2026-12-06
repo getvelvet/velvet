@@ -28,6 +28,8 @@ pub mod prefetch;
 pub mod preflight;
 pub mod providers;
 pub mod readahead;
+#[doc(hidden)]
+pub mod resolve_bench_support;
 pub mod remote;
 mod scrape_target;
 pub mod series;
@@ -82,6 +84,19 @@ pub enum RemoveDeviceOutcome {
     NotFound,
 }
 
+struct GatheredResolve {
+    request: StreamResolveRequest,
+    started: Instant,
+    device: DeviceProfile,
+    candidates: Vec<StreamCandidate>,
+    original_language: Option<String>,
+    duration: (u32, bool),
+    scrape_coords: (Option<u16>, Option<u16>),
+    scrape_hints: HashMap<String, velvet_plugins::ScrapeHints>,
+    active_pin: Option<(String, Option<String>)>,
+    anime_titles: Vec<String>,
+}
+
 pub struct BrainState {
     pub config: BrainConfig,
     secrets: RwLock<SecretConfig>,
@@ -133,7 +148,7 @@ pub struct BrainState {
     /// (always cleaned up via RAII Drop guard so HTTP cancellation never leaks locks).
     pub(crate) single_flight: Arc<Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     /// Single-flight stream-resolve cache and speculative prefetch concurrency/backoff guard.
-    pub(crate) prefetch: prefetch::PrefetchCoordinator,
+    pub(crate) prefetch: Arc<prefetch::PrefetchCoordinator>,
     /// Serializes crosswalk alias writes (forward TMDb→AniList links, reverse
     /// AniList→TMDb links and span refreshes) so the "already linked to
     /// another franchise" check and the write happen atomically.
@@ -485,7 +500,7 @@ impl BrainState {
             background_jobs: Mutex::new(HashSet::new()),
             anilist_limiter: Mutex::new(crate::anime::AniListLimiter::new()),
             single_flight: Arc::new(Mutex::new(HashMap::new())),
-            prefetch: prefetch::PrefetchCoordinator::new(),
+            prefetch: Arc::default(),
             crosswalk_write: tokio::sync::Mutex::new(()),
             lan_url: RwLock::new(lan_url),
             mdns_host: RwLock::new(None),
@@ -1809,6 +1824,17 @@ impl BrainState {
         request: StreamResolveRequest,
         screen_bitrate_mbps: Option<u16>,
     ) -> Result<StreamResolveResponse> {
+        self.resolve_streams_with_priority(
+            request, screen_bitrate_mbps, preflight::budget::Priority::Interactive,
+        ).await
+    }
+
+    pub(crate) async fn resolve_streams_with_priority(
+        self: &Arc<Self>,
+        request: StreamResolveRequest,
+        screen_bitrate_mbps: Option<u16>,
+        priority: preflight::budget::Priority,
+    ) -> Result<StreamResolveResponse> {
         let started = Instant::now();
         let device_id: Option<String> = request
             .device_id
@@ -1826,18 +1852,7 @@ impl BrainState {
         });
         // "4K ready" speaks for one (TV, film): only the film this resolve actually scrapes.
         let print_claim = connections::PrintClaim::for_request(&request);
-        let resolve_key = prefetch::ResolveKey::from_request(&request, screen_bitrate_mbps);
-        let result = self
-            .prefetch
-            .resolve_single_flight(resolve_key, || {
-                let req = request.clone();
-                let this = Arc::clone(self);
-                async move {
-                    this.resolve_streams_inner(req, Instant::now(), screen_bitrate_mbps)
-                        .await
-                }
-            })
-            .await;
+        let result = self.resolve_ranked(request, screen_bitrate_mbps, priority, || std::future::ready(())).await;
         if let Ok(response) = result.as_ref() {
             self.watch.remember_candidates(
                 &media_id,
@@ -1884,12 +1899,39 @@ impl BrainState {
         result
     }
 
-    async fn resolve_streams_inner(
+    async fn resolve_ranked<H, Hook>(
+        self: &Arc<Self>,
+        request: StreamResolveRequest,
+        screen_bitrate_mbps: Option<u16>,
+        priority: preflight::budget::Priority,
+        after_rank: H,
+    ) -> Result<StreamResolveResponse>
+    where
+        H: FnMut() -> Hook,
+        Hook: std::future::Future<Output = ()>,
+    {
+        let key = prefetch::ResolveKey::from_request(&request, screen_bitrate_mbps);
+        let started = Instant::now();
+        let gather_key = key.clone();
+        self.prefetch.resolve_gathered(
+            key,
+            || self.gather_streams(request.clone(), started, screen_bitrate_mbps, priority, &gather_key),
+            |gathered| {
+                let brain = self.clone();
+                Box::pin(async move { Ok(brain.rank_gathered(gathered).await) })
+            },
+            after_rank,
+        ).await
+    }
+
+    async fn gather_streams(
         self: &Arc<Self>,
         mut request: StreamResolveRequest,
         started: Instant,
         screen_bitrate_mbps: Option<u16>,
-    ) -> Result<StreamResolveResponse> {
+        priority: preflight::budget::Priority,
+        resolve_key: &prefetch::ResolveKey,
+    ) -> Result<GatheredResolve> {
         // Prefer authoritative hydrated/catalog original_language over any
         // client-supplied hint (e.g. a sparse History card) so a guessed
         // language never overrides TMDb/Trakt metadata.
@@ -2065,31 +2107,24 @@ impl BrainState {
             && anime.anime.anilist.is_none()
             && original_language.as_deref().is_none_or(|l| l == "ja")
             && let Some(tmdb_id) = request.ids.tmdb.or_else(|| parse_tmdb_id(&request.media_id))
-            && matches!(
-                tokio::time::timeout(
-                    std::time::Duration::from_millis(1500),
-                    anime_crosswalk::link_tmdb_movie(
-                        self,
-                        tmdb_id,
-                        &request.title,
-                        request.year,
-                        original_language.as_deref(),
-                        &movie_genres,
-                        false,
-                    ),
-                )
-                .await,
-                Ok(Some(_))
-            )
         {
-            anime = scrape_target::anime_coordinates(
-                &self.db,
-                MediaKind::Movie,
-                Some(tmdb_id),
-                None,
-                None,
-            )
-            .await;
+            // Native work ids do not establish the current TMDb alias.
+            let existing = if is_native_work {
+                anime_crosswalk::tmdb_movie_work(self, tmdb_id).await
+            } else {
+                anime.work_id
+            };
+            if let Ok(Some(work_id)) = tokio::time::timeout(
+                Duration::from_millis(1500),
+                anime_crosswalk::link_tmdb_movie(
+                    self, tmdb_id, existing, &request.title, request.year,
+                    original_language.as_deref(), &movie_genres, false, Some(resolve_key),
+                ),
+            ).await {
+                anime = scrape_target::anime_coordinates_native(
+                    &self.db, Some(work_id), None, MediaKind::Movie, None, None, None, None,
+                ).await;
+            }
         }
         // If the client didn't pass an explicit audio_mode, inherit any per-work/franchise
         // preference stored in Turso (`POST /api/v1/works/{work_id}/prefs`).
@@ -2232,8 +2267,8 @@ impl BrainState {
             .filter_map(|c| c.info_hash.clone())
             .collect();
         // Fresh `debrid_cache_state` rows answer first; only the rest reach the
-        // debrid plugins, through the interactive debrid budget.
-        let cache = preflight::oracle::check_cached(self, &hashes).await;
+        // debrid plugins, through the calling request's budget class.
+        let cache = preflight::oracle::check_cached_for(self, &hashes, priority).await?;
         for candidate in &mut candidates {
             if let Some(hash) = &candidate.info_hash
                 && let Some(provider) = cache.get(hash)
@@ -2257,10 +2292,10 @@ impl BrainState {
             owned.extend(candidates);
             candidates = owned;
         }
-        let candidates = if candidates.is_empty() {
-            candidates
+        let duration = if candidates.is_empty() {
+            (0, false)
         } else {
-            let duration = match request.kind {
+            match request.kind {
                 MediaKind::Movie => {
                     let runtime_mins = match movie_runtime_mins {
                         Some(mins) => Some(mins),
@@ -2294,19 +2329,30 @@ impl BrainState {
                         None => (2700, false),
                     }
                 }
-            };
+            }
+        };
+        Ok(GatheredResolve {
+            request, started, device, candidates, original_language, duration,
+            scrape_coords: (scrape_season, scrape_episode),
+            scrape_hints, active_pin, anime_titles: anime.titles,
+        })
+    }
+
+    async fn rank_gathered(&self, gathered: &GatheredResolve) -> StreamResolveResponse {
+        let candidates = if gathered.candidates.is_empty() {
+            Vec::new()
+        } else {
             self.rank_with_goose_v2_signals(
-                candidates,
-                &request,
-                &device,
-                original_language.as_deref(),
-                duration,
-                (scrape_season, scrape_episode),
-                &scrape_hints,
-                active_pin.as_ref(),
-                &anime.titles,
-            )
-            .await
+                gathered.candidates.clone(),
+                &gathered.request,
+                &gathered.device,
+                gathered.original_language.as_deref(),
+                gathered.duration,
+                gathered.scrape_coords,
+                &gathered.scrape_hints,
+                gathered.active_pin.as_ref(),
+                &gathered.anime_titles,
+            ).await
         };
         // Only auto-play a top pick that is instantly cached and scored positive
         // (never a CAM-only or penalized release).
@@ -2314,12 +2360,12 @@ impl BrainState {
             .first()
             .filter(|c| c.cached && c.score > 0)
             .cloned();
-        Ok(StreamResolveResponse {
-            elapsed_ms: started.elapsed().as_millis() as u64,
+        StreamResolveResponse {
+            elapsed_ms: gathered.started.elapsed().as_millis() as u64,
             auto_play,
             candidates,
-            original_language,
-        })
+            original_language: gathered.original_language.clone(),
+        }
     }
 
     /// Goose v2 ranking with every pre-rank signal in place: work and episode

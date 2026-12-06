@@ -288,6 +288,33 @@ fn media_id_of_title_key(title_key: &str) -> String {
 
 /// Byte-probe a server-owned source once (facts + the Matroska keyframe grid).
 pub(crate) async fn probe_source(state: &BrainState, source: &SourceRecord) -> Option<Arc<ProbedSource>> {
+    if let Some((adapter, adapters)) = source.adapter() {
+        // A sync can retire the remembered playback revision without changing
+        // the adapter runtime generation.
+        let current = adapters.load_source(&state.db, &adapter.variant_uid).await.ok()??;
+        let same_revision = |current: &crate::adapters::AdapterSource| {
+            current.generation == adapter.generation
+                && current.revision == adapter.revision
+                && current.size_bytes == adapter.size_bytes
+        };
+        if !same_revision(&current) {
+            return None;
+        }
+        if let Some(cached) = state.watch.probed(&source.source_id)
+            && cached.facts.container != crate::preflight::model::Container::Mkv
+        {
+            return Some(cached);
+        }
+        let probe = probe_adapter(adapter, adapters).await?;
+        let current = adapters.load_source(&state.db, &adapter.variant_uid).await.ok()??;
+        if !same_revision(&current) {
+            return None;
+        }
+        if probe.facts.container != crate::preflight::model::Container::Mkv {
+            return Some(state.watch.remember_probe(&source.source_id, Arc::unwrap_or_clone(probe)));
+        }
+        return Some(probe);
+    }
     if let Some(cached) = state.watch.probed(&source.source_id) {
         return Some(cached);
     }
@@ -314,72 +341,34 @@ pub(crate) async fn probe_source(state: &BrainState, source: &SourceRecord) -> O
             },
         ));
     }
-    if let Some((adapter_src, adapters)) = source.adapter() {
-        let report = tokio::time::timeout(
-            PROBE_BUDGET,
-            crate::adapters::proxy::probe_adapter_source(adapters, adapter_src),
-        )
-        .await
-        .ok()??;
-        let facts = SourceFacts::from_container(&report.facts, report.facts.video_sample_entry);
-        let cue_index = if facts.container == crate::preflight::model::Container::Mkv
-            && facts.cues == crate::preflight::CuesState::Present
-        {
-            tokio::time::timeout(
-                PROBE_BUDGET,
-                crate::adapters::proxy::read_adapter_cue_index(adapters, adapter_src),
-            )
-            .await
-            .ok()
-            .flatten()
-            .map(Arc::new)
-        } else {
-            None
-        };
-        let keyframes_ms = cue_index
-            .as_ref()
-            .map(|idx| idx.keyframes_ms.clone())
-            .filter(|k| k.len() >= 2);
-        return Some(state.watch.remember_probe(
-            &source.source_id,
-            ProbedSource {
-                facts,
-                keyframes_ms,
-                cue_index,
-            },
-        ));
-    }
     let prober = state.preflight.prober();
-    let report = tokio::time::timeout(PROBE_BUDGET, prober.probe(source.url(), source.headers()))
-        .await
-        .ok()?
-        .ok()?;
-    // MP4 prints carry their video sample entry (`hvc1` vs `hev1`): a verified `hvc1`
-    // HEVC MP4 may take the direct lane.
+    let (report, cues) = prober.probe_with_cues(source.url(), source.headers(), PROBE_BUDGET).await.ok()?;
     let facts = SourceFacts::from_container(&report.facts, report.facts.video_sample_entry);
-    let cue_index = if facts.container == crate::preflight::model::Container::Mkv
-        && facts.cues == crate::preflight::CuesState::Present
-    {
-        prober
-            .read_cue_index(source.url(), source.headers(), PROBE_BUDGET)
-            .await
-            .ok()
-            .map(|read| Arc::new(read.index))
-    } else {
-        None
-    };
+    let cue_index = cues.map(|read| Arc::new(read.index));
     let keyframes_ms = cue_index
         .as_ref()
         .map(|idx| idx.keyframes_ms.clone())
         .filter(|k| k.len() >= 2);
-    Some(state.watch.remember_probe(
-        &source.source_id,
-        ProbedSource {
-            facts,
-            keyframes_ms,
-            cue_index,
-        },
-    ))
+    let probed = ProbedSource {
+        facts,
+        keyframes_ms,
+        cue_index,
+    };
+    if report.facts.cues == crate::preflight::CuesState::Present && probed.cue_index.is_none() {
+        return Some(Arc::new(probed));
+    }
+    Some(state.watch.remember_probe(&source.source_id, probed))
+}
+
+pub(crate) async fn probe_adapter(
+    source: &crate::adapters::AdapterSource,
+    adapters: &crate::adapters::AdaptersService,
+) -> Option<Arc<ProbedSource>> {
+    let truth = adapters.byte_truth.probe(adapters, source).await?;
+    let facts = SourceFacts::from_container(&truth.facts, truth.facts.video_sample_entry);
+    let cue_index = truth.cues.clone();
+    let keyframes_ms = cue_index.as_ref().map(|idx| idx.keyframes_ms.clone()).filter(|k| k.len() >= 2);
+    Some(Arc::new(ProbedSource { facts, keyframes_ms, cue_index }))
 }
 
 /// Plan the lane for a catch (sibling prints only from other remembered sources).

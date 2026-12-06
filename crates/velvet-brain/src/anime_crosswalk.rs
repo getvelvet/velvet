@@ -957,62 +957,48 @@ async fn work_is_movie(state: &BrainState, work_id: i64) -> bool {
         .is_some_and(|w| w.entity_kind == EntityKind::Movie)
 }
 
+pub(crate) async fn tmdb_movie_work(state: &BrainState, tmdb_id: u64) -> Option<i64> {
+    match state.db.scrape_resolve_work("tmdb", "movie", &tmdb_id.to_string(), None).await {
+        Ok(Some(velvet_db::Resolution::Resolved(resolved))) => Some(resolved.work_id),
+        _ => None,
+    }
+}
+
 /// Link a Japanese animated TMDb movie (`movie:{tmdb_id}`) to its AniList
 /// `EntityKind::Movie` work so anime movies receive SeaDex curation and Nyaa
 /// scrapes while staying in `Domain::Movie`. Strictly rejects non-Japanese or
 /// non-animated films before touching AniList.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn link_tmdb_movie(
     state: &BrainState,
     tmdb_id: u64,
+    existing_work: Option<i64>,
     fallback_title: &str,
     fallback_year: Option<u16>,
     fallback_lang: Option<&str>,
     fallback_genres: &[String],
     background: bool,
+    caller_key: Option<&crate::prefetch::ResolveKey>,
 ) -> Option<i64> {
     if tmdb_id == 0 {
         return None;
     }
-    let existing_work = match state
-        .db
-        .scrape_resolve_work("tmdb", "movie", &tmdb_id.to_string(), None)
-        .await
-    {
-        Ok(Some(velvet_db::Resolution::Resolved(resolved))) => Some(resolved.work_id),
-        _ => None,
-    };
-    if let Some(wid) = existing_work
-        && anilist_id_of(state, wid).await.is_some()
-    {
-        return Some(wid);
-    }
-    let movie = tmdb_movie_lite(
-        state,
-        tmdb_id,
-        fallback_title,
-        fallback_year,
-        fallback_lang,
-        fallback_genres,
-    )
-    .await?;
     let key = tmdb_movie_key(tmdb_id);
     let _guard = match crate::anime::enter_single_flight(state, &key) {
         SingleFlight::Leader(guard) => guard,
         SingleFlight::Follower(waiter) => {
             wait_for_leader(waiter).await;
-            return match state
-                .db
-                .scrape_resolve_work("tmdb", "movie", &tmdb_id.to_string(), None)
-                .await
-            {
-                Ok(Some(velvet_db::Resolution::Resolved(resolved))) => Some(resolved.work_id),
-                _ => None,
-            };
+            return tmdb_movie_work(state, tmdb_id).await;
         }
     };
     let cached = cached_decision(state, &key).await;
     if cached == Some(None) {
         return None;
+    }
+    if let Some(wid) = existing_work
+        && anilist_id_of(state, wid).await.is_some()
+    {
+        return Some(wid);
     }
     let mut cached_work = None;
     if let Some(al) = cached.flatten() {
@@ -1026,7 +1012,12 @@ pub(crate) async fn link_tmdb_movie(
     }
     let outcome = match cached_work {
         Some((al, _)) => XwalkSearch::Found(al),
-        None => search_anilist_movie_for(state, &movie, background).await,
+        None => {
+            let movie = tmdb_movie_lite(
+                state, tmdb_id, fallback_title, fallback_year, fallback_lang, fallback_genres,
+            ).await?;
+            search_anilist_movie_for(state, &movie, background).await
+        }
     };
     match outcome {
         XwalkSearch::Found(anilist_id) => {
@@ -1035,6 +1026,7 @@ pub(crate) async fn link_tmdb_movie(
                 // AniList alias: attach the confirmed AniList alias in-place so `tmdb:movie`
                 // stays uniquely resolved and preserves existing history/pins.
                 let _write = state.crosswalk_write.lock().await;
+                let resolve_write = state.prefetch.begin_movie_alias_write(tmdb_id, anilist_id, wid);
                 let _ = state.db.kv_set(&key, &anilist_id.to_string()).await;
                 let mut alias = EntityAlias::new("anilist", "anime", anilist_id.to_string(), wid);
                 alias.confidence = LINK_CONFIDENCE;
@@ -1044,6 +1036,7 @@ pub(crate) async fn link_tmdb_movie(
                     tracing::debug!(tmdb_id, work_id = wid, error = %err, "movie crosswalk anilist alias write failed");
                     return None;
                 }
+                resolve_write.commit_alias_except(caller_key);
                 return Some(wid);
             }
             let work_id = match cached_work {
@@ -1054,6 +1047,7 @@ pub(crate) async fn link_tmdb_movie(
                 return None;
             }
             let _write = state.crosswalk_write.lock().await;
+            let resolve_write = state.prefetch.begin_movie_alias_write(tmdb_id, anilist_id, work_id);
             let _ = state.db.kv_set(&key, &anilist_id.to_string()).await;
             let mut alias = EntityAlias::new("tmdb", "movie", tmdb_id.to_string(), work_id);
             alias.confidence = LINK_CONFIDENCE;
@@ -1063,6 +1057,7 @@ pub(crate) async fn link_tmdb_movie(
                 tracing::debug!(tmdb_id, work_id, error = %err, "movie crosswalk alias write failed");
                 return None;
             }
+            resolve_write.commit_alias_except(caller_key);
             Some(work_id)
         }
         XwalkSearch::NotFound => {
@@ -1528,6 +1523,41 @@ mod tests {
     use super::*;
     use velvet_proto::WorkDomain;
     use velvet_proto::lenses::{EvidenceIds, EvidenceTitle};
+
+    #[tokio::test]
+    async fn movie_flight_and_durable_miss_both_precede_tmdb_details() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let origin = axum::Router::new().route("/movie/17", axum::routing::get({
+            let calls = calls.clone();
+            move || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                async {
+                    axum::Json(serde_json::json!({
+                        "title": "Fixture", "original_language": "ja",
+                        "genres": [{"id": 16, "name": "Animation"}],
+                    }))
+                }
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, origin).await.unwrap() });
+        let (mut state, _root) = warm_state(Some("fixture-tmdb")).await;
+        Arc::get_mut(&mut state).unwrap().config.tmdb_api_base = Some(format!("http://{address}"));
+
+        // Without an AniList plugin the lookup is retryable, but concurrent
+        // callers still coalesce into a single TMDb metadata request.
+        let link = || link_tmdb_movie(&state, 17, None, "Fixture", Some(2020), Some("ja"), &[], false, None);
+        assert_eq!(tokio::join!(link(), link()), (None, None));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        state.db.kv_set(&tmdb_movie_key(17), XWALK_NONE).await.unwrap();
+        assert_eq!(link().await, None);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        server.abort();
+    }
 
     /// A brain with a TMDb key whose API is unreachable and no AniList
     /// plugin: every forward link ends retryable, offline.

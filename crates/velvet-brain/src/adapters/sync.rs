@@ -671,6 +671,20 @@ pub(crate) async fn sync_adapter_timed(
         .await
         .map_err(|_| AdapterError::InvalidResponse)?;
 
+    // The complete crawl contains every live revision: changed and missing
+    // variants are invalidated while the inventory publication lock is held.
+    let tracked = state.adapters.byte_truth.tracked_variants(adapter_id);
+    if !tracked.is_empty() {
+        let live = updates.iter().flat_map(|item| &item.variants).filter_map(|entry| {
+            let variant = &entry.variant;
+            tracked.contains(&variant.variant_uid).then(|| (variant.variant_uid.as_str(), (
+                super::proxy::AdapterTickets::revision_digest(&variant.revision),
+                variant.size_bytes.max(0) as u64,
+            )))
+        }).collect();
+        state.adapters.byte_truth.reconcile(adapter_id, &live);
+    }
+
     state.db.import_adapter_watch_states(&watch_imports).await;
     times.publish_ms = ms_since(publish_started);
 

@@ -6,8 +6,8 @@
 //!   parsers in [`mkv`]/[`mp4`] over the fetched windows. It never reads
 //!   `Attachments` or `Cues` payloads, never blocks playback, and gives up
 //!   quietly at its 2.5 s deadline.
-//! * [`Prober::read_cue_index`] is the one exception, driven lazily by subtitle
-//!   auto-sync for a single file: it reads that file's `Cues` element (at most
+//! * [`Prober::read_cue_index`] and [`Prober::probe_with_cues`] read a single
+//!   file's `Cues` element on demand (at most
 //!   [`cues::MAX_CUES_BYTES`]) as a reference clock, under the same window,
 //!   buffer and deadline rules.
 //! * [`truth_from_facts`] reduces stored facts to the kernel's
@@ -35,7 +35,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore, watch};
 use tokio::time::Instant;
 use velvet_db::ReleaseFactsRow;
 use velvet_proto::MediaKind;
@@ -63,7 +63,10 @@ const MAX_BUFFERED: u64 = 8 * 1024 * 1024;
 /// Deadline for one lazy `Cues` read (subtitle auto-sync), queueing included.
 pub const CUES_BUDGET: Duration = Duration::from_millis(2_500);
 /// Probes in flight across the brain.
-const MAX_CONCURRENT_PROBES: usize = 4;
+const MAX_CONCURRENT_PROBES: usize = 6;
+const MAX_BACKGROUND_PROBES: usize = 3;
+const PROBE_FALLBACK: Duration = Duration::from_millis(1500);
+const MAX_DEFERRED_PROBES: usize = 32;
 /// OpenSubtitles hashes need distinct head and tail windows.
 const OS_HASH_MIN_SIZE: u64 = 128 * 1024;
 /// Header names a debrid resolve may ask us to forward on a probe.
@@ -94,6 +97,7 @@ pub struct Prober {
     http: reqwest::Client,
     allow_private: bool,
     permits: Arc<Semaphore>,
+    background: Semaphore,
     budget: Duration,
 }
 
@@ -122,7 +126,7 @@ impl RangeReply {
     }
 }
 
-fn coalesce_windows(mut windows: Vec<Window>) -> Vec<Window> {
+pub(crate) fn coalesce_windows(mut windows: Vec<Window>) -> Vec<Window> {
     if windows.len() <= 1 {
         return windows;
     }
@@ -211,6 +215,7 @@ impl Prober {
             http,
             allow_private,
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES)),
+            background: Semaphore::new(MAX_BACKGROUND_PROBES),
             budget: PROBE_BUDGET,
         }
     }
@@ -222,15 +227,33 @@ impl Prober {
     /// Probe one stream URL. Errors are expected (unsupported containers,
     /// slow CDNs, servers that ignore `Range`) and never reach the viewer.
     pub async fn probe(&self, url: &str, headers: &[(String, String)]) -> Result<ProbeReport> {
+        self.probe_inner(url, headers, self.budget, false, false).await.map(|(report, _)| report)
+    }
+
+    pub(crate) async fn probe_with_cues(
+        &self, url: &str, headers: &[(String, String)], budget: Duration,
+    ) -> Result<(ProbeReport, Option<CueRead>)> {
+        self.probe_inner(url, headers, budget, true, false).await
+    }
+
+    async fn probe_inner(
+        &self, url: &str, headers: &[(String, String)], budget: Duration,
+        include_cues: bool, background: bool,
+    ) -> Result<(ProbeReport, Option<CueRead>)> {
         let started = Instant::now();
-        let deadline = started + self.budget;
+        let deadline = started + budget;
         if !self.allow_private {
             velvet_artwork::validate_artwork_url(url).context("stream url is not probeable")?;
         }
-        let _permit = tokio::time::timeout_at(deadline, self.permits.acquire())
-            .await
-            .map_err(|_| anyhow!("preflight queue timed out"))?
-            .map_err(|_| anyhow!("preflight closed"))?;
+        let _background = background.then(|| self.background.try_acquire()).transpose()
+            .context("background preflight busy")?;
+        let _permit = if background {
+            self.permits.try_acquire().context("preflight busy")?
+        } else {
+            tokio::time::timeout_at(deadline, self.permits.acquire()).await
+                .map_err(|_| anyhow!("preflight queue timed out"))?
+                .context("preflight closed")?
+        };
 
         let head = self.fetch(url, headers, 0, HEAD_WINDOW, deadline).await?;
         let mut sparse = SparseBytes::new(head.total);
@@ -250,12 +273,12 @@ impl Prober {
                     size_bytes: total,
                     ..ContainerFacts::default()
                 };
-                return Ok(ProbeReport {
+                return Ok((ProbeReport {
                     facts,
                     os_file_hash: None,
                     windows,
                     elapsed: started.elapsed(),
-                });
+                }, None));
             }
         };
 
@@ -340,7 +363,7 @@ impl Prober {
                         && reply.bytes.len() as u64 == HEAD_WINDOW
                     {
                         saved_tail = Some((offset, reply.bytes.clone()));
-                        if ready.is_none() {
+                        if ready.is_none() || include_cues {
                             sparse.insert(offset, reply.bytes);
                             inserted_parser = true;
                         }
@@ -374,12 +397,12 @@ impl Prober {
             })
         });
         facts.size_bytes = facts.size_bytes.or(total);
-        Ok(ProbeReport {
-            facts,
-            os_file_hash,
-            windows,
-            elapsed: started.elapsed(),
-        })
+        let cue_read = if include_cues && partial_ok && facts.cues == CuesState::Present {
+            self.read_cues_from_sparse(url, headers, deadline, sparse, validator, windows).await.ok()
+        } else {
+            None
+        };
+        Ok((ProbeReport { facts, os_file_hash, windows, elapsed: started.elapsed() }, cue_read))
     }
 
     /// Read one MKV's `Cues` index (and the `Info`/`Tracks` it needs) for subtitle
@@ -405,14 +428,19 @@ impl Prober {
         if !head.partial {
             bail!("server ignores Range");
         }
-        let total = head.total;
-        let mut validator = head.validator;
-        let mut sparse = SparseBytes::new(total);
+        let mut sparse = SparseBytes::new(head.total);
         sparse.insert(0, head.bytes);
+        self.read_cues_from_sparse(url, headers, deadline, sparse, head.validator, 1).await
+    }
+
+    async fn read_cues_from_sparse(
+        &self, url: &str, headers: &[(String, String)], deadline: Instant,
+        mut sparse: SparseBytes, mut validator: Option<String>, mut windows: usize,
+    ) -> Result<CueRead> {
         if sniff(sparse.available_from(0)) != Container::Mkv {
             bail!("not matroska");
         }
-        let mut windows = 1;
+        let total = sparse.total_size;
         loop {
             let needs = match cues::read_cues(&sparse) {
                 cues::CueStep::Done(index) => {
@@ -435,7 +463,9 @@ impl Prober {
                     Some(size) => len.min(size - offset),
                     None => len,
                 };
-                if !batch.reserve(offset, len.min(MAX_NEED)) {
+                let len = len.min(MAX_NEED);
+                let covered = len.min(sparse.available_from(offset).len() as u64);
+                if covered < len && !batch.reserve(offset + covered, len - covered) {
                     break;
                 }
             }
@@ -1391,6 +1421,7 @@ pub struct PlaybackAttempt {
     pub file_key: i64,
     pub device_model: String,
     pub reported: bool,
+    pub(crate) adapter: Option<crate::adapters::byte_truth::Key>,
 }
 
 /// Bounded insertion-ordered map (oldest evicted first).
@@ -1495,7 +1526,7 @@ pub struct PreflightService {
     pub accounts: Arc<accounts::AccountSnapshots>,
     attempts: Mutex<Bounded<String, PlaybackAttempt>>,
     by_filename: Mutex<Bounded<String, (String, i64)>>,
-    probing: Mutex<HashSet<(String, i64)>>,
+    probing: Mutex<PendingProbes>,
     last_prune: Mutex<Option<std::time::Instant>>,
     /// Torrents a resolve found through the TMDb-numbered retry, by media,
     /// TMDb episode and hash: their files are numbered like TMDb, so a play
@@ -1506,8 +1537,53 @@ pub struct PreflightService {
     native_numbering: Mutex<Bounded<String, NativeNumbering>>,
 }
 
-/// Callback invoked with the probed release's `info_hash` after facts persist.
-pub type OnFactsStored = Arc<dyn Fn(&str) + Send + Sync>;
+#[derive(Default)]
+struct PendingProbes {
+    keys: HashSet<(String, i64)>,
+    signals: HashMap<String, watch::Sender<ProbeSignal>>,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum ProbeSignal {
+    Pending,
+    Started,
+    Cancelled,
+}
+
+pub(crate) struct ProbeJob {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub info_hash: String,
+    pub file_key: i64,
+    pub attempt_id: Option<String>,
+    pub resolve_cache: Arc<crate::prefetch::PrefetchCoordinator>,
+    /// In-process observer used by the replay to wait for the exact commit.
+    pub stored: Option<Arc<Notify>>,
+}
+
+struct PendingProbe {
+    service: Arc<PreflightService>,
+    key: (String, i64),
+    attempt_id: Option<String>,
+}
+
+impl Drop for PendingProbe {
+    fn drop(&mut self) {
+        let mut probing = self.service.probing.lock().unwrap_or_else(|e| e.into_inner());
+        probing.keys.remove(&self.key);
+        if let Some(attempt) = &self.attempt_id {
+            probing.signals.remove(attempt);
+        }
+    }
+}
+
+fn probe_settled(row: &ReleaseFactsRow) -> bool {
+    let hash_due = row.size_bytes.is_some_and(|size| size >= OS_HASH_MIN_SIZE as i64);
+    let cues_done = row.container != "mkv" || row.has_cues != CuesState::Unknown.as_db();
+    let complete = row.evidence & EVIDENCE_TRACKS_COMPLETE != 0
+        && cues_done && (row.os_file_hash.is_some() || !hash_due);
+    complete || Utc::now() - row.probed_at < chrono::Duration::hours(1)
+}
 
 impl PreflightService {
     pub fn new() -> Result<Self> {
@@ -1523,7 +1599,7 @@ impl PreflightService {
             accounts: Arc::default(),
             attempts: Mutex::new(Bounded::new(ATTEMPT_CAPACITY)),
             by_filename: Mutex::new(Bounded::new(FILENAME_CAPACITY)),
-            probing: Mutex::new(HashSet::new()),
+            probing: Mutex::default(),
             last_prune: Mutex::new(None),
             tmdb_numbered: Mutex::new(Marks::default()),
             native_numbering: Mutex::new(Bounded::new(TMDB_NUMBERED_CAPACITY)),
@@ -1609,12 +1685,21 @@ impl PreflightService {
             file_key,
             device_model: device_model.to_string(),
             reported: false,
+            adapter: None,
         };
         self.attempts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), attempt);
         id
+    }
+
+    pub(crate) fn note_adapter_attempt(&self, playback_id: &str, source: &crate::adapters::AdapterSource) {
+        if let Some(attempt) = self.attempts.lock().unwrap_or_else(|e| e.into_inner())
+            .get_mut(&playback_id.to_string())
+        {
+            attempt.adapter = Some(source.into());
+        }
     }
 
     /// Claim the single terminal report an attempt may make. `None` when the id
@@ -1661,94 +1746,90 @@ impl PreflightService {
             .cloned()
     }
 
-    /// Probe a resolved URL in the background and store its facts, unless facts
-    /// already exist or the same file is being probed. Never fails playback.
-    pub fn spawn_probe(
+    pub(crate) fn playback_probe_signal(&self, playback_id: &str, cancelled: bool) {
+        let probes = self.probing.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sender) = probes.signals.get(playback_id) {
+            sender.send_if_modified(|signal| {
+                match (*signal, cancelled) {
+                    (ProbeSignal::Cancelled, _) | (ProbeSignal::Started, false) => false,
+                    (_, true) => { *signal = ProbeSignal::Cancelled; true }
+                    (_, false) => { *signal = ProbeSignal::Started; true }
+                }
+            });
+        }
+    }
+
+    /// Check deduplication and settled facts before allocating a deferred task.
+    /// Network reads stay off the playback request and use background permits.
+    pub(crate) async fn spawn_probe(
         self: &Arc<Self>,
         db: velvet_db::VelvetDb,
-        url: String,
-        headers: Vec<(String, String)>,
-        info_hash: String,
-        file_key: i64,
-        on_stored: Option<OnFactsStored>,
+        job: ProbeJob,
     ) {
-        let key = (normalize_hash(&info_hash), file_key);
-        if !self
-            .probing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.clone())
-        {
-            return;
-        }
-        // Clears the in-flight key however the task ends (panics included).
-        struct InFlight(Arc<PreflightService>, (String, i64));
-        impl Drop for InFlight {
-            fn drop(&mut self) {
-                self.0
-                    .probing
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&self.1);
+        let key = (normalize_hash(&job.info_hash), job.file_key);
+        let (sender, mut signal) = watch::channel(ProbeSignal::Pending);
+        let guard = {
+            let mut probes = self.probing.lock().unwrap_or_else(|e| e.into_inner());
+            if probes.keys.len() >= MAX_DEFERRED_PROBES || !probes.keys.insert(key.clone()) {
+                return;
             }
-        }
-        let guard = InFlight(self.clone(), key);
+            if let Some(attempt) = &job.attempt_id {
+                probes.signals.insert(attempt.clone(), sender.clone());
+            }
+            PendingProbe { service: self.clone(), key, attempt_id: job.attempt_id.clone() }
+        };
         tokio::spawn(async move {
-            let key = guard.1.clone();
-            let service = guard.0.clone();
-            // Complete facts are immutable. A partial row (a probe that hit its
-            // budget) may be filled in again after a cool-down.
-            // Settled means every read the probe makes succeeded: the track
-            // inventory, the Cues lookup and (for files of 128 KiB or more)
-            // the OpenSubtitles tail. Anything less is retried after an hour.
-            let existing = db
-                .release_facts(std::slice::from_ref(&key))
-                .await
-                .map(|mut rows| rows.remove(&key));
-            let settled = match &existing {
-                Ok(Some(row)) => {
-                    let hash_due = row.size_bytes.is_some_and(|s| s >= OS_HASH_MIN_SIZE as i64);
-                    // Only Matroska has a Cues lookup to complete.
-                    let cues_done =
-                        row.container != "mkv" || row.has_cues != CuesState::Unknown.as_db();
-                    let complete = row.evidence & EVIDENCE_TRACKS_COMPLETE != 0
-                        && cues_done
-                        && (row.os_file_hash.is_some() || !hash_due);
-                    complete || Utc::now() - row.probed_at < chrono::Duration::hours(1)
-                }
-                Ok(None) => false,
-                Err(_) => true,
-            };
-            if !settled {
-                match service.prober.probe(&url, &headers).await {
-                    Ok(report) => {
-                        let fresh = facts_row(&key.0, key.1, &report);
-                        // A retry fills gaps; it never erases what a fuller probe verified.
-                        let row = match existing {
-                            Ok(Some(old)) => merge_facts(old, fresh),
-                            _ => fresh,
-                        };
-                        tracing::debug!(
-                            container = row.container,
-                            windows = report.windows,
-                            elapsed_ms = report.elapsed.as_millis() as u64,
-                            "preflight stored release facts"
-                        );
-                        match db.upsert_release_facts(&row).await {
-                            Ok(()) => {
-                                if let Some(callback) = on_stored.as_ref() {
-                                    callback(&key.0);
-                                }
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "failed to store release facts");
-                            }
-                        }
-                    }
-                    Err(err) => tracing::debug!(error = %err, "preflight probe skipped"),
-                }
+            // Keep a sender for clients that do not supply an attempt id.
+            let _sender = sender;
+            let Ok(mut existing) = db.release_facts(std::slice::from_ref(&guard.key)).await else { return };
+            let existing = existing.remove(&guard.key);
+            if existing.as_ref().is_some_and(probe_settled) {
+                return;
             }
-            drop(guard);
+            if job.stored.is_none() {
+                let _ = tokio::time::timeout(PROBE_FALLBACK, signal.wait_for(|v| *v != ProbeSignal::Pending)).await;
+            }
+            if *signal.borrow() == ProbeSignal::Cancelled {
+                return;
+            }
+            let prober = &guard.service.prober;
+            let report = tokio::select! {
+                biased;
+                _ = signal.wait_for(|v| *v == ProbeSignal::Cancelled) => return,
+                result = prober.probe_inner(&job.url, &job.headers, prober.budget, false, true) => result,
+            };
+            let (report, _) = match report {
+                Ok(result) => result,
+                Err(error) => {
+                    tracing::debug!(%error, "preflight probe skipped");
+                    return;
+                }
+            };
+            let fresh = facts_row(&guard.key.0, guard.key.1, &report);
+            let row = match existing {
+                Some(old) => merge_facts(old, fresh),
+                None => fresh,
+            };
+            if *signal.borrow() == ProbeSignal::Cancelled {
+                return;
+            }
+            let write = job.resolve_cache.begin_info_hash_write(&guard.key.0);
+            let stored = db.upsert_release_facts(&row).await;
+            drop(write);
+            match stored {
+                Ok(()) => {
+                    tracing::debug!(
+                        container = row.container,
+                        windows = report.windows,
+                        elapsed_ms = report.elapsed.as_millis() as u64,
+                        "preflight stored release facts"
+                    );
+                    if let Some(signal) = job.stored {
+                        signal.notify_one();
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "failed to store release facts"),
+            }
         });
     }
 }

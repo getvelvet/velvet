@@ -1409,11 +1409,16 @@ async fn resolve_stream(
     } else {
         None
     };
-    match state
-        .resolve_streams_with_bitrate(request, screen_bitrate)
-        .await
-    {
+    let priority = if prefetch {
+        crate::preflight::budget::Priority::Background
+    } else {
+        crate::preflight::budget::Priority::Interactive
+    };
+    match state.resolve_streams_with_priority(request, screen_bitrate, priority).await {
         Ok(resp) => Ok(Json(resp).into_response()),
+        Err(err) if err.is::<crate::preflight::oracle::SpeculativeDebridDenied>() => {
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
         Err(_) if prefetch => {
             state.prefetch.record_prefetch_failure();
             Ok(StatusCode::NO_CONTENT.into_response())
@@ -2008,7 +2013,11 @@ async fn play_stream_inner(
             Some(id) => state.db.get_device(id).await.ok().flatten().map(|d| d.model),
             None => None,
         };
-        let attempt = model.map(|model| state.preflight.register_attempt(&adapter_src.facts_hash, 0, &model));
+        let attempt = model.map(|model| {
+            let id = state.preflight.register_attempt(&adapter_src.facts_hash, 0, &model);
+            state.preflight.note_adapter_attempt(&id, &adapter_src);
+            id
+        });
         return Ok(PlayOutcome {
             body: json!({
                 "direct_url": url,
@@ -2684,6 +2693,11 @@ async fn after_debrid_play(
     if let Some(name) = playback.filename.as_deref() {
         state.preflight.remember_filename(name, info_hash, key);
     }
+    let model = match device_id {
+        Some(id) => state.db.get_device(id).await.ok().flatten().map(|profile| profile.model),
+        None => None,
+    };
+    let attempt = model.map(|model| state.preflight.register_attempt(info_hash, key, &model));
     // Probe only from the viewer's own network: a debrid sees one public IP,
     // never the brain at home and a remote TV at once.
     let local_peer = peer.is_some_and(crate::preflight::peer_on_lan) || state.preflight.prober().allows_private();
@@ -2692,27 +2706,17 @@ async fn after_debrid_play(
         state
             .subsync
             .remember_stream(&crate::preflight::normalize_hash(info_hash), key, peer, &playback.direct_url, &playback.headers);
-        // Defer background preflight probing past the initial play-start burst so its separate
-        // HTTP client never competes with the TV / LAN ignition for first-frame WAN bandwidth.
-        let preflight = state.preflight.clone();
-        let invalidate_state = state.clone();
-        let db = state.db.clone();
-        let probe_url = playback.direct_url.clone();
-        let probe_headers = playback.headers.clone();
-        let probe_hash = info_hash.to_string();
-        let on_stored: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |hash| {
-            invalidate_state.prefetch.invalidate_for_info_hash(hash);
-        });
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(4)).await;
-            preflight.spawn_probe(db, probe_url, probe_headers, probe_hash, key, Some(on_stored));
-        });
+        state.preflight.spawn_probe(state.db.clone(), crate::preflight::ProbeJob {
+            url: playback.direct_url.clone(),
+            headers: playback.headers.clone(),
+            info_hash: info_hash.to_owned(),
+            file_key: key,
+            attempt_id: attempt.clone(),
+            resolve_cache: state.prefetch.clone(),
+            stored: None,
+        }).await;
     }
-    let model = match device_id {
-        Some(id) => state.db.get_device(id).await.ok().flatten().map(|profile| profile.model),
-        None => None,
-    };
-    (Some(key), model.map(|model| state.preflight.register_attempt(info_hash, key, &model)))
+    (Some(key), attempt)
 }
 
 #[derive(Deserialize)]
@@ -2812,9 +2816,9 @@ async fn playback_outcome(
             state.preflight.debrid_routes.release_failed_attempt(id);
         }
     }
-    let (info_hash, file_idx, device_model) = match attempt_id {
+    let (info_hash, file_idx, device_model, adapter) = match attempt_id {
         Some(id) => match state.preflight.claim_attempt(id) {
-            Some(attempt) => (attempt.info_hash, attempt.file_key, attempt.device_model),
+            Some(attempt) => (attempt.info_hash, attempt.file_key, attempt.device_model, attempt.adapter),
             // Unknown, expired or already reported: never double-count.
             None => return Ok(Json(json!({ "ok": true, "recorded": false }))),
         },
@@ -2842,9 +2846,19 @@ async fn playback_outcome(
                 .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "device is not registered"))?;
             let kind = kind_for_media(request.media_id.as_deref(), request.season, request.episode);
             let key = crate::preflight::file_key(kind, request.file_idx, request.season, request.episode);
-            (hash, key, profile.model)
+            (hash, key, profile.model, None)
         }
     };
+    if kind == velvet_db::PlaybackOutcomeKind::NetworkError
+        && let Some(id) = attempt_id
+    {
+        state.preflight.playback_probe_signal(id, true);
+    }
+    if kind == velvet_db::PlaybackOutcomeKind::DecoderError
+        && let Some(key) = adapter.as_ref()
+    {
+        state.adapters.byte_truth.invalidate_variant(key);
+    }
     let report = velvet_db::OutcomeReport {
         info_hash,
         file_idx,
@@ -2863,12 +2877,9 @@ async fn playback_outcome(
     let write_state = state.clone();
     let attempt = attempt_id.map(str::to_owned);
     let written = tokio::spawn(async move {
+        let write = write_state.prefetch.begin_info_hash_write(&report.info_hash);
         let result = write_state.db.record_release_outcome(&report).await;
-        if result.is_ok() {
-            write_state
-                .prefetch
-                .invalidate_for_info_hash(&report.info_hash);
-        }
+        drop(write);
         if result.is_err()
             && let Some(id) = attempt.as_deref()
         {

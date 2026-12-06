@@ -12,19 +12,24 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::time::Instant;
 
 use anyhow::Result;
+use futures::future::BoxFuture;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use velvet_proto::{MediaKind, StreamResolveRequest, StreamResolveResponse};
 
 /// HTTP header sent by clients on speculative focus-dwell / Detail warm-up requests.
 pub const PREFETCH_HEADER: &str = "x-velvet-prefetch";
 
-const DEFAULT_RESOLVE_CACHE_TTL: Duration = Duration::from_secs(45);
-const DEFAULT_MAX_CACHE_ENTRIES: usize = 64;
+// The replay sweep ties FIFO and SLRU at these limits on both traces.
+const DEFAULT_RESOLVE_CACHE_TTL: Duration = Duration::from_secs(120);
+const DEFAULT_MAX_CACHE_ENTRIES: usize = 256;
 const DEFAULT_MAX_CONCURRENT_PREFETCH: usize = 2;
 const DEFAULT_BACKOFF_DURATION: Duration = Duration::from_secs(60);
+const MAX_WRITE_FENCE_WAIT: Duration = Duration::from_millis(500);
+const MAX_RANK_RETRIES: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ResolveKey {
@@ -81,7 +86,9 @@ impl ResolveKey {
 #[derive(Debug, Clone)]
 struct CachedResolve {
     stored_at: Instant,
-    response: StreamResolveResponse,
+    used: u64,
+    protected: bool,
+    response: Arc<StreamResolveResponse>,
 }
 
 #[derive(Debug, Default)]
@@ -103,12 +110,13 @@ pub struct PrefetchStatsSnapshot {
 }
 
 pub struct PrefetchCoordinator {
-    resolve_cache: Mutex<HashMap<ResolveKey, CachedResolve>>,
-    in_flight: Arc<Mutex<HashMap<ResolveKey, Arc<Notify>>>>,
+    resolves: Arc<Mutex<Resolves>>,
+    writes_finished: Arc<Notify>,
     speculative_slots: Arc<Semaphore>,
     backoff_until: Mutex<Option<Instant>>,
     resolve_ttl: Duration,
     max_cache_entries: usize,
+    segmented: bool,
     backoff_duration: Duration,
     stats: PrefetchStats,
 }
@@ -136,15 +144,27 @@ impl PrefetchCoordinator {
         backoff_duration: Duration,
     ) -> Self {
         Self {
-            resolve_cache: Mutex::new(HashMap::new()),
-            in_flight: Arc::new(Mutex::new(HashMap::new())),
+            resolves: Arc::default(),
+            writes_finished: Arc::default(),
             speculative_slots: Arc::new(Semaphore::new(max_concurrent_prefetch.max(1))),
             backoff_until: Mutex::new(None),
             resolve_ttl,
             max_cache_entries: max_cache_entries.max(1),
+            segmented: false,
             backoff_duration,
             stats: PrefetchStats::default(),
         }
+    }
+
+    pub(crate) fn with_policy(ttl: Duration, entries: usize, segmented: bool) -> Self {
+        let mut coordinator = Self::with_limits(
+            ttl,
+            entries,
+            DEFAULT_MAX_CONCURRENT_PREFETCH,
+            DEFAULT_BACKOFF_DURATION,
+        );
+        coordinator.segmented = segmented;
+        coordinator
     }
 
     pub fn stats(&self) -> PrefetchStatsSnapshot {
@@ -190,122 +210,310 @@ impl PrefetchCoordinator {
         *until = Some(Instant::now() + self.backoff_duration);
     }
 
-    pub fn get_cached_resolve(&self, key: &ResolveKey) -> Option<StreamResolveResponse> {
-        let now = Instant::now();
-        let mut cache = self.resolve_cache.lock().unwrap();
-        let entry = cache.get(key)?;
-        if now.saturating_duration_since(entry.stored_at) >= self.resolve_ttl {
-            cache.remove(key);
-            return None;
-        }
-        self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
-        let mut response = entry.response.clone();
-        response.elapsed_ms = 0;
-        Some(response)
-    }
-
-    pub fn store_cached_resolve(&self, key: ResolveKey, response: &StreamResolveResponse) {
-        // Never cache empty candidate lists so transient scraper misses retry cleanly.
-        if response.candidates.is_empty() {
-            return;
-        }
-        let now = Instant::now();
-        let mut cache = self.resolve_cache.lock().unwrap();
-        cache.retain(|_, v| now.saturating_duration_since(v.stored_at) < self.resolve_ttl);
-        if cache.len() >= self.max_cache_entries
-            && !cache.contains_key(&key)
-            && let Some(oldest) = cache
-                .iter()
-                .min_by_key(|(_, v)| v.stored_at)
-                .map(|(k, _)| k.clone())
-        {
-            cache.remove(&oldest);
-        }
-        cache.insert(
-            key,
-            CachedResolve {
-                stored_at: now,
-                response: response.clone(),
-            },
-        );
-    }
-
-    /// Evict cached resolves containing `info_hash` so fresh byte-truth / playback
-    /// outcomes feed immediately into the next resolve instead of waiting out the TTL.
-    pub fn invalidate_for_info_hash(&self, info_hash: &str) {
-        let needle = info_hash.trim();
-        if needle.is_empty() {
-            return;
-        }
-        let mut cache = self.resolve_cache.lock().unwrap();
-        cache.retain(|_, entry| {
-            !entry.response.candidates.iter().any(|c| {
-                c.info_hash
+    /// Fence a DB write from before its first await through commit or cancellation.
+    /// Existing hits containing this hash are evicted when the write starts.
+    pub(crate) fn begin_info_hash_write(&self, hash: &str) -> ResolveWrite {
+        self.begin_write(None, |_, entry| {
+            entry.response.candidates.iter().any(|candidate| {
+                candidate
+                    .info_hash
                     .as_deref()
-                    .is_some_and(|h| h.eq_ignore_ascii_case(needle))
+                    .is_some_and(|h| h.eq_ignore_ascii_case(hash))
             })
-        });
+        })
+    }
+
+    /// Link mutations affect gathering as well as ranking. Fence the write and
+    /// ask affected flights to gather again, including flights started mid-write.
+    pub(crate) fn begin_movie_alias_write(
+        &self,
+        tmdb: u64,
+        anilist: u64,
+        work: i64,
+    ) -> ResolveWrite {
+        let keys = [
+            format!("movie:{tmdb}"),
+            format!("al:{anilist}"),
+            format!("work:{work}"),
+        ];
+        self.begin_write(Some(keys.clone()), |key, _| keys.contains(&key.media_id))
+    }
+
+    fn begin_write(
+        &self,
+        movie_keys: Option<[String; 3]>,
+        invalidated: impl Fn(&ResolveKey, &CachedResolve) -> bool,
+    ) -> ResolveWrite {
+        let mut state = self.resolves.lock().unwrap();
+        state.writes += 1;
+        state.revision += 1;
+        state.cache.retain(|key, entry| !invalidated(key, entry));
+        ResolveWrite {
+            state: Arc::clone(&self.resolves),
+            notify: Arc::clone(&self.writes_finished),
+            movie_keys,
+        }
     }
 
     pub fn clear_resolve_cache(&self) {
-        self.resolve_cache.lock().unwrap().clear();
+        let mut state = self.resolves.lock().unwrap();
+        state.cache.clear();
+        for flight in state.flights.values_mut() {
+            flight.regather = true;
+        }
     }
 
-    /// Deduplicates concurrent resolves for `key` and serves warm results within TTL.
-    /// An RAII guard ensures cancelled leaders always wake followers so interactive clicks never hang.
-    pub async fn resolve_single_flight<F, Fut>(
+    /// Register a leader, join a leader, or clone a cache handle under one lock.
+    /// Gathering can do remote I/O. Only ranking is repeated after a facts/outcome write.
+    pub(crate) async fn resolve_gathered<P, G, Gather, R, H, Hook>(
         &self,
         key: ResolveKey,
-        mut work: F,
+        mut gather: G,
+        rank: R,
+        mut after_rank: H,
     ) -> Result<StreamResolveResponse>
     where
-        F: FnMut() -> Fut,
-        Fut: Future<Output = Result<StreamResolveResponse>>,
+        G: FnMut() -> Gather,
+        Gather: Future<Output = Result<P>>,
+        R: for<'a> Fn(&'a P) -> BoxFuture<'a, Result<StreamResolveResponse>>,
+        H: FnMut() -> Hook,
+        Hook: Future<Output = ()>,
     {
-        loop {
-            if let Some(cached) = self.get_cached_resolve(&key) {
-                return Ok(cached);
-            }
-            let wait_for = {
-                let mut map = self.in_flight.lock().unwrap();
-                if let Some(notify) = map.get(&key) {
-                    let notify = Arc::clone(notify);
-                    Some(notify.notified_owned())
+        let guard = loop {
+            let access = {
+                let mut state = self.resolves.lock().unwrap();
+                let cached = state
+                    .cache
+                    .get(&key)
+                    .filter(|e| e.stored_at.elapsed() < self.resolve_ttl);
+                if let Some(entry) = cached {
+                    CacheAccess::Hit(Arc::clone(&entry.response))
+                } else if let Some(flight) = state.flights.get(&key) {
+                    let mut wait = Box::pin(flight.notify.clone().notified_owned());
+                    wait.as_mut().enable();
+                    CacheAccess::Wait(wait)
                 } else {
-                    map.insert(key.clone(), Arc::new(Notify::new()));
-                    None
+                    state.cache.remove(&key);
+                    state.flights.insert(key.clone(), Flight::default());
+                    CacheAccess::Lead
                 }
             };
-            if let Some(notified) = wait_for {
-                self.stats.in_flight_joins.fetch_add(1, Ordering::Relaxed);
-                notified.await;
-                continue;
+            match access {
+                CacheAccess::Hit(entry) => {
+                    let mut response = (*entry).clone();
+                    response.elapsed_ms = 0;
+                    // Recheck after cloning in case an invalidator ran on another worker.
+                    let mut state = self.resolves.lock().unwrap();
+                    if state
+                        .cache
+                        .get(&key)
+                        .is_some_and(|e| Arc::ptr_eq(&e.response, &entry))
+                    {
+                        if self.segmented {
+                            state.touch(&key, self.max_cache_entries * 3 / 4);
+                        }
+                        self.stats.cache_hits.fetch_add(1, Ordering::Relaxed);
+                        return Ok(response);
+                    }
+                }
+                CacheAccess::Wait(wait) => {
+                    self.stats.in_flight_joins.fetch_add(1, Ordering::Relaxed);
+                    wait.await;
+                }
+                CacheAccess::Lead => {
+                    break InFlightGuard {
+                        state: &self.resolves,
+                        key: &key,
+                    };
+                }
             }
+        };
 
-            let guard = InFlightGuard {
-                map: Arc::clone(&self.in_flight),
-                key: key.clone(),
-            };
-            let result = work().await;
-            if let Ok(resp) = result.as_ref() {
-                self.store_cached_resolve(key, resp);
+        'gather: loop {
+            {
+                let mut state = self.resolves.lock().unwrap();
+                state.flights.get_mut(&key).unwrap().regather = false;
             }
-            drop(guard);
-            return result;
+            let gathered = gather().await?;
+            let mut rank_attempts = 0usize;
+            loop {
+                let write_deadline = Instant::now() + MAX_WRITE_FENCE_WAIT;
+                let mut fenced_revision = None;
+                loop {
+                    let wait = {
+                        let state = self.resolves.lock().unwrap();
+                        if state.flights[&key].regather {
+                            continue 'gather;
+                        }
+                        if state.writes == 0 {
+                            fenced_revision = Some(state.revision);
+                            break;
+                        }
+                        let mut wait = Box::pin(self.writes_finished.clone().notified_owned());
+                        wait.as_mut().enable();
+                        wait
+                    };
+                    if tokio::time::timeout_at(write_deadline, wait).await.is_err() {
+                        break;
+                    }
+                }
+
+                let response = rank(&gathered).await?;
+                after_rank().await;
+                rank_attempts += 1;
+                let Some(revision) = fenced_revision else {
+                    // A slow unrelated write held the fence past MAX_WRITE_FENCE_WAIT:
+                    // return fresh-enough data immediately without caching it.
+                    drop(guard);
+                    return Ok(response);
+                };
+                let cached = cacheable(&response).then(|| Arc::new(response.clone()));
+                let mut state = self.resolves.lock().unwrap();
+                if state.flights[&key].regather {
+                    continue 'gather;
+                }
+                if state.revision != revision {
+                    if rank_attempts < MAX_RANK_RETRIES {
+                        continue;
+                    }
+                    drop(state);
+                    drop(guard);
+                    return Ok(response);
+                }
+                if let Some(response) = cached {
+                    self.store(&mut state, key.clone(), response);
+                }
+                drop(state);
+                drop(guard);
+                return Ok(response);
+            }
+        }
+    }
+
+    fn store(&self, state: &mut Resolves, key: ResolveKey, response: Arc<StreamResolveResponse>) {
+        let now = Instant::now();
+        state
+            .cache
+            .retain(|_, entry| now.duration_since(entry.stored_at) < self.resolve_ttl);
+        if !state.cache.contains_key(&key)
+            && state.cache.len() >= self.max_cache_entries
+            && let Some(oldest) = state
+                .cache
+                .iter()
+                .min_by_key(|(_, entry)| (entry.protected, entry.used))
+                .map(|(key, _)| key.clone())
+        {
+            state.cache.remove(&oldest);
+        }
+        state.used += 1;
+        state.cache.insert(
+            key,
+            CachedResolve {
+                stored_at: now,
+                used: state.used,
+                protected: false,
+                response,
+            },
+        );
+    }
+}
+
+fn cacheable(response: &StreamResolveResponse) -> bool {
+    !response.candidates.is_empty()
+        && response
+            .candidates
+            .iter()
+            .chain(response.auto_play.iter())
+            .all(|candidate| candidate.direct_url.as_deref().is_none_or(str::is_empty))
+}
+
+#[derive(Default)]
+struct Resolves {
+    cache: HashMap<ResolveKey, CachedResolve>,
+    flights: HashMap<ResolveKey, Flight>,
+    revision: u64,
+    writes: usize,
+    used: u64,
+}
+
+impl Resolves {
+    fn touch(&mut self, key: &ResolveKey, protected_limit: usize) {
+        self.used += 1;
+        let entry = self.cache.get_mut(key).expect("cache hit still current");
+        let promoted = !entry.protected;
+        entry.protected = true;
+        entry.used = self.used;
+        if promoted
+            && self.cache.values().filter(|entry| entry.protected).count() > protected_limit
+            && let Some(oldest) = self
+                .cache
+                .values_mut()
+                .filter(|entry| entry.protected)
+                .min_by_key(|entry| entry.used)
+        {
+            oldest.protected = false;
         }
     }
 }
 
-struct InFlightGuard {
-    map: Arc<Mutex<HashMap<ResolveKey, Arc<Notify>>>>,
-    key: ResolveKey,
+#[derive(Default)]
+struct Flight {
+    notify: Arc<Notify>,
+    regather: bool,
 }
 
-impl Drop for InFlightGuard {
+enum CacheAccess {
+    Hit(Arc<StreamResolveResponse>),
+    Wait(std::pin::Pin<Box<tokio::sync::futures::OwnedNotified>>),
+    Lead,
+}
+
+pub(crate) struct ResolveWrite {
+    state: Arc<Mutex<Resolves>>,
+    notify: Arc<Notify>,
+    movie_keys: Option<[String; 3]>,
+}
+
+impl ResolveWrite {
+    #[cfg(test)]
+    pub(crate) fn commit_alias(self) {
+        self.commit_alias_except(None);
+    }
+
+    pub(crate) fn commit_alias_except(self, caller: Option<&ResolveKey>) {
+        if let Some(keys) = &self.movie_keys {
+            let mut state = self.state.lock().unwrap();
+            for (key, flight) in &mut state.flights {
+                if caller.is_some_and(|c| c == key) {
+                    continue;
+                }
+                flight.regather |= keys.contains(&key.media_id);
+            }
+        }
+    }
+}
+
+impl Drop for ResolveWrite {
     fn drop(&mut self) {
-        let notify = self.map.lock().unwrap().remove(&self.key);
-        if let Some(notify) = notify {
-            notify.notify_waiters();
+        let mut state = self.state.lock().unwrap();
+        state.revision += 1;
+        state.writes -= 1;
+        if state.writes == 0 {
+            self.notify.notify_waiters();
+        }
+    }
+}
+
+struct InFlightGuard<'a> {
+    state: &'a Mutex<Resolves>,
+    key: &'a ResolveKey,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let flight = self.state.lock().unwrap().flights.remove(self.key);
+        if let Some(flight) = flight {
+            flight.notify.notify_waiters();
         }
     }
 }
@@ -314,6 +522,26 @@ impl Drop for InFlightGuard {
 mod tests {
     use super::*;
     use velvet_proto::{ExternalIds, OpticalAudioBadge, ParsedRelease, StreamCandidate};
+
+    impl PrefetchCoordinator {
+        async fn resolve_single_flight<F, Fut>(
+            &self,
+            key: ResolveKey,
+            work: F,
+        ) -> Result<StreamResolveResponse>
+        where
+            F: FnMut() -> Fut,
+            Fut: Future<Output = Result<StreamResolveResponse>>,
+        {
+            self.resolve_gathered(
+                key,
+                work,
+                |response| Box::pin(async { Ok(response.clone()) }),
+                || std::future::ready(()),
+            )
+            .await
+        }
+    }
 
     fn sample_request(media_id: &str) -> StreamResolveRequest {
         StreamResolveRequest {
@@ -370,6 +598,139 @@ mod tests {
             elapsed_ms: 420,
             original_language: Some("en".to_string()),
         }
+    }
+
+    #[tokio::test]
+    async fn committed_write_reuses_gathered_candidates_and_wakes_follower_with_fresh_rank() {
+        let coordinator = Arc::new(PrefetchCoordinator::new());
+        let key = ResolveKey::from_request(&sample_request("movie:1"), None);
+        let notify = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let commits = Arc::new(AtomicU64::new(0));
+        let gathered = Arc::new(AtomicU64::new(0));
+        let task = {
+            let coordinator = coordinator.clone();
+            let key = key.clone();
+            let notify = notify.clone();
+            let release = release.clone();
+            let commits = commits.clone();
+            let gathered = gathered.clone();
+            tokio::spawn(async move {
+                coordinator
+                    .resolve_gathered(
+                        key,
+                        || {
+                            gathered.fetch_add(1, Ordering::Relaxed);
+                            std::future::ready(Ok(sample_response(1)))
+                        },
+                        |prepared| {
+                            let count = commits.load(Ordering::Relaxed);
+                            let mut response = prepared.clone();
+                            response.candidates[0].score = count as i32;
+                            Box::pin(std::future::ready(Ok(response)))
+                        },
+                        || async {
+                            if commits.load(Ordering::Relaxed) == 0 {
+                                notify.notify_one();
+                                release.notified().await;
+                            }
+                        },
+                    )
+                    .await
+                    .unwrap()
+            })
+        };
+        notify.notified().await;
+        let follower = {
+            let coordinator = coordinator.clone();
+            let key = key.clone();
+            tokio::spawn(async move {
+                coordinator
+                    .resolve_single_flight(key, || async { panic!("leader lost the flight") })
+                    .await
+                    .unwrap()
+            })
+        };
+        while coordinator.stats().in_flight_joins == 0 {
+            tokio::task::yield_now().await;
+        }
+        let write = coordinator.begin_info_hash_write("a");
+        release.notify_one();
+        tokio::task::yield_now().await;
+        assert!(!task.is_finished());
+        commits.store(1, Ordering::Relaxed);
+        drop(write);
+        assert_eq!(task.await.unwrap().candidates[0].score, 1);
+        assert_eq!(follower.await.unwrap().candidates[0].score, 1);
+        assert_eq!(gathered.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn movie_alias_write_retires_cache_hits_for_both_identities() {
+        let coordinator = PrefetchCoordinator::new();
+        let ids = ["movie:561", "al:2", "work:8", "movie:9"];
+        let keys = ids.map(|id| ResolveKey::from_request(&sample_request(id), None));
+        for key in &keys {
+            coordinator
+                .resolve_single_flight(key.clone(), || async { Ok(sample_response(1)) })
+                .await
+                .unwrap();
+        }
+        coordinator
+            .begin_movie_alias_write(561, 2, 8)
+            .commit_alias();
+        for (i, key) in keys.into_iter().enumerate() {
+            let response = coordinator
+                .resolve_single_flight(key, || async { Ok(sample_response(2)) })
+                .await
+                .unwrap();
+            assert_eq!(response.candidates.len(), if i < 3 { 2 } else { 1 });
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_url_in_list_or_auto_play_is_not_retained() {
+        let coordinator = PrefetchCoordinator::new();
+        for only_auto_play in [false, true] {
+            let key = ResolveKey::from_request(&sample_request("movie:561"), None);
+            coordinator
+                .resolve_single_flight(key.clone(), || async {
+                    let mut response = sample_response(1);
+                    let candidate = if only_auto_play {
+                        response.auto_play.as_mut().unwrap()
+                    } else {
+                        &mut response.candidates[0]
+                    };
+                    candidate.direct_url = Some("https://fixture.invalid/play".into());
+                    Ok(response)
+                })
+                .await
+                .unwrap();
+            let response = coordinator
+                .resolve_single_flight(key, || async { Ok(sample_response(2)) })
+                .await
+                .unwrap();
+            assert_eq!(response.candidates.len(), 2);
+            coordinator.clear_resolve_cache();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_resolve_leaves_the_key_available_for_retry() {
+        let coordinator = PrefetchCoordinator::new();
+        let key = ResolveKey::from_request(&sample_request("movie:561"), None);
+        let failure = coordinator
+            .resolve_single_flight(key.clone(), || async {
+                Err(anyhow::anyhow!("fixture provider unavailable"))
+            })
+            .await;
+        assert!(failure.is_err());
+        let retried = coordinator
+            .resolve_single_flight(key, || async { Ok(sample_response(1)) })
+            .await
+            .unwrap();
+        assert_eq!(retried.candidates.len(), 1);
+        assert_eq!(coordinator.stats().cache_hits, 0);
     }
 
     #[tokio::test]
@@ -520,17 +881,143 @@ mod tests {
         );
         let p1 = coord.try_acquire_prefetch().expect("permit 1");
         let p2 = coord.try_acquire_prefetch().expect("permit 2");
-        assert!(coord.try_acquire_prefetch().is_none(), "3rd speculative must shed");
+        assert!(
+            coord.try_acquire_prefetch().is_none(),
+            "3rd speculative must shed"
+        );
         drop(p1);
         let p3 = coord.try_acquire_prefetch().expect("permit freed");
         drop(p2);
         drop(p3);
 
         coord.record_prefetch_failure();
-        assert!(coord.try_acquire_prefetch().is_none(), "backoff must skip speculative");
+        assert!(
+            coord.try_acquire_prefetch().is_none(),
+            "backoff must skip speculative"
+        );
         let stats = coord.stats();
         assert_eq!(stats.prefetch_accepted, 3);
         assert_eq!(stats.prefetch_shed, 1);
         assert_eq!(stats.backoff_skips, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_write_fence_returns_uncached_after_deadline() {
+        let coordinator = Arc::new(PrefetchCoordinator::new());
+        let key = ResolveKey::from_request(&sample_request("movie:777"), None);
+        let held_write = coordinator.begin_info_hash_write("deadbeef");
+
+        let response = coordinator
+            .resolve_single_flight(key.clone(), || async { Ok(sample_response(1)) })
+            .await
+            .unwrap();
+        assert_eq!(response.candidates.len(), 1);
+        assert_eq!(coordinator.stats().cache_hits, 0);
+
+        drop(held_write);
+        // Because the previous resolve finished while the write fence was held, it must NOT
+        // have been cached; the next call gathers fresh results.
+        let fresh = coordinator
+            .resolve_single_flight(key, || async { Ok(sample_response(2)) })
+            .await
+            .unwrap();
+        assert_eq!(fresh.candidates.len(), 2);
+        assert_eq!(coordinator.stats().cache_hits, 0);
+    }
+
+    #[tokio::test]
+    async fn self_movie_alias_commit_does_not_regather_calling_flight_but_regathers_peer() {
+        let coordinator = Arc::new(PrefetchCoordinator::new());
+        let caller_key = ResolveKey::from_request(&sample_request("movie:561"), None);
+        let peer_key = ResolveKey::from_request(&sample_request("al:2"), None);
+        let caller_gathers = Arc::new(AtomicU64::new(0));
+        let peer_gathers = Arc::new(AtomicU64::new(0));
+        let peer_started = Arc::new(Notify::new());
+        let release_peer = Arc::new(Notify::new());
+
+        let peer = {
+            let coordinator = Arc::clone(&coordinator);
+            let peer_key = peer_key.clone();
+            let peer_gathers = Arc::clone(&peer_gathers);
+            let peer_started = Arc::clone(&peer_started);
+            let release_peer = Arc::clone(&release_peer);
+            tokio::spawn(async move {
+                coordinator
+                    .resolve_single_flight(peer_key, || {
+                        let peer_gathers = Arc::clone(&peer_gathers);
+                        let peer_started = Arc::clone(&peer_started);
+                        let release_peer = Arc::clone(&release_peer);
+                        async move {
+                            let n = peer_gathers.fetch_add(1, Ordering::SeqCst);
+                            if n == 0 {
+                                peer_started.notify_one();
+                                release_peer.notified().await;
+                            }
+                            Ok(sample_response((n + 1) as usize))
+                        }
+                    })
+                    .await
+                    .unwrap()
+            })
+        };
+        peer_started.notified().await;
+
+        let caller_response = coordinator
+            .resolve_single_flight(caller_key.clone(), || {
+                let coordinator = Arc::clone(&coordinator);
+                let caller_key = caller_key.clone();
+                let caller_gathers = Arc::clone(&caller_gathers);
+                async move {
+                    caller_gathers.fetch_add(1, Ordering::SeqCst);
+                    coordinator
+                        .begin_movie_alias_write(561, 2, 8)
+                        .commit_alias_except(Some(&caller_key));
+                    Ok(sample_response(1))
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(caller_response.candidates.len(), 1);
+        assert_eq!(
+            caller_gathers.load(Ordering::SeqCst),
+            1,
+            "calling flight must not throw away its own post-link gather"
+        );
+
+        release_peer.notify_one();
+        let peer_response = peer.await.unwrap();
+        assert_eq!(
+            peer_gathers.load(Ordering::SeqCst),
+            2,
+            "peer flight on al:2 must still regather after alias commit"
+        );
+        assert_eq!(peer_response.candidates.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn store_overwrite_does_not_evict_unrelated_entry() {
+        let coordinator = PrefetchCoordinator::with_limits(
+            Duration::from_secs(60),
+            2,
+            2,
+            Duration::from_secs(60),
+        );
+        let k1 = ResolveKey::from_request(&sample_request("movie:1"), None);
+        let k2 = ResolveKey::from_request(&sample_request("movie:2"), None);
+        coordinator
+            .resolve_single_flight(k1.clone(), || async { Ok(sample_response(1)) })
+            .await
+            .unwrap();
+        coordinator
+            .resolve_single_flight(k2.clone(), || async { Ok(sample_response(1)) })
+            .await
+            .unwrap();
+        {
+            let mut state = coordinator.resolves.lock().unwrap();
+            coordinator.store(&mut state, k1.clone(), Arc::new(sample_response(2)));
+            assert_eq!(state.cache.len(), 2);
+            assert!(state.cache.contains_key(&k1));
+            assert!(state.cache.contains_key(&k2));
+        }
     }
 }

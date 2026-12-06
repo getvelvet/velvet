@@ -1232,6 +1232,32 @@ pub(crate) async fn read_adapter_range(
     if len == 0 {
         return Ok((Vec::new(), (source.size_bytes > 0).then_some(source.size_bytes)));
     }
+    let reply = read_adapter_range_reply(adapters, source, offset, len, false).await?;
+    Ok((reply.bytes, Some(reply.total)))
+}
+
+pub(crate) struct AdapterRangeReply {
+    pub bytes: Vec<u8>,
+    pub total: u64,
+    pub validator: Option<[u8; 32]>,
+}
+
+pub(crate) async fn read_adapter_probe_range(
+    adapters: &super::AdaptersService,
+    source: &AdapterSource,
+    offset: u64,
+    len: usize,
+) -> Result<AdapterRangeReply> {
+    read_adapter_range_reply(adapters, source, offset, len, false).await
+}
+
+async fn read_adapter_range_reply(
+    adapters: &super::AdaptersService,
+    source: &AdapterSource,
+    offset: u64,
+    len: usize,
+    require_partial: bool,
+) -> Result<AdapterRangeReply> {
     let (secret, generation) = adapters
         .active_runtime(&source.adapter_id)
         .ok_or_else(|| anyhow::anyhow!("adapter unavailable"))?;
@@ -1248,6 +1274,12 @@ pub(crate) async fn read_adapter_range(
         .execute_capped(secret.scope(), req, len.min(4 * 1024 * 1024))
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    if resp.headers.get(header::CONTENT_ENCODING).is_some_and(|v| {
+        !v.as_bytes().eq_ignore_ascii_case(b"identity")
+    }) {
+        anyhow::bail!("encoded adapter range");
+    }
+    let validator = adapter_validator(&resp.headers);
     if resp.status == 206 {
         let Some((s, e, total)) =
             validate_content_range(resp.headers.get(header::CONTENT_RANGE), ask)
@@ -1258,139 +1290,37 @@ pub(crate) async fn read_adapter_range(
         if resp.body.len() != expected {
             anyhow::bail!("adapter range body length mismatch");
         }
-        return Ok((resp.body, Some(total)));
+        return Ok(AdapterRangeReply { bytes: resp.body, total, validator });
     }
-    if resp.status == 200 && offset == 0 && resp.body.len() <= len {
+    if !require_partial && resp.status == 200 && offset == 0 && resp.body.len() <= len {
         let total = resp.body.len() as u64;
-        return Ok((resp.body, Some(total)));
+        if let Some(advertised) = resp
+            .headers
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            && advertised != total
+        {
+            anyhow::bail!("adapter 200 Content-Length mismatch ({advertised} != {total})");
+        }
+        return Ok(AdapterRangeReply { bytes: resp.body, total, validator });
     }
     anyhow::bail!("adapter range read failed with status {}", resp.status)
 }
 
-/// Container preflight byte probe for an adapter media source (enables Watch Here
-/// direct play / remux planning instead of forcing handoff).
-pub(crate) async fn probe_adapter_source(
-    adapters: &super::AdaptersService,
-    source: &AdapterSource,
-) -> Option<crate::preflight::ProbeReport> {
-    use crate::preflight::{
-        HEAD_WINDOW, MAX_NEED, ProbeReport, mkv,
-        model::{Container, ContainerFacts, CuesState, SparseBytes, Step},
-        mp4, sniff,
-    };
-
-    let started = std::time::Instant::now();
-    let (head, total) = read_adapter_range(adapters, source, 0, HEAD_WINDOW as usize)
-        .await
-        .ok()?;
-    let size = total.or((source.size_bytes > 0).then_some(source.size_bytes))?;
-    if size < HEAD_WINDOW || head.is_empty() {
-        return None;
-    }
-    let container = sniff(&head);
-    if container == Container::Unknown {
-        return None;
-    }
-    let mut sparse = SparseBytes::new(Some(size));
-    sparse.insert(0, head);
-    let mut windows = 1usize;
-    let mut facts = loop {
-        let (step, partial) = match container {
-            Container::Mkv => (
-                mkv::probe_step(&sparse, None).0,
-                mkv::parse_mkv_partial as fn(_) -> _,
-            ),
-            Container::Mp4 => (
-                mp4::parse_mp4(&sparse),
-                mp4::parse_mp4_partial as fn(_) -> _,
-            ),
-            _ => {
-                break ContainerFacts {
-                    container,
-                    ..ContainerFacts::default()
-                };
-            }
-        };
-        let needs = match step {
-            Step::Done(facts) => break facts,
-            Step::Fail(_) => return None,
-            Step::Need { offset, len } => vec![(offset, len)],
-            Step::NeedMany(needs) => needs,
-        };
-        let mut progress = false;
-        for (offset, len) in needs {
-            let capped = len.min(size.saturating_sub(offset)).min(MAX_NEED) as usize;
-            if capped == 0 || windows >= 24 || sparse.get(offset, capped).is_some() {
-                continue;
-            }
-            let (chunk, _) = read_adapter_range(adapters, source, offset, capped)
-                .await
-                .ok()?;
-            sparse.insert(offset, chunk);
-            windows += 1;
-            progress = true;
-        }
-        if !progress {
-            let facts = partial(&sparse)?;
-            break facts;
-        }
-    };
-    if container != Container::Mkv {
-        facts.cues = CuesState::Absent;
-    }
-    facts.size_bytes = Some(size);
-    Some(ProbeReport {
-        facts,
-        os_file_hash: None,
-        windows,
-        elapsed: started.elapsed(),
-    })
-}
-
-/// Read an adapter MKV's `Cues` keyframe index for Watch Here seekable remux and
-/// embedded subtitle extraction.
-pub(crate) async fn read_adapter_cue_index(
-    adapters: &super::AdaptersService,
-    source: &AdapterSource,
-) -> Option<crate::preflight::cues::CueIndex> {
-    use crate::preflight::{
-        cues::{CueStep, read_cues},
-        model::{Container, SparseBytes},
-        sniff,
-    };
-    let (head, total) = read_adapter_range(adapters, source, 0, 64 * 1024).await.ok()?;
-    let size = total.or((source.size_bytes > 0).then_some(source.size_bytes))?;
-    let mut sparse = SparseBytes::new(Some(size));
-    sparse.insert(0, head);
-    if sniff(sparse.available_from(0)) != Container::Mkv {
-        return None;
-    }
-    let mut windows = 1usize;
-    for _ in 0..16 {
-        let needs = match read_cues(&sparse) {
-            CueStep::Done(index) => return Some(index),
-            CueStep::Fail(_) => return None,
-            CueStep::Need { offset, len } => vec![(offset, len)],
-            CueStep::NeedMany(needs) => needs,
-        };
-        let mut progress = false;
-        for (offset, len) in needs {
-            let capped = len.min(size.saturating_sub(offset)).min(2 * 1024 * 1024) as usize;
-            if capped == 0 || windows >= 24 || sparse.get(offset, capped).is_some() {
-                continue;
-            }
-            let (chunk, _) = read_adapter_range(adapters, source, offset, capped)
-                .await
-                .ok()?;
-            sparse.insert(offset, chunk);
-            windows += 1;
-            progress = true;
-        }
-        if !progress {
-            return None;
+fn adapter_validator(headers: &HeaderMap) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let mut present = false;
+    for name in [header::ETAG, header::LAST_MODIFIED] {
+        if let Some(value) = headers.get(&name) {
+            present = true;
+            digest.update(name.as_str().as_bytes());
+            digest.update((value.as_bytes().len() as u64).to_be_bytes());
+            digest.update(value.as_bytes());
         }
     }
-    None
+    present.then(|| digest.finalize().into())
 }
 
 /// `RangeSource` adapter for Watch Here embedded MKV subtitle window extraction.

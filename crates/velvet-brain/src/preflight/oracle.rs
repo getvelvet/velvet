@@ -186,18 +186,43 @@ pub fn asks_for(provider: &str, ask: &[String], fresh: &[CacheStateRow]) -> Vec<
     ask.iter().filter(|hash| !answered.contains(hash.as_str())).cloned().collect()
 }
 
-/// A newer `unknown` marker (what a failed play writes) for `(provider,
-/// hash)` than `since`: an account positive older than it is stale.
-fn tombstoned(fresh: &[CacheStateRow], provider: &str, hash: &str, since: DateTime<Utc>) -> bool {
-    fresh.iter().any(|row| {
-        row.provider_id == provider && row.info_hash == hash && row.state == CacheState::Unknown && row.observed_at >= since
-    })
+/// Index the newest failure marker per provider and hash. Account positives
+/// observed at or before a marker are stale.
+fn tombstones(fresh: &[CacheStateRow]) -> HashMap<(&str, &str), DateTime<Utc>> {
+    let mut tombstones = HashMap::new();
+    for row in fresh.iter().filter(|row| row.state == CacheState::Unknown) {
+        let latest = tombstones
+            .entry((row.provider_id.as_str(), row.info_hash.as_str()))
+            .or_insert(row.observed_at);
+        *latest = (*latest).max(row.observed_at);
+    }
+    tombstones
 }
+
+/// Speculative work is shed when it cannot use the unreserved budget.
+#[derive(Debug)]
+pub(crate) struct SpeculativeDebridDenied;
+
+impl std::fmt::Display for SpeculativeDebridDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("speculative debrid budget unavailable")
+    }
+}
+
+impl std::error::Error for SpeculativeDebridDenied {}
 
 /// `info_hash -> debrid provider` for every cached hash, consulting fresh
 /// `debrid_cache_state` rows first and asking the plugins only about the rest
 /// (through the interactive debrid budget). Keys keep the caller's spelling.
 pub async fn check_cached(state: &BrainState, hashes: &[String]) -> HashMap<String, String> {
+    check_cached_for(state, hashes, Priority::Interactive).await.unwrap_or_default()
+}
+
+pub(crate) async fn check_cached_for(
+    state: &BrainState,
+    hashes: &[String],
+    priority: Priority,
+) -> Result<HashMap<String, String>, SpeculativeDebridDenied> {
     let providers = state.plugins.debrid_provider_ids();
     let mut originals: HashMap<String, String> = HashMap::new();
     let mut normalized = Vec::new();
@@ -209,7 +234,7 @@ pub async fn check_cached(state: &BrainState, hashes: &[String]) -> HashMap<Stri
         }
     }
     if providers.is_empty() || normalized.is_empty() {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
     let now = Utc::now();
     let fresh = state
@@ -225,12 +250,13 @@ pub async fn check_cached(state: &BrainState, hashes: &[String]) -> HashMap<Stri
     // positive-only snapshots) are cached on that provider for this check.
     let generation = state.plugins.credential_generation();
     let accounts = &state.preflight.accounts;
+    let tombstones = tombstones(&fresh);
     plan.ask.retain(|hash| {
         // Snapshots are keyed by canonical hex; rows keep the caller's spelling.
         let canonical = velvet_plugins::canonical_info_hash(hash).unwrap_or_else(|| hash.clone());
         for provider in &providers {
             let Some(since) = accounts.ready_since(provider, &canonical, generation, now) else { continue };
-            if tombstoned(&fresh, provider, hash, since) {
+            if tombstones.get(&(provider.as_str(), hash.as_str())).is_some_and(|at| *at >= since) {
                 accounts.invalidate(provider, &canonical, generation, now);
                 continue;
             }
@@ -247,11 +273,11 @@ pub async fn check_cached(state: &BrainState, hashes: &[String]) -> HashMap<Stri
         // provider only delays its own answers.
         let checks = providers.iter().map(|provider| {
             let ask = asks_for(provider, &plan.ask, &fresh);
-            async move { check_provider(state, provider, &ask, now).await }
+            async move { check_provider(state, provider, &ask, now, priority).await }
         });
         let mut rows = Vec::new();
-        // `join_all` keeps provider (load) order, so the first provider wins.
-        for (found, provider_rows) in futures::future::join_all(checks).await {
+        // `try_join_all` keeps provider (load) order, so the first provider wins.
+        for (found, provider_rows) in futures::future::try_join_all(checks).await? {
             rows.extend(provider_rows);
             for (hash, provider) in found {
                 cached.entry(hash).or_insert(provider);
@@ -272,10 +298,10 @@ pub async fn check_cached(state: &BrainState, hashes: &[String]) -> HashMap<Stri
             });
         }
     }
-    cached
+    Ok(cached
         .into_iter()
         .filter_map(|(hash, provider)| Some((originals.get(&hash)?.clone(), provider)))
-        .collect()
+        .collect())
 }
 
 /// Start a detached account refresh tick for every provider that offers
@@ -307,13 +333,19 @@ async fn check_provider(
     provider: &str,
     hashes: &[String],
     now: DateTime<Utc>,
-) -> (HashMap<String, String>, Vec<CacheStateRow>) {
+    priority: Priority,
+) -> Result<(HashMap<String, String>, Vec<CacheStateRow>), SpeculativeDebridDenied> {
     let mut found = HashMap::new();
     let mut rows = Vec::new();
     let scope = [provider.to_string()];
-    let deadline = tokio::time::Instant::now() + CHECK_BUDGET_WAIT;
+    let now_mono = tokio::time::Instant::now();
+    // `acquire` checks for an immediately grantable permit before the deadline.
+    let deadline = match priority {
+        Priority::Interactive => now_mono + CHECK_BUDGET_WAIT,
+        Priority::Background => now_mono,
+    };
     if hashes.is_empty() {
-        return (found, rows);
+        return Ok((found, rows));
     }
     for batch in hashes.chunks(CHECK_BATCH) {
         let permit = match state
@@ -321,7 +353,7 @@ async fn check_provider(
             .budget
             .acquire(
                 &[provider],
-                Priority::Interactive,
+                priority,
                 check_cost(batch.len()),
                 deadline,
             )
@@ -330,7 +362,11 @@ async fn check_provider(
             Ok(permit) => permit,
             Err(err) => {
                 tracing::debug!(plugin = provider, error = %err, "debrid cache check skipped");
-                break;
+                return if priority == Priority::Background {
+                    Err(SpeculativeDebridDenied)
+                } else {
+                    Ok((found, rows))
+                };
             }
         };
         let check = state
@@ -372,7 +408,7 @@ async fn check_provider(
         found.extend(batch_found);
         rows.extend(batch_rows);
     }
-    (found, rows)
+    Ok((found, rows))
 }
 
 /// A successful resolve proves the hash is cached on that provider.
@@ -490,7 +526,34 @@ fn link_expiring(playback: &ResolvedPlayback) -> bool {
 }
 const MEMO_CAPACITY: usize = 256;
 
+/// Live flights and pending cleanup retain their slots. At capacity, an
+/// unrelated new resolve may evict a settled result or receive backpressure.
+fn make_memo_room(slots: &mut HashMap<ResolveKey, Slot>, key: &ResolveKey) -> bool {
+    if slots.len() < MEMO_CAPACITY || slots.contains_key(key) {
+        return true;
+    }
+    slots.retain(|_, slot| match slot {
+        Slot::Done(_, at) => at.elapsed() < RESOLVE_REUSE,
+        Slot::Pending(_, _, weak, settled) => weak.upgrade().is_some() || !*settled.borrow(),
+        Slot::Cleaning(settled) => !*settled.borrow(),
+        Slot::InFlight(..) => true,
+    });
+    if slots.len() >= MEMO_CAPACITY
+        && let Some(oldest) = slots.iter()
+            .filter_map(|(k, slot)| match slot {
+                Slot::Done(_, at) if k != key => Some((k, at)),
+                _ => None,
+            })
+            .min_by_key(|(_, at)| **at)
+            .map(|(k, _)| k.clone())
+    {
+        slots.remove(&oldest);
+    }
+    slots.len() < MEMO_CAPACITY
+}
+
 enum ResolveStep {
+    Busy,
     Ready(ResolvedPlayback, Option<velvet_plugins::CreatedTorrentGuard>),
     WaitCleanup(tokio::sync::watch::Receiver<bool>),
     AwaitFlight(Flight, WaiterGuard),
@@ -517,13 +580,8 @@ impl ResolveMemo {
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        if slots.len() >= MEMO_CAPACITY {
-            slots.retain(|_, slot| match slot {
-                Slot::Done(_, at) => at.elapsed() < RESOLVE_REUSE,
-                Slot::Pending(_, _, weak, settled) => weak.upgrade().is_some() || !*settled.borrow(),
-                Slot::Cleaning(settled) => !*settled.borrow(),
-                Slot::InFlight(..) => true,
-            });
+        if !make_memo_room(slots, key) {
+            return ResolveStep::Busy;
         }
         let id = {
             let mut next = self.next_flight.lock().unwrap_or_else(|e| e.into_inner());
@@ -623,15 +681,12 @@ impl ResolveMemo {
     /// for delivery (e.g. after keeping a newly created TorBox torrent).
     pub fn publish(&self, key: ResolveKey, playback: ResolvedPlayback) {
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-        if slots.len() >= MEMO_CAPACITY {
-            slots.retain(|_, slot| match slot {
-                Slot::Done(_, at) => at.elapsed() < RESOLVE_REUSE,
-                Slot::Pending(_, _, weak, settled) => weak.upgrade().is_some() || !*settled.borrow(),
-                Slot::Cleaning(settled) => !*settled.borrow(),
-                Slot::InFlight(..) => true,
-            });
+        if matches!(slots.get(&key), Some(Slot::InFlight(..))) {
+            return;
         }
-        slots.insert(key, Slot::Done(playback, std::time::Instant::now()));
+        if make_memo_room(&mut slots, &key) {
+            slots.insert(key, Slot::Done(playback, std::time::Instant::now()));
+        }
     }
 
     /// Like [`Self::resolve`], but returns any newly created TorBox torrent guard
@@ -693,6 +748,7 @@ impl ResolveMemo {
                 }
             };
             match step {
+                ResolveStep::Busy => return Err("debrid resolve queue is full".into()),
                 ResolveStep::Ready(playback, guard) => return Ok((playback, guard)),
                 ResolveStep::WaitCleanup(mut rx) => {
                     let _ = rx.wait_for(|&done| done).await;

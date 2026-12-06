@@ -375,6 +375,7 @@ pub(crate) async fn progress(
         },
         None => (None, false),
     };
+    let probe_playback = report.playback_id.clone();
     let fence = match report.playback_id.map(|p| p.trim().to_string()).filter(|p| !p.is_empty() && p.len() <= 64) {
         Some(playback_id) => ProgressFence::Lease { playback_id, event_seq: report.event_seq },
         None => ProgressFence::Legacy,
@@ -410,6 +411,11 @@ pub(crate) async fn progress(
     };
     match outcome {
         FenceOutcome::Applied { changed, progress, .. } => {
+            if let Some(id) = probe_playback.as_deref()
+                && (report.playback_stopped || progress.position_secs > 0.0)
+            {
+                state.preflight.playback_probe_signal(id.trim(), report.playback_stopped);
+            }
             // Only household history is broadcast (a named viewer's lives on their lease).
             if changed > 0 && household {
                 state.hub.broadcast_progress(&progress);
