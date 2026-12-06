@@ -845,6 +845,11 @@ async fn compile_cache_round_trip(staged: Staged, mock: MockTransport) {
         .await
         .unwrap();
     assert_eq!(repaired.loaded_plugins().len(), 3);
+    // Cache GC runs off the critical activation path via `spawn_blocking`.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while orphan.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(artifacts(), first);
     assert!(!orphan.exists(), "unused artifacts are pruned");
     assert!(std::fs::read(&first[0]).unwrap().len() > 1024, "corrupt artifact rebuilt");

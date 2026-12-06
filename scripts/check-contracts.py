@@ -383,18 +383,6 @@ def check_plugin_distribution() -> None:
     assert set(re.findall(r'^  "([\w-]+):[^"]*:prod:v[12]"$', build, re.M)) == core
     assert set(extract_one(docker, r"SHIPPED_PLUGINS=\(([^)]+)\)", "Docker plugins").split()) == core
     assert set(extract_one(release, r'SHIPPED_PLUGINS: "([^"]+)"', "release plugins").split()) == core
-
-    # A core-only checkout still verifies the delivery contract. A checkout
-    # with the staged pack also guards the standalone copies against drift.
-    pack = ROOT / "provider-pack"
-    if pack.is_dir():
-        for source, snapshot in (
-            (ROOT / "plugins/build-component.sh", pack / "build-component.sh"),
-            *((p, pack / "wit" / p.name) for p in (ROOT / "wit").glob("*.wit")),
-            *((p, pack / p.relative_to(ROOT / "plugins"))
-              for p in (ROOT / "plugins/common").rglob("*") if p.is_file()),
-        ):
-            assert source.read_bytes() == snapshot.read_bytes(), f"standalone provider pack snapshot drift: {snapshot}"
     print("  [ok] Core build, Docker, and release ship the same three plugins")
 
 

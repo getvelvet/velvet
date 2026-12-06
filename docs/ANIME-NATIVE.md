@@ -4,7 +4,7 @@ Velvet treats anime as a native vertical built directly on Foundations 0–3 (Wo
 
 ## 1. Zero-Key WIT v2 Plugins (`velvet:provider@0.2.0`)
 
-The Brain loads sandboxed MoonBit components for these roles. Core ships AniList. SeaDex and Nyaa ship in the [companion provider pack](../provider-pack/README.md).
+The Brain loads sandboxed MoonBit components for these roles. Core ships AniList. SeaDex and Nyaa ship in the separate [companion provider pack](https://github.com/getvelvet/provider-pack).
 
 - **`plugins/anilist/impl.mbt`** (`evidence-plugin`, `graphql.anilist.co`):
   - Serves `read_lens` (`seasonal:<year>:<season>`, `airing`, `trending`, `popular`, `films`, `ova`, `genre:<slug>`, `tag:<slug>`, `studio:<anilist studio id>`, and Brain-private `ids:<id1>:...` / `episodes:<id>`), `lookup_work`, and `search`.
@@ -12,9 +12,9 @@ The Brain loads sandboxed MoonBit components for these roles. Core ships AniList
   - Every work page (lenses, search, lookup) also carries each work's main animation studio as a `studio` credit (`studios(isMain:true)`), so ordinary lens warms create `produced_by` edges. The host keeps credits on lookup/search/read-lens pages (relations still drop). `studio:<id>` always credits the queried studio.
   - `episodes:<id>` returns AniList `streamingEpisodes` as `extra` work assertions numbered by an `anilist_episode` alias span (title + https thumbnail). The Brain reads them for episode stills/titles and never imports them as works.
   - Strips HTML from descriptions and maps HTTP `429` + `Retry-After` to typed `RateLimited` failures.
-- **`provider-pack/plugins/seadex/impl.mbt`** (`scraper-plugin`, `seadex.moe`):
+- **`getvelvet/provider-pack` `plugins/seadex/impl.mbt`** (`scraper-plugin`, `seadex.moe`):
   - Queries SeaDex's PocketBase API by AniList ID (`alID`), skips private-tracker and `<redacted>` entries, and emits public info-hashes with `curation-hint` (`seadex:best|alt[;dual]`) and `release_group`.
-- **`provider-pack/plugins/nyaa/impl.mbt`** (`scraper-plugin`, `nyaa.si`):
+- **`getvelvet/provider-pack` `plugins/nyaa/impl.mbt`** (`scraper-plugin`, `nyaa.si`):
   - Runs at most 2 bounded RSS queries (`c=1_2`, episode + batch) through a zero-DTD XML reader, extracting `infoHash`, seeders, byte size, `[Group]`, and batch `size_scope`.
 
 ## 2. Anti-Spoofing Curation Fusion & Goose v2 Signals

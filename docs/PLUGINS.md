@@ -21,13 +21,15 @@ Core Docker images and release tarballs ship three MoonBit components.
 | `trakt` | `catalog-plugin` | Trending and popular movies, shows, and anime |
 | `anilist` | `evidence-plugin` @0.2.0 | Anime catalog, airing schedules, relationships, and credits |
 
-The [companion provider pack](../provider-pack/README.md) contains Torrentio, Comet, Torz, SeaDex, and Nyaa for stream discovery, plus Real-Debrid, Premiumize, and TorBox for debrid playback.
+The separate MIT-licensed [companion provider pack](https://github.com/getvelvet/provider-pack) contains Torrentio, Comet, Torz, SeaDex, and Nyaa for stream discovery, plus Real-Debrid, Premiumize, and TorBox for debrid playback.
 
-From a source checkout, build the pack with `./provider-pack/build.sh` and package it with `./provider-pack/package.sh`. Install the resulting archive on the Brain host:
+Install the release archive on the Brain host in one command (SHA-256 verified automatically via its sibling `SHA256SUMS.txt`):
 
 ```sh
-velvet-brain plugin install provider-pack/dist/velvet-provider-pack.tar.gz
+velvet-brain plugin install https://github.com/getvelvet/provider-pack/releases/latest/download/velvet-provider-pack.tar.gz
 ```
+
+Or clone [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack), run `./build.sh` and `./package.sh`, and pass the local `dist/velvet-provider-pack.tar.gz` path instead.
 
 The CLI also accepts one component, a directory of components, or a public HTTPS component or archive URL. Use `--sha256 HEX` to verify a file or download against a trusted digest and `--config PATH` to match the service's configuration. `velvet-brain plugin list --json` reports installed files and live plugin metadata. `velvet-brain plugin remove <id>` removes one component by its filename stem. Installs and removals refresh a running local Brain through its admin token.
 
@@ -51,7 +53,7 @@ Test-only fixtures live under `plugins/fixtures/` and compile into `dist-test/` 
 - `debrid-v2-pin` exercises exact-file selection and pinned resume.
 - `evidence-v2`, `scraper-v2`, `debrid-v2-probe` — deterministic `@0.2.0` guests: cursor walks and `ETag`/`304`, v2 scrape keys and size scopes, and a hostile debrid guest that tries to mutate your account in read-only calls.
 
-Build core and fixtures with `./plugins/build.sh`. The provider-specific suites look under `provider-pack/dist/` or `VELVET_PROVIDER_PACK_DIR`. To require their artifacts, set `VELVET_REQUIRE_PROVIDER_PACK=1`. Frozen Real-Debrid and Premiumize v1 test builds live under the pack's `dist/v1/`.
+Build core and fixtures with `./plugins/build.sh`. The provider-specific integration suites look under `VELVET_PROVIDER_PACK_DIR` (pointing at a built `dist/` directory from [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack)). To require their artifacts instead of skipping when unset, also set `VELVET_REQUIRE_PROVIDER_PACK=1`. Frozen Real-Debrid and Premiumize v1 test builds live under the pack's `dist/v1/`.
 
 ## Capability & Secret Security Model
 
@@ -90,7 +92,7 @@ AIOStreams, Comet, MediaFusion, and Torrentio put your debrid key and config blo
 
 - **The URL never enters plugin memory.** A guest would have to hold the URL to build its requests, breaking the "plugins never see secrets" rule above.
 - **No holes in the plugin URL policy.** LAN addons need plain http, private IPs, and custom ports, which `policy.rs` refuses for every plugin. The sandbox stays exactly as strict as it was.
-- **Same parsing as the installed scraper plugins.** Stream parsing is a port of [`plugins/common/v1/stremio.mbt`](../plugins/common/v1/stremio.mbt), pinned by golden-fixture tests: `cargo test -p velvet-plugins --test plugin_host host_parser` checks the host parser against the committed MoonBit output in `tests/fixtures/stremio_golden.json`, and against the live MoonBit components once `./provider-pack/build.sh` has run.
+- **Same parsing as the installed scraper plugins.** Stream parsing is a port of [`plugins/common/v1/stremio.mbt`](../plugins/common/v1/stremio.mbt), pinned by golden-fixture tests: `cargo test -p velvet-plugins --test plugin_host host_parser` checks the host parser against the committed MoonBit output in `tests/fixtures/stremio_golden.json`, and against the live MoonBit components when `VELVET_PROVIDER_PACK_DIR` points at a built [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) `dist/` directory.
 
 ### Configure
 
@@ -194,9 +196,10 @@ Trailing slashes and `#fragments` are dropped. A `?query` string, a `user:passwo
 # Run host and sandbox tests with core components
 VELVET_REQUIRE_PLUGINS=1 cargo test -p velvet-plugins
 
-# Exercise the provider-specific implementations too
-./provider-pack/build.sh
-VELVET_REQUIRE_PROVIDER_PACK=1 cargo test -p velvet-plugins
+# Exercise the companion provider-pack implementations too (from a separate checkout)
+VELVET_PROVIDER_PACK_DIR=/path/to/provider-pack/dist \
+VELVET_REQUIRE_PROVIDER_PACK=1 \
+  cargo test -p velvet-plugins
 ```
 
 For toolchain prerequisites (`moon`, `wit-bindgen`, `wasm-tools`), build pipeline internals, and step-by-step authoring notes, see [`plugins/README.md`](../plugins/README.md). Because the interface is standard WIT ([`wit/velvet-provider.wit`](../wit/velvet-provider.wit)), third-party providers can also be compiled from Rust, Go, or JS without recompiling `velvet-brain`.

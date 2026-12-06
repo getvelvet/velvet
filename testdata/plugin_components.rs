@@ -6,9 +6,16 @@ pub fn component(group: &str, name: &str) -> Option<PathBuf> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let filename = format!("{name}.component.wasm");
     if matches!(group, "pack" | "pack-v1") {
-        let dist = std::env::var_os("VELVET_PROVIDER_PACK_DIR")
-            .map(|path| root.join(path))
-            .unwrap_or_else(|| root.join("provider-pack/dist"));
+        let Some(dist) = std::env::var_os("VELVET_PROVIDER_PACK_DIR").map(|path| root.join(path))
+        else {
+            if std::env::var_os("VELVET_REQUIRE_PROVIDER_PACK").is_none() {
+                eprintln!("SKIP (companion pack absent; set VELVET_PROVIDER_PACK_DIR): {filename}");
+                return None;
+            }
+            panic!(
+                "{filename} missing — build https://github.com/getvelvet/provider-pack and set VELVET_PROVIDER_PACK_DIR=/path/to/provider-pack/dist"
+            );
+        };
         let path = if group == "pack-v1" {
             dist.join("v1").join(filename)
         } else {
@@ -17,14 +24,10 @@ pub fn component(group: &str, name: &str) -> Option<PathBuf> {
         if path.is_file() {
             return Some(path);
         }
-        if !dist.exists()
-            && std::env::var_os("VELVET_PROVIDER_PACK_DIR").is_none()
-            && std::env::var_os("VELVET_REQUIRE_PROVIDER_PACK").is_none()
-        {
-            eprintln!("SKIP (companion pack absent): {}", path.display());
-            return None;
-        }
-        panic!("{} missing — run ./provider-pack/build.sh", path.display());
+        panic!(
+            "{} missing — run ./build.sh in getvelvet/provider-pack and point VELVET_PROVIDER_PACK_DIR at its dist/ directory",
+            path.display()
+        );
     }
 
     assert!(matches!(group, "dist" | "dist-test"));

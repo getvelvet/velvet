@@ -8,8 +8,8 @@
 //!
 //! `--plugins-dir` (or `VELVET_BENCH_PLUGINS_DIR`) must hold the eleven real
 //! `.component.wasm` plugins; without either, the repo's `plugins/dist` and
-//! `provider-pack/dist` are used. A missing component exits non-zero with no
-//! `METRIC` lines.
+//! `VELVET_PROVIDER_PACK_DIR` (or a sibling `../provider-pack/dist`) are used.
+//! A missing component exits non-zero with no `METRIC` lines.
 //!
 //! # Modes
 //!
@@ -134,7 +134,10 @@ fn read_components(explicit: Option<&Path>) -> AnyResult<Components> {
         Some(dir) => vec![dir.to_path_buf()],
         None => {
             let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-            vec![root.join("plugins/dist"), root.join("provider-pack/dist")]
+            let pack_dist = std::env::var_os("VELVET_PROVIDER_PACK_DIR")
+                .map(|path| root.join(path))
+                .unwrap_or_else(|| root.join("../provider-pack/dist"));
+            vec![root.join("plugins/dist"), pack_dist]
         }
     };
     let mut out = Components::new();

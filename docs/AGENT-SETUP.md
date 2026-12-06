@@ -192,8 +192,9 @@ escapes, sentinel presence) and exits `1` when `ok` is `false`.
 
 ### `plugin list` / `plugin install` / `plugin remove`
 
-The Brain ships TMDb, Trakt, and AniList. For Wasm stream scrapers or debrid providers, build the
-[companion pack](../provider-pack/README.md) or install a SHA-256-verified release archive.
+The Brain ships TMDb, Trakt, and AniList. For Wasm stream scrapers or debrid providers, install the
+[companion provider pack](https://github.com/getvelvet/provider-pack) release archive (SHA-256 verified
+automatically via its sibling `SHA256SUMS.txt`) or build it from source:
 
 ```text
 velvet-brain plugin list [--config PATH] [--json]
@@ -201,7 +202,8 @@ velvet-brain plugin install SOURCE [--sha256 HEX] [--config PATH] [--json]
 velvet-brain plugin remove ID [--config PATH] [--json]
 ```
 
-Pass `velvet-provider-pack.tar.gz` or `.zip` as `SOURCE` to install the entire pack in one command.
+Pass `https://github.com/getvelvet/provider-pack/releases/latest/download/velvet-provider-pack.tar.gz`
+(or a local `velvet-provider-pack.tar.gz` / `.zip`) as `SOURCE` to install the entire pack in one command.
 Local sources include a `.component.wasm` file, a component directory, or a `.tar.gz`/`.tgz`/`.zip`
 archive. Remote sources **must** be public `https://` URLs (port 443, no credentials or percent-encoded
 paths) and are **always** SHA-256 verified before extraction or loading — either against `--sha256 HEX`

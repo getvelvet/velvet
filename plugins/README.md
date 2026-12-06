@@ -12,7 +12,7 @@ one of two ABIs: the frozen [`wit/velvet-provider.wit`](../wit/velvet-provider.w
 | `trakt` | `catalog-plugin` | Trending and popular movies, shows, and anime (public API) |
 | `anilist` | `evidence-plugin` @0.2.0 | Zero-key AniList GraphQL anime catalog (`seasonal:<y>:<s>`, `airing`, `trending`, `popular`, `films`, `ova`, `genre:<slug>`, `tag:<slug>`, batch `ids:...`), franchise relations, credits, airing schedules, and spoiler-flagged tags |
 
-The [provider pack](../provider-pack/README.md) builds the optional scraper and debrid components
+The separate [companion provider pack](https://github.com/getvelvet/provider-pack) builds the optional scraper and debrid components
 separately. Core's `fixtures/` exercise the v1 and v2 host against deterministic MoonBit guests.
 They build into `dist-test/`. The three catalog and metadata components above build into `dist/`.
 

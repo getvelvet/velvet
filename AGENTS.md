@@ -14,8 +14,7 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 | `crates/velvet-ranker` | Goose-compiled stream ranker (C11 via `cc`) |
 | `crates/velvet-artwork`, `crates/velvet-mcp` | Artwork cache/encoding (`VET2`/`ETC2`) and MCP server |
 | `crates/velvet-proto`, `wit/` | Wire types and WIT v2 plugin interface contracts (**MIT-licensed**) |
-| `plugins/` | Built-in MoonBit Wasm catalog/metadata plugins (TMDb, Trakt, AniList) |
-| `provider-pack/` | Optional companion stream/debrid provider components (**MIT-licensed**) |
+| `plugins/` | Built-in MoonBit Wasm catalog/metadata plugins (TMDb, Trakt, AniList); optional scraper/debrid plugins live in the separate MIT-licensed [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) repo |
 | `client-tv/engine` | Zig (`0.14.1`) TV UI/layout/GL/Wasm core + desktop `velvet-sim` |
 | `client-tv/android` | Kotlin Android TV / Fire TV shell (Zero-GMS, Media3 ExoPlayer, JNI bridge) |
 | `client-tv/webos` | LG webOS TV shell (`wasm32` Zig core + retained-DOM shell) |
@@ -30,7 +29,7 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 
 ## Invariants
 
-- **License boundary:** Core repository code is `AGPL-3.0-only` ([LICENSE](LICENSE)); `crates/velvet-proto`, `wit/`, and `provider-pack/` are `MIT` ([docs/legal/LICENSE-MIT](docs/legal/LICENSE-MIT)). Do not pull AGPL code into MIT crates or components.
+- **License boundary:** Core repository code is `AGPL-3.0-only` ([LICENSE](LICENSE)); `crates/velvet-proto` and `wit/` are `MIT` ([docs/legal/LICENSE-MIT](docs/legal/LICENSE-MIT)). Do not pull AGPL code into MIT crates or components (or into the separate MIT-licensed `getvelvet/provider-pack` companion repo).
 - **Zero-GMS Android:** `client-tv/android` must never add Google Play Services or Firebase dependencies; it targets Fire TV and de-Googled Android TV as first-class devices.
 - **Native OS parity:** `velvet-brain` ships natively on Linux, macOS (`aarch64`/`x86_64`), and Windows (`x86_64-pc-windows-msvc`). Keep local library filesystem safety, service integration (`systemd` / `launchd` / Task Scheduler), and file-permission handling cross-platform.
 - **Cross-layer contracts & pins:** Any change to Kotlin/Zig JNI bindings, shared wire enums, Goose ranker sources, discovery catalogs, web-remote font budgets, or toolchain pins (`RUST_VERSION`, `ZIG_VERSION`, MoonBit, `wasm-tools`, `wit-bindgen`, Android NDK in [.github/workflows/ci.yml](.github/workflows/ci.yml)) must pass `python3 scripts/check-contracts.py`.

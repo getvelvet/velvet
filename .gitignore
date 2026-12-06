@@ -34,7 +34,3 @@ cache/
 *~
 __pycache__/
 *.pyc
-
-# Companion provider build and package outputs
-/provider-pack/_build/
-/provider-pack/dist/

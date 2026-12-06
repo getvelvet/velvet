@@ -46,7 +46,7 @@ An unsolicited large PR in one of these categories may be closed without review.
 
 ### Licensing and Brand
 
-Your contribution ships under the license of the code it touches: [`AGPL-3.0-only`](../LICENSE) for most of the repo, and [MIT](../docs/legal/LICENSE-MIT) for `crates/velvet-proto`, `wit/`, and `provider-pack/`. The [CLA](../docs/legal/CLA.md) also lets the maintainer ship it in official store and packaged builds. The Velvet name and the Parted Curtain marks aren't covered by either license. Public forks have to rebrand and say they're unofficial; see [TRADEMARK.md](../docs/legal/TRADEMARK.md).
+Your contribution ships under the license of the code it touches: [`AGPL-3.0-only`](../LICENSE) for most of the repo, and [MIT](../docs/legal/LICENSE-MIT) for `crates/velvet-proto` and `wit/`. The separate [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) companion repository is also MIT-licensed. The [CLA](../docs/legal/CLA.md) also lets the maintainer ship it in official store and packaged builds. The Velvet name and the Parted Curtain marks aren't covered by either license. Public forks have to rebrand and say they're unofficial; see [TRADEMARK.md](../docs/legal/TRADEMARK.md).
 
 ---
 
@@ -64,8 +64,7 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 | `crates/velvet-mcp` | Rust | Stdio MCP server exposing safe setup, diagnostics, and playback tools |
 | `crates/velvet-brain` | Rust (Axum) | Control plane on `:7420`, background warming, trailers, CLI, mDNS, `/ws/remote`, `/remote` |
 | `wit/` | WIT (MIT) | Provider plugin ABI (`velvet-provider.wit`, `velvet-provider-v2.wit`) |
-| `plugins/` | MoonBit → WIT | 3 core catalog/metadata plugins (`tmdb`, `trakt`, `anilist`) + test fixtures under `fixtures/` |
-| `provider-pack/` | MoonBit → WIT (MIT) | Staged companion pack of 8 scraper and debrid plugins (`torrentio`, `comet`, `torz`, `seadex`, `nyaa`, `premiumize`, `realdebrid`, `torbox`), excluded from core images/releases |
+| `plugins/` | MoonBit → WIT | 3 core catalog/metadata plugins (`tmdb`, `trakt`, `anilist`) + test fixtures under `fixtures/`; optional scraper/debrid plugins live in [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) (MIT) |
 | `client-tv/engine` | Zig + Clay + GLES 3.2 | TV cinema UI engine, build-time pre-baked LZ4 font atlas, shader binary cache, headless EGL simulator |
 | `client-tv/android` | Kotlin + Media3 | Zero-GMS Android TV / Fire TV shell, JNI bridge, zero-copy `SurfaceView`, Projection Glass subtitles |
 | `web-remote/` | Vanilla HTML/CSS/JS | Self-hosted zero-install companion PWA and `/remote#setup` wizard |

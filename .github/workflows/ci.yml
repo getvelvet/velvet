@@ -88,8 +88,7 @@ jobs:
             python3 scripts/check-contracts.py
           fi
           for script in plugins/{build,build-component}.sh \
-                        scripts/{build-all,deploy-linux,sideload-tv,verify,check-hygiene}.sh \
-                        provider-pack/{build,build-component,package}.sh; do
+                        scripts/{build-all,deploy-linux,sideload-tv,verify,check-hygiene}.sh; do
             bash -n "$script"
           done
           node --check web-remote/app.js
@@ -162,16 +161,6 @@ jobs:
         run: |
           ./plugins/build.sh
           cargo test --workspace --locked
-      - name: Test the companion provider pack (Tier 2)
-        if: (inputs.tier || 'tier1') == 'tier2'
-        env:
-          VELVET_REQUIRE_PLUGINS: "1"
-          VELVET_REQUIRE_PROVIDER_PACK: "1"
-        run: |
-          ./provider-pack/build.sh
-          ./provider-pack/package.sh
-          cargo test -p velvet-plugins --locked
-          cargo test -p velvet-brain --tests --locked
       - name: Release performance benchmarks
         if: (inputs.tier || 'tier1') == 'perf'
         env:

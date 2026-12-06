@@ -271,12 +271,12 @@ plugin-backed debrid slot (`realdebrid` or `premiumize`, or another debrid plugi
 ### Install playback plugins or add a stream source
 
 Core release builds include TMDb, Trakt, and AniList. Check `scraper_plugin_installed` and
-`debrid_plugin_installed` in doctor before setting up playback. Use an archive the user already
-trusts, or build and package it with `./provider-pack/build.sh` and `./provider-pack/package.sh`
-from the Velvet source checkout. Run on the Brain host using the service's config:
+`debrid_plugin_installed` in doctor before setting up playback. Install the companion provider pack
+from `https://github.com/getvelvet/provider-pack` (or a local archive the user already trusts) on the
+Brain host using the service's config:
 
 ```sh
-velvet-brain plugin install velvet-provider-pack.tar.gz --json
+velvet-brain plugin install https://github.com/getvelvet/provider-pack/releases/latest/download/velvet-provider-pack.tar.gz --json
 ```
 
 Use the command prefix and config path for the chosen install. `plugin list --json` shows files and

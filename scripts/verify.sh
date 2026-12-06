@@ -9,7 +9,8 @@
 #                                 full Android Robolectric, Android ABI + nm -D)
 #   ./scripts/verify.sh --cross   Cross-target Clippy for Windows & macOS locally
 #                                 (requires rustup targets + zig cc)
-#   ./scripts/verify.sh --provider-pack  Build and test the companion providers
+#   ./scripts/verify.sh --provider-pack  Test against a companion provider-pack checkout
+#                                        (uses VELVET_PROVIDER_PACK_DIR or ../provider-pack)
 #   ./scripts/verify.sh --perf    Release-mode performance benchmark assertions
 set -euo pipefail
 
@@ -62,11 +63,6 @@ run_contracts_and_web() {
   done
   if [[ -f "$ROOT/scripts/test_tv_qa_matrix.py" ]]; then
     python3 "$ROOT/scripts/test_tv_qa_matrix.py"
-  fi
-  if [[ -d "$ROOT/provider-pack" ]]; then
-    for script in build build-component package; do
-      bash -n "$ROOT/provider-pack/$script.sh"
-    done
   fi
   bash "$ROOT/scripts/check-hygiene.sh"
   if [[ -f "$ROOT/scripts/check-contracts.py" ]]; then
@@ -217,9 +213,22 @@ run_tier2() {
 
 run_provider_pack() (
   cd "$ROOT"
+  local pack_dist=""
+  if [[ -n "${VELVET_PROVIDER_PACK_DIR:-}" ]]; then
+    pack_dist="$VELVET_PROVIDER_PACK_DIR"
+  elif [[ -d "$ROOT/../provider-pack" ]]; then
+    (
+      cd "$ROOT/../provider-pack"
+      ./build.sh
+      ./package.sh
+    )
+    pack_dist="$ROOT/../provider-pack/dist"
+  else
+    echo "error: set VELVET_PROVIDER_PACK_DIR=/path/to/provider-pack/dist or clone https://github.com/getvelvet/provider-pack next to this repo" >&2
+    exit 1
+  fi
   ./plugins/build.sh
-  ./provider-pack/build.sh
-  ./provider-pack/package.sh
+  export VELVET_PROVIDER_PACK_DIR="$pack_dist"
   export VELVET_REQUIRE_PLUGINS=1 VELVET_REQUIRE_PROVIDER_PACK=1
   cargo test --locked -p velvet-plugins
   cargo test --locked -p velvet-brain --tests

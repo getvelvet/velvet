@@ -1908,7 +1908,7 @@ jobs:
             On Fire TV, the Downloader app can fetch \`$repo/releases/latest/download/velvet-tv.apk\` directly.
           - **LG webOS (Preview):** [velvet-webos.ipk]($dl/velvet-webos.ipk) (webOS 6+, Wasm32 Path A2). Install over Developer Mode or rooted SSH with \`scripts/sideload-webos.sh\`.
 
-          Core packages ship TMDb, Trakt, and AniList. For scraper and debrid plugins, see the [companion provider pack]($repo/blob/$TAG/provider-pack/README.md).
+          Core packages ship TMDb, Trakt, and AniList. For scraper and debrid plugins, install the [companion provider pack](https://github.com/getvelvet/provider-pack): \`velvet-brain plugin install https://github.com/getvelvet/provider-pack/releases/latest/download/velvet-provider-pack.tar.gz\`.
 
           Each tarball holds \`velvet-brain\` (+ \`velvet\` symlink), \`plugins/*.component.wasm\`, \`velvet.example.toml\`, and its own \`SHA256SUMS.txt\`. Verify downloads with \`sha256sum -c --ignore-missing SHA256SUMS.txt\`. Velvet is licensed under AGPL-3.0-only, with the \`velvet-proto\` wire protocol and \`wit/\` plugin ABI under MIT ([License & brand]($repo/blob/$TAG/README.md#license--brand)). Third-party attributions and licenses are in [THIRD_PARTY_NOTICES.md]($dl/THIRD_PARTY_NOTICES.md) (also bundled inside \`velvet-tv.apk\` under \`assets/licenses/\`).
 
