@@ -10,11 +10,12 @@ export function installScript(repo: Repo): string {
 #   curl -fsSL https://getvelvet.tv/install.sh | bash
 #
 # What it does, and nothing else:
-#   1. Picks the prebuilt velvet-brain for this machine (Linux x86_64/arm64, macOS Apple silicon/Intel).
+#   1. Picks the prebuilt velvet-brain for this machine (Linux x86_64/arm64 with glibc 2.28+,
+#      macOS 11+ on Apple silicon/Intel).
 #   2. Downloads that tarball and SHA256SUMS.txt from the latest GitHub release.
 #   3. Verifies the tarball's SHA-256 against SHA256SUMS.txt and stops if it does not match.
-#   4. Installs velvet-brain and the velvet symlink into ~/.local/bin, and the provider
-#      plugins into ~/.local/share/velvet/plugins.
+#   4. Installs velvet-brain and the velvet symlink into ~/.local/bin, and the bundled core
+#      plugins (TMDb, Trakt, AniList) into ~/.local/share/velvet/plugins.
 # It never uses sudo, never starts a service, and never asks for a key.
 # To install from a mirror of the release assets, set VELVET_RELEASE_BASE to its URL.
 set -euo pipefail
@@ -101,6 +102,9 @@ main() {
 
   if ! "$HOME/.local/bin/velvet-brain" --version >/dev/null 2>&1; then
     echo "velvet: installed binary at ~/.local/bin/velvet-brain failed its --version check." >&2
+    if [ "$os" = "Linux" ]; then
+      echo "velvet: the Linux build needs glibc 2.28 or newer. On Alpine or an older distro, use Docker." >&2
+    fi
     exit 1
   fi
 

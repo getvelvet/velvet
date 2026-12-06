@@ -17,7 +17,7 @@ Velvet is a split-brain, headless-first living-room streaming engine built to re
 
 It doesn't transcode video. 4K HDR and Dolby Vision streams flow straight from Debrid CDNs (or optional local folders) into your TV's native `MediaCodec` hardware decoder, while an always-on headless brain keeps catalogs warm, pre-sizes artwork, runs sandboxed plugins in parallel, ranks streams for each TV's real codec and optical/eARC audio path, and syncs watch state across every screen in the house.
 
-![Velvet TV home wall showing the Projection Room x Monolith browse view](docs/images/browse.webp)
+![Velvet TV Movies wall with the Trending row selected](docs/images/browse.webp)
 
 | Details & inline trailer | Optical-aware source picker |
 | :---: | :---: |
@@ -49,7 +49,7 @@ Velvet is deliberately narrow. Here's what it runs on, what it does and doesn't 
 ### What Velvet is (and isn't)
 
 - **Debrid streaming + optional local library folders.** Streams come from installed [scraper plugins](https://github.com/getvelvet/provider-pack), [your own Stremio addons](docs/PLUGINS.md#custom-stremio-addons) (AIOStreams, MediaFusion, self-hosted Comet or Torrentio, including LAN hosts), and optional local video folders mounted on Linux, macOS, or Windows (`[[local_libraries]]` in `velvet.toml`). Torrent results resolve through Real-Debrid (device-code sign-in or API key), Premiumize, or TorBox (cached torrents only; tried first away from home, with fallback if a source fails — override IP policy per provider under `[debrid.<provider-id>]` with `ip_policy = "single_ip" | "multi_ip" | "conservative"`). Debrid-mode addons play through the account configured in the addon, including AllDebrid.
-- **Zero video transcoding.** TVs direct-play from Debrid CDNs or local folders untouched. **Watch Here** on a phone or laptop remuxes or relays with `-c:v copy` (never re-encoding video) and can downmix surround audio to stereo AAC or Night Mix for browsers. No Plex, Jellyfin, Radarr, Sonarr, or Usenet integration.
+- **Zero video transcoding.** TVs direct-play from Debrid CDNs or local folders untouched. **Watch Here** on a phone or laptop remuxes or relays with `-c:v copy` (never re-encoding video) and can downmix surround audio to stereo AAC or Night Mix for browsers. Jellyfin, Plex, and WebDAV libraries you already run can be connected as library adapters from the setup page. No Radarr, Sonarr, or Usenet integration.
 - **Native anime & opt-in wrestling.** AniList-backed anime browsing with sub/dub preference, absolute-episode remapping, and Japanese / Signs & Songs subtitle matching; optional wrestling shelf in settings.
 - **Third-party requests on your behalf:** TMDb, AniList, and Trakt for metadata, the scrapers/addons you enable, your debrid service, and OpenSubtitles for online subtitles (title IDs, episode numbers, and release filenames — never your keys).
 

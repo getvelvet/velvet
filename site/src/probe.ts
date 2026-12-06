@@ -1,4 +1,4 @@
-// The demand probe: interest marks for four future tracks. Counts go out; nothing else does.
+// The demand probe: interest marks for future tracks (three offered; four keys stored). Counts go out; nothing else does.
 
 import { hexEncode, hmacSha256 } from "./crypto.ts";
 import { deleteVote, featureCounts, isFeatureKey, upsertVote, votedKeys, type FeatureKey } from "./db.ts";

@@ -1019,6 +1019,11 @@ html.js .panel + .panel {
   border-top: 0;
 }
 
+/* A jump to a panel (the "Next: add a screen" links) keeps the tab bar clear of the sticky header. */
+html.js .panel {
+  scroll-margin-top: 76px;
+}
+
 .panel-title {
   margin-bottom: 10px;
 }
@@ -1207,8 +1212,9 @@ html.js .panel-title {
 
 /* Pair / Downloader code follows §4.4 tabular sans rule. */
 .code-digits {
-  font: 600 52px/1 var(--sans);
+  font: 600 clamp(40px, 13vw, 52px) / 1 var(--sans);
   letter-spacing: 0.08em;
+  white-space: nowrap;
   font-variant-numeric: lining-nums tabular-nums;
   color: var(--ink);
 }
@@ -1236,7 +1242,7 @@ html.js .panel-title {
 .tracks {
   list-style: none;
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 16px;
 }
 
@@ -1799,9 +1805,6 @@ input[type="email"]:focus-visible {
     border-width: 6px;
     border-radius: 24px;
   }
-  .tracks {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
   .cla-layout {
     grid-template-columns: minmax(0, 1fr);
     gap: 48px;
@@ -2015,5 +2018,12 @@ html[data-instant] .phone-float {
   .toggle-face,
   a {
     transition-duration: 80ms;
+  }
+}
+
+/* The install tabs wrap to two rows a little before the 640px layout change; clear both rows. */
+@media (max-width: 660px) {
+  html.js .panel {
+    scroll-margin-top: 128px;
   }
 }

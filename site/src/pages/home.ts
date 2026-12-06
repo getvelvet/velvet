@@ -26,11 +26,8 @@ const SWATCHES: { key: string; name: string }[] = [
 export const TRACKS: { key: FeatureKey; title: string; line: string }[] = [
   { key: "tvos", title: "Apple TV", line: "The living-room app, built natively for Apple TV." },
   { key: "play_store", title: "Google Play updates", line: "A Play Store listing, so Google TV keeps itself up to date." },
-  {
-    key: "media_adapters",
-    title: "Jellyfin & Plex libraries",
-    line: "Play from a Jellyfin, Plex, or home media server you already run. Local folders already work.",
-  },
+  // `media_adapters` (Jellyfin, Plex, WebDAV) shipped, so it moved to SHIPPED_V1. The key stays in
+  // FEATURE_KEYS because its votes live in D1; it is simply no longer offered here.
   { key: "cloud_relay", title: "Away from home", line: "An optional relay for reaching your home library when you travel." },
 ];
 
@@ -39,12 +36,24 @@ const SHIPPED_V1: { label: string; detail: string }[] = [
   { label: "Built-in subtitles", detail: "Subtitles inside your movie files just work the moment you turn them on." },
   { label: "LG TV preview", detail: "An early living-room preview for LG webOS TVs." },
   { label: "Your own movie folders", detail: "Play folders on Linux, macOS, and Windows beside your streaming sources." },
+  { label: "Jellyfin, Plex & WebDAV libraries", detail: "Play from a Jellyfin, Plex, or WebDAV server you already run." },
+  { label: "Saved list", detail: "Save a title for later from the TV or your phone. One list for the whole house." },
   { label: "Anime & optional wrestling", detail: "Series and seasons organized automatically, plus spoiler-free wrestling if you turn it on." },
   { label: "Living-room captions", detail: "Minimal, Glass, Cinema, and High Contrast caption styles with a live preview." },
 ];
 
+/** Bump when any capture under /assets/screens changes, so browsers drop the cached copy. */
+const SCREENS_VERSION = "8";
+
+function shot(name: string): string {
+  return `/assets/screens/${name}.webp?v=${SCREENS_VERSION}`;
+}
+
+/** Splits a Downloader code for reading off a TV: 6 digits as 3+3, 7 as 3+4, 8 as 4+4. */
 function groupCode(code: string): string {
-  return code.length === 6 ? `${code.slice(0, 3)} ${code.slice(3)}` : code;
+  if (code.length < 6 || code.length > 8) return code;
+  const head = code.length === 8 ? 4 : 3;
+  return `${code.slice(0, head)} ${code.slice(head)}`;
 }
 
 /**
@@ -105,11 +114,11 @@ export function renderHome(model: HomeModel): string {
     </div>
     <figure class="hero-stage" data-hero-stage>
       <div class="tv-frame">
-        <img class="tv-img" data-hero-tv src="/assets/screens/browse.webp" width="1920" height="1080" alt="Velvet on a TV: the Movies wall with Trending selected, a six-poster row, and one details line reading 2026, PG-13, 2h 45m, ends at 12:27 AM." fetchpriority="high">
+        <img class="tv-img" data-hero-tv src="${shot("browse")}" width="1920" height="1080" alt="Velvet on a TV: the Movies wall with Trending selected, a six-poster row, and one details line for the focused film reading 2026, PG-13, 2h 32m, ends at 11:14 PM." fetchpriority="high">
       </div>
-      <div class="phone-float" data-hero-phone data-remote-prefix="/assets/screens/remote-">
+      <div class="phone-float" data-hero-phone data-remote-prefix="/assets/screens/remote-" data-remote-suffix=".webp?v=${SCREENS_VERSION}">
         <div class="phone-screen-stack">
-          <img class="phone-img is-active" data-phone-active src="/assets/screens/web-remote-compact.webp?v=6" width="780" height="1688" alt="Velvet Phone Remote in Velvet Oxblood, showing In the Mood for Love on the living-room TV above the plush Velvet Pad touchpad.">
+          <img class="phone-img is-active" data-phone-active src="${shot("web-remote-compact")}" width="780" height="1688" alt="Velvet Phone Remote in Velvet Oxblood, showing In the Mood for Love playing in the living room above the felt Velvet Pad touchpad.">
         </div>
       </div>
       <figcaption class="stage-caption">Real captures. That phone is the remote, with nothing to install.</figcaption>
@@ -155,7 +164,7 @@ export function renderHome(model: HomeModel): string {
 
     <div class="proof-split">
       <figure class="screen proof-screen">
-        <img src="/assets/screens/source-picker.webp" width="1920" height="1080" loading="lazy" alt="Choose Source dialog on Velvet TV showing a 4K film highlighted as Optical native, a heavier surround release labeled Heavy for optical, and another labeled Audio unverified.">
+        <img src="${shot("source-picker")}" width="1920" height="1080" loading="lazy" alt="Choose Source dialog on Velvet TV listing five versions of a film: a 4K release highlighted as Optical native, a 7.1 surround release labeled Heavy for optical, and a 1080p release labeled Audio unverified.">
         <figcaption class="caps">Choose Source <span class="dot" aria-hidden="true">·</span> Matched to your TV and soundbar</figcaption>
       </figure>
       <dl class="truth-list">
@@ -185,7 +194,7 @@ export function renderHome(model: HomeModel): string {
       </article>
       <article class="pillar-card">
         <h3>Your films, your way</h3>
-        <p>Play the movie files you already own beside your streaming sources, with subtitles that work the moment you turn them on.</p>
+        <p>Play the movie files you already own, from a folder or your Jellyfin or Plex server, beside your streaming sources. Subtitles work the moment you turn them on.</p>
       </article>
       <article class="pillar-card">
         <h3>Anime and wrestling, sorted</h3>
@@ -204,16 +213,16 @@ export function renderHome(model: HomeModel): string {
     </div>
     <div class="gallery-plates">
       <figure class="screen gallery-lead">
-        <img src="/assets/screens/detail-trailer.webp" width="1920" height="1080" loading="lazy" alt="Detail view for a film: title, year and end time, a synopsis, Resume and Choose Source buttons, and the official trailer playing muted at the right.">
-        <figcaption><span class="caps">Detail <span class="dot" aria-hidden="true">·</span> Inline trailer</span> One title, one line of details, and the time it ends. The trailer plays quietly beside it until you ask for sound.</figcaption>
+        <img src="${shot("detail-trailer")}" width="1920" height="1080" loading="lazy" alt="Detail view for a film: its title, one line with year, rating, runtime and end time, a synopsis, a Resume button beside Choose Source, Mute Trailer and Save, and the official trailer playing at the right with sound on.">
+        <figcaption><span class="caps">Detail <span class="dot" aria-hidden="true">·</span> Inline trailer</span> One title, one line of details, and the time it ends. The trailer plays beside it, with a mute button if you’d rather it stayed quiet.</figcaption>
       </figure>
       <div class="gallery-pair">
         <figure class="screen">
-          <img src="/assets/screens/playback-osd.webp" width="1920" height="1080" loading="lazy" alt="Playback controls over a sunset scene: title and episode at the top, a slim progress bar and five buttons at the bottom, leaving the middle of the picture clear.">
+          <img src="${shot("playback-osd")}" width="1920" height="1080" loading="lazy" alt="Playback controls over a sunset scene: title and episode at the top, a slim progress bar and five buttons at the bottom, leaving the middle of the picture clear.">
           <figcaption><span class="caps">Playback <span class="dot" aria-hidden="true">·</span> Clear picture</span> Controls keep to the edges so the middle of the picture stays clear.</figcaption>
         </figure>
         <figure class="screen">
-          <img src="/assets/screens/settings-subtitles.webp" width="1920" height="1080" loading="lazy" alt="Velvet Subtitles settings screen showing Minimal, Glass, Cinema, and High Contrast caption styles with a live preview.">
+          <img src="${shot("settings-subtitles")}" width="1920" height="1080" loading="lazy" alt="Velvet Subtitles settings screen showing Minimal, Glass, Cinema, and High Contrast caption styles with a live preview.">
           <figcaption><span class="caps">Subtitles <span class="dot" aria-hidden="true">·</span> Four living-room styles</span> Minimal, Glass, Cinema, and High Contrast captions with a live preview.</figcaption>
         </figure>
       </div>
@@ -242,21 +251,21 @@ export function renderHome(model: HomeModel): string {
           <h3>Google TV</h3>
           <span class="caps platform-status">Ready</span>
         </div>
-        <p>The same living-room app, packaged for Google TV.</p>
+        <p>The same living-room app, on Google TV sets and streamers.</p>
       </li>
       <li class="platform-cell">
         <div class="platform-top">
           <h3>Fire TV</h3>
           <span class="caps platform-status">Ready</span>
         </div>
-        <p>Built for Fire TV sticks and cubes.</p>
+        <p>For Fire TV sticks, cubes, and TVs on Fire OS 7 or newer.</p>
       </li>
       <li class="platform-cell">
         <div class="platform-top">
           <h3>LG TVs</h3>
           <span class="caps platform-status">Preview</span>
         </div>
-        <p>An early preview for LG webOS TVs.</p>
+        <p>An early preview for LG TVs on webOS 6 or newer.</p>
       </li>
       <li class="platform-cell">
         <div class="platform-top">
@@ -311,7 +320,7 @@ export function renderHome(model: HomeModel): string {
 
       <div class="panel" role="tabpanel" id="install-docker" aria-labelledby="tab-docker" tabindex="0">
         <h3 class="panel-title">Docker</h3>
-        <p>For Linux with Docker running — host networking lets every TV on your Wi-Fi find Velvet on its own. On macOS or Windows, use the Mac, Windows &amp; Linux tab instead.</p>
+        <p>For Linux with Docker running. Host networking lets every TV on your Wi-Fi find Velvet on its own. On macOS or Windows, use the Mac, Windows &amp; Linux tab instead.</p>
         ${command(
           "cmd-docker",
           "Start Velvet with Docker Compose",
@@ -328,7 +337,7 @@ export function renderHome(model: HomeModel): string {
         <details class="screen-disclosure" name="screen" open>
           <summary>Fire TV, Google TV &amp; Android TV</summary>
           <div class="screen-disclosure-body">
-            <p>For Fire TV, Google TV, and Android TV on Android 9 or newer. The address below always serves the newest signed APK.</p>
+            <p>For Google TV and Android TV on Android 9 or newer, and Fire TV on Fire OS 7 or newer. The address below always serves the newest signed APK.</p>
             <div class="tv-grid">
               <div class="tv-col">
                 <p class="caps tv-label">With Downloader</p>
@@ -368,7 +377,7 @@ export function renderHome(model: HomeModel): string {
         <details class="screen-disclosure" name="screen">
           <summary>LG webOS TVs <span class="caps preview-tag">Preview</span></summary>
           <div class="screen-disclosure-body">
-            <p>An early preview for LG webOS TVs. Sideload it over Developer Mode:</p>
+            <p>An early preview for LG TVs on webOS 6 or newer. With Developer Mode switched on, sideload it from a computer:</p>
             ${command(
               "cmd-webos",
               "Sideload Velvet onto an LG webOS TV",
@@ -393,7 +402,7 @@ export function renderHome(model: HomeModel): string {
     <div class="section-head">
       <p class="caps section-kicker">Roadmap</p>
       <h2 id="roadmap-title">What should come next?</h2>
-      <p class="section-lede">Four ideas are on the table. None is promised. Mark the ones you’d use.</p>
+      <p class="section-lede">Three ideas are on the table. None is promised. Mark the ones you’d use.</p>
     </div>
 
     ${model.notice === "thanks" ? html`<p class="notice notice-ok" role="status">Noted. Thank you.</p>` : ""}
@@ -462,7 +471,7 @@ export function renderHome(model: HomeModel): string {
   return layout({
     title: "Velvet · Press play. It just starts.",
     description:
-      "Velvet is a free, private home cinema you run on a computer you already own. 4K HDR that starts right away on Android TV, Google TV, Fire TV, LG TVs, and your phone.",
+      "Velvet is a free, private home cinema you run on a computer you already own. 4K HDR that starts right away on Android TV, Google TV, and Fire TV, with an LG preview and a phone remote.",
     path: "/",
     origin: model.origin,
     repoUrl: model.repoUrl,

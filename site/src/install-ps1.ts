@@ -13,8 +13,9 @@ export function installPs1(repo: Repo): string {
 #   1. Checks that this is Windows on x64, the only prebuilt Windows target.
 #   2. Downloads velvet-brain-x86_64-pc-windows-msvc.zip and SHA256SUMS.txt from the latest GitHub release.
 #   3. Verifies the zip's SHA-256 against SHA256SUMS.txt and stops if it does not match.
-#   4. Validates archive entries against path traversal, then installs velvet-brain.exe into
-#      %LOCALAPPDATA%\\Velvet\\bin, provider plugins into %LOCALAPPDATA%\\Velvet\\plugins,
+#   4. Validates archive entries against path traversal, then installs velvet-brain.exe (with
+#      the windowless velvet-brainw.exe and a velvet.exe alias) into %LOCALAPPDATA%\\Velvet\\bin,
+#      the bundled core plugins (TMDb, Trakt, AniList) into %LOCALAPPDATA%\\Velvet\\plugins,
 #      and adds the bin folder to your user PATH.
 # It never asks for administrator rights, never starts a service, and never asks for a key.
 # To install from a mirror of the release assets, set $env:VELVET_RELEASE_BASE to its URL.

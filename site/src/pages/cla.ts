@@ -155,10 +155,10 @@ function signPanel(model: ClaModel): Markup {
       ${prLine}
       ${error}
       <ol class="sign-steps">
-        <li class="is-current"><span class="step-n">1</span><div><h3>Sign in with GitHub</h3><p>Read-only. It asks for your public profile and nothing else: no repositories, no email.</p>
+        <li class="is-current"><span class="step-n">1</span><div><h3>Sign in with GitHub</h3><p>Read-only. It asks for your GitHub profile and nothing else: no repositories, no email access.</p>
           </div><p class="step-wide"><a class="button button-primary button-block" href="/api/cla/oauth/start${prQuery}">Sign in with GitHub</a></p></li>
         <li><span class="step-n">2</span><div><h3>Confirm</h3><p>Tick one box to say you are the person responsible.</p></div></li>
-        <li><span class="step-n">3</span><div><h3>Sign</h3><p>Your open pull requests turn green at once.</p></div></li>
+        <li><span class="step-n">3</span><div><h3>Sign</h3><p>Pull requests that were waiting on you are re-checked right away.</p></div></li>
       </ol>`;
   }
 

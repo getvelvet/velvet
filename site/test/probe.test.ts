@@ -20,7 +20,7 @@ function votes(app: App) {
   );
 }
 
-test("counts start at zero for exactly the four tracks", async () => {
+test("counts start at zero for exactly the four stored feature keys", async () => {
   const app = createApp();
   const response = await app.request("/api/probe/counts");
   assert.equal(response.status, 200);

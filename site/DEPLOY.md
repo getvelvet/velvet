@@ -1,12 +1,21 @@
 # Deploying getvelvet.tv
 
-The morning runbook for taking `site/` live. Six steps, about thirty minutes, most of it
-waiting on DNS.
+The runbook for `site/`. Six steps, about thirty minutes from scratch, most of it waiting
+on DNS.
 
-Nothing here has been run against a live account yet. The Worker, the D1 schema, and every
-route are tested locally (`npm test`), and the code fails closed while it is unconfigured:
-signing shows "Signing opens soon", the webhook answers `503`, and no check is ever marked
-green without credentials. So a half-finished deploy is safe to leave up.
+**Status: live.** `https://getvelvet.tv` is deployed with steps 1 to 6 done: the custom
+domain, the D1 database, both GitHub registrations, the Turnstile widget, the secrets, and
+the Downloader code are all in place, and their public identifiers are committed in
+`wrangler.toml`. For a routine update, skip to [Updating](#updating). Steps 1 to 4 and 6
+are kept as the record of how the account was set up and for rebuilding it elsewhere.
+
+The Worker, the D1 schema, and every route are tested locally (`npm test`), and the code
+fails closed while it is unconfigured: signing shows "Signing opens soon", the webhook
+answers `503`, and no check is ever marked green without credentials. So a half-finished
+deploy is safe to leave up.
+
+Until the first public release of `getvelvet/velvet` exists, `/apk` and both install
+scripts point at release assets GitHub answers `404` for. That is expected before launch.
 
 ## What gets deployed
 
@@ -16,12 +25,17 @@ One Cloudflare Worker (`velvet-site`) with static assets and one D1 database.
 | :--- | :--- |
 | `GET /` | Launch page: install paths, captures, roadmap interest marks |
 | `GET /apk` | `302` to the latest release APK on GitHub. A redirect, never a proxy |
-| `GET /install.sh` | The brain installer, checksum-verified |
+| `GET /install.sh` | The brain installer for Linux and macOS, checksum-verified |
+| `GET /install.ps1` | The brain installer for Windows 10/11 x64, checksum-verified |
 | `GET /cla` | The contributor agreement and the signing form |
 | `GET /api/cla/oauth/start`, `/callback` | GitHub sign-in for the signer |
 | `POST /api/cla/sign` | Records a signature, re-checks that person's open pull requests |
+| `POST /api/cla/signout` | Clears the 15-minute signing session |
 | `POST /api/github/webhook` | Pull request events from the GitHub App |
 | `POST /api/probe/vote`, `GET /api/probe/counts` | Roadmap interest marks |
+| `GET /robots.txt` | Keeps crawlers out of `/api/` |
+
+Everything under `/assets/` is served by Workers Assets from `public/` before the Worker runs.
 
 ## Before you start
 
@@ -40,7 +54,7 @@ One Cloudflare Worker (`velvet-site`) with static assets and one D1 database.
 
 1. Register `getvelvet.tv` if it is not registered yet, and add it as a zone in the Cloudflare
    account above. Wait for the zone to show **Active**.
-2. In `wrangler.toml`, uncomment the route:
+2. In `wrangler.toml`, keep the route (it is already there):
 
    ```toml
    routes = [{ pattern = "getvelvet.tv", custom_domain = true }]
@@ -58,15 +72,16 @@ check-run links, and the same-origin checks are all built from it.
 npx wrangler d1 create velvet-site
 ```
 
-Copy the `database_id` it prints into `wrangler.toml`, replacing
-`REPLACE_WITH_D1_DATABASE_ID`. Then create the tables:
+Copy the `database_id` it prints into `wrangler.toml` as `database_id` (the live database's
+id is already committed there; replace it only when rebuilding). Then create the tables:
 
 ```sh
 npx wrangler d1 migrations apply velvet-site --remote
 ```
 
-That creates four tables: `cla_signatures`, `cla_pr_checks`, `cla_pr_comments`, and `demand_votes`. The
-database id is not a secret and is fine to commit.
+That applies both migrations and leaves five tables: `cla_signatures`, `cla_pr_checks`,
+`cla_pr_comments`, `cla_sha_revisions`, and `demand_votes`. The database id is not a secret
+and is fine to commit.
 
 ## 3. GitHub OAuth App, GitHub App, and Turnstile
 
@@ -87,7 +102,7 @@ New OAuth App**).
 | Authorization callback URL | `https://getvelvet.tv/api/cla/oauth/callback` |
 
 Then:
-1. Put the OAuth App's **Client ID** in `wrangler.toml` as `GITHUB_OAUTH_CLIENT_ID`.
+1. Put the OAuth App's **Client ID** in `wrangler.toml` as `GITHUB_OAUTH_CLIENT_ID` (done).
 2. **Generate a new client secret.** Keep it for step 4 (`GITHUB_OAUTH_CLIENT_SECRET`).
 
 Sign-in asks GitHub for `read:user` and nothing else. The Worker reads the signer's numeric
@@ -117,7 +132,7 @@ New GitHub App**).
 
 Then:
 
-1. Put the **App ID** in `wrangler.toml` as `GITHUB_APP_ID`.
+1. Put the **App ID** in `wrangler.toml` as `GITHUB_APP_ID` (done).
 2. **Generate a private key.** GitHub downloads a `.pem` file. Keep it for step 4, outside
    the repository. The Worker accepts the file exactly as GitHub issues it (PKCS#1); no
    conversion is needed.
@@ -126,7 +141,7 @@ Then:
 ### 3c. Turnstile
 
 Cloudflare dashboard → **Turnstile → Add widget**. Hostname `getvelvet.tv`, mode
-**Managed**. Put the **site key** in `wrangler.toml` as `TURNSTILE_SITE_KEY`. Keep the
+**Managed**. Put the **site key** in `wrangler.toml` as `TURNSTILE_SITE_KEY` (done). Keep the
 **secret key** for step 4.
 
 ## 4. Secrets
@@ -176,6 +191,7 @@ curl -sI https://getvelvet.tv/apk | grep -i -E '^(HTTP|location|cache-control)'
 #   302, location: https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk,
 #   cache-control: no-store
 curl -fsSL https://getvelvet.tv/install.sh | bash -n && echo "installer parses"
+curl -sI https://getvelvet.tv/install.ps1 | head -n 1         # HTTP/2 200
 curl -s https://getvelvet.tv/api/probe/counts                 # {"counts":{"tvos":0,...}}
 ```
 
@@ -207,13 +223,13 @@ Fire TV owners install the TV app by typing a short number into Downloader by AF
 3. Set it in `wrangler.toml`:
 
    ```toml
-   DOWNLOADER_CODE = "1234567"
+   DOWNLOADER_CODE = "3545682"
    ```
 
 4. `npx wrangler deploy` again.
 
-The site shows "Coming soon" in place of the code until this is set, and ignores any value
-that is not four to eight digits. Pointing the code at `/apk` and not at a GitHub URL means
+The live code is `3545682`. The site shows "Coming soon" in place of the code while the
+variable is empty, and ignores any value that is not four to eight digits. Pointing the code at `/apk` and not at a GitHub URL means
 the code never needs to change when a new version ships.
 
 ## What is stored
@@ -222,7 +238,8 @@ the code never needs to change when a new version ships.
 | :--- | :--- | :--- |
 | `cla_signatures` | GitHub user id, login, agreement version, time signed, the pull request they came from, address hash | No email, no name, no token |
 | `cla_pr_checks` | Pull request number, user id, login, head commit, installation id, reason | Open holds only. Rows are removed when the check passes or the pull request closes |
-| `cla_pr_comments` | Pull request number, comment id, claimed timestamp | Coordinates single-comment creation across concurrent webhook and signing runs |
+| `cla_pr_comments` | Pull request number, comment id, comment body hash, claimed timestamp | Coordinates single-comment creation across concurrent webhook and signing runs |
+| `cla_sha_revisions` | Head commit, revision counter, lease owner and expiry | Serializes check-run writes per commit. No personal data |
 | `demand_votes` | Track, visitor hash, optional email, time | The email is given voluntarily, and no route returns it |
 
 Addresses are stored only as an HMAC under `IP_HASH_SALT`, never in the clear.
@@ -329,7 +346,7 @@ than by local clicking. `test/helpers.ts` stands in for GitHub and Turnstile.
   `npm run sync-assets`. `npm run check-assets` fails when a bundled copy has drifted.
 - **Copy and layout:** `src/pages/`, `public/assets/site.css`. Bump `ASSET_VERSION` in
   `src/pages/layout.ts` when the stylesheet or script changes, so browsers fetch the new one.
-- **Schema:** add `migrations/0002_*.sql`, then
+- **Schema:** add the next numbered file (`migrations/0003_*.sql`), then
   `npx wrangler d1 migrations apply velvet-site --remote` before deploying code that needs it.
 - **Rollback:** `npx wrangler rollback` returns to the previous Worker version. D1 has
   point-in-time restore: `npx wrangler d1 time-travel restore velvet-site --timestamp=<when>`.

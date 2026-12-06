@@ -10,15 +10,15 @@
   var DYE_STORE = "velvet-site-dye";
   var DYE_ALT = {
     oxblood:
-      "Velvet Phone Remote in Velvet Oxblood, showing In the Mood for Love on the living-room TV above the plush Velvet Pad touchpad.",
+      "Velvet Phone Remote in Velvet Oxblood, showing In the Mood for Love playing in the living room above the felt Velvet Pad touchpad.",
     ochre:
-      "Velvet Phone Remote in Warm Ochre, showing Dune: Part Two on the living-room TV above the plush Velvet Pad touchpad.",
+      "Velvet Phone Remote in Warm Ochre, showing Dune: Part Two playing in the living room above the felt Velvet Pad touchpad.",
     teal:
-      "Velvet Phone Remote in Deep Teal, showing Blade Runner 2049 on the living-room TV above the plush Velvet Pad touchpad.",
+      "Velvet Phone Remote in Deep Teal, showing TRON: Legacy playing in the living room above the felt Velvet Pad touchpad.",
     bottle:
-      "Velvet Phone Remote in Bottle Green, showing The Matrix on the living-room TV above the plush Velvet Pad touchpad.",
+      "Velvet Phone Remote in Bottle Green, showing The Matrix playing in the living room above the felt Velvet Pad touchpad.",
     rust:
-      "Velvet Phone Remote in Terracotta Rust, showing Her on the living-room TV above the plush Velvet Pad touchpad.",
+      "Velvet Phone Remote in Terracotta Rust, showing Fantastic Mr. Fox playing in the living room above the felt Velvet Pad touchpad.",
   };
 
   function readDye() {
@@ -118,6 +118,10 @@
     var phone = document.querySelector("[data-hero-phone]");
     var stack = phone ? phone.querySelector(".phone-screen-stack") : null;
     var prefix = phone ? phone.getAttribute("data-remote-prefix") || "/assets/screens/remote-" : "/assets/screens/remote-";
+    var suffix = phone ? phone.getAttribute("data-remote-suffix") || ".webp" : ".webp";
+    // Oxblood is the capture the page was served with; reuse its exact URL so it is never fetched twice.
+    var served = stack ? stack.querySelector("img") : null;
+    var oxbloodSrc = (served && served.getAttribute("src")) || prefix + "oxblood" + suffix;
     if (radios.length === 0) return;
 
     var preloaded = false;
@@ -126,7 +130,7 @@
       preloaded = true;
       ["ochre", "teal", "bottle", "rust"].forEach(function (key) {
         var img = new window.Image();
-        img.src = prefix + key + ".webp";
+        img.src = prefix + key + suffix;
       });
     }
     root.addEventListener("pointerenter", preloadAlternates, { once: true });
@@ -138,7 +142,7 @@
     function swapPhone(key, instant) {
       if (!stack || key === currentDye) return;
       currentDye = key;
-      var src = key === "oxblood" ? "/assets/screens/web-remote-compact.webp?v=6" : prefix + key + ".webp";
+      var src = key === "oxblood" ? oxbloodSrc : prefix + key + suffix;
       var mySeq = ++swapSeq;
       var incoming = document.createElement("img");
       incoming.className = "phone-img";

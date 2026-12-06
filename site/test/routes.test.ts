@@ -52,6 +52,11 @@ test("GET / V1 Preview renders hardware-truth proof, phone Watch Here, LG webOS 
   assert.ok(html.includes('href="/install.ps1"'));
   assert.ok(html.includes("Linux, macOS, and Windows"));
   assert.ok(html.includes("Shipped in V1 Preview"));
+  // Media-server libraries and the household Saved list shipped: they sit in the ledger, and the
+  // shipped track is no longer offered as a roadmap vote (its key stays valid for stored votes).
+  assert.ok(html.includes("Jellyfin, Plex &amp; WebDAV libraries") && html.includes("Saved list"));
+  assert.ok(!html.includes('value="media_adapters"'));
+  assert.equal(html.match(/name="feature_keys"/g)?.length, 3);
 });
 
 test("brand rule: pages carry the Velvet v3 lockup in navigation and Notched Swatch favicon", async () => {
@@ -85,6 +90,7 @@ test("HTML responses carry a strict content security policy and no inline script
 test("the Downloader code shows Coming soon until DOWNLOADER_CODE is a valid code", async () => {
   assert.match(await (await createApp().request("/")).text(), /<dd class="code-pending" id="downloader-code">Coming soon<\/dd>/);
   assert.match(await (await createApp({ DOWNLOADER_CODE: "482913" }).request("/")).text(), /<dd class="code-digits" id="downloader-code">482 913<\/dd>/);
+  assert.match(await (await createApp({ DOWNLOADER_CODE: "3545682" }).request("/")).text(), /<dd class="code-digits" id="downloader-code">354 5682<\/dd>/);
   for (const bad of ["<script>", "12ab56", "1", "123456789"]) {
     const html = await (await createApp({ DOWNLOADER_CODE: bad }).request("/")).text();
     assert.match(html, /Coming soon/);
