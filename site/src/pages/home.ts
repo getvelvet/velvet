@@ -43,7 +43,7 @@ const SHIPPED_V1: { label: string; detail: string }[] = [
 ];
 
 /** Bump when any capture under /assets/screens changes, so browsers drop the cached copy. */
-const SCREENS_VERSION = "8";
+const SCREENS_VERSION = "9";
 
 function shot(name: string): string {
   return `/assets/screens/${name}.webp?v=${SCREENS_VERSION}`;
@@ -106,7 +106,7 @@ export function renderHome(model: HomeModel): string {
     <div class="hero-copy">
       <p class="caps hero-kicker">V1 Preview <span class="dot" aria-hidden="true">·</span> Free &amp; open source</p>
       <h1 id="hero-title">Press play. <span class="hero-line">It just starts.</span></h1>
-      <p class="hero-lede">Velvet is a private home cinema you run on a computer you already own. Films start right away in full 4K HDR, and the sound works on the first try.</p>
+      <p class="hero-lede">Velvet is a private home cinema you run on a computer you already own. It checks what your TV and soundbar can play, then picks the version of the film that fits, so you don’t have to.</p>
       <p class="hero-actions">
         <a class="button button-primary button-hero" href="#install">Install Velvet</a>
         <a class="button button-hero" href="${model.repoUrl}">View on GitHub</a>
@@ -164,7 +164,7 @@ export function renderHome(model: HomeModel): string {
 
     <div class="proof-split">
       <figure class="screen proof-screen">
-        <img src="${shot("source-picker")}" width="1920" height="1080" loading="lazy" alt="Choose Source dialog on Velvet TV listing five versions of a film: a 4K release highlighted as Optical native, a 7.1 surround release labeled Heavy for optical, and a 1080p release labeled Audio unverified.">
+        <img src="${shot("source-picker")}" width="1536" height="864" loading="lazy" alt="Choose Source dialog on Velvet TV listing five versions of a film: a 4K release highlighted as Optical native, a 7.1 surround release labeled Heavy for optical, and a 1080p release labeled Audio unverified.">
         <figcaption class="caps">Choose Source <span class="dot" aria-hidden="true">·</span> Matched to your TV and soundbar</figcaption>
       </figure>
       <dl class="truth-list">
@@ -185,8 +185,8 @@ export function renderHome(model: HomeModel): string {
 
     <div class="pillars-grid">
       <article class="pillar-card">
-        <h3>Starts right away</h3>
-        <p>Press play and the film starts in full 4K HDR, exactly as it was made.</p>
+        <h3>Picks the right version</h3>
+        <p>Velvet ranks every version of a film for your TV and sound system and starts the best one. The picture plays untouched, in 4K HDR when your TV supports it.</p>
       </article>
       <article class="pillar-card">
         <h3>Take the movie to bed</h3>
@@ -208,7 +208,7 @@ export function renderHome(model: HomeModel): string {
   <div class="wrap">
     <div class="section-head">
       <p class="caps section-kicker">Real screens</p>
-      <h2 id="gallery-title">The films bring the color.</h2>
+      <h2 id="gallery-title">Take a look around.</h2>
       <p class="section-lede">Every picture here is a capture of Velvet running. Nothing is mocked up.</p>
     </div>
     <div class="gallery-plates">
@@ -471,7 +471,7 @@ export function renderHome(model: HomeModel): string {
   return layout({
     title: "Velvet · Press play. It just starts.",
     description:
-      "Velvet is a free, private home cinema you run on a computer you already own. 4K HDR that starts right away on Android TV, Google TV, and Fire TV, with an LG preview and a phone remote.",
+      "Velvet is a free, private home cinema you run on a computer you already own. It picks the version of each film your TV and soundbar can actually play. For Android TV, Google TV, and Fire TV, with an LG preview and a phone remote.",
     path: "/",
     origin: model.origin,
     repoUrl: model.repoUrl,

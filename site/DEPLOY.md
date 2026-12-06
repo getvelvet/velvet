@@ -43,11 +43,11 @@ Everything under `/assets/` is served by Workers Assets from `public/` before th
 - From `site/`: `npm install`, then `npm test` and `npm run typecheck`. Both should pass with
   no Cloudflare credentials.
 - `npx wrangler login`, then `npx wrangler whoami`. Confirm the account is
-  `a685746a969555465bb163932b8bc616` before any step that writes. If you belong to more than
+  the one that owns the `getvelvet.tv` zone before any step that writes. If you belong to more than
   one account, export it for this shell:
 
   ```sh
-  export CLOUDFLARE_ACCOUNT_ID=a685746a969555465bb163932b8bc616
+  export CLOUDFLARE_ACCOUNT_ID=<your-account-id>
   ```
 
 ## 1. Domain
