@@ -297,6 +297,12 @@ impl std::fmt::Display for PairingError {
     }
 }
 
+/// Where the brain keeps precompiled plugin artifacts: under its own data
+/// dir, never the plugin dir (which may be shared or read-only).
+pub(crate) fn plugin_cache_dir(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("cache").join("plugins")
+}
+
 /// How many lazy ETC2 transcodes may run at once: half the cores, so the rest
 /// stay free for playback and remuxing, but never fewer than 2. Capped at 4:
 /// past that, a wall of posters finishes only milliseconds sooner on a SIMD
@@ -351,9 +357,7 @@ impl BrainState {
         };
         let identity = identity::BrainIdentity::load_or_create(&config.data_dir)?;
         identity::load_tv_pair_code(&config.data_dir)?;
-        // Precompiled plugin artifacts live under the brain's own data dir
-        // (never the plugin dir, which may be shared or read-only).
-        let plugin_cache = config.data_dir.join("cache").join("plugins");
+        let plugin_cache = plugin_cache_dir(&config.data_dir);
         let plugins = match plugin_transport {
             Some(transport) => {
                 PluginHost::load_from_dir_with_transport(
@@ -570,6 +574,25 @@ impl BrainState {
     ) -> Self {
         self.plugin_install = plugin_install::PluginInstallService::new(fetcher);
         self
+    }
+
+    /// Bench hook: run the real setup-API plugin install transaction (remote
+    /// fetch through the injected fetcher, SHA-256 verification, isolated
+    /// validation, atomic publish, checked live reload) without the HTTP
+    /// handler's rate limiter.
+    #[doc(hidden)]
+    pub async fn install_plugin_bench(
+        self: &Arc<Self>,
+        url: &str,
+        sha256: [u8; 32],
+    ) -> std::result::Result<plugin_install::PluginInstallOutcome, plugin_install::PluginInstallError> {
+        plugin_install::install_remote_live(
+            self,
+            url,
+            Some(sha256),
+            plugin_install::InstallPolicy::HttpSetup,
+        )
+        .await
     }
 
     /// Canonical web-remote root, retried until the directory exists.

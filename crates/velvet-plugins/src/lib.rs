@@ -20,9 +20,11 @@ mod adapter_secrets;
 mod addon_caps;
 mod addon_subtitles;
 mod addons;
+mod artifact_cache;
 mod bindings;
 pub mod egress;
 mod evidence;
+mod load_stats;
 mod policy;
 mod target;
 mod transport;
@@ -60,6 +62,8 @@ pub use addons::{
     normalize_addon_url, sanitize_label, valid_addon_id,
 };
 pub use addon_subtitles::{AddonSubtitle, AddonSubtitleSource, FetchedSubtitle, Validation, normalize_subtitle_lang};
+use artifact_cache::hex;
+use artifact_cache::{ArtifactCache, EngineIdentity, Lookup};
 use bindings::{catalog, debrid, scraper, wit_http, wit_types};
 use bindings::v2 as b2;
 pub use policy::{KNOWN_SLOTS, SlotSpec, is_known_slot, looks_like_jwt, secret_for_slot};
@@ -70,6 +74,7 @@ pub use v2::{
     TorrentInventory, canonical_info_hash,
 };
 use v2::{CallContext, CallMode};
+pub use load_stats::{LoadCounters, load_counters};
 pub use evidence::{ChangeEvidence, EvidenceFailure, EvidenceOp, EvidencePage, EvidencePageRequest};
 pub use transport::{
     ADDON_POLICY_REFUSAL, HttpTransport, MAX_RESPONSE_BYTES, OutboundRequest, OutboundResponse, ReqwestTransport,
@@ -126,8 +131,6 @@ const POOL_SLOTS: u32 = (MAX_CONCURRENT_GUEST_CALLS as u32) * 2 + 8;
 /// main module plus canonical-ABI shim/fixup modules).
 const POOL_CORE_INSTANCES_PER_COMPONENT: u32 = 16;
 const POOL_TABLES_PER_COMPONENT: u32 = 8;
-/// Extension of precompiled native artifacts in the plugin cache dir.
-const CWASM_EXT: &str = "cwasm";
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct SecretConfig {
@@ -374,6 +377,9 @@ struct LoadedPlugin {
     /// SHA-256 prefix of the component bytes (binds evidence handles to
     /// the exact build that minted them).
     digest: [u8; 8],
+    /// Full SHA-256 of the component bytes: its identity in the compiled
+    /// component memo (see [`EngineShared`]).
+    sha256: [u8; 32],
     /// Host-verified built-in curation authority (never derived from guest `meta.id` alone).
     trusted_curation: bool,
 }
@@ -405,12 +411,20 @@ struct PluginRoutes {
 }
 
 struct Inner {
+    /// The engine, its epoch ticker and compiled components, shared with
+    /// this host's validation siblings.
+    shared: Arc<EngineShared>,
+    /// `shared.engine` (a handle to the same engine).
     engine: Engine,
     ctx: Arc<RwLock<Arc<HostContext>>>,
     routes: RwLock<Arc<PluginRoutes>>,
     reload: tokio::sync::Mutex<()>,
-    cache_dir: Option<PathBuf>,
+    cache: CompileCache,
+    /// `shared.ticker`.
     ticker: Arc<EpochTicker>,
+    /// A validation sibling: borrows another host's engine, never decides
+    /// which compiled components stay in memory, and has no artifact cache.
+    sibling: bool,
     call_permits: Arc<Semaphore>,
     addon_transports: AddonTransports,
     /// `[scrapers] builtin`: run the bundled Wasm scrapers.
@@ -500,6 +514,133 @@ impl AccountRefs {
 
 impl Drop for Inner {
     fn drop(&mut self) {
+        if self.sibling {
+            // Whatever this validation compiled and the engine's own host
+            // did not go on to publish is of no further use.
+            self.shared.clear_staging();
+        }
+    }
+}
+
+/// How a host may use a directory of precompiled `.cwasm` artifacts.
+#[derive(Clone, Debug, Default)]
+pub enum CompileCache {
+    /// Compile in memory on every load.
+    #[default]
+    None,
+    /// Reuse artifacts that are already there; never create, replace or
+    /// remove one. For inspection alongside a running brain.
+    ReadOnly(PathBuf),
+    /// Reuse artifacts, write the ones that are missing, and collect the
+    /// ones no longer used.
+    ReadWrite(PathBuf),
+}
+
+impl CompileCache {
+    /// Open the cache for one load. A cache that cannot be trusted or
+    /// reached is not an error: the load compiles in memory instead.
+    fn open(&self) -> Option<ArtifactCache> {
+        let (dir, access) = match self {
+            CompileCache::None => return None,
+            CompileCache::ReadOnly(dir) => (dir, artifact_cache::Access::ReadOnly),
+            CompileCache::ReadWrite(dir) => (dir, artifact_cache::Access::ReadWrite),
+        };
+        match ArtifactCache::open(dir, access) {
+            Ok(cache) => Some(cache),
+            Err(e) if access == artifact_cache::Access::ReadWrite => {
+                tracing::warn!(dir = %dir.display(), error = %format!("{e:#}"), "plugin compile cache unavailable; compiling in memory");
+                None
+            }
+            Err(e) => {
+                tracing::debug!(dir = %dir.display(), error = %format!("{e:#}"), "no reusable plugin compile cache; compiling in memory");
+                None
+            }
+        }
+    }
+}
+
+/// Engine-scoped state shared by a host and its validation siblings.
+///
+/// A compiled [`Component`] is only usable with the engine that built it, so
+/// everything that must outlive a single host lives here: the engine, the one
+/// thread that advances its epoch, and a memo of the components already
+/// compiled for it. The memo is what makes installing a plugin cost one
+/// Cranelift compilation per *new* component: validation and the live reload
+/// both find every component they have seen before.
+struct EngineShared {
+    engine: Engine,
+    /// What the engine compiles components into (keys the artifact cache).
+    identity: EngineIdentity,
+    ticker: Arc<EpochTicker>,
+    memo: Mutex<ComponentMemo>,
+}
+
+#[derive(Default)]
+struct ComponentMemo {
+    /// Compiled components the engine's own (non-sibling) host currently routes
+    /// to. Only updated upon route publication.
+    live: HashMap<[u8; 32], Component>,
+    /// Transient compiled components produced by a completed sibling validation
+    /// reload; cleared as soon as the sibling drops or the live host publishes.
+    staging: HashMap<[u8; 32], Component>,
+}
+
+impl EngineShared {
+    fn new() -> Result<Arc<Self>> {
+        let (engine, flags) = build_engine()?;
+        let identity = EngineIdentity::of(&engine, flags);
+        let ticker = EpochTicker::spawn(engine.clone())?;
+        Ok(Arc::new(Self {
+            engine,
+            identity,
+            ticker,
+            memo: Mutex::default(),
+        }))
+    }
+
+    fn memo(&self) -> std::sync::MutexGuard<'_, ComponentMemo> {
+        self.memo.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn remembered(&self, sha256: &[u8; 32]) -> Option<Component> {
+        let memo = self.memo();
+        memo.live
+            .get(sha256)
+            .or_else(|| memo.staging.get(sha256))
+            .cloned()
+    }
+
+    /// Record components validated by a sibling reload for adoption by the
+    /// immediately following live reload. Never called from a blocking compile
+    /// worker, so a cancelled or failed validation never leaks into the memo.
+    fn set_staging(&self, staged: HashMap<[u8; 32], Component>) {
+        self.memo().staging = staged;
+    }
+
+    fn clear_staging(&self) {
+        self.memo().staging.clear();
+    }
+
+    /// The engine's own host published `live`: keep exactly those and drop
+    /// any transient sibling staging entries.
+    fn commit_live(&self, live: HashMap<[u8; 32], Component>) {
+        let mut memo = self.memo();
+        memo.live = live;
+        memo.staging.clear();
+    }
+
+    #[cfg(test)]
+    fn remembered_count(&self) -> usize {
+        let memo = self.memo();
+        let mut keys: HashSet<[u8; 32]> = memo.live.keys().copied().collect();
+        keys.extend(memo.staging.keys().copied());
+        keys.len()
+    }
+}
+
+impl Drop for EngineShared {
+    fn drop(&mut self) {
+        // The last host on this engine is gone: stop the epoch thread.
         self.ticker.stop();
     }
 }
@@ -855,14 +996,24 @@ impl PluginHost {
     /// transport, without a precompiled-artifact cache.
     pub async fn load_from_dir(dir: &Path, secrets: SecretConfig) -> Result<Self> {
         let transport = Arc::new(ReqwestTransport::new()?);
-        Self::load_inner(dir, secrets, transport, AddonTransports::production()?, None).await
+        Self::load_inner(dir, secrets, transport, AddonTransports::production()?, CompileCache::None).await
     }
 
     /// Like [`PluginHost::load_from_dir`], caching Cranelift output as
     /// `.cwasm` files in `cache_dir` so warm restarts compile nothing.
     pub async fn load_from_dir_cached(dir: &Path, cache_dir: &Path, secrets: SecretConfig) -> Result<Self> {
         let transport = Arc::new(ReqwestTransport::new()?);
-        Self::load_inner(dir, secrets, transport, AddonTransports::production()?, Some(cache_dir.to_path_buf())).await
+        let cache = CompileCache::ReadWrite(cache_dir.to_path_buf());
+        Self::load_inner(dir, secrets, transport, AddonTransports::production()?, cache).await
+    }
+
+    /// Like [`PluginHost::load_from_dir`], reusing the `.cwasm` artifacts a
+    /// running brain keeps in `cache_dir` without writing or removing any:
+    /// for inspecting an installation (`doctor`) without recompiling it.
+    pub async fn load_from_dir_inspecting(dir: &Path, cache_dir: &Path, secrets: SecretConfig) -> Result<Self> {
+        let transport = Arc::new(ReqwestTransport::new()?);
+        let cache = CompileCache::ReadOnly(cache_dir.to_path_buf());
+        Self::load_inner(dir, secrets, transport, AddonTransports::production()?, cache).await
     }
 
     /// Like [`PluginHost::load_from_dir`] but with an injected transport —
@@ -879,16 +1030,28 @@ impl PluginHost {
 
     /// Full loader: optional `.cwasm` cache directory (see [`compile_cached`]).
     ///
-    /// The cache directory must only be writable by the brain itself: a
-    /// precompiled artifact is native code and is trusted on load.
+    /// A precompiled artifact is native code, so nothing in the cache
+    /// directory is trusted as found: see [`artifact_cache`] for how an
+    /// artifact is keyed, authenticated and loaded.
     pub async fn load_with_options(
         dir: &Path,
         secrets: SecretConfig,
         transport: Arc<dyn HttpTransport>,
         cache_dir: Option<PathBuf>,
     ) -> Result<Self> {
+        let cache = cache_dir.map_or(CompileCache::None, CompileCache::ReadWrite);
+        Self::load_with_cache(dir, secrets, transport, cache).await
+    }
+
+    /// [`PluginHost::load_with_options`] with an explicit [`CompileCache`].
+    pub async fn load_with_cache(
+        dir: &Path,
+        secrets: SecretConfig,
+        transport: Arc<dyn HttpTransport>,
+        cache: CompileCache,
+    ) -> Result<Self> {
         let addon_transports = AddonTransports::shared(transport.clone());
-        Self::load_inner(dir, secrets, transport, addon_transports, cache_dir).await
+        Self::load_inner(dir, secrets, transport, addon_transports, cache).await
     }
 
     async fn load_inner(
@@ -896,10 +1059,38 @@ impl PluginHost {
         secrets: SecretConfig,
         transport: Arc<dyn HttpTransport>,
         addon_transports: AddonTransports,
-        cache_dir: Option<PathBuf>,
+        cache: CompileCache,
     ) -> Result<Self> {
-        let engine = build_engine()?;
-        let ticker = EpochTicker::spawn(engine.clone())?;
+        let host = Self::assemble(EngineShared::new()?, secrets, transport, addon_transports, cache, false)?;
+        host.load_components(dir, true, true, None).await?;
+        Ok(host)
+    }
+
+    /// An empty host for validating untrusted components next to this one.
+    ///
+    /// The sibling runs on this host's engine, so a component it compiles is
+    /// compiled once for both, and its guest calls are preempted by the same
+    /// epoch thread. Nothing else is shared: it has its own credentials
+    /// (`secrets`, normally empty), its own transport (normally one that
+    /// refuses every request), its own routes, permits, tickets and caches,
+    /// and no artifact cache. Load candidates into it with
+    /// [`PluginHost::reload_components`]; nothing it loads is ever routed to
+    /// by this host. Dropping it leaves this host and its engine untouched.
+    pub fn validation_sibling(&self, secrets: SecretConfig, transport: Arc<dyn HttpTransport>) -> Result<Self> {
+        let addon_transports = AddonTransports::shared(transport.clone());
+        Self::assemble(self.inner.shared.clone(), secrets, transport, addon_transports, CompileCache::None, true)
+    }
+
+    fn assemble(
+        shared: Arc<EngineShared>,
+        secrets: SecretConfig,
+        transport: Arc<dyn HttpTransport>,
+        addon_transports: AddonTransports,
+        cache: CompileCache,
+        sibling: bool,
+    ) -> Result<Self> {
+        let engine = shared.engine.clone();
+        let ticker = shared.ticker.clone();
 
         let redactions = policy::redaction_needles(&secrets);
         let secret_values = policy::secret_values(&secrets);
@@ -914,12 +1105,14 @@ impl PluginHost {
         })));
 
         let inner = Inner {
+            shared,
             engine,
             ctx,
             routes: RwLock::default(),
             reload: tokio::sync::Mutex::new(()),
-            cache_dir,
+            cache,
             ticker,
+            sibling,
             call_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_GUEST_CALLS)),
             addon_transports,
             builtin_scrapers: AtomicBool::new(true),
@@ -939,11 +1132,7 @@ impl PluginHost {
             torbox_pending: Mutex::default(),
         };
 
-        let host = Self {
-            inner: Arc::new(inner),
-        };
-        host.load_components(dir, true, true, None).await?;
-        Ok(host)
+        Ok(Self { inner: Arc::new(inner) })
     }
 
     /// Publish a new directory snapshot on the same engine and host. Existing
@@ -1008,14 +1197,14 @@ impl PluginHost {
         paths.sort();
         let paths = select_plugin_paths(paths);
 
-        let cache_dir = inner.cache_dir.clone().and_then(|dir| match prepare_cache_dir(&dir) {
-            Ok(()) => Some(Arc::new(dir)),
-            Err(e) => {
-                tracing::warn!(dir = %dir.display(), error = %e, "plugin compile cache unavailable; compiling in memory");
-                None
-            }
-        });
-        let compat = Arc::new(engine_compat_tag(engine));
+        // Opening the cache takes a file lock and may create its key.
+        let cache = {
+            let setting = inner.cache.clone();
+            tokio::task::spawn_blocking(move || setting.open())
+                .await
+                .context("plugin cache task panicked")?
+                .map(Arc::new)
+        };
 
         // Compile (or load precompiled) on the blocking pool (Cranelift is
         // CPU-bound), bounded so a plugin dir full of components cannot pin
@@ -1023,15 +1212,14 @@ impl PluginHost {
         let compile_permits = Arc::new(Semaphore::new(COMPILE_CONCURRENCY));
         let mut compiles = JoinSet::new();
         for (idx, path) in paths.into_iter().enumerate() {
-            let engine = engine.clone();
+            let shared = inner.shared.clone();
             let permits = compile_permits.clone();
-            let cache_dir = cache_dir.clone();
-            let compat = compat.clone();
+            let cache = cache.clone();
             compiles.spawn(async move {
                 let _permit = permits.acquire_owned().await.ok();
                 let blocking_path = path.clone();
                 let res = tokio::task::spawn_blocking(move || {
-                    compile_cached(&engine, &blocking_path, cache_dir.as_deref().map(PathBuf::as_path), &compat)
+                    obtain_component(&shared, &blocking_path, cache.as_deref())
                 })
                 .await
                 .unwrap_or_else(|e| Err(anyhow!("compile task panicked: {e}")));
@@ -1045,8 +1233,9 @@ impl PluginHost {
         compiled.sort_by_key(|(idx, _, _)| *idx);
 
         let mut loaded: Vec<LoadedPlugin> = Vec::new();
+        let mut batch_components: HashMap<[u8; 32], Component> = HashMap::new();
         let mut live_artifacts = HashSet::new();
-        let mut compiled_fresh = false;
+        let mut heap_churned = false;
         for (_, path, component) in compiled {
             let fname = path
                 .file_name()
@@ -1054,11 +1243,12 @@ impl PluginHost {
                 .unwrap_or_default()
                 .to_owned();
             let is_required = required_filenames.is_some_and(|req| req.contains(&fname));
-            let (component, digest) = match component {
+            let (component, sha256) = match component {
                 Ok(compiled) => {
-                    live_artifacts.extend(compiled.artifact);
-                    compiled_fresh |= compiled.fresh;
-                    (compiled.component, compiled.digest)
+                    live_artifacts.insert(compiled.key);
+                    heap_churned |= compiled.source != ComponentSource::Memo;
+                    batch_components.insert(compiled.sha256, compiled.component.clone());
+                    (compiled.component, compiled.sha256)
                 }
                 Err(e) => {
                     if !tolerant || is_required {
@@ -1068,7 +1258,7 @@ impl PluginHost {
                     continue;
                 }
             };
-            match inner.instantiate_plugin(&linker, &component, &path, digest).await {
+            match inner.instantiate_plugin(&linker, &component, &path, sha256).await {
                 Ok(plugin) => loaded.push(plugin),
                 Err(e) => {
                     if !tolerant || is_required {
@@ -1113,19 +1303,44 @@ impl PluginHost {
             infos.push(plugin.info.clone());
             plugins.push(Arc::new(plugin));
         }
-        if let Some(cache_dir) = &cache_dir {
-            prune_cache_dir(cache_dir, &live_artifacts);
+        if inner.sibling {
+            // Promote compiled components into staging only after this sibling
+            // reload completes cleanly; cancelled/failed validations never leak.
+            inner.shared.set_staging(batch_components);
+        } else {
+            // This host decides what stays compiled in memory: exactly what
+            // it is about to route to.
+            let live_map: HashMap<[u8; 32], Component> = plugins
+                .iter()
+                .filter_map(|plugin: &Arc<LoadedPlugin>| {
+                    batch_components
+                        .get(&plugin.sha256)
+                        .cloned()
+                        .map(|comp| (plugin.sha256, comp))
+                })
+                .collect();
+            inner.shared.commit_live(live_map);
         }
-        if compiled_fresh {
-            // Cranelift's working set is freed by now but glibc keeps it
-            // mapped; hand it back so a cold boot settles at warm-boot RSS.
+        if heap_churned {
+            // Cranelift's working set (a cold load) and the artifact read
+            // buffers (a warm one) are freed by now but glibc keeps them
+            // mapped; hand them back so the brain settles at its steady RSS.
+            // A reload that compiles and reads nothing skips this.
             release_freed_heap();
         }
 
         // Hold the credential read lock through publication so a concurrent
         // credential update always computes routes from the current plugin set.
-        let ctx = inner.ctx.read().unwrap();
-        inner.publish_routes(Inner::compute_routes(plugins.into(), &ctx.secrets));
+        {
+            let ctx = inner.ctx.read().unwrap();
+            inner.publish_routes(Inner::compute_routes(plugins.into(), &ctx.secrets));
+        }
+        // With the new routes live, bound the cache off the critical install
+        // transaction so post-publication GC cannot delay or expose rollback
+        // cancellation windows.
+        if let Some(cache) = cache.and_then(Arc::into_inner) {
+            tokio::task::spawn_blocking(move || cache.collect_garbage(&live_artifacts));
+        }
         Ok(infos)
     }
 
@@ -2791,7 +3006,7 @@ impl Inner {
         linker: &Linker<PluginState>,
         component: &Component,
         path: &Path,
-        digest: [u8; 8],
+        sha256: [u8; 32],
     ) -> Result<LoadedPlugin> {
         let ty = component.component_type();
         let exports: Vec<String> = ty.exports(&self.engine).map(|(name, _)| name.to_string()).collect();
@@ -2913,7 +3128,8 @@ impl Inner {
             roles: Arc::new(roles),
             allowed_hosts: Arc::new(allowed_hosts),
             kind,
-            digest,
+            digest: sha256[..8].try_into().expect("eight-byte digest prefix"),
+            sha256,
             trusted_curation,
         })
     }
@@ -3206,6 +3422,11 @@ fn base_config() -> Config {
     let mut config = Config::new();
     config.wasm_component_model(true);
     config.epoch_interruption(true);
+    // No native-to-wasm address map: nothing in the host reads wasm program
+    // counters (there is no addr2line/coredump support compiled in), and the
+    // table is about a tenth of every artifact, which the host holds in
+    // memory. A guest trap still reports its trap code and function.
+    config.generate_address_map(false);
     config
 }
 
@@ -3213,7 +3434,7 @@ fn base_config() -> Config {
 /// memory/table/stack slots instead of mmap/munmap per call). Falls back to
 /// on-demand allocation if the pool's virtual reservation is refused (e.g. a
 /// strict `ulimit -v` or `vm.overcommit_memory=2`).
-fn build_engine() -> Result<Engine> {
+fn build_engine() -> Result<(Engine, String)> {
     let mut pool = PoolingAllocationConfig::default();
     pool.total_component_instances(POOL_SLOTS)
         .total_core_instances(POOL_SLOTS * POOL_CORE_INSTANCES_PER_COMPONENT)
@@ -3229,106 +3450,151 @@ fn build_engine() -> Result<Engine> {
         .max_memory_size(MAX_PLUGIN_MEMORY);
     let mut config = base_config();
     config.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
-    match Engine::new(&config) {
-        Ok(engine) => Ok(engine),
+    load_stats::note_engine_built();
+    let (engine, allocator) = match Engine::new(&config) {
+        Ok(engine) => (engine, "pooling"),
         Err(e) => {
             tracing::warn!(error = %format!("{e:#}"), "wasmtime pooling allocator unavailable; using on-demand allocation");
-            Engine::new(&base_config()).map_err(|e| anyhow!("wasmtime engine: {e:#}"))
+            let engine =
+                Engine::new(&base_config()).map_err(|e| anyhow!("wasmtime engine: {e:#}"))?;
+            (engine, "on-demand")
         }
-    }
+    };
+    Ok((engine, engine_flags(allocator)))
 }
 
-/// Stable tag for "artifacts produced by this engine build + config": wasmtime
-/// version, target, and the engine's own compatibility hash. Any change (new
-/// wasmtime, different tunables/features) yields a new cache key, and
-/// `deserialize_file` re-validates compatibility on top of that.
-fn engine_compat_tag(engine: &Engine) -> String {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    engine.precompile_compatibility_hash().hash(&mut hasher);
-    let mut tag = <sha2::Sha256 as Digest>::new();
-    tag.update(hasher.finish().to_le_bytes());
-    tag.update(std::env::consts::ARCH.as_bytes());
-    tag.update(std::env::consts::OS.as_bytes());
-    hex(&tag.finalize()[..8])
+/// The host's engine configuration, spelled out for the artifact-cache key
+/// (see [`artifact_cache::EngineIdentity`]). Every setting [`base_config`]
+/// and [`build_engine`] make belongs here.
+fn engine_flags(allocator: &str) -> String {
+    format!(
+        "component-model=1;epoch-interruption=1;address-map=0;allocator={allocator};\
+         pool-slots={POOL_SLOTS};max-memory={MAX_PLUGIN_MEMORY};max-memories-comp=2;\
+         max-memories-mod=1;table-elements={MAX_TABLE_ELEMENTS};\
+         core-instances={POOL_CORE_INSTANCES_PER_COMPONENT};tables={POOL_TABLES_PER_COMPONENT}"
+    )
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn prepare_cache_dir(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // Precompiled artifacts are trusted native code: owner-only.
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-    Ok(())
+/// Where a load got a compiled component from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ComponentSource {
+    /// Cranelift compiled it during this load.
+    Compiled,
+    /// A precompiled artifact from the on-disk cache.
+    Cache,
+    /// Already compiled for this engine in this process.
+    Memo,
 }
 
 struct CompiledComponent {
     component: Component,
-    artifact: Option<PathBuf>,
-    fresh: bool,
-    digest: [u8; 8],
+    /// The component's artifact-cache key on this engine.
+    key: [u8; 32],
+    source: ComponentSource,
+    /// SHA-256 of the component bytes that were compiled.
+    sha256: [u8; 32],
 }
 
-/// Load a component, reusing a precompiled `.cwasm` from `cache_dir` keyed by
-/// SHA-256 of the component bytes + [`engine_compat_tag`]. On a miss (or any
-/// deserialize error: truncated file, version skew) the component is compiled
-/// once with Cranelift, written atomically (temp + rename), and memory-mapped
-/// from the cache. Returns the component, its artifact path, whether
-/// Cranelift ran, and the digest prefix binding evidence handles to the
-/// bytes that were compiled. The path can be replaced during a reload.
+/// The compiled form of the component at `path`: from the engine's memo when
+/// these exact bytes were compiled before in this process, else from
+/// [`compile_cached`]. The path can be replaced during a reload, so the bytes
+/// are read once and everything is keyed by their digest.
+fn obtain_component(
+    shared: &EngineShared,
+    path: &Path,
+    cache: Option<&ArtifactCache>,
+) -> Result<CompiledComponent> {
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let sha256: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+    let key = shared.identity.artifact_key(&sha256);
+    if let Some(component) = shared.remembered(&sha256) {
+        // A validation sibling may have compiled this without a cache: the
+        // host that owns the cache files the artifact on first use.
+        if let Some(cache) = cache.filter(|cache| cache.writable())
+            && std::fs::symlink_metadata(cache.path_for(&key)).is_err()
+        {
+            let stored = component
+                .serialize()
+                .map_err(|e| anyhow!("{e:#}"))
+                .and_then(|serialized| cache.store(&key, &serialized));
+            if let Err(e) = stored {
+                tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "failed to cache plugin artifact");
+            }
+        }
+        return Ok(CompiledComponent {
+            component,
+            key,
+            source: ComponentSource::Memo,
+            sha256,
+        });
+    }
+    compile_cached(&shared.engine, path, &bytes, sha256, key, cache)
+}
+
+/// Compile `bytes`, reusing the precompiled artifact filed under `key` in
+/// `cache` when it authenticates (see [`artifact_cache`]). On a miss, or
+/// when the file there is refused for any reason (altered, another install's
+/// key, a symlink, loosened permissions, a different component's artifact,
+/// version skew), the component is compiled once with Cranelift and a
+/// writable cache gets the artifact filed atomically in its place. A
+/// read-only cache is used as found and never written or repaired.
 fn compile_cached(
     engine: &Engine,
     path: &Path,
-    cache_dir: Option<&Path>,
-    compat: &str,
+    bytes: &[u8],
+    sha256: [u8; 32],
+    key: [u8; 32],
+    cache: Option<&ArtifactCache>,
 ) -> Result<CompiledComponent> {
-    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let digest = sha2::Sha256::digest(&bytes);
-    let compiled = |component, artifact, fresh| CompiledComponent {
+    let compiled = |component, source| CompiledComponent {
         component,
-        artifact,
-        fresh,
-        digest: digest[..8].try_into().expect("eight-byte digest prefix"),
+        key,
+        source,
+        sha256,
     };
-    let Some(cache_dir) = cache_dir else {
-        let component = Component::new(engine, &bytes).map_err(|e| anyhow!("{e:#}"))?;
-        return Ok(compiled(component, None, true));
-    };
-    let artifact = cache_dir.join(format!("{}-{compat}.{CWASM_EXT}", hex(&digest[..16])));
-    if artifact.is_file() {
-        // SAFETY: the artifact was produced by `precompile_component` on an
-        // engine with the same compatibility tag and lives in a brain-owned,
-        // owner-only directory; wasmtime additionally validates the header
-        // and engine compatibility and errors (we then rebuild) on mismatch.
-        match unsafe { Component::deserialize_file(engine, &artifact) } {
-            Ok(component) => {
-                tracing::debug!(path = %path.display(), artifact = %artifact.display(), "loaded precompiled plugin");
-                return Ok(compiled(component, Some(artifact), false));
+    if let Some(cache) = cache {
+        match cache.load(&key) {
+            Lookup::Hit(envelope) => {
+                // SAFETY: the envelope's MAC, keyed by this install's secret,
+                // was just verified over these very bytes, and it names
+                // `key`: the artifact is what this install's
+                // `precompile_component` produced for exactly these component
+                // bytes on an engine with this identity. The buffer was read
+                // once through a descriptor checked to be an owner-only
+                // regular file, and it is that buffer that is deserialized.
+                match unsafe { Component::deserialize(engine, artifact_cache::payload(&envelope)) }
+                {
+                    Ok(component) => {
+                        load_stats::note_cwasm_deserialize();
+                        tracing::debug!(path = %path.display(), "loaded precompiled plugin");
+                        return Ok(compiled(component, ComponentSource::Cache));
+                    }
+                    Err(e) => {
+                        tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "stale plugin artifact; recompiling");
+                    }
+                }
             }
-            Err(e) => {
-                tracing::warn!(artifact = %artifact.display(), error = %format!("{e:#}"), "stale plugin artifact; recompiling");
-                let _ = std::fs::remove_file(&artifact);
+            Lookup::Miss => {}
+            Lookup::Rejected(reason) => {
+                tracing::warn!(path = %path.display(), reason = ?reason, "refusing cached plugin artifact; recompiling");
             }
         }
     }
-    let serialized = engine.precompile_component(&bytes).map_err(|e| anyhow!("{e:#}"))?;
-    match write_artifact(&artifact, &serialized) {
-        // SAFETY: as above; we just wrote this artifact from this engine.
-        Ok(()) => match unsafe { Component::deserialize_file(engine, &artifact) } {
-            Ok(component) => return Ok(compiled(component, Some(artifact), true)),
-            Err(e) => tracing::warn!(artifact = %artifact.display(), error = %format!("{e:#}"), "fresh plugin artifact unreadable"),
-        },
-        Err(e) => tracing::warn!(artifact = %artifact.display(), error = %e, "failed to cache plugin artifact"),
-    }
+    load_stats::note_cranelift_compile();
+    let Some(cache) = cache.filter(|cache| cache.writable()) else {
+        let component = Component::new(engine, bytes).map_err(|e| anyhow!("{e:#}"))?;
+        return Ok(compiled(component, ComponentSource::Compiled));
+    };
+    let serialized = engine
+        .precompile_component(bytes)
+        .map_err(|e| anyhow!("{e:#}"))?;
     // SAFETY: `serialized` came from `precompile_component` on this engine.
-    let component = unsafe { Component::deserialize(engine, &serialized) }.map_err(|e| anyhow!("{e:#}"))?;
-    Ok(compiled(component, None, true))
+    let component =
+        unsafe { Component::deserialize(engine, &serialized) }.map_err(|e| anyhow!("{e:#}"))?;
+    if let Err(e) = cache.store(&key, &serialized) {
+        tracing::warn!(path = %path.display(), error = %format!("{e:#}"), "failed to cache plugin artifact");
+    }
+    Ok(compiled(component, ComponentSource::Compiled))
 }
 
 /// Return freed heap pages to the OS (glibc only; a no-op elsewhere).
@@ -3341,37 +3607,6 @@ fn release_freed_heap() {
         // SAFETY: glibc's malloc_trim takes no pointers and is thread-safe.
         unsafe {
             malloc_trim(0);
-        }
-    }
-}
-
-fn write_artifact(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let tmp = path.with_extension(format!("tmp-{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
-    let result = (|| {
-        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    result.with_context(|| format!("write {}", path.display()))
-}
-
-/// Remove `.cwasm` artifacts (and orphaned temp files) not used by this load.
-fn prune_cache_dir(dir: &Path, live: &HashSet<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-        let ours = path.extension().is_some_and(|e| e == CWASM_EXT) || name.contains(".tmp-");
-        if ours && !live.contains(&path) {
-            let _ = std::fs::remove_file(&path);
         }
     }
 }
@@ -3575,7 +3810,7 @@ mod tests {
 
     #[test]
     fn epoch_ticker_parks_while_no_guest_call_is_active() {
-        let engine = build_engine().unwrap();
+        let (engine, _) = build_engine().unwrap();
         let ticker = EpochTicker::spawn(engine).unwrap();
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(ticker.ticks(), 0, "idle ticker must not wake");
@@ -3592,6 +3827,373 @@ mod tests {
         std::thread::sleep(Duration::from_millis(80));
         assert_eq!(ticker.ticks(), parked_at, "ticker must park again once idle");
         ticker.stop();
+    }
+
+    /// A scratch directory removed on drop.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "velvet-plugins-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The smallest valid component (preamble only) plus a custom section
+    /// carrying `tag`: compiles, exports nothing, and has its own SHA-256.
+    fn tagged_component(tag: &str) -> Vec<u8> {
+        let mut bytes = b"\0asm\x0d\x00\x01\x00".to_vec();
+        let name = b"velvet-test";
+        bytes.push(0);
+        bytes.push((1 + name.len() + tag.len()) as u8);
+        bytes.push(name.len() as u8);
+        bytes.extend_from_slice(name);
+        bytes.extend_from_slice(tag.as_bytes());
+        bytes
+    }
+
+    fn write_component(dir: &Path, name: &str, tag: &str) -> PathBuf {
+        let path = dir.join(format!("{name}.component.wasm"));
+        std::fs::write(&path, tagged_component(tag)).unwrap();
+        path
+    }
+
+    fn rw_cache(dir: &Path) -> ArtifactCache {
+        ArtifactCache::open(dir, artifact_cache::Access::ReadWrite).unwrap()
+    }
+
+    /// Where a fresh engine (a restarted brain) gets the component from.
+    fn source_after_restart(path: &Path, cache: &ArtifactCache) -> ComponentSource {
+        obtain_component(&EngineShared::new().unwrap(), path, Some(cache))
+            .unwrap()
+            .source
+    }
+
+    #[test]
+    fn a_component_is_compiled_once_then_served_from_the_memo_and_the_cache() {
+        let scratch = Scratch::new("compile-once");
+        let path = write_component(&scratch.0, "one", "v1");
+        let cache = rw_cache(&scratch.0.join("cache"));
+        let shared = EngineShared::new().unwrap();
+
+        let first = obtain_component(&shared, &path, Some(&cache)).unwrap();
+        assert_eq!(first.source, ComponentSource::Compiled);
+        // An uncommitted compile (e.g. a cancelled worker) must not leak into
+        // the live engine memo until publication commits it.
+        assert_eq!(shared.remembered_count(), 0);
+        shared.commit_live(HashMap::from([(first.sha256, first.component.clone())]));
+        // Same process, same engine: no compile and no artifact read.
+        assert_eq!(
+            obtain_component(&shared, &path, Some(&cache))
+                .unwrap()
+                .source,
+            ComponentSource::Memo
+        );
+        // A restart: the authenticated artifact, no compile.
+        assert_eq!(source_after_restart(&path, &cache), ComponentSource::Cache);
+
+        // Different bytes at the same path are a different component.
+        std::fs::write(&path, tagged_component("v2")).unwrap();
+        let upgraded = obtain_component(&shared, &path, Some(&cache)).unwrap();
+        assert_eq!(upgraded.source, ComponentSource::Compiled);
+        assert_ne!(upgraded.key, first.key);
+        assert_ne!(upgraded.sha256, first.sha256);
+    }
+
+    #[test]
+    fn a_tampered_artifact_is_refused_recompiled_and_repaired() {
+        use std::io::{Read, Seek, SeekFrom, Write};
+        let scratch = Scratch::new("tamper");
+        let path = write_component(&scratch.0, "one", "v1");
+        let cache = rw_cache(&scratch.0.join("cache"));
+        let key = obtain_component(&EngineShared::new().unwrap(), &path, Some(&cache))
+            .unwrap()
+            .key;
+        let artifact = cache.path_for(&key);
+        let len = std::fs::metadata(&artifact).unwrap().len();
+
+        // One flipped bit anywhere: header, native code, or MAC.
+        for offset in [0, len / 3, len / 2, len - 40, len - 1] {
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&artifact)
+                .unwrap();
+            let mut byte = [0u8];
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.read_exact(&mut byte).unwrap();
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.write_all(&[byte[0] ^ 0x01]).unwrap();
+            drop(file);
+            assert_eq!(
+                source_after_restart(&path, &cache),
+                ComponentSource::Compiled,
+                "flip at byte {offset}"
+            );
+            assert_eq!(
+                source_after_restart(&path, &cache),
+                ComponentSource::Cache,
+                "artifact repaired after {offset}"
+            );
+        }
+
+        // Not an artifact at all.
+        std::fs::write(&artifact, b"definitely not a cwasm").unwrap();
+        assert_eq!(
+            source_after_restart(&path, &cache),
+            ComponentSource::Compiled
+        );
+        assert_eq!(source_after_restart(&path, &cache), ComponentSource::Cache);
+    }
+
+    #[test]
+    fn an_artifact_built_for_another_engine_configuration_is_a_miss() {
+        let scratch = Scratch::new("drift");
+        let path = write_component(&scratch.0, "one", "v1");
+        let cache = rw_cache(&scratch.0.join("cache"));
+        let shared = EngineShared::new().unwrap();
+        let compiled = obtain_component(&shared, &path, Some(&cache)).unwrap();
+
+        let identity = &shared.identity;
+        assert_eq!(compiled.key, identity.artifact_key(&compiled.sha256));
+        for drifted in [
+            EngineIdentity {
+                flags: engine_flags("on-demand"),
+                ..identity.clone()
+            },
+            EngineIdentity {
+                flags: identity.flags.replace("address-map=0", "address-map=1"),
+                ..identity.clone()
+            },
+            EngineIdentity {
+                wasmtime_version: "0.0.0".into(),
+                ..identity.clone()
+            },
+            EngineIdentity {
+                target: "riscv64gc-unknown-linux-gnu".into(),
+                ..identity.clone()
+            },
+            EngineIdentity {
+                compat: [0; 32],
+                ..identity.clone()
+            },
+        ] {
+            let key = drifted.artifact_key(&compiled.sha256);
+            assert_ne!(key, compiled.key);
+            assert!(
+                matches!(cache.load(&key), Lookup::Miss),
+                "{drifted:?} must not find the artifact"
+            );
+        }
+        assert_eq!(identity.wasmtime_version, env!("VELVET_WASMTIME_VERSION"));
+        assert!(
+            identity.wasmtime_version.split('.').count() >= 3,
+            "a real version: {}",
+            identity.wasmtime_version
+        );
+        assert_eq!(identity.target, env!("VELVET_TARGET_TRIPLE"));
+        assert!(identity.flags.contains("allocator="));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_or_world_readable_artifact_is_recompiled_not_loaded() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("perms");
+        let path = write_component(&scratch.0, "one", "v1");
+        let cache = rw_cache(&scratch.0.join("cache"));
+        let key = obtain_component(&EngineShared::new().unwrap(), &path, Some(&cache))
+            .unwrap()
+            .key;
+        let artifact = cache.path_for(&key);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode(&artifact), 0o600);
+
+        std::fs::set_permissions(&artifact, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            source_after_restart(&path, &cache),
+            ComponentSource::Compiled
+        );
+        assert_eq!(
+            mode(&artifact),
+            0o600,
+            "the rebuilt artifact is owner-only again"
+        );
+
+        // The genuine artifact, reached through a symlink: still not loaded.
+        let moved = scratch.0.join("moved.cwasm");
+        std::fs::rename(&artifact, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &artifact).unwrap();
+        assert_eq!(
+            source_after_restart(&path, &cache),
+            ComponentSource::Compiled
+        );
+        assert!(
+            std::fs::symlink_metadata(&artifact).unwrap().is_file(),
+            "the link is replaced by a real file"
+        );
+        assert_eq!(source_after_restart(&path, &cache), ComponentSource::Cache);
+    }
+
+    #[test]
+    fn a_read_only_cache_is_used_but_never_written_or_repaired() {
+        let scratch = Scratch::new("readonly");
+        let one = write_component(&scratch.0, "one", "v1");
+        let two = write_component(&scratch.0, "two", "v2");
+        let dir = scratch.0.join("cache");
+        let key = obtain_component(&EngineShared::new().unwrap(), &one, Some(&rw_cache(&dir)))
+            .unwrap()
+            .key;
+
+        let reader = ArtifactCache::open(&dir, artifact_cache::Access::ReadOnly).unwrap();
+        assert_eq!(source_after_restart(&one, &reader), ComponentSource::Cache);
+        let listing = || {
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = listing();
+        assert_eq!(
+            source_after_restart(&two, &reader),
+            ComponentSource::Compiled
+        );
+        std::fs::write(reader.path_for(&key), b"corrupt").unwrap();
+        assert_eq!(
+            source_after_restart(&one, &reader),
+            ComponentSource::Compiled
+        );
+        assert_eq!(listing(), before, "a reader adds and removes nothing");
+        assert_eq!(std::fs::read(reader.path_for(&key)).unwrap(), b"corrupt");
+    }
+
+    struct CountingTransport(std::sync::atomic::AtomicU64);
+
+    impl HttpTransport for CountingTransport {
+        fn send(
+            &self,
+            _req: OutboundRequest,
+        ) -> futures::future::BoxFuture<'static, Result<OutboundResponse, String>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async { Err("no network in this test".to_string()) })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_validation_sibling_shares_the_engine_and_nothing_else() {
+        let scratch = Scratch::new("sibling");
+        let secrets = SecretConfig {
+            tmdb_api_key: Some("live-secret".into()),
+            ..Default::default()
+        };
+        let live_transport = Arc::new(CountingTransport(Default::default()));
+        let live = PluginHost::load_with_options(&scratch.0, secrets, live_transport.clone(), None)
+            .await
+            .unwrap();
+        let denied = Arc::new(CountingTransport(Default::default()));
+        let sibling = live
+            .validation_sibling(SecretConfig::default(), denied.clone())
+            .unwrap();
+
+        // One engine and one epoch thread.
+        assert!(Arc::ptr_eq(&live.inner.shared, &sibling.inner.shared));
+        assert!(Arc::ptr_eq(&live.inner.ticker, &sibling.inner.ticker));
+        // Everything a guest call can reach is the sibling's own.
+        assert!(!Arc::ptr_eq(&live.inner.ctx, &sibling.inner.ctx));
+        assert!(!Arc::ptr_eq(
+            &live.inner.call_permits,
+            &sibling.inner.call_permits
+        ));
+        assert!(!Arc::ptr_eq(&live.inner.tickets, &sibling.inner.tickets));
+        assert!(!Arc::ptr_eq(&live.inner.caps, &sibling.inner.caps));
+        assert!(sibling.secrets_snapshot().tmdb_api_key.is_none());
+        assert_eq!(
+            live.secrets_snapshot().tmdb_api_key.as_deref(),
+            Some("live-secret")
+        );
+        assert!(matches!(sibling.inner.cache, CompileCache::None));
+        assert!(sibling.inner.sibling && !live.inner.sibling);
+
+        // Candidates load into the sibling's routes only, and make no request.
+        write_component(&scratch.0, "candidate", "v1");
+        sibling.reload_components(&scratch.0).await.unwrap();
+        assert!(live.loaded_plugins().is_empty());
+        assert_eq!(denied.0.load(Ordering::Relaxed), 0);
+        assert_eq!(live_transport.0.load(Ordering::Relaxed), 0);
+
+        // Dropping the sibling leaves the live host's epoch thread running...
+        drop(sibling);
+        let ticker = live.inner.ticker.clone();
+        let before = ticker.ticks();
+        let active = ticker.enter();
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(
+            ticker.ticks() >= before + 2,
+            "the live epoch thread must keep ticking"
+        );
+        drop(active);
+        assert!(!ticker.state.lock().unwrap().stopped);
+        // ...which stops with the last host on the engine.
+        drop(live);
+        assert!(ticker.state.lock().unwrap().stopped);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_memo_holds_validated_components_only_until_the_sibling_is_gone() {
+        let scratch = Scratch::new("memo");
+        let live_dir = scratch.0.join("live");
+        let candidates = scratch.0.join("candidates");
+        std::fs::create_dir_all(&live_dir).unwrap();
+        std::fs::create_dir_all(&candidates).unwrap();
+        let transport = Arc::new(CountingTransport(Default::default()));
+        let live = PluginHost::load_with_options(
+            &live_dir,
+            SecretConfig::default(),
+            transport.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+        let shared = live.inner.shared.clone();
+        assert_eq!(shared.remembered_count(), 0);
+
+        // A component the sibling compiled stays compiled while the sibling
+        // lives, so activation can adopt it without compiling again.
+        let path = write_component(&candidates, "candidate", "v1");
+        let sibling = live
+            .validation_sibling(SecretConfig::default(), transport.clone())
+            .unwrap();
+        sibling.reload_components(&candidates).await.unwrap();
+        assert_eq!(shared.remembered_count(), 1);
+        assert_eq!(
+            obtain_component(&shared, &path, None).unwrap().source,
+            ComponentSource::Memo
+        );
+
+        // The live host never routed to it: it goes with the sibling.
+        drop(sibling);
+        assert_eq!(shared.remembered_count(), 0);
+
+        // Whatever the live host itself does not publish is not kept either
+        // (this component compiles but is not a provider plugin).
+        std::fs::copy(&path, live_dir.join("candidate.component.wasm")).unwrap();
+        live.reload_components(&live_dir).await.unwrap();
+        assert!(live.loaded_plugins().is_empty());
+        assert_eq!(shared.remembered_count(), 0);
     }
 
     // Pre-encoded minimal WebAssembly binary modules so unit tests do not pull in
@@ -3613,7 +4215,7 @@ mod tests {
 
     #[test]
     fn pooling_engine_builds_and_instantiates() {
-        let engine = build_engine().unwrap();
+        let (engine, _) = build_engine().unwrap();
         let mut store = Store::new(&engine, plugin_store_limits());
         store.limiter(|l| l);
         let module = wasmtime::Module::new(&engine, WASM_OK_MEM1_TAB10).unwrap();

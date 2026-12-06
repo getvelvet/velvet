@@ -660,8 +660,12 @@ async fn offline(
         if !config.plugins_dir.is_dir() {
             return Vec::new();
         }
-        // Inspect loadability without giving plugin initialization any credentials.
-        match PluginHost::load_from_dir(&config.plugins_dir, SecretConfig::default()).await {
+        // Inspect loadability without giving plugin initialization any
+        // credentials. The brain's precompiled artifacts are reused as found
+        // (never written or collected), so this does not recompile every
+        // plugin next to a running brain.
+        let artifact_cache = crate::plugin_cache_dir(&config.data_dir);
+        match PluginHost::load_from_dir_inspecting(&config.plugins_dir, &artifact_cache, SecretConfig::default()).await {
             Ok(host) => host
                 .loaded_plugins()
                 .into_iter()

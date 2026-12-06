@@ -13,7 +13,10 @@
 //! - Every component is pre-validated in an isolated `PluginHost` with a
 //!   deny-all `HttpTransport` and empty `SecretConfig`, both standalone and
 //!   merged with the existing installed plugin inventory, enforcing
-//!   `meta.id == filename_stem` and zero silent ID collisions.
+//!   `meta.id == filename_stem` and zero silent ID collisions. Next to a
+//!   running brain that host is a validation sibling of the live one: it
+//!   shares the live engine (so a component is compiled once, not once per
+//!   stage) and nothing else.
 //! - Activation uses `PluginHost::reload_components_checked` with automatic
 //!   backup restoration and route rollback on failure.
 
@@ -21,7 +24,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -35,8 +38,8 @@ use subtle::ConstantTimeEq;
 use tokio::sync::Mutex as AsyncMutex;
 use url::{Host, Url};
 use velvet_plugins::{
-    HttpTransport, LoadedPluginInfo, MAX_PLUGIN_FILE_BYTES, MAX_PLUGINS, OutboundRequest,
-    OutboundResponse, PluginHost, SecretConfig,
+    CompileCache, HttpTransport, LoadedPluginInfo, MAX_PLUGIN_FILE_BYTES, MAX_PLUGINS,
+    OutboundRequest, OutboundResponse, PluginHost, SecretConfig,
 };
 use velvet_proto::net::{is_local_hostname, is_public_ip};
 
@@ -45,7 +48,6 @@ use crate::cli::archive::{
     self, MAX_SHA256SUMS_BYTES, PLUGIN_SUFFIX, WASM_COMPONENT_MAGIC, checked_plugin_filename,
     checked_plugin_id,
 };
-use crate::config;
 
 pub(crate) const MAX_PLUGIN_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024;
 pub(crate) const MAX_PLUGIN_UNPACKED_BYTES: u64 = archive::MAX_PLUGIN_UNPACKED_BYTES;
@@ -303,11 +305,23 @@ impl PluginInstallService {
 /// so untrusted guest initialization can never make outbound network calls.
 struct DenyAllTransport;
 
+/// Outbound requests refused by [`DenyAllTransport`] since process start.
+static VALIDATION_EGRESS_ATTEMPTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many outbound requests plugin validation has refused in this process.
+/// A component that passes validation must leave this untouched; benchmarks
+/// and tests assert on it.
+#[doc(hidden)]
+pub fn validation_egress_attempts() -> u64 {
+    VALIDATION_EGRESS_ATTEMPTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl HttpTransport for DenyAllTransport {
     fn send(
         &self,
         _req: OutboundRequest,
     ) -> Pin<Box<dyn Future<Output = Result<OutboundResponse, String>> + Send + 'static>> {
+        VALIDATION_EGRESS_ATTEMPTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Box::pin(async { Err("network access is disabled during plugin validation".into()) })
     }
 }
@@ -841,6 +855,7 @@ pub(crate) async fn install_remote_live(
         &addon_ids,
         &existing_loaded,
         Some(&state.plugins),
+        None,
     )
     .await?;
 
@@ -875,12 +890,16 @@ pub(crate) async fn install_remote_live(
 }
 
 /// Offline / host CLI installer supporting both local sources and strict
-/// SHA-256-verified remote HTTPS URLs.
+/// SHA-256-verified remote HTTPS URLs. `artifact_cache` is the brain's
+/// precompiled-artifact directory: validation reads the artifacts of the
+/// plugins that are already installed instead of recompiling them, and never
+/// writes there.
 pub(crate) async fn install_cli_source(
     plugins_dir: &Path,
     source: &str,
     explicit_sha256: Option<[u8; 32]>,
     fetcher: &dyn ArtifactFetcher,
+    artifact_cache: Option<&Path>,
 ) -> Result<PluginInstallOutcome, PluginInstallError> {
     let (components, sha256, verification, source_origin) = if source.contains("://") {
         let (comps, digest, mode, origin) =
@@ -899,6 +918,7 @@ pub(crate) async fn install_cli_source(
         &empty_addons,
         &[],
         None,
+        artifact_cache,
     )
     .await?;
 
@@ -932,34 +952,188 @@ pub(crate) async fn install_cli_source(
     })
 }
 
-async fn stage_validate_and_publish(
-    plugins_dir: &Path,
-    components: Components,
-    policy: InstallPolicy,
-    addon_ids: &HashSet<String>,
-    existing_loaded: &[LoadedPluginInfo],
-    live_host: Option<&PluginHost>,
-) -> Result<(Vec<String>, Vec<LoadedPluginInfo>), PluginInstallError> {
-    if components.is_empty() {
-        return Err(PluginInstallError::InvalidArchive(
-            "source contains no .component.wasm files",
+/// Run blocking filesystem work (file locks, staging, renames) on the
+/// blocking pool so an install never parks an async worker.
+async fn blocking<T, F>(work: F) -> Result<T, PluginInstallError>
+where
+    F: FnOnce() -> Result<T, PluginInstallError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| PluginInstallError::Storage("plugin install task failed".into()))?
+}
+
+/// What `Staging` must restore if the install or removal future is cancelled,
+/// panics, or returns early after mutating `plugins_dir`.
+enum RollbackPlan {
+    Install {
+        plugins_root: PathBuf,
+        installed_list: Vec<String>,
+    },
+    Remove {
+        plugins_root: PathBuf,
+        filename: String,
+    },
+}
+
+/// The private staging area of one install or removal. Dropping it while an
+/// active [`RollbackPlan`] is still armed restores the backed-up files first
+/// (retaining backups on disk if rollback fails), then removes the staging
+/// directory and releases the plugins-directory lock.
+struct Staging {
+    stage: Option<tempfile::TempDir>,
+    armed: Option<RollbackPlan>,
+    _lock: fs::File,
+}
+
+impl Staging {
+    /// Lock `plugins_dir` against other installers (bounded wait, FIFO-safe on
+    /// Unix) and create a staging directory inside it (same filesystem, so
+    /// publishing is a rename).
+    fn open(plugins_dir: &Path, prefix: &str) -> Result<Self, PluginInstallError> {
+        let lock = open_plugins_lock(plugins_dir)?;
+        let stage = tempfile::Builder::new()
+            .prefix(prefix)
+            .tempdir_in(plugins_dir)
+            .map_err(|_| PluginInstallError::Storage("could not create staging directory".into()))?;
+        Ok(Self {
+            stage: Some(stage),
+            armed: None,
+            _lock: lock,
+        })
+    }
+
+    fn path(&self) -> &Path {
+        self.stage
+            .as_ref()
+            .expect("staging tempdir present until drop/retain")
+            .path()
+    }
+
+    fn candidates(&self) -> std::path::PathBuf {
+        self.path().join("candidates")
+    }
+
+    fn merged(&self) -> std::path::PathBuf {
+        self.path().join("merge")
+    }
+
+    fn backups(&self) -> std::path::PathBuf {
+        self.path().join("backups")
+    }
+
+    fn arm(&mut self, plan: RollbackPlan) {
+        self.armed = Some(plan);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = None;
+    }
+
+    /// Leave the staging directory behind for manual recovery.
+    fn retain(mut self, context: &str, error: &std::io::Error) -> PluginInstallError {
+        self.armed = None;
+        if let Some(stage) = self.stage.take() {
+            let retained = stage.keep();
+            tracing::error!(error = %error, staging = %retained.display(), "{context}; staging directory retained");
+        }
+        PluginInstallError::RollbackFailed
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let Some(plan) = self.armed.take() else {
+            return;
+        };
+        let Some(stage) = self.stage.as_ref() else {
+            return;
+        };
+        let res = match plan {
+            RollbackPlan::Install {
+                plugins_root,
+                installed_list,
+            } => rollback_files(&plugins_root, &stage.path().join("backups"), &installed_list),
+            RollbackPlan::Remove {
+                plugins_root,
+                filename,
+            } => crate::fs_acl::rename_replacing(
+                &stage.path().join(&filename),
+                &plugins_root.join(&filename),
+            ),
+        };
+        if let Err(err) = res
+            && let Some(stage) = self.stage.take()
+        {
+            let retained = stage.keep();
+            tracing::error!(
+                error = %err,
+                staging = %retained.display(),
+                "plugin rollback during drop failed; staging directory retained"
+            );
+        }
+    }
+}
+
+/// Open and exclusively lock `plugins_dir/.components.lock` with a bounded wait
+/// so an external holder or planted FIFO cannot stall shutdown indefinitely.
+fn open_plugins_lock(plugins_dir: &Path) -> Result<fs::File, PluginInstallError> {
+    let lock_path = plugins_dir.join(".components.lock");
+    let mut options = fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let lock = options
+        .open(&lock_path)
+        .map_err(|_| PluginInstallError::Storage("could not open plugins lock".into()))?;
+    let meta = lock
+        .metadata()
+        .map_err(|_| PluginInstallError::Storage("could not inspect plugins lock".into()))?;
+    if !meta.file_type().is_file() {
+        return Err(PluginInstallError::Storage(
+            "plugins lock path must be a regular file".into(),
         ));
     }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(PluginInstallError::InstallInProgress);
+            }
+            Err(fs::TryLockError::Error(_)) => {
+                return Err(PluginInstallError::Storage(
+                    "could not lock plugins directory".into(),
+                ));
+            }
+        }
+    }
+}
+
+/// Lock the plugins directory and write the incoming components into a
+/// private candidate directory.
+fn stage_candidates(
+    plugins_dir: &Path,
+    components: &Components,
+    policy: InstallPolicy,
+) -> Result<Staging, PluginInstallError> {
     fs::create_dir_all(plugins_dir)
         .map_err(|_| PluginInstallError::Storage("could not create plugins directory".into()))?;
-
-    let _file_lock = config::lock_for_update(&plugins_dir.join(".components"))
-        .map_err(|_| PluginInstallError::Storage("could not lock plugins directory".into()))?;
-
-    let stage = tempfile::Builder::new()
-        .prefix(".velvet-install-")
-        .tempdir_in(plugins_dir)
-        .map_err(|_| PluginInstallError::Storage("could not create staging directory".into()))?;
-    let candidate_dir = stage.path().join("candidates");
+    let staging = Staging::open(plugins_dir, ".velvet-install-")?;
+    let candidate_dir = staging.candidates();
     fs::create_dir(&candidate_dir)
         .map_err(|_| PluginInstallError::Storage("could not create candidate stage".into()))?;
 
-    for (name, bytes) in &components {
+    for (name, bytes) in components {
         let expected_id = name
             .strip_suffix(PLUGIN_SUFFIX)
             .ok_or(PluginInstallError::InvalidArchive("invalid component filename"))?;
@@ -978,21 +1152,156 @@ async fn stage_validate_and_publish(
             .and_then(|()| f.sync_all())
             .map_err(|_| PluginInstallError::Storage("could not flush staged component".into()))?;
     }
+    Ok(staging)
+}
+
+/// Check the inventory limit and case-insensitive aliases, then build the
+/// directory the merged plugin set is validated from. Returns the component
+/// files already installed.
+fn stage_merged_inventory(
+    plugins_dir: &Path,
+    staging: &Staging,
+    incoming_names: &BTreeSet<String>,
+) -> Result<Vec<String>, PluginInstallError> {
+    let existing_files = component_files(plugins_dir)?;
+    for existing in &existing_files {
+        if let Some(clash) = incoming_names
+            .iter()
+            .find(|name| existing.eq_ignore_ascii_case(name) && existing != *name)
+        {
+            return Err(PluginInstallError::IdCollision(
+                clash.strip_suffix(PLUGIN_SUFFIX).unwrap_or(clash).to_owned(),
+            ));
+        }
+    }
+    let mut final_inventory: BTreeSet<String> = existing_files.iter().cloned().collect();
+    final_inventory.extend(incoming_names.iter().cloned());
+    if final_inventory.len() > MAX_PLUGINS {
+        return Err(PluginInstallError::PluginLimit);
+    }
+
+    let (candidate_dir, merge_dir) = (staging.candidates(), staging.merged());
+    fs::create_dir(&merge_dir)
+        .map_err(|_| PluginInstallError::Storage("could not create merge stage".into()))?;
+    for existing in &existing_files {
+        if incoming_names.contains(existing) {
+            continue;
+        }
+        copy_or_link(&plugins_dir.join(existing), &merge_dir.join(existing))?;
+    }
+    for name in incoming_names {
+        copy_or_link(&candidate_dir.join(name), &merge_dir.join(name))?;
+    }
+    Ok(existing_files)
+}
+
+/// Back up the files about to be overwritten, then move the staged
+/// components into `plugins_dir`, restoring the backups if a move fails.
+fn publish_candidates(
+    plugins_dir: &Path,
+    mut staging: Staging,
+    installed_list: &[String],
+) -> Result<Staging, PluginInstallError> {
+    let (candidate_dir, backups) = (staging.candidates(), staging.backups());
+    fs::create_dir(&backups)
+        .map_err(|_| PluginInstallError::Storage("could not create backup stage".into()))?;
+    for name in installed_list {
+        let dest = plugins_dir.join(name);
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) if meta.is_file() => {
+                copy_or_link(&dest, &backups.join(name))?;
+            }
+            Ok(_) => {
+                return Err(PluginInstallError::Storage(format!(
+                    "destination {name} must be a regular file"
+                )));
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(PluginInstallError::Storage(
+                    "could not inspect destination plugin file".into(),
+                ));
+            }
+        }
+    }
+
+    for (index, name) in installed_list.iter().enumerate() {
+        if let Err(err) = crate::fs_acl::rename_replacing(&candidate_dir.join(name), &plugins_dir.join(name)) {
+            tracing::warn!(file = %name, error = %err, "plugin publish failed; rolling back");
+            if let Err(rb_err) = rollback_files(plugins_dir, &backups, &installed_list[..index]) {
+                return Err(staging.retain("plugin rollback failed", &rb_err));
+            }
+            return Err(PluginInstallError::RolledBack("could not replace plugin file"));
+        }
+    }
+    staging.arm(RollbackPlan::Install {
+        plugins_root: plugins_dir.to_path_buf(),
+        installed_list: installed_list.to_vec(),
+    });
+    Ok(staging)
+}
+
+/// The host that validates incoming components: no credentials, a transport
+/// that refuses every request, and nothing it loads is ever routed to.
+///
+/// Next to a live host it is a sibling on the live engine, so each incoming
+/// component is compiled exactly once for validation and activation alike
+/// and no second engine is built. Offline (host CLI) it is a standalone host
+/// that only reads the brain's precompiled artifacts.
+async fn validation_host(
+    live_host: Option<&PluginHost>,
+    candidate_dir: &Path,
+    artifact_cache: Option<&Path>,
+) -> anyhow::Result<PluginHost> {
+    let transport = Arc::new(DenyAllTransport);
+    match live_host {
+        Some(live) => {
+            let sibling = live.validation_sibling(SecretConfig::default(), transport)?;
+            sibling.reload_components(candidate_dir).await?;
+            Ok(sibling)
+        }
+        None => {
+            let cache = artifact_cache.map_or(CompileCache::None, |dir| CompileCache::ReadOnly(dir.to_path_buf()));
+            PluginHost::load_with_cache(candidate_dir, SecretConfig::default(), transport, cache).await
+        }
+    }
+}
+
+async fn stage_validate_and_publish(
+    plugins_dir: &Path,
+    components: Components,
+    policy: InstallPolicy,
+    addon_ids: &HashSet<String>,
+    existing_loaded: &[LoadedPluginInfo],
+    live_host: Option<&PluginHost>,
+    artifact_cache: Option<&Path>,
+) -> Result<(Vec<String>, Vec<LoadedPluginInfo>), PluginInstallError> {
+    if components.is_empty() {
+        return Err(PluginInstallError::InvalidArchive(
+            "source contains no .component.wasm files",
+        ));
+    }
+    let plugins_root = plugins_dir.to_path_buf();
+    let incoming_names: BTreeSet<String> = components.keys().cloned().collect();
+    let installed_list: Vec<String> = incoming_names.iter().cloned().collect();
+
+    let staging = {
+        let plugins_root = plugins_root.clone();
+        blocking(move || stage_candidates(&plugins_root, &components, policy)).await?
+    };
+    let candidate_dir = staging.candidates();
 
     // Step 1: Isolated standalone validation with a deny-all network transport
     // and empty SecretConfig so untrusted guest init can never phone home.
-    let staged_host = PluginHost::load_from_dir_with_transport(
-        &candidate_dir,
-        SecretConfig::default(),
-        Arc::new(DenyAllTransport),
-    )
-    .await
-    .map_err(|_| PluginInstallError::NotAComponent("component validation failed"))?;
-    let staged_loaded = staged_host.loaded_plugins();
-    drop(staged_host);
+    // The validator stays alive until activation is over: the components it
+    // compiled are the ones the live reload then adopts.
+    let validator = validation_host(live_host, &candidate_dir, artifact_cache)
+        .await
+        .map_err(|_| PluginInstallError::NotAComponent("component validation failed"))?;
+    let staged_loaded = validator.loaded_plugins();
 
     let mut validated_by_file: BTreeMap<String, LoadedPluginInfo> = BTreeMap::new();
-    for name in components.keys() {
+    for name in &incoming_names {
         let expected_id = name
             .strip_suffix(PLUGIN_SUFFIX)
             .ok_or(PluginInstallError::InvalidArchive("invalid component filename"))?;
@@ -1020,46 +1329,19 @@ async fn stage_validate_and_publish(
     }
 
     // Step 2: Inventory limit + case-insensitive alias guard + merged-set validation.
-    let existing_files = component_files(plugins_dir)?;
-    let incoming_names: BTreeSet<String> = components.keys().cloned().collect();
-    for existing in &existing_files {
-        if let Some(clash) = incoming_names
-            .iter()
-            .find(|name| existing.eq_ignore_ascii_case(name) && existing != *name)
-        {
-            return Err(PluginInstallError::IdCollision(
-                clash.strip_suffix(PLUGIN_SUFFIX).unwrap_or(clash).to_owned(),
-            ));
-        }
-    }
-    let mut final_inventory: BTreeSet<String> = existing_files.iter().cloned().collect();
-    final_inventory.extend(incoming_names.iter().cloned());
-    if final_inventory.len() > MAX_PLUGINS {
-        return Err(PluginInstallError::PluginLimit);
-    }
-
-    let merge_dir = stage.path().join("merge");
-    fs::create_dir(&merge_dir)
-        .map_err(|_| PluginInstallError::Storage("could not create merge stage".into()))?;
-    for existing in &existing_files {
-        if incoming_names.contains(existing) {
-            continue;
-        }
-        copy_or_link(&plugins_dir.join(existing), &merge_dir.join(existing))?;
-    }
-    for name in &incoming_names {
-        copy_or_link(&candidate_dir.join(name), &merge_dir.join(name))?;
-    }
-
-    let merged_host = PluginHost::load_from_dir_with_transport(
-        &merge_dir,
-        SecretConfig::default(),
-        Arc::new(DenyAllTransport),
-    )
-    .await
-    .map_err(|_| PluginInstallError::NotAComponent("merged plugin validation failed"))?;
-    let merged_loaded = merged_host.loaded_plugins();
-    drop(merged_host);
+    let (staging, existing_files) = {
+        let (plugins_root, incoming_names) = (plugins_root.clone(), incoming_names.clone());
+        blocking(move || {
+            let existing = stage_merged_inventory(&plugins_root, &staging, &incoming_names)?;
+            Ok((staging, existing))
+        })
+        .await?
+    };
+    validator
+        .reload_components(&staging.merged())
+        .await
+        .map_err(|_| PluginInstallError::NotAComponent("merged plugin validation failed"))?;
+    let merged_loaded = validator.loaded_plugins();
 
     let merged_files: HashSet<String> = merged_loaded
         .iter()
@@ -1084,80 +1366,53 @@ async fn stage_validate_and_publish(
         }
     }
 
-    // Step 3: Back up overwritten destination files before touching plugins_dir.
-    let backups = stage.path().join("backups");
-    fs::create_dir(&backups)
-        .map_err(|_| PluginInstallError::Storage("could not create backup stage".into()))?;
-    let installed_list: Vec<String> = incoming_names.iter().cloned().collect();
-    for name in &installed_list {
-        let dest = plugins_dir.join(name);
-        match fs::symlink_metadata(&dest) {
-            Ok(meta) if meta.is_file() => {
-                copy_or_link(&dest, &backups.join(name))?;
-            }
-            Ok(_) => {
-                return Err(PluginInstallError::Storage(format!(
-                    "destination {name} must be a regular file"
-                )));
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => {}
-            Err(_) => {
-                return Err(PluginInstallError::Storage(
-                    "could not inspect destination plugin file".into(),
-                ));
-            }
-        }
-    }
-
-    // Step 4: Atomically move staged files into plugins_dir with rollback on error.
-    for (index, name) in installed_list.iter().enumerate() {
-        if let Err(err) = crate::fs_acl::rename_replacing(&candidate_dir.join(name), &plugins_dir.join(name)) {
-            tracing::warn!(file = %name, error = %err, "plugin publish failed; rolling back");
-            if let Err(rb_err) = rollback_files(plugins_dir, &backups, &installed_list[..index]) {
-                let retained = stage.keep();
-                tracing::error!(
-                    error = %rb_err,
-                    staging = %retained.display(),
-                    "plugin rollback failed; staging directory retained"
-                );
-                return Err(PluginInstallError::RollbackFailed);
-            }
-            return Err(PluginInstallError::RolledBack("could not replace plugin file"));
-        }
-    }
+    // Steps 3 + 4: Back up overwritten destination files, then atomically
+    // move staged files into plugins_dir with rollback armed until activation.
+    let mut staging = {
+        let (plugins_root, installed_list) = (plugins_root.clone(), installed_list.clone());
+        blocking(move || publish_candidates(&plugins_root, staging, &installed_list)).await?
+    };
 
     // Step 5: Live verified reload (with automatic rollback if activation fails!).
-    if let Some(host) = live_host {
-        match host
+    let outcome = match live_host {
+        Some(host) => match host
             .reload_components_checked(plugins_dir, &incoming_names)
             .await
         {
-            Ok(loaded_after) => return Ok((installed_list, loaded_after)),
+            Ok(loaded_after) => {
+                staging.disarm();
+                Ok((installed_list, loaded_after))
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "checked plugin reload failed; rolling back");
-                if let Err(rb_err) = rollback_files(plugins_dir, &backups, &installed_list) {
-                    let retained = stage.keep();
-                    tracing::error!(
-                        error = %rb_err,
-                        staging = %retained.display(),
-                        "plugin rollback after failed reload failed; staging retained"
-                    );
-                    return Err(PluginInstallError::RollbackFailed);
-                }
                 // `reload_components_checked` already left the previous live
                 // plugin routes untouched; no secondary reload is needed.
-                return Err(PluginInstallError::RolledBack(
-                    "plugin failed live activation",
-                ));
+                return blocking(move || {
+                    staging.disarm();
+                    match rollback_files(&plugins_root, &staging.backups(), &installed_list) {
+                        Ok(()) => Err(PluginInstallError::RolledBack("plugin failed live activation")),
+                        Err(rb_err) => Err(staging.retain("plugin rollback after failed reload failed", &rb_err)),
+                    }
+                })
+                .await;
             }
+        },
+        None => {
+            staging.disarm();
+            let infos: Vec<LoadedPluginInfo> = installed_list
+                .iter()
+                .filter_map(|name| validated_by_file.remove(name))
+                .collect();
+            Ok((installed_list, infos))
         }
-    }
-
-    let infos: Vec<LoadedPluginInfo> = installed_list
-        .iter()
-        .filter_map(|name| validated_by_file.remove(name))
-        .collect();
-    Ok((installed_list, infos))
+    };
+    // Remove the staging directory and release the lock off the async worker.
+    blocking(move || {
+        drop(staging);
+        Ok(())
+    })
+    .await?;
+    outcome
 }
 
 /// Remove an installed plugin safely from a live `BrainState`.
@@ -1178,71 +1433,83 @@ pub(crate) async fn remove_plugin_live(
         .try_lock()
         .map_err(|_| PluginInstallError::InstallInProgress)?;
 
-    let plugins_dir = &state.config.plugins_dir;
-    if !plugins_dir.is_dir() {
-        return Err(PluginInstallError::NotFound(id));
-    }
-    let _file_lock = config::lock_for_update(&plugins_dir.join(".components"))
-        .map_err(|_| PluginInstallError::Storage("could not lock plugins directory".into()))?;
-
+    let plugins_dir = state.config.plugins_dir.clone();
     let filename = format!("{id}{PLUGIN_SUFFIX}");
-    let target = plugins_dir.join(&filename);
-    let meta = match fs::symlink_metadata(&target) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            return Err(PluginInstallError::NotFound(id));
-        }
-        Err(_) => {
-            return Err(PluginInstallError::Storage(
-                "could not inspect plugin file".into(),
-            ));
-        }
-    };
-    if !meta.is_file() {
-        return Err(PluginInstallError::Storage(
-            "plugin entry must be a regular file".into(),
-        ));
-    }
-
-    let stage = tempfile::Builder::new()
-        .prefix(".velvet-remove-")
-        .tempdir_in(plugins_dir)
-        .map_err(|_| PluginInstallError::Storage("could not create removal backup".into()))?;
-    let backup = stage.path().join(&filename);
-    copy_or_link(&target, &backup)?;
-
-    let remaining_required: BTreeSet<String> = state
+    let loaded_files: Vec<String> = state
         .plugins
         .loaded_plugins()
         .into_iter()
         .filter_map(|p| p.path.file_name().and_then(|n| n.to_str()).map(str::to_owned))
-        .filter(|fname| fname != &filename)
-        .filter(|fname| fs::symlink_metadata(plugins_dir.join(fname)).is_ok_and(|m| m.is_file()))
         .collect();
 
-    fs::remove_file(&target)
-        .map_err(|_| PluginInstallError::Storage("could not remove plugin file".into()))?;
+    // Lock, back the file up, and remove it (blocking filesystem work).
+    let (mut staging, remaining_required) = {
+        let (plugins_dir, filename, id) = (plugins_dir.clone(), filename.clone(), id.clone());
+        blocking(move || {
+            if !plugins_dir.is_dir() {
+                return Err(PluginInstallError::NotFound(id));
+            }
+            let mut staging = Staging::open(&plugins_dir, ".velvet-remove-")?;
+            let target = plugins_dir.join(&filename);
+            let meta = match fs::symlink_metadata(&target) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == ErrorKind::NotFound => {
+                    return Err(PluginInstallError::NotFound(id));
+                }
+                Err(_) => {
+                    return Err(PluginInstallError::Storage(
+                        "could not inspect plugin file".into(),
+                    ));
+                }
+            };
+            if !meta.is_file() {
+                return Err(PluginInstallError::Storage(
+                    "plugin entry must be a regular file".into(),
+                ));
+            }
+            copy_or_link(&target, &staging.path().join(&filename))?;
 
-    if let Err(err) = state
+            let remaining_required: BTreeSet<String> = loaded_files
+                .into_iter()
+                .filter(|fname| fname != &filename)
+                .filter(|fname| fs::symlink_metadata(plugins_dir.join(fname)).is_ok_and(|m| m.is_file()))
+                .collect();
+
+            fs::remove_file(&target)
+                .map_err(|_| PluginInstallError::Storage("could not remove plugin file".into()))?;
+            staging.arm(RollbackPlan::Remove {
+                plugins_root: plugins_dir.clone(),
+                filename: filename.clone(),
+            });
+            Ok((staging, remaining_required))
+        })
+        .await?
+    };
+
+    let reloaded = state
         .plugins
-        .reload_components_checked(plugins_dir, &remaining_required)
-        .await
-    {
+        .reload_components_checked(&plugins_dir, &remaining_required)
+        .await;
+    let restore = reloaded.is_err();
+    if !restore {
+        staging.disarm();
+    } else if let Err(err) = &reloaded {
         tracing::warn!(plugin = %id, error = %err, "reload after plugin removal failed; restoring");
-        if let Err(rb_err) = crate::fs_acl::rename_replacing(&backup, &target) {
-            let retained = stage.keep();
-            tracing::error!(
-                plugin = %id,
-                error = %rb_err,
-                staging = %retained.display(),
-                "plugin removal rollback failed; staging retained"
-            );
-            return Err(PluginInstallError::RollbackFailed);
-        }
-        return Err(PluginInstallError::RolledBack(
-            "reload after plugin removal failed",
-        ));
     }
+    let (plugins_root, staged_name) = (plugins_dir.clone(), filename.clone());
+    blocking(move || {
+        if restore {
+            staging.disarm();
+            let backup = staging.path().join(&staged_name);
+            return match crate::fs_acl::rename_replacing(&backup, &plugins_root.join(&staged_name)) {
+                Ok(()) => Err(PluginInstallError::RolledBack("reload after plugin removal failed")),
+                Err(rb_err) => Err(staging.retain("plugin removal rollback failed", &rb_err)),
+            };
+        }
+        drop(staging);
+        Ok(())
+    })
+    .await?;
     Ok(filename)
 }
 

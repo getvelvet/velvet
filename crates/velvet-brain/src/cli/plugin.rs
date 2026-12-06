@@ -89,8 +89,15 @@ pub(super) async fn install(
     hash: Option<[u8; 32]>,
 ) -> Result<Output> {
     let config = config::load_brain(cli)?;
-    let outcome = install_cli_source(&config.plugins_dir, source, hash, &PublicHttpsFetcher)
-        .await
+    let artifact_cache = crate::plugin_cache_dir(&config.data_dir);
+    let outcome = install_cli_source(
+        &config.plugins_dir,
+        source,
+        hash,
+        &PublicHttpsFetcher,
+        Some(&artifact_cache),
+    )
+    .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
 
     let reloaded = reload_local(&config).await;
