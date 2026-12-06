@@ -382,7 +382,7 @@ pub const VelvetUi = struct {
     }
 
     /// Velvet felt focused button/chip/key fill: With-Nap top to soft against-nap bottom,
-    /// grazed by a 2px Quiet Champagne (#E9DABB) lamplight rim and subtle warm halo.
+    /// pressed wool felt micro-pile texture, grazed by a 2px Quiet Champagne (#E9DABB) lamplight rim.
     fn focusedButtonPill(self: *VelvetUi, radius: f32, spread: f32, a: f32) ?*anyopaque {
         const bot = core.Rgb.lerp(self.ui_dye.with, self.ui_dye.against, 0.35);
         return self.allocCustom(.{ .kind = .focus_pill, .payload = .{ .focus_pill = .{
@@ -396,11 +396,14 @@ pub const VelvetUi = struct {
             .corner_radius = radius,
             .fill_fraction = 0.0,
             .fill_accent = .{ 0, 0, 0, 0 },
+            .felt_strength = 1.0,
+            .felt_sheen = theme.rgb3(self.ui_dye.sheen),
+            .felt_deep = theme.rgb3(self.ui_dye.deep),
         } } });
     }
 
     /// Velvet felt focused row ground: against-nap brushed with 35% with-nap at top,
-    /// grazed by a 2px Quiet Champagne (#E9DABB) lamplight rim and subtle warm glow.
+    /// pressed wool felt micro-pile texture, grazed by a 2px Quiet Champagne (#E9DABB) lamplight rim.
     fn lamp(self: *VelvetUi, radius: f32, spread: f32, fill_alpha: f32, a: f32) ?*anyopaque {
         _ = fill_alpha;
         const top = core.Rgb.lerp(self.ui_dye.against, self.ui_dye.with, 0.35);
@@ -415,6 +418,9 @@ pub const VelvetUi = struct {
             .corner_radius = radius,
             .fill_fraction = 0.0,
             .fill_accent = .{ 0, 0, 0, 0 },
+            .felt_strength = 1.0,
+            .felt_sheen = theme.rgb3(self.ui_dye.sheen),
+            .felt_deep = theme.rgb3(self.ui_dye.deep),
         } } });
     }
 

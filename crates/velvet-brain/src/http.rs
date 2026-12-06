@@ -7261,6 +7261,11 @@ mod tests {
         let lower_css = css.to_ascii_lowercase();
         assert!(lower_css.contains("--canvas: #0a0908;"), "obsidian canvas token missing");
         assert!(lower_css.contains("--focus-ring: #f2efea;"), "warm ivory focus ring missing");
+        assert!(lower_css.contains("--felt-wool-tile:"), "pressed wool felt tile token missing in styles.css");
+        assert!(
+            lower_css.contains("background-blend-mode: normal, soft-light"),
+            "pressed wool felt soft-light blend missing in styles.css"
+        );
         for dye_with in ["#5c1420", "#245940", "#8f5614", "#8a321c", "#1a5263"] {
             assert!(lower_css.contains(dye_with), "missing v3 swatch dye {dye_with} in styles.css");
         }

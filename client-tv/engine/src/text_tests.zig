@@ -773,7 +773,17 @@ test "brand lockup swatch follows Default Felt and Adaptive Color, and detail Pl
         const c = clay.Clay_RenderCommandArray_Get(&det_cmds, di);
         if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM and c.*.renderData.custom.customData != null) {
             const elem: *const custom_mod.CustomElement = @ptrCast(@alignCast(c.*.renderData.custom.customData));
-            if (elem.kind == .focus_pill) focus_pills += 1;
+            if (elem.kind == .focus_pill) {
+                focus_pills += 1;
+                const fp = elem.payload.focus_pill;
+                try std.testing.expectApproxEqAbs(@as(f32, 1.0), fp.felt_strength, 0.001);
+                try std.testing.expectApproxEqAbs(bottle.sheen.r, fp.felt_sheen[0], 0.002);
+                try std.testing.expectApproxEqAbs(bottle.sheen.g, fp.felt_sheen[1], 0.002);
+                try std.testing.expectApproxEqAbs(bottle.sheen.b, fp.felt_sheen[2], 0.002);
+                try std.testing.expectApproxEqAbs(bottle.deep.r, fp.felt_deep[0], 0.002);
+                try std.testing.expectApproxEqAbs(bottle.deep.g, fp.felt_deep[1], 0.002);
+                try std.testing.expectApproxEqAbs(bottle.deep.b, fp.felt_deep[2], 0.002);
+            }
             if (elem.kind == .brand_swatch) {
                 det_swatch = true;
                 // Adaptive color is Off, so Detail top-bar swatch stays Bottle Green (not Teal from poster).
@@ -806,11 +816,23 @@ test "brand lockup swatch follows Default Felt and Adaptive Color, and detail Pl
     const teal_sheen = theme_mod.rgbNorm(teal.sheen, 1.0);
     var adaptive_cmds = ui.layout(&app);
     var adaptive_swatch = false;
+    var adaptive_felt_pills: usize = 0;
     var ai: i32 = 0;
     while (ai < adaptive_cmds.length) : (ai += 1) {
         const c = clay.Clay_RenderCommandArray_Get(&adaptive_cmds, ai);
         if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM and c.*.renderData.custom.customData != null) {
             const elem: *const custom_mod.CustomElement = @ptrCast(@alignCast(c.*.renderData.custom.customData));
+            if (elem.kind == .focus_pill) {
+                adaptive_felt_pills += 1;
+                const fp = elem.payload.focus_pill;
+                try std.testing.expectApproxEqAbs(@as(f32, 1.0), fp.felt_strength, 0.001);
+                try std.testing.expectApproxEqAbs(teal.sheen.r, fp.felt_sheen[0], 0.002);
+                try std.testing.expectApproxEqAbs(teal.sheen.g, fp.felt_sheen[1], 0.002);
+                try std.testing.expectApproxEqAbs(teal.sheen.b, fp.felt_sheen[2], 0.002);
+                try std.testing.expectApproxEqAbs(teal.deep.r, fp.felt_deep[0], 0.002);
+                try std.testing.expectApproxEqAbs(teal.deep.g, fp.felt_deep[1], 0.002);
+                try std.testing.expectApproxEqAbs(teal.deep.b, fp.felt_deep[2], 0.002);
+            }
             if (elem.kind == .brand_swatch) {
                 adaptive_swatch = true;
                 try std.testing.expectApproxEqAbs(teal_against[0], elem.payload.brand_swatch.with_col[0], 0.002);
@@ -823,6 +845,7 @@ test "brand lockup swatch follows Default Felt and Adaptive Color, and detail Pl
         }
     }
     try std.testing.expect(adaptive_swatch);
+    try std.testing.expectEqual(@as(usize, 1), adaptive_felt_pills);
     while (app.popCommand()) |c| alloc.free(c);
 }
 

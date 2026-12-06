@@ -78,6 +78,11 @@
   --dye-muted: #dec6ca;
   --dye-line: #c45c6c;
 
+  /* Calibrated Pressed Wool Felt: seamless 96x96 neutral-gray heightmap blended via soft-light
+     so fiber crests/pores modulate strictly along the active Swatch Book dye (zero white static). */
+  --felt-wool-tile: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAGAAAABgCAAAAADH8yjkAAAYOklEQVR42h2aiXIbSZqk82XbZqaqSAJ5xH3fEXkAIKXq6bXdd11HmclkIglmRkb87v45oOlfetdSGfIlk/9rHb+uG48PuWxy+5ht2HU37aq9/Fla2hOnZ73obPRGTDHM1RyinKnid+qclKbl6tTXJ/fWyvn+sc7/+mOavwyhqlarinVEKPtJmrvNQQm1cmGH1sUHv0njgs/BlqZoaoHOIqWiyW2984VJ8/6+195vjGq5yEwNM3pd5r/UdI+zckqaKKRePq0kFNcyRke5sFLOmjYR8EC+m2ylzU3ooHr1PNf9ITjhf5SUZdtV3Bgn6524L+L9zEIOM1k8JxMxRAXBGJVWh43O3PjYrMKqvC412cy4MqnGImyJQUonk4rX7novp7nZsIQgdG7SaW+4xWJuvHjNnRGrEFzISViZrFZUqdz0OjOboiuGlhRy11oTvrrQ2kha1f40lHDq0nF+P/MZh6Mq+iKV9cY9I+M1BqzI4GvVkqTrylc7BRWisdpG2061cOs0JcbJWkooUixBEarN+X3gfqMa/rW5ImO9cnq15qRNVooUgjJVUxMD9+NwXFKRiyVckllNWTq7CdwqOu8o26RQhIdxjNy7Fj46yaVKR20Vm134/SjJEa6wguSuEh1W6YNh68akEysjXrkklxtfpY/KezmRzd/X252LRL54kpuuhYfns3j1rPNndNqKhWbjTYixJr4Y+yzYXn46G2sWuCpRw7Cb4TifuPzJadjd51cIWJPWjk3+6kZIrliK0VcjqSvt++dJfa34jl2N4XlkUfv4+zi8wvFpnffWWozp7P2MJWm+zX9tQZqeBGVq1ZbeFaZ+u2tjpz2UZoR1uSuJbQp2tP78/W0+86Oswtybt+fjqqbsZ5XCLitpr+LUlZXl6ZAjMyVuq3bahT0a7VoW8yY+PlkvXMfxayqSifdUld6MDYJ4Yx8/j2RUeUJ8wgo5m6hCSD3mWD2VMwkaJ9Cc16YUW4gQJsh1WQQTJuFO7L9IxmOUmvdR6hT4B6fU5j3VQrflUwnRqtmE1qmNqJ1kn7fk7dUcLedRyILjc3KMXw6CbqNH5u43YlZOFLMypwwfkdV96hri8/q9T1lwaMoniIHzhWxhYdxoYTca2tmMV17KGB1MRrqaPP/U1jixtyy5Mak8ky9CS0vX9/qtx6NL3gr9g2N4IRg7kSCcpZCWZvev+X5Ts1Cu9Sok1a+RjD32ZqUjppuNE7neV1dUNoaKr23ZrMOPi6JmZ1jAGMpi4k1O+r+Iw9i1XU5b0MFsm5XN3j5nnQyDstu147wxZTizs1jT/SGL2uZgvqiSXq1EznXlTLhQrxIYVUUHm6MnXmuWMHWz4KmmHNO0GRd7pbQ8V67D+e8nVc7AAW66sA0iT9Qex+vIbodGoHlrarPL/ywzYzPnKhel2Er7TtujKKKLk7kNu2eo7wijX1Na8K+z8mckixDSG0ICHm6+B1IwdlUV7NjvXmpRIcGHvYySkA91u38t3jpee9XWi0sEHRVh4uuvXH+K8GeE+6rdTx+2dXiZsnahOvDAybKX8UrmK5asS2Ot9Vzo159zfL3s6t0adXL+0NysxvnUShRYxngVnqJYP8gnNXB1zm1MkbP79DlqKFidyXpFiITobd+vl6aChlHOOOcWIISvP9gYBUPevRX+aBaxYVXwx/4rcR/sr3p6HBf5hCaKMdXMNpZd3/9ncvyAtraNSMqS8SnmcnyfRc+Wtz1zuriR0hG4dNe1wzqbXJmCg7tGeWrPR6leqRpf+fHv60ipXufoZDbG5F8ZJyEnw1ovXq6OfikXnS1mH4fPnhGGfVxXakpKp/8nFZO8m0sx54qFVfG1HufwziFtS92f/znGnvdnf+7skykov0c8+4R98q1Wo/XGS3bDRNdj7Ve36rpa9SRc1ZfYZNZkXTe7S1933CtqBnPrV8U5GJ706/+mmJJ5tdozLlm6Nppylaa4fukwqo8bhxr12b27en8949HS67tciw14aX2kUrb7IsXxStXqqxghtM+IpSSjgVbPB8LH0vbdpMnn9XI8sHlzebpgszBBhARfNdwFAnvsfXz7/yBOSoGX99ZM617IkCIOKd8ZQnow15Pb9zxwi6G43DFMLuM3YLXufR1m5lXKNrlw7WSFZG9WuLEq9mouVffYDxtD/jnV/LwM7xaep3Jt3RhhxHYNePvPfv5csTz2mIPghsEMjzMGJZ2vUOntTsTSp8t1w1ke/r6Z80pO72/njh13eDbvwCTI+VnXu8rIl0aMvf2FHalrPGvVMsujOySSmtmGTOu/R8gpyAgOC8lZrqYy9oDcNdJ9/3Sfjyqste1Z9DWCS/cl6G1V2CJt1wQag9hvf6TsVUwhMaKVLyOax2P0oBW35SfUx89wyrgR84iyTACDQDcKq+0lif5MA86q0ujnAFFisvgG0zPeWRPAgHee2QpjC6dyTHA2U211upwOz1acqTmdz2P4mLUGqQH2YNcj2sAp8kXrNe7QB5TTWvZN1+idoQkTA5ZJjvH7l6zxa1Vp42fzTPKNMA6IgfGWZz9zitadfey74QA9lz1CH7lZcavVugSaBKOdb8pJ6eVEVBqRlvYieSorvEzQz5j5HS4t2Hk+hGR3NzSi0TMV23hU3CiV9NbfcrO4MDIIdg19l7zBZgwMkDrYetkDBigbtjnfDMaCOm+bOzyjxzBunnkDVuOQT19aOY4sqM8Rw6fCMgpgD/IgyHiNdJ24ssCQQMa37S15J+e3HVVZ4QZ2MxfShNMvMnzyGmx2vKqgG4/X30cbr78v/zS4CX7UXawReDSAVKVHlfvhuXZ8Wh3x47RqzwDIkoByR7C1eobhXaktdcSFhuTP7M+RlvM6iOw6/vwfZPXzN/KhOMg8mDCclmCR/qgsxPFdqkoVap+IXdSRN8mxK+9gdg9x32r6uyYW4cPJ4jk+luLPY69QVU/si+F42sNvZH+YRbm9XYd76KyFQRLgeG2u4/zBySTF+HQHscBDed0zNltBkFV5O8oz80BiiDOcZFuoqwzIqjgj90/pXVWPcifEmFlGYrTFXHAFr6lA3oX6dKanDwwMzybiq551jtkPICQl7BN2k1w5PbqK7I7fdIxGCYLA0PIDvYcKWDT2fP6iVPkZHs5NATo4occBM8fw98xQU7IVlE4aILN9ihzDCIGjEXA+Dr4F4ygX+A6AEtgPMgINCYIuFiMVZTVRck197wtHaXCg/pAoQD15VTNw0wgevVFaTpXdFUShud+/I93smXKrACDgBBO4umFR+1auNrzFJliT1CLm//mkVsTe/JAfN7ZpRE7qqBcRN8CMBmSHMkVxX6acE+ZSRC7qCc+ITStbh0qKK+el9rBxHhDL6ug1KY9fXcj68ddttbODcveBEkicRot0OAiPGlIRevFdo9phfJ2u//fYW49PBT0wJCfgxRlk09AWxaTtKy8qJX0n5YEZ3jV6n3pH+PuBEIU/8EzfNZpnQn/yi/mqO/YGcKbtAL2xKe4lYh0VW7hqcMuXpxzg2k3hlKgjmkWgdnYSTP/339VKhlmO8utm2w7Z+ecOH8yBG+JXoCoXCrHQGDUyi/RI+TVpfwL+ANPXAabeiGPRU7rKPBzSvUobVrXBVBvcFi7cmsfDhz000F5MOsOGra1dkJk7CZ7Jm6+Bz4bDfmUJeXLHa0+QYfzWXGbfrQFSwLDrCG+zIBJjjqKUU/XewHLlqoEMxdkWIm4B7/KWi4EOrQUV1ZwGGAKVq7qDtbKZuPxJRu75unp7h/ChtQ/l4VFddD0GyrOIwRrFFqjQIroAQe8vXcYLTAaeIno01dkthLlz181ingV/jBwM5nQi5KrclTHcQGKU1wFmLnDeI3F5PDrCCekQE50/ZmH1K/d2RvCXUKjt8CrwerIxEt3c5wexY4AQGW5v+kDrzeZNFeeldB3VAU/X+PgF3bKCihffBf7Y6XyjK3SnAqWLPwKYDg+AlJ+hIvQ9Q5i0LKBMb3fCHdUO+kLRqQGrRr5N//uqPfRhc0HEsfzoz1PctlQYWMbHsAvxobeb8DB8dvM1hQNcAYmrxVr2hV5xXzzASEpJ5aaCVAV1g6NZMln3ar6nfggtXMdOn4Ag86uBnrzvLyFxUaN4WXTapXhJnyjl8gSh4UfHM8GbTTOPvOqktYhwI7ZoObroAdSSiozt6H1Mv7rAYBv+tk0Qxq+XexhUWocQCV3DfHoel+cBTq2X+a52TWcfH+GphWZbQRuBEFApGdSliS0IngcKBqMeJxt9nwJSwYLyndQFcZ3B3VihvPKQdCPkL5dUDCWDC5lDVQ2hWET2E2dWcjfj9cj35YOmAH3Cxs3IGbXRmZAqiqJJ+/TrO+bv3+XAvtq35bK/PjW1vnlUfrGtOEKXj+DzCk8F+tQQsEwAyl/iTsZ1/ESr3tGPE7DWqa2dwC0szdSAgevn7+mnHWCU2q2N6LKwkHXGIeFWKr3rdskBsH0k89fxLHi+NzwqmVRG0yJw2WQ2lDUPaWgYriNpB3Ai+XQM/Qqpxencvwe17QVYUtWjEjIaYXdBW4j18i56yfGDdS7PMn5qGK3hwXRMDjgFKFfEGTYrfvnjpw3hXx7O+QQ1ZYwLyuS0n7+7sP06OiHam4Qij4pg6mb0PhDJHUeyyci386r7lb/N1fQdrn4gYy1OcZPBsT9Xku3+81O4Adrm8XM+UFAhmXpMEQBpwN1AVGWOV7lcM0UT/edd5repwtdeHp597OerQSgCHAvTGurMoD8tF8Ajvf3JAdIFIb+hNz7TfracT4YgaRP0Y3FmEe3ewPiszY5Qerv9cScQj4EPHhk5fb6evYMprIOqgdFVD0CUDbP8mJn9umk5U+lDbfFKWafk+O8RCQf8jvR8RHPs11WOgdnBb/sIQHqn2zb7tFpoBszxeDyMuQaO7QhKAZyDdHV4vTgiNgWbvM23ekB8GfEl9R5+Bi72KlODDfWKLhF8sRJ03w5AaLBNftwXgGCiQkWhxjixb8/9+bDvQPAwZ3fANwJDb3nDqrtxvj8vIAJ67tbQeb02GBb0gwS4uq4LuezUjXhry95QW5uw5E+jeXcd1t9rUHcCH1R4xk0kEcZAlWXAC5oqkwtMXUth8XwHoqPknAEOGNyJ42kNMH2cmEwpvkBRuhy/uh8tbgQTEtqj1szz+53WmJXUYflc7FreaKTIagJpw975Per19kno/nN1SUVMkjGOKjdx+6hGBB/fuRnNHDOUkEHeaMIgM3DdSNZkmXNnsj9LqPFtgwtaZ4t2cAfzOPJNsOaAAlxj+ZnebM/aEvCZmo682211Wd4UYIsTND16M80K9RqRz2hC73ZrQw4nF/t4/VQLnivkfMTmfKHGvWqVGl6cwSXwDUovcQdbo2zB5fQU32840ez8SlFBFqZ+dnBJ5/gd2Ay1W9Azh4Or6mQ8+vgFWJIWaf67vANlgW05YRrPCn+oN5WKhARVZYb5hGonbDhoArwVhN29Xld7WF3LslGwqI9p2dLGtLDh9/jei3d/h715Afh5Hcc44VWNCeYboUzNAJf6aNgJTnv1+vkq2YPsuGVbiv0f/NRZFoDjlvqdmjtRydGPN1KLrA6Hjmtyajs8UY+RDxzzOGj084cVN7bY+G4HjyfSntjgPr9sdTxN9hOqpQ/MYuXz9qahv+7bvH2yNwd/EtCoitXy9I6o7igp9ny2IzxQQiIE0TF1ytVeNp9E8uEoPMI+GMJzYwhUM1m6Je2ej//A9YVERZCfxGHEFocR9YahzXWEV3RW7H5TG1p6eL/FVA+/F/4OR8fRZaKlEuRuJRQkDBesBDfewzoFtJCGoliTrq7/AzcZOKPezqLQpyHNUsNbuQYQsIvQtAcq2vz93Gsp6K6gsT1qvkJ/8429cuHapnEuDkII+5SdpbGZNz35HXO5WeSjgl2hRYMdc7p6h30JsDOaCSw32Ni4hJCf3h6XDyI8ToSZsYGSTfodWONS/HaL9gsrcUrvjy2eZ7mOBM2sKKpoKNv6dnEdUMmBVUfuDnGav/fccA6j5P0Iu8MhjUcaHEEOD/aILGFdU4Yy5Lu51RQxh2bKXuISLxsfJWlDuNUq62Vpzawkhe3uwL3t31dxzgIkq/vOO/ZlnMNLNf490qHb34cIOb7OjNDGYQAcGaFfPoREBJ9OGAJYm+RwVC0RMcIwTrFlDS8jy7aV7M6SwIio7rCoXgXKuMw7TKHUdwg/z4jx5gBZiVrKnRfbfdvUEpFLTiIyd8zK9vXfyu5FgCwPcWcxsjwedkZJjchANIinxBD0B2rOVR/PcDf6x1sQLUlxZL7Aqp4likUsPHxyOFtwlhCWoptenrQe5s2s5kAOmN03y9VGRdZoJOM7+/oaABJf91fz3Dy/R6oB4r4qFB0XUnG8xe+HKyhTnBn2/owsF4iNi+x/pi64cShAGJFo8/AVyFD01/rfK8E1nEG1//UIhyKPJFE78wVkPS+rkefRWMoSUePQRusHl5TNgmxCUezEoRQy4J1oxcFocAfpqM1Bzl8YM8ln+cllb7k0tE50vJwex4nXuBOUn/doMO426FZ2TveHElvxK3jga1nfpDoTVemSUk18EmIYK/KeGd+MWu/Sn7CAKsMnFSyXOixqeDSPbwBVsMHLaHmOWvbq8HeoUALoC3bOpLkQ8yq939EGjf33xwrsNtO2nWWbAWPeK2fu1AZ03TpMWjiIK/qGuFFr+Ptb//NpplQRY42XPA7MzqZNcqmiGTrAjIrwqvfUl44u+Pm1KvTzCSQ/KHLJqlKJgB8mKdE6kw1MIdwYTUwhcY+j1FgqeCes8Rjp8ep7Bh1r8KpV8s4/t23hzsiYpVDvd48ethhZzwnR1vSy0q1lBkDGAjdmXf4R8YYahPWgBAKg7Hd6U0+KZr1bMF4QRoG2Q3gTL9tucf7kW8Z0JUyaIrLmw8J+9zZxn3HYVtw98lx6jl7hMO3mwXV+tN4l00oJ/4kCUnbYFG7Sno/6e6h5IwuADV3P11ZZDNiRVdUSqc+i3AUnLuljUsc6++9a486tc4Ws1qBtniGlnl816o/3R26MEgsYQiNAOw7j8Tue/oYWtUq3vwPyPEEEqLMGrQ0Y65xPqL8kjrZPNjqSKzMzY8wAIr2TiGRQvlLIZWfzs3aMbYit1ba3usu3aagdZZ29XRkBl4Oi21epALcvxCwOAjtH8/vDvxwmbqJ1O2UwUOe5f564LLfHw4uQAhjlhCrJjWbz/N3RJHxJQBnuxarRTEbdd+0Re4J+OASy3ugdTcj1f95R8MWEMOn3uyCGc03hUtEmlAOBApTe1SmnhPqxd9D8M48n8gUy8O9qj+5uOREhWg+5rGxDS8f8Syaz3uBdK2UghQTfnkKG8jiYvSdgjk3o+Tje7JwmDKtVGId9T+frBD+i4ZjNifzPB7OBSO0fobA9Mb4YVXdNhKvByNYtl2T5Mpx5NH0HrPL+cPXhDQaiDIV+qd/GKDXq/B4QwrmeJyDIw7B4wpD0doEsAIDX3mN5s2DNrSkCbkN7dTjeL7HemLKSTTfX0+5800BEja0xCY6kbqsMSCkk04AFOIJNf+zVqSY+KIcBSHAL2YitAx3FIK9ROBRw64+PYrXcPu7kX/z+uXoD+I3/CKAZJ8AcIY1VoS++P6ZEs1VYDkElvt9Ron9XuElTn9QgsJ+PS2KegDab5Stxs+D3DcXlTYPv//AA7FkdW9c0vTRLaCmG7A/olidFNDcmHrVldV+8OiLalkDl1Mh/p7Cb8t2MxHeTC7ezsZv2iYZA/UJnieoeLM5HM+UjqjbJUzE6yFXOyYIpV5a0jRJhGPqPVcQb9Y0q9v44GiU3Vr8IXXmuseMJgfpWLVatJmPebvH9/0OUm2/SeAPxkQSGJXaCP2rX2Q3ToYTQ1j6P/DZIH2ExACsu62EFNWMEaQFK5v3+ccKYWHZfwuEusJDETHNbNM4ahSjhUHw4l/tt5a5PmCptPE5VU6JQ5umrR2UgDXHfuDwHDOIcdrMpJXg9/mKaWcu3lbG77811osHOQPerINeOlJ2I2J3sFAiU9z6RdgbMI7VoxOWhyXyGItmbaaRmm4tRV4veCbEo4XDmd+6q2FC9Y2yjZhp3Py+x9bErrVFaykJQZqlPOOLPTbmJPDoKMl0DMAJN9wNhHyV7JwuQd+GYipboez/9fXNvEvNhuPmvLw6MPlv861bzxnxPAT0wDXDi6gyYwSG8xDIvYYK7YTvmilzwoaMis5itQQLq96WOOhRDQRYUwjIwVy5OKbf7pxgxFQjsU2ygxpiUgIMFZKKbgbGsGPQpBPSX+//fXQD1VsGGgwAAAABJRU5ErkJggg==");
+  --felt-bevel: linear-gradient(180deg, rgb(233 218 187 / 0.055) 0%, transparent 14px);
+
   --lamp: #e9dabb;
   --accent: var(--dye-line);
   --accent-text: var(--dye-muted);
@@ -375,7 +380,7 @@ button {
   font-weight: 700;
   transition: transform var(--press) var(--ease-out), background-color var(--press);
 }
-.setup-banner-cta:active { transform: scale(var(--press-md)); background: var(--dye-against); }
+.setup-banner-cta:active { transform: scale(var(--press-md)); background-color: var(--dye-against); }
 .setup-banner-dismiss { width: 44px; height: 44px; border-radius: 12px; }
 .setup-banner-dismiss .icon { width: 18px; height: 18px; }
 
@@ -519,7 +524,7 @@ button {
 }
 .now-next.catch-pill::after { content: ""; position: absolute; inset: -10px -4px 0 -4px; }
 .now-next.catch-pill > .icon:first-child { width: 14px; height: 14px; color: var(--dye-ink); }
-.now-next.catch-pill:active { transform: scale(var(--press-md)); background: var(--dye-against); }
+.now-next.catch-pill:active { transform: scale(var(--press-md)); background-color: var(--dye-against); }
 .catch-pill-label { overflow: hidden; text-overflow: ellipsis; max-width: 96px; }
 
 .scrub {
@@ -597,7 +602,14 @@ button {
   width: 100%;
   height: 48px;
   border-radius: 14px;
-  background: linear-gradient(155deg, var(--dye-with), var(--dye-against));
+  background-color: var(--dye-with);
+  background-image:
+    var(--felt-bevel),
+    var(--felt-wool-tile),
+    linear-gradient(155deg, var(--dye-with), var(--dye-against));
+  background-size: 100% 100%, 72px 72px, 100% 100%;
+  background-repeat: no-repeat, repeat, no-repeat;
+  background-blend-mode: normal, soft-light, normal;
   color: var(--dye-ink);
   border: 1px solid rgb(233 218 187 / 0.38);
   box-shadow:
@@ -644,7 +656,11 @@ button {
 }
 .round-button.primary:active,
 .round-button.primary.held {
-  background: var(--dye-against);
+  background-color: var(--dye-against);
+  background-image: var(--felt-bevel), var(--felt-wool-tile);
+  background-size: 100% 100%, 72px 72px;
+  background-repeat: no-repeat, repeat;
+  background-blend-mode: normal, soft-light;
 }
 .chip-button:active { transform: scale(var(--press-md)); background: var(--plate); }
 .now-next {
@@ -748,7 +764,7 @@ button {
 }
 .watch-ready-commit .icon { width: 20px; height: 20px; }
 .watch-ready-commit-time { font: 600 14.5px/1 var(--font-mono); font-variant-numeric: tabular-nums; opacity: 0.9; }
-.watch-ready-commit:active { transform: scale(var(--press-md)); background: var(--dye-against); }
+.watch-ready-commit:active { transform: scale(var(--press-md)); background-color: var(--dye-against); }
 .watch-ready-commit:disabled { opacity: 0.55; }
 .watch-ready-cancel {
   width: 100%;
@@ -918,9 +934,14 @@ button {
   max-height: 248px;
   border-radius: 22px;
   overflow: hidden;
-  background:
-    repeating-linear-gradient(135deg, rgb(255 255 255 / 0.025) 0 1px, transparent 1px 6px),
+  background-color: var(--dye-against);
+  background-image:
+    var(--felt-bevel),
+    var(--felt-wool-tile),
     linear-gradient(155deg, var(--dye-against) 0%, var(--dye-deep) 100%);
+  background-size: 100% 100%, 76px 76px, 100% 100%;
+  background-repeat: no-repeat, repeat, no-repeat;
+  background-blend-mode: normal, soft-light, normal;
   border: 1px solid color-mix(in srgb, var(--dye-sheen) 52%, transparent);
   box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.12), inset 0 -16px 32px rgb(0 0 0 / 0.34);
   touch-action: none;
@@ -4465,4 +4486,24 @@ html[data-input="key"] .tile {
   font-size: 12px;
   color: var(--muted);
   overflow-wrap: anywhere;
+}
+
+/* ---------- Calibrated Pressed Wool Felt Surface Texture ---------- */
+.setup-banner-cta,
+.now-next.catch-pill,
+.watch-ready-commit,
+.pad-switch [role="radio"][aria-checked="true"],
+.play-on-tv:not([data-sent="true"]),
+.pair-submit,
+.pair-target-btn[aria-selected="true"],
+.btn-primary,
+.source-seg-btn[aria-checked="true"],
+.modebar::before,
+.modebar[data-thumb-measured="false"] [role="tab"][aria-selected="true"],
+.btn-play:not([data-sent="true"]),
+.sleep-pill[aria-checked="true"] {
+  background-image: var(--felt-bevel), var(--felt-wool-tile);
+  background-size: 100% 100%, 72px 72px;
+  background-repeat: no-repeat, repeat;
+  background-blend-mode: normal, soft-light;
 }

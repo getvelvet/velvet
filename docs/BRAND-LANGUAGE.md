@@ -279,6 +279,7 @@ From `web-remote/styles.css` (Velvet v3 Nap × Oxblood):
 | Material | Recipe | Where |
 | :--- | :--- | :--- |
 | **Obsidian canvas** | `#0A0908`, opaque | Every screen ground |
+| **Pressed wool felt** | Calibrated matte short-pile wool micro-grain modulating strictly between each dye's own `deep` trough and `sheen` crest (zero white static) plus a whisper top-bevel catch (`#E9DABB` at ~5.5%): procedural pixel-space GLES 3.0 in `SDF_RECT_FRAG_SRC`, seamless `96×96` `soft-light` tile (`--felt-wool-tile`) on Web Remote & webOS | TV `focusedButtonPill()` / `lamp()`, Web Remote `.velvet-pad` & primary pills, webOS focused controls |
 | **Smoked-espresso glass** | Cached GPU backdrop blur behind the panel, tinted `rgba(14,12,10,0.84)`, crisp 1px right hairline, 56px cast shadow onto content | TV slide drawer (`450px`) |
 | **Modal plate** | Screen dim `rgba(10,9,8,0.84)`, plate `rgba(24,19,16,0.96)` | Pairing modal, source picker |
 | **Settings canvas** | Pure Mineral Obsidian `#0A0908` + whisper-quiet overhead Oxblood sheen throw (`0.042`), `1px` drafting hairlines (`rgba(242,239,234,0.08)`), unboxed resting rows & open inspector | Settings (`BackdropMode.monolith`) |

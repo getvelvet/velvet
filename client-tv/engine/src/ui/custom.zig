@@ -150,6 +150,10 @@ pub const FocusPill = struct {
     corner_radius: f32,
     fill_fraction: f32, // 0..1 optional internal progress fill
     fill_accent: [4]f32,
+    /// Calibrated Pressed Wool Felt surface texture strength (0 = flat SDF rect, 1 = felt).
+    felt_strength: f32 = 0.0,
+    felt_sheen: [3]f32 = .{ 0.0, 0.0, 0.0 },
+    felt_deep: [3]f32 = .{ 0.0, 0.0, 0.0 },
 };
 
 pub const ScrubBar = struct {

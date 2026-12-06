@@ -692,6 +692,8 @@ test("styles.css never leaves unfocused .action-btn:first-child highlighted and 
   assert.ok(!/\.action-btn:first-child\b/.test(css), "unfocused first action button must not keep a dyed highlight");
   assert.ok(/\.brand-lockup-svg\s+\.swatch-against\s*\{[^}]*var\(--dye-against\)/.test(css));
   assert.ok(/\.brand-lockup-svg\s+\.swatch-sheen\s*\{[^}]*var\(--dye-sheen\)/.test(css));
+  assert.ok(css.includes("--felt-wool-tile:"), "pressed wool felt tile token missing from webOS styles.css");
+  assert.ok(css.includes("background-blend-mode: normal, soft-light"), "soft-light pressed wool blend missing from webOS styles.css");
 
   const bytes = fs.readFileSync(path.join(webosDir, "wasm", "velvet_core.wasm"));
   const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });

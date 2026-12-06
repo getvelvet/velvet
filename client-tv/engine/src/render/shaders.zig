@@ -47,8 +47,10 @@ const SDF_VARYINGS =
     \\flat VARYING mediump vec4 vColorBottom;
     \\flat VARYING mediump vec4 vBorderColor;
     \\flat VARYING mediump vec4 vGlow;
-    \\flat VARYING highp vec2 vParams;
+    \\flat VARYING highp vec3 vParams;
     \\flat VARYING mediump vec4 vFillAccent;
+    \\flat VARYING mediump vec3 vFeltSheen;
+    \\flat VARYING mediump vec3 vFeltDeep;
     \\
 ;
 
@@ -60,8 +62,10 @@ pub const SDF_RECT_VERT_SRC = "#version 300 es\nprecision highp float;\n#define 
     \\layout(location=4) in vec4 aColorBottom;
     \\layout(location=5) in vec4 aBorderColor;
     \\layout(location=6) in vec4 aGlow;     // rgb, strength
-    \\layout(location=7) in vec2 aParams;   // glow spread, fill fraction
+    \\layout(location=7) in vec3 aParams;   // glow spread, fill fraction, felt strength
     \\layout(location=8) in vec4 aFillAccent;
+    \\layout(location=9) in vec3 aFeltSheen;
+    \\layout(location=10) in vec3 aFeltDeep;
     \\uniform vec2 uVirtualRes;
     \\const vec2 CORNER[6] = vec2[](vec2(0,0), vec2(1,0), vec2(1,1), vec2(0,0), vec2(1,1), vec2(0,1));
     \\void main() {
@@ -76,10 +80,13 @@ pub const SDF_RECT_VERT_SRC = "#version 300 es\nprecision highp float;\n#define 
     \\    vGlow = aGlow;
     \\    vParams = aParams;
     \\    vFillAccent = aFillAccent;
+    \\    vFeltSheen = aFeltSheen;
+    \\    vFeltDeep = aFeltDeep;
     \\}
 ;
 
-/// 1. Instanced SDF rectangle with gradients, inset borders, optical halo and fill bar.
+/// 1. Instanced SDF rectangle with gradients, calibrated Pressed Wool Felt micro-pile texture,
+/// inset borders, optical halo and fill bar.
 pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS ++
     \\#define uBoxSize vGeometry.xy
     \\#define uGlowMargin vGeometry.z
@@ -92,9 +99,31 @@ pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS 
     \\#define uGlowSpread vParams.x
     \\#define uRadii vRadii
     \\#define uFillFrac vParams.y
+    \\#define uFeltStrength vParams.z
     \\#define uFillAccent vFillAccent
+    \\#define uFeltSheen vFeltSheen
+    \\#define uFeltDeep vFeltDeep
     \\
     \\out vec4 fragColor;
+    \\
+    \\const vec3 FELT_LAMP_RGB = vec3(233.0, 218.0, 187.0) / 255.0;
+    \\
+    \\highp float feltHash(highp vec2 p) {
+    \\    highp vec3 q = fract(vec3(p.xyx) * 0.1031);
+    \\    q += dot(q, q.yzx + 33.33);
+    \\    return fract((q.x + q.y) * q.z);
+    \\}
+    \\
+    \\float feltNoise(highp vec2 p) {
+    \\    highp vec2 i = floor(p);
+    \\    highp vec2 f = fract(p);
+    \\    vec2 u = f * f * (3.0 - 2.0 * f);
+    \\    float a = feltHash(i);
+    \\    float b = feltHash(i + vec2(1.0, 0.0));
+    \\    float c = feltHash(i + vec2(0.0, 1.0));
+    \\    float d = feltHash(i + vec2(1.0, 1.0));
+    \\    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y) * 2.0 - 1.0;
+    \\}
     \\
     \\highp float sdRoundedBox(highp vec2 p, highp vec2 b, highp vec4 r) {
     \\    // Flat rails and hairlines skip corner selection while keeping the same outside AA.
@@ -118,6 +147,35 @@ pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS 
     \\
     \\    float tY = clamp((vLocalPx.y - uGlowMargin) / max(uBoxSize.y, 1.0), 0.0, 1.0);
     \\    vec4 fillCol = all(equal(uColorTop, uColorBottom)) ? uColorTop : mix(uColorTop, uColorBottom, tY);
+    \\
+    \\    // Calibrated Pressed Wool Felt: dye-locked matte micro-tufts + soft wool depth + top bevel catch.
+    \\    // Evaluated strictly in pixel space (zero stretch across aspect ratios) and only on felt surfaces.
+    \\    if (uFeltStrength > 0.001 && fillMask > 0.001) {
+    \\        highp vec2 local = max(vLocalPx - vec2(uGlowMargin), vec2(0.0));
+    \\        highp vec2 fp = local * 0.68;
+    \\        float depth = feltNoise(fp * 0.032 + vec2(2.4, -6.1)) * 0.22;
+    \\        float tuftMed = feltNoise(fp * 0.54 + vec2(3.1, 7.4));
+    \\        float tuftFine = feltNoise(fp * 1.12 - vec2(11.2, -4.7));
+    \\        float tuftMicro = feltNoise(fp * 1.68 + vec2(19.7, -8.3));
+    \\        float tuftNext = feltNoise((fp + vec2(0.65)) * 0.85 + vec2(3.1, 7.4));
+    \\        float relief = (tuftMed - tuftNext) * 0.34;
+    \\        float fA = 1.0 - abs(feltNoise(vec2(fp.x * 0.42 + fp.y * 0.28, -fp.x * 0.28 + fp.y * 1.12)));
+    \\        float fB = 1.0 - abs(feltNoise(vec2(fp.x * 0.31 - fp.y * 0.44 + 9.2, fp.x * 1.02 + fp.y * 0.25)));
+    \\        float fA2 = fA * fA;
+    \\        float fB2 = fB * fB;
+    \\        float matted = (fA2 * fA2 + fB2 * fB2 - 0.35) * 0.26;
+    \\        float topBevel = exp(-local.y / 11.0) * 0.075;
+    \\        float sig = (depth + tuftMed * 0.30 + tuftFine * 0.34 + tuftMicro * 0.22 + relief * 0.28 + matted + topBevel) * uFeltStrength;
+    \\        if (sig > 0.0) {
+    \\            fillCol.rgb = mix(fillCol.rgb, uFeltSheen, clamp(sig * 0.24, 0.0, 0.62));
+    \\        } else {
+    \\            fillCol.rgb = mix(fillCol.rgb, uFeltDeep, clamp(-sig * 0.26, 0.0, 0.62));
+    \\        }
+    \\        float crest = max(0.0, tuftFine * 0.55 + tuftMicro * 0.45 - 0.48) * 1.35 * uFeltStrength;
+    \\        if (crest > 0.001) {
+    \\            fillCol.rgb = mix(fillCol.rgb, FELT_LAMP_RGB, clamp(crest * 0.042, 0.0, 0.13));
+    \\        }
+    \\    }
     \\
     \\    // Optional internal progress fill (e.g., Instant Trailer dwell bar)
     \\    if (uFillFrac > 0.001) {

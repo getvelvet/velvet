@@ -105,8 +105,10 @@ const SdfInstance = extern struct {
     color_bottom: [4]f32,
     border_color: [4]f32,
     glow: [4]f32,
-    params: [2]f32,
+    params: [3]f32, // glow_spread, fill_frac, felt_strength
     fill_accent: [4]f32,
+    felt_sheen: [3]f32,
+    felt_deep: [3]f32,
 };
 const Bounds = struct {
     x0: f32,
@@ -137,6 +139,9 @@ const SdfStyle = struct {
     radii: clay.Clay_CornerRadius = .{ .topLeft = 0, .topRight = 0, .bottomLeft = 0, .bottomRight = 0 },
     fill_frac: f32 = 0.0,
     fill_accent: [4]f32 = .{ 0, 0, 0, 0 },
+    felt_strength: f32 = 0.0,
+    felt_sheen: [3]f32 = .{ 0, 0, 0 },
+    felt_deep: [3]f32 = .{ 0, 0, 0 },
 };
 
 const CardInstance = extern struct {
@@ -744,6 +749,9 @@ pub const GlesRenderer = struct {
                     .radii = .{ .topLeft = p.corner_radius, .topRight = p.corner_radius, .bottomLeft = p.corner_radius, .bottomRight = p.corner_radius },
                     .fill_frac = p.fill_fraction,
                     .fill_accent = p.fill_accent,
+                    .felt_strength = p.felt_strength,
+                    .felt_sheen = p.felt_sheen,
+                    .felt_deep = p.felt_deep,
                 });
             },
             else => self.queueDraw(.{ .custom = .{ .box = bb, .elem = elem } }),
@@ -1289,8 +1297,10 @@ pub const GlesRenderer = struct {
             .color_bottom = s.col_bot,
             .border_color = s.border_col,
             .glow = .{ s.glow_col[0], s.glow_col[1], s.glow_col[2], s.glow_str },
-            .params = .{ s.glow_spread, s.fill_frac },
+            .params = .{ s.glow_spread, s.fill_frac, s.felt_strength },
             .fill_accent = s.fill_accent,
+            .felt_sheen = s.felt_sheen,
+            .felt_deep = s.felt_deep,
         }) catch {};
     }
 
