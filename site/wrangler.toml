@@ -33,13 +33,13 @@ CLA_VERSION_SHA = ""
 #   GITHUB_APP_ID          "Velvet CLA" GitHub App (webhooks, Check Runs, PR comments only)
 #   GITHUB_OAUTH_CLIENT_ID Dedicated "Velvet CLA Sign-In" GitHub OAuth App (read:user only)
 #   TURNSTILE_SITE_KEY     Cloudflare Turnstile widget (DEPLOY.md step 3)
-GITHUB_APP_ID = ""
-GITHUB_OAUTH_CLIENT_ID = ""
+GITHUB_APP_ID = "6081293"
+GITHUB_OAUTH_CLIENT_ID = "Ov23liLkKtIOw6pl9G81"
 TURNSTILE_SITE_KEY = "0x4AAAAAAGiWvk7NG54R736Q"
 
 # Downloader by AFTVnews code that points at https://getvelvet.tv/apk (DEPLOY.md step 6).
 # Digits only. While empty, the site shows "Coming soon".
-DOWNLOADER_CODE = ""
+DOWNLOADER_CODE = "3545682"
 
 # Secrets are never written here. Set each one with `wrangler secret put <NAME>`:
 #   GITHUB_APP_PRIVATE_KEY      GitHub App private key, PEM (PKCS#8 or the PKCS#1 file GitHub issues)
