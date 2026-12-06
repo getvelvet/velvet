@@ -2590,7 +2590,7 @@ pub const AppState = struct {
                     const prev = self.saved_undo.prev_saved;
                     self.mirrorTitleSaved(self.saved_undo.media_id.get(), prev);
                     if (self.section == .saved) {
-                        if (self.screen_mode == .detail) {
+                        if (self.screen_mode == .detail or self.screen_mode == .series_detail) {
                             self.saved_needs_refresh_on_detail_close = true;
                         } else {
                             self.requestFeed(1, false);
@@ -4877,7 +4877,7 @@ pub const AppState = struct {
             .select => {
                 if (self.focusedItem()) |item| {
                     self.stopTrailerIfActive();
-                    const from_cw = !in_search and self.tab == .continue_watching;
+                    const from_cw = !in_search and self.section != .saved and self.tab == .continue_watching;
                     if (from_cw or !item.isEpisodic()) {
                         self.requestPlayMedia(item);
                     } else {
@@ -7147,6 +7147,10 @@ pub const AppState = struct {
             self.screen_mode = .browse;
             self.focus_zone = self.series_return_zone;
             self.reloadStaleBrowseFeed();
+            if (self.saved_needs_refresh_on_detail_close and self.section == .saved) {
+                self.saved_needs_refresh_on_detail_close = false;
+                self.requestFeed(1, false);
+            }
         }
         self.clampSelection();
         self.ensureValidBrowseFocus();

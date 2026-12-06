@@ -113,7 +113,7 @@ pub const FrameBlock = extern struct {
     pub fn syncFromState(self: *FrameBlock, s: *const AppState) void {
         self.screen_mode = @intFromEnum(s.screen_mode);
         self.section = @intCast(@intFromEnum(s.section));
-        self.tab = @intCast(@intFromEnum(s.tab));
+        self.tab = @intCast(s.activeTopTabIndex());
         self.focus_zone = @intFromEnum(s.focus_zone);
         self.focused_index = @intCast(s.focused_item_idx);
         self.drawer_idx = @intCast(s.drawer_idx);
