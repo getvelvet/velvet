@@ -825,3 +825,130 @@ test "brand lockup swatch follows Default Felt and Adaptive Color, and detail Pl
     try std.testing.expect(adaptive_swatch);
     while (app.popCommand()) |c| alloc.free(c);
 }
+
+test "detail trailer audio button shows action label (Mute Trailer / Unmute Trailer)" {
+    const alloc = std.testing.allocator;
+    const a = try atlas();
+    defer a.deinit();
+    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
+    defer ui.deinit();
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+
+    try app.setHomeJson(
+        \\{"brain_name":"b","rails":[{"id":"continue-movies","section":"movies","title":"Continue Watching","card_style":"landscape","items":[
+        \\ {"id":"movie:901","kind":"movie","title":"Arrival","year":2016,"overview":"o",
+        \\  "trailer_youtube_key":"tFMo3UJ4B4g"}
+        \\]}]}
+    );
+    app.onDpad(.long_select); // Detail sheet (default trailer_sound_enabled = true -> unmuted)
+    try std.testing.expectEqual(core.types.ScreenMode.detail, app.screen_mode);
+    try std.testing.expect(!app.trailer_muted);
+
+    {
+        var cmds = ui.layout(&app);
+        var saw_mute_label = false;
+        var saw_stale_label = false;
+        var saw_muted_icon = false;
+        var i: i32 = 0;
+        while (i < cmds.length) : (i += 1) {
+            const c = clay.Clay_RenderCommandArray_Get(&cmds, i);
+            if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_TEXT) {
+                const td = c.*.renderData.text;
+                const s = td.stringContents.chars[0..@intCast(td.stringContents.length)];
+                if (std.mem.eql(u8, s, "Mute Trailer")) saw_mute_label = true;
+                if (std.mem.eql(u8, s, "Trailer Sound On")) saw_stale_label = true;
+            } else if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM and c.*.renderData.custom.customData != null) {
+                const elem: *const custom_mod.CustomElement = @ptrCast(@alignCast(c.*.renderData.custom.customData));
+                if (elem.kind == .nav_icon and elem.payload.nav_icon.icon == .speaker_muted) {
+                    saw_muted_icon = true;
+                }
+            }
+        }
+        try std.testing.expect(saw_mute_label);
+        try std.testing.expect(!saw_stale_label);
+        try std.testing.expect(saw_muted_icon);
+    }
+
+    // Press trailer key to mute: button should flip to Unmute Trailer.
+    app.onDpad(.trailer);
+    try std.testing.expect(app.trailer_muted);
+    {
+        var cmds = ui.layout(&app);
+        var saw_unmute_label = false;
+        var i: i32 = 0;
+        while (i < cmds.length) : (i += 1) {
+            const c = clay.Clay_RenderCommandArray_Get(&cmds, i);
+            if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_TEXT) {
+                const td = c.*.renderData.text;
+                const s = td.stringContents.chars[0..@intCast(td.stringContents.length)];
+                if (std.mem.eql(u8, s, "Unmute Trailer")) saw_unmute_label = true;
+            }
+        }
+        try std.testing.expect(saw_unmute_label);
+    }
+    while (app.popCommand()) |c| alloc.free(c);
+}
+
+test "playback episode tray season tabs use surrounding felt pill without lamp or dye underlines" {
+    const alloc = std.testing.allocator;
+    const theme_mod = @import("ui/theme.zig");
+    const a = try atlas();
+    defer a.deinit();
+    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
+    defer ui.deinit();
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+
+    app.setPlaybackState(true, false, 120.0, 1440.0, "Test Show", "4K");
+    try app.setPlaybackQueueJson(
+        \\{"active":true,"series_id":"tv:77","show_title":"Test Show","current_season":1,"current_episode":1,
+        \\ "episode_title":"Pilot","loaded_season":1,
+        \\ "seasons":[{"season_number":1,"name":"Season 1","episode_count":10},
+        \\            {"season_number":2,"name":"Season 2","episode_count":10}],
+        \\ "episodes":[{"season":1,"episode":1,"title":"Pilot","overview":"","runtime_mins":24},
+        \\             {"season":1,"episode":2,"title":"Second","overview":"","runtime_mins":24}]}
+    );
+    app.onDpad(.down); // wake OSD
+    app.onDpad(.down); // open Episode Tray (episodes focus)
+    app.onDpad(.up); // move up to Season tabs (Season 1 focused)
+    app.onDpad(.right); // focus Season 2 while Season 1 remains loaded
+    app.update(0.5); // let tray tween finish
+    try std.testing.expectEqual(core.types.FocusZone.playback_tray_seasons, app.focus_zone);
+    try std.testing.expectEqual(@as(usize, 1), app.episode_tray.season_idx);
+
+    const oxblood = core.DyeColors.fromId(.oxblood);
+    const ox_line = theme_mod.rgbColor(oxblood.line, 255.0);
+    const ox_against = theme_mod.rgbColor(oxblood.against, 255.0);
+
+    var cmds = ui.layout(&app);
+    var focus_pills: usize = 0;
+    var bad_underlines: usize = 0;
+    var against_rects: usize = 0;
+    var i: i32 = 0;
+    while (i < cmds.length) : (i += 1) {
+        const c = clay.Clay_RenderCommandArray_Get(&cmds, i);
+        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM and c.*.renderData.custom.customData != null) {
+            const elem: *const custom_mod.CustomElement = @ptrCast(@alignCast(c.*.renderData.custom.customData));
+            if (elem.kind == .focus_pill) focus_pills += 1;
+        } else if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_RECTANGLE) {
+            const bg = c.*.renderData.rectangle.backgroundColor;
+            const h = c.*.boundingBox.height;
+            const is_lamp = @abs(bg.r - theme_mod.COLOR_FOCUS_RING.r) < 1.5 and
+                @abs(bg.g - theme_mod.COLOR_FOCUS_RING.g) < 1.5 and
+                @abs(bg.b - theme_mod.COLOR_FOCUS_RING.b) < 1.5 and bg.a > 10.0;
+            const is_dye_line = @abs(bg.r - ox_line.r) < 1.5 and
+                @abs(bg.g - ox_line.g) < 1.5 and
+                @abs(bg.b - ox_line.b) < 1.5 and bg.a > 10.0;
+            const is_against = @abs(bg.r - ox_against.r) < 1.5 and
+                @abs(bg.g - ox_against.g) < 1.5 and
+                @abs(bg.b - ox_against.b) < 1.5 and bg.a > 10.0;
+            if (h <= 4.0 and (is_lamp or is_dye_line)) bad_underlines += 1;
+            if (is_against) against_rects += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), focus_pills);
+    try std.testing.expectEqual(@as(usize, 0), bad_underlines);
+    try std.testing.expectEqual(@as(usize, 0), against_rects);
+    while (app.popCommand()) |c| alloc.free(c);
+}

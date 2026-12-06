@@ -3815,7 +3815,7 @@ pub const VelvetUi = struct {
             .choose_source => "Choose Source",
             .play_from_beginning => "From Beginning",
             .episodes => "Episodes",
-            .trailer_audio => if (app.trailer_muted) "Trailer Sound Off" else "Trailer Sound On",
+            .trailer_audio => if (app.trailer_muted) "Unmute Trailer" else "Mute Trailer",
             .mark_watched => if (!item.isWatched()) "Mark Watched" else if (focused) "Mark Unwatched" else "Watched",
             .remove_history => switch (app.detail_history_state) {
                 .idle => "Remove from History",
@@ -3829,7 +3829,7 @@ pub const VelvetUi = struct {
             .choose_source => .sources,
             .play_from_beginning => .restart,
             .episodes => .episodes,
-            .trailer_audio => if (app.trailer_muted) .speaker_muted else .speaker,
+            .trailer_audio => if (app.trailer_muted) .speaker else .speaker_muted,
             .mark_watched => .check,
             .remove_history => switch (app.detail_history_state) {
                 .idle, .removing => .remove,
@@ -5454,34 +5454,37 @@ pub const VelvetUi = struct {
                 const is_tab_focused = selected and seasons_focused;
                 const col = if (is_tab_focused)
                     self.dyeInk(a)
-                else if (selected or loaded)
+                else if (loaded)
                     theme.fade(theme.COLOR_INK, a)
                 else
                     theme.fade(theme.COLOR_STONE, a);
-                const ul = if (is_tab_focused)
-                    theme.fade(theme.COLOR_FOCUS_RING, a)
-                else if (loaded)
-                    self.dyeLine(a)
-                else
-                    theme.COLOR_TRANSPARENT;
+                const glow: ?*anyopaque = if (is_tab_focused) self.focusedButtonPill(10.0, 14.0, a) else null;
                 open(.{
                     .layout = .{
                         .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(40) },
-                        .padding = .{ .left = 12, .right = 12, .top = 4, .bottom = 2 },
-                        .childGap = 4,
-                        .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER },
-                        .layoutDirection = clay.CLAY_TOP_TO_BOTTOM,
+                        .padding = .{ .left = 14, .right = 14 },
+                        .childAlignment = .{ .x = clay.CLAY_ALIGN_X_CENTER, .y = clay.CLAY_ALIGN_Y_CENTER },
+                        .layoutDirection = clay.CLAY_LEFT_TO_RIGHT,
                     },
-                    .backgroundColor = if (is_tab_focused) self.dyeAgainst(0.85 * a) else theme.COLOR_TRANSPARENT,
-                    .cornerRadius = clay_wrap.cornerRadius(8),
+                    .backgroundColor = if (is_tab_focused)
+                        theme.COLOR_TRANSPARENT
+                    else if (loaded)
+                        theme.rgba(242, 239, 234, 18.0 * a)
+                    else
+                        theme.COLOR_TRANSPARENT,
+                    .cornerRadius = clay_wrap.cornerRadius(10),
+                    .border = .{
+                        .color = if (is_tab_focused)
+                            theme.COLOR_TRANSPARENT
+                        else if (loaded)
+                            theme.withAlpha(theme.COLOR_INK, 54.0 * a)
+                        else
+                            theme.COLOR_TRANSPARENT,
+                        .width = clay_wrap.borderAll(1),
+                    },
+                    .custom = .{ .customData = glow },
                 });
-                text(s_label, if (selected or loaded) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BUTTON, col, 30);
-                open(.{
-                    .layout = .{ .sizing = .{ .width = clay_wrap.sizingGrow(), .height = clay_wrap.sizingFixed(3) } },
-                    .backgroundColor = ul,
-                    .cornerRadius = clay_wrap.cornerRadius(1.5),
-                });
-                close();
+                text(s_label, if (is_tab_focused or loaded) theme.FONT_BOLD else theme.FONT_REGULAR, theme.SIZE_BUTTON, col, 30);
                 close();
             }
             close();

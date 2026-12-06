@@ -499,7 +499,7 @@ internal class MkvIgnitionController(
     companion object {
         const val HEAD_WINDOW_BYTES: Long = 512L * 1024L
         const val CUES_WINDOW_BYTES: Long = 1024L * 1024L
-        const val DEFERRED_CUES_MAX_BYTES: Long = 1_536L * 1024L
+        const val DEFERRED_CUES_MAX_BYTES: Long = 2L * 1024L * 1024L
         const val CUES_TAIL_MAX_DISTANCE: Long = 4L * 1024L * 1024L
         const val MAX_DRAIN_BYTES: Long = 512L * 1024L
         const val MAX_DRAIN_MS: Long = 150L

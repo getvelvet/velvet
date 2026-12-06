@@ -2064,7 +2064,11 @@ class MainActivity :
                             sess.protectedSkipOffsetSecs = (sess.protectedSkipOffsetSecs - rewound).coerceAtLeast(0.0)
                         }
                     }
-                    if (command.relative) playback.seekBy(command.secs) else playback.seekTo(command.secs)
+                    if (command.relative) {
+                        playback.seekBy(command.secs)
+                    } else {
+                        playback.seekTo(command.secs, closestSync = true)
+                    }
                 } else {
                     Log.d(TAG, "Ignoring stale seek for playback_id=${command.playbackId} (current $playbackSessionId)")
                 }
@@ -4693,7 +4697,7 @@ class MainActivity :
                 val seg = playbackQueue?.activeSegment(snap.positionSecs, snap.durationSecs)
                 if (seg != null) {
                     fallbackSeek.reset()
-                    playback.seekTo(minOf(seg.endSecs + 0.25, snap.durationSecs - 1.0))
+                    playback.seekTo(minOf(seg.endSecs + 0.25, snap.durationSecs - 1.0), closestSync = true)
                     syncPlayback(forcePosition = true)
                 }
             }
@@ -5074,7 +5078,7 @@ class MainActivity :
             result.onSuccess { resolved ->
                 val enriched = ctx.withOriginalLanguage(resolved.json.str("original_language"))
                 queue.storePreResolved(nxt.season, nxt.episode, enriched, resolved, resolveId)
-                pushPlaybackQueueJson(queue, snapshot.durationSecs)
+                pushPlaybackQueueJson(queue, playback.snapshot().durationSecs.takeIf { it > 0.0 } ?: snapshot.durationSecs)
                 prefetchNextSegments(queue, nxt.season, nxt.episode, resolved, gen)
             }.onFailure {
                 queue.clearPreResolveInFlight(nxt.season, nxt.episode)

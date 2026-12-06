@@ -226,6 +226,18 @@ enum WorkerOutcome {
     },
 }
 
+impl WorkerOutcome {
+    fn attempt_id(&self) -> u64 {
+        match self {
+            Self::Completed { attempt, .. }
+            | Self::Stale { attempt, .. }
+            | Self::ShortRead { attempt, .. }
+            | Self::PermitDeferred { attempt, .. }
+            | Self::Fault { attempt, .. } => *attempt,
+        }
+    }
+}
+
 /// Ensures that any incomplete exit of the generation controller (shutdown, panic, or break)
 /// ALWAYS stops and wakes the generation so a downstream 206 body can never hang indefinitely.
 struct ControllerExitGuard {
@@ -575,9 +587,13 @@ async fn run_controller(
             joined = workers.join_next(), if !workers.is_empty() => {
                 match joined {
                     Some(Ok(outcome)) => {
+                        // Ignore outcomes from workers already displaced/aborted out of `active_meta`
+                        // so a queued stale Fault can never trip fallback or record false rate limits.
+                        if active_meta.remove(&outcome.attempt_id()).is_none() {
+                            continue;
+                        }
                         match outcome {
-                            WorkerOutcome::Completed { slot_index, attempt, is_hedge } => {
-                                active_meta.remove(&attempt);
+                            WorkerOutcome::Completed { slot_index, is_hedge, .. } => {
                                 if is_hedge {
                                     hedge_in_flight = false;
                                 }
@@ -598,14 +614,12 @@ async fn run_controller(
                                 completed_chunks += 1;
                             }
                             WorkerOutcome::Stale { slot, attempt, is_hedge } => {
-                                active_meta.remove(&attempt);
                                 if is_hedge {
                                     hedge_in_flight = false;
                                 }
                                 let _ = slot.release_for_retry(attempt, None, false);
                             }
                             WorkerOutcome::PermitDeferred { slot, attempt, is_hedge } => {
-                                active_meta.remove(&attempt);
                                 if is_hedge {
                                     hedge_in_flight = false;
                                 }
@@ -616,7 +630,6 @@ async fn run_controller(
                                 );
                             }
                             WorkerOutcome::ShortRead { slot, attempt, is_hedge } => {
-                                active_meta.remove(&attempt);
                                 if is_hedge {
                                     hedge_in_flight = false;
                                 }
@@ -640,7 +653,6 @@ async fn run_controller(
                                 }
                             }
                             WorkerOutcome::Fault { slot, attempt, is_hedge, used_pin_epoch, fault } => {
-                                active_meta.remove(&attempt);
                                 if is_hedge {
                                     hedge_in_flight = false;
                                 }

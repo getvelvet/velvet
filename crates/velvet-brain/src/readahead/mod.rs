@@ -128,7 +128,9 @@ impl Default for ReadAheadConfig {
             auto_bitrate_mbps: 25,
             auto_min_size_gib: 12,
             pause_after_secs: 5,
-            evict_after_secs: 30,
+            // Strictly > ExoPlayer's active buffer hysteresis (MAX_BUFFER_MS - MIN_BUFFER_MS = 35 s)
+            // so healthy playing TVs on <=10 Mbps streams are never evicted while draining RAM buffer.
+            evict_after_secs: 60,
             hedge_delay_ms: 1200,
             provider_max_workers: HashMap::new(),
         }

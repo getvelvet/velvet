@@ -637,6 +637,7 @@ internal class FastStartMatroskaExtractor(
 internal class IgnitionLoadControl(
     private val delegate: DefaultLoadControl,
     private val initialPlaybackUs: Long = INITIAL_FIRST_FRAME_BUFFER_US,
+    private val minRecoveryBufferUs: Long = MIN_RECOVERY_BUFFER_US,
 ) : LoadControl {
     @Volatile
     private var firstFrameRendered: Boolean = false
@@ -679,8 +680,15 @@ internal class IgnitionLoadControl(
     override fun retainBackBufferFromKeyframe(playerId: PlayerId): Boolean =
         delegate.retainBackBufferFromKeyframe(playerId)
 
-    override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean =
-        delegate.shouldContinueLoading(parameters)
+    override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
+        // Never allow DefaultLoadControl's byte cap (`prioritizeTimeOverSizeThresholds = false`)
+        // to starve playback below the rebuffer recovery floor (which would permanently deadlock
+        // `STATE_BUFFERING` when `shouldContinueLoading() == false && shouldStartPlayback() == false`).
+        if (parameters.bufferedDurationUs < minRecoveryBufferUs) {
+            return true
+        }
+        return delegate.shouldContinueLoading(parameters)
+    }
 
     override fun shouldContinuePreloading(
         timeline: Timeline,
@@ -698,5 +706,12 @@ internal class IgnitionLoadControl(
     companion object {
         /** ~1 video frame at 24 fps (42 ms) for fast initial frame-0 release. */
         const val INITIAL_FIRST_FRAME_BUFFER_US: Long = 42_000L
+
+        /**
+         * Minimum buffered duration that must always be allowed to load even if the byte cap
+         * (e.g. 40 MiB on 32-bit Fire TV) is reached: strictly above `BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS`
+         * (3,000 ms) so rebuffering can never deadlock against the byte cap.
+         */
+        const val MIN_RECOVERY_BUFFER_US: Long = 5_000_000L
     }
 }

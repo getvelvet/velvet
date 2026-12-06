@@ -227,6 +227,45 @@ class MkvFastStartTest {
     }
 
     @Test
+    fun ignitionLoadControlNeverDeadlocksRebufferWhenByteCapIsReached() {
+        val tinyByteCap = 64 * 1024
+        val base = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 50_000, 350, 3_000)
+            .setTargetBufferBytes(tinyByteCap)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .build()
+        val ctrl = IgnitionLoadControl(base, initialPlaybackUs = 42_000L, minRecoveryBufferUs = 5_000_000L)
+        ctrl.onPrepared(PlayerId.UNSET)
+        ctrl.onFirstFrameRendered()
+
+        // Exhaust the allocator up to the byte cap so DefaultLoadControl.shouldContinueLoading() returns false.
+        val allocs = ArrayList<androidx.media3.exoplayer.upstream.Allocation>()
+        while (ctrl.allocator.totalBytesAllocated < tinyByteCap) {
+            allocs += ctrl.allocator.allocate()
+        }
+
+        fun params(bufferedUs: Long) = LoadControl.Parameters(
+            PlayerId.UNSET,
+            Timeline.EMPTY,
+            MediaSource.MediaPeriodId(Any()),
+            0L,
+            bufferedUs,
+            1.0f,
+            true,
+            true,
+            C.TIME_UNSET,
+            C.TIME_UNSET,
+        )
+
+        assertFalse("Delegate byte cap blocks loading at 1s buffered", base.shouldContinueLoading(params(1_000_000L)))
+        assertTrue("IgnitionLoadControl overrides byte cap below recovery floor (1s)", ctrl.shouldContinueLoading(params(1_000_000L)))
+        assertTrue("IgnitionLoadControl overrides byte cap below recovery floor (4.5s)", ctrl.shouldContinueLoading(params(4_500_000L)))
+        assertFalse("IgnitionLoadControl still enforces byte cap above recovery floor (6s)", ctrl.shouldContinueLoading(params(6_000_000L)))
+
+        for (a in allocs) ctrl.allocator.release(a)
+    }
+
+    @Test
     fun fastStartColdOpenUsesSingleContinuousGetAndPreopenAdoptsOnCapsuleHit() {
         val totalSize = 1_200_000
         val payload = ByteArray(totalSize) { i -> ((i * 19 + 5) and 0xFF).toByte() }

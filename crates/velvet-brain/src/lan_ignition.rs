@@ -842,6 +842,26 @@ pub(crate) async fn serve_lan_stream(
         return relay_direct_single(&state.lan_ignition, &session, range).await;
     }
 
+    // Serve EOF Cues cut-through span BEFORE bumping `main_seq` so an unbounded Cues probe
+    // (especially when parallel read-ahead is Off) can never poison an active 0..4.5 MiB primary
+    // playback stream and truncate its post-span splice.
+    if let Some(cues) = session.get_cues()
+        && start >= cues.start_offset
+        && start < cues.start_offset + cues.max_len
+        && let Some(resp) = try_serve_from_span_inner(
+            &state.lan_ignition,
+            &session,
+            &cues,
+            start,
+            bounded_end,
+            is_ranged,
+            None,
+        )
+        .await
+    {
+        return resp;
+    }
+
     // Assign a monotonic sequence number for this main playback request BEFORE awaiting so any
     // older in-flight ignition pump knows it has been superseded and cannot clobber a newer seek.
     let main_seq = session.lane.begin_main_request();
@@ -866,28 +886,10 @@ pub(crate) async fn serve_lan_stream(
         return resp;
     }
 
-    // 2. EOF Cues cut-through span.
-    if let Some(cues) = session.get_cues()
-        && start >= cues.start_offset
-        && start < cues.start_offset + cues.max_len
-        && let Some(resp) = try_serve_from_span_inner(
-            &state.lan_ignition,
-            &session,
-            &cues,
-            start,
-            bounded_end,
-            is_ranged,
-            None,
-        )
-        .await
-    {
-        return resp;
-    }
-
-    // 3. Main playback seek/miss outside prefetched spans: cancel unused primary prefetch so
+    // 2. Main playback seek/miss outside prefetched spans: cancel unused primary prefetch so
     //    100% of WAN bandwidth serves the requested offset. When parallel read-ahead is enabled
     //    and total size has been confirmed by a real upstream 206, immediately re-anchor a fresh
-    //    parallel generation at `start`!
+    //    parallel generation at `start` with seamless single-range splice repair on soft faults!
     if bounded_end.is_none() && is_ranged {
         session.cancel_primary_prefetch();
     }
@@ -904,13 +906,16 @@ pub(crate) async fn serve_lan_stream(
             true,
             Some(main_seq),
         ) {
-            return build_readahead_response(
-                session.content_type,
+            return build_readahead_spliced_response(
+                &state.lan_ignition,
+                &session,
                 ra_stream,
                 start,
                 req_end,
+                bounded_end.is_some(),
                 total,
                 is_ranged,
+                main_seq,
             );
         }
     }
@@ -1388,22 +1393,37 @@ fn stream_reqwest_passthrough(
         }
         private_headers(headers);
     }
+    let expected_len = upstream.content_length();
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
     tokio::spawn(async move {
+        let mut forwarded = 0u64;
         loop {
             let next = tokio::select! {
                 biased;
+                _ = tx.closed() => return,
                 _ = shutdown_rx.wait_for(|s| *s) => return,
                 res = tokio::time::timeout(RELAY_IDLE, upstream.chunk()) => res,
             };
             match next {
                 Ok(Ok(Some(chunk))) if !chunk.is_empty() => {
+                    forwarded = forwarded.saturating_add(chunk.len() as u64);
                     if tx.send(Ok(chunk)).await.is_err() {
                         return;
                     }
                 }
                 Ok(Ok(Some(_))) => {}
-                Ok(Ok(None)) => break,
+                Ok(Ok(None)) => {
+                    if let Some(expected) = expected_len
+                        && forwarded < expected
+                    {
+                        let _ = tx
+                            .send(Err(std::io::Error::other(
+                                "upstream relay truncated before Content-Length",
+                            )))
+                            .await;
+                    }
+                    break;
+                }
                 Ok(Err(_)) | Err(_) => {
                     let _ = tx.send(Err(std::io::Error::other("upstream relay error"))).await;
                     return;
@@ -1633,31 +1653,68 @@ fn build_stream_response(
         .unwrap_or_else(|_| private_status(StatusCode::INTERNAL_SERVER_ERROR))
 }
 
-fn build_readahead_response(
-    content_type: &'static str,
-    stream: crate::readahead::controller::ReadAheadStream,
+#[allow(clippy::too_many_arguments)]
+fn build_readahead_spliced_response(
+    svc: &Arc<LanIgnitionService>,
+    session: &Arc<IgnitionSession>,
+    mut ra: crate::readahead::controller::ReadAheadStream,
     start: u64,
-    end: u64,
+    req_end: u64,
+    bounded: bool,
     total: u64,
     is_ranged: bool,
+    main_seq: u64,
 ) -> Response {
-    let status = if is_ranged { StatusCode::PARTIAL_CONTENT } else { StatusCode::OK };
-    let len = end.saturating_sub(start) + 1;
-    let mut builder = Response::builder().status(status);
-    if let Some(h) = builder.headers_mut() {
-        h.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        if let Ok(v) = HeaderValue::from_str(&len.to_string()) {
-            h.insert(header::CONTENT_LENGTH, v);
+    let (tx, rx_body) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+    let svc_clone = svc.clone();
+    let sess_clone = session.clone();
+    tokio::spawn(async move {
+        let mut cursor = start;
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = tx.closed() => return,
+                item = ra.next_chunk() => item,
+            };
+            match next {
+                Some(Ok(chunk)) => {
+                    let len = chunk.len() as u64;
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        return;
+                    }
+                    cursor += len;
+                }
+                Some(Err(err)) => {
+                    // Forward hard representation/integrity faults to abort the TV reply;
+                    // for soft/eviction/timeout faults, drop `ra` and repair seamlessly
+                    // from `cursor` via validated single-range splice (matching initial play).
+                    if ra
+                        .last_fault()
+                        .is_some_and(UpstreamFault::is_hard_integrity_fault)
+                    {
+                        let _ = tx.send(Err(err)).await;
+                        return;
+                    }
+                    break;
+                }
+                None => break,
+            }
         }
-        if is_ranged && let Ok(v) = HeaderValue::from_str(&format!("bytes {start}-{end}/{total}")) {
-            h.insert(header::CONTENT_RANGE, v);
+        drop(ra);
+        if cursor > req_end {
+            return;
         }
-        private_headers(h);
-    }
-    builder
-        .body(Body::from_stream(stream.into_body_stream()))
-        .unwrap_or_else(|_| private_status(StatusCode::INTERNAL_SERVER_ERROR))
+        if !sess_clone.lane.is_current_main(main_seq) {
+            return;
+        }
+        let range = if bounded {
+            ByteRange::Span(cursor, req_end)
+        } else {
+            ByteRange::From(cursor)
+        };
+        stream_upstream_into(&svc_clone, &sess_clone, range, req_end, total, &tx).await;
+    });
+    build_stream_response(session.content_type, rx_body, start, req_end, total, is_ranged)
 }
 
 fn receiver_stream(

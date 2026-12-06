@@ -30,6 +30,7 @@ import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.Util
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
@@ -329,6 +330,16 @@ class VelvetPlaybackController(
     private val playerListener = object : Player.Listener {
         override fun onPlaybackStateChanged(playbackState: Int) {
             if (isHoldingMediaForFallback) return
+            if (mode == Mode.MEDIA && mediaReady) {
+                val p = player
+                val posSec = ((p?.currentPosition ?: 0L) / 1000L).coerceAtLeast(0L)
+                val bufSec = ((p?.bufferedPosition ?: 0L) / 1000L).coerceAtLeast(0L)
+                if (playbackState == Player.STATE_BUFFERING) {
+                    Log.w(TAG, "Media buffering at ${posSec}s (buffered=${bufSec}s playWhenReady=${p?.playWhenReady})")
+                } else if (playbackState == Player.STATE_READY) {
+                    Log.i(TAG, "Media ready at ${posSec}s (buffered=${bufSec}s)")
+                }
+            }
             if (playbackState == Player.STATE_READY) markMediaReadyIfCurrent()
             if (playbackState == Player.STATE_ENDED) {
                 when (mode) {
@@ -344,7 +355,21 @@ class VelvetPlaybackController(
         }
 
         override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
-            if (!isHoldingMediaForFallback) listener.onPlaybackChanged()
+            if (isHoldingMediaForFallback) return
+            if (mode == Mode.MEDIA && mediaReady) {
+                val posSec = ((player?.currentPosition ?: 0L) / 1000L).coerceAtLeast(0L)
+                Log.i(TAG, "Media playWhenReady=$playWhenReady reason=$reason at ${posSec}s")
+            }
+            listener.onPlaybackChanged()
+        }
+
+        override fun onPlaybackSuppressionReasonChanged(playbackSuppressionReason: Int) {
+            if (isHoldingMediaForFallback) return
+            if (mode == Mode.MEDIA) {
+                val posSec = ((player?.currentPosition ?: 0L) / 1000L).coerceAtLeast(0L)
+                Log.w(TAG, "Media suppression reason=$playbackSuppressionReason at ${posSec}s")
+            }
+            listener.onPlaybackChanged()
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -518,6 +543,19 @@ class VelvetPlaybackController(
             wasCanceled: Boolean,
         ) {
             if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
+            if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA) {
+                // Never log error.message or loadEventInfo.uri (may contain debrid/LAN capability tokens).
+                val code = (error as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+                val causeName = error.cause?.javaClass?.simpleName
+                val posSec = ((player?.currentPosition ?: 0L) / 1000L).coerceAtLeast(0L)
+                Log.w(
+                    TAG,
+                    "Media load error at ${posSec}s: ${error.javaClass.simpleName}" +
+                        (if (causeName != null) "($causeName)" else "") +
+                        (if (code != null) " http=$code" else "") +
+                        " canceled=$wasCanceled",
+                )
+            }
             // Only surface terminal sidecar failures (wasCanceled == true once ProgressiveMediaPeriod
             // stops retrying and disables the text track); transient retries can still succeed.
             if (!wasCanceled) return
@@ -783,10 +821,15 @@ class VelvetPlaybackController(
         if (mode == Mode.MEDIA && !isHoldingMediaForFallback) p.playWhenReady = !p.playWhenReady
     }
 
-    fun seekTo(positionSecs: Double, exact: Boolean = true) {
+    fun seekTo(positionSecs: Double, exact: Boolean = true, closestSync: Boolean = false) {
         val p = player ?: return
         if (mode != Mode.MEDIA || isHoldingMediaForFallback) return
-        p.setSeekParameters(if (exact) SeekParameters.EXACT else SeekParameters.PREVIOUS_SYNC)
+        val params = when {
+            closestSync -> SeekParameters.CLOSEST_SYNC
+            exact -> SeekParameters.EXACT
+            else -> SeekParameters.PREVIOUS_SYNC
+        }
+        p.setSeekParameters(params)
         var target = (positionSecs * 1000).toLong().coerceAtLeast(0)
         if (p.duration != C.TIME_UNSET) target = target.coerceAtMost(p.duration)
         p.seekTo(target)
@@ -1984,10 +2027,14 @@ class VelvetPlaybackController(
                     syncAudioPipelineState()
                 }
             }
-        }.setEnableDecoderFallback(true)
-            // Media3 enables async MediaCodec buffer queueing automatically only on API 31+;
-            // Fire OS 7 (API 28) benefits from decoupling OMX buffer queueing off the playback thread.
-            .forceEnableMediaCodecAsynchronousQueueing()
+        }.setEnableDecoderFallback(true).apply {
+            // Only enable async MediaCodec buffer queueing on Android 12+ (API 31+, Media3's own
+            // safe floor). Forcing it on legacy API 28 OMX decoders (e.g. AFTDCT31 MStar/MediaTek
+            // OMX.MS.HEVC.Decoder) can silently stall the output port after seek flushes.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                forceEnableMediaCodecAsynchronousQueueing()
+            }
+        }
         val mkvDataSourceFactory = mkvIgnition.wrapFactory(streamingHttp)
         val fallbackExtractors = DefaultExtractorsFactory()
             .setSubtitleParserFactory(subtitleParserFactory)
