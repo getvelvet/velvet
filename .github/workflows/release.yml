@@ -117,8 +117,8 @@ env:
   WIT_BINDGEN_SHA256: "bf4efe883ab70d34a4740253911dda20caf895d58a003af58369506b04684cbe"
   # TV client toolchain (client-tv/engine/build.zig + client-tv/android/app/build.gradle.kts).
   # ZIG_SHA256: zig-x86_64-linux-<ver>.tar.xz "shasum" in https://ziglang.org/download/index.json
-  ZIG_VERSION: "0.14.1"
-  ZIG_SHA256: "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
+  ZIG_VERSION: "0.17.1"
+  ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
   ANDROID_NDK_VERSION: "27.2.12479018"
   ANDROID_BUILD_TOOLS: "35.0.0"
   SHIPPED_PLUGINS: "tmdb trakt anilist"
@@ -1365,6 +1365,12 @@ jobs:
           mkdir -p "$jni/armeabi-v7a" "$jni/arm64-v8a"
           cp zig-out/android-armv7/libvelvet_engine.so "$jni/armeabi-v7a/"
           cp zig-out/android-arm64/libvelvet_engine.so "$jni/arm64-v8a/"
+          # Gate the exact bytes Gradle packages: JNI export parity, Kiln's API 28 TLS gate
+          # (PT_TLS / .tdata / .tbss / TLS relocations / __tls_get_addr), and arm64 16 KiB LOADs.
+          python3 ../../scripts/check-contracts.py \
+            --so "$jni/armeabi-v7a/libvelvet_engine.so" \
+            --so "$jni/arm64-v8a/libvelvet_engine.so"
+          readelf -lW "$jni/arm64-v8a/libvelvet_engine.so" | awk '/LOAD/{if ($NF != "0x4000") { print "bad arm64 LOAD align:", $0; exit 1 }}'
 
       - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
 

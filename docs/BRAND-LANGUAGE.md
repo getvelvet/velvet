@@ -192,7 +192,7 @@ Every face is SIL OFL-licensed and bundled locally (zero remote font requests at
 | **Hardware Telemetry & CLI** | **JetBrains Mono** (`400–500`) | `web-remote/fonts/jetbrains-mono-variable.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | Codec lines, timestamps (`Ends at 9:42 PM`), pair codes, bitrate specs, and copyable install commands. |
 | **CJK Anime Fallback** | **Noto Sans JP** (`400–700`) | System / bundled CJK fallback | Native AniList & SeaDex anime titles (`葬送のフリーレン`). |
 
-**TV font atlas** (`render/text.zig` / `bake_atlas.zig`): five baked static OFL cuts — Plus Jakarta Sans
+**TV font atlas** (`render/text.zig` / Kiln `kiln-bake-atlas` in `build.zig`): five baked static OFL cuts — Plus Jakarta Sans
 Regular and Bold, Fraunces Soft SemiBold (`FONT_TITLE` for titles/headers/drawer/episodes and `FONT_BRAND`
 at 36px / `-0.028em` for the lowercase `velvet` lockup), and JetBrains Mono Medium. Titles at ≥40px get
 automatic `-0.025em` tracking. The baked atlas covers ASCII, Latin-1, Latin Extended-A and typographic

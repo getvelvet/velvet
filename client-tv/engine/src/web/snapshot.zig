@@ -23,10 +23,10 @@ const EMPTY_SNAPSHOT = [4]u8{ 0, 0, 0, 0 };
 pub const SnapshotTracker = struct {
     allocator: std.mem.Allocator,
     /// Last serialized JSON per region (empty until the first refresh).
-    cache: [fb.REGION_COUNT]std.ArrayListUnmanaged(u8) = [_]std.ArrayListUnmanaged(u8){.{}} ** fb.REGION_COUNT,
+    cache: [fb.REGION_COUNT]std.ArrayList(u8) = @splat(.empty),
     grid_key: ?u64 = null,
-    scratch: std.ArrayListUnmanaged(u8) = .{},
-    out: std.ArrayListUnmanaged(u8) = .{},
+    scratch: std.ArrayList(u8) = .empty,
+    out: std.ArrayList(u8) = .empty,
 
     pub fn init(allocator: std.mem.Allocator) SnapshotTracker {
         return .{ .allocator = allocator };
@@ -43,7 +43,7 @@ pub const SnapshotTracker = struct {
     pub fn refresh(self: *SnapshotTracker, s: *const AppState, block: *fb.FrameBlock, mask: u32) u32 {
         var bumped: u32 = 0;
         inline for (0..fb.REGION_COUNT) |r_idx| {
-            const region: fb.Region = @enumFromInt(r_idx);
+            const region: fb.Region = @fromBackingInt(@intCast(r_idx));
             if ((mask & region.bit()) != 0 and self.refreshRegion(region, s)) {
                 block.region_rev[r_idx] +%= 1;
                 bumped |= region.bit();
@@ -62,11 +62,14 @@ pub const SnapshotTracker = struct {
         }
         self.scratch.clearRetainingCapacity();
         // Out of memory keeps the previous bytes (and grid key) so the next refresh retries.
-        writeRegion(region, s, self.scratch.writer(self.allocator)) catch return false;
+        var aw: std.Io.Writer.Allocating = .fromArrayList(self.allocator, &self.scratch);
+        const written = writeRegion(region, s, &aw.writer);
+        self.scratch = aw.toArrayList();
+        written catch return false;
         if (region == .grid) self.grid_key = next_grid_key;
-        const slot = &self.cache[@intFromEnum(region)];
+        const slot = &self.cache[@backingInt(region)];
         if (std.mem.eql(u8, slot.items, self.scratch.items)) return false;
-        std.mem.swap(std.ArrayListUnmanaged(u8), slot, &self.scratch);
+        std.mem.swap(std.ArrayList(u8), slot, &self.scratch);
         return true;
     }
 
@@ -75,7 +78,7 @@ pub const SnapshotTracker = struct {
     pub fn buildSnapshot(self: *SnapshotTracker, mask: u32) [*]const u8 {
         var total: usize = 4 + 2;
         inline for (0..fb.REGION_COUNT) |r_idx| {
-            const region: fb.Region = @enumFromInt(r_idx);
+            const region: fb.Region = @fromBackingInt(@intCast(r_idx));
             if ((mask & region.bit()) != 0) total += @tagName(region).len + 4 + @max(self.cache[r_idx].items.len, 4);
         }
         self.out.clearRetainingCapacity();
@@ -84,7 +87,7 @@ pub const SnapshotTracker = struct {
         self.out.appendAssumeCapacity('{');
         var first = true;
         inline for (0..fb.REGION_COUNT) |r_idx| {
-            const region: fb.Region = @enumFromInt(r_idx);
+            const region: fb.Region = @fromBackingInt(@intCast(r_idx));
             if ((mask & region.bit()) != 0) {
                 if (!first) self.out.appendAssumeCapacity(',');
                 first = false;
@@ -101,7 +104,7 @@ pub const SnapshotTracker = struct {
 };
 
 fn jstr(w: anytype, s: []const u8) !void {
-    try std.json.encodeJsonString(s, .{}, w);
+    try std.json.Stringify.encodeJsonString(s, .{}, w);
 }
 
 fn jopt(w: anytype, opt: ?[]const u8) !void {
@@ -315,7 +318,7 @@ fn writeChrome(s: *const AppState, w: anytype) !void {
     try w.writeAll(",\"drawer_items\":[");
     for (sections, 0..) |sec, i| {
         if (i > 0) try w.writeByte(',');
-        try w.print("{{\"id\":{d},\"label\":", .{@intFromEnum(sec)});
+        try w.print("{{\"id\":{d},\"label\":", .{@backingInt(sec)});
         try jstr(w, sec.label());
         try w.writeAll(",\"active\":");
         try w.writeAll(if (sec == s.section) "true" else "false");
@@ -577,7 +580,7 @@ fn writeOverlays(s: *const AppState, w: anytype) !void {
         try jstr(w, s.resume_prompt.subtitle());
         try w.writeAll(",\"choice\":");
         try w.print("{d},\"pos\":{d:.0},\"percent\":{d:.1}}}", .{
-            @intFromEnum(s.resume_prompt.choice),
+            @backingInt(s.resume_prompt.choice),
             s.resume_prompt.position_secs,
             s.resume_prompt.percent,
         });
@@ -612,7 +615,7 @@ fn writePlayback(s: *const AppState, w: anytype) !void {
     try w.writeAll(",\"rail_open\":");
     try w.writeAll(if (s.playback_rail.open) "true" else "false");
     try w.writeAll(",\"rail_tab\":");
-    try w.print("{d},\"rail_idx\":{d}", .{ @intFromEnum(s.playback_rail.tab), s.playback_rail.selected_idx });
+    try w.print("{d},\"rail_idx\":{d}", .{ @backingInt(s.playback_rail.tab), s.playback_rail.selected_idx });
     try w.writeAll(",\"sub_style\":");
     try jstr(w, s.subtitle_style.wire());
     try w.writeAll(",\"sub_size\":");
@@ -668,10 +671,10 @@ fn writeSettings(s: *const AppState, w: anytype) !void {
         try w.writeAll("null");
         return;
     }
-    try w.print("{{\"tab\":{d},\"row_idx\":{d},\"tabs\":[", .{ @intFromEnum(s.settings_tab), s.settings_idx });
+    try w.print("{{\"tab\":{d},\"row_idx\":{d},\"tabs\":[", .{ @backingInt(s.settings_tab), s.settings_idx });
     for (0..types.SettingsTab.count) |i| {
         if (i > 0) try w.writeByte(',');
-        const tab: types.SettingsTab = @enumFromInt(i);
+        const tab: types.SettingsTab = @fromBackingInt(@intCast(i));
         try w.print("{{\"id\":{d},\"label\":", .{i});
         try jstr(w, tab.label());
         try w.writeByte('}');
@@ -772,7 +775,7 @@ fn writeSearch(s: *const AppState, w: anytype) !void {
     }
     try w.writeAll("{\"query\":");
     try jstr(w, s.search_query_buf[0..s.search_query_len]);
-    try w.print(",\"key_idx\":{d},\"filter\":{d},\"results\":[", .{ s.search_key_idx, @intFromEnum(s.search_filter) });
+    try w.print(",\"key_idx\":{d},\"filter\":{d},\"results\":[", .{ s.search_key_idx, @backingInt(s.search_filter) });
     if (s.activeRail()) |rail| {
         var n: usize = 0;
         for (rail.items) |*it| {

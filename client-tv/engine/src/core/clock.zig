@@ -1,14 +1,53 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-const c_time = if (builtin.link_libc) @cImport({
-    @cInclude("time.h");
-}) else struct {};
+// `time.h` translated per target by `b.addTranslateC` (build.zig), so `time_t` stays exact.
+const c_time = if (builtin.link_libc) @import("c_time") else struct {};
 
 const wasm_clock = if (builtin.target.os.tag == .freestanding) struct {
     extern "env" fn velvet_host_now_unix() f64;
     extern "env" fn velvet_host_utc_offset_secs() i32;
 } else struct {};
+
+/// TLS-free POSIX clock reads (Zig 0.17 removed `std.time.Timer`/`timestamp`; `std.Io.Threaded`
+/// holds `threadlocal`s that bionic < API 29 cannot load, so it must never reach the Android `.so`).
+/// libc targets use `std.c`, libc-free Linux hosts the vDSO-backed `std.os.linux`; others read 0.
+fn clockNs(comptime clk: enum { realtime, monotonic }) u64 {
+    const Sys = if (builtin.link_libc) std.c else if (builtin.os.tag == .linux) std.os.linux else return 0;
+    var ts: Sys.timespec = undefined;
+    const id: Sys.CLOCK = if (clk == .realtime) .REALTIME else .MONOTONIC;
+    if (Sys.clock_gettime(id, &ts) != 0) return 0;
+    return @as(u64, @intCast(@max(ts.sec, 0))) * std.time.ns_per_s + @as(u64, @intCast(@max(ts.nsec, 0)));
+}
+
+/// Monotonic nanoseconds for frame/stage timing (0 when the target has no clock).
+pub fn monotonicNs() u64 {
+    return clockNs(.monotonic);
+}
+
+/// Wall-clock seconds since the Unix epoch (0 when unavailable).
+pub fn unixSeconds() i64 {
+    return @intCast(clockNs(.realtime) / std.time.ns_per_s);
+}
+
+/// Lap timer over `monotonicNs` with the shape of the removed `std.time.Timer`.
+pub const Stopwatch = struct {
+    start_ns: u64,
+
+    pub fn start() Stopwatch {
+        return .{ .start_ns = monotonicNs() };
+    }
+
+    pub fn read(self: *const Stopwatch) u64 {
+        return monotonicNs() -| self.start_ns;
+    }
+
+    pub fn lap(self: *Stopwatch) u64 {
+        const now = monotonicNs();
+        defer self.start_ns = now;
+        return now -| self.start_ns;
+    }
+};
 
 pub const CivilDate = struct {
     year: i32,
@@ -161,7 +200,7 @@ pub const WallClock = struct {
             }
             return;
         }
-        const ts = std.time.timestamp();
+        const ts = unixSeconds();
         if (ts > 0) {
             const days = @divFloor(ts, 86400);
             const civil = civilFromDays(days);

@@ -37,6 +37,7 @@ const UNICODE_SEARCH_RAIL =
 
 const Harness = struct {
     allocator: std.mem.Allocator,
+    io: std.Io,
     eng: *engine_mod.VelvetEngine,
     fbo: gl.GLuint,
     media_dir: []const u8,
@@ -51,7 +52,7 @@ const Harness = struct {
     count: usize = 0,
 
     fn dpad(self: *Harness, a: core.DpadAction) void {
-        self.eng.onDpad(@intFromEnum(a));
+        self.eng.onDpad(@backingInt(a));
         self.serve();
     }
 
@@ -76,7 +77,7 @@ const Harness = struct {
             self.misses += 1;
             return;
         };
-        const bytes = std.fs.cwd().readFileAlloc(self.allocator, art.path, 64 * 1024 * 1024) catch {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, art.path, self.allocator, .limited(64 * 1024 * 1024)) catch {
             self.misses += 1;
             return;
         };
@@ -87,7 +88,7 @@ const Harness = struct {
 
     fn loadPixels(self: *Harness, key: []const u8) ?sim.ImageBg {
         const art = self.manifest.get(key) orelse return null;
-        const bytes = std.fs.cwd().readFileAlloc(self.allocator, art.path, 64 * 1024 * 1024) catch return null;
+        const bytes = std.Io.Dir.cwd().readFileAlloc(self.io, art.path, self.allocator, .limited(64 * 1024 * 1024)) catch return null;
         return .{ .pixels = bytes, .w = @intCast(art.w), .h = @intCast(art.h), .rect = .{ 0, 0, 1920, 1080 } };
     }
 
@@ -140,13 +141,13 @@ const Harness = struct {
         const a = arena.allocator();
         var v = try std.json.parseFromSliceLeaky(std.json.Value, a, self.feed_json, .{});
         if (!std.mem.eql(u8, key, "trending_movies")) {
-            try v.object.put("feed", .{ .string = key });
-            try v.object.put("has_more", .{ .bool = false });
+            try v.object.put(a, "feed", .{ .string = key });
+            try v.object.put(a, "has_more", .{ .bool = false });
             const items = &v.object.getPtr("items").?.array;
             const rot = core.state.hashSeed(key) % @as(u32, @intCast(@max(items.items.len, 1)));
             std.mem.rotate(std.json.Value, items.items, rot);
         }
-        return std.json.stringifyAlloc(self.allocator, v, .{});
+        return std.json.Stringify.valueAlloc(self.allocator, v, .{});
     }
 
     /// Home snapshot with a lead "search" rail: real items whose title contains `q` (or a custom rail).
@@ -168,28 +169,28 @@ const Harness = struct {
                     const title = it.object.get("title").?.string;
                     const id = it.object.get("id").?.string;
                     const lower = try std.ascii.allocLowerString(a, title);
-                    if (needle.len == 0 or std.mem.indexOf(u8, lower, needle) == null) continue;
+                    if (needle.len == 0 or std.mem.find(u8, lower, needle) == null) continue;
                     if (seen.contains(id)) continue;
                     try seen.put(id, {});
                     try items.append(it);
                 }
             }
-            var obj = std.json.ObjectMap.init(a);
-            try obj.put("id", .{ .string = "search" });
-            try obj.put("section", .{ .string = "search" });
-            try obj.put("title", .{ .string = try std.fmt.allocPrint(a, "Search: {s}", .{q}) });
-            try obj.put("card_style", .{ .string = "poster" });
-            try obj.put("items", .{ .array = items });
+            var obj: std.json.ObjectMap = .empty;
+            try obj.put(a, "id", .{ .string = "search" });
+            try obj.put(a, "section", .{ .string = "search" });
+            try obj.put(a, "title", .{ .string = try std.fmt.allocPrint(a, "Search: {s}", .{q}) });
+            try obj.put(a, "card_style", .{ .string = "poster" });
+            try obj.put(a, "items", .{ .array = items });
             search_rail = .{ .object = obj };
         }
         try rails.insert(0, search_rail);
-        return std.json.stringifyAlloc(self.allocator, home, .{});
+        return std.json.Stringify.valueAlloc(self.allocator, home, .{});
     }
 
     /// Types one keyboard character by walking the D-pad focus across the 6x6 grid.
     fn typeChar(self: *Harness, ch: u8) void {
         const keys = core.state.KEYBOARD_KEYS;
-        const target = std.mem.indexOfScalar(u8, keys, std.ascii.toUpper(ch)) orelse return;
+        const target = std.mem.findScalar(u8, keys, std.ascii.toUpper(ch)) orelse return;
         const cols = core.state.KEYBOARD_COLS;
         while (true) {
             const cur = self.eng.state.search_key_idx;
@@ -217,30 +218,30 @@ const Harness = struct {
     fn gotoTab(self: *Harness, tab: core.FilterTab) void {
         var guard: usize = 0;
         while (self.eng.state.focus_zone != .top_tabs and guard < 16) : (guard += 1) self.dpad(.up);
-        while (@intFromEnum(self.eng.state.tab) > @intFromEnum(tab)) self.dpad(.left);
-        while (@intFromEnum(self.eng.state.tab) < @intFromEnum(tab)) self.dpad(.right);
+        while (@backingInt(self.eng.state.tab) > @backingInt(tab)) self.dpad(.left);
+        while (@backingInt(self.eng.state.tab) < @backingInt(tab)) self.dpad(.right);
     }
 };
 
-fn readAll(allocator: std.mem.Allocator, dir: []const u8, name: []const u8) ![]u8 {
+fn readAll(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, name: []const u8) ![]u8 {
     const p = try std.fs.path.join(allocator, &.{ dir, name });
     defer allocator.free(p);
-    return std.fs.cwd().readFileAlloc(allocator, p, 32 * 1024 * 1024);
+    return std.Io.Dir.cwd().readFileAlloc(io, p, allocator, .limited(32 * 1024 * 1024));
 }
 
-pub fn run(allocator: std.mem.Allocator, dir: []const u8, media_dir: []const u8) !void {
+pub fn run(allocator: std.mem.Allocator, io: std.Io, dir: []const u8, media_dir: []const u8) !void {
     var headless = try sim.EglHeadless.init(.{ .width = sim.SIM_W, .height = sim.SIM_H });
     defer headless.deinit();
     if (gl.glGetString(gl.GL_RENDERER)) |r| std.debug.print("[velvet-sim:real-art] Headless EGL + GLES ready: {s}\n", .{std.mem.span(r)});
 
     // ---- Fixtures
-    const manifest_text = try readAll(allocator, dir, "rgba_manifest.tsv");
+    const manifest_text = try readAll(allocator, io, dir, "rgba_manifest.tsv");
     defer allocator.free(manifest_text);
     var manifest = std.StringHashMap(ArtFile).init(allocator);
     defer manifest.deinit();
     var lines = std.mem.tokenizeScalar(u8, manifest_text, '\n');
     while (lines.next()) |line| {
-        var cols = std.mem.splitScalar(u8, std.mem.trimRight(u8, line, "\r"), '\t');
+        var cols = std.mem.splitScalar(u8, std.mem.trimEnd(u8, line, "\r"), '\t');
         const key = cols.next() orelse continue;
         const path = cols.next() orelse continue;
         const w = std.fmt.parseInt(i32, cols.next() orelse continue, 10) catch continue;
@@ -248,22 +249,23 @@ pub fn run(allocator: std.mem.Allocator, dir: []const u8, media_dir: []const u8)
         try manifest.put(key, .{ .path = path, .w = w, .h = h });
     }
 
-    const t0 = std.time.milliTimestamp();
+    const t0 = core.clock.monotonicNs();
     const eng = try engine_mod.VelvetEngine.init(allocator, sim.SIM_W, sim.SIM_H);
     defer eng.deinit();
-    std.debug.print("[velvet-sim:real-art] Engine init {d} ms; atlas rows {d}/2048, dropped glyphs {d}; manifest {d} images\n", .{ std.time.milliTimestamp() - t0, eng.renderer.text_atlas.used_rows, eng.renderer.text_atlas.overflow_glyphs, manifest.count() });
+    std.debug.print("[velvet-sim:real-art] Engine init {d} ms; atlas rows {d}/2048, dropped glyphs {d}; manifest {d} images\n", .{ (core.clock.monotonicNs() -| t0) / std.time.ns_per_ms, eng.renderer.text_atlas.used_rows, eng.renderer.text_atlas.overflow_glyphs, manifest.count() });
 
     var h = Harness{
         .allocator = allocator,
+        .io = io,
         .eng = eng,
         .fbo = headless.fbo,
         .media_dir = media_dir,
         .manifest = manifest,
-        .home_json = try readAll(allocator, dir, "home.json"),
-        .discovery_json = try readAll(allocator, dir, "discovery.json"),
-        .series_json = try readAll(allocator, dir, "series-105248.json"),
-        .season_json = try readAll(allocator, dir, "season-105248-1.json"),
-        .feed_json = try readAll(allocator, dir, "feed-trending-movies.json"),
+        .home_json = try readAll(allocator, io, dir, "home.json"),
+        .discovery_json = try readAll(allocator, io, dir, "discovery.json"),
+        .series_json = try readAll(allocator, io, dir, "series-105248.json"),
+        .season_json = try readAll(allocator, io, dir, "season-105248-1.json"),
+        .feed_json = try readAll(allocator, io, dir, "feed-trending-movies.json"),
     };
     defer {
         allocator.free(h.home_json);

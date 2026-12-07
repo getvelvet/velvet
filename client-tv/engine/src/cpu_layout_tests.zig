@@ -1,0 +1,292 @@
+//! CPU regressions for Android frame pacing and Velvet's semantic layout in TV coordinates.
+const std = @import("std");
+const core = @import("core/core.zig");
+const CpuHarness = @import("cpu_harness.zig").CpuHarness;
+const VelvetEngine = @import("platform/engine.zig").VelvetEngine;
+const sem = @import("kiln").layout.semantics;
+
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+
+fn node(cpu: *CpuHarness, id: []const u8) !*const sem.ResolvedNode {
+    return cpu.driver.find(id) orelse {
+        std.debug.print("missing semantic node '{s}' in {s}/{s}\n", .{ id, @tagName(cpu.app.screen_mode), @tagName(cpu.app.focus_zone) });
+        return error.MissingSemanticNode;
+    };
+}
+
+fn settle(cpu: *CpuHarness) !void {
+    // kiln#39: the return count can be zero if the first update already settled.
+    _ = cpu.driver.settle(180);
+    try expect(cpu.driver.session.settled);
+}
+
+fn expectModal(cpu: *CpuHarness, modal: []const u8, background: []const u8, child: []const u8) !void {
+    const root = try node(cpu, modal);
+    const behind = try node(cpu, background);
+    const control = try node(cpu, child);
+    try expect(root.modal and root.visible and !root.occluded);
+    try expect(behind.occluded);
+    try expect(control.visible and !control.occluded and control.focused);
+    try expectEqualStrings(child, cpu.driver.semantics().publicFocusId() orelse return error.MissingFocus);
+}
+
+const movie_home =
+    \\{"brain_name":"B","rails":[{"id":"continue-movies","section":"movies","title":"Films","card_style":"landscape","items":[
+    \\{"id":"movie:1","kind":"movie","title":"North","overview":""},{"id":"movie:2","kind":"movie","title":"South","overview":""}]}]}
+;
+
+test "layoutInto uses the caller's frame arena and preserves the production context" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    try app.setHomeJson(movie_home);
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    const ui = try @import("ui/ui.zig").VelvetUi.init(alloc, cpu.driver.atlas.?);
+    defer ui.deinit();
+
+    const owned = ui.ctx;
+    const borrowed = cpu.driver.layout_ctx;
+    var tree = sem.SemanticTree.init(alloc);
+    defer tree.deinit();
+    const capacity = owned.frame_arena.queryCapacity();
+    borrowed.beginLayout();
+    ui.layoutInto(borrowed, &app, &tree);
+    _ = borrowed.endLayout();
+    tree.resolve(borrowed);
+    try expectEqualStrings("browse.item.0", tree.publicFocusId() orelse return error.MissingFocus);
+    try expect(tree.find("browse.item.0").?.visible);
+    try expectEqual(capacity, owned.frame_arena.queryCapacity());
+    try expect(borrowed.frame_arena.queryCapacity() > 0);
+    try expectEqual(owned, ui.ctx);
+    try expect(ui.layout(&app).length > 0);
+}
+
+test "source picker clips and scrolls 36 rows within half the Clay budget and restores exact browse focus" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    try app.setHomeJson(movie_home);
+    app.onDpad(.right);
+    try settle(cpu);
+    const focus = "browse.item.1";
+    const before = try node(cpu, focus);
+    try expect(before.focused and before.visible and !before.occluded);
+    const original = before.visible_bounds;
+
+    app.openSourcePicker("movie:2", "South", null, null);
+    var list: std.Io.Writer.Allocating = .init(alloc);
+    defer list.deinit();
+    try list.writer.writeAll("{\"elapsed_ms\":10,\"candidates\":[");
+    for (0..36) |i| {
+        if (i > 0) try list.writer.writeByte(',');
+        const title = if (i == 0) "https://source.invalid/private" else "4K Dolby Vision example source";
+        try list.writer.print("{{\"id\":\"stream-{d}\",\"provider\":\"demo\",\"raw_title\":\"{s}\",\"direct_url\":\"velvet-stream:{d}\",\"cached\":true}}", .{ i, title, i });
+    }
+    try list.writer.writeAll("]}");
+    try app.setStreamsJson(list.written());
+    try settle(cpu);
+    try expectModal(cpu, "picker", focus, "picker.source.0");
+    const details = try node(cpu, "picker.details.0");
+    try expect(details.visible and details.privacy == .hidden);
+    const snapshot = try cpu.driver.snapshotAlloc(alloc, true);
+    defer alloc.free(snapshot);
+    try expect(std.mem.find(u8, snapshot, "picker.details.0") == null);
+    try expect(std.mem.find(u8, snapshot, "source.invalid") == null);
+
+    // Virtualized overscan rows still have full geometry but zero hit area outside the list.
+    var offscreen = false;
+    for (cpu.driver.semantics().nodes.items) |row| {
+        if (std.mem.startsWith(u8, row.id, "picker.source.") and row.bounds.h > 0 and row.clipped and !row.visible and row.visible_bounds.h == 0)
+            offscreen = true;
+    }
+    try expect(offscreen);
+    // Measure every frame of the scrolling stress journey, including animated intermediates.
+    for (1..36) |_| {
+        app.onDpad(.down);
+        cpu.driver.stepOne();
+    }
+    try settle(cpu);
+    try expect(cpu.peak_elements > 0 and cpu.peak_elements < 768);
+    try expectEqual(@as(usize, 35), app.source_picker.selected_idx);
+    try expectModal(cpu, "picker", focus, "picker.source.35");
+    try expect(cpu.driver.find("picker.source.0") == null);
+    app.onDpad(.back);
+    try settle(cpu);
+    const after = try node(cpu, focus);
+    try expect(after.focused and after.visible and !after.occluded);
+    try expectEqual(original, after.visible_bounds);
+}
+
+test "drawer and resume prompt occlude only earlier nodes and return focus to the browse card" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    try app.setHomeJson(movie_home);
+
+    app.onDpad(.left);
+    try settle(cpu);
+    try expectModal(cpu, "drawer", "browse.item.0", "drawer.movies");
+    app.onDpad(.back);
+    try settle(cpu);
+    try expect(!(try node(cpu, "browse.item.0")).occluded);
+    app.onDpad(.down); // Drawer Back returns to the top tabs. Re-enter the grid.
+    try settle(cpu);
+    try expect((try node(cpu, "browse.item.0")).focused);
+
+    try app.setResumePromptJson(
+        \\{"media_id":"movie:1","title":"North","position_secs":60,"duration_secs":120,"percent":50}
+    );
+    try settle(cpu);
+    try expectModal(cpu, "resume", "browse.item.0", "resume.continue");
+    app.onDpad(.back);
+    try settle(cpu);
+    const restored = try node(cpu, "browse.item.0");
+    try expect(restored.focused and !restored.occluded);
+}
+
+fn expectSecrets(cpu: *CpuHarness, comptime prefix: []const u8, comptime fields: anytype) !void {
+    const alloc = std.testing.allocator;
+    const snapshot = try cpu.driver.snapshotAlloc(alloc, true);
+    defer alloc.free(snapshot);
+    for ([_][]const u8{ "482913", "482 913", "paired-tv.invalid", "tail-tv.invalid" }) |secret| {
+        try expect(std.mem.find(u8, snapshot, secret) == null);
+    }
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, snapshot, .{});
+    defer parsed.deinit();
+    const nodes = parsed.value.object.get("nodes").?.array.items;
+    inline for (fields) |field| {
+        const id = prefix ++ field;
+        const sensitive = try node(cpu, id);
+        try expect(sensitive.visible and sensitive.privacy == .secret);
+        try expect(sensitive.visible_bounds.w > 0 and sensitive.visible_bounds.h > 0);
+        for (nodes) |item| {
+            if (std.mem.eql(u8, item.object.get("id").?.string, id)) {
+                try expectEqualStrings("[redacted]", item.object.get("value").?.string);
+                break;
+            }
+        } else return error.MissingRedactedNode;
+    }
+}
+
+test "both phone pairing surfaces redact the code, QR image, and links in actual AgentSession snapshots" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    app.section = .settings;
+    app.settings_tab = .remote;
+    app.focus_zone = .content_grid;
+    try expectEqual(core.types.SettingsRowId.phone_pairing, app.focusedSettingsRow());
+    try app.setPairingJson(
+        \\{"brain_name":"B","lan_url":"http://paired-tv.invalid","remote_url":"http://paired-tv.invalid/remote","tailscale_url":"https://tail-tv.invalid","pair_code":"482913"}
+    );
+    try settle(cpu);
+    try expectSecrets(cpu, "settings.pairing.", .{ "code", "qr", "url" });
+    app.onDpad(.select);
+    try settle(cpu);
+    try expectModal(cpu, "pairing", "settings.row.phone_pairing", "pairing.close");
+    try expectSecrets(cpu, "pairing.", .{ "code", "qr", "url", "tailscale" });
+    app.onDpad(.back);
+    cpu.driver.stepOne();
+    // Back releases focus immediately. Mask the fading code and links until their last frame.
+    try expect(app.pairing.overlay_alpha.value > core.state.OVERLAY_VISIBLE_EPS);
+    try expectSecrets(cpu, "pairing.", .{ "code", "qr", "url", "tailscale" });
+    try expect(!(try node(cpu, "pairing")).modal);
+    try expect((try node(cpu, "pairing.close")).disabled);
+    try expect((try node(cpu, "settings.row.phone_pairing")).focused);
+    try settle(cpu);
+    const restored = try node(cpu, "settings.row.phone_pairing");
+    try expect(restored.focused and !restored.occluded);
+}
+
+fn settingsFrame(engine: *VelvetEngine, cpu: *CpuHarness) void {
+    cpu.driver.stepOne();
+    const moving = engine.state.needsNextFrame();
+    engine.finishFrame(false, null, moving, !moving and engine.state.wantsLowRateFrames(), false, false);
+}
+
+test "Settings hydration, tab movement, reset arming and scrolling honor production Android frame status" {
+    const alloc = std.testing.allocator;
+    // The shell setters and finishFrame use state and pacer. The CPU driver supplies every layout.
+    var engine = VelvetEngine{ .state = core.AppState.init(alloc), .allocator = alloc, .ui = undefined, .renderer = undefined };
+    defer engine.state.deinit();
+    const cpu = try CpuHarness.init(alloc, &engine.state);
+    defer cpu.deinit();
+    engine.ui = &cpu.ui;
+    engine.state.section = .settings;
+    engine.state.settings_tab = .system;
+    engine.state.focus_zone = .content_grid;
+    settingsFrame(&engine, cpu);
+    try expect(engine.frame_status & 1 == 0);
+
+    engine.setNavSound("projection_click");
+    try expect(engine.frame_status & 1 != 0);
+    settingsFrame(&engine, cpu);
+    engine.setSettingsJson("{\"nav_sound\":\"velvet_felt\"}");
+    try expect(engine.frame_status & 1 != 0);
+    settingsFrame(&engine, cpu);
+
+    for (0..12) |_| {
+        if (engine.state.focusedSettingsRow() == .reset_settings) break;
+        engine.onDpad(@backingInt(core.DpadAction.down));
+    }
+    try expectEqual(core.types.SettingsRowId.reset_settings, engine.state.focusedSettingsRow());
+    settingsFrame(&engine, cpu);
+    engine.onDpad(@backingInt(core.DpadAction.select));
+    try expect(engine.frame_status & 1 != 0 and engine.state.settings_reset_armed);
+    settingsFrame(&engine, cpu);
+    for ([_]core.DpadAction{ .back, .up, .up }) |key| engine.onDpad(@backingInt(key));
+    try expect(engine.frame_status & 1 != 0 and engine.state.settings_tab == .subtitles);
+    engine.onDpad(@backingInt(core.DpadAction.right));
+    settingsFrame(&engine, cpu);
+
+    // This tab fits at 1080p. Seed an offset and drive the return solely by the scheduler bit.
+    engine.mutableState().settings_scroll_y.snap(32.0);
+    engine.onDpad(@backingInt(core.DpadAction.down));
+    settingsFrame(&engine, cpu);
+    try expect(!engine.state.settings_scroll_y.isSettled() and engine.frame_status & 1 != 0);
+    for (0..120) |_| {
+        if (engine.frame_status & 1 == 0) break;
+        settingsFrame(&engine, cpu);
+    }
+    try expect(engine.state.settings_scroll_y.isSettled() and engine.frame_status & 1 == 0);
+}
+
+test "an external track URL stays masked while its Audio control and rail row remain focusable" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    app.reduced_motion = true;
+    app.setPlaybackState(true, true, 10, 7200, "North", "4K");
+    try app.setPlaybackTracksJson(
+        \\{"audio_label":"https://track.invalid/private","subtitle_tracks":[],"audio_tracks":[
+        \\{"id":"0:0","label":"https://track.invalid/private","detail":"Track 1","codec":"AAC","selected":true}]}
+    );
+    app.wakeOsd();
+    cpu.driver.stepOne();
+    try expectEqualStrings("", (try node(cpu, "osd.audio")).value);
+    const osd_snapshot = try cpu.driver.snapshotAlloc(alloc, true);
+    defer alloc.free(osd_snapshot);
+    try expect(std.mem.find(u8, osd_snapshot, "track.invalid") == null);
+
+    app.openPlaybackRail(.audio);
+    cpu.driver.stepOne();
+    const track = try node(cpu, "rail.audio.0");
+    try expect(track.focused and track.actions.click);
+    try expectEqualStrings("Track", track.label);
+    const mask = try node(cpu, "rail.name.0");
+    try expect(mask.visible and mask.privacy == .hidden);
+    const rail_snapshot = try cpu.driver.snapshotAlloc(alloc, true);
+    defer alloc.free(rail_snapshot);
+    try expect(std.mem.find(u8, rail_snapshot, "track.invalid") == null);
+}

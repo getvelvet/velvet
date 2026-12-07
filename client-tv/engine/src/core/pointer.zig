@@ -31,9 +31,9 @@ pub const PointerKind = enum(u32) {
 };
 
 pub fn zoneFromCode(code: u32) ?types.FocusZone {
-    const fields = @typeInfo(types.FocusZone).@"enum".fields;
+    const fields = @typeInfo(types.FocusZone).@"enum".field_names;
     if (code >= fields.len) return null;
-    return @enumFromInt(code);
+    return @fromBackingInt(@intCast(code));
 }
 
 fn zoneAllowedInActiveLayer(s: *const AppState, zone: types.FocusZone) bool {
@@ -156,7 +156,7 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
         .settings_tabs => {
             if (index >= types.SettingsTab.count) return false;
             s.focus_zone = .settings_tabs;
-            const next_tab: types.SettingsTab = @enumFromInt(index);
+            const next_tab: types.SettingsTab = @fromBackingInt(@intCast(index));
             if (s.settings_tab != next_tab) {
                 s.settings_tab = next_tab;
                 s.settings_idx = 0;
@@ -182,7 +182,7 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
         .search_filters => {
             if (index >= 4) return false;
             s.focus_zone = .search_filters;
-            s.search_filter = @enumFromInt(index);
+            s.search_filter = @fromBackingInt(@intCast(index));
             return true;
         },
         .search_hops => {
@@ -253,16 +253,16 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
         .playback_osd => {
             s.wakeOsd();
             s.focus_zone = .playback_osd;
-            const fields = @typeInfo(types.OsdControl).@"enum".fields;
+            const fields = @typeInfo(types.OsdControl).@"enum".field_names;
             if (index < fields.len) {
-                s.playback.osd_control = @enumFromInt(index);
+                s.playback.osd_control = @fromBackingInt(@intCast(index));
             }
             return true;
         },
         .playback_rail_tabs => {
             if (index > 3) return false;
             s.focus_zone = .playback_rail_tabs;
-            s.playback_rail.tab = @enumFromInt(index);
+            s.playback_rail.tab = @fromBackingInt(@intCast(index));
             s.playback_rail.selected_idx = 0;
             return true;
         },
@@ -295,7 +295,7 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
         .post_episode_actions => {
             if (index >= state_mod.PostEpisodeAction.count) return false;
             s.focus_zone = .post_episode_actions;
-            s.post_episode.action = @enumFromInt(index);
+            s.post_episode.action = @fromBackingInt(@intCast(index));
             return true;
         },
     }

@@ -1,0 +1,394 @@
+{
+  "feeds": {
+    "movies": {
+      "kind": "home",
+      "payload": {
+        "rails": [
+          {
+            "id": "continue-movies",
+            "section": "movies",
+            "title": "Continue Watching",
+            "card_style": "landscape",
+            "items": [
+              {
+                "id": "movie:10",
+                "kind": "movie",
+                "title": "The Lamplighter",
+                "year": 2024
+              },
+              {
+                "id": "movie:20",
+                "kind": "movie",
+                "title": "Ash at Dawn",
+                "year": 2024
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "tv": {
+      "kind": "feed",
+      "payload": {
+        "feed": "trending_tv",
+        "title": "Trending",
+        "section": "tv",
+        "page": 1,
+        "has_more": false,
+        "items": [
+          {
+            "id": "series:30",
+            "kind": "series",
+            "title": "Field Notes"
+          }
+        ]
+      }
+    },
+    "prints": {
+      "kind": "streams",
+      "payload": {
+        "media_id": "movie:20",
+        "title": "Ash at Dawn",
+        "unsolicited": true,
+        "candidates": [
+          {
+            "id": "print-0",
+            "raw_title": "Print 0",
+            "provider": "fixture",
+            "cached": true
+          },
+          {
+            "id": "print-1",
+            "raw_title": "Print 1",
+            "provider": "fixture",
+            "cached": true
+          },
+          {
+            "id": "print-2",
+            "raw_title": "Print 2",
+            "provider": "fixture",
+            "cached": true
+          }
+        ]
+      }
+    },
+    "pairing": {
+      "kind": "pairing",
+      "payload": {
+        "brain_name": "Oracle",
+        "pair_code": "012345",
+        "lan_url": "http://lan.invalid",
+        "remote_url": "http://lan.invalid/remote",
+        "tailscale_url": "http://test.invalid"
+      }
+    },
+    "connections": {
+      "kind": "connections",
+      "payload": {
+        "media_id": "movie:10",
+        "connections": [
+          {
+            "role": "directed_by",
+            "kind": "person",
+            "id": "tmdb:person:7",
+            "name": "Rae",
+            "titles": 2
+          }
+        ]
+      }
+    },
+    "wall": {
+      "kind": "connection_wall",
+      "payload": {
+        "role": "directed_by",
+        "kind": "person",
+        "id": "tmdb:person:7",
+        "name": "Rae",
+        "titles": 2,
+        "total": 2,
+        "watched": 0,
+        "items": [
+          {
+            "id": "movie:10",
+            "kind": "movie",
+            "title": "The Lamplighter",
+            "year": 2024
+          },
+          {
+            "id": "movie:20",
+            "kind": "movie",
+            "title": "Ash at Dawn",
+            "year": 2024
+          }
+        ]
+      }
+    },
+    "series": {
+      "kind": "series",
+      "payload": {
+        "item": {
+          "id": "series:30",
+          "kind": "series",
+          "title": "Field Notes"
+        },
+        "seasons": [
+          {
+            "season_number": 1,
+            "name": "Season 1",
+            "episode_count": 10
+          },
+          {
+            "season_number": 2,
+            "name": "Season 2",
+            "episode_count": 10
+          }
+        ],
+        "episodes": [
+          {
+            "season": 1,
+            "episode": 1,
+            "title": "Opening 1"
+          },
+          {
+            "season": 1,
+            "episode": 2,
+            "title": "Opening 2"
+          }
+        ],
+        "active_season": 1
+      }
+    },
+    "season": {
+      "kind": "series",
+      "payload": {
+        "media_id": "series:30",
+        "tmdb_id": 30,
+        "season": 2,
+        "name": "Season 2",
+        "episodes": [
+          {
+            "season": 2,
+            "episode": 1,
+            "title": "Field 1",
+            "runtime_mins": 23
+          },
+          {
+            "season": 2,
+            "episode": 2,
+            "title": "Field 2",
+            "runtime_mins": 23
+          },
+          {
+            "season": 2,
+            "episode": 3,
+            "title": "Field 3",
+            "runtime_mins": 23
+          },
+          {
+            "season": 2,
+            "episode": 4,
+            "title": "Field 4",
+            "runtime_mins": 23
+          },
+          {
+            "season": 2,
+            "episode": 5,
+            "title": "Field 5",
+            "runtime_mins": 23
+          },
+          {
+            "season": 2,
+            "episode": 6,
+            "title": "Field 6",
+            "runtime_mins": 23
+          },
+          {
+            "season": 2,
+            "episode": 7,
+            "title": "Field 7",
+            "runtime_mins": 23
+          },
+          {
+            "season": 2,
+            "episode": 8,
+            "title": "Field 8",
+            "runtime_mins": 23
+          },
+          {
+            "season": 2,
+            "episode": 9,
+            "title": "Field 9",
+            "runtime_mins": 23
+          },
+          {
+            "season": 2,
+            "episode": 10,
+            "title": "Field 10",
+            "runtime_mins": 23
+          }
+        ]
+      }
+    },
+    "results": {
+      "kind": "home",
+      "payload": {
+        "rails": [
+          {
+            "id": "search",
+            "section": "search",
+            "title": "Search: ab",
+            "card_style": "landscape",
+            "items": [
+              {
+                "id": "movie:10",
+                "kind": "movie",
+                "title": "The Lamplighter",
+                "year": 2024
+              },
+              {
+                "id": "movie:20",
+                "kind": "movie",
+                "title": "Ash at Dawn",
+                "year": 2024
+              }
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "fixtures": {
+    "three-candidate-fallback": {"initial": "movies", "streams": "prints"},
+    "paired-lan-brain": {"initial": "movies", "pairing": "pairing"},
+    "two-film-director-wall": {"initial": "movies", "connections": "connections", "wall": "wall"},
+    "two-season-tv-library": {"initial": "movies", "trending": "tv", "series": "series", "season": "season"},
+    "two-search-results": {"initial": "movies", "results": "results"}
+  },
+  "journeys": [
+    {
+      "name": "browse-source-picker",
+      "fixture": "three-candidate-fallback",
+      "clock": 1795984920,
+      "steps": [
+        {"expect": "movies/browse/content_grid/browse.item.0"},
+        {"key": "right", "expect": "movies/browse/content_grid/browse.item.1", "geometry": "remember"},
+        {"key": "select", "expect": "movies/browse/content_grid/browse.item.1", "commands": [{"cmd": "play_media", "media_id": "movie:20"}]},
+        {"feed": "streams", "expect": "movies/browse/source_picker/picker.source.0", "covered": "browse.item.1"},
+        {"key": "down", "expect": "movies/browse/source_picker/picker.source.1", "covered": "browse.item.1"},
+        {"key": "down", "is_repeat": true, "expect": "movies/browse/source_picker/picker.source.2", "covered": "browse.item.1"},
+        {"key": "up", "expect": "movies/browse/source_picker/picker.source.1", "covered": "browse.item.1"},
+        {"key": "back", "expect": "movies/browse/content_grid/browse.item.1", "geometry": "restore"}
+      ]
+    },
+    {
+      "name": "settings-pairing",
+      "fixture": "paired-lan-brain",
+      "clock": 1795984920,
+      "steps": [
+        {"expect": "movies/browse/content_grid/browse.item.0"},
+        {"key": "left", "expect": "movies/browse/drawer/drawer.movies"},
+        {"key": "down", "expect": "movies/browse/drawer/drawer.tv_shows"},
+        {"key": "down", "is_repeat": true, "expect": "movies/browse/drawer/drawer.anime"},
+        {"key": "down", "is_repeat": true, "expect": "movies/browse/drawer/drawer.saved"},
+        {"key": "down", "is_repeat": true, "expect": "movies/browse/drawer/drawer.search"},
+        {"key": "down", "is_repeat": true, "expect": "movies/browse/drawer/drawer.settings"},
+        {"key": "select", "expect": "settings/browse/content_grid/settings.row.audio_output"},
+        {"key": "right", "expect": "settings/browse/settings_options/settings.option.audio_output.0"},
+        {"key": "down", "expect": "settings/browse/settings_options/settings.option.audio_output.1", "commands": [{"cmd": "set_playback_settings", "audio_output": "optical_spdif", "volume_leveling": false, "audio_lang": "original", "seek_step_secs": 15, "instant_trailer": false, "trailer_sound": true, "auto_play_next": true, "skip_segments": "ask", "reduced_motion": true, "match_frame_rate": false, "chapters_enabled": false, "default_felt": "oxblood", "adaptive_color": false}]},
+        {"key": "back", "expect": "settings/browse/content_grid/settings.row.audio_output"},
+        {"key": "left", "expect": "settings/browse/settings_tabs/settings.tab.audio"},
+        {"key": "down", "expect": "settings/browse/settings_tabs/settings.tab.playback"},
+        {"key": "down", "expect": "settings/browse/settings_tabs/settings.tab.subtitles"},
+        {"key": "down", "expect": "settings/browse/settings_tabs/settings.tab.remote"},
+        {"key": "right", "expect": "settings/browse/content_grid/settings.row.phone_pairing"},
+        {"feed": "pairing", "expect": "settings/browse/content_grid/settings.row.phone_pairing", "private_pairing": true},
+        {"key": "select", "expect": "settings/browse/pairing_modal/pairing.close", "commands": [{"cmd": "fetch_pairing"}], "private_pairing": true},
+        {"key": "left", "expect": "settings/browse/pairing_modal/pairing.reload", "private_pairing": true},
+        {"key": "back", "expect": "settings/browse/content_grid/settings.row.phone_pairing"}
+      ]
+    },
+    {
+      "name": "connection-wall-trail",
+      "fixture": "two-film-director-wall",
+      "clock": 1795984920,
+      "steps": [
+        {"expect": "movies/browse/content_grid/browse.item.0"},
+        {"key": "long_select", "expect": "movies/detail/detail_actions/detail.action.play", "commands": [{"cmd": "prepare_play", "media_id": "movie:10"}, {"cmd": "load_connections", "media_id": "movie:10"}]},
+        {"feed": "connections", "expect": "movies/detail/detail_actions/detail.action.play"},
+        {"key": "right", "expect": "movies/detail/detail_actions/detail.action.choose_source"},
+        {"key": "right", "expect": "movies/detail/detail_connections/detail.connection.0"},
+        {"key": "select", "expect": "movies/connection_wall/wall_grid/-", "commands": [{"cmd": "open_connection", "kind": "person", "id": "tmdb:person:7", "role": "directed_by", "name": "Rae"}]},
+        {"feed": "wall", "expect": "movies/connection_wall/wall_grid/wall.item.0"},
+        {"key": "right", "expect": "movies/connection_wall/wall_grid/wall.item.1"},
+        {"key": "select", "expect": "movies/detail/detail_actions/detail.action.play", "commands": [{"cmd": "load_connections", "media_id": "movie:20"}]},
+        {"key": "back", "expect": "movies/connection_wall/wall_grid/wall.item.1"},
+        {"feed": "wall", "expect": "movies/connection_wall/wall_grid/wall.item.1"},
+        {"key": "back", "expect": "movies/detail/detail_connections/detail.connection.0"},
+        {"key": "select", "expect": "movies/connection_wall/wall_grid/-", "commands": [{"cmd": "open_connection", "kind": "person", "id": "tmdb:person:7", "role": "directed_by", "name": "Rae"}]},
+        {"feed": "wall", "expect": "movies/connection_wall/wall_grid/wall.item.0"},
+        {"key": "right", "expect": "movies/connection_wall/wall_grid/wall.item.1"},
+        {"key": "select", "expect": "movies/detail/detail_actions/detail.action.play", "commands": [{"cmd": "load_connections", "media_id": "movie:20"}]},
+        {"key": "home", "expect": "movies/browse/content_grid/browse.item.0"}
+      ]
+    },
+    {
+      "name": "series-playback-rail",
+      "fixture": "two-season-tv-library",
+      "clock": 1795984920,
+      "steps": [
+        {"expect": "movies/browse/content_grid/browse.item.0"},
+        {"key": "left", "expect": "movies/browse/drawer/drawer.movies"},
+        {"key": "down", "expect": "movies/browse/drawer/drawer.tv_shows"},
+        {"key": "select", "expect": "tv_shows/browse/top_tabs/browse.tab.continue_watching"},
+        {"key": "right", "expect": "tv_shows/browse/top_tabs/browse.tab.trending", "commands": [{"cmd": "load_feed", "feed": "trending_tv", "page": 1, "append": false}]},
+        {"feed": "trending", "expect": "tv_shows/browse/top_tabs/browse.tab.trending"},
+        {"key": "down", "expect": "tv_shows/browse/content_grid/browse.item.0"},
+        {"key": "select", "expect": "tv_shows/series_detail/series_episodes/-", "commands": [{"cmd": "load_series", "tmdb_id": 30, "media_id": "series:30"}]},
+        {"feed": "series", "expect": "tv_shows/series_detail/series_episodes/series.episode.1.1"},
+        {"key": "left", "expect": "tv_shows/series_detail/series_seasons/series.season.1"},
+        {"key": "down", "expect": "tv_shows/series_detail/series_seasons/series.season.2"},
+        {"key": "select", "expect": "tv_shows/series_detail/series_episodes/-", "commands": [{"cmd": "load_season", "tmdb_id": 30, "season": 2}]},
+        {"feed": "season", "expect": "tv_shows/series_detail/series_episodes/series.episode.2.1"},
+        {"key": "down", "expect": "tv_shows/series_detail/series_episodes/series.episode.2.2"},
+        {"key": "down", "is_repeat": true, "expect": "tv_shows/series_detail/series_episodes/series.episode.2.3"},
+        {"key": "down", "is_repeat": true, "expect": "tv_shows/series_detail/series_episodes/series.episode.2.4"},
+        {"key": "down", "is_repeat": true, "expect": "tv_shows/series_detail/series_episodes/series.episode.2.5"},
+        {"key": "down", "is_repeat": true, "expect": "tv_shows/series_detail/series_episodes/series.episode.2.6"},
+        {"key": "down", "is_repeat": true, "expect": "tv_shows/series_detail/series_episodes/series.episode.2.7"},
+        {"key": "down", "is_repeat": true, "expect": "tv_shows/series_detail/series_episodes/series.episode.2.8", "scrolled": "episode_scroll_y"},
+        {"key": "select", "expect": "tv_shows/series_detail/series_episodes/series.episode.2.8", "commands": [{"cmd": "play_media", "media_id": "series:30", "season": 2, "episode": 8}], "scrolled": "episode_scroll_y"},
+        {"playback": {"position": 5, "duration": 1200}, "expect": "tv_shows/series_detail/playback_osd/osd.scrub", "commands": [{"cmd": "caption_safe_rect", "left": 0, "top": 196, "right": 1920, "bottom": 868, "osd_visible": true, "hidden": false}]},
+        {"key": "down", "expect": "tv_shows/series_detail/playback_osd/osd.play_pause"},
+        {"key": "right", "expect": "tv_shows/series_detail/playback_osd/osd.subtitles"},
+        {"key": "select", "expect": "tv_shows/series_detail/playback_rail_list/rail.subtitles.0", "commands": [{"cmd": "caption_safe_rect", "left": 48, "top": 96, "right": 1280, "bottom": 980, "osd_visible": true, "hidden": false}]},
+        {"key": "back", "expect": "tv_shows/series_detail/playback_osd/-", "commands": [{"cmd": "caption_safe_rect", "left": 0, "top": 96, "right": 1920, "bottom": 980, "osd_visible": false, "hidden": false}]},
+        {"key": "down", "expect": "tv_shows/series_detail/playback_osd/osd.scrub", "commands": [{"cmd": "caption_safe_rect", "left": 0, "top": 196, "right": 1920, "bottom": 868, "osd_visible": true, "hidden": false}]}
+      ]
+    },
+    {
+      "name": "keyboard-search",
+      "fixture": "two-search-results",
+      "clock": 1795984920,
+      "steps": [
+        {"expect": "movies/browse/content_grid/browse.item.0"},
+        {"key": "left", "expect": "movies/browse/drawer/drawer.movies"},
+        {"key": "down", "expect": "movies/browse/drawer/drawer.tv_shows"},
+        {"key": "down", "is_repeat": true, "expect": "movies/browse/drawer/drawer.anime"},
+        {"key": "down", "is_repeat": true, "expect": "movies/browse/drawer/drawer.saved"},
+        {"key": "down", "is_repeat": true, "expect": "movies/browse/drawer/drawer.search"},
+        {"key": "select", "expect": "search/browse/search_keyboard/search.key.0"},
+        {"key": "select", "expect": "search/browse/search_keyboard/search.key.0", "commands": [{"cmd": "search", "query": "a"}]},
+        {"key": "right", "expect": "search/browse/search_keyboard/search.key.1"},
+        {"key": "select", "expect": "search/browse/search_keyboard/search.key.1", "commands": [{"cmd": "search", "query": "ab"}]},
+        {"feed": "results", "expect": "search/browse/search_keyboard/search.key.1"},
+        {"key": "right", "expect": "search/browse/search_keyboard/search.key.2"},
+        {"key": "right", "expect": "search/browse/search_keyboard/search.key.3"},
+        {"key": "right", "expect": "search/browse/search_keyboard/search.key.4"},
+        {"key": "right", "expect": "search/browse/search_keyboard/search.key.5"},
+        {"key": "right", "expect": "search/browse/search_results/search.item.0"},
+        {"key": "right", "expect": "search/browse/search_results/search.item.1"},
+        {"key": "back", "expect": "search/browse/search_keyboard/search.key.5"}
+      ]
+    }
+  ]
+}

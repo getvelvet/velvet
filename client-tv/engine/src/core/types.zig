@@ -113,8 +113,8 @@ pub const ConnectionRole = enum {
     similar_to,
 
     pub fn fromWire(s: []const u8) ?ConnectionRole {
-        inline for (@typeInfo(ConnectionRole).@"enum".fields) |f| {
-            if (std.mem.eql(u8, s, f.name)) return @enumFromInt(f.value);
+        inline for (@typeInfo(ConnectionRole).@"enum".field_names, @typeInfo(ConnectionRole).@"enum".field_values) |f_name, f_value| {
+            if (std.mem.eql(u8, s, f_name)) return @fromBackingInt(@intCast(f_value));
         }
         return null;
     }
@@ -886,8 +886,8 @@ pub const MarkWatchedScope = enum {
     }
 
     pub fn fromStr(s: []const u8) ?MarkWatchedScope {
-        inline for (@typeInfo(MarkWatchedScope).@"enum".fields) |f| {
-            if (std.mem.eql(u8, s, f.name)) return @enumFromInt(f.value);
+        inline for (@typeInfo(MarkWatchedScope).@"enum".field_names, @typeInfo(MarkWatchedScope).@"enum".field_values) |f_name, f_value| {
+            if (std.mem.eql(u8, s, f_name)) return @fromBackingInt(@intCast(f_value));
         }
         return null;
     }
@@ -1834,7 +1834,7 @@ pub const SeekStep = enum(u16) {
     s30 = 30,
 
     pub fn secs(self: SeekStep) u16 {
-        return @intFromEnum(self);
+        return @backingInt(self);
     }
 
     pub fn label(self: SeekStep) []const u8 {
@@ -2387,7 +2387,7 @@ pub fn chapterDisplayTitle(allocator: std.mem.Allocator, raw: []const u8) ![]u8 
         end += std.unicode.utf8ByteSequenceLength(s[end]) catch 1;
     }
     // ASCII-only trim set so a multi-byte codepoint can never be split.
-    const head = std.mem.trimRight(u8, s[0..@min(end, s.len)], " ,:;-");
+    const head = std.mem.trimEnd(u8, s[0..@min(end, s.len)], " ,:;-");
     const out = try allocator.alloc(u8, head.len + "…".len);
     @memcpy(out[0..head.len], head);
     @memcpy(out[head.len..], "…");
@@ -2401,7 +2401,7 @@ pub const SegmentKind = enum(u8) {
     preview = 3,
 
     pub fn bit(self: SegmentKind) u8 {
-        return @as(u8, 1) << @as(u3, @intCast(@intFromEnum(self)));
+        return @as(u8, 1) << @as(u3, @intCast(@backingInt(self)));
     }
 
     pub fn wire(self: SegmentKind) []const u8 {
@@ -2529,14 +2529,14 @@ pub const PlaybackQueuePayload = struct {
     suppress_up_next: bool = false,
     buffering: bool = false,
     ended: bool = false,
-    segments: [MAX_SKIP_SEGMENTS]SkipSegment = .{SkipSegment{}} ** MAX_SKIP_SEGMENTS,
+    segments: [MAX_SKIP_SEGMENTS]SkipSegment = @splat(SkipSegment{}),
     segment_count: u8 = 0,
-    ticks: [MAX_CHAPTER_TICKS]f32 = .{0.0} ** MAX_CHAPTER_TICKS,
+    ticks: [MAX_CHAPTER_TICKS]f32 = @splat(0.0),
     tick_count: u8 = 0,
     segments_settled: bool = false,
     seekable: bool = true,
     suppress_auto_skip: bool = false,
-    playback_id_buf: [64]u8 = .{0} ** 64,
+    playback_id_buf: [64]u8 = @splat(0),
     playback_id_len: usize = 0,
     current_still_path: ?[]u8 = null,
     backdrop_path: ?[]u8 = null,

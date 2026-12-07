@@ -2,9 +2,8 @@ const std = @import("std");
 const engine = @import("engine.zig");
 const core_state = @import("../core/state.zig");
 
-const jni = @cImport({
-    @cInclude("jni.h");
-});
+// NDK `jni.h` translated for the exact Android target by `b.addTranslateC` (build.zig).
+const jni = @import("c_jni");
 
 fn withJString(env: [*c]jni.JNIEnv, jstr: jni.jstring, ctx: anytype, comptime func: anytype) void {
     if (env == null or jstr == null) return;
@@ -33,11 +32,11 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetShaderCacheDir(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     dir: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     if (env == null or dir == null) return;
     withJString(env, dir, {}, struct {
         fn call(_: void, s: []const u8) void {
-            const z = std.heap.c_allocator.dupeZ(u8, s) catch return;
+            const z = std.heap.c_allocator.dupeSentinel(u8, s, 0) catch return;
             defer std.heap.c_allocator.free(z);
             engine.velvet_set_shader_cache_dir(z.ptr);
         }
@@ -49,7 +48,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeInit(
     _: jni.jobject,
     width: jni.jint,
     height: jni.jint,
-) callconv(.C) void {
+) callconv(.c) void {
     _ = engine.velvet_init(width, height);
 }
 
@@ -58,7 +57,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeResize(
     _: jni.jobject,
     width: jni.jint,
     height: jni.jint,
-) callconv(.C) void {
+) callconv(.c) void {
     engine.velvet_resize(width, height);
 }
 
@@ -66,7 +65,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeFrame(
     _: [*c]jni.JNIEnv,
     _: jni.jobject,
     dt_seconds: jni.jfloat,
-) callconv(.C) void {
+) callconv(.c) void {
     engine.velvet_frame(dt_seconds);
 }
 
@@ -74,7 +73,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeOnDpad(
     _: [*c]jni.JNIEnv,
     _: jni.jobject,
     action_code: jni.jint,
-) callconv(.C) void {
+) callconv(.c) void {
     engine.velvet_on_dpad(action_code);
 }
 
@@ -83,7 +82,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeOnDpadEx(
     _: jni.jobject,
     action_code: jni.jint,
     is_repeat: jni.jboolean,
-) callconv(.C) void {
+) callconv(.c) void {
     engine.velvet_on_dpad_ex(action_code, is_repeat != 0);
 }
 
@@ -92,7 +91,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeOnSeekInput(
     _: jni.jobject,
     direction: jni.jint,
     is_repeat: jni.jboolean,
-) callconv(.C) void {
+) callconv(.c) void {
     engine.velvet_on_seek_input(direction, is_repeat != 0);
 }
 
@@ -101,7 +100,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeRemoteSkipSegment(
     _: jni.jobject,
     playback_id: jni.jstring,
     offer_id: jni.jstring,
-) callconv(.C) jni.jint {
+) callconv(.c) jni.jint {
     if (env == null or playback_id == null or offer_id == null) return 0;
     const fns = env.*.*;
     const get_fn = fns.GetStringUTFChars orelse return 0;
@@ -119,7 +118,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetHomeJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
@@ -132,7 +131,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetStreamsJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
@@ -146,7 +145,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetFeedJson(
     _: jni.jobject,
     json: jni.jstring,
     append: jni.jboolean,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     const Ctx = struct { e: *engine.VelvetEngine, append: bool };
     withJString(env, json, Ctx{ .e = eng, .append = append != 0 }, struct {
@@ -160,7 +159,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetDiscoveryJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
@@ -173,7 +172,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetSeriesJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
@@ -186,7 +185,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPairingJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
@@ -199,7 +198,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetResumePromptJson
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
@@ -212,7 +211,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackQueueJso
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
@@ -230,7 +229,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackState(
     dur_secs: jni.jfloat,
     title: jni.jstring,
     badge: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     if (env == null) return;
     const fns = env.*.*;
@@ -256,7 +255,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetSubtitleSettings
     style: jni.jstring,
     size: jni.jstring,
     stream_styling: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     if (env == null) return;
     const fns = env.*.*;
@@ -283,7 +282,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetNavSound(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     sound: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     withJString(env, sound, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
@@ -296,7 +295,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetSettingsJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
@@ -310,7 +309,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetBrainUpdateJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
@@ -323,7 +322,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackTracksJs
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
@@ -336,7 +335,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetVideoGeometryJso
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
@@ -349,7 +348,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetPlaybackInfoJson
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
@@ -362,7 +361,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetHistoryActionJso
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
@@ -375,7 +374,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetConnectionsJson(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
@@ -388,7 +387,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetConnectionWallJs
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
     json: jni.jstring,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     withJString(env, json, eng, struct {
         fn call(e: *engine.VelvetEngine, s: []const u8) void {
@@ -400,7 +399,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeSetConnectionWallJs
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePollNavSound(
     _: [*c]jni.JNIEnv,
     _: jni.jobject,
-) callconv(.C) jni.jint {
+) callconv(.c) jni.jint {
     const eng = engine.getGlobal() orelse return 0;
     return eng.pollNavSound();
 }
@@ -408,7 +407,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePollNavSound(
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePollCommand(
     env: [*c]jni.JNIEnv,
     _: jni.jobject,
-) callconv(.C) jni.jstring {
+) callconv(.c) jni.jstring {
     if (env == null) return null;
     const eng = engine.getGlobal() orelse return null;
     const cmd = eng.pollCommand() orelse return null;
@@ -426,7 +425,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeUploadTextureRgba(
     width: jni.jint,
     height: jni.jint,
     rgba: jni.jbyteArray,
-) callconv(.C) void {
+) callconv(.c) void {
     const eng = engine.getGlobal() orelse return;
     if (env == null or key == null or rgba == null) return;
     const fns = env.*.*;
@@ -452,14 +451,14 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeUploadTextureRgba(
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeDestroy(
     _: [*c]jni.JNIEnv,
     _: jni.jobject,
-) callconv(.C) void {
+) callconv(.c) void {
     engine.velvet_destroy();
 }
 
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePreloadAtlas(
     _: [*c]jni.JNIEnv,
     _: jni.jclass,
-) callconv(.C) void {
+) callconv(.c) void {
     @import("../render/text.zig").preloadAtlas() catch |err| {
         std.log.warn("Velvet atlas preload failed: {}", .{err});
     };
@@ -468,7 +467,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativePreloadAtlas(
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeFrameStatus(
     _: [*c]jni.JNIEnv,
     _: jni.jclass,
-) callconv(.C) jni.jint {
+) callconv(.c) jni.jint {
     const eng = engine.getGlobal() orelse return 0;
     return eng.frame_status;
 }
@@ -481,7 +480,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeUploadTextureDirect
     width: jni.jint,
     height: jni.jint,
     _: jni.jint, // Allocation and sampler defaults are inferred from the artwork key.
-) callconv(.C) jni.jboolean {
+) callconv(.c) jni.jboolean {
     const eng = engine.getGlobal() orelse return jni.JNI_FALSE;
     if (env == null or key == null or buffer == null) return jni.JNI_FALSE;
     const expected = @import("../render/textures.zig").rgbaByteCount(width, height) orelse return jni.JNI_FALSE;
@@ -500,7 +499,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeUploadTextureDirect
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeCompressedArtFormats(
     _: [*c]jni.JNIEnv,
     _: jni.jclass,
-) callconv(.C) jni.jint {
+) callconv(.c) jni.jint {
     const eng = engine.getGlobal() orelse return 0;
     return eng.compressedArtFormats();
 }
@@ -515,7 +514,7 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeUploadTextureCompre
     height: jni.jint,
     gl_format: jni.jint,
     levels: jni.jint,
-) callconv(.C) jni.jint {
+) callconv(.c) jni.jint {
     const eng = engine.getGlobal() orelse return 2;
     if (env == null or key == null or data == null or byte_count <= 0) return 2;
     const expected = @import("../render/textures.zig").etc2ByteCount(width, height, levels) orelse return 2;

@@ -24,19 +24,19 @@ fn start(a: Allocator, bytes: []const u8, comptime invalid: anyerror) !Cursor {
 fn objectList(r: *Cursor, comptime T: type, comptime read: fn (*Cursor, *T) Error!void, comptime limit: usize) Error![]T {
     if (!try r.begin('[')) return &.{};
     var arr = Array{};
-    var list = std.ArrayList(T).init(r.a);
+    var list: std.ArrayList(T) = .empty;
     errdefer {
         for (list.items) |*item| item.deinit(r.a);
-        list.deinit();
+        list.deinit(r.a);
     }
     while (try r.nextElement(&arr)) {
         if (list.items.len == limit) {
             try r.skip();
         } else if (try r.begin('{')) {
-            try read(r, try list.addOne());
+            try read(r, try list.addOne(r.a));
         }
     }
-    return list.toOwnedSlice();
+    return list.toOwnedSlice(r.a);
 }
 
 fn enumText(r: *Cursor, comptime T: type, comptime max_len: usize) Error!T {
@@ -51,7 +51,7 @@ fn defaultString(a: Allocator, s: *[]u8, fallback: []const u8) Error!void {
 
 const GenreText = struct {
     inline_items: [4]wire.String = undefined,
-    overflow: std.ArrayListUnmanaged(wire.String) = .{},
+    overflow: std.ArrayList(wire.String) = .empty,
     len: usize = 0,
 
     fn read(self: *GenreText, r: *Cursor) Error!void {
@@ -117,8 +117,9 @@ pub fn progress(r: *Cursor) Error!?types.WatchProgress {
         .percent => out.percent = (try r.real32()) orelse 0,
         .watched => out.watched = (try r.boolean()) orelse false,
         .last_played => {
-            var scratch = std.heap.stackFallback(64, r.a);
-            const a = scratch.get();
+            var scratch_buf: [64]u8 = undefined;
+            var scratch: std.heap.BufferFirstAllocator = .init(&scratch_buf, r.a);
+            const a = scratch.allocator();
             const s = try r.text();
             const text = try textView(s, a);
             defer if (s.raw.len != s.len) a.free(text);
@@ -192,25 +193,25 @@ const MediaText = struct {
 };
 
 fn packItemText(a: Allocator, out: *types.MediaItem, texts: *const MediaText, genres: *const GenreText) Error![]align(@alignOf([]u8)) u8 {
-    const fields = @typeInfo(MediaText).@"struct".fields;
+    const fields = @typeInfo(MediaText).@"struct".field_names;
     const table_len = std.math.mul(usize, genres.len, @sizeOf([]u8)) catch return error.OutOfMemory;
     var n = table_len;
-    inline for (fields) |f| {
-        n = std.math.add(usize, n, @field(texts, f.name).len) catch return error.OutOfMemory;
+    inline for (fields) |f_name| {
+        n = std.math.add(usize, n, @field(texts, f_name).len) catch return error.OutOfMemory;
     }
     for (0..genres.len) |i| {
         n = std.math.add(usize, n, genres.get(i).len) catch return error.OutOfMemory;
     }
-    const storage = try a.alignedAlloc(u8, @alignOf([]u8), n);
+    const storage = try a.alignedAlloc(u8, .of([]u8), n);
     const table: [*][]u8 = @ptrCast(storage.ptr);
     out.genres = table[0..genres.len];
     var tail = storage[table_len..];
-    inline for (fields) |f| {
-        const text = @field(texts, f.name);
+    inline for (fields) |f_name| {
+        const text = @field(texts, f_name);
         if (text.len != 0) {
             const dst = tail[0..text.len];
             text.copy(dst);
-            @field(out, f.name) = dst;
+            @field(out, f_name) = dst;
             tail = tail[text.len..];
         }
     }
@@ -309,8 +310,9 @@ const ConnectionFields = struct {
         if (self.kind.len == 0 or self.kind.len > 16 or self.id.len == 0 or self.id.len > 64 or self.name.len == 0) return null;
         var kind_buf: [16]u8 = undefined;
         var id_buf: [64]u8 = undefined;
-        var scratch = std.heap.stackFallback(96, a);
-        const temp = scratch.get();
+        var scratch_buf: [96]u8 = undefined;
+        var scratch: std.heap.BufferFirstAllocator = .init(&scratch_buf, a);
+        const temp = scratch.allocator();
         const name = try textView(self.name, temp);
         defer if (self.name.raw.len != self.name.len) temp.free(name);
         return types.ConnectionRef.init(role, try self.kind.view(&kind_buf), try self.id.view(&id_buf), name, self.titles);
@@ -357,16 +359,16 @@ fn connections(r: *Cursor, out: []types.ConnectionRef) Error!usize {
 fn rails(r: *Cursor, home: *types.HomeSnapshot) Error![]types.HomeRail {
     if (!try r.begin('[')) return &.{};
     var arr = Array{};
-    var list = std.ArrayList(types.HomeRail).init(r.a);
+    var list: std.ArrayList(types.HomeRail) = .empty;
     errdefer {
         for (list.items) |*rail| rail.deinit(r.a);
-        list.deinit();
+        list.deinit(r.a);
     }
     while (try r.nextElement(&arr)) {
         if (!try r.begin('{')) continue;
         var obj = Object{};
         defer obj.deinit(r.a);
-        const rail = try list.addOne();
+        const rail = try list.addOne(r.a);
         rail.* = .{ .id = &.{}, .section = &.{}, .title = &.{} };
         var hops: [types.MAX_SEARCH_HOPS]types.ConnectionRef = undefined;
         var hop_count: usize = 0;
@@ -388,7 +390,7 @@ fn rails(r: *Cursor, home: *types.HomeSnapshot) Error![]types.HomeRail {
             home.search_hop_count = hop_count;
         }
     }
-    return list.toOwnedSlice();
+    return list.toOwnedSlice(r.a);
 }
 
 pub fn parseHomeSnapshot(a: Allocator, bytes: []const u8) !types.HomeSnapshot {
@@ -682,7 +684,7 @@ test "streaming grammar is strict even in ignored values" {
         "{\"feed\":\"ok\"} {}",
         "{\"feed\":\"ok\"}\x00",
         "{\"ignored\":{\"a\":0,\"b\":0,\"c\":0,\"d\":0,\"e\":0,\"\\u0061\":0}}",
-        "{\"ignored\":" ++ "[" ** 64 ++ "{\"n\":0,\"n\":1}" ++ "]" ** 64 ++ "}",
+        "{\"ignored\":" ++ @as([64]u8, @splat('[')) ++ "{\"n\":0,\"n\":1}" ++ @as([64]u8, @splat(']')) ++ "}",
     };
     for (bad) |input| {
         if (parseFeedPage(a, input)) |page| {
@@ -691,7 +693,7 @@ test "streaming grammar is strict even in ignored values" {
             return error.AcceptedMalformedJson;
         } else |_| {}
     }
-    var deep = try parseFeedPage(a, "{\"ignored\":" ++ "[" ** 128 ++ "{}" ++ "]" ** 128 ++ "}");
+    var deep = try parseFeedPage(a, "{\"ignored\":" ++ @as([128]u8, @splat('[')) ++ "{}" ++ @as([128]u8, @splat(']')) ++ "}");
     defer deep.deinit(a);
 }
 

@@ -27,7 +27,7 @@ pub const Region = enum(u5) {
     grid = 11,
 
     pub fn bit(self: Region) u32 {
-        return @as(u32, 1) << @intFromEnum(self);
+        return @as(u32, 1) << @backingInt(self);
     }
 };
 
@@ -66,7 +66,7 @@ pub const FrameBlock = extern struct {
     focus_neutral: u32 = 1,
 
     // Per-region monotonically increasing revisions (bumped only on content hash change)
-    region_rev: [REGION_COUNT]u32 = [_]u32{0} ** REGION_COUNT,
+    region_rev: [REGION_COUNT]u32 = @splat(0),
 
     // Scroll offsets (virtual 1920x1080 px)
     grid_scroll_y: f32 = 0.0,
@@ -95,8 +95,8 @@ pub const FrameBlock = extern struct {
 
     // Adaptive palette RGB (0..1): focus[0..3], ambient[3..6], on_focus[6..9]
     palette: [9]f32 = .{
-        122.0 / 255.0, 30.0 / 255.0, 46.0 / 255.0,
-        28.0 / 255.0,  25.0 / 255.0, 23.0 / 255.0,
+        122.0 / 255.0, 30.0 / 255.0,  46.0 / 255.0,
+        28.0 / 255.0,  25.0 / 255.0,  23.0 / 255.0,
         245.0 / 255.0, 239.0 / 255.0, 234.0 / 255.0,
     },
 
@@ -106,15 +106,15 @@ pub const FrameBlock = extern struct {
     up_next_countdown: f32 = 0.0,
 
     // Card animation slots (indexed by item_idx % 64)
-    card_scale: [state_mod.MAX_CARD_ANIM]f32 = [_]f32{1.0} ** state_mod.MAX_CARD_ANIM,
-    card_dim: [state_mod.MAX_CARD_ANIM]f32 = [_]f32{1.0} ** state_mod.MAX_CARD_ANIM,
-    episode_expand: [state_mod.MAX_EPISODE_ANIM]f32 = [_]f32{0.0} ** state_mod.MAX_EPISODE_ANIM,
+    card_scale: [state_mod.MAX_CARD_ANIM]f32 = @splat(1.0),
+    card_dim: [state_mod.MAX_CARD_ANIM]f32 = @splat(1.0),
+    episode_expand: [state_mod.MAX_EPISODE_ANIM]f32 = @splat(0.0),
 
     pub fn syncFromState(self: *FrameBlock, s: *const AppState) void {
-        self.screen_mode = @intFromEnum(s.screen_mode);
-        self.section = @intCast(@intFromEnum(s.section));
+        self.screen_mode = @backingInt(s.screen_mode);
+        self.section = @intCast(@backingInt(s.section));
         self.tab = @intCast(s.activeTopTabIndex());
-        self.focus_zone = @intFromEnum(s.focus_zone);
+        self.focus_zone = @backingInt(s.focus_zone);
         self.focused_index = @intCast(s.focused_item_idx);
         self.drawer_idx = @intCast(s.drawer_idx);
 
@@ -142,14 +142,14 @@ pub const FrameBlock = extern struct {
         if (s.osd_alpha.value > 0.01) pflags |= 4;
         if (s.playback_rail.open) pflags |= 8;
         self.playback_flags = pflags;
-        self.osd_control = @intCast(@intFromEnum(s.playback.osd_control));
+        self.osd_control = @intCast(@backingInt(s.playback.osd_control));
 
         self.grid_count = @intCast(s.gridCount());
         self.grid_cols = @intCast(s.gridColumns());
         self.is_landscape = if (s.isLandscapeMode()) 1 else 0;
         self.reduced_motion = if (s.reduced_motion) 1 else 0;
-        self.ui_dye = @intFromEnum(s.activeUiDyeId());
-        self.focus_dye = @intFromEnum(s.focus_dye.target_id);
+        self.ui_dye = @backingInt(s.activeUiDyeId());
+        self.focus_dye = @backingInt(s.focus_dye.target_id);
         self.focus_neutral = if (s.focus_neutral) 1 else 0;
 
         self.grid_scroll_y = s.grid_scroll_y.value;

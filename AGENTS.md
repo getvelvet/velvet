@@ -15,7 +15,7 @@ Contributor guide for coding agents working in `getvelvet/velvet`.
 | `crates/velvet-artwork`, `crates/velvet-mcp` | Artwork cache/encoding (`VET2`/`ETC2`) and MCP server |
 | `crates/velvet-proto`, `wit/` | Wire types and WIT v2 plugin interface contracts (**MIT-licensed**) |
 | `plugins/` | Built-in MoonBit Wasm catalog/metadata plugins (TMDb, Trakt, AniList); optional scraper/debrid plugins live in the separate MIT-licensed [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) repo |
-| `client-tv/engine` | Zig (`0.14.1`) TV UI/layout/GL/Wasm core + desktop `velvet-sim` |
+| `client-tv/engine` | Zig (`0.17.1`) TV UI/layout/GL/Wasm core + desktop `velvet-sim` |
 | `client-tv/android` | Kotlin Android TV / Fire TV shell (Zero-GMS, Media3 ExoPlayer, JNI bridge) |
 | `client-tv/webos` | LG webOS TV shell (`wasm32` Zig core + retained-DOM shell) |
 | `web-remote/` | Phone web remote and setup UI served by `velvet-brain` |

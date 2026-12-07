@@ -441,26 +441,26 @@ pub const ResumePromptState = struct {
     reopen_episode_tray_on_cancel: bool = false,
 
     // Display context
-    title_buf: [256]u8 = .{0} ** 256,
+    title_buf: [256]u8 = @splat(0),
     title_len: usize = 0,
-    subtitle_buf: [256]u8 = .{0} ** 256,
+    subtitle_buf: [256]u8 = @splat(0),
     subtitle_len: usize = 0,
     position_secs: f64 = 0.0,
     duration_secs: ?f64 = null,
     percent: f32 = 0.0,
 
     // Pending launch payload
-    media_id_buf: [96]u8 = .{0} ** 96,
+    media_id_buf: [96]u8 = @splat(0),
     media_id_len: usize = 0,
     season: ?u16 = null,
     episode: ?u16 = null,
-    stream_id_buf: [256]u8 = .{0} ** 256,
+    stream_id_buf: [256]u8 = @splat(0),
     stream_id_len: usize = 0,
-    stream_url_buf: [4096]u8 = .{0} ** 4096,
+    stream_url_buf: [4096]u8 = @splat(0),
     stream_url_len: usize = 0,
-    stream_title_buf: [256]u8 = .{0} ** 256,
+    stream_title_buf: [256]u8 = @splat(0),
     stream_title_len: usize = 0,
-    stream_badge_buf: [160]u8 = .{0} ** 160,
+    stream_badge_buf: [160]u8 = @splat(0),
     stream_badge_len: usize = 0,
     resolve_id: ?u64 = null,
     close_source_picker_on_confirm: bool = false,
@@ -633,7 +633,7 @@ pub const EpisodeTrayState = struct {
     season_idx: usize = 0,
     episode_idx: usize = 0,
     scroll_x: motion.SmoothFloat = motion.SmoothFloat.initPixels(0.0, 0.18),
-    card_anims: [MAX_TRAY_ANIM]CardAnim = [_]CardAnim{.{}} ** MAX_TRAY_ANIM,
+    card_anims: [MAX_TRAY_ANIM]CardAnim = @splat(.{}),
     loading_season: ?u16 = null,
     loading_secs: f32 = 0.0,
     return_zone: types.FocusZone = .playback_osd,
@@ -650,24 +650,24 @@ pub const PostEpisodeAction = enum(usize) {
 pub const PostEpisodeState = struct {
     active: bool = false,
     tween: motion.Tween = motion.Tween.init(0.26, 0.18),
-    series_id_buf: [64]u8 = .{0} ** 64,
+    series_id_buf: [64]u8 = @splat(0),
     series_id_len: usize = 0,
-    show_title_buf: [160]u8 = .{0} ** 160,
+    show_title_buf: [160]u8 = @splat(0),
     show_title_len: usize = 0,
     completed_season: u16 = 1,
     completed_episode: u16 = 1,
-    completed_title_buf: [160]u8 = .{0} ** 160,
+    completed_title_buf: [160]u8 = @splat(0),
     completed_title_len: usize = 0,
-    backdrop_buf: [160]u8 = .{0} ** 160,
+    backdrop_buf: [160]u8 = @splat(0),
     backdrop_len: usize = 0,
-    still_buf: [160]u8 = .{0} ** 160,
+    still_buf: [160]u8 = @splat(0),
     still_len: usize = 0,
     has_next: bool = false,
     next_season: u16 = 1,
     next_episode: u16 = 1,
-    next_title_buf: [160]u8 = .{0} ** 160,
+    next_title_buf: [160]u8 = @splat(0),
     next_title_len: usize = 0,
-    next_overview_buf: [320]u8 = .{0} ** 320,
+    next_overview_buf: [320]u8 = @splat(0),
     next_overview_len: usize = 0,
     next_runtime_mins: ?u16 = null,
     has_seasons_or_episodes: bool = false,
@@ -1054,9 +1054,9 @@ pub const AppState = struct {
     episode_idx: usize = 0,
     series_return_mode: types.ScreenMode = .browse,
     series_return_zone: types.FocusZone = .content_grid,
-    episode_expand: [MAX_EPISODE_ANIM]motion.SmoothFloat = [_]motion.SmoothFloat{motion.SmoothFloat.init(0.0, 0.22)} ** MAX_EPISODE_ANIM,
+    episode_expand: [MAX_EPISODE_ANIM]motion.SmoothFloat = @splat(motion.SmoothFloat.init(0.0, 0.22)),
     /// Absolute episode row owning each expansion slot (slots are idx % 64; untagged rows read as collapsed).
-    episode_expand_tag: [MAX_EPISODE_ANIM]usize = [_]usize{std.math.maxInt(usize)} ** MAX_EPISODE_ANIM,
+    episode_expand_tag: [MAX_EPISODE_ANIM]usize = @splat(std.math.maxInt(usize)),
     episode_scroll_y: motion.SmoothFloat = motion.SmoothFloat.initPixels(0.0, 0.22),
     /// Row / inline `Mark watched` chip / season header `Mark season watched` chip.
     series_ep_focus: types.SeriesEpisodeFocus = .row,
@@ -1082,7 +1082,7 @@ pub const AppState = struct {
     default_felt_dye: dye.DyeId = .oxblood,
     adaptive_color: bool = false,
     elapsed_secs: f32 = 0.0,
-    card_anims: [MAX_CARD_ANIM]CardAnim = [_]CardAnim{.{}} ** MAX_CARD_ANIM,
+    card_anims: [MAX_CARD_ANIM]CardAnim = @splat(.{}),
     palette: motion.AnimatedPalette = motion.AnimatedPalette.init(types.AdaptivePalette.default),
     focus_dye: motion.AnimatedDye = motion.AnimatedDye.init(.oxblood),
     ui_dye: motion.AnimatedDye = motion.AnimatedDye.init(.oxblood),
@@ -1181,9 +1181,9 @@ pub const AppState = struct {
     up_next_episode_season: u16 = 0,
     up_next_episode_number: u16 = 0,
     up_next_episode_id_len: usize = 0,
-    up_next_episode_id_buf: [64]u8 = .{0} ** 64,
+    up_next_episode_id_buf: [64]u8 = @splat(0),
     up_next_playback_id_len: usize = 0,
-    up_next_playback_id_buf: [64]u8 = .{0} ** 64,
+    up_next_playback_id_buf: [64]u8 = @splat(0),
     // Skip Intro / Skip Recap state (per-kind masks survive same-session queue re-pushes)
     seg_consumed_mask: u8 = 0,
     seg_auto_fired_mask: u8 = 0,
@@ -1210,7 +1210,7 @@ pub const AppState = struct {
     last_overlay_undo_kind: u8 = 0,
     last_overlay_consumed_mask: u8 = 0,
     last_overlay_undo_seq: u32 = 0,
-    last_overlay_playback_id_buf: [64]u8 = .{0} ** 64,
+    last_overlay_playback_id_buf: [64]u8 = @splat(0),
     last_overlay_playback_id_len: usize = 0,
     nav_sound: types.NavSound = .velvet_felt,
     /// Pending tile-navigation sound cue polled by the platform host once per frame (`off` = none).
@@ -1244,7 +1244,7 @@ pub const AppState = struct {
     pub fn init(allocator: std.mem.Allocator) AppState {
         var st = AppState{
             .allocator = allocator,
-            .commands = std.ArrayList([:0]u8).init(allocator),
+            .commands = .empty,
         };
         st.refreshLightsOutLabels();
         st.syncFocusTargets(true);
@@ -1271,7 +1271,7 @@ pub const AppState = struct {
         self.playback.clearTracks(self.allocator);
         self.playback_info.deinit(self.allocator);
         for (self.commands.items) |cmd| self.allocator.free(cmd);
-        self.commands.deinit();
+        self.commands.deinit(self.allocator);
     }
 
     pub fn setReducedMotion(self: *AppState, enabled: bool) void {
@@ -3169,7 +3169,7 @@ pub const AppState = struct {
         const prompt_bit: u8 = if (self.resume_prompt.open) 8 else 0;
         const skip_bit: u8 = if (self.isSkipChipVisible()) 16 else 0;
         const undo_code: u8 = if (self.seg_undo_active and self.seg_undo_kind != null and self.seg_undo_remaining_secs > 0.0)
-            @as(u8, @intFromEnum(self.seg_undo_kind.?)) + 1
+            @as(u8, @backingInt(self.seg_undo_kind.?)) + 1
         else
             0;
         const undo_seq: u32 = if (undo_code != 0) self.seg_undo_seq else 0;
@@ -3844,7 +3844,7 @@ pub const AppState = struct {
 
     pub fn activeTopTabIndex(self: *const AppState) usize {
         if (self.section == .saved) return @min(self.saved_tab_idx, self.topTabCount() - 1);
-        return @intFromEnum(self.tab);
+        return @backingInt(self.tab);
     }
 
     pub fn topTabLabelAt(self: *const AppState, idx: usize) []const u8 {
@@ -3859,7 +3859,7 @@ pub const AppState = struct {
             };
         }
         if (idx >= types.FilterTab.count) return "";
-        return self.tabLabel(@enumFromInt(idx));
+        return self.tabLabel(@fromBackingInt(@intCast(idx)));
     }
 
     pub fn setTopTabIndex(self: *AppState, idx: usize) void {
@@ -3874,7 +3874,7 @@ pub const AppState = struct {
             self.snapGridScroll();
             return;
         }
-        if (idx < types.FilterTab.count) self.setTab(@enumFromInt(idx));
+        if (idx < types.FilterTab.count) self.setTab(@fromBackingInt(@intCast(idx)));
     }
 
     pub fn savedEmptyHeadline(self: *const AppState) []const u8 {
@@ -4120,15 +4120,15 @@ pub const AppState = struct {
         // Pass 1: exact section + tab match (Movies / TV Shows / Anime each have their own Continue Watching)
         for (home.rails) |*r| {
             if (!std.mem.eql(u8, r.section, sec_key)) continue;
-            if (want_landscape and (r.card_style == .landscape or std.mem.indexOf(u8, r.id, "continue") != null)) {
+            if (want_landscape and (r.card_style == .landscape or std.mem.find(u8, r.id, "continue") != null)) {
                 return r;
             }
             if (self.tab == .trending and r.card_style == .poster and
-                (std.mem.indexOf(u8, r.id, "trending") != null or std.mem.indexOf(u8, r.id, "warm") != null))
+                (std.mem.find(u8, r.id, "trending") != null or std.mem.find(u8, r.id, "warm") != null))
             {
                 return r;
             }
-            if (self.tab == .popular and r.card_style == .poster and std.mem.indexOf(u8, r.id, "popular") != null) {
+            if (self.tab == .popular and r.card_style == .poster and std.mem.find(u8, r.id, "popular") != null) {
                 return r;
             }
         }
@@ -4167,7 +4167,7 @@ pub const AppState = struct {
     pub fn usesLandscapeRail(self: *const AppState, rail: ?*const types.HomeRail) bool {
         if (!self.section.isBrowsable() or self.section == .saved) return false;
         if (self.tab == .continue_watching) {
-            if (rail) |r| return r.card_style == .landscape or std.mem.indexOf(u8, r.id, "continue") != null;
+            if (rail) |r| return r.card_style == .landscape or std.mem.find(u8, r.id, "continue") != null;
             return true;
         }
         return false;
@@ -4281,7 +4281,7 @@ pub const AppState = struct {
     /// JNI `NewStringUTF` (Modified UTF-8) can never abort on emoji or 4-byte characters in titles.
     pub fn pushCommand(self: *AppState, json_str: []const u8) void {
         const copy = escapeJsonNonAscii(self.allocator, json_str) catch return;
-        self.commands.append(copy) catch {
+        self.commands.append(self.allocator, copy) catch {
             self.allocator.free(copy);
         };
     }
@@ -4956,12 +4956,12 @@ pub const AppState = struct {
         const key = self.desiredFeedKey(&key_buf);
         if (key.len == 0) return;
         var buf: [256]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"load_feed\",\"feed\":") catch return;
-        std.json.encodeJsonString(key, .{}, w) catch return;
-        std.fmt.format(w, ",\"page\":{d},\"append\":{s}}}", .{ page, if (append) "true" else "false" }) catch return;
-        self.pushCommand(fbs.getWritten());
+        std.json.Stringify.encodeJsonString(key, .{}, w) catch return;
+        w.print(",\"page\":{d},\"append\":{s}}}", .{ page, if (append) "true" else "false" }) catch return;
+        self.pushCommand(fbs.buffered());
         self.feed_loading = true;
         self.feed_loading_secs = 0.0;
         self.feed_failed = false;
@@ -5092,7 +5092,7 @@ pub const AppState = struct {
                 .fr => 5,
             },
             .nav_sound => self.nav_sound.ladderIndex(),
-            .default_felt => @intFromEnum(self.default_felt_dye),
+            .default_felt => @backingInt(self.default_felt_dye),
             .seek_step => switch (self.seek_step) {
                 .s10 => 0,
                 .s15 => 1,
@@ -5366,16 +5366,16 @@ pub const AppState = struct {
     /// Column 1 (Left Category Rail): Up/Down switch category live; Right/OK enter Column 2;
     /// Left/Back open the Velvet navigation drawer.
     fn handleSettingsTabsDpad(self: *AppState, action: types.DpadAction) void {
-        const cur = @intFromEnum(self.settings_tab);
+        const cur = @backingInt(self.settings_tab);
         switch (action) {
             .up => {
                 if (cur > 0) {
-                    self.setSettingsTab(@enumFromInt(cur - 1));
+                    self.setSettingsTab(@fromBackingInt(@intCast(cur - 1)));
                 }
             },
             .down => {
                 if (cur + 1 < types.SettingsTab.count) {
-                    self.setSettingsTab(@enumFromInt(cur + 1));
+                    self.setSettingsTab(@fromBackingInt(@intCast(cur + 1)));
                 }
             },
             .right, .select => {
@@ -5674,7 +5674,7 @@ pub const AppState = struct {
             .right => {
                 if (self.pairing.action_idx + 1 < PairingAction.count) self.pairing.action_idx += 1;
             },
-            .select => switch (@as(PairingAction, @enumFromInt(@min(self.pairing.action_idx, PairingAction.count - 1)))) {
+            .select => switch (@as(PairingAction, @fromBackingInt(@intCast(@min(self.pairing.action_idx, PairingAction.count - 1))))) {
                 .refresh => {
                     self.pairing.loading = true;
                     self.pairing.loading_secs = 0.0;
@@ -5773,20 +5773,20 @@ pub const AppState = struct {
 
     fn emitSearch(self: *AppState) void {
         var buf: [320]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"search\",\"query\":") catch return;
-        std.json.encodeJsonString(self.searchQuery(), .{}, w) catch return;
+        std.json.Stringify.encodeJsonString(self.searchQuery(), .{}, w) catch return;
         w.writeAll("}") catch return;
-        self.pushCommand(fbs.getWritten());
+        self.pushCommand(fbs.buffered());
     }
 
     fn handleSearchFiltersDpad(self: *AppState, action: types.DpadAction) void {
-        const cur = @intFromEnum(self.search_filter);
+        const cur = @backingInt(self.search_filter);
         switch (action) {
             .left => {
                 if (cur > 0) {
-                    self.search_filter = @enumFromInt(cur - 1);
+                    self.search_filter = @fromBackingInt(@intCast(cur - 1));
                     self.focused_item_idx = 0;
                     self.syncFocusTargets(false);
                     self.snapGridScroll();
@@ -5796,7 +5796,7 @@ pub const AppState = struct {
             },
             .right => {
                 if (cur + 1 < types.SearchFilter.count) {
-                    self.search_filter = @enumFromInt(cur + 1);
+                    self.search_filter = @fromBackingInt(@intCast(cur + 1));
                     self.focused_item_idx = 0;
                     self.syncFocusTargets(false);
                     self.snapGridScroll();
@@ -5915,28 +5915,28 @@ pub const AppState = struct {
 
     fn emitLoadConnections(self: *AppState, media_id: []const u8) void {
         var buf: [256]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"load_connections\",\"media_id\":") catch return;
-        std.json.encodeJsonString(media_id, .{}, w) catch return;
+        std.json.Stringify.encodeJsonString(media_id, .{}, w) catch return;
         w.writeAll("}") catch return;
-        self.pushCommand(fbs.getWritten());
+        self.pushCommand(fbs.buffered());
     }
 
     fn emitOpenConnection(self: *AppState, c: *const types.ConnectionRef) void {
         var buf: [384]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"open_connection\",\"kind\":") catch return;
-        std.json.encodeJsonString(c.kind(), .{}, w) catch return;
+        std.json.Stringify.encodeJsonString(c.kind(), .{}, w) catch return;
         w.writeAll(",\"id\":") catch return;
-        std.json.encodeJsonString(c.id(), .{}, w) catch return;
+        std.json.Stringify.encodeJsonString(c.id(), .{}, w) catch return;
         w.writeAll(",\"role\":") catch return;
-        std.json.encodeJsonString(c.role.wire(), .{}, w) catch return;
+        std.json.Stringify.encodeJsonString(c.role.wire(), .{}, w) catch return;
         w.writeAll(",\"name\":") catch return;
-        std.json.encodeJsonString(c.name(), .{}, w) catch return;
+        std.json.Stringify.encodeJsonString(c.name(), .{}, w) catch return;
         w.writeAll("}") catch return;
-        self.pushCommand(fbs.getWritten());
+        self.pushCommand(fbs.buffered());
     }
 
     /// `{media_id, connections}` from the shell. Only the open Detail takes it, and a late answer
@@ -6729,20 +6729,20 @@ pub const AppState = struct {
         work_id: ?i64,
     ) void {
         var buf: [1024]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"mark_watched\",\"media_id\":") catch return;
-        std.json.encodeJsonString(media_id, .{}, w) catch return;
-        std.fmt.format(w, ",\"kind\":\"{s}\",\"title\":", .{@tagName(kind)}) catch return;
-        std.json.encodeJsonString(title, .{}, w) catch return;
-        std.fmt.format(w, ",\"scope\":\"{s}\",\"watched\":{s}", .{ scope.wire(), if (watched) "true" else "false" }) catch return;
-        if (season) |sn| std.fmt.format(w, ",\"season\":{d}", .{sn}) catch return;
-        if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
+        std.json.Stringify.encodeJsonString(media_id, .{}, w) catch return;
+        w.print(",\"kind\":\"{s}\",\"title\":", .{@tagName(kind)}) catch return;
+        std.json.Stringify.encodeJsonString(title, .{}, w) catch return;
+        w.print(",\"scope\":\"{s}\",\"watched\":{s}", .{ scope.wire(), if (watched) "true" else "false" }) catch return;
+        if (season) |sn| w.print(",\"season\":{d}", .{sn}) catch return;
+        if (episode) |e| w.print(",\"episode\":{d}", .{e}) catch return;
         if (work_id) |wid| {
-            if (wid > 0) std.fmt.format(w, ",\"work_id\":{d}", .{wid}) catch return;
+            if (wid > 0) w.print(",\"work_id\":{d}", .{wid}) catch return;
         }
         w.writeAll("}") catch return;
-        self.pushCommand(fbs.getWritten());
+        self.pushCommand(fbs.buffered());
     }
 
     fn focusDetailAction(self: *AppState, want: types.DetailAction) void {
@@ -6789,18 +6789,18 @@ pub const AppState = struct {
         work_id: ?i64,
     ) void {
         var buf: [1024]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"set_saved\",\"media_id\":") catch return;
-        std.json.encodeJsonString(media_id, .{}, w) catch return;
-        std.fmt.format(w, ",\"kind\":\"{s}\",\"title\":", .{@tagName(kind)}) catch return;
-        std.json.encodeJsonString(title, .{}, w) catch return;
-        std.fmt.format(w, ",\"saved\":{s}", .{if (saved) "true" else "false"}) catch return;
+        std.json.Stringify.encodeJsonString(media_id, .{}, w) catch return;
+        w.print(",\"kind\":\"{s}\",\"title\":", .{@tagName(kind)}) catch return;
+        std.json.Stringify.encodeJsonString(title, .{}, w) catch return;
+        w.print(",\"saved\":{s}", .{if (saved) "true" else "false"}) catch return;
         if (work_id) |wid| {
-            if (wid > 0) std.fmt.format(w, ",\"work_id\":{d}", .{wid}) catch return;
+            if (wid > 0) w.print(",\"work_id\":{d}", .{wid}) catch return;
         }
         w.writeAll("}") catch return;
-        self.pushCommand(fbs.getWritten());
+        self.pushCommand(fbs.buffered());
     }
 
     fn toggleDetailSaved(self: *AppState) void {
@@ -7101,25 +7101,25 @@ pub const AppState = struct {
 
     fn emitLoadSeries(self: *AppState) void {
         var buf: [256]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         if (self.series.tmdb_id == 0) {
             // Work-native anime (`al:<id>` / `work:<id>`): NEVER emit `load_series` with a bogus TMDb id.
             w.writeAll("{\"cmd\":\"load_work\",\"media_id\":") catch return;
-            std.json.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
+            std.json.Stringify.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
             if (self.series.work_id) |wid| {
-                if (wid > 0) std.fmt.format(w, ",\"work_id\":{d}", .{wid}) catch return;
+                if (wid > 0) w.print(",\"work_id\":{d}", .{wid}) catch return;
             }
             if (self.series.fallback_tmdb_id > 0) {
-                std.fmt.format(w, ",\"tmdb_id\":{d}", .{self.series.fallback_tmdb_id}) catch return;
+                w.print(",\"tmdb_id\":{d}", .{self.series.fallback_tmdb_id}) catch return;
             }
             w.writeAll("}") catch return;
         } else {
-            std.fmt.format(w, "{{\"cmd\":\"load_series\",\"tmdb_id\":{d},\"media_id\":", .{self.series.tmdb_id}) catch return;
-            std.json.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
+            w.print("{{\"cmd\":\"load_series\",\"tmdb_id\":{d},\"media_id\":", .{self.series.tmdb_id}) catch return;
+            std.json.Stringify.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
             w.writeAll("}") catch return;
         }
-        self.pushCommand(fbs.getWritten());
+        self.pushCommand(fbs.buffered());
         self.series.loading = true;
         self.series.load_failed = false;
         self.series.loading_secs = 0.0;
@@ -7364,12 +7364,12 @@ pub const AppState = struct {
         self.syncSeriesTargets(true);
         var buf: [256]u8 = undefined;
         if (self.series.tmdb_id == 0) {
-            var fbs = std.io.fixedBufferStream(&buf);
-            const w = fbs.writer();
+            var fbs: std.Io.Writer = .fixed(&buf);
+            const w = &fbs;
             w.writeAll("{\"cmd\":\"load_work_season\",\"media_id\":") catch return;
-            std.json.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
-            std.fmt.format(w, ",\"season\":{d}}}", .{season}) catch return;
-            self.pushCommand(fbs.getWritten());
+            std.json.Stringify.encodeJsonString(self.series.mediaId(), .{}, w) catch return;
+            w.print(",\"season\":{d}}}", .{season}) catch return;
+            self.pushCommand(fbs.buffered());
         } else {
             const cmd = std.fmt.bufPrint(&buf, "{{\"cmd\":\"load_season\",\"tmdb_id\":{d},\"season\":{d}}}", .{ self.series.tmdb_id, season }) catch return;
             self.pushCommand(cmd);
@@ -8370,10 +8370,10 @@ pub const AppState = struct {
             return;
         }
         if (action == .left) {
-            var idx = @intFromEnum(self.playback_rail.tab);
+            var idx = @backingInt(self.playback_rail.tab);
             while (idx > 0) {
                 idx -= 1;
-                const prev: types.PlaybackRailTab = @enumFromInt(idx);
+                const prev: types.PlaybackRailTab = @fromBackingInt(@intCast(idx));
                 if (self.railTabAvailable(prev)) {
                     self.setPlaybackRailTab(prev);
                     return;
@@ -8384,9 +8384,9 @@ pub const AppState = struct {
             return;
         }
         if (action == .right) {
-            var idx = @intFromEnum(self.playback_rail.tab) + 1;
+            var idx = @backingInt(self.playback_rail.tab) + 1;
             while (idx < types.PlaybackRailTab.count) : (idx += 1) {
-                const nxt: types.PlaybackRailTab = @enumFromInt(idx);
+                const nxt: types.PlaybackRailTab = @fromBackingInt(@intCast(idx));
                 if (self.railTabAvailable(nxt)) {
                     self.setPlaybackRailTab(nxt);
                     return;
@@ -8548,22 +8548,22 @@ pub const AppState = struct {
 
     fn emitSelectSubtitle(self: *AppState, id: []const u8) void {
         var buf: [256]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"select_subtitle\",\"id\":") catch return;
-        std.json.encodeJsonString(id, .{}, w) catch return;
+        std.json.Stringify.encodeJsonString(id, .{}, w) catch return;
         w.writeAll("}") catch return;
-        self.pushCommand(fbs.getWritten());
+        self.pushCommand(fbs.buffered());
     }
 
     fn emitSelectAudio(self: *AppState, id: []const u8) void {
         var buf: [256]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"select_audio\",\"id\":") catch return;
-        std.json.encodeJsonString(id, .{}, w) catch return;
+        std.json.Stringify.encodeJsonString(id, .{}, w) catch return;
         w.writeAll("}") catch return;
-        self.pushCommand(fbs.getWritten());
+        self.pushCommand(fbs.buffered());
     }
 
     pub fn lastPlayMediaId(self: *const AppState) []const u8 {
@@ -8573,7 +8573,7 @@ pub const AppState = struct {
     fn formatPickerTitle(base: []const u8, season: ?u16, episode: ?u16, buf: *[160]u8) []const u8 {
         if (season) |s| {
             if (episode) |e| {
-                if (base.len > 0 and std.mem.indexOf(u8, base, " · S") == null) {
+                if (base.len > 0 and std.mem.find(u8, base, " · S") == null) {
                     return std.fmt.bufPrint(buf, "{s} · S{d} E{d}", .{ base, s, e }) catch base[0..types.utf8FloorLen(base, buf.len)];
                 }
             }
@@ -8690,15 +8690,15 @@ pub const AppState = struct {
         self.syncCaptionSafeRect();
 
         var buf: [512]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"fetch_streams\",\"media_id\":") catch return;
-        std.json.encodeJsonString(media_id, .{}, w) catch return;
-        if (season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
-        if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
+        std.json.Stringify.encodeJsonString(media_id, .{}, w) catch return;
+        if (season) |s| w.print(",\"season\":{d}", .{s}) catch return;
+        if (episode) |e| w.print(",\"episode\":{d}", .{e}) catch return;
         if (season != null and self.seasonIsSpineContext(media_id)) w.writeAll(",\"season_is_spine\":true") catch return;
-        std.fmt.format(w, ",\"request_id\":{d}}}", .{req_id}) catch return;
-        self.pushCommand(fbs.getWritten());
+        w.print(",\"request_id\":{d}}}", .{req_id}) catch return;
+        self.pushCommand(fbs.buffered());
     }
 
     pub fn closeSourcePicker(self: *AppState) void {
@@ -9716,15 +9716,15 @@ pub const AppState = struct {
     fn emitPreparePlay(self: *AppState, media_id: []const u8, season: ?u16, episode: ?u16) void {
         if (media_id.len == 0) return;
         var buf: [512]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"prepare_play\",\"media_id\":") catch return;
-        std.json.encodeJsonString(media_id, .{}, w) catch return;
-        if (season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
-        if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
+        std.json.Stringify.encodeJsonString(media_id, .{}, w) catch return;
+        if (season) |s| w.print(",\"season\":{d}", .{s}) catch return;
+        if (episode) |e| w.print(",\"episode\":{d}", .{e}) catch return;
         if (season != null and self.seasonIsSpineContext(media_id)) w.writeAll(",\"season_is_spine\":true") catch return;
         w.writeAll("}") catch return;
-        self.pushCommand(fbs.getWritten());
+        self.pushCommand(fbs.buffered());
     }
 
     fn emitCancelPreparePlay(self: *AppState) void {
@@ -9734,30 +9734,30 @@ pub const AppState = struct {
     fn emitPrefetchFocus(self: *AppState, item: *const types.MediaItem) void {
         if (item.id.len == 0) return;
         var buf: [512]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"prefetch_focus\",\"media_id\":") catch return;
-        std.json.encodeJsonString(item.id, .{}, w) catch return;
+        std.json.Stringify.encodeJsonString(item.id, .{}, w) catch return;
         const kind_str: []const u8 = switch (item.kind) {
             .movie => "movie",
             .series => "series",
             .anime => "anime",
         };
-        std.fmt.format(w, ",\"kind\":\"{s}\"", .{kind_str}) catch return;
+        w.print(",\"kind\":\"{s}\"", .{kind_str}) catch return;
         if (item.ids.tmdb) |tid| {
-            if (tid > 0) std.fmt.format(w, ",\"tmdb_id\":{d}", .{tid}) catch return;
+            if (tid > 0) w.print(",\"tmdb_id\":{d}", .{tid}) catch return;
         }
         if (item.up_next) |next| {
-            std.fmt.format(w, ",\"season\":{d},\"episode\":{d}", .{ next.season, next.episode }) catch return;
+            w.print(",\"season\":{d},\"episode\":{d}", .{ next.season, next.episode }) catch return;
         } else if (item.progress) |prog| {
             if (prog.season) |s| {
                 if (prog.episode) |e| {
-                    std.fmt.format(w, ",\"season\":{d},\"episode\":{d}", .{ s, e }) catch return;
+                    w.print(",\"season\":{d},\"episode\":{d}", .{ s, e }) catch return;
                 }
             }
         }
         w.writeAll("}") catch return;
-        self.pushCommand(fbs.getWritten());
+        self.pushCommand(fbs.buffered());
     }
 
     // =============================================================================
@@ -9813,21 +9813,21 @@ pub const AppState = struct {
         self.playback_stop_pending_secs = 0.0;
         self.rememberPlay(media_id, season, episode);
         var buf: [768]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"play_media\",\"media_id\":") catch return;
-        std.json.encodeJsonString(media_id, .{}, w) catch return;
-        if (season) |s| std.fmt.format(w, ",\"season\":{d}", .{s}) catch return;
-        if (episode) |e| std.fmt.format(w, ",\"episode\":{d}", .{e}) catch return;
+        std.json.Stringify.encodeJsonString(media_id, .{}, w) catch return;
+        if (season) |s| w.print(",\"season\":{d}", .{s}) catch return;
+        if (episode) |e| w.print(",\"episode\":{d}", .{e}) catch return;
         if (season != null and self.seasonIsSpineContext(media_id)) w.writeAll(",\"season_is_spine\":true") catch return;
         if (stream_id) |sid| {
             w.writeAll(",\"stream_id\":") catch return;
-            std.json.encodeJsonString(sid, .{}, w) catch return;
+            std.json.Stringify.encodeJsonString(sid, .{}, w) catch return;
         }
         if (from_beginning) w.writeAll(",\"start_from_beginning\":true") catch return;
         if (resume_confirmed) w.writeAll(",\"resume_confirmed\":true") catch return;
         w.writeAll("}") catch return;
-        self.pushCommand(fbs.getWritten());
+        self.pushCommand(fbs.buffered());
     }
 
     /// `binge` marks a Play Next press or countdown expiry on the queue's own next episode: only
@@ -9849,11 +9849,11 @@ pub const AppState = struct {
         self.playback_stop_pending_secs = 0.0;
         self.rememberPlay(media_id, season, episode);
         var buf: [512]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"play_next_episode\",\"media_id\":") catch return;
-        std.json.encodeJsonString(media_id, .{}, w) catch return;
-        std.fmt.format(w, ",\"season\":{d},\"episode\":{d},\"mark_current_watched\":{s}", .{
+        std.json.Stringify.encodeJsonString(media_id, .{}, w) catch return;
+        w.print(",\"season\":{d},\"episode\":{d},\"mark_current_watched\":{s}", .{
             season,
             episode,
             if (mark_current_watched) "true" else "false",
@@ -9865,22 +9865,22 @@ pub const AppState = struct {
             if (self.playback_queue.payload) |*q| {
                 if (q.playbackId().len > 0) {
                     w.writeAll(",\"playback_id\":") catch return;
-                    std.json.encodeJsonString(q.playbackId(), .{}, w) catch return;
+                    std.json.Stringify.encodeJsonString(q.playbackId(), .{}, w) catch return;
                 }
             }
         }
         w.writeAll("}") catch return;
-        self.pushCommand(fbs.getWritten());
+        self.pushCommand(fbs.buffered());
     }
 
     fn emitLoadPlaybackSeason(self: *AppState, media_id: []const u8, season: u16) void {
         var buf: [384]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"load_playback_season\",\"media_id\":") catch return;
-        std.json.encodeJsonString(media_id, .{}, w) catch return;
-        std.fmt.format(w, ",\"season\":{d}}}", .{season}) catch return;
-        self.pushCommand(fbs.getWritten());
+        std.json.Stringify.encodeJsonString(media_id, .{}, w) catch return;
+        w.print(",\"season\":{d}}}", .{season}) catch return;
+        self.pushCommand(fbs.buffered());
     }
 
     fn emitPlayStream(self: *AppState, cand: *const types.StreamCandidate, from_beginning: bool, resume_confirmed: bool) void {
@@ -9915,24 +9915,24 @@ pub const AppState = struct {
     ) void {
         // 4 KB: signed Debrid URLs routinely exceed 1 KB and must never truncate.
         var buf: [4608]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"play_stream\",\"stream_id\":") catch return;
-        std.json.encodeJsonString(stream_id, .{}, w) catch return;
+        std.json.Stringify.encodeJsonString(stream_id, .{}, w) catch return;
         w.writeAll(",\"url\":") catch return;
-        std.json.encodeJsonString(url, .{}, w) catch return;
+        std.json.Stringify.encodeJsonString(url, .{}, w) catch return;
         w.writeAll(",\"title\":") catch return;
-        std.json.encodeJsonString(title, .{}, w) catch return;
+        std.json.Stringify.encodeJsonString(title, .{}, w) catch return;
         w.writeAll(",\"badge\":") catch return;
-        std.json.encodeJsonString(badge, .{}, w) catch return;
-        if (resolve_id) |rid| std.fmt.format(w, ",\"resolve_id\":{d}", .{rid}) catch return;
+        std.json.Stringify.encodeJsonString(badge, .{}, w) catch return;
+        if (resolve_id) |rid| w.print(",\"resolve_id\":{d}", .{rid}) catch return;
         if (from_beginning) w.writeAll(",\"start_from_beginning\":true") catch return;
         if (resume_confirmed) w.writeAll(",\"resume_confirmed\":true") catch return;
         w.writeAll("}") catch return;
         self.playback_stop_pending = false;
         self.playback_stop_pending_secs = 0.0;
         self.rememberPlay(media_id, season, episode);
-        self.pushCommand(fbs.getWritten());
+        self.pushCommand(fbs.buffered());
     }
 
     /// `framed == true` targets the Detail sheet's 16:9 cinema stage (`rect` in 1920x1080 virtual coords).
@@ -9940,42 +9940,42 @@ pub const AppState = struct {
         self.trailer_active = true;
         self.trailer_wait_secs = 0.0;
         var buf: [512]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"play_trailer\",\"media_id\":") catch return;
-        std.json.encodeJsonString(item.id, .{}, w) catch return;
-        std.fmt.format(w, ",\"muted\":{s}", .{if (muted) "true" else "false"}) catch return;
+        std.json.Stringify.encodeJsonString(item.id, .{}, w) catch return;
+        w.print(",\"muted\":{s}", .{if (muted) "true" else "false"}) catch return;
         if (framed) {
             const r = TRAILER_STAGE_RECT;
-            std.fmt.format(w, ",\"rect\":[{d},{d},{d},{d}]", .{
+            w.print(",\"rect\":[{d},{d},{d},{d}]", .{
                 @as(i32, @intFromFloat(r[0])), @as(i32, @intFromFloat(r[1])),
                 @as(i32, @intFromFloat(r[2])), @as(i32, @intFromFloat(r[3])),
             }) catch return;
         }
         w.writeAll("}") catch return;
-        self.pushCommand(fbs.getWritten());
+        self.pushCommand(fbs.buffered());
     }
 
     fn emitRemoveHistory(self: *AppState, media_id: []const u8) void {
         var buf: [256]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"remove_history\",\"media_id\":") catch return;
-        std.json.encodeJsonString(media_id, .{}, w) catch return;
+        std.json.Stringify.encodeJsonString(media_id, .{}, w) catch return;
         w.writeAll("}") catch return;
-        self.pushCommand(fbs.getWritten());
+        self.pushCommand(fbs.buffered());
     }
 
     fn emitRestoreHistory(self: *AppState, removal_id: []const u8, media_id: []const u8) void {
         var buf: [384]u8 = undefined;
-        var fbs = std.io.fixedBufferStream(&buf);
-        const w = fbs.writer();
+        var fbs: std.Io.Writer = .fixed(&buf);
+        const w = &fbs;
         w.writeAll("{\"cmd\":\"restore_history\",\"removal_id\":") catch return;
-        std.json.encodeJsonString(removal_id, .{}, w) catch return;
+        std.json.Stringify.encodeJsonString(removal_id, .{}, w) catch return;
         w.writeAll(",\"media_id\":") catch return;
-        std.json.encodeJsonString(media_id, .{}, w) catch return;
+        std.json.Stringify.encodeJsonString(media_id, .{}, w) catch return;
         w.writeAll("}") catch return;
-        self.pushCommand(fbs.getWritten());
+        self.pushCommand(fbs.buffered());
     }
 };
 
@@ -9999,7 +9999,7 @@ pub fn mediaIdsMatch(a: []const u8, b: []const u8) bool {
 
 fn isContinueWatchingRail(r: *const types.HomeRail) bool {
     return r.card_style == .landscape or
-        std.mem.indexOf(u8, r.id, "continue") != null or
+        std.mem.find(u8, r.id, "continue") != null or
         std.mem.eql(u8, r.section, "continue");
 }
 
@@ -10051,7 +10051,7 @@ pub fn isNativeWorkId(id: []const u8) bool {
 /// Parses a TMDb id ONLY from TMDb-prefixed legacy media ids (`movie:`, `series:`, `anime:`, `tv:`, `show:`).
 /// Never parses AniList (`al:`) or canonical work (`work:`) ids as TMDb ids.
 pub fn parseTrailingId(s: []const u8) u64 {
-    const colon = std.mem.indexOfScalar(u8, s, ':') orelse {
+    const colon = std.mem.findScalar(u8, s, ':') orelse {
         return std.fmt.parseInt(u64, s, 10) catch 0;
     };
     const prefix = s[0..colon];
@@ -10107,45 +10107,44 @@ pub fn escapeJsonNonAscii(allocator: std.mem.Allocator, src: []const u8) ![:0]u8
             break;
         }
     }
-    if (ascii) return allocator.dupeZ(u8, src);
+    if (ascii) return allocator.dupeSentinel(u8, src, 0);
 
-    var out = try std.ArrayList(u8).initCapacity(allocator, src.len + 32);
-    errdefer out.deinit();
-    const w = out.writer();
+    var out: std.ArrayList(u8) = try .initCapacity(allocator, src.len + 32);
+    errdefer out.deinit(allocator);
     var i: usize = 0;
     while (i < src.len) {
         const b = src[i];
         if (b < 0x80) {
-            try out.append(b);
+            try out.append(allocator, b);
             i += 1;
             continue;
         }
         const n = std.unicode.utf8ByteSequenceLength(b) catch {
-            try w.writeAll("\\ufffd");
+            try out.appendSlice(allocator, "\\ufffd");
             i += 1;
             continue;
         };
         if (i + n > src.len) {
-            try w.writeAll("\\ufffd");
+            try out.appendSlice(allocator, "\\ufffd");
             i += 1;
             continue;
         }
         const cp = std.unicode.utf8Decode(src[i .. i + n]) catch {
-            try w.writeAll("\\ufffd");
+            try out.appendSlice(allocator, "\\ufffd");
             i += 1;
             continue;
         };
         if (cp <= 0xFFFF) {
-            try std.fmt.format(w, "\\u{x:0>4}", .{@as(u16, @intCast(cp))});
+            try out.print(allocator, "\\u{x:0>4}", .{@as(u16, @intCast(cp))});
         } else {
             const v = cp - 0x10000;
             const hi: u16 = @intCast(0xD800 + (v >> 10));
             const lo: u16 = @intCast(0xDC00 + (v & 0x3FF));
-            try std.fmt.format(w, "\\u{x:0>4}\\u{x:0>4}", .{ hi, lo });
+            try out.print(allocator, "\\u{x:0>4}\\u{x:0>4}", .{ hi, lo });
         }
         i += n;
     }
-    return out.toOwnedSliceSentinel(0);
+    return out.toOwnedSliceSentinel(allocator, 0);
 }
 
 /// Converts JNI Modified UTF-8 (`GetStringUTFChars`: supplementary characters as CESU-8 surrogate
@@ -10160,13 +10159,13 @@ pub fn modifiedUtf8ToUtf8(allocator: std.mem.Allocator, src: []const u8) !?[]u8 
         }
     }
     if (!needs) return null;
-    var out = try std.ArrayList(u8).initCapacity(allocator, src.len);
-    errdefer out.deinit();
+    var out: std.ArrayList(u8) = try .initCapacity(allocator, src.len);
+    errdefer out.deinit(allocator);
     var i: usize = 0;
     while (i < src.len) {
         const b = src[i];
         if (b == 0xC0 and i + 1 < src.len and src[i + 1] == 0x80) {
-            try out.append(' '); // embedded NUL: never valid raw inside JSON
+            try out.append(allocator, ' '); // embedded NUL: never valid raw inside JSON
             i += 2;
             continue;
         }
@@ -10178,21 +10177,21 @@ pub fn modifiedUtf8ToUtf8(allocator: std.mem.Allocator, src: []const u8) !?[]u8 
                 const cp: u21 = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
                 var enc: [4]u8 = undefined;
                 const n = std.unicode.utf8Encode(cp, &enc) catch 0;
-                try out.appendSlice(enc[0..n]);
+                try out.appendSlice(allocator, enc[0..n]);
                 i += 6;
                 continue;
             }
-            try out.appendSlice("\xEF\xBF\xBD");
+            try out.appendSlice(allocator, "\xEF\xBF\xBD");
             i += 3;
             continue;
         }
         if (b == 0xED and i + 2 < src.len and (src[i + 1] & 0xF0) == 0xB0) {
-            try out.appendSlice("\xEF\xBF\xBD"); // lone low surrogate
+            try out.appendSlice(allocator, "\xEF\xBF\xBD"); // lone low surrogate
             i += 3;
             continue;
         }
-        try out.append(b);
+        try out.append(allocator, b);
         i += 1;
     }
-    return try out.toOwnedSlice();
+    return try out.toOwnedSlice(allocator);
 }

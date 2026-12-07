@@ -3,6 +3,8 @@
 **/target/
 client-tv/engine/zig-out/
 client-tv/engine/.zig-cache/
+# Zig 0.17 extracts fetched packages next to build.zig.zon (tarballs stay in ~/.cache/zig/p).
+client-tv/engine/zig-pkg/
 client-tv/android/.gradle/
 client-tv/android/build/
 client-tv/android/app/build/

@@ -12,6 +12,7 @@
 const std = @import("std");
 const abi = @import("web/abi.zig");
 const fb = @import("web/frame_block.zig");
+const clock = @import("core/clock.zig");
 
 const COLS: usize = 6;
 const WARMUP_STEPS: usize = 48;
@@ -43,10 +44,10 @@ const CATALOGS = [_]Catalog{
 };
 
 const TITLES = [_][]const u8{
-    "The Long Night of Saint Ambrose",     "Ochre",                        "A Quiet Arrangement in Blue",
-    "Northbound",                          "The Cartographer's Daughter",  "Rust & Ivory",
-    "Half Past the Hour of the Wolf",      "Teal",                         "Lanterns Over the Estuary",
-    "What the River Kept",                 "Basalt",                       "The Second Projectionist",
+    "The Long Night of Saint Ambrose", "Ochre",                       "A Quiet Arrangement in Blue",
+    "Northbound",                      "The Cartographer's Daughter", "Rust & Ivory",
+    "Half Past the Hour of the Wolf",  "Teal",                        "Lanterns Over the Estuary",
+    "What the River Kept",             "Basalt",                      "The Second Projectionist",
 };
 
 const DIRECTORS = [_][]const u8{ "Ines Varga", "Tomas Okonkwo-Reyes", "Hye-jin Sol", "Marguerite Delacroix-Ng", "Abel Thorne" };
@@ -108,15 +109,19 @@ fn writeItem(w: anytype, i: usize, cat: Catalog) !void {
     try w.writeByte('}');
 }
 
-fn buildHome(out: *std.ArrayList(u8)) !void {
-    const w = out.writer();
+fn buildHome(allocator: std.mem.Allocator, out: *std.ArrayList(u8)) !void {
+    var aw: std.Io.Writer.Allocating = .fromArrayList(allocator, out);
+    defer out.* = aw.toArrayList();
+    const w = &aw.writer;
     try w.writeAll("{\"generated_at\":\"2026-11-28T18:00:00Z\",\"brain_name\":\"Bench Brain\",\"rails\":[{\"id\":\"continue_watching\",\"section\":\"movies\",\"title\":\"Continue Watching\",\"card_style\":\"landscape\",\"items\":[");
     try w.writeAll("{\"id\":\"movie:693134\",\"ids\":{\"tmdb\":693134,\"imdb\":\"tt15239678\",\"trakt\":725216},\"kind\":\"movie\",\"title\":\"Dune: Part Two\",\"year\":2024,\"premiered\":\"2024-02-27\",\"overview\":\"Follow the mythic journey of Paul Atreides as he unites with Chani and the Fremen while on a path of revenge against the conspirators who destroyed his family.\",\"rating\":8.5,\"mdblist_score\":88,\"runtime_mins\":166,\"certification\":\"PG-13\",\"director\":\"Denis Villeneuve\",\"genres\":[\"Science Fiction\",\"Adventure\"],\"poster_path\":\"/api/v1/artwork/poster/dune2.jpg\",\"landscape_path\":\"/api/v1/artwork/landscape/dune2.jpg\",\"backdrop_path\":\"/api/v1/artwork/backdrop/dune2.jpg\",\"clearlogo_path\":\"/api/v1/artwork/clearlogo/dune2.svg\",\"trailer_youtube_key\":null,\"palette\":{\"focus_rgb\":[233,218,187],\"ambient_rgb\":[24,19,16],\"on_focus_rgb\":[18,16,14]},\"progress\":{\"media_id\":\"movie:693134\",\"kind\":\"movie\",\"title\":\"Dune: Part Two\",\"season\":null,\"episode\":null,\"position_secs\":3600.0,\"duration_secs\":9960.0,\"percent\":36.25,\"watched\":false,\"last_played\":\"2026-11-28T17:45:00Z\"}}");
     try w.writeAll("]}]}");
 }
 
-fn buildFeed(out: *std.ArrayList(u8), feed_key: []const u8, cat: Catalog) !void {
-    const w = out.writer();
+fn buildFeed(allocator: std.mem.Allocator, out: *std.ArrayList(u8), feed_key: []const u8, cat: Catalog) !void {
+    var aw: std.Io.Writer.Allocating = .fromArrayList(allocator, out);
+    defer out.* = aw.toArrayList();
+    const w = &aw.writer;
     try w.print("{{\"feed\":\"{s}\",\"title\":\"Trending Movies\",\"section\":\"movies\",\"page\":1,\"has_more\":false,\"items\":[", .{feed_key});
     for (0..cat.count) |i| {
         if (i > 0) try w.writeByte(',');
@@ -142,7 +147,7 @@ fn lenPrefixed(ptr: [*]const u8) []const u8 {
 }
 
 const Revs = struct {
-    last: [fb.REGION_COUNT]u32 = [_]u32{0} ** fb.REGION_COUNT,
+    last: [fb.REGION_COUNT]u32 = @splat(0),
 
     /// Same diff `CoreHost.dirtyRegionMask` performs against the FrameBlock.
     fn dirtyMask(self: *Revs, block: *const fb.FrameBlock) u32 {
@@ -200,11 +205,11 @@ fn fail(comptime fmt: []const u8, args: anytype) noreturn {
 fn extractFeedKey(cmds: []const u8, buf: []u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, cmds, 0);
     while (it.next()) |cmd| {
-        if (std.mem.indexOf(u8, cmd, "\"load_feed\"") == null) continue;
+        if (std.mem.find(u8, cmd, "\"load_feed\"") == null) continue;
         const key = "\"feed\":\"";
-        const at = std.mem.indexOf(u8, cmd, key) orelse continue;
+        const at = std.mem.find(u8, cmd, key) orelse continue;
         const rest = cmd[at + key.len ..];
-        const end = std.mem.indexOfScalar(u8, rest, '"') orelse continue;
+        const end = std.mem.findScalar(u8, rest, '"') orelse continue;
         if (end > buf.len) continue;
         @memcpy(buf[0..end], rest[0..end]);
         return buf[0..end];
@@ -231,7 +236,7 @@ fn idleTickUs(allocator: std.mem.Allocator, refresh_interval: ?f32) !f64 {
     }
     var revs = Revs{};
     var best: u64 = std.math.maxInt(u64);
-    var timer = try std.time.Timer.start();
+    var timer = clock.Stopwatch.start();
     for (0..ROUNDS) |_| {
         core.onDpad(DPAD_RIGHT, false);
         const t0 = timer.read();
@@ -254,10 +259,10 @@ fn enterWall(allocator: std.mem.Allocator, cat: Catalog) !*abi.WasmCore {
     errdefer core.deinit();
     core.state.clock.setFixed(21, 15);
 
-    var json = std.ArrayList(u8).init(allocator);
-    defer json.deinit();
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(allocator);
 
-    try buildHome(&json);
+    try buildHome(allocator, &json);
     try feed(core, .home, json.items);
     _ = core.tick(1.0 / 60.0);
     _ = core.drainCommands();
@@ -271,7 +276,7 @@ fn enterWall(allocator: std.mem.Allocator, cat: Catalog) !*abi.WasmCore {
         fail("{s}Trending tab did not request a feed", .{cat.prefix});
 
     json.clearRetainingCapacity();
-    try buildFeed(&json, feed_key, cat);
+    try buildFeed(allocator, &json, feed_key, cat);
     try feed(core, .feed, json.items);
     _ = core.tick(1.0 / 60.0);
     core.onDpad(DPAD_DOWN, false);
@@ -311,7 +316,7 @@ fn runCatalog(allocator: std.mem.Allocator, cat: Catalog) !Result {
     const hero_region: fb.Region = if (HAS_HERO_REGION) @field(fb.Region, "hero") else .browse;
     var needle_buf: [192]u8 = undefined;
 
-    var timer = try std.time.Timer.start();
+    var timer = clock.Stopwatch.start();
     for (0..WARMUP_STEPS + cat.steps) |step| {
         const code = mower.next();
         const t0 = timer.read();
@@ -339,7 +344,7 @@ fn runCatalog(allocator: std.mem.Allocator, cat: Catalog) !Result {
         if (HAS_GRID_REGION and (mask & @field(fb.Region, "grid").bit()) != 0) res.dirty_grid += 1;
         if ((mask & hero_region.bit()) != 0) {
             const needle = std.fmt.bufPrint(&needle_buf, if (HAS_HERO_REGION) "\"hero\":{{\"item\":{{\"id\":\"{s}\"" else "\"hero\":{{\"id\":\"{s}\"", .{item.id}) catch unreachable;
-            if (std.mem.indexOf(u8, payload, needle) != null) res.dirty_hero += 1;
+            if (std.mem.find(u8, payload, needle) != null) res.dirty_hero += 1;
         }
     }
 
@@ -353,11 +358,14 @@ fn runCatalog(allocator: std.mem.Allocator, cat: Catalog) !Result {
     return res;
 }
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     // Size-class free lists, like the `wasm_allocator` the shipped core uses.
     const allocator = std.heap.smp_allocator;
 
-    const out = std.io.getStdOut().writer();
+    var stdout_buf: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(init.io, &stdout_buf);
+    const out = &stdout.interface;
+    defer out.flush() catch {};
     try out.print("webos-bench: abi_version={d} region_count={d} hero_region={} grid_region={} rounds={d}\n", .{ abi.ABI_VERSION, fb.REGION_COUNT, HAS_HERO_REGION, HAS_GRID_REGION, ROUNDS });
     for (CATALOGS) |cat| {
         var r = try runCatalog(allocator, cat);

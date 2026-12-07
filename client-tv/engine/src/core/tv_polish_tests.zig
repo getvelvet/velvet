@@ -15,8 +15,8 @@ fn drain(app: *state.AppState) void {
 fn expectSeek(app: *state.AppState, needle: []const u8) !void {
     while (app.popCommand()) |cmd| {
         defer app.allocator.free(cmd);
-        if (std.mem.indexOf(u8, cmd, "\"cmd\":\"seek\"") == null) continue;
-        if (std.mem.indexOf(u8, cmd, needle) == null) {
+        if (std.mem.find(u8, cmd, "\"cmd\":\"seek\"") == null) continue;
+        if (std.mem.find(u8, cmd, needle) == null) {
             std.debug.print("expected seek containing {s}, got {s}\n", .{ needle, cmd });
             return error.UnexpectedCommand;
         }
@@ -29,7 +29,7 @@ fn expectSeek(app: *state.AppState, needle: []const u8) !void {
 fn expectCmd(app: *state.AppState, needle: []const u8) !void {
     while (app.popCommand()) |cmd| {
         defer app.allocator.free(cmd);
-        if (std.mem.indexOf(u8, cmd, needle) != null) return;
+        if (std.mem.find(u8, cmd, needle) != null) return;
     }
     std.debug.print("expected a command containing {s}\n", .{needle});
     return error.ExpectedCommand;
@@ -38,7 +38,7 @@ fn expectCmd(app: *state.AppState, needle: []const u8) !void {
 fn expectNoCmd(app: *state.AppState, needle: []const u8) !void {
     while (app.popCommand()) |cmd| {
         defer app.allocator.free(cmd);
-        if (std.mem.indexOf(u8, cmd, needle) != null) {
+        if (std.mem.find(u8, cmd, needle) != null) {
             std.debug.print("unexpected command {s}\n", .{cmd});
             return error.UnexpectedCommand;
         }
@@ -460,7 +460,7 @@ test "Episode ratings: anime work units (shell-adapted) carry scores into the ep
 fn expectMarkCmd(app: *state.AppState, want: []const u8) !void {
     while (app.popCommand()) |cmd| {
         defer app.allocator.free(cmd);
-        if (std.mem.indexOf(u8, cmd, "\"cmd\":\"mark_watched\"") == null) continue;
+        if (std.mem.find(u8, cmd, "\"cmd\":\"mark_watched\"") == null) continue;
         try t.expectEqualStrings(want, cmd);
         return;
     }
@@ -838,7 +838,7 @@ test "Translate foreign dialogue: OK toggles, Column 3 selects, patch hydrates a
     app.selectSettingsOption(.sub_translate_foreign, 1);
     const cmd = app.popCommand().?;
     defer t.allocator.free(cmd);
-    try t.expect(std.mem.indexOf(u8, cmd, "\"cmd\":\"set_subtitle_settings\"") != null);
+    try t.expect(std.mem.find(u8, cmd, "\"cmd\":\"set_subtitle_settings\"") != null);
     try t.expect(std.mem.endsWith(u8, cmd, "\"speaker_sfx\":true,\"translate_foreign\":false}"));
 
     const off = try json_parse.parseSettingsPatch(t.allocator, "{\"translate_foreign\":false}");

@@ -3,18 +3,14 @@ const kiln_build = @import("kiln");
 
 const DEFAULT_NDK_VERSION = "27.2.12479018";
 
-fn pathExists(path: []const u8) bool {
+fn pathExists(io: std.Io, path: []const u8) bool {
     if (path.len == 0) return false;
-    if (std.fs.path.isAbsolute(path)) {
-        std.fs.accessAbsolute(path, .{}) catch return false;
-        return true;
-    }
-    std.fs.cwd().access(path, .{}) catch return false;
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
     return true;
 }
 
 fn hasSysrootHeaders(b: *std.Build, sysroot: []const u8) bool {
-    return pathExists(b.fmt("{s}/usr/include", .{sysroot}));
+    return pathExists(b.graph.io, b.fmt("{s}/usr/include", .{sysroot}));
 }
 
 fn parseNdkVersion(name: []const u8) ?[4]u64 {
@@ -45,30 +41,28 @@ fn isNewerNdkName(candidate: []const u8, current: []const u8) bool {
 }
 
 fn resolveSysrootFromNdk(b: *std.Build, ndk_raw: []const u8, host_tag: []const u8) ?[]const u8 {
-    const ndk = std.mem.trimRight(u8, ndk_raw, "/\\");
+    const ndk = std.mem.trimEnd(u8, ndk_raw, "/\\");
     if (ndk.len == 0) return null;
     const candidate = b.fmt("{s}/toolchains/llvm/prebuilt/{s}/sysroot", .{ ndk, host_tag });
     return if (hasSysrootHeaders(b, candidate)) candidate else null;
 }
 
 fn resolveSysrootFromSdk(b: *std.Build, sdk_raw: []const u8, host_tag: []const u8) ?[]const u8 {
-    const sdk = std.mem.trimRight(u8, sdk_raw, "/\\");
+    const sdk = std.mem.trimEnd(u8, sdk_raw, "/\\");
     if (sdk.len == 0) return null;
 
     const default_candidate = b.fmt("{s}/ndk/{s}/toolchains/llvm/prebuilt/{s}/sysroot", .{ sdk, DEFAULT_NDK_VERSION, host_tag });
     if (hasSysrootHeaders(b, default_candidate)) return default_candidate;
 
     const ndk_root = b.fmt("{s}/ndk", .{sdk});
-    var dir = (if (std.fs.path.isAbsolute(ndk_root))
-        std.fs.openDirAbsolute(ndk_root, .{ .iterate = true })
-    else
-        std.fs.cwd().openDir(ndk_root, .{ .iterate = true })) catch return null;
-    defer dir.close();
+    const io = b.graph.io;
+    var dir = std.Io.Dir.cwd().openDir(io, ndk_root, .{ .iterate = true }) catch return null;
+    defer dir.close(io);
 
     var best_name: ?[]const u8 = null;
     var best_sysroot: ?[]const u8 = null;
     var it = dir.iterate();
-    while (it.next() catch null) |entry| {
+    while (it.next(io) catch null) |entry| {
         if (entry.name.len == 0 or entry.name[0] == '.') continue;
         if (entry.kind != .directory and entry.kind != .sym_link and entry.kind != .unknown) continue;
         const candidate = b.fmt("{s}/{s}/toolchains/llvm/prebuilt/{s}/sysroot", .{ ndk_root, entry.name, host_tag });
@@ -83,7 +77,7 @@ fn resolveSysrootFromSdk(b: *std.Build, sdk_raw: []const u8, host_tag: []const u
 
 fn resolveNdkSysroot(b: *std.Build) ?[]const u8 {
     if (b.option([]const u8, "ndk-sysroot", "Path to Android NDK LLVM sysroot")) |opt| {
-        const trimmed = std.mem.trimRight(u8, opt, "/\\");
+        const trimmed = std.mem.trimEnd(u8, opt, "/\\");
         if (trimmed.len > 0) return trimmed;
     }
 
@@ -96,8 +90,7 @@ fn resolveNdkSysroot(b: *std.Build) ?[]const u8 {
         else => return null,
     };
 
-    var env_map = std.process.getEnvMap(b.allocator) catch return null;
-    defer env_map.deinit();
+    const env_map = &b.graph.environ_map;
 
     for ([_][]const u8{ "ANDROID_NDK_HOME", "ANDROID_NDK_ROOT" }) |env_name| {
         if (env_map.get(env_name)) |ndk| {
@@ -114,7 +107,7 @@ fn resolveNdkSysroot(b: *std.Build) ?[]const u8 {
     switch (host_os) {
         .linux => {
             if (env_map.get("HOME")) |home| {
-                const trimmed = std.mem.trimRight(u8, home, "/\\");
+                const trimmed = std.mem.trimEnd(u8, home, "/\\");
                 if (trimmed.len > 0) {
                     const sdk = b.fmt("{s}/Android/Sdk", .{trimmed});
                     if (resolveSysrootFromSdk(b, sdk, host_tag)) |sysroot| return sysroot;
@@ -123,7 +116,7 @@ fn resolveNdkSysroot(b: *std.Build) ?[]const u8 {
         },
         .macos => {
             if (env_map.get("HOME")) |home| {
-                const trimmed = std.mem.trimRight(u8, home, "/\\");
+                const trimmed = std.mem.trimEnd(u8, home, "/\\");
                 if (trimmed.len > 0) {
                     const sdk = b.fmt("{s}/Library/Android/sdk", .{trimmed});
                     if (resolveSysrootFromSdk(b, sdk, host_tag)) |sysroot| return sysroot;
@@ -132,14 +125,14 @@ fn resolveNdkSysroot(b: *std.Build) ?[]const u8 {
         },
         .windows => {
             if (env_map.get("LOCALAPPDATA")) |local_app_data| {
-                const trimmed = std.mem.trimRight(u8, local_app_data, "/\\");
+                const trimmed = std.mem.trimEnd(u8, local_app_data, "/\\");
                 if (trimmed.len > 0) {
                     const sdk = b.fmt("{s}/Android/Sdk", .{trimmed});
                     if (resolveSysrootFromSdk(b, sdk, host_tag)) |sysroot| return sysroot;
                 }
             }
             if (env_map.get("USERPROFILE")) |user_profile| {
-                const trimmed = std.mem.trimRight(u8, user_profile, "/\\");
+                const trimmed = std.mem.trimEnd(u8, user_profile, "/\\");
                 if (trimmed.len > 0) {
                     const sdk = b.fmt("{s}/AppData/Local/Android/Sdk", .{trimmed});
                     if (resolveSysrootFromSdk(b, sdk, host_tag)) |sysroot| return sysroot;
@@ -166,23 +159,36 @@ pub fn build(b: *std.Build) void {
     //    writes `velvet_atlas.bin` (`KLA1`: metrics + kerning + EAC R11 + LZ4), embedded as
     //    `baked_atlas`. Regenerated automatically when fonts change; no .ttf ships on device.
     // -------------------------------------------------------------------------
+    const letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     const baked_atlas = kiln_build.addBakeAtlasStep(b, kiln_host_dep.artifact("kiln-bake-atlas"), .{
         .output_name = "velvet_atlas.bin",
         .width = 2048,
         .max_height = 2048,
         .min_space_em = 0.0,
         .fonts = &.{
-            // 0: FONT_ID_REGULAR — Plus Jakarta Sans Regular 400
-            .{ .path = b.path("assets/PlusJakartaSans-Regular.ttf"), .sizes = "18,20,22,23,25,26,30" },
-            // 1: FONT_ID_BOLD — Plus Jakarta Sans Bold 700
-            .{ .path = b.path("assets/PlusJakartaSans-Bold.ttf"), .sizes = "18,20,22,24,25,26,32" },
-            // 2: FONT_ID_TITLE — Fraunces Soft SemiBold 600
+            // 0: Jakarta Regular. Keep the exact synopsis (23px) and metadata (25px) rasters.
+            .{ .path = b.path("assets/PlusJakartaSans-Regular.ttf"), .sizes = "20,22,23,25,26" },
+            // 1: Jakarta Bold. Arbitrary 24px button/track labels downsample the full 25px face.
+            .{
+                .path = b.path("assets/PlusJakartaSans-Bold.ttf"),
+                .sizes = "20,22,25",
+                .subset_sizes = &.{
+                    .{ .sizes = "23", .chars = "[distant rain]" }, // high-contrast SFX
+                    .{ .sizes = "26", .chars = letters ++ " []:." }, // browse tabs and SFX
+                    .{ .sizes = "29", .chars = "MARA: Leave the lamp burning tonight. Stay close." }, // high-contrast dialogue
+                },
+            },
+            // 2: Fraunces title fitting can land on any of these faces with arbitrary catalog text.
             .{ .path = b.path("assets/Fraunces-SoftSemiBold.ttf"), .sizes = "26,30,36,40,44,48,64" },
-            // 3: FONT_ID_MONO — JetBrains Mono Medium 500 (64px pair-code subset)
+            // 3: JetBrains Mono. Both 20px and 22px can show a version from BrainUpdate.setVersion.
             .{
                 .path = b.path("assets/JetBrainsMono-Medium.ttf"),
-                .sizes = "20,22,24",
-                .subset_sizes = &.{.{ .sizes = "64", .chars = "0123456789 -?" }},
+                .sizes = "22,24",
+                .subset = letters ++ "0123456789.+-: …?",
+                .subset_sizes = &.{
+                    .{ .sizes = "24", .chars = "0123456789: /·Ends atAPM?" }, // clock and pause timeline
+                    .{ .sizes = "64", .chars = "0123456789 -?" }, // pairing at 48px and 64px
+                },
             },
             // 4: FONT_ID_BRAND — Fraunces Soft SemiBold 600 (lowercase "velvet" wordmark only)
             .{ .path = b.path("assets/Fraunces-SoftSemiBold.ttf"), .sizes = "36", .subset = "velt?" },
@@ -192,14 +198,24 @@ pub fn build(b: *std.Build) void {
     bake_step.dependOn(&b.addInstallFile(baked_atlas, "velvet_atlas.bin").step);
 
     // -------------------------------------------------------------------------
+    // C headers: Zig 0.17 removed `@cImport`, so libc's `time.h` is translated per target
+    // (`time_t` is 32-bit on armv7 bionic) and imported as `c_time` by `src/core/clock.zig`.
+    // -------------------------------------------------------------------------
+    const host_c_time = b.addTranslateC(.{
+        .root_source_file = b.path("src/c/velvet_time.h"),
+        .target = b.graph.host,
+        .optimize = optimize,
+    }).createModule();
+
+    // -------------------------------------------------------------------------
     // 1. `zig build test` — Renderer/Clay-free core unit tests + LZ4 + text/UI tests
     // -------------------------------------------------------------------------
-    const core_tests = b.addTest(.{
+    const core_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/core/test_root.zig"),
         .target = b.graph.host,
         .optimize = optimize,
-    });
-    core_tests.root_module.addImport("kiln-core", kiln_core_mod);
+        .imports = &.{.{ .name = "kiln-core", .module = kiln_core_mod }},
+    }) });
     core_tests.root_module.addAnonymousImport("contract_home", .{ .root_source_file = b.path("../../testdata/contract/home.json") });
     core_tests.root_module.addAnonymousImport("contract_feed", .{ .root_source_file = b.path("../../testdata/contract/feed.json") });
     core_tests.root_module.addAnonymousImport("contract_series", .{ .root_source_file = b.path("../../testdata/contract/series.json") });
@@ -209,71 +225,107 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run Velvet core, LZ4, text/UI, and web ABI unit tests");
     test_step.dependOn(&run_core_tests.step);
 
-    const pointer_tests = b.addTest(.{
+    const pointer_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/core/pointer.zig"),
         .target = b.graph.host,
         .optimize = optimize,
-    });
-    pointer_tests.root_module.addImport("kiln-core", kiln_core_mod);
+        .imports = &.{.{ .name = "kiln-core", .module = kiln_core_mod }},
+    }) });
     const run_pointer_tests = b.addRunArtifact(pointer_tests);
     test_step.dependOn(&run_pointer_tests.step);
 
     // CPU-only text atlas tests (glyph coverage, kerning, tracking, UTF-8 metrics) — no GL context needed.
-    const text_tests = b.addTest(.{
+    const text_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/text_tests.zig"),
         .target = b.graph.host,
         .optimize = optimize,
-    });
-    text_tests.root_module.addImport("kiln", kiln_host_mod);
-    text_tests.root_module.addImport("kiln-core", kiln_core_mod);
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "kiln", .module = kiln_host_mod },
+            .{ .name = "kiln-core", .module = kiln_core_mod },
+            .{ .name = "c_time", .module = host_c_time },
+        },
+    }) });
     text_tests.root_module.addAnonymousImport("baked_atlas", .{ .root_source_file = baked_atlas });
-    text_tests.linkLibC();
     const run_text_tests = b.addRunArtifact(text_tests);
     test_step.dependOn(&run_text_tests.step);
 
     // webOS/Tizen Wasm ABI layer (dirty-region snapshots, hero/grid split) on the host.
-    const web_tests = b.addTest(.{
+    const web_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = b.path("src/web_tests.zig"),
         .target = b.graph.host,
         .optimize = optimize,
-    });
-    web_tests.root_module.addImport("kiln-core", kiln_core_mod);
+        .imports = &.{.{ .name = "kiln-core", .module = kiln_core_mod }},
+    }) });
     const run_web_tests = b.addRunArtifact(web_tests);
     test_step.dependOn(&run_web_tests.step);
 
     // -------------------------------------------------------------------------
     // 2. `zig build` — Linux headless EGL + GLES 3.2 simulator (`velvet-sim`)
+    //    `kiln-agent` is imported here only. Android and Wasm modules below do not
+    //    see it. `-Dsim-mcp=false` drops the import and rejects `--mcp`/`--ndjson`.
     // -------------------------------------------------------------------------
+    const sim_mcp = b.option(bool, "sim-mcp", "Embed opt-in velvet-sim --mcp/--ndjson (host only; default true)") orelse true;
     const sim = b.addExecutable(.{
         .name = "velvet-sim",
-        .root_source_file = b.path("src/sim_main.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
-        .strip = optimize == .ReleaseFast,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/sim_main.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .strip = optimize == .fast,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "kiln", .module = kiln_host_mod },
+                .{ .name = "kiln-core", .module = kiln_core_mod },
+                .{ .name = "c_time", .module = host_c_time },
+            },
+        }),
     });
-    sim.root_module.addImport("kiln", kiln_host_mod);
-    sim.root_module.addImport("kiln-core", kiln_core_mod);
+    if (sim_mcp) sim.root_module.addImport("kiln-agent", kiln_host_dep.module("kiln-agent"));
+    const sim_opts = b.addOptions();
+    sim_opts.addOption(bool, "sim_mcp", sim_mcp);
+    sim.root_module.addOptions("build_options", sim_opts);
     sim.root_module.addAnonymousImport("baked_atlas", .{ .root_source_file = baked_atlas });
-    // The simulator's own synthetic Clearlogos rasterize with Plus Jakarta Sans Bold (host only).
+    // The simulator's own synthetic Clearlogos rasterize with Plus Jakarta Sans Bold (host only)
+    // through Kiln's bundled `stb_truetype` (hand-declared externs in `src/platform/sim.zig`).
     sim.root_module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/PlusJakartaSans-Bold.ttf") });
-    sim.addIncludePath(b.path("deps"));
-    sim.addCSourceFiles(.{
-        .files = &.{"deps/stb_truetype_impl.c"},
+    sim.root_module.addCSourceFiles(.{
+        .root = kiln_host_dep.path("deps"),
+        .files = &.{"stb_truetype_impl.c"},
         .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-ffunction-sections", "-fdata-sections" },
     });
     sim.link_gc_sections = true;
-    sim.linkLibC();
-    sim.linkSystemLibrary("EGL");
-    sim.linkSystemLibrary("GLESv2");
-    sim.linkSystemLibrary("m");
+    sim.root_module.linkSystemLibrary("EGL", .{});
+    sim.root_module.linkSystemLibrary("GLESv2", .{});
+    sim.root_module.linkSystemLibrary("m", .{});
     b.installArtifact(sim);
 
     const run_sim = b.addRunArtifact(sim);
     run_sim.step.dependOn(b.getInstallStep());
     // `zig build sim -- --real-art <dir>` captures real TMDb artwork fixtures.
-    if (b.args) |args| run_sim.addArgs(args);
+    run_sim.addPassthruArgs();
     const sim_step = b.step("sim", "Run velvet-sim headless capture");
     sim_step.dependOn(&run_sim.step);
+
+    if (sim_mcp) {
+        const mcp_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("src/sim_mcp_tests.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "kiln", .module = kiln_host_mod },
+                .{ .name = "kiln-core", .module = kiln_core_mod },
+                .{ .name = "c_time", .module = host_c_time },
+                .{ .name = "kiln-agent", .module = kiln_host_dep.module("kiln-agent") },
+            },
+        }) });
+        mcp_tests.root_module.addAnonymousImport("baked_atlas", .{ .root_source_file = baked_atlas });
+        mcp_tests.root_module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/PlusJakartaSans-Bold.ttf") });
+        mcp_tests.root_module.linkSystemLibrary("m", .{});
+        const run_mcp_tests = b.addRunArtifact(mcp_tests);
+        test_step.dependOn(&run_mcp_tests.step);
+    }
 
     const ndk_sysroot = resolveNdkSysroot(b);
 
@@ -292,7 +344,7 @@ pub fn build(b: *std.Build) void {
             .cpu_model = .{ .explicit = &std.Target.arm.cpu.generic },
             .cpu_features_add = std.Target.arm.featureSet(&.{ .v7a, .vfp3, .neon }),
         }),
-        .optimize = if (optimize == .Debug) .ReleaseFast else optimize,
+        .optimize = if (optimize == .debug) .fast else optimize,
     });
 
     // -------------------------------------------------------------------------
@@ -308,7 +360,7 @@ pub fn build(b: *std.Build) void {
             .abi = .android,
             .android_api_level = 28,
         }),
-        .optimize = if (optimize == .Debug) .ReleaseFast else optimize,
+        .optimize = if (optimize == .debug) .fast else optimize,
     });
 
     // -------------------------------------------------------------------------
@@ -324,15 +376,36 @@ pub fn build(b: *std.Build) void {
     // -------------------------------------------------------------------------
     const webos_bench = b.addExecutable(.{
         .name = "velvet-webos-bench",
-        .root_source_file = b.path("src/webos_bench.zig"),
-        .target = b.graph.host,
-        .optimize = optimize,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/webos_bench.zig"),
+            .target = b.graph.host,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "kiln-core", .module = kiln_core_mod }},
+        }),
     });
-    webos_bench.root_module.addImport("kiln-core", kiln_core_mod);
     const run_webos_bench = b.addRunArtifact(webos_bench);
     const webos_bench_step = b.step("webos-bench", "Run the webOS Wasm core snapshot/tick microbench");
     webos_bench_step.dependOn(&run_webos_bench.step);
 }
+
+/// The webOS/Tizen shell's complete Wasm ABI: these 14 functions plus linear `memory`.
+/// Explicit exports (instead of `rdynamic`) keep safe-mode ubsan runtime symbols out.
+const wasm_exports: []const []const u8 = &.{
+    "velvet_abi_version",
+    "velvet_init",
+    "velvet_input_buffer",
+    "velvet_feed",
+    "velvet_feed_failed",
+    "velvet_playback_clock",
+    "velvet_dpad",
+    "velvet_seek_input",
+    "velvet_pointer",
+    "velvet_tick",
+    "velvet_frame_block",
+    "velvet_snapshot",
+    "velvet_drain_commands",
+    "velvet_poll_nav_sound",
+};
 
 fn addWasmCore(b: *std.Build, step: *std.Build.Step, kiln_core_mod: *std.Build.Module) void {
     const mvp_target = b.resolveTargetQuery(.{
@@ -340,49 +413,45 @@ fn addWasmCore(b: *std.Build, step: *std.Build.Step, kiln_core_mod: *std.Build.M
         .os_tag = .freestanding,
         .cpu_model = .{ .explicit = &std.Target.wasm.cpu.mvp },
     });
-    const mvp = b.addExecutable(.{
-        .name = "velvet_core",
-        .root_source_file = b.path("src/wasm_main.zig"),
-        .target = mvp_target,
-        .optimize = .ReleaseSmall,
-        .strip = true,
-    });
-    mvp.root_module.addImport("kiln-core", kiln_core_mod);
-    mvp.entry = .disabled;
-    mvp.rdynamic = true;
-    mvp.max_memory = 64 * 1024 * 1024;
-    const install_mvp = b.addInstallFileWithDir(mvp.getEmittedBin(), .{ .custom = "web" }, "velvet_core.wasm");
-    step.dependOn(&install_mvp.step);
-
     const simd_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,
         .cpu_model = .{ .explicit = &std.Target.wasm.cpu.generic },
         .cpu_features_add = std.Target.wasm.featureSet(&.{.simd128}),
     });
-    const simd = b.addExecutable(.{
-        .name = "velvet_core_simd",
-        .root_source_file = b.path("src/wasm_main.zig"),
-        .target = simd_target,
-        .optimize = .ReleaseSmall,
-        .strip = true,
-    });
-    simd.root_module.addImport("kiln-core", kiln_core_mod);
-    simd.entry = .disabled;
-    simd.rdynamic = true;
-    simd.max_memory = 64 * 1024 * 1024;
-    const install_simd = b.addInstallFileWithDir(simd.getEmittedBin(), .{ .custom = "web" }, "velvet_core_simd.wasm");
-    step.dependOn(&install_simd.step);
+    for ([_]struct { name: []const u8, target: std.Build.ResolvedTarget }{
+        .{ .name = "velvet_core", .target = mvp_target },
+        .{ .name = "velvet_core_simd", .target = simd_target },
+    }) |variant| {
+        const exe = b.addExecutable(.{
+            .name = variant.name,
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/wasm_main.zig"),
+                .target = variant.target,
+                .optimize = .small,
+                .strip = true,
+                .link_libc = false,
+                .imports = &.{.{ .name = "kiln-core", .module = kiln_core_mod }},
+            }),
+        });
+        exe.entry = .disabled;
+        exe.root_module.export_symbol_names = wasm_exports;
+        exe.max_memory = 64 * 1024 * 1024;
+        const install = b.addInstallFileWithDir(exe.getEmittedBin(), .{ .custom = "web" }, b.fmt("{s}.wasm", .{variant.name}));
+        step.dependOn(&install.step);
+    }
 
     const gen = b.addExecutable(.{
         .name = "gen_layout",
-        .root_source_file = b.path("src/gen_layout_main.zig"),
-        .target = b.graph.host,
-        .optimize = .ReleaseSafe,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/gen_layout_main.zig"),
+            .target = b.graph.host,
+            .optimize = .safe,
+            .imports = &.{.{ .name = "kiln-core", .module = kiln_core_mod }},
+        }),
     });
-    gen.root_module.addImport("kiln-core", kiln_core_mod);
     const run_gen = b.addRunArtifact(gen);
-    const out_js = run_gen.addOutputFileArg("abi_layout.js");
+    const out_js = run_gen.addOutputFileArg2("abi_layout.js", .{});
     const install_js = b.addInstallFileWithDir(out_js, .{ .custom = "web" }, "abi_layout.js");
     step.dependOn(&install_js.step);
 }
@@ -391,7 +460,7 @@ const AndroidBuildSpec = struct {
     out_subdir: []const u8,
     triple_dir: []const u8,
     target: std.Build.ResolvedTarget,
-    optimize: std.builtin.OptimizeMode,
+    optimize: std.lang.Optimize,
 };
 
 fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot_opt: ?[]const u8, baked_atlas: std.Build.LazyPath, spec: AndroidBuildSpec) void {
@@ -410,12 +479,15 @@ fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot_opt: ?[
         \\crt_dir={s}
         \\msvc_lib_dir=
         \\kernel32_lib_dir=
-        \\gcc_dir=
+        \\cc_dir={s}
+        \\darwin_sdk_dir=
         \\
-    , .{ include_dir, sys_include_dir, crt_dir });
+    , .{ include_dir, sys_include_dir, crt_dir, crt_dir });
 
     const wf = b.addWriteFiles();
     const libc_file = wf.add(b.fmt("libc-{s}.txt", .{spec.out_subdir}), libc_contents);
+    const include_path = b.graph.cwdRelativePath(include_dir);
+    const sys_include_path = b.graph.cwdRelativePath(sys_include_dir);
 
     const kiln_android_dep = b.dependency("kiln", .{
         .target = spec.target,
@@ -424,30 +496,43 @@ fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot_opt: ?[
     });
     const kiln_mod = kiln_android_dep.module("kiln");
     const kiln_core_mod = kiln_android_dep.module("kiln-core");
-    kiln_mod.addSystemIncludePath(.{ .cwd_relative = include_dir });
-    kiln_mod.addSystemIncludePath(.{ .cwd_relative = sys_include_dir });
+    kiln_mod.addSystemIncludePath(include_path);
+    kiln_mod.addSystemIncludePath(sys_include_path);
 
-    const lib = b.addSharedLibrary(.{
+    // Bionic headers translated against the exact Android target so `jni.jint`/`jlong` and
+    // `time_t` (32-bit on armv7) match the NDK ABI. Zig cannot provide bionic itself, so the
+    // translation is libc-free with the NDK sysroot as system include paths.
+    const c_jni = addAndroidTranslateC(b, "src/c/velvet_jni.h", spec, include_path, sys_include_path);
+    const c_time = addAndroidTranslateC(b, "src/c/velvet_time.h", spec, include_path, sys_include_path);
+
+    const lib = b.addLibrary(.{
+        .linkage = .dynamic,
         .name = "velvet_engine",
-        .root_source_file = b.path("src/android_main.zig"),
-        .target = spec.target,
-        .optimize = spec.optimize,
-        .strip = spec.optimize == .ReleaseFast,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/android_main.zig"),
+            .target = spec.target,
+            .optimize = spec.optimize,
+            .strip = spec.optimize == .fast,
+            .link_libc = true,
+            .imports = &.{
+                .{ .name = "kiln", .module = kiln_mod },
+                .{ .name = "kiln-core", .module = kiln_core_mod },
+                .{ .name = "c_jni", .module = c_jni },
+                .{ .name = "c_time", .module = c_time },
+            },
+        }),
     });
-    lib.root_module.addImport("kiln", kiln_mod);
-    lib.root_module.addImport("kiln-core", kiln_core_mod);
     lib.root_module.addAnonymousImport("baked_atlas", .{ .root_source_file = baked_atlas });
 
     lib.setLibCFile(libc_file);
-    lib.addSystemIncludePath(.{ .cwd_relative = include_dir });
-    lib.addSystemIncludePath(.{ .cwd_relative = sys_include_dir });
-    lib.addLibraryPath(.{ .cwd_relative = crt_dir });
-    lib.addLibraryPath(.{ .cwd_relative = base_lib_dir });
+    lib.root_module.addSystemIncludePath(include_path);
+    lib.root_module.addSystemIncludePath(sys_include_path);
+    lib.root_module.addLibraryPath(b.graph.cwdRelativePath(crt_dir));
+    lib.root_module.addLibraryPath(b.graph.cwdRelativePath(base_lib_dir));
 
-    lib.linkLibC();
-    lib.linkSystemLibrary("GLESv3");
-    lib.linkSystemLibrary("log");
-    lib.linkSystemLibrary("m");
+    lib.root_module.linkSystemLibrary("GLESv3", .{});
+    lib.root_module.linkSystemLibrary("log", .{});
+    lib.root_module.linkSystemLibrary("m", .{});
     // Android 15 (targetSdk 35) 16 KB page-size compatibility on ARM64 devices.
     if (spec.target.result.cpu.arch == .aarch64) {
         lib.link_z_max_page_size = 16384;
@@ -458,4 +543,22 @@ fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot_opt: ?[
         b.fmt("{s}/libvelvet_engine.so", .{spec.out_subdir}),
     );
     step.dependOn(&install_so.step);
+}
+
+fn addAndroidTranslateC(
+    b: *std.Build,
+    header: []const u8,
+    spec: AndroidBuildSpec,
+    include_path: std.Build.LazyPath,
+    sys_include_path: std.Build.LazyPath,
+) *std.Build.Module {
+    const tc = b.addTranslateC(.{
+        .root_source_file = b.path(header),
+        .target = spec.target,
+        .optimize = spec.optimize,
+        .link_libc = false,
+    });
+    tc.addSystemIncludePath(include_path);
+    tc.addSystemIncludePath(sys_include_path);
+    return tc.createModule();
 }

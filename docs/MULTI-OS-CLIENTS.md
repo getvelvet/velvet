@@ -9,7 +9,7 @@ The question for open-source scale is how to reach every living-room TV OS witho
 **One canonical state core in Zig (`client-tv/engine/src/core/`), three presentation targets:**
 
 1. **Native GLES Engine (`ui.zig` + `render/`)** — Android TV, Google TV, Fire OS, and future Desktop (Linux/macOS/Windows via SDL3/GLFW + libmpv). Already ships as multi-ABI ARMv7/ARM64 `.so` libraries.
-2. **Path A2: Wasm Core + Retained Composited DOM (`client-tv/web-shell/`)** — LG webOS (6+ / Chromium 68+) and Samsung Tizen (5.5+ / Chromium 69+). Compiles `core/*.zig` to `wasm32-freestanding` (~255 KB, zero libc, zero Clay/GLES) and drives a thin, retained 1920×1080 GPU-composited DOM shell (`translate3d`/`opacity` only, zero `backdrop-filter`).
+2. **Path A2: Wasm Core + Retained Composited DOM (`client-tv/webos/`)** — LG webOS (6+ / Chromium 68+) and Samsung Tizen (5.5+ / Chromium 69+). Compiles `core/*.zig` to `wasm32-freestanding` (~388 KiB `ReleaseSmall` MVP build, zero libc, zero Clay/GLES) and drives a thin, retained 1920×1080 GPU-composited DOM shell (`translate3d`/`opacity` only, zero `backdrop-filter`).
 3. **Native C-ABI Core + Platform Views (Future)** — Apple tvOS compiles the exact same `core/*.zig` via `capi_main.zig` into `VelvetCore.xcframework` (`aarch64-tvos`), driving UIKit/CALayer views and `AVPlayer` over Watch Here's existing HLS remux lane.
 
 Every TV feature — navigation, focus restoration, Tonight lenses, Anime Franchise Spine, Wrestling opt-in, Projectionist Rail, Skip Intro, Up Next, House Lights, Resume Cue, and nav-sound cues — ships **once** in `core/state.zig`.
@@ -24,7 +24,7 @@ Measured directly on BREAD's **LG 50UR8000AUA** (webOS 25 / Chromium 120, 1.2 GB
 |---|---|---|
 | Browse scroll frame rate | 22.1 fps (unusable) | **59.2 fps** (16.8 ms p95) |
 | Renderer memory (RSS) | >140 MB + GPU surface pressure | **45–77 MB** |
-| Core binary size (`ReleaseSmall`) | N/A | **~255 KB** (`velvet_core.wasm`) |
+| Core binary size (`ReleaseSmall`) | N/A | **~388 KiB** (`velvet_core.wasm`, Zig `0.17.1` + Kiln `v1.0.0-rc.1`) |
 | Core `tick()` cost (desktop x86 reference) | — | **3 µs** p50, 1.5 MiB linear memory |
 | State machine drift vs Android TV | High (JS rewrite) | **Zero** (`state.zig` is single source of truth) |
 | Hardware video playback | WebGL plane conflicts | Native Starfish `<video>` / AVPlay zero-transcode plane |

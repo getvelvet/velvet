@@ -45,9 +45,9 @@ fn labels(sections: []const types.Section, buf: *[8][]const u8) []const []const 
 
 test "wrestling off: the drawer is exactly the five pre-wrestling sections in their old order" {
     // Enum values of the original five never move (the TV persists and compares them).
-    try t.expectEqual(@as(usize, 3), @intFromEnum(types.Section.search));
-    try t.expectEqual(@as(usize, 4), @intFromEnum(types.Section.settings));
-    try t.expectEqual(@as(usize, 5), @intFromEnum(types.Section.wrestling));
+    try t.expectEqual(@as(usize, 3), @backingInt(types.Section.search));
+    try t.expectEqual(@as(usize, 4), @backingInt(types.Section.settings));
+    try t.expectEqual(@as(usize, 5), @backingInt(types.Section.wrestling));
 
     var app = state.AppState.init(t.allocator);
     defer app.deinit();
@@ -160,7 +160,7 @@ test "turning wrestling off mid-session lands on Movies with focus intact" {
     // A sync never echoes a command back to the shell.
     while (app.popCommand()) |c| {
         defer app.allocator.free(c);
-        try t.expect(std.mem.indexOf(u8, c, "set_wrestling_enabled") == null);
+        try t.expect(std.mem.find(u8, c, "set_wrestling_enabled") == null);
     }
 }
 

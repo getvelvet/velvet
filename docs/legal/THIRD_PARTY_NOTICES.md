@@ -17,12 +17,12 @@ This repository vendors or bundles the following third-party source libraries, g
 
 | Component | Version / Ref | Location | License | Scope |
 | :--- | :--- | :--- | :--- | :--- |
-| Kiln | `v0.4.2` (`e205051`) | [`client-tv/engine/build.zig.zon`](../../client-tv/engine/build.zig.zon) (`0xBreadguy/kiln`) | MIT | TV engine micro-engine (`kiln`, `kiln-core`) across Android TV, simulator, and webOS Wasm32 |
-| Clay | `0.14` | Provided via Kiln `v0.4.2` (`deps/clay.h`) | zlib/libpng | Shipped in TV engine & simulator |
-| `stb_truetype` | `1.28` | [`client-tv/engine/deps/stb_truetype.h`](../../client-tv/engine/deps/stb_truetype.h) | MIT or Public Domain (Unlicense) | Host-only simulator synthetic Clearlogo tool (excluded from Android `.so`) |
+| Kiln | `v1.0.0-rc.1` (`50b3a05`) | [`client-tv/engine/build.zig.zon`](../../client-tv/engine/build.zig.zon) (`0xBreadguy/kiln`) | MIT | TV engine micro-engine (`kiln`, `kiln-core`) across Android TV, simulator, and webOS Wasm32 |
+| Clay | `0.14` | Provided via Kiln `v1.0.0-rc.1` (`deps/clay.h`) | zlib/libpng | Shipped in TV engine & simulator |
+| `stb_truetype` | `1.28` | Provided via Kiln `v1.0.0-rc.1` (`deps/stb_truetype.h`) | MIT or Public Domain (Unlicense) | Host-only simulator synthetic Clearlogo tool (excluded from Android `.so`) |
 | Goose Runtime / Compiler | Runtime `ce832afee04f` / Compiler `96bc6e2` | [`crates/velvet-ranker/generated/ranker_goose.c`](../../crates/velvet-ranker/generated/ranker_goose.c) | Apache-2.0 | Compiled into `velvet-ranker` |
 | Fraunces | `1.000` (`SOFT=100`, `opsz=72`) | `client-tv/engine/assets/Fraunces-SoftSemiBold.ttf`, `client-tv/webos/fonts/fraunces-soft-semibold.woff2`, `web-remote/fonts/fraunces-variable.woff2`, `site/public/assets/fonts/fraunces-variable.woff2` | SIL OFL 1.1 | Brand display, wordmark, and editorial titles across TV engine, webOS, Web Remote, and `getvelvet.tv` |
-| Plus Jakarta Sans | `2.7` | `client-tv/engine/assets/PlusJakartaSans-{Regular,SemiBold,Bold}.ttf`, `client-tv/android/app/src/main/assets/fonts/PlusJakartaSans-{Regular,SemiBold}.ttf`, `client-tv/webos/fonts/plus-jakarta-sans-*.woff2`, `web-remote/fonts/plus-jakarta-sans-variable.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | SIL OFL 1.1 | Primary UI & display typeface across TV, webOS, Web Remote, and `getvelvet.tv` |
+| Plus Jakarta Sans | `2.7` | `client-tv/engine/assets/PlusJakartaSans-{Regular,Bold}.ttf`, `client-tv/android/app/src/main/assets/fonts/PlusJakartaSans-{Regular,SemiBold}.ttf`, `client-tv/webos/fonts/plus-jakarta-sans-*.woff2`, `web-remote/fonts/plus-jakarta-sans-variable.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | SIL OFL 1.1 | Primary UI & display typeface across TV, webOS, Web Remote, and `getvelvet.tv` |
 | JetBrains Mono | `2.304` | `client-tv/engine/assets/JetBrainsMono-Medium.ttf`, `client-tv/android/app/src/main/assets/fonts/JetBrainsMono-Medium.ttf`, `client-tv/webos/fonts/jetbrains-mono-medium.woff2`, `web-remote/fonts/jetbrains-mono-variable.woff2`, `site/public/assets/fonts/jetbrains-mono-variable.woff2` | SIL OFL 1.1 | Tabular clocks, timecodes, pair codes, and technical copy |
 | Inter | `4.1` (variable subset) | `web-remote/fonts/inter-variable.woff2` | SIL OFL 1.1 | Retained legacy Web Remote font asset |
 | Newsreader | `1.003` | `web-remote/fonts/newsreader-regular.woff2` | SIL OFL 1.1 | Retained legacy Web Remote font asset |
@@ -32,7 +32,7 @@ This repository vendors or bundles the following third-party source libraries, g
 
 ## Vendored Libraries & Generated Code
 
-### Kiln v0.4.2 (`e205051`)
+### Kiln v1.0.0-rc.1 (`50b3a05`)
 
 - **Upstream:** `https://github.com/0xBreadguy/kiln` (pinned in [`client-tv/engine/build.zig.zon`](../../client-tv/engine/build.zig.zon))
 - **Copyright:** `Copyright (c) 2026 BREAD (0xBreadguy)`
@@ -41,17 +41,17 @@ This repository vendors or bundles the following third-party source libraries, g
 
 ### Clay v0.14
 
-- **Source:** Provided via Kiln `v0.4.2` (`deps/clay.h`)
+- **Source:** Provided via Kiln `v1.0.0-rc.1` (`deps/clay.h`)
 - **Copyright:** `Copyright (c) 2024 Nic Barker`
 - **License:** zlib/libpng License (reproduced in [License Texts](#license-texts) below)
 - **Usage:** Layout engine compiled into both `libvelvet_engine.so` (Android TV / Fire TV) and `velvet-sim` (Linux headless simulator).
 
 ### stb_truetype v1.28
 
-- **Files:** [`client-tv/engine/deps/stb_truetype.h`](../../client-tv/engine/deps/stb_truetype.h)
+- **Source:** Provided via Kiln `v1.0.0-rc.1` (`deps/stb_truetype.h` + `deps/stb_truetype_impl.c`; no longer vendored in this repository)
 - **Copyright:** `Copyright (c) 2017 Sean Barrett` (authored 2009–2021 by Sean Barrett / RAD Game Tools)
-- **License:** Dual-licensed under the MIT License or Public Domain (Unlicense) (full text embedded at the bottom of [`client-tv/engine/deps/stb_truetype.h`](../../client-tv/engine/deps/stb_truetype.h))
-- **Usage:** Host-only simulator synthetic Clearlogo rasterizer in `velvet-sim` (and bundled inside Kiln's host-only `kiln-bake-atlas` build tool); excluded from Android `.so` builds.
+- **License:** Dual-licensed under the MIT License or Public Domain (Unlicense) (full text embedded at the bottom of Kiln's `deps/stb_truetype.h`)
+- **Usage:** Host-only simulator synthetic Clearlogo rasterizer in `velvet-sim` (compiled from Kiln's `deps/stb_truetype_impl.c`) and Kiln's host-only `kiln-bake-atlas` build tool; excluded from Android `.so` builds.
 
 ### Goose Runtime (`ce832afee04f`) & Compiler (`96bc6e2`)
 
@@ -79,7 +79,7 @@ All bundled fonts are licensed under the **SIL Open Font License, Version 1.1**.
 ### Plus Jakarta Sans v2.7
 
 - **Files:**
-  - `client-tv/engine/assets/PlusJakartaSans-{Regular,SemiBold,Bold}.ttf`
+  - `client-tv/engine/assets/PlusJakartaSans-{Regular,Bold}.ttf`
   - `client-tv/android/app/src/main/assets/fonts/PlusJakartaSans-{Regular,SemiBold}.ttf`
   - `client-tv/webos/fonts/plus-jakarta-sans-*.woff2`
   - `web-remote/fonts/plus-jakarta-sans-variable.woff2`

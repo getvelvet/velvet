@@ -8,7 +8,7 @@ const MAX_EC_CW: usize = 26;
 
 pub const QrMatrix = struct {
     size: u8 = 0,
-    modules: [MAX_SIZE * MAX_SIZE]bool = [_]bool{false} ** (MAX_SIZE * MAX_SIZE),
+    modules: [MAX_SIZE * MAX_SIZE]bool = @splat(false),
 
     pub fn get(self: *const QrMatrix, x: usize, y: usize) bool {
         const s: usize = self.size;
@@ -115,7 +115,7 @@ const BitWriter = struct {
 };
 
 fn buildCodewords(spec: VersionSpec, data: []const u8, out_cw: *[MAX_TOTAL_CW]u8) usize {
-    var data_cw = [_]u8{0} ** MAX_DATA_CW;
+    var data_cw: [MAX_DATA_CW]u8 = @splat(0);
     var bw = BitWriter{ .buf = &data_cw };
 
     // Byte mode indicator (0100) + 8-bit character count + payload bytes
@@ -145,8 +145,8 @@ fn buildCodewords(spec: VersionSpec, data: []const u8, out_cw: *[MAX_TOTAL_CW]u8
     rsGeneratorPoly(ec_len, &gen);
 
     const num_blocks: usize = @as(usize, spec.g1_blocks) + @as(usize, spec.g2_blocks);
-    var block_offsets = [_]usize{0} ** 4;
-    var block_lens = [_]usize{0} ** 4;
+    var block_offsets: [4]usize = @splat(0);
+    var block_lens: [4]usize = @splat(0);
     var ec_blocks: [4][MAX_EC_CW]u8 = undefined;
 
     var off: usize = 0;
@@ -180,8 +180,8 @@ fn buildCodewords(spec: VersionSpec, data: []const u8, out_cw: *[MAX_TOTAL_CW]u8
 
 const Board = struct {
     size: usize,
-    modules: [MAX_SIZE * MAX_SIZE]bool = [_]bool{false} ** (MAX_SIZE * MAX_SIZE),
-    is_func: [MAX_SIZE * MAX_SIZE]bool = [_]bool{false} ** (MAX_SIZE * MAX_SIZE),
+    modules: [MAX_SIZE * MAX_SIZE]bool = @splat(false),
+    is_func: [MAX_SIZE * MAX_SIZE]bool = @splat(false),
 
     fn idx(x: usize, y: usize) usize {
         return y * MAX_SIZE + x;
@@ -420,7 +420,7 @@ const Board = struct {
 /// Returns null if `data` is empty or exceeds `MAX_PAYLOAD_BYTES` (152 bytes).
 pub fn encode(data: []const u8) ?QrMatrix {
     const spec = pickVersion(data.len) orelse return null;
-    var codewords = [_]u8{0} ** MAX_TOTAL_CW;
+    var codewords: [MAX_TOTAL_CW]u8 = @splat(0);
     const cw_len = buildCodewords(spec, data, &codewords);
 
     var base = Board{ .size = spec.size };
@@ -452,7 +452,7 @@ pub fn encode(data: []const u8) ?QrMatrix {
 test "QR encoder selects Versions 1..8, keeps finder/timing/dark invariants, and rejects out-of-range payloads" {
     try std.testing.expect(encode("") == null);
 
-    var too_long = [_]u8{'x'} ** (MAX_PAYLOAD_BYTES + 1);
+    var too_long: [MAX_PAYLOAD_BYTES + 1]u8 = @splat('x');
     try std.testing.expect(encode(&too_long) == null);
 
     const cases = [_]struct { len: usize, expect_size: u8 }{
@@ -465,7 +465,7 @@ test "QR encoder selects Versions 1..8, keeps finder/timing/dark invariants, and
         .{ .len = 122, .expect_size = 45 }, // V7
         .{ .len = 152, .expect_size = 49 }, // V8
     };
-    var buf = [_]u8{'A'} ** MAX_PAYLOAD_BYTES;
+    var buf: [MAX_PAYLOAD_BYTES]u8 = @splat('A');
     for (cases) |tc| {
         const m = encode(buf[0..tc.len]) orelse return error.ExpectedQrMatrix;
         try std.testing.expectEqual(tc.expect_size, m.size);

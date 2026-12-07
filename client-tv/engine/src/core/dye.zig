@@ -72,7 +72,7 @@ pub const DyeId = enum(u8) {
     }
 
     pub fn spec(self: DyeId) DyeSpec {
-        return SWATCH_BOOK[@intFromEnum(self)];
+        return SWATCH_BOOK[@backingInt(self)];
     }
 };
 
@@ -197,9 +197,9 @@ pub fn swatchFor(rgb: [3]u8) DyeId {
 
     var best: DyeId = .oxblood;
     var best_dist: f64 = 1e9;
-    inline for (@typeInfo(DyeId).@"enum".fields) |f| {
-        const id: DyeId = @enumFromInt(f.value);
-        const diff = @abs(lch.h - @as(f64, SWATCH_BOOK[f.value].hue));
+    inline for (@typeInfo(DyeId).@"enum".field_values) |f_value| {
+        const id: DyeId = @fromBackingInt(@intCast(f_value));
+        const diff = @abs(lch.h - @as(f64, SWATCH_BOOK[f_value].hue));
         const dist = @min(diff, 360.0 - diff);
         if (dist < best_dist) {
             best_dist = dist;

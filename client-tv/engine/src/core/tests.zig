@@ -220,7 +220,7 @@ test "D-pad spatial focus, trailer dwell, source picker, and command queue" {
     try std.testing.expect(app.trailer_active);
     const trailer_cmd = app.popCommand() orelse return error.ExpectedTrailerCommand;
     defer alloc.free(trailer_cmd);
-    try std.testing.expect(std.mem.indexOf(u8, trailer_cmd, "\"cmd\":\"play_trailer\"") != null);
+    try std.testing.expect(std.mem.find(u8, trailer_cmd, "\"cmd\":\"play_trailer\"") != null);
 
     // LongSelect opens the Detail sheet (stopping the dwell preview, starting the framed trailer,
     // and pre-warming the default Play stream resolve); "Choose Source" then opens the Source Picker.
@@ -241,8 +241,8 @@ test "D-pad spatial focus, trailer dwell, source picker, and command queue" {
     try std.testing.expect(!app.source_picker.open);
     const play_cmd = app.popCommand() orelse return error.ExpectedPlayStream;
     defer alloc.free(play_cmd);
-    try std.testing.expect(std.mem.indexOf(u8, play_cmd, "\"cmd\":\"play_stream\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, play_cmd, "\"stream_id\":\"st-1\"") != null);
+    try std.testing.expect(std.mem.find(u8, play_cmd, "\"cmd\":\"play_stream\"") != null);
+    try std.testing.expect(std.mem.find(u8, play_cmd, "\"stream_id\":\"st-1\"") != null);
     // Picker closes back onto the Detail sheet actions
     try std.testing.expectEqual(types.FocusZone.detail_actions, app.focus_zone);
 }
@@ -300,7 +300,7 @@ fn expectCmd(app: *state.AppState, needle: []const u8) !void {
         return error.ExpectedCommand;
     };
     defer app.allocator.free(cmd);
-    if (std.mem.indexOf(u8, cmd, needle) == null) {
+    if (std.mem.find(u8, cmd, needle) == null) {
         std.debug.print("expected command containing {s}, got {s}\n", .{ needle, cmd });
         return error.UnexpectedCommand;
     }
@@ -311,13 +311,13 @@ fn drainCmds(app: *state.AppState) void {
 }
 
 fn feedJson(alloc: std.mem.Allocator, feed: []const u8, page: u32, has_more: bool, first: usize, n: usize, kind: []const u8) ![]u8 {
-    var list = std.ArrayList(u8).init(alloc);
+    var list: std.Io.Writer.Allocating = .init(alloc);
     errdefer list.deinit();
-    const w = list.writer();
-    try std.fmt.format(w, "{{\"feed\":\"{s}\",\"title\":\"Feed\",\"section\":\"movies\",\"page\":{d},\"has_more\":{s},\"items\":[", .{ feed, page, if (has_more) "true" else "false" });
+    const w = &list.writer;
+    try w.print("{{\"feed\":\"{s}\",\"title\":\"Feed\",\"section\":\"movies\",\"page\":{d},\"has_more\":{s},\"items\":[", .{ feed, page, if (has_more) "true" else "false" });
     for (0..n) |i| {
         if (i > 0) try w.writeAll(",");
-        try std.fmt.format(w, "{{\"id\":\"{s}:{d}\",\"ids\":{{\"tmdb\":{d}}},\"kind\":\"{s}\",\"title\":\"T{d}\",\"overview\":\"\"}}", .{ kind, first + i, first + i, kind, first + i });
+        try w.print("{{\"id\":\"{s}:{d}\",\"ids\":{{\"tmdb\":{d}}},\"kind\":\"{s}\",\"title\":\"T{d}\",\"overview\":\"\"}}", .{ kind, first + i, first + i, kind, first + i });
     }
     try w.writeAll("]}");
     return list.toOwnedSlice();
@@ -873,7 +873,7 @@ test "play_stream carries a signed Debrid URL longer than 1 KB untruncated" {
     app.onDpad(.select);
     const cmd = app.popCommand().?;
     defer alloc.free(cmd);
-    try std.testing.expect(std.mem.indexOf(u8, cmd, url) != null);
+    try std.testing.expect(std.mem.find(u8, cmd, url) != null);
     try std.testing.expect(std.mem.endsWith(u8, cmd, "}"));
 }
 
@@ -948,8 +948,8 @@ test "commands are pure-ASCII JSON: emoji and 4-byte characters escape as UTF-16
     const cmd = app.popCommand().?;
     defer alloc.free(cmd);
     for (cmd) |b| try std.testing.expect(b < 0x80);
-    try std.testing.expect(std.mem.indexOf(u8, cmd, "\\ud83c\\udfac") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cmd, "Am\\u00e9lie") != null);
+    try std.testing.expect(std.mem.find(u8, cmd, "\\ud83c\\udfac") != null);
+    try std.testing.expect(std.mem.find(u8, cmd, "Am\\u00e9lie") != null);
     // Round-trips through a JSON parser back to the original text.
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, cmd, .{});
     defer parsed.deinit();
@@ -988,16 +988,16 @@ test "episode expansion tracks absolute rows beyond 64 (no aliasing for long sea
     app.onDpad(.select); // open series
     drainCmds(&app);
 
-    var list = std.ArrayList(u8).init(alloc);
+    var list: std.Io.Writer.Allocating = .init(alloc);
     defer list.deinit();
-    const w = list.writer();
+    const w = &list.writer;
     try w.writeAll("{\"item\":{\"id\":\"series:37854\",\"ids\":{\"tmdb\":37854},\"kind\":\"series\",\"title\":\"One Piece\"},\"seasons\":[{\"season_number\":1,\"episode_count\":70}],\"active_season\":1,\"episodes\":[");
     for (0..70) |i| {
         if (i > 0) try w.writeAll(",");
-        try std.fmt.format(w, "{{\"season\":1,\"episode\":{d},\"title\":\"E{d}\"}}", .{ i + 1, i + 1 });
+        try w.print("{{\"season\":1,\"episode\":{d},\"title\":\"E{d}\"}}", .{ i + 1, i + 1 });
     }
     try w.writeAll("]}");
-    try app.setSeriesJson(list.items);
+    try app.setSeriesJson(list.written());
     try std.testing.expectEqual(@as(usize, 0), app.episode_idx);
     for (0..64) |_| app.onDpad(.down);
     for (0..90) |_| app.update(1.0 / 60.0);
@@ -2120,8 +2120,8 @@ test "peripheral Up Next appears in credits window, guards OK for 0.6s, yields t
     var saw_play_next = false;
     while (app.popCommand()) |cmd| {
         defer alloc.free(cmd);
-        if (std.mem.indexOf(u8, cmd, "\"cmd\":\"playback_toggle\"") != null) saw_playback_toggle = true;
-        if (std.mem.indexOf(u8, cmd, "\"cmd\":\"play_next_episode\"") != null) saw_play_next = true;
+        if (std.mem.find(u8, cmd, "\"cmd\":\"playback_toggle\"") != null) saw_playback_toggle = true;
+        if (std.mem.find(u8, cmd, "\"cmd\":\"play_next_episode\"") != null) saw_play_next = true;
     }
     try std.testing.expect(saw_playback_toggle);
     try std.testing.expect(!saw_play_next);
@@ -2251,8 +2251,8 @@ test "Episode Tray handles season switching, source picker handoff, Up-to-Tier-1
         // A tray pick is never a binge commit: it always starts fresh on the shell side.
         const cmd = app.popCommand() orelse return error.ExpectedCommand;
         defer app.allocator.free(cmd);
-        try std.testing.expect(std.mem.indexOf(u8, cmd, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":2,\"episode\":2,\"mark_current_watched\":false") != null);
-        try std.testing.expect(std.mem.indexOf(u8, cmd, "binge") == null);
+        try std.testing.expect(std.mem.find(u8, cmd, "\"cmd\":\"play_next_episode\",\"media_id\":\"series:77001\",\"season\":2,\"episode\":2,\"mark_current_watched\":false") != null);
+        try std.testing.expect(std.mem.find(u8, cmd, "binge") == null);
     }
 
     // Multi-season tray: Up from seasons strip returns to Tier 1 OSD on play_pause
@@ -2448,7 +2448,7 @@ test "Post-Episode Waiting Slate counts down 8s, cancels on input, handles final
     for (0..10) |_| app.update(0.05);
     while (app.popCommand()) |cmd| {
         defer alloc.free(cmd);
-        try std.testing.expect(std.mem.indexOf(u8, cmd, "play_next_episode") == null);
+        try std.testing.expect(std.mem.find(u8, cmd, "play_next_episode") == null);
     }
 
     // First Back stops countdown; second Back returns to pre-playback browse zone
@@ -2569,7 +2569,7 @@ test "Up Next 8s auto-countdown: confidence-gated for exact MKV chapters vs heur
     for (0..10) |_| app.update(0.05);
     while (app.popCommand()) |cmd| {
         defer alloc.free(cmd);
-        try std.testing.expect(std.mem.indexOf(u8, cmd, "play_next_episode") == null);
+        try std.testing.expect(std.mem.find(u8, cmd, "play_next_episode") == null);
     }
 
     // 2. Heuristic credits (no MKV chapter): manual early in window, arms 8s countdown inside final 18s
@@ -2837,8 +2837,8 @@ test "source picker: unsolicited play_media fallback replaces stale title, targe
     app.onDpad(.select);
     const cmd = app.popCommand() orelse return error.ExpectedPlayStream;
     defer alloc.free(cmd);
-    try std.testing.expect(std.mem.indexOf(u8, cmd, "\"title\":\"Whale Fall\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cmd, "\"resolve_id\":7") != null);
+    try std.testing.expect(std.mem.find(u8, cmd, "\"title\":\"Whale Fall\"") != null);
+    try std.testing.expect(std.mem.find(u8, cmd, "\"resolve_id\":7") != null);
     try std.testing.expectEqualStrings("movie:55", app.lastPlayMediaId());
     try std.testing.expectEqual(@as(?u16, null), app.last_play_season);
     try std.testing.expectEqual(@as(?u16, null), app.last_play_episode);
@@ -3735,7 +3735,7 @@ test "resume prompt: Browse/Continue Watching supports Resume, Start Fresh, Back
     var saw_prepare = false;
     while (app.popCommand()) |cmd| {
         defer alloc.free(cmd);
-        if (std.mem.indexOf(u8, cmd, "{\"cmd\":\"prepare_play\",\"media_id\":\"movie:1\"}") != null) saw_prepare = true;
+        if (std.mem.find(u8, cmd, "{\"cmd\":\"prepare_play\",\"media_id\":\"movie:1\"}") != null) saw_prepare = true;
     }
     try std.testing.expect(saw_prepare);
 
@@ -3745,8 +3745,8 @@ test "resume prompt: Browse/Continue Watching supports Resume, Start Fresh, Back
     var saw_cancel_prepare = false;
     while (app.popCommand()) |cmd| {
         defer alloc.free(cmd);
-        try std.testing.expect(std.mem.indexOf(u8, cmd, "\"cmd\":\"play_media\"") == null);
-        if (std.mem.indexOf(u8, cmd, "{\"cmd\":\"cancel_prepare_play\"}") != null) saw_cancel_prepare = true;
+        try std.testing.expect(std.mem.find(u8, cmd, "\"cmd\":\"play_media\"") == null);
+        if (std.mem.find(u8, cmd, "{\"cmd\":\"cancel_prepare_play\"}") != null) saw_cancel_prepare = true;
     }
     try std.testing.expect(saw_cancel_prepare);
 
@@ -3884,9 +3884,9 @@ test "resume prompt: Source Picker uses inline two-stop cue row instead of stack
     try std.testing.expect(!app.source_picker.open);
     const cmd = app.popCommand() orelse return error.ExpectedPlayStream;
     defer alloc.free(cmd);
-    try std.testing.expect(std.mem.indexOf(u8, cmd, "\"cmd\":\"play_stream\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cmd, "\"start_from_beginning\":true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, cmd, "\"resolve_id\":11") != null);
+    try std.testing.expect(std.mem.find(u8, cmd, "\"cmd\":\"play_stream\"") != null);
+    try std.testing.expect(std.mem.find(u8, cmd, "\"start_from_beginning\":true") != null);
+    try std.testing.expect(std.mem.find(u8, cmd, "\"resolve_id\":11") != null);
 
     // 2. Unsolicited play_media fallback picker hides inline cue and silently closes a resolving Cue
     app.onDpad(.back); // close Detail
@@ -4563,8 +4563,7 @@ test "RFC3339 parsing and WallClock.formatRelativeDate cover all boundaries and 
     try std.testing.expectEqualStrings("yesterday", clk.formatRelativeDate(json_parse.parseRfc3339Epoch("2026-11-29T02:00:00Z").?, &buf));
 
     // Progress JSON parses last_played into last_played_epoch
-    const feed = try json_parse.parseFeedPage(
-        std.testing.allocator,
+    const feed = try json_parse.parseFeedPage(std.testing.allocator,
         \\{"feed":"history_movies","title":"History","section":"movies","page":1,"has_more":false,"items":[
         \\  {"id":"movie:1","kind":"movie","title":"One","overview":"","progress":{"percent":100.0,"watched":true,"last_played":"2026-11-28T21:15:00Z"}}
         \\]}
@@ -5088,7 +5087,7 @@ test "resume prompt playback exit after Up Next Back never strands focus on stal
 
     // Switch to Anime -> Continue Watching -> content_grid.
     app.openDrawer();
-    app.drawer_idx = @intFromEnum(types.Section.anime);
+    app.drawer_idx = @backingInt(types.Section.anime);
     app.onDpad(.select); // lands on top_tabs
     app.onDpad(.down); // enters content_grid
     try std.testing.expectEqual(types.Section.anime, app.section);
@@ -5178,7 +5177,7 @@ test "unsolicited fallback source picker after The Cue preserves underlying brow
     ;
     try app.setHomeJson(home_json);
     app.openDrawer();
-    app.drawer_idx = @intFromEnum(types.Section.anime);
+    app.drawer_idx = @backingInt(types.Section.anime);
     app.onDpad(.select);
     app.onDpad(.down);
     try std.testing.expectEqual(types.FocusZone.content_grid, app.focus_zone);
@@ -5217,7 +5216,7 @@ test "focus validation repairs mismatched playback_return_zone and empty post-ep
 
     try app.setHomeJson("{\"rails\":[{\"id\":\"continue-anime\",\"section\":\"anime\",\"title\":\"Continue Watching\",\"card_style\":\"landscape\",\"items\":[]}]}");
     app.openDrawer();
-    app.drawer_idx = @intFromEnum(types.Section.anime);
+    app.drawer_idx = @backingInt(types.Section.anime);
     app.onDpad(.select);
     try std.testing.expectEqual(types.ScreenMode.browse, app.screen_mode);
     try std.testing.expectEqual(types.FocusZone.top_tabs, app.focus_zone);
@@ -5571,13 +5570,13 @@ test "detail stage prefers landscape framing only for composed AniList backdrops
 }
 
 fn animeFeedJson(alloc: std.mem.Allocator, feed: []const u8, n: usize) ![]u8 {
-    var list = std.ArrayList(u8).init(alloc);
+    var list: std.Io.Writer.Allocating = .init(alloc);
     errdefer list.deinit();
-    const w = list.writer();
-    try std.fmt.format(w, "{{\"feed\":\"{s}\",\"title\":\"F\",\"section\":\"anime\",\"page\":1,\"has_more\":false,\"items\":[", .{feed});
+    const w = &list.writer;
+    try w.print("{{\"feed\":\"{s}\",\"title\":\"F\",\"section\":\"anime\",\"page\":1,\"has_more\":false,\"items\":[", .{feed});
     for (0..n) |i| {
         if (i > 0) try w.writeAll(",");
-        try std.fmt.format(w, "{{\"id\":\"al:{d}\",\"kind\":\"anime\",\"title\":\"A{d}\",\"overview\":\"\"}}", .{ 100 + i, i });
+        try w.print("{{\"id\":\"al:{d}\",\"kind\":\"anime\",\"title\":\"A{d}\",\"overview\":\"\"}}", .{ 100 + i, i });
     }
     try w.writeAll("]}");
     return list.toOwnedSlice();
@@ -5766,7 +5765,7 @@ test "Movies promote Studios and Series promote Networks in slot 3, with Popular
 
     app.section = .movies;
     const movie_tabs = [_][]const u8{ "Continue Watching", "Trending", "Studios", "Genres", "Lists", "History" };
-    for (movie_tabs, 0..) |want, i| try std.testing.expectEqualStrings(want, app.tabLabel(@enumFromInt(i)));
+    for (movie_tabs, 0..) |want, i| try std.testing.expectEqualStrings(want, app.tabLabel(@fromBackingInt(@intCast(i))));
     try std.testing.expect(app.tabHasCategoryStrip(.popular));
     try std.testing.expect(!app.tabHasCategoryStrip(.trending));
     try std.testing.expectEqual(@as(usize, 3), app.categoryCount(.popular));
@@ -5786,7 +5785,7 @@ test "Movies promote Studios and Series promote Networks in slot 3, with Popular
 
     app.section = .tv_shows;
     const series_tabs = [_][]const u8{ "Continue Watching", "Trending", "Networks", "Genres", "Lists", "History" };
-    for (series_tabs, 0..) |want, i| try std.testing.expectEqualStrings(want, app.tabLabel(@enumFromInt(i)));
+    for (series_tabs, 0..) |want, i| try std.testing.expectEqualStrings(want, app.tabLabel(@fromBackingInt(@intCast(i))));
     try std.testing.expectEqual(@as(usize, 2), app.categoryCount(.popular));
     app.tab = .popular;
     try std.testing.expectEqualStrings("network:tv:49|3186", app.desiredFeedKey(&buf));
@@ -5923,7 +5922,7 @@ test "Back climbs one tier at a time on Movies Studios (A24) and Series Networks
 fn drainCount(app: *state.AppState, needle: []const u8) usize {
     var n: usize = 0;
     while (app.popCommand()) |c| {
-        if (std.mem.indexOf(u8, c, needle) != null) n += 1;
+        if (std.mem.find(u8, c, needle) != null) n += 1;
         app.allocator.free(c);
     }
     return n;
@@ -5932,7 +5931,7 @@ fn drainCount(app: *state.AppState, needle: []const u8) usize {
 fn drainHas(app: *state.AppState, needle: []const u8) bool {
     var found = false;
     while (app.popCommand()) |c| {
-        if (std.mem.indexOf(u8, c, needle) != null) found = true;
+        if (std.mem.find(u8, c, needle) != null) found = true;
         app.allocator.free(c);
     }
     return found;
@@ -5985,8 +5984,8 @@ const WAVE2A_EMPTY_INFO_JSON = "{\"chapters\":[],\"print\":null,\"print_verified
 fn expectNextSeek(app: *state.AppState, needle: []const u8) !void {
     while (app.popCommand()) |cmd| {
         defer app.allocator.free(cmd);
-        if (std.mem.indexOf(u8, cmd, "\"cmd\":\"seek\"") == null) continue;
-        if (std.mem.indexOf(u8, cmd, needle) == null) {
+        if (std.mem.find(u8, cmd, "\"cmd\":\"seek\"") == null) continue;
+        if (std.mem.find(u8, cmd, needle) == null) {
             std.debug.print("expected seek containing {s}, got {s}\n", .{ needle, cmd });
             return error.UnexpectedCommand;
         }
@@ -6008,14 +6007,14 @@ fn wave2aSeekTranscript(alloc: std.mem.Allocator, info_json: []const u8, dur_sec
     try std.testing.expect(!app.chapterSnapEnabled());
     drainCmds(&app);
 
-    var out = std.ArrayList(u8).init(alloc);
-    errdefer out.deinit();
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
     const Rec = struct {
         fn step(a: *state.AppState, o: *std.ArrayList(u8)) !void {
-            try o.writer().print("pos={d:.3} pending={d}\n", .{ a.playback.displayPosSecs(a.seek_step), a.playback.pendingDeltaSecs(a.seek_step) });
+            try o.print(a.allocator, "pos={d:.3} pending={d}\n", .{ a.playback.displayPosSecs(a.seek_step), a.playback.pendingDeltaSecs(a.seek_step) });
             while (a.popCommand()) |c| {
                 defer a.allocator.free(c);
-                if (std.mem.indexOf(u8, c, "\"cmd\":\"seek\"") != null) try o.writer().print("{s}\n", .{c});
+                if (std.mem.find(u8, c, "\"cmd\":\"seek\"") != null) try o.print(a.allocator, "{s}\n", .{c});
             }
         }
     };
@@ -6063,20 +6062,20 @@ fn wave2aSeekTranscript(alloc: std.mem.Allocator, info_json: []const u8, dur_sec
     }
     for (0..20) |_| app.update(0.05);
     try Rec.step(&app, &out);
-    return out.toOwnedSlice();
+    return out.toOwnedSlice(alloc);
 }
 
 /// `n` evenly spaced chapters (`every` seconds apart) as a playback-info payload.
 fn denseChaptersJson(alloc: std.mem.Allocator, n: usize, every: f32) ![]u8 {
-    var out = std.ArrayList(u8).init(alloc);
-    errdefer out.deinit();
-    try out.appendSlice("{\"chapters\":[");
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, "{\"chapters\":[");
     for (0..n) |i| {
-        if (i > 0) try out.append(',');
-        try out.writer().print("{{\"start\":{d:.1},\"title\":\"\"}}", .{@as(f32, @floatFromInt(i)) * every});
+        if (i > 0) try out.append(alloc, ',');
+        try out.print(alloc, "{{\"start\":{d:.1},\"title\":\"\"}}", .{@as(f32, @floatFromInt(i)) * every});
     }
-    try out.appendSlice("],\"print\":null,\"print_verified\":false}");
-    return out.toOwnedSlice();
+    try out.appendSlice(alloc, "],\"print\":null,\"print_verified\":false}");
+    return out.toOwnedSlice(alloc);
 }
 
 test "Chapter Snap guardrail: dense auto-chapters never snap (tap ladder, hold scrub, FF/RW byte-identical)" {
@@ -6100,11 +6099,11 @@ test "Chapter Snap guardrail: dense auto-chapters never snap (tap ladder, hold s
     try std.testing.expectEqualStrings(plain_short, short);
 
     // ...and both are the existing fixed increments (never snapped to the 620 / 640 / 905 chapter starts).
-    try std.testing.expect(std.mem.indexOf(u8, plain, "\"secs\":780.00,\"relative\":false") != null);
-    try std.testing.expect(std.mem.indexOf(u8, plain, "\"secs\":810.00,\"relative\":false") != null);
-    try std.testing.expect(std.mem.indexOf(u8, plain, "\"secs\":855.00,\"relative\":false") != null);
-    try std.testing.expect(std.mem.indexOf(u8, plain, "\"secs\":620.00") == null);
-    try std.testing.expect(std.mem.indexOf(u8, plain, "\"secs\":905.00") == null);
+    try std.testing.expect(std.mem.find(u8, plain, "\"secs\":780.00,\"relative\":false") != null);
+    try std.testing.expect(std.mem.find(u8, plain, "\"secs\":810.00,\"relative\":false") != null);
+    try std.testing.expect(std.mem.find(u8, plain, "\"secs\":855.00,\"relative\":false") != null);
+    try std.testing.expect(std.mem.find(u8, plain, "\"secs\":620.00") == null);
+    try std.testing.expect(std.mem.find(u8, plain, "\"secs\":905.00") == null);
     try std.testing.expect(std.mem.count(u8, plain, "\"cmd\":\"seek\"") >= 12);
 }
 
@@ -6181,14 +6180,14 @@ test "Chapter Snap: ticks prefer playback-info chapters (<= 16), episodic queue 
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), ticks[1], 0.0001);
 
     // More than 16 chapters: the pill and list still work, but no ticks.
-    var buf = std.ArrayList(u8).init(alloc);
-    defer buf.deinit();
-    try buf.appendSlice("{\"chapters\":[");
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    try buf.appendSlice(alloc, "{\"chapters\":[");
     for (0..20) |i| {
-        if (i > 0) try buf.append(',');
-        try buf.writer().print("{{\"start\":{d}.0,\"title\":\"\"}}", .{i * 60});
+        if (i > 0) try buf.append(alloc, ',');
+        try buf.print(alloc, "{{\"start\":{d}.0,\"title\":\"\"}}", .{i * 60});
     }
-    try buf.appendSlice("]}");
+    try buf.appendSlice(alloc, "]}");
     app.chapters_enabled = true;
     try app.setPlaybackInfoJson(buf.items);
     try std.testing.expect(app.chaptersUsable());
@@ -6375,14 +6374,14 @@ test "playback info parse: dedupe, cap at 128, generic titles, 48-char clamp, pr
     }
 
     // Cap at 128 chapters.
-    var buf = std.ArrayList(u8).init(alloc);
-    defer buf.deinit();
-    try buf.appendSlice("{\"chapters\":[");
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    try buf.appendSlice(alloc, "{\"chapters\":[");
     for (0..140) |i| {
-        if (i > 0) try buf.append(',');
-        try buf.writer().print("{{\"start\":{d}.0}}", .{i * 10});
+        if (i > 0) try buf.append(alloc, ',');
+        try buf.print(alloc, "{{\"start\":{d}.0}}", .{i * 10});
     }
-    try buf.appendSlice("],\"print\":null}");
+    try buf.appendSlice(alloc, "],\"print\":null}");
     var capped = try json_parse.parsePlaybackInfo(alloc, buf.items);
     defer capped.deinit(alloc);
     try std.testing.expectEqual(@as(usize, types.MAX_PLAYBACK_CHAPTERS), capped.chapters.len);
@@ -6916,7 +6915,7 @@ test "focus-dwell emits prefetch_focus once after threshold and resets on fast D
     }
     while (app.popCommand()) |cmd| {
         defer allocator.free(cmd);
-        try std.testing.expect(std.mem.indexOf(u8, cmd, "\"cmd\":\"prefetch_focus\"") == null);
+        try std.testing.expect(std.mem.find(u8, cmd, "\"cmd\":\"prefetch_focus\"") == null);
     }
     try std.testing.expect(!app.focus_prefetched);
 

@@ -60,8 +60,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_VERSION: "1.99"
-  ZIG_VERSION: "0.14.1"
-  ZIG_SHA256: "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
+  ZIG_VERSION: "0.17.1"
+  ZIG_SHA256: "3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a"
   MOONBIT_VERSION: "1.0.0-rc1+3c0520448"
   MOONBIT_SHA256: "113527a9037fe12e463e6ac1e7698116bf703730243096328e4ac7e2774307c0"
   MOONBIT_CORE_SHA256: "a3f7d82f1195e28ad9aad7b9b8b4cbca490cbf8146b306a376ea3beba4173751"
@@ -286,7 +286,7 @@ jobs:
           cp client-tv/engine/zig-out/web/velvet_core.wasm client-tv/webos/wasm/velvet_core.wasm
           cp client-tv/engine/zig-out/web/velvet_core_simd.wasm client-tv/webos/wasm/velvet_core_simd.wasm
           cp client-tv/engine/zig-out/web/abi_layout.js client-tv/webos/js/abi_layout.js
-          node --test client-tv/webos/tests/core-and-captions.test.mjs
+          node --test client-tv/webos/tests/*.test.mjs
       - name: Compile headless EGL simulator (Tier 2)
         if: (inputs.tier || 'tier1') == 'tier2'
         working-directory: client-tv/engine

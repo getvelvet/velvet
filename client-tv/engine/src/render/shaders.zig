@@ -939,13 +939,17 @@ pub const GLASS_FRAG_SRC = withDither(MIX_BLUR_GLSL ++
 var isolated_dir_buf: [512]u8 = undefined;
 
 pub fn setCacheDir(dir: []const u8) void {
-    const trimmed = std.mem.trimRight(u8, dir, "/");
+    const trimmed = std.mem.trimEnd(u8, dir, "/");
     if (trimmed.len == 0) {
         kiln_shaders.setCacheDir("");
         return;
     }
-    // Ensure parent exists before Kiln creates `<trimmed>/ksh1`.
-    std.fs.makeDirAbsolute(trimmed) catch {};
+    // Ensure parent exists before Kiln creates `<trimmed>/ksh1` (TLS-free libc `mkdir`; an
+    // existing directory's EEXIST is fine and Kiln reports any real cache-dir failure).
+    var parent_z: [512]u8 = undefined;
+    if (std.fmt.bufPrintSentinel(&parent_z, "{s}", .{trimmed}, 0)) |path_z| {
+        _ = std.c.mkdir(path_z, 0o755);
+    } else |_| {}
     const sub = std.fmt.bufPrint(&isolated_dir_buf, "{s}/ksh1", .{trimmed}) catch {
         kiln_shaders.setCacheDir("");
         return;

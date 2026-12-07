@@ -15,7 +15,7 @@ fn drain(app: *state.AppState) void {
 fn expectCmd(app: *state.AppState, needle: []const u8) !void {
     while (app.popCommand()) |cmd| {
         defer app.allocator.free(cmd);
-        if (std.mem.indexOf(u8, cmd, needle) != null) return;
+        if (std.mem.find(u8, cmd, needle) != null) return;
     }
     std.debug.print("expected a command containing {s}\n", .{needle});
     return error.ExpectedCommand;
@@ -24,7 +24,7 @@ fn expectCmd(app: *state.AppState, needle: []const u8) !void {
 fn expectNoCmd(app: *state.AppState, needle: []const u8) !void {
     while (app.popCommand()) |cmd| {
         defer app.allocator.free(cmd);
-        if (std.mem.indexOf(u8, cmd, needle) != null) {
+        if (std.mem.find(u8, cmd, needle) != null) {
             std.debug.print("unexpected command {s}\n", .{cmd});
             return error.UnexpectedCommand;
         }

@@ -10,6 +10,7 @@
 //! - Subtitle preview stage -> emit-only `CustomPass` (`caption_pass`)
 //! - Radial progress, scrub bar, nav icons, smoked glass, QR code, brand swatch -> `app_custom`
 const std = @import("std");
+const builtin = @import("builtin");
 const kiln = @import("kiln");
 const kiln_gl = kiln.gfx.gl;
 const kiln_gfx = kiln.gfx.renderer;
@@ -165,8 +166,8 @@ const AppCustomThunk = struct {
 
 fn resolveLocs(comptime T: type, prog: gl.GLuint) T {
     var locs: T = .{};
-    inline for (@typeInfo(T).@"struct".fields) |f| {
-        @field(locs, f.name) = gl.glGetUniformLocation(prog, f.name.ptr);
+    inline for (@typeInfo(T).@"struct".field_names) |f_name| {
+        @field(locs, f_name) = gl.glGetUniformLocation(prog, f_name.ptr);
     }
     return locs;
 }
@@ -223,7 +224,7 @@ pub const GlesRenderer = struct {
     // Per-frame card texture slot mapping + replay draw cursor.
     card_tex_entries: std.ArrayList(CardTexEntry),
     card_draw_cursor: usize = 0,
-    cur_card_group: [CARD_TEXTURE_UNITS]gl.GLuint = .{0} ** CARD_TEXTURE_UNITS,
+    cur_card_group: [CARD_TEXTURE_UNITS]gl.GLuint = @splat(0),
     cur_card_group_count: usize = 0,
     cur_card_pass_idx: usize = 0,
 
@@ -238,10 +239,17 @@ pub const GlesRenderer = struct {
     current_elapsed_secs: f32 = 0.0,
     frame_index: u64 = 0,
 
+    // Retained-replay contract for the last `render()` (Velvet-side shim for Kiln `v1.0.0-rc.1`,
+    // mirroring upstream `0xBreadguy/kiln#48`): rc.1 `replay()` always clears opaque, and its
+    // `retainedFrameValid()` ignores textures sampled by Velvet `CustomPass.draw` (cards, logos).
+    has_retained_frame: bool = false,
+    retained_transparent_clear: bool = false,
+    retained_tex_revision: u32 = 0,
+
     // Revision-keyed endpoint blur cache and one ping-pong scratch surface.
-    blur_fbo: [BLUR_SLOTS + 1]gl.GLuint = .{0} ** (BLUR_SLOTS + 1),
-    blur_tex: [BLUR_SLOTS + 1]gl.GLuint = .{0} ** (BLUR_SLOTS + 1),
-    blur_cache: [BLUR_SLOTS]BlurEntry = .{BlurEntry{}} ** BLUR_SLOTS,
+    blur_fbo: [BLUR_SLOTS + 1]gl.GLuint = @splat(0),
+    blur_tex: [BLUR_SLOTS + 1]gl.GLuint = @splat(0),
+    blur_cache: [BLUR_SLOTS]BlurEntry = @splat(BlurEntry{}),
     blur_updates: u64 = 0,
     active_backdrop: ?*const custom.AmbientBackdrop = null,
     prepared_backdrop: ?PreparedBackdrop = null,
@@ -285,7 +293,7 @@ pub const GlesRenderer = struct {
             text_mod.embeddedAtlasBlob().len / 1024,
         });
 
-        const sh_t0 = std.time.nanoTimestamp();
+        const sh_t0 = core.clock.monotonicNs();
         const kiln_r = kiln_gfx.Renderer.initWithAtlas(allocator, .{
             .fb_width = @max(width, 1),
             .fb_height = @max(height, 1),
@@ -311,10 +319,10 @@ pub const GlesRenderer = struct {
             .viewport_w = @max(width, 1),
             .viewport_h = @max(height, 1),
             .kiln = kiln_r,
-            .translated_cmds = std.ArrayList(clay.Clay_RenderCommand).init(allocator),
+            .translated_cmds = .empty,
             .frame_arena = std.heap.ArenaAllocator.init(allocator),
-            .card_tex_entries = std.ArrayList(CardTexEntry).init(allocator),
-            .logo_draws = std.ArrayList(LogoDraw).init(allocator),
+            .card_tex_entries = .empty,
+            .logo_draws = .empty,
             .text_atlas = atlas,
             .owns_atlas = retained == null,
             .textures = textures_mod.TextureCache.initBorrowed(allocator, &kiln_r.textures),
@@ -370,7 +378,7 @@ pub const GlesRenderer = struct {
         self.prog_logo = try pcache.linkQuad(shaders.CLEARLOGO_FRAG_SRC);
         self.prog_glass = try pcache.linkQuad(shaders.GLASS_FRAG_SRC);
         self.prog_swatch = try pcache.linkQuad(shaders.BRAND_SWATCH_FRAG_SRC);
-        const sh_ns: u64 = @intCast(@max(0, std.time.nanoTimestamp() - sh_t0));
+        const sh_ns: u64 = core.clock.monotonicNs() -| sh_t0;
         std.log.info("Velvet shaders: {d}/{d} cached, {d} compiled in {d:.1} ms (cache_enabled={})", .{
             pcache.hits,
             pcache.hits + pcache.misses,
@@ -423,9 +431,9 @@ pub const GlesRenderer = struct {
     pub fn deinitEx(self: *GlesRenderer, gl_valid: bool) void {
         if (gl_valid) {
             const progs = [_]gl.GLuint{
-                self.prog_felt,  self.prog_blur, self.prog_backdrop,
-                self.prog_card,  self.prog_pie,  self.prog_scrub,
-                self.prog_icon,  self.prog_logo, self.prog_glass,
+                self.prog_felt,   self.prog_blur, self.prog_backdrop,
+                self.prog_card,   self.prog_pie,  self.prog_scrub,
+                self.prog_icon,   self.prog_logo, self.prog_glass,
                 self.prog_swatch,
             };
             for (progs) |p| {
@@ -440,10 +448,10 @@ pub const GlesRenderer = struct {
         self.textures.deinit();
         self.kiln.deinitEx(gl_valid);
         if (self.owns_atlas) self.text_atlas.deinitEx(gl_valid);
-        self.translated_cmds.deinit();
+        self.translated_cmds.deinit(self.allocator);
         self.frame_arena.deinit();
-        self.card_tex_entries.deinit();
-        self.logo_draws.deinit();
+        self.card_tex_entries.deinit(self.allocator);
+        self.logo_draws.deinit(self.allocator);
         self.allocator.destroy(self);
     }
 
@@ -502,12 +510,12 @@ pub const GlesRenderer = struct {
 
         const len: usize = @intCast(@max(0, @min(cmds.length, cmds.capacity)));
         const list: []const clay.Clay_RenderCommand = if (cmds.internalArray != null) cmds.internalArray[0..len] else &.{};
-        self.translated_cmds.ensureTotalCapacity(list.len) catch {};
+        self.translated_cmds.ensureTotalCapacity(self.allocator, list.len) catch {};
         const arena = self.frame_arena.allocator();
 
         for (list) |cmd| {
             if (cmd.commandType != clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
-                self.translated_cmds.append(cmd) catch {};
+                self.translated_cmds.append(self.allocator, cmd) catch {};
                 continue;
             }
             const raw_ptr = cmd.renderData.custom.customData orelse continue;
@@ -515,7 +523,7 @@ pub const GlesRenderer = struct {
             const k_elem = self.translateCustom(arena, elem) orelse continue;
             var out_cmd = cmd;
             out_cmd.renderData.custom.customData = @ptrCast(@constCast(k_elem));
-            self.translated_cmds.append(out_cmd) catch {};
+            self.translated_cmds.append(self.allocator, out_cmd) catch {};
         }
 
         const translated = clay.Clay_RenderCommandArray{
@@ -539,15 +547,31 @@ pub const GlesRenderer = struct {
         std.debug.assert(self.logo_draw_cursor == self.logo_draws.items.len);
         self.draws = self.kiln.draws;
         self.text_draws = self.kiln.text_draws;
+        // Snapshot after the walk: placeholder uploads made while emitting belong to this frame.
+        self.has_retained_frame = true;
+        self.retained_transparent_clear = transparent_clear;
+        self.retained_tex_revision = self.textures.revisionCounter();
+    }
+
+    /// True only when `replayStable()` would reproduce the last `render()` exactly: a frame was
+    /// built, Kiln reports it valid (no dynamic content, no stale built-in images), and no texture
+    /// was uploaded, replaced, or evicted since (Velvet card/logo passes sample GL names directly).
+    pub fn canReplayRetained(self: *const GlesRenderer) bool {
+        return self.has_retained_frame and self.kiln.retainedFrameValid() and
+            self.textures.revisionCounter() == self.retained_tex_revision;
     }
 
     /// Replays retained GPU geometry and paint list with zero layout or VBO re-upload.
+    /// Callers gate on `canReplayRetained()`.
     pub fn replayStable(self: *GlesRenderer, elapsed_secs: f32) void {
+        std.debug.assert(self.has_retained_frame);
         const halo = self.animated_halo;
         self.current_elapsed_secs = elapsed_secs;
         self.card_draw_cursor = 0;
         self.logo_draw_cursor = 0;
-        self.kiln.replayStable(OBSIDIAN_CLEAR);
+        // Kiln rc.1 `replay()` drops `transparent_clear` (kiln#38, fixed upstream in #48): a
+        // transparent overlay must replay with a zero clear colour or it paints over the video.
+        self.kiln.replayStable(if (self.retained_transparent_clear) .{ 0, 0, 0, 0 } else OBSIDIAN_CLEAR);
         std.debug.assert(self.card_draw_cursor == self.card_tex_entries.items.len);
         std.debug.assert(self.logo_draw_cursor == self.logo_draws.items.len);
         self.animated_halo = halo;
@@ -705,7 +729,7 @@ pub const GlesRenderer = struct {
             setLoc1f(self.loc_backdrop.uCrossfade, 1.0);
             setLoc3f(self.loc_backdrop.uAmbientRgb, 0.0, 0.0, 0.0);
             setLoc3f(self.loc_backdrop.uLampRgb, bg.focus_rgb.r, bg.focus_rgb.g, bg.focus_rgb.b);
-            setLoc1f(self.loc_backdrop.uMode, @floatFromInt(@intFromEnum(bg.mode)));
+            setLoc1f(self.loc_backdrop.uMode, @floatFromInt(@backingInt(bg.mode)));
             setLoc1f(self.loc_backdrop.uHeroFrac, 0.0);
             gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
             return;
@@ -724,7 +748,7 @@ pub const GlesRenderer = struct {
         setLoc1f(self.loc_backdrop.uCrossfade, backdrop.fade);
         setLoc3f(self.loc_backdrop.uAmbientRgb, bg.ambient_rgb.r, bg.ambient_rgb.g, bg.ambient_rgb.b);
         setLoc3f(self.loc_backdrop.uLampRgb, bg.focus_rgb.r, bg.focus_rgb.g, bg.focus_rgb.b);
-        setLoc1f(self.loc_backdrop.uMode, @floatFromInt(@intFromEnum(bg.mode)));
+        setLoc1f(self.loc_backdrop.uMode, @floatFromInt(@backingInt(bg.mode)));
         setLoc1f(self.loc_backdrop.uHeroFrac, bg.hero_height / theme.VIRTUAL_HEIGHT);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
     }
@@ -817,7 +841,7 @@ pub const GlesRenderer = struct {
         }
         // Assign texture slot 0..7; flip alternating CustomPass pointer when a 9th distinct
         // texture arrives so Kiln splits a fresh PassRun with guaranteed unique slot->tex mapping.
-        const slot: usize = if (std.mem.indexOfScalar(gl.GLuint, self.cur_card_group[0..self.cur_card_group_count], tex.tex_id)) |existing|
+        const slot: usize = if (std.mem.findScalar(gl.GLuint, self.cur_card_group[0..self.cur_card_group_count], tex.tex_id)) |existing|
             existing
         else blk: {
             if (self.cur_card_group_count == CARD_TEXTURE_UNITS) {
@@ -840,7 +864,7 @@ pub const GlesRenderer = struct {
         };
 
         // Pre-reserve before queueing so an OOM can never desync `card_draw_cursor` from `PassRun`.
-        self.card_tex_entries.ensureUnusedCapacity(1) catch return;
+        self.card_tex_entries.ensureUnusedCapacity(self.allocator, 1) catch return;
         const before_len = r.pass_bytes.items.len;
         r.queuePassInstance(
             &self.card_passes[self.cur_card_pass_idx],
@@ -956,7 +980,7 @@ pub const GlesRenderer = struct {
             const dy = if (cl.align_bottom) box.y + box.h - dh else box.y + (box.h - dh) * 0.5;
             const rect = [4]f32{ @floor(box.x), @floor(dy), dw, dh };
             const dummy = [4]u8{ 0, 0, 0, 0 };
-            self.logo_draws.ensureUnusedCapacity(1) catch return;
+            self.logo_draws.ensureUnusedCapacity(self.allocator, 1) catch return;
             const before_len = r.pass_bytes.items.len;
             r.queuePassInstance(
                 &self.logo_pass,
@@ -1354,7 +1378,7 @@ pub const GlesRenderer = struct {
         gl.glUseProgram(self.prog_icon);
         gl.glBindVertexArray(self.kiln.quad_vao);
         setLoc4f(self.loc_icon.uRect, box.x, box.y, box.w, box.h);
-        setLoc1i(self.loc_icon.uIcon, @intFromEnum(ni.icon));
+        setLoc1i(self.loc_icon.uIcon, @backingInt(ni.icon));
         setLoc4f(self.loc_icon.uColor, ni.color[0], ni.color[1], ni.color[2], ni.color[3]);
         gl.glDrawArrays(gl.GL_TRIANGLES, 0, 6);
     }
@@ -1415,7 +1439,7 @@ pub const GlesRenderer = struct {
                 var end: usize = @min(line.len, 180);
                 while (end > 0) {
                     end = kiln_wrap.utf8Floor(line, end);
-                    const cand = std.fmt.bufPrint(&ell_buf, "{s}\u{2026}", .{std.mem.trimRight(u8, line[0..end], " ")}) catch break;
+                    const cand = std.fmt.bufPrint(&ell_buf, "{s}\u{2026}", .{std.mem.trimEnd(u8, line[0..end], " ")}) catch break;
                     if (self.text_atlas.measureText(cand, text_mod.FONT_ID_SERIF, size, 0).width <= max_w) {
                         draw_line = cand;
                         break;
@@ -1443,8 +1467,8 @@ pub const GlesRenderer = struct {
         self.loc_icon = resolveLocs(IconLocs, self.prog_icon);
         self.loc_swatch = resolveLocs(SwatchLocs, self.prog_swatch);
         for ([_]gl.GLuint{
-            self.prog_felt, self.prog_backdrop, self.prog_card,  self.prog_pie,
-            self.prog_scrub, self.prog_icon,    self.prog_logo,  self.prog_glass,
+            self.prog_felt,   self.prog_backdrop, self.prog_card, self.prog_pie,
+            self.prog_scrub,  self.prog_icon,     self.prog_logo, self.prog_glass,
             self.prog_swatch,
         }) |program| {
             gl.glUseProgram(program);
@@ -1492,13 +1516,13 @@ fn isClippedInFrame(frame: *const kiln_pass.PassFrame, bounds: Bounds) bool {
 fn initInstanceVao(comptime Instance: type, vao: *gl.GLuint, separate_bindings: bool) void {
     gl.glGenVertexArrays(1, vao);
     gl.glBindVertexArray(vao.*);
-    inline for (@typeInfo(Instance).@"struct".fields, 0..) |field, attr| {
-        const arr = @typeInfo(field.type).array;
+    inline for (@typeInfo(Instance).@"struct".field_names, @typeInfo(Instance).@"struct".field_types, 0..) |field_name, field_type, attr| {
+        const arr = @typeInfo(field_type).array;
         const gl_type: gl.GLenum = if (arr.child == u8) gl.GL_UNSIGNED_BYTE else gl.GL_FLOAT;
         const normalized: gl.GLboolean = if (arr.child == u8) gl.GL_TRUE else gl.GL_FALSE;
         gl.glEnableVertexAttribArray(attr);
         if (separate_bindings and @hasDecl(gl, "glVertexAttribFormat")) {
-            gl.glVertexAttribFormat(attr, arr.len, gl_type, normalized, @offsetOf(Instance, field.name));
+            gl.glVertexAttribFormat(attr, arr.len, gl_type, normalized, @offsetOf(Instance, field_name));
             gl.glVertexAttribBinding(attr, 0);
         } else gl.glVertexAttribDivisor(attr, 1);
     }
@@ -1511,20 +1535,32 @@ fn bindInstanceBuffer(comptime Instance: type, vbo: gl.GLuint, offset: usize, se
         gl.glBindVertexBuffer(0, vbo, @intCast(offset), stride);
     } else {
         gl.glBindBuffer(gl.GL_ARRAY_BUFFER, vbo);
-        inline for (@typeInfo(Instance).@"struct".fields, 0..) |field, attr| {
-            const arr = @typeInfo(field.type).array;
+        inline for (@typeInfo(Instance).@"struct".field_names, @typeInfo(Instance).@"struct".field_types, 0..) |field_name, field_type, attr| {
+            const arr = @typeInfo(field_type).array;
             const gl_type: gl.GLenum = if (arr.child == u8) gl.GL_UNSIGNED_BYTE else gl.GL_FLOAT;
             const normalized: gl.GLboolean = if (arr.child == u8) gl.GL_TRUE else gl.GL_FALSE;
-            gl.glVertexAttribPointer(attr, arr.len, gl_type, normalized, stride, @ptrFromInt(offset + @offsetOf(Instance, field.name)));
+            gl.glVertexAttribPointer(attr, arr.len, gl_type, normalized, stride, @ptrFromInt(offset + @offsetOf(Instance, field_name)));
         }
     }
 }
 
+/// `glInvalidateFramebuffer` (GLES 3.0 core) lets Mali/PowerVR tilers skip reloading the stale blur
+/// tile from DRAM before each pass. Prefer Kiln's binding; when it lacks the symbol (Kiln
+/// `v1.0.0-rc.1` replaces `@cImport` with hand-written bindings) bind the GLES 3.0 entry point
+/// directly on Android/Linux (`libGLESv3` and `libGLESv2` both export it), so the discard can never
+/// silently drop out. Other targets never link this renderer; `null` keeps them compiling.
+const invalidateFramebuffer = if (@hasDecl(gl, "glInvalidateFramebuffer"))
+    gl.glInvalidateFramebuffer
+else if (builtin.os.tag == .linux)
+    @extern(*const fn (target: c_uint, num_attachments: c_int, attachments: [*]const c_uint) callconv(.c) void, .{ .name = "glInvalidateFramebuffer" })
+else
+    null;
+
 fn bindBlurTarget(fbo: gl.GLuint) void {
     gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
-    if (@hasDecl(gl, "glInvalidateFramebuffer")) {
-        const attachment: gl.GLenum = gl.GL_COLOR_ATTACHMENT0;
-        gl.glInvalidateFramebuffer(gl.GL_FRAMEBUFFER, 1, &attachment);
+    if (@TypeOf(invalidateFramebuffer) != @TypeOf(null)) {
+        const attachments = [1]gl.GLenum{gl.GL_COLOR_ATTACHMENT0};
+        invalidateFramebuffer(gl.GL_FRAMEBUFFER, attachments.len, &attachments);
     }
 }
 

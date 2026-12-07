@@ -5,6 +5,8 @@ const core_types = @import("core/types.zig");
 const core_dye = @import("core/dye.zig");
 
 test {
+    _ = @import("dpad_oracle_tests.zig");
+    _ = @import("cpu_layout_tests.zig");
     _ = textures;
     _ = core_dye;
 }
@@ -60,18 +62,18 @@ test "kerning tightens classic pairs in both measure and render" {
     try std.testing.expect(to < to_sep);
 
     // Render instances use the same pen: the 'V' glyph starts strictly left of where an unkerned pen places it.
-    var insts = std.ArrayList(text.GlyphInstance).init(std.testing.allocator);
-    defer insts.deinit();
-    _ = a.appendGlyphInstancesBounded(&insts, "AV", 0, 0, 80, f, 64, 0, .{ 255, 255, 255, 255 });
+    var insts: std.ArrayList(text.GlyphInstance) = .empty;
+    defer insts.deinit(std.testing.allocator);
+    _ = a.appendGlyphInstancesBounded(std.testing.allocator, &insts, "AV", 0, 0, 80, f, 64, 0, .{ 255, 255, 255, 255 });
     try std.testing.expectEqual(@as(usize, 2), insts.items.len);
     for (insts.items) |g| {
         try std.testing.expectEqual(@round(g.pos[0]), g.pos[0]); // glyph x origins snap to whole pixels
     }
     const kerned_v_x = insts.items[1].pos[0]; // x0 of the 2nd glyph ('V')
     const unkerned_a_adv = a.measureText("A", f, 64, 0).width;
-    var single_v = std.ArrayList(text.GlyphInstance).init(std.testing.allocator);
-    defer single_v.deinit();
-    _ = a.appendGlyphInstancesBounded(&single_v, "V", unkerned_a_adv, 0, 80, f, 64, 0, .{ 255, 255, 255, 255 });
+    var single_v: std.ArrayList(text.GlyphInstance) = .empty;
+    defer single_v.deinit(std.testing.allocator);
+    _ = a.appendGlyphInstancesBounded(std.testing.allocator, &single_v, "V", unkerned_a_adv, 0, 80, f, 64, 0, .{ 255, 255, 255, 255 });
     const unkerned_v_x = single_v.items[0].pos[0];
     try std.testing.expect(kerned_v_x < unkerned_v_x - 1.5);
 }
@@ -106,12 +108,12 @@ test "unbaked codepoints render a visible fallback glyph" {
     const cjk = a.measureText("鬼", text.FONT_ID_REGULAR, 22, 0).width;
     const q = a.measureText("?", text.FONT_ID_REGULAR, 22, 0).width;
     try std.testing.expectEqual(q, cjk);
-    var cjk_insts = std.ArrayList(text.GlyphInstance).init(std.testing.allocator);
-    defer cjk_insts.deinit();
-    var q_insts = std.ArrayList(text.GlyphInstance).init(std.testing.allocator);
-    defer q_insts.deinit();
-    _ = a.appendGlyphInstancesBounded(&cjk_insts, "鬼", 0, 0, 32, text.FONT_ID_REGULAR, 22, 0, .{ 255, 255, 255, 255 });
-    _ = a.appendGlyphInstancesBounded(&q_insts, "?", 0, 0, 32, text.FONT_ID_REGULAR, 22, 0, .{ 255, 255, 255, 255 });
+    var cjk_insts: std.ArrayList(text.GlyphInstance) = .empty;
+    defer cjk_insts.deinit(std.testing.allocator);
+    var q_insts: std.ArrayList(text.GlyphInstance) = .empty;
+    defer q_insts.deinit(std.testing.allocator);
+    _ = a.appendGlyphInstancesBounded(std.testing.allocator, &cjk_insts, "鬼", 0, 0, 32, text.FONT_ID_REGULAR, 22, 0, .{ 255, 255, 255, 255 });
+    _ = a.appendGlyphInstancesBounded(std.testing.allocator, &q_insts, "?", 0, 0, 32, text.FONT_ID_REGULAR, 22, 0, .{ 255, 255, 255, 255 });
     try std.testing.expectEqual(@as(usize, 1), cjk_insts.items.len);
     try std.testing.expectEqualSlices(text.GlyphInstance, q_insts.items, cjk_insts.items);
 }
@@ -120,7 +122,7 @@ test "unbaked codepoints render a visible fallback glyph" {
 // Clay-level UI regressions (no GL needed: layout only)
 // -----------------------------------------------------------------------------
 const core = @import("core/core.zig");
-const ui_mod = @import("ui/ui.zig");
+const CpuHarness = @import("cpu_harness.zig").CpuHarness;
 const clay = @import("kiln").layout.clay.c;
 
 fn scissorBalance(cmds: clay.Clay_RenderCommandArray) !void {
@@ -139,13 +141,13 @@ fn scissorBalance(cmds: clay.Clay_RenderCommandArray) !void {
 }
 
 fn feedJson(alloc: std.mem.Allocator, feed: []const u8, n: usize) ![]u8 {
-    var list = std.ArrayList(u8).init(alloc);
+    var list: std.Io.Writer.Allocating = .init(alloc);
     errdefer list.deinit();
-    const w = list.writer();
-    try std.fmt.format(w, "{{\"feed\":\"{s}\",\"title\":\"F\",\"section\":\"movies\",\"page\":1,\"has_more\":false,\"items\":[", .{feed});
+    const w = &list.writer;
+    try w.print("{{\"feed\":\"{s}\",\"title\":\"F\",\"section\":\"movies\",\"page\":1,\"has_more\":false,\"items\":[", .{feed});
     for (0..n) |i| {
         if (i > 0) try w.writeAll(",");
-        try std.fmt.format(w, "{{\"id\":\"movie:{d}\",\"kind\":\"movie\",\"title\":\"Movie {d}\",\"overview\":\"\\nSecond line\\n\\nfourth\"}}", .{ i, i });
+        try w.print("{{\"id\":\"movie:{d}\",\"kind\":\"movie\",\"title\":\"Movie {d}\",\"overview\":\"\\nSecond line\\n\\nfourth\"}}", .{ i, i });
     }
     try w.writeAll("]}");
     return list.toOwnedSlice();
@@ -153,18 +155,13 @@ fn feedJson(alloc: std.mem.Allocator, feed: []const u8, n: usize) ![]u8 {
 
 test "UI survives a stale deep scroll over a short grid, prunes clip records, and balances scissors" {
     const alloc = std.testing.allocator;
-    const a = try atlas();
-    defer a.deinit();
-    // Create/destroy twice: the second init must not touch the first (freed) Clay context.
-    {
-        const first = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
-        first.deinit();
-    }
-    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
-    defer ui.deinit();
-
     var app = core.AppState.init(alloc);
     defer app.deinit();
+    // Create/destroy twice: the next init must not reuse the freed Clay context.
+    const first = try CpuHarness.init(alloc, &app);
+    first.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
     try app.setHomeJson("{\"brain_name\":\"b\",\"rails\":[{\"id\":\"continue-movies\",\"section\":\"movies\",\"title\":\"CW\",\"card_style\":\"landscape\",\"items\":[]}]}");
     app.onDpad(.up);
     app.onDpad(.right);
@@ -172,14 +169,21 @@ test "UI survives a stale deep scroll over a short grid, prunes clip records, an
     defer alloc.free(long);
     try app.setFeedJson(long, false);
     app.onDpad(.down);
-    try scissorBalance(ui.layout(&app));
+    try scissorBalance(cpu.commands());
+    // The second poster row peeks over the grid edge. Its visible hit target ends at the clip,
+    // well above the footer and the bottom of the logical viewport.
+    const peek = cpu.driver.find("browse.item.6") orelse return error.MissingGridItem;
+    try std.testing.expect(peek.visible and peek.clipped);
+    try std.testing.expect(peek.visible_bounds.h > 0 and peek.visible_bounds.h < peek.bounds.h);
+    try std.testing.expectApproxEqAbs(@as(f32, 992), peek.visible_bounds.y + peek.visible_bounds.h, 0.01);
+    try std.testing.expect(cpu.driver.find("browse.item.119") == null);
 
     // Animated value still deep in the old grid while a 1-row dataset is installed (worst case).
     const short = try feedJson(alloc, "trending_movies", 3);
     defer alloc.free(short);
     try app.setFeedJson(short, false);
     app.grid_scroll_y.value = 50_000.0;
-    try scissorBalance(ui.layout(&app)); // Debug safety would trap on an inverted row range
+    try scissorBalance(cpu.commands()); // Debug safety would trap on an inverted row range
 
     // Cycle through many screens (each declares its own clip containers) far beyond Clay's old
     // 10-record table, then confirm explicit offsets still apply (no crash, balanced scissors).
@@ -187,11 +191,11 @@ test "UI survives a stale deep scroll over a short grid, prunes clip records, an
         app.onDpad(.left); // drawer
         app.onDpad(.down);
         app.onDpad(.select);
-        try scissorBalance(ui.layout(&app));
+        try scissorBalance(cpu.commands());
         app.openSourcePicker("movie:1", "M", null, null);
-        try scissorBalance(ui.layout(&app));
+        try scissorBalance(cpu.commands());
         app.onDpad(.back);
-        try scissorBalance(ui.layout(&app));
+        try scissorBalance(cpu.commands());
     }
     while (app.popCommand()) |c| alloc.free(c);
 }
@@ -271,7 +275,7 @@ fn scanSeries(cmds: clay.Clay_RenderCommandArray) SeriesScan {
             const t = c.*.renderData.text.stringContents;
             const s = t.chars[0..@intCast(t.length)];
             if (std.mem.endsWith(u8, s, "…")) out.overview_ellipsis = true;
-            if (std.mem.indexOf(u8, s, "THE-END") != null) out.overview_has_tail = true;
+            if (std.mem.find(u8, s, "THE-END") != null) out.overview_has_tail = true;
         }
     }
     return out;
@@ -279,12 +283,10 @@ fn scanSeries(cmds: clay.Clay_RenderCommandArray) SeriesScan {
 
 test "series screen: long synopsis ends on an ellipsis and the bottom fade waits for episodes" {
     const alloc = std.testing.allocator;
-    const a = try atlas();
-    defer a.deinit();
-    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
-    defer ui.deinit();
     var app = core.AppState.init(alloc);
     defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
 
     const long_overview = "Nick, a bartender who dropped out of law school, shares a Los Angeles loft with a former cop, " ++
         "a womanizing trust-fund kid and a model, until an offbeat teacher answers their roommate ad after a breakup " ++
@@ -301,7 +303,7 @@ test "series screen: long synopsis ends on an ellipsis and the bottom fade waits
     try std.testing.expectEqual(core.types.ScreenMode.series_detail, app.screen_mode);
     try std.testing.expect(app.series.loading and app.series.episodes.len == 0);
 
-    const loading = scanSeries(ui.layout(&app));
+    const loading = scanSeries(cpu.commands());
     try std.testing.expect(loading.overview_ellipsis);
     try std.testing.expect(!loading.overview_has_tail);
     try std.testing.expectEqual(@as(usize, 0), loading.bottom_scrims); // "Loading episodes…" has no fade box
@@ -317,7 +319,7 @@ test "series screen: long synopsis ends on an ellipsis and the bottom fade waits
         \\ "next_up":null}
     );
     try std.testing.expectEqual(@as(usize, 2), app.series.episodes.len);
-    try std.testing.expectEqual(@as(usize, 2), scanSeries(ui.layout(&app)).bottom_scrims);
+    try std.testing.expectEqual(@as(usize, 2), scanSeries(cpu.commands()).bottom_scrims);
 }
 
 test "shader binary cache: key sensitivity and wire format validation" {
@@ -348,85 +350,58 @@ test "shader binary cache: key sensitivity and wire format validation" {
 
 test "settings screen and pairing modal emit balanced layout and QR element" {
     const alloc = std.testing.allocator;
-    const a = try atlas();
-    defer a.deinit();
-    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
-    defer ui.deinit();
     var app = core.AppState.init(alloc);
     defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
 
     // Open Settings via the dynamic Drawer section lookup and open Phone Pairing modal.
     app.onDpad(.left);
-    const settings_idx = std.mem.indexOfScalar(core.types.Section, app.drawerSections(), .settings) orelse return error.TestUnexpectedResult;
+    const settings_idx = std.mem.findScalar(core.types.Section, app.drawerSections(), .settings) orelse return error.TestUnexpectedResult;
     while (app.drawer_idx < settings_idx) app.onDpad(.down);
     app.onDpad(.select);
     try std.testing.expectEqual(core.types.Section.settings, app.section);
     app.openPairingModal();
     for (0..20) |_| app.update(0.05);
 
-    // Loading state still renders modal controls with balanced scissors and no QR yet.
-    const loading_cmds = ui.layout(&app);
-    var loading_arr = loading_cmds;
-    var i: i32 = 0;
-    var qr_count: usize = 0;
-    var scissor_depth: isize = 0;
-    while (i < loading_cmds.length) : (i += 1) {
-        const c = clay.Clay_RenderCommandArray_Get(&loading_arr, i);
-        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START) scissor_depth += 1;
-        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END) scissor_depth -= 1;
-        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
-            const el: *const custom_mod.CustomElement = @ptrCast(@alignCast(c.*.renderData.custom.customData orelse continue));
-            if (el.kind == .qr_code) qr_count += 1;
-        }
-    }
-    try std.testing.expectEqual(@as(isize, 0), scissor_depth);
-    try std.testing.expectEqual(@as(usize, 0), qr_count);
+    const loading = cpu.commands();
+    try scissorBalance(loading);
+    try std.testing.expect(cpu.driver.find("pairing.qr") == null);
+    try expectQrPayload(loading, null);
 
     // Populated pairing info renders spaced code + QR custom element with exact URL.
     try app.setPairingJson(
         \\{"brain_name":"Velvet Brain","lan_url":"http://192.168.1.50:7420","tailscale_url":null,"pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
     );
     for (0..10) |_| app.update(0.05);
-    const ready_cmds = ui.layout(&app);
-    var ready_arr = ready_cmds;
-    i = 0;
-    qr_count = 0;
-    scissor_depth = 0;
-    var saw_spaced_code = false;
-    var saw_reload = false;
-    var qr_url_ok = false;
-    while (i < ready_cmds.length) : (i += 1) {
-        const c = clay.Clay_RenderCommandArray_Get(&ready_arr, i);
-        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_START) scissor_depth += 1;
-        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_SCISSOR_END) scissor_depth -= 1;
-        if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) {
-            const el: *const custom_mod.CustomElement = @ptrCast(@alignCast(c.*.renderData.custom.customData orelse continue));
-            if (el.kind == .qr_code) {
-                qr_count += 1;
-                qr_url_ok = std.mem.eql(u8, el.payload.qr_code.data, "http://192.168.1.50:7420/remote#pair=482913");
-            }
-        } else if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_TEXT) {
-            const t = c.*.renderData.text.stringContents;
-            const s = t.chars[0..@intCast(t.length)];
-            if (std.mem.eql(u8, s, "482 913")) saw_spaced_code = true;
-            if (std.mem.eql(u8, s, "Reload")) saw_reload = true;
-        }
+    const ready = cpu.commands();
+    try scissorBalance(ready);
+    try expectQrPayload(ready, "http://192.168.1.50:7420/remote#pair=482913");
+    var buf: [256][]const u8 = undefined;
+    try std.testing.expect(hasText(layoutTexts(ready, &buf), "482 913"));
+    const reload = cpu.driver.find("pairing.reload") orelse return error.MissingReloadAction;
+    try std.testing.expectEqualStrings("Reload", reload.label);
+}
+
+/// The snapshot masks the QR. Inspect its paint payload here to catch generation regressions.
+fn expectQrPayload(cmds: clay.Clay_RenderCommandArray, expected: ?[]const u8) !void {
+    var count: usize = 0;
+    for (cmds.internalArray[0..@intCast(cmds.length)]) |cmd| {
+        if (cmd.commandType != clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) continue;
+        const el: *const custom_mod.CustomElement = @ptrCast(@alignCast(cmd.renderData.custom.customData orelse continue));
+        if (el.kind != .qr_code) continue;
+        count += 1;
+        try std.testing.expectEqualStrings(expected orelse return error.UnexpectedQr, el.payload.qr_code.data);
     }
-    try std.testing.expectEqual(@as(isize, 0), scissor_depth);
-    try std.testing.expectEqual(@as(usize, 1), qr_count);
-    try std.testing.expect(qr_url_ok);
-    try std.testing.expect(saw_spaced_code);
-    try std.testing.expect(saw_reload);
+    try std.testing.expectEqual(@as(usize, @intFromBool(expected != null)), count);
 }
 
 test "detail sheet worst-case 6-action episodic layout fits cleanly within left column vertical budget" {
     const alloc = std.testing.allocator;
-    const a = try atlas();
-    defer a.deinit();
-    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
-    defer ui.deinit();
     var app = core.AppState.init(alloc);
     defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
     app.clock.setFixedDate(20, 42, 2026, 11, 29, 0);
 
     var genres = [_][]u8{ @constCast("Drama"), @constCast("Mystery"), @constCast("Sci-Fi") };
@@ -448,7 +423,7 @@ test "detail sheet worst-case 6-action episodic layout fits cleanly within left 
     app.onDpad(.down); // Trailer Sound
     app.onDpad(.down); // Remove from History (index 5)
 
-    const cmds = ui.layout(&app);
+    const cmds = cpu.commands();
     try scissorBalance(cmds);
 
     // Every left-column text element (above hints y=1004) must sit cleanly inside y <= 980.
@@ -467,7 +442,7 @@ test "detail sheet worst-case 6-action episodic layout fits cleanly within left 
                 try std.testing.expect(bb.y + bb.height <= 982.0);
             }
             if (std.mem.eql(u8, s, "Remove from History")) saw_remove_btn = true;
-            if (std.mem.indexOf(u8, s, "Continue Watching") != null) saw_caption = true;
+            if (std.mem.find(u8, s, "Continue Watching") != null) saw_caption = true;
             if (bb.y >= 1000 and std.mem.eql(u8, s, "Remove")) saw_ok_remove_hint = true;
         }
     }
@@ -478,7 +453,7 @@ test "detail sheet worst-case 6-action episodic layout fits cleanly within left 
     // Transition to in-place Undo state and verify balanced layout + Undo button + Champagne status line.
     app.onDpad(.select);
     try app.setHistoryActionJson("{\"action\":\"remove\",\"ok\":true,\"media_id\":\"series:77001\",\"removal_id\":\"rm-7\",\"removed_rows\":12}");
-    const undo_cmds = ui.layout(&app);
+    const undo_cmds = cpu.commands();
     try scissorBalance(undo_cmds);
     var uarr = undo_cmds;
     var j: i32 = 0;
@@ -523,12 +498,10 @@ fn scanPosters(cmds: clay.Clay_RenderCommandArray) PosterScan {
 
 test "poster wall sets a title scrim only on textless (poster_has_title == false) art" {
     const alloc = std.testing.allocator;
-    const a = try atlas();
-    defer a.deinit();
-    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
-    defer ui.deinit();
     var app = core.AppState.init(alloc);
     defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
     try app.setHomeJson("{\"brain_name\":\"b\",\"rails\":[{\"id\":\"continue-movies\",\"section\":\"movies\",\"title\":\"CW\",\"card_style\":\"landscape\",\"items\":[]}]}");
     app.onDpad(.up);
     app.onDpad(.right); // Trending
@@ -539,7 +512,7 @@ test "poster wall sets a title scrim only on textless (poster_has_title == false
         \\ {"id":"movie:3","kind":"movie","title":"Also Titled","overview":"","poster_path":"/api/v1/artwork/poster/c.webp","poster_has_title":true}
         \\]}
     , false);
-    const scan = scanPosters(ui.layout(&app));
+    const scan = scanPosters(cpu.commands());
     try std.testing.expectEqual(@as(usize, 3), scan.cards);
     try std.testing.expectEqual(@as(usize, 1), scan.captioned);
     // Titled posters stay pure artwork: only the textless card carries a scrim.
@@ -589,12 +562,10 @@ fn hasPair(texts: []const []const u8, a: []const u8, b: []const u8) bool {
 
 test "browse footer names where Back steps out to at every tier" {
     const alloc = std.testing.allocator;
-    const a = try atlas();
-    defer a.deinit();
-    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
-    defer ui.deinit();
     var app = core.AppState.init(alloc);
     defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
     try app.setHomeJson("{\"brain_name\":\"b\",\"rails\":[{\"id\":\"continue-movies\",\"section\":\"movies\",\"title\":\"CW\",\"card_style\":\"landscape\",\"items\":[]}]}");
     app.onDpad(.up); // tabs
     for (0..3) |_| app.onDpad(.right); // Genres (category strip)
@@ -609,11 +580,11 @@ test "browse footer names where Back steps out to at every tier" {
     app.onDpad(.down); // grid
     try std.testing.expectEqual(core.types.FocusZone.content_grid, app.focus_zone);
     var buf: [16][]const u8 = undefined;
-    try std.testing.expect(hasPair(hintTexts(ui.layout(&app), &buf), "Back", genre));
+    try std.testing.expect(hasPair(hintTexts(cpu.commands(), &buf), "Back", genre));
     app.onDpad(.back); // strip
-    try std.testing.expect(hasPair(hintTexts(ui.layout(&app), &buf), "Back", "Tabs"));
+    try std.testing.expect(hasPair(hintTexts(cpu.commands(), &buf), "Back", "Tabs"));
     app.onDpad(.back); // tabs
-    try std.testing.expect(hasPair(hintTexts(ui.layout(&app), &buf), "Back", "Menu"));
+    try std.testing.expect(hasPair(hintTexts(cpu.commands(), &buf), "Back", "Menu"));
 
     // A tab without a strip: the grid steps straight out to the tabs.
     app.onDpad(.left);
@@ -623,7 +594,7 @@ test "browse footer names where Back steps out to at every tier" {
     try app.setFeedJson(trending, false);
     app.onDpad(.down);
     try std.testing.expectEqual(core.types.FocusZone.content_grid, app.focus_zone);
-    try std.testing.expect(hasPair(hintTexts(ui.layout(&app), &buf), "Back", "Tabs"));
+    try std.testing.expect(hasPair(hintTexts(cpu.commands(), &buf), "Back", "Tabs"));
     while (app.popCommand()) |c| alloc.free(c);
 }
 
@@ -663,15 +634,13 @@ fn hasText(texts: []const []const u8, needle: []const u8) bool {
 
 test "Settings › About shows a quiet Brain update plate only when a newer release exists" {
     const alloc = std.testing.allocator;
-    const a = try atlas();
-    defer a.deinit();
-    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
-    defer ui.deinit();
     var app = core.AppState.init(alloc);
     defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
 
     app.onDpad(.left);
-    const settings_idx = std.mem.indexOfScalar(core.types.Section, app.drawerSections(), .settings) orelse return error.TestUnexpectedResult;
+    const settings_idx = std.mem.findScalar(core.types.Section, app.drawerSections(), .settings) orelse return error.TestUnexpectedResult;
     while (app.drawer_idx < settings_idx) app.onDpad(.down);
     app.onDpad(.select);
     try std.testing.expectEqual(core.types.Section.settings, app.section);
@@ -689,7 +658,7 @@ test "Settings › About shows a quiet Brain update plate only when a newer rele
     var buf: [512][]const u8 = undefined;
     // Pending / offline: no notice, no Brain version row.
     try app.setBrainUpdateJson("{\"current_version\":\"0.2.0\",\"update_available\":false,\"status\":\"pending\",\"enabled\":true,\"install_kind\":\"tarball\"}");
-    var texts = layoutTexts(ui.layout(&app), &buf);
+    var texts = layoutTexts(cpu.commands(), &buf);
     try std.testing.expect(!hasText(texts, "UPDATE AVAILABLE"));
     try std.testing.expect(!hasText(texts, "Update available"));
     try std.testing.expect(!hasText(texts, "velvet-brain update"));
@@ -697,7 +666,7 @@ test "Settings › About shows a quiet Brain update plate only when a newer rele
 
     try app.setBrainUpdateJson("{\"current_version\":\"0.2.0\",\"latest_version\":\"9.9.0\",\"update_available\":true,\"status\":\"ok\",\"release_url\":\"https://github.com/getvelvet/velvet/releases/tag/v9.9.0\",\"enabled\":true,\"install_kind\":\"tarball\"}");
     for (0..4) |_| app.update(0.05);
-    texts = layoutTexts(ui.layout(&app), &buf);
+    texts = layoutTexts(cpu.commands(), &buf);
     try std.testing.expect(hasText(texts, "Update available"));
     try std.testing.expect(hasText(texts, "UPDATE AVAILABLE"));
     try std.testing.expect(hasText(texts, "v9.9.0"));
@@ -705,7 +674,7 @@ test "Settings › About shows a quiet Brain update plate only when a newer rele
 
     // Leaving About keeps the row pip but folds the plate away.
     app.onDpad(.up);
-    texts = layoutTexts(ui.layout(&app), &buf);
+    texts = layoutTexts(cpu.commands(), &buf);
     try std.testing.expect(hasText(texts, "Update available"));
     try std.testing.expect(!hasText(texts, "UPDATE AVAILABLE"));
     while (app.popCommand()) |c| alloc.free(c);
@@ -714,12 +683,10 @@ test "Settings › About shows a quiet Brain update plate only when a newer rele
 test "brand lockup swatch follows Default Felt and Adaptive Color, and detail Play drops highlight when unfocused" {
     const theme_mod = @import("ui/theme.zig");
     const alloc = std.testing.allocator;
-    const a = try atlas();
-    defer a.deinit();
-    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
-    defer ui.deinit();
     var app = core.AppState.init(alloc);
     defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
 
     // Adaptive color defaults Off, so switching Default Felt to Bottle Green unifies chrome + brand swatch.
     try std.testing.expect(!app.adaptive_color);
@@ -736,7 +703,7 @@ test "brand lockup swatch follows Default Felt and Adaptive Color, and detail Pl
     const expect_sheen = theme_mod.rgbNorm(bottle.sheen, 1.0);
 
     // Browse top bar brand_swatch renders Bottle Green (never hardcoded Oxblood).
-    var browse_cmds = ui.layout(&app);
+    var browse_cmds = cpu.commands();
     var saw_swatch = false;
     var bi: i32 = 0;
     while (bi < browse_cmds.length) : (bi += 1) {
@@ -763,7 +730,7 @@ test "brand lockup swatch follows Default Felt and Adaptive Color, and detail Pl
     app.onDpad(.right); // move from Play (idx 0) to Choose Source (idx 1)
     try std.testing.expectEqual(@as(usize, 1), app.detail_action_idx);
 
-    var det_cmds = ui.layout(&app);
+    var det_cmds = cpu.commands();
     var focus_pills: usize = 0;
     var dyed_rects: usize = 0;
     var lamp_borders: usize = 0;
@@ -815,7 +782,7 @@ test "brand lockup swatch follows Default Felt and Adaptive Color, and detail Pl
     const teal = core.DyeColors.fromId(.teal);
     const teal_against = theme_mod.rgbNorm(teal.against, 1.0);
     const teal_sheen = theme_mod.rgbNorm(teal.sheen, 1.0);
-    var adaptive_cmds = ui.layout(&app);
+    var adaptive_cmds = cpu.commands();
     var adaptive_swatch = false;
     var adaptive_felt_pills: usize = 0;
     var ai: i32 = 0;
@@ -852,12 +819,10 @@ test "brand lockup swatch follows Default Felt and Adaptive Color, and detail Pl
 
 test "detail trailer audio button shows action label (Mute Trailer / Unmute Trailer)" {
     const alloc = std.testing.allocator;
-    const a = try atlas();
-    defer a.deinit();
-    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
-    defer ui.deinit();
     var app = core.AppState.init(alloc);
     defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
 
     try app.setHomeJson(
         \\{"brain_name":"b","rails":[{"id":"continue-movies","section":"movies","title":"Continue Watching","card_style":"landscape","items":[
@@ -869,60 +834,35 @@ test "detail trailer audio button shows action label (Mute Trailer / Unmute Trai
     try std.testing.expectEqual(core.types.ScreenMode.detail, app.screen_mode);
     try std.testing.expect(!app.trailer_muted);
 
-    {
-        var cmds = ui.layout(&app);
-        var saw_mute_label = false;
-        var saw_stale_label = false;
-        var saw_muted_icon = false;
-        var i: i32 = 0;
-        while (i < cmds.length) : (i += 1) {
-            const c = clay.Clay_RenderCommandArray_Get(&cmds, i);
-            if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_TEXT) {
-                const td = c.*.renderData.text;
-                const s = td.stringContents.chars[0..@intCast(td.stringContents.length)];
-                if (std.mem.eql(u8, s, "Mute Trailer")) saw_mute_label = true;
-                if (std.mem.eql(u8, s, "Trailer Sound On")) saw_stale_label = true;
-            } else if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM and c.*.renderData.custom.customData != null) {
-                const elem: *const custom_mod.CustomElement = @ptrCast(@alignCast(c.*.renderData.custom.customData));
-                if (elem.kind == .nav_icon and elem.payload.nav_icon.icon == .speaker_muted) {
-                    saw_muted_icon = true;
-                }
-            }
-        }
-        try std.testing.expect(saw_mute_label);
-        try std.testing.expect(!saw_stale_label);
-        try std.testing.expect(saw_muted_icon);
-    }
+    const cmds = cpu.commands();
+    const mute = cpu.driver.find("detail.action.trailer_audio") orelse return error.MissingTrailerAction;
+    try std.testing.expectEqualStrings("Mute Trailer", mute.label);
+    var buf: [192][]const u8 = undefined;
+    const labels = layoutTexts(cmds, &buf);
+    try std.testing.expect(hasText(labels, mute.label));
+    try std.testing.expect(!hasText(labels, "Trailer Sound On"));
+    for (cmds.internalArray[0..@intCast(cmds.length)]) |cmd| {
+        if (cmd.commandType != clay.CLAY_RENDER_COMMAND_TYPE_CUSTOM) continue;
+        const elem: *const custom_mod.CustomElement = @ptrCast(@alignCast(cmd.renderData.custom.customData orelse continue));
+        if (elem.kind == .nav_icon and elem.payload.nav_icon.icon == .speaker_muted) break;
+    } else return error.MissingMuteIcon;
 
-    // Press trailer key to mute: button should flip to Unmute Trailer.
     app.onDpad(.trailer);
     try std.testing.expect(app.trailer_muted);
-    {
-        var cmds = ui.layout(&app);
-        var saw_unmute_label = false;
-        var i: i32 = 0;
-        while (i < cmds.length) : (i += 1) {
-            const c = clay.Clay_RenderCommandArray_Get(&cmds, i);
-            if (c.*.commandType == clay.CLAY_RENDER_COMMAND_TYPE_TEXT) {
-                const td = c.*.renderData.text;
-                const s = td.stringContents.chars[0..@intCast(td.stringContents.length)];
-                if (std.mem.eql(u8, s, "Unmute Trailer")) saw_unmute_label = true;
-            }
-        }
-        try std.testing.expect(saw_unmute_label);
-    }
+    const updated = cpu.commands();
+    const unmute = cpu.driver.find("detail.action.trailer_audio") orelse return error.MissingTrailerAction;
+    try std.testing.expectEqualStrings("Unmute Trailer", unmute.label);
+    try std.testing.expect(hasText(layoutTexts(updated, &buf), unmute.label));
     while (app.popCommand()) |c| alloc.free(c);
 }
 
 test "playback episode tray season tabs use surrounding felt pill without lamp or dye underlines" {
     const alloc = std.testing.allocator;
     const theme_mod = @import("ui/theme.zig");
-    const a = try atlas();
-    defer a.deinit();
-    const ui = try ui_mod.VelvetUi.init(alloc, text.TextAtlas.measureCallback, a);
-    defer ui.deinit();
     var app = core.AppState.init(alloc);
     defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
 
     app.setPlaybackState(true, false, 120.0, 1440.0, "Test Show", "4K");
     try app.setPlaybackQueueJson(
@@ -945,7 +885,7 @@ test "playback episode tray season tabs use surrounding felt pill without lamp o
     const ox_line = theme_mod.rgbColor(oxblood.line, 255.0);
     const ox_against = theme_mod.rgbColor(oxblood.against, 255.0);
 
-    var cmds = ui.layout(&app);
+    var cmds = cpu.commands();
     var focus_pills: usize = 0;
     var bad_underlines: usize = 0;
     var against_rects: usize = 0;

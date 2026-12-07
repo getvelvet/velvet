@@ -100,6 +100,66 @@ def parse_zig_jni_exports(path: pathlib.Path) -> dict[str, tuple[list[str], str]
     return out
 
 
+ARM64_LOAD_ALIGN = 0x4000  # Android 15+ 16 KiB page size; matches build.zig `link_z_max_page_size`.
+
+
+def check_android_so_elf(so: pathlib.Path) -> None:
+    """Kiln's full Android API 28 TLS gate plus the arm64 16 KiB LOAD alignment gate.
+
+    API 28 bionic refuses to `dlopen` a `-shared` library that uses native ELF TLS (added in API 29),
+    so any `PT_TLS` segment, `.tdata`/`.tbss` section, TLS-typed relocation (TPOFF/DTPMOD/DTPOFF/
+    TLSDESC/...) or `__tls_get_addr` import is fatal. Emulated TLS (`__emutls_*`, used by Clay's C
+    `-femulated-tls` globals) rides ordinary ABS/GLOB_DAT/JUMP_SLOT relocations and stays allowed.
+    """
+
+    def readelf(*flags: str) -> str:
+        return subprocess.run(["readelf", *flags, str(so)], capture_output=True, text=True, check=True).stdout
+
+    header = readelf("-hW")
+    machine = re.search(r"^\s*Machine:\s*(.+?)\s*$", header, re.M)
+    if not machine:
+        raise AssertionError(f"Could not read the ELF machine of {so}")
+    is_arm64 = "AArch64" in machine.group(1)
+    problems: list[str] = []
+
+    segments = readelf("-lW")
+    tls_segments = [line.strip() for line in segments.splitlines() if line.split()[:1] == ["TLS"]]
+    if tls_segments:
+        problems.append(f"PT_TLS segment(s): {tls_segments}")
+    if is_arm64:
+        bad_align = [
+            line.strip()
+            for line in segments.splitlines()
+            if line.split()[:1] == ["LOAD"] and int(line.split()[-1], 16) != ARM64_LOAD_ALIGN
+        ]
+        if bad_align:
+            problems.append(f"arm64 LOAD segment(s) not aligned to {ARM64_LOAD_ALIGN:#x} (16 KiB pages): {bad_align}")
+        if not any(line.split()[:1] == ["LOAD"] for line in segments.splitlines()):
+            problems.append("no LOAD segments found")
+
+    sections = readelf("-SW")
+    tls_sections = sorted(set(re.findall(r"\s(\.t(?:data|bss)(?:\.[\w.]*)?)\s", sections)))
+    if tls_sections:
+        problems.append(f"TLS section(s): {tls_sections}")
+
+    tls_relocs = []
+    for line in readelf("-rW").splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[2].startswith("R_") and "TLS" in fields[2]:
+            tls_relocs.append(line.strip())
+    if tls_relocs:
+        kinds = sorted({line.split()[2] for line in tls_relocs})
+        problems.append(f"{len(tls_relocs)} TLS relocation(s) {kinds}")
+
+    undef = subprocess.run(["nm", "-D", "-u", str(so)], capture_output=True, text=True, check=True).stdout
+    tls_imports = [line.split()[-1] for line in undef.splitlines() if line.strip() and "__tls_get_addr" in line]
+    if tls_imports:
+        problems.append(f"API 29+ ELF TLS import(s) {tls_imports}")
+
+    if problems:
+        raise AssertionError(f"{so} fails the Android ELF gate (API 28 bionic has no native ELF TLS; arm64 needs 16 KiB LOAD alignment): " + "; ".join(problems))
+
+
 def check_jni_parity(so_paths: list[pathlib.Path]) -> None:
     kt_path = ROOT / "client-tv/android/app/src/main/java/dev/bread/velvet/VelvetNativeBridge.kt"
     zig_path = ROOT / "client-tv/engine/src/platform/jni.zig"
@@ -130,24 +190,8 @@ def check_jni_parity(so_paths: list[pathlib.Path]) -> None:
         ]
         if missing:
             raise AssertionError(f"{so} is missing exported JNI symbols: {missing}")
-        # Android API 28 bionic lacks ELF TLS (`__tls_get_addr` / `R_AARCH64_TLSDESC`, added in API 29).
-        undef = subprocess.run(["nm", "-D", "-u", str(so)], capture_output=True, text=True, check=True)
-        tls_syms = [
-            line.split()[-1]
-            for line in undef.stdout.splitlines()
-            if line.strip() and "__tls_get_addr" in line
-        ]
-        if tls_syms:
-            raise AssertionError(
-                f"{so} imports API 29+ ELF TLS symbol(s) {tls_syms} (breaks Android API 28 bionic)"
-            )
-        relocs = subprocess.run(["readelf", "-rW", str(so)], capture_output=True, text=True, check=True)
-        tls_relocs = [line.strip() for line in relocs.stdout.splitlines() if "TLSDESC" in line]
-        if tls_relocs:
-            raise AssertionError(
-                f"{so} contains API 29+ ELF TLS relocations ({len(tls_relocs)} TLSDESC entries; breaks Android API 28 bionic)"
-            )
-    print(f"  [ok] JNI parity: {len(kt)} exports match VelvetNativeBridge.kt <-> jni.zig" + (f" + {len(so_paths)} .so ELF(s) (API 28 TLS-free)" if so_paths else ""))
+        check_android_so_elf(so)
+    print(f"  [ok] JNI parity: {len(kt)} exports match VelvetNativeBridge.kt <-> jni.zig" + (f" + {len(so_paths)} .so ELF(s) (API 28 TLS-free, arm64 16 KiB LOAD-aligned)" if so_paths else ""))
 
 
 def check_enum_parity() -> None:
@@ -255,6 +299,7 @@ def check_toolchain_pins() -> None:
     release_yml = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
     ci_yml = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
     build_zig = (ROOT / "client-tv/engine/build.zig").read_text(encoding="utf-8")
+    build_zig_zon = (ROOT / "client-tv/engine/build.zig.zon").read_text(encoding="utf-8")
     gradle = (ROOT / "client-tv/android/app/build.gradle.kts").read_text(encoding="utf-8")
     contributing = (ROOT / ".github/CONTRIBUTING.md").read_text(encoding="utf-8")
     android_readme = (ROOT / "client-tv/android/README.md").read_text(encoding="utf-8")
@@ -295,6 +340,7 @@ def check_toolchain_pins() -> None:
     eq("ZIG_VERSION", {
         "release.yml": extract_one(release_yml, r'ZIG_VERSION:\s*"([^"]+)"', "release.yml ZIG_VERSION"),
         "ci.yml": extract_one(ci_yml, r'ZIG_VERSION:\s*"([^"]+)"', "ci.yml ZIG_VERSION"),
+        "client-tv/engine/build.zig.zon": extract_one(build_zig_zon, r'\.minimum_zig_version\s*=\s*"([^"]+)"', "build.zig.zon minimum_zig_version"),
     })
     eq("ZIG_SHA256", {
         "release.yml": extract_one(release_yml, r'ZIG_SHA256:\s*"([^"]+)"', "release.yml ZIG_SHA256"),
@@ -760,7 +806,7 @@ def check_linux_abi_and_packaging_contract() -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--so", action="append", default=[], help="Built libvelvet_engine.so to verify with nm -D")
+    ap.add_argument("--so", action="append", default=[], help="Built libvelvet_engine.so to verify (JNI exports, API 28 TLS gate, arm64 16 KiB LOAD alignment)")
     args = ap.parse_args()
     check_jni_parity([pathlib.Path(p) for p in args.so])
     check_enum_parity()

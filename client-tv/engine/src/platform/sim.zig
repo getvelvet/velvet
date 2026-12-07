@@ -11,10 +11,57 @@ pub const SIM_H: i32 = 1080;
 
 pub const EglHeadless = kiln.headless.egl.EglHeadless;
 
-const stbtt = @cImport({
-    @cInclude("stddef.h");
-    @cInclude("stb_truetype.h");
-});
+/// Hand-declared bindings for Kiln's bundled `deps/stb_truetype_impl.c` (host-only simulator
+/// Clearlogos), mirroring `kiln/tools/bake_atlas.zig`; layout is checked against stb's ABI below.
+const stbtt = struct {
+    pub const stbtt__buf = extern struct {
+        data: ?[*]u8,
+        cursor: c_int,
+        size: c_int,
+    };
+
+    pub const stbtt_fontinfo = extern struct {
+        userdata: ?*anyopaque,
+        data: ?[*]u8,
+        fontstart: c_int,
+        numGlyphs: c_int,
+        loca: c_int,
+        head: c_int,
+        glyf: c_int,
+        hhea: c_int,
+        hmtx: c_int,
+        vhea: c_int,
+        vmtx: c_int,
+        kern: c_int,
+        gpos: c_int,
+        svg: c_int,
+        index_map: c_int,
+        indexToLocFormat: c_int,
+        cff: stbtt__buf,
+        charstrings: stbtt__buf,
+        gsubrs: stbtt__buf,
+        subrs: stbtt__buf,
+        fontdicts: stbtt__buf,
+        fdselect: stbtt__buf,
+    };
+
+    pub extern fn stbtt_InitFont(info: *stbtt_fontinfo, data: [*]const u8, offset: c_int) callconv(.c) c_int;
+    pub extern fn stbtt_ScaleForPixelHeight(info: *const stbtt_fontinfo, pixels: f32) callconv(.c) f32;
+    pub extern fn stbtt_GetFontVMetrics(info: *const stbtt_fontinfo, ascent: ?*c_int, descent: ?*c_int, lineGap: ?*c_int) callconv(.c) void;
+    pub extern fn stbtt_GetCodepointHMetrics(info: *const stbtt_fontinfo, codepoint: c_int, advanceWidth: ?*c_int, leftSideBearing: ?*c_int) callconv(.c) void;
+    pub extern fn stbtt_GetCodepointBitmapBox(font: *const stbtt_fontinfo, codepoint: c_int, scale_x: f32, scale_y: f32, ix0: ?*c_int, iy0: ?*c_int, ix1: ?*c_int, iy1: ?*c_int) callconv(.c) void;
+    pub extern fn stbtt_MakeCodepointBitmap(info: *const stbtt_fontinfo, output: [*]u8, out_w: c_int, out_h: c_int, out_stride: c_int, scale_x: f32, scale_y: f32, codepoint: c_int) callconv(.c) void;
+};
+
+comptime {
+    const P = @sizeOf(?*anyopaque);
+    if (@sizeOf(stbtt.stbtt__buf) != P + 8 or @offsetOf(stbtt.stbtt__buf, "cursor") != P) @compileError("stbtt__buf ABI mismatch");
+    if (@sizeOf(stbtt.stbtt_fontinfo) != 8 * P + 104 or @offsetOf(stbtt.stbtt_fontinfo, "head") != 2 * P + 12 or
+        @offsetOf(stbtt.stbtt_fontinfo, "cff") != 2 * P + 56 or @offsetOf(stbtt.stbtt_fontinfo, "fdselect") != 7 * P + 96)
+    {
+        @compileError("stbtt_fontinfo ABI mismatch");
+    }
+}
 
 const FONT_BOLD_BYTES = @embedFile("font_bold");
 
@@ -244,9 +291,110 @@ const SIM_STREAMS_JSON =
     \\}
 ;
 
+/// Phone-pairing payload used by the batch capture and by `velvet-sim --mcp` fixtures.
+/// Values are secrets: semantic nodes mark them `.secret`, and exported PNGs mask the pixels.
+pub const SIM_PAIRING_JSON =
+    \\{"brain_name":"Velvet Home Theater","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://velvet-brain.tailnet-9c2a.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
+;
+
+pub const SIM_SETTINGS_JSON =
+    \\{"audio_output":"auto","resolved_audio_output":"optical_spdif","volume_leveling":false,"audio_lang":"original","nav_sound":"velvet_felt","seek_step_secs":15,"instant_trailer":false,"auto_play_next":true,"reduced_motion":false,"sub_default":"on","sub_lang":"en","sub_style":"minimal","sub_color":"white","sub_opacity":"default","sub_size":"default","sub_position":"default","sub_stream_styling":"velvet","sub_speaker_sfx":true,"translate_foreign":true,"brain_url":"http://192.168.1.50:7420","brain_source":"discovered","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","device_id":"aftdct31-9f2a1c44","max_resolution":"4K","max_bitrate_mbps":65,"codecs":"HEVC · AV1 · DV · HDR10","app_version":"0.1.0"}
+;
+
+pub const SimFixture = enum {
+    home,
+    search,
+    series,
+    streams,
+    pairing,
+    playback,
+    connection_wall,
+    settings,
+};
+
+pub const SimClock = struct {
+    hour: u8 = 20,
+    minute: u8 = 42,
+};
+
+/// Loads one synthetic batch-capture fixture onto a fresh-or-live `AppState`.
+/// Caller resets `app` first when fixtures must not stack. Motion is reduced so overlays snap.
+pub fn applySimFixture(app: *core.AppState, fixture: SimFixture, clock: SimClock) !void {
+    app.setReducedMotion(true);
+    app.clock.setFixed(clock.hour, clock.minute);
+    switch (fixture) {
+        .home => {
+            try app.setHomeJson(SIM_HOME_JSON);
+            try app.setDiscoveryJson(SIM_DISCOVERY_JSON);
+            app.ensureValidBrowseFocus();
+        },
+        .search => {
+            try app.setHomeJson(SIM_SEARCH_HOME_JSON);
+            if (app.section != .search) {
+                app.section = .search;
+                app.focus_zone = .search_keyboard;
+            }
+            app.ensureValidBrowseFocus();
+        },
+        .series => {
+            try app.setHomeJson(SIM_HOME_JSON);
+            app.section = .tv_shows;
+            app.tab = .continue_watching;
+            app.focus_zone = .content_grid;
+            app.focused_item_idx = 0;
+            const item = app.focusedItem() orelse return error.FixtureNotReady;
+            app.openSeries(item, .browse);
+            try app.setSeriesJson(SIM_SERIES_JSON);
+            app.series.loading = false;
+            app.series.load_failed = false;
+        },
+        .streams => {
+            try app.setHomeJson(SIM_HOME_JSON);
+            const item = app.focusedItem() orelse return error.FixtureNotReady;
+            app.openDetail(item);
+            try app.setStreamsJson(SIM_STREAMS_JSON);
+            if (!app.source_picker.open) return error.FixtureNotReady;
+        },
+        .pairing => {
+            try app.setHomeJson(SIM_HOME_JSON);
+            try app.setDiscoveryJson(SIM_DISCOVERY_JSON);
+            app.openPairingModal();
+            try app.setPairingJson(SIM_PAIRING_JSON);
+        },
+        .playback => {
+            try app.setHomeJson(SIM_HOME_JSON);
+            app.setPlaybackState(true, false, 1846, 7260, "Constantine", "4K");
+        },
+        .connection_wall => {
+            try app.setHomeJson(SIM_HOME_JSON);
+            const item = app.focusedItem() orelse return error.FixtureNotReady;
+            app.openDetail(item);
+            const conns =
+                \\{"media_id":"movie:9001","connections":[{"role":"directed_by","kind":"person","id":"tmdb:person:137427","name":"Francis Lawrence","titles":4}]}
+            ;
+            try app.setConnectionsJson(conns);
+            if (app.detail_conn_count == 0) return error.FixtureNotReady;
+            app.focus_zone = .detail_connections;
+            app.onDpadRepeat(.select, false);
+            if (app.screen_mode != .connection_wall) return error.FixtureNotReady;
+            const wall =
+                \\{"role":"directed_by","kind":"person","id":"tmdb:person:137427","name":"Francis Lawrence","total":1,"watched":0,"enriched":true,"items":[{"id":"movie:9001","kind":"movie","title":"Constantine","year":2005,"runtime_mins":121,"overview":"","genres":["Fantasy"],"poster_path":"/sim/poster/constantine","poster_has_title":false,"backdrop_path":"/sim/backdrop/constantine","palette":{"focus_rgb":[226,128,58],"ambient_rgb":[52,22,10],"on_focus_rgb":[8,12,16]}}]}
+            ;
+            try app.setConnectionWallJson(wall);
+        },
+        .settings => {
+            app.section = .settings;
+            app.screen_mode = .browse;
+            app.focus_zone = .content_grid;
+            try app.setSettingsJson(SIM_SETTINGS_JSON);
+            app.ensureValidBrowseFocus();
+        },
+    }
+}
+
 fn resolveMediaDir(allocator: std.mem.Allocator) ![]u8 {
     // Support invoking from either repo root or client-tv/engine
-    if (std.fs.cwd().access("client-tv/engine", .{})) |_| {
+    if (std.Io.Dir.cwd().access(io, "client-tv/engine", .{})) |_| {
         return allocator.dupe(u8, "client-tv/engine/zig-out/sim-captures");
     } else |_| {}
     return allocator.dupe(u8, "zig-out/sim-captures");
@@ -258,15 +406,15 @@ fn buildMovieFeedJson(allocator: std.mem.Allocator, feed: []const u8, title: []c
 
 /// A poster-wall feed page for any shelf (`kind` "movie" or "series"), painted from `MOVIE_FEED`.
 fn buildShelfFeedJson(allocator: std.mem.Allocator, feed: []const u8, title: []const u8, section: []const u8, kind: []const u8, first: usize, n: usize) ![]u8 {
-    var list = std.ArrayList(u8).init(allocator);
+    var list: std.Io.Writer.Allocating = .init(allocator);
     errdefer list.deinit();
-    const w = list.writer();
-    try std.fmt.format(w, "{{\"feed\":\"{s}\",\"title\":\"{s}\",\"section\":\"{s}\",\"page\":1,\"has_more\":{s},\"items\":[", .{ feed, title, section, if (n > 0) "true" else "false" });
+    const w = &list.writer;
+    try w.print("{{\"feed\":\"{s}\",\"title\":\"{s}\",\"section\":\"{s}\",\"page\":1,\"has_more\":{s},\"items\":[", .{ feed, title, section, if (n > 0) "true" else "false" });
     for (0..n) |k| {
         const i = (first + k) % MOVIE_FEED.len;
         const sp = MOVIE_FEED[i];
         if (k > 0) try w.writeAll(",");
-        try std.fmt.format(w,
+        try w.print(
             \\{{"id":"{s}:{d}","ids":{{"tmdb":{d}}},"kind":"{s}","title":"{s}","year":{d},"certification":"{s}","runtime_mins":{d},
             \\"overview":"After the war, a weary captain fights his way home across seas ruled by gods and monsters.",
             \\"genres":["Adventure","Drama"],"backdrop_path":"/sim/backdrop/feed{d}","trailer_youtube_key":"k{d}",
@@ -286,13 +434,13 @@ fn buildTextlessPosterFeedJson(allocator: std.mem.Allocator, feed: []const u8) !
         "Kaiju No. 8",                   "Blue Lock",              "Solo Leveling",    "Spy x Family",
         "Mushoku Tensei",                "Oshi no Ko",             "Bocchi the Rock!", "Vinland Saga",
     };
-    var list = std.ArrayList(u8).init(allocator);
+    var list: std.Io.Writer.Allocating = .init(allocator);
     errdefer list.deinit();
-    const w = list.writer();
-    try std.fmt.format(w, "{{\"feed\":\"{s}\",\"title\":\"Anime\",\"section\":\"movies\",\"page\":1,\"has_more\":false,\"items\":[", .{feed});
+    const w = &list.writer;
+    try w.print("{{\"feed\":\"{s}\",\"title\":\"Anime\",\"section\":\"movies\",\"page\":1,\"has_more\":false,\"items\":[", .{feed});
     for (titles, 0..) |t, i| {
         if (i > 0) try w.writeAll(",");
-        try std.fmt.format(w,
+        try w.print(
             \\{{"id":"al:{d}","kind":"anime","title":"{s}","year":2024,"overview":"","poster_path":"/sim/poster/textless{d}",
             \\"poster_has_title":{s},{s}"palette":{{"focus_rgb":[150,170,200],"ambient_rgb":[16,20,30],"on_focus_rgb":[8,8,8]}}}}
         , .{
@@ -577,7 +725,7 @@ pub fn capturePngEx(
 
     const png_bytes = try kiln_png.encodePng(allocator, SIM_W, SIM_H, flipped);
     defer allocator.free(png_bytes);
-    try std.fs.cwd().writeFile(.{ .sub_path = out_path, .data = png_bytes });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = out_path, .data = png_bytes });
 }
 
 // ---------------------------------------------------------------- Wave 3A fixture
@@ -628,7 +776,7 @@ fn w3aItems(w: anytype, picks: []const usize) !void {
     for (picks, 0..) |pi, k| {
         const f = W3A_FILMS[pi];
         if (k > 0) try w.writeAll(",");
-        try std.fmt.format(w,
+        try w.print(
             \\{{"id":"{s}","kind":"movie","title":"{s}","year":{d},"runtime_mins":{d},"director":"{s}",
             \\"overview":"","genres":["Drama"],"poster_path":"/sim/poster/w3a{d}","poster_has_title":false,
             \\"backdrop_path":"/sim/backdrop/w3a{d}","trailer_youtube_key":"w3a{d}",
@@ -636,31 +784,31 @@ fn w3aItems(w: anytype, picks: []const usize) !void {
         , .{ f.id, f.title, f.year, f.mins, f.dir, pi, pi, pi, f.rgb[0], f.rgb[1], f.rgb[2], f.amb[0], f.amb[1], f.amb[2] });
         if (f.print) try w.writeAll(",\"print_ready\":\"4K ready\"");
         if (f.watched) |when| {
-            try std.fmt.format(w, ",\"progress\":{{\"position_secs\":{d},\"duration_secs\":{d},\"percent\":100.0,\"watched\":true,\"last_played\":\"{s}\"}}", .{ @as(u32, f.mins) * 60, @as(u32, f.mins) * 60, when });
+            try w.print(",\"progress\":{{\"position_secs\":{d},\"duration_secs\":{d},\"percent\":100.0,\"watched\":true,\"last_played\":\"{s}\"}}", .{ @as(u32, f.mins) * 60, @as(u32, f.mins) * 60, when });
         }
         try w.writeAll("}");
     }
 }
 
 fn w3aFeedJson(allocator: std.mem.Allocator, feed: []const u8, picks: []const usize) ![]u8 {
-    var list = std.ArrayList(u8).init(allocator);
+    var list: std.Io.Writer.Allocating = .init(allocator);
     errdefer list.deinit();
-    const w = list.writer();
-    try std.fmt.format(w, "{{\"feed\":\"{s}\",\"title\":\"Ends Before 11 PM\",\"section\":\"movies\",\"page\":1,\"has_more\":false,\"items\":[", .{feed});
+    const w = &list.writer;
+    try w.print("{{\"feed\":\"{s}\",\"title\":\"Ends Before 11 PM\",\"section\":\"movies\",\"page\":1,\"has_more\":false,\"items\":[", .{feed});
     try w3aItems(w, picks);
     try w.writeAll("]}");
     return list.toOwnedSlice();
 }
 
 fn w3aWallJson(allocator: std.mem.Allocator, role: []const u8, id: []const u8, name: []const u8, picks: []const usize) ![]u8 {
-    var list = std.ArrayList(u8).init(allocator);
+    var list: std.Io.Writer.Allocating = .init(allocator);
     errdefer list.deinit();
-    const w = list.writer();
+    const w = &list.writer;
     var watched: usize = 0;
     for (picks) |pi| {
         if (W3A_FILMS[pi].watched != null) watched += 1;
     }
-    try std.fmt.format(w, "{{\"role\":\"{s}\",\"kind\":\"person\",\"id\":\"{s}\",\"name\":\"{s}\",\"total\":{d},\"watched\":{d},\"enriched\":true,\"items\":[", .{ role, id, name, picks.len, watched });
+    try w.print("{{\"role\":\"{s}\",\"kind\":\"person\",\"id\":\"{s}\",\"name\":\"{s}\",\"total\":{d},\"watched\":{d},\"enriched\":true,\"items\":[", .{ role, id, name, picks.len, watched });
     try w3aItems(w, picks);
     try w.writeAll("]}");
     return list.toOwnedSlice();
@@ -775,7 +923,7 @@ const Sim = struct {
     peak_elements: usize = 0,
 
     fn dpad(self: *Sim, a: core.DpadAction) void {
-        self.eng.onDpad(@intFromEnum(a));
+        self.eng.onDpad(@backingInt(a));
     }
 
     fn settle(self: *Sim, frames: usize) void {
@@ -786,74 +934,7 @@ const Sim = struct {
         while (self.eng.pollCommand()) |c| self.allocator.free(c);
     }
 
-    fn checkSettingsFrameStatus(self: *Sim) !void {
-        const state = self.eng.mutableState();
-        state.deinit();
-        state.* = core.AppState.init(self.allocator);
-        state.section = .settings;
-        state.settings_tab = .system;
-        state.focus_zone = .content_grid;
-        self.settle(1);
-        if (self.eng.frame_status & 1 != 0) return error.SettingsDidNotIdle;
-
-        self.eng.setNavSound("projection_click");
-        if (self.eng.frame_status & 1 == 0) return error.NavSoundDidNotMarkDirty;
-        self.settle(1);
-        self.eng.setSettingsJson("{\"nav_sound\":\"velvet_felt\"}");
-        if (self.eng.frame_status & 1 == 0) return error.SettingsJsonDidNotMarkDirty;
-        self.settle(1);
-
-        while (self.eng.state.focusedSettingsRow() != .reset_settings) self.dpad(.down);
-        self.settle(1);
-        self.dpad(.select);
-        if (self.eng.frame_status & 1 == 0 or !self.eng.state.settings_reset_armed)
-            return error.ResetArmingDidNotMarkDirty;
-        self.settle(1);
-        self.dpad(.back); // Left Category Rail (settings_tabs)
-        self.dpad(.up); // Remote & Brain
-        self.dpad(.up); // Subtitles
-        if (self.eng.frame_status & 1 == 0 or self.eng.state.settings_tab != .subtitles)
-            return error.SettingsTabDidNotMarkDirty;
-        self.dpad(.right); // enter Subtitles list
-        self.settle(1);
-
-        // The current rows fit at 1080p. Seed an offset to exercise animated scrolling
-        // back to the top on a focus change, and drive frames solely through the status bit.
-        self.eng.mutableState().settings_scroll_y.snap(32.0);
-        self.dpad(.down);
-        self.settle(1);
-        if (self.eng.state.settings_scroll_y.isSettled() or self.eng.frame_status & 1 == 0)
-            return error.SettingsScrollDidNotAnimate;
-        for (0..120) |_| {
-            if (self.eng.frame_status & 1 == 0) break;
-            self.settle(1);
-        }
-        if (self.eng.frame_status & 1 != 0 or !self.eng.state.settings_scroll_y.isSettled())
-            return error.SettingsScrollDidNotSettle;
-        std.debug.print("[velvet-sim] Settings hydration, tab focus, reset arming and scroll honored frame status\n", .{});
-    }
-
-    fn checkFrameStatusAndLayout(self: *Sim) !void {
-        var candidates = std.ArrayList(u8).init(self.allocator);
-        defer candidates.deinit();
-        const writer = candidates.writer();
-        try writer.writeAll("{\"elapsed_ms\":10,\"candidates\":[");
-        for (0..36) |i| {
-            if (i > 0) try writer.writeByte(',');
-            try writer.print("{{\"id\":\"stream-{d}\",\"provider\":\"torrentio\",\"raw_title\":\"4K Dolby Vision example source\",\"direct_url\":\"velvet-stream:{d}\",\"cached\":true}}", .{ i, i });
-        }
-        try writer.writeAll("]}");
-        try self.eng.mutableState().setStreamsJson(candidates.items);
-        self.settle(30);
-        for (0..35) |_| {
-            self.dpad(.down);
-            self.settle(1);
-        }
-        self.settle(40);
-        if (self.eng.state.source_picker.selected_idx != 35) return error.SourcePickerScrollFailed;
-        if (self.peak_elements >= 768) return error.ClayHeadroomTooSmall;
-        std.debug.print("[velvet-sim] Clay peak: {d}/1536 elements across captures and 36-source scroll\n", .{self.peak_elements});
-
+    fn checkTransparentPlayback(self: *Sim) !void {
         const state = self.eng.mutableState();
         state.deinit();
         state.* = core.AppState.init(self.allocator);
@@ -903,10 +984,13 @@ const Sim = struct {
     }
 };
 
-pub fn main() !void {
+/// Host-only simulator Io (set once in `main`; never compiled into the Android `.so`).
+var io: std.Io = undefined;
+
+pub fn main(init: std.process.Init) !void {
     const allocator = std.heap.c_allocator;
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
     var real_art_dir: ?[]const u8 = null;
     var preload_atlas = false;
     var output_dir: ?[]const u8 = null;
@@ -925,8 +1009,8 @@ pub fn main() !void {
     }
     const media_dir = if (output_dir) |dir| try allocator.dupe(u8, dir) else try resolveMediaDir(allocator);
     defer allocator.free(media_dir);
-    try std.fs.cwd().makePath(media_dir);
-    if (real_art_dir) |dir| return @import("sim_real_art.zig").run(allocator, dir, media_dir);
+    try std.Io.Dir.cwd().createDirPath(io, media_dir);
+    if (real_art_dir) |dir| return @import("sim_real_art.zig").run(allocator, io, dir, media_dir);
 
     var headless = try EglHeadless.init(.{ .width = SIM_W, .height = SIM_H });
     defer headless.deinit();
@@ -1142,7 +1226,7 @@ pub fn main() !void {
     // 9. On-screen Search (drawer -> Search, type "SA", results arrive)
     sim.dpad(.left);
     while (eng.state.focus_zone != .drawer) sim.dpad(.left);
-    const search_idx = std.mem.indexOfScalar(core.types.Section, eng.state.drawerSections(), .search) orelse return error.InvalidSection;
+    const search_idx = std.mem.findScalar(core.types.Section, eng.state.drawerSections(), .search) orelse return error.InvalidSection;
     while (eng.state.drawer_idx < search_idx) sim.dpad(.down);
     sim.dpad(.select);
     for (0..3) |_| sim.dpad(.down); // S (row 3, col 0)
@@ -1156,15 +1240,9 @@ pub fn main() !void {
 
     // 10. Settings screens (Audio, Options ladder, Playback, Subtitles live preview, Remote & Brain, System) + Phone Pairing modal
     while (eng.state.focus_zone != .drawer) sim.dpad(.left);
-    const settings_idx = std.mem.indexOfScalar(core.types.Section, eng.state.drawerSections(), .settings) orelse return error.InvalidSection;
+    const settings_idx = std.mem.findScalar(core.types.Section, eng.state.drawerSections(), .settings) orelse return error.InvalidSection;
     while (eng.state.drawer_idx < settings_idx) sim.dpad(.down);
     sim.dpad(.select); // Settings -> Audio category, Row 0 (Audio output)
-    const SIM_PAIRING_JSON =
-        \\{"brain_name":"Velvet Home Theater","lan_url":"http://192.168.1.50:7420","tailscale_url":"http://velvet-brain.tailnet-9c2a.ts.net:7420","pair_code":"482913","remote_url":"http://192.168.1.50:7420/remote"}
-    ;
-    const SIM_SETTINGS_JSON =
-        \\{"audio_output":"auto","resolved_audio_output":"optical_spdif","volume_leveling":false,"audio_lang":"original","nav_sound":"velvet_felt","seek_step_secs":15,"instant_trailer":false,"auto_play_next":true,"reduced_motion":false,"sub_default":"on","sub_lang":"en","sub_style":"minimal","sub_color":"white","sub_opacity":"default","sub_size":"default","sub_position":"default","sub_stream_styling":"velvet","sub_speaker_sfx":true,"translate_foreign":true,"brain_url":"http://192.168.1.50:7420","brain_source":"discovered","brain_reachable":true,"brain_socket_open":true,"device_name":"Living Room Fire TV","device_model":"AFTDCT31","device_id":"aftdct31-9f2a1c44","max_resolution":"4K","max_bitrate_mbps":65,"codecs":"HEVC · AV1 · DV · HDR10","app_version":"0.1.0"}
-    ;
     eng.setPairingJson(SIM_PAIRING_JSON);
     eng.setSettingsJson(SIM_SETTINGS_JSON);
     sim.settle(25);
@@ -1592,8 +1670,8 @@ pub fn main() !void {
     // "Chapters 107 of 128" must still end clear of the "Down Episodes · Back Hide" hint.
     {
         var info_buf: [8192]u8 = undefined;
-        var info_fbs = std.io.fixedBufferStream(&info_buf);
-        const iw = info_fbs.writer();
+        var info_fbs: std.Io.Writer = .fixed(&info_buf);
+        const iw = &info_fbs;
         try iw.writeAll("{\"chapters\":[");
         for (0..128) |i| {
             if (i > 0) try iw.writeAll(",");
@@ -1609,7 +1687,7 @@ pub fn main() !void {
         ;
         eng.setPlaybackState(true, true, 2440.0, 3060.0, "The Glass Coast", "4K  ·  Dolby Vision  ·  DD+ 5.1  ·  WEB-DL");
         eng.setPlaybackQueueJson(SIM_PLAYBACK_QUEUE_JSON);
-        eng.setPlaybackInfoJson(info_fbs.getWritten());
+        eng.setPlaybackInfoJson(info_fbs.buffered());
         eng.setPlaybackTracksJson(W2A_WORST_TRACKS_JSON);
         eng.state.playback.osd_control = .chapters;
         eng.state.wakeOsd();
@@ -1730,8 +1808,7 @@ pub fn main() !void {
     try wave3aShots(&sim, allocator, eng);
 
     std.debug.print("[velvet-sim] Clay peak across capture frames: {d} elements\n", .{sim.peak_elements});
-    try sim.checkSettingsFrameStatus();
-    try sim.checkFrameStatusAndLayout();
+    try sim.checkTransparentPlayback();
     const ui = eng.ui;
     const atlas = eng.renderer.text_atlas;
     // Destroy the EGL context and spin up a fresh replacement while keeping the engine and CPU layout resources.

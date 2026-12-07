@@ -165,9 +165,9 @@ pub const ScrubBar = struct {
     alpha: f32,
     thin: bool, // 3px trailer scrub (no thumb)
     /// Normalized [start, end] spans (0..1) where the full scrub track thins to a 2px centreline.
-    skip_spans: [core.types.MAX_SKIP_SEGMENTS][2]f32 = .{.{ 0.0, 0.0 }} ** core.types.MAX_SKIP_SEGMENTS,
+    skip_spans: [core.types.MAX_SKIP_SEGMENTS][2]f32 = @splat(.{ 0.0, 0.0 }),
     /// Normalized chapter tick positions (0.02..0.98, 0 = unused) rendered as Fore-Edge notches.
-    ticks: [core.types.MAX_CHAPTER_TICKS]f32 = .{0.0} ** core.types.MAX_CHAPTER_TICKS,
+    ticks: [core.types.MAX_CHAPTER_TICKS]f32 = @splat(0.0),
     /// Chapter Snap: the magnetized chapter's normalized start (0 = none), a taller Champagne
     /// detent notch that stands proud of the thumb.
     hot_tick: f32 = 0.0,

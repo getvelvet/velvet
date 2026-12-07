@@ -6,7 +6,13 @@ const abi = @import("web/abi.zig");
 
 extern "env" fn velvet_host_panic(ptr: [*]const u8, len: usize) noreturn;
 
-pub fn panic(msg: []const u8, _: ?*std.builtin.StackTrace, _: ?usize) noreturn {
+/// Every panic (including formatted safety-check messages) lowers to the host's `velvet_host_panic`
+/// import, which throws on the JS side. `FullPanic` is the Zig 0.14+ panic namespace shape that
+/// stays valid on 0.15+, where the legacy `pub fn panic(msg, trace, ret_addr)` form is removed.
+pub const panic = std.debug.FullPanic(wasmPanic);
+
+fn wasmPanic(msg: []const u8, _: ?usize) noreturn {
+    @branchHint(.cold);
     velvet_host_panic(msg.ptr, msg.len);
 }
 

@@ -47,13 +47,13 @@ const VelvetMeta = struct {
 };
 
 pub fn isClearlogoKey(key: []const u8) bool {
-    return std.mem.indexOf(u8, key, "/clearlogo/") != null or std.mem.indexOf(u8, key, "/logo/") != null;
+    return std.mem.find(u8, key, "/clearlogo/") != null or std.mem.find(u8, key, "/logo/") != null;
 }
 
 /// Backdrops (1280x720) are shown upscaled full-bleed or heavily blurred (240x135 linear-light Gaussian),
 /// so they skip the mip chain: -33% VRAM and no glGenerateMipmap stall.
 pub fn isBackdropKey(key: []const u8) bool {
-    return std.mem.indexOf(u8, key, "/backdrop/") != null;
+    return std.mem.find(u8, key, "/backdrop/") != null;
 }
 
 /// Overflow-safe RGBA byte count for host-supplied dimensions (null when invalid or oversized).
@@ -99,7 +99,7 @@ pub fn analyzeLogo(rgba: []const u8, w: usize, h: usize) ?LogoAnalysis {
     var min_y: usize = h;
     var max_x: usize = 0;
     var max_y: usize = 0;
-    var hist = [_]u32{0} ** 64;
+    var hist: [64]u32 = @splat(0);
     var luma_sum: u64 = 0;
     var weight_sum: u64 = 0;
     var count: u32 = 0;
@@ -174,7 +174,7 @@ pub const TextureCache = struct {
             .allocator = allocator,
             .inner = inner,
             .meta = std.StringHashMap(VelvetMeta).init(allocator),
-            .pending_loads = std.ArrayList([]u8).init(allocator),
+            .pending_loads = .empty,
         };
     }
 
@@ -184,7 +184,7 @@ pub const TextureCache = struct {
         while (it.next()) |kv| self.allocator.free(kv.value_ptr.key);
         self.meta.deinit();
         for (self.pending_loads.items) |k| self.allocator.free(k);
-        self.pending_loads.deinit();
+        self.pending_loads.deinit(self.allocator);
     }
 
     pub fn popPendingLoad(self: *TextureCache) ?[]u8 {
@@ -310,7 +310,7 @@ pub const TextureCache = struct {
         if (self.alreadyQueued(key)) return true;
         if (self.pending_loads.items.len >= PENDING_QUEUE_CAP) return false;
         const dup = self.allocator.dupe(u8, key) catch return false;
-        self.pending_loads.append(dup) catch {
+        self.pending_loads.append(self.allocator, dup) catch {
             self.allocator.free(dup);
             return false;
         };

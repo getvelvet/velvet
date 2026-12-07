@@ -79,7 +79,7 @@ The codebase spans a few languages, **but you only need the toolchain for the la
   - A host C compiler (`cc`) for compiling `crates/velvet-ranker`.
   - **Goose is NOT required** unless you are editing [`crates/velvet-ranker/goose/ranker.goose`](../crates/velvet-ranker/goose/ranker.goose). The emitted C kernel ([`crates/velvet-ranker/generated/ranker_goose.c`](../crates/velvet-ranker/generated/ranker_goose.c)) is checked in and compiled directly by `cc`. See [`crates/velvet-ranker/goose/BUILD.md`](../crates/velvet-ranker/goose/BUILD.md) for regeneration steps.
 - **TV UI engine (`client-tv/engine`):**
-  - Zig `0.14.1`.
+  - Zig `0.17.1`.
   - On Linux, `libegl-dev` and `libgles-dev` (or distro equivalents) are only needed for `zig build` and the headless `velvet-sim` simulator (`zig build test` is GL-free).
   - Android NDK `27.2.12479018` (or another NDK under `ANDROID_HOME/ndk/`) is only required when cross-compiling `zig build android-armv7` or `zig build android-arm64`.
 - **Android TV / Fire TV shell (`client-tv/android`):**

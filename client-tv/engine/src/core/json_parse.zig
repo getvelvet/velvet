@@ -2,24 +2,108 @@ const std = @import("std");
 const dye = @import("dye.zig");
 const types = @import("types.zig");
 const clock = @import("clock.zig");
+const payloads = @import("json_payloads.zig");
+const wire = @import("kiln-core").json.cursor;
 
 const JsonScanner = @import("kiln-core").json.scan.Scanner;
-const payloads = @import("json_payloads.zig");
+const Cursor = wire.Cursor;
+const Object = wire.Object;
+const Array = wire.Array;
+const Error = wire.Error;
+const Allocator = std.mem.Allocator;
 
 pub const parseHomeSnapshot = payloads.parseHomeSnapshot;
 pub const parseFeedPage = payloads.parseFeedPage;
 pub const parseSeriesPayload = payloads.parseSeriesPayload;
 pub const parseStreamResolveResponse = payloads.parseStreamResolveResponse;
 
-fn parseDocument(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(std.json.Value) {
-    var arena = try allocator.create(std.heap.ArenaAllocator);
-    errdefer allocator.destroy(arena);
-    arena.* = std.heap.ArenaAllocator.init(allocator);
-    errdefer arena.deinit();
-    var source = JsonScanner{ .bytes = bytes };
-    const value = try std.json.Value.jsonParse(arena.allocator(), &source, .{ .max_value_len = bytes.len });
-    if (try source.nextAllocMax(arena.allocator(), .alloc_if_needed, bytes.len) != .end_of_document) return error.SyntaxError;
-    return .{ .arena = arena, .value = value };
+fn start(a: Allocator, bytes: []const u8, comptime invalid: anyerror) !Cursor {
+    var r = Cursor{ .a = a, .rest = bytes };
+    r.space();
+    if (!try r.begin('{')) {
+        try r.finish();
+        return invalid;
+    }
+    return r;
+}
+
+fn optTag(r: *Cursor, comptime T: type, comptime parse: fn ([]const u8) ?T) Error!?T {
+    const s = try r.text();
+    if (s.len == 0 or s.len > 32) return null;
+    var buf: [32]u8 = undefined;
+    return parse(try s.view(&buf));
+}
+
+fn putBuf(r: *Cursor, rt: *types.RuntimeInfo, comptime set: fn (*types.RuntimeInfo, []const u8) void, skip_empty: bool) Error!void {
+    const s = try r.text();
+    if (skip_empty and s.len == 0) return;
+    if (s.raw.len == s.len) {
+        set(rt, s.raw);
+        return;
+    }
+    const owned = try s.dupe(r.a);
+    defer r.a.free(owned);
+    set(rt, owned);
+}
+
+fn copyVersion(r: *Cursor, out: *types.BrainUpdate, current: bool) Error!void {
+    const s = try r.text();
+    if (s.raw.len == s.len) {
+        if (current) out.setCurrent(s.raw) else out.setLatest(s.raw);
+        return;
+    }
+    const owned = try s.dupe(r.a);
+    defer r.a.free(owned);
+    if (current) out.setCurrent(owned) else out.setLatest(owned);
+}
+
+/// `std.json` keeps `-0` as a float, so only a genuine integer updates Lights out.
+fn jsonInt(r: *Cursor) Error!?i64 {
+    const s = r.rest;
+    var i: usize = 0;
+    if (s.len != 0 and s[0] == '-') i = 1;
+    if (i >= s.len or s[i] < '0' or s[i] > '9') {
+        try r.skip();
+        return null;
+    }
+    if (s[0] == '-' and s[i] == '0' and (i + 1 >= s.len or s[i + 1] < '0' or s[i + 1] > '9')) {
+        try r.skip();
+        return null;
+    }
+    var j = i + 1;
+    while (j < s.len and s[j] >= '0' and s[j] <= '9') j += 1;
+    if (j < s.len and (s[j] == '.' or s[j] == 'e' or s[j] == 'E')) {
+        try r.skip();
+        return null;
+    }
+    return r.signed(i64);
+}
+
+fn castU16(r: *Cursor) Error!?u16 {
+    const n = try r.uint(u64, std.math.maxInt(u64)) orelse return null;
+    return std.math.cast(u16, n);
+}
+
+fn fallback(a: Allocator, s: *[]u8, comptime lit: []const u8) Error!void {
+    if (s.len == 0) s.* = try a.dupe(u8, lit);
+}
+
+fn acceptDocument(a: Allocator, bytes: []const u8) !void {
+    var r = Cursor{ .a = a, .rest = bytes };
+    r.space();
+    try r.skip();
+    try r.finish();
+}
+
+fn tokenize(a: Allocator, bytes: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const temp = arena.allocator();
+    var scanner = JsonScanner{ .bytes = bytes };
+    defer scanner.deinit(temp);
+    while (true) {
+        if (try scanner.nextAllocMax(temp, .alloc_if_needed, bytes.len) == .end_of_document) return;
+    }
 }
 
 test "complete-input tokenizer keeps JSON grammar and Unicode validation" {
@@ -30,109 +114,45 @@ test "complete-input tokenizer keeps JSON grammar and Unicode validation" {
         "null\x00", "[\"bad\t\"]", "[\"\xc0\xaf\"]", "[\"\\uD800\"]", "[\"\\x20\"]", "[\"no closing quote", "{\"a\":1,\"\\u0061\":2}",
     };
     for (invalid) |input| {
-        if (parseDocument(a, input)) |parsed| {
-            parsed.deinit();
-            return error.AcceptedMalformedJson;
-        } else |_| {}
+        if (acceptDocument(a, input)) |_| return error.AcceptedMalformedJson else |_| {}
     }
-    var doc = try parseDocument(a, " { \"\\u0061\" : [ null, {}, [], -0, 1.5e+2, \"Café\\n\\uD83D\\uDE00\" ] } \t\r\n");
-    defer doc.deinit();
-    const items = doc.value.object.get("a").?.array.items;
-    try std.testing.expectEqual(@as(usize, 6), items.len);
-    try std.testing.expectEqual(@as(f64, 150), items[4].float);
-    try std.testing.expectEqualStrings("Café\n😀", items[5].string);
-    var deep = try parseDocument(a, "[" ** 64 ++ "{}" ++ "]" ** 64);
-    defer deep.deinit();
-}
-
-fn getStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const s = getStrRaw(obj, key);
-    return if (s.len != 0) s else null;
-}
-
-// Share hash lookup and type checking between all field readers rather than
-// expanding them into each JSON payload parser. Inspect map values in place.
-noinline fn getStrRaw(obj: std.json.ObjectMap, key: []const u8) []const u8 {
-    const val = obj.getPtr(key) orelse return "";
-    return switch (val.*) {
-        .string => |s| s,
-        else => "",
-    };
-}
-
-/// Non-finite / out-of-range JSON numbers never reach `@intFromFloat` (it would trap or be UB).
-noinline fn getU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
-    const val = obj.getPtr(key) orelse return null;
-    return switch (val.*) {
-        .integer => |n| if (n >= 0) @intCast(n) else null,
-        .float => |f| if (f >= 0) types.floatToIntClamped(u64, f) else null,
-        .number_string => |ns| std.fmt.parseInt(u64, ns, 10) catch null,
-        else => null,
-    };
-}
-
-noinline fn getI64(obj: std.json.ObjectMap, key: []const u8) ?i64 {
-    const val = obj.getPtr(key) orelse return null;
-    return switch (val.*) {
-        .integer => |n| n,
-        .float => |f| types.floatToIntClamped(i64, f),
-        .number_string => |ns| std.fmt.parseInt(i64, ns, 10) catch null,
-        else => null,
-    };
-}
-
-noinline fn getI32(obj: std.json.ObjectMap, key: []const u8) ?i32 {
-    const val = obj.getPtr(key) orelse return null;
-    return switch (val.*) {
-        .integer => |n| @intCast(std.math.clamp(n, std.math.minInt(i32), std.math.maxInt(i32))),
-        .float => |f| types.floatToIntClamped(i32, f),
-        else => null,
-    };
-}
-
-noinline fn getF64(obj: std.json.ObjectMap, key: []const u8) ?f64 {
-    const val = obj.getPtr(key) orelse return null;
-    return switch (val.*) {
-        .float => |f| if (std.math.isFinite(f)) f else null,
-        .integer => |n| @floatFromInt(n),
-        else => null,
-    };
-}
-
-fn getBool(obj: std.json.ObjectMap, key: []const u8) bool {
-    return getOptBool(obj, key) orelse false;
-}
-
-noinline fn getOptBool(obj: std.json.ObjectMap, key: []const u8) ?bool {
-    const val = obj.getPtr(key) orelse return null;
-    return switch (val.*) {
-        .bool => |b| b,
-        else => null,
-    };
-}
-
-fn parseRgbTriplet(val: ?std.json.Value, fallback: [3]u8) [3]u8 {
-    const v = val orelse return fallback;
-    if (v != .array or v.array.items.len < 3) return fallback;
-    var out = fallback;
-    for (0..3) |i| {
-        out[i] = switch (v.array.items[i]) {
-            .integer => |n| @intCast(std.math.clamp(n, 0, 255)),
-            .float => |f| types.floatToIntClamped(u8, f) orelse fallback[i],
-            else => fallback[i],
-        };
+    const valid = " { \"\\u0061\" : [ null, {}, [], -0, 1.5e+2, \"Café\\n\\uD83D\\uDE00\" ] } \t\r\n";
+    try tokenize(a, valid);
+    var r = Cursor{ .a = a, .rest = valid };
+    r.space();
+    try std.testing.expect(try r.begin('{'));
+    var obj = Object{};
+    defer obj.deinit(a);
+    var saw = false;
+    while (try r.field(enum { a }, &obj)) |_| {
+        saw = true;
+        try std.testing.expect(try r.begin('['));
+        var arr = Array{};
+        try std.testing.expect(try r.nextElement(&arr));
+        try r.skip();
+        try std.testing.expect(try r.nextElement(&arr));
+        try r.skip();
+        try std.testing.expect(try r.nextElement(&arr));
+        try r.skip();
+        try std.testing.expect(try r.nextElement(&arr));
+        const neg0 = (try r.real()).?;
+        try std.testing.expectEqual(@as(u64, @bitCast(@as(f64, -0.0))), @as(u64, @bitCast(neg0)));
+        try std.testing.expect(try r.nextElement(&arr));
+        try std.testing.expectEqual(@as(f64, 150), (try r.real()).?);
+        try std.testing.expect(try r.nextElement(&arr));
+        var buf: [16]u8 = undefined;
+        try std.testing.expectEqualStrings("Café\n😀", try (try r.text()).view(&buf));
+        try std.testing.expect(!try r.nextElement(&arr));
     }
-    return out;
-}
-
-fn parsePalette(val: ?std.json.Value) types.AdaptivePalette {
-    const v = val orelse return types.AdaptivePalette.default;
-    if (v != .object) return types.AdaptivePalette.default;
-    return .{
-        .focus_rgb = parseRgbTriplet(v.object.get("focus_rgb"), types.AdaptivePalette.default.focus_rgb),
-        .ambient_rgb = parseRgbTriplet(v.object.get("ambient_rgb"), types.AdaptivePalette.default.ambient_rgb),
-        .on_focus_rgb = parseRgbTriplet(v.object.get("on_focus_rgb"), types.AdaptivePalette.default.on_focus_rgb),
+    try r.finish();
+    try std.testing.expect(saw);
+    const nest = comptime blk: {
+        const open: [64]u8 = @splat('[');
+        const close: [64]u8 = @splat(']');
+        break :blk open ++ "{}" ++ close;
     };
+    try acceptDocument(a, nest);
+    try tokenize(a, nest);
 }
 
 fn parseFixedDigits(s: []const u8) ?u32 {
@@ -192,106 +212,88 @@ pub fn parseRfc3339Epoch(s: []const u8) ?i64 {
     return days * 86400 + @as(i64, hour_u) * 3600 + @as(i64, min_u) * 60 + sec_clamped - tz_offset_secs;
 }
 
-fn parseProgress(val: ?std.json.Value) ?types.WatchProgress {
-    const v = val orelse return null;
-    if (v != .object) return null;
-    const obj = v.object;
-    return .{
-        .season = if (getU64(obj, "season")) |n| @intCast(@min(n, 65535)) else null,
-        .episode = if (getU64(obj, "episode")) |n| @intCast(@min(n, 65535)) else null,
-        .position_secs = getF64(obj, "position_secs") orelse 0.0,
-        .duration_secs = getF64(obj, "duration_secs"),
-        .percent = @floatCast(getF64(obj, "percent") orelse 0.0),
-        .watched = getBool(obj, "watched"),
-        .last_played_epoch = if (getStr(obj, "last_played")) |lp| parseRfc3339Epoch(lp) else null,
-    };
-}
-
 /// Parses shell history remove/restore/external_remove notification JSON.
-pub fn parseHistoryAction(allocator: std.mem.Allocator, json_bytes: []const u8) !types.HistoryActionPayload {
-    var parsed = try parseDocument(allocator, json_bytes);
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidHistoryAction;
-    const root = parsed.value.object;
-
-    const action_str = getStr(root, "action") orelse return error.InvalidHistoryAction;
-    const action = types.HistoryActionKind.fromStr(action_str) orelse return error.InvalidHistoryAction;
-
-    const media_id = try allocator.dupe(u8, getStrRaw(root, "media_id"));
-    errdefer allocator.free(media_id);
-    const removal_id = try types.dupeOpt(allocator, getStr(root, "removal_id"));
-    errdefer if (removal_id) |s| allocator.free(s);
-
-    return .{
-        .action = action,
-        .ok = getBool(root, "ok"),
-        .media_id = media_id,
-        .removal_id = removal_id,
-        .removed_rows = if (getU64(root, "removed_rows")) |n| @intCast(@min(n, std.math.maxInt(u32))) else 0,
-        .restored_rows = if (getU64(root, "restored_rows")) |n| @intCast(@min(n, std.math.maxInt(u32))) else 0,
-        .latest_progress = parseProgress(root.get("latest_progress")),
-        .watched = getBool(root, "watched"),
-        .saved = getBool(root, "saved"),
-        .scope = if (getStr(root, "scope")) |sc| (types.MarkWatchedScope.fromStr(sc) orelse .title) else .title,
-        .season = if (getU64(root, "season")) |n| std.math.cast(u16, n) else null,
-        .episode = if (getU64(root, "episode")) |n| std.math.cast(u16, n) else null,
+pub fn parseHistoryAction(a: Allocator, bytes: []const u8) !types.HistoryActionPayload {
+    var r = try start(a, bytes, error.InvalidHistoryAction);
+    var out = types.HistoryActionPayload{ .action = .remove, .media_id = &.{} };
+    errdefer out.deinit(a);
+    var action: ?types.HistoryActionKind = null;
+    var obj = Object{};
+    defer obj.deinit(a);
+    const Key = enum { action, ok, media_id, removal_id, removed_rows, restored_rows, latest_progress, watched, saved, scope, season, episode };
+    while (try r.field(Key, &obj)) |key| switch (key) {
+        .action => action = try optTag(&r, types.HistoryActionKind, types.HistoryActionKind.fromStr),
+        .ok => out.ok = (try r.boolean()) orelse false,
+        .media_id => out.media_id = try r.string(),
+        .removal_id => out.removal_id = try r.optString(),
+        .removed_rows => out.removed_rows = (try r.uint(u32, std.math.maxInt(u32))) orelse 0,
+        .restored_rows => out.restored_rows = (try r.uint(u32, std.math.maxInt(u32))) orelse 0,
+        .latest_progress => out.latest_progress = try payloads.progress(&r),
+        .watched => out.watched = (try r.boolean()) orelse false,
+        .saved => out.saved = (try r.boolean()) orelse false,
+        .scope => if (try optTag(&r, types.MarkWatchedScope, types.MarkWatchedScope.fromStr)) |scope| {
+            out.scope = scope;
+        },
+        .season => out.season = try castU16(&r),
+        .episode => out.episode = try castU16(&r),
     };
+    try r.finish();
+    out.action = action orelse return error.InvalidHistoryAction;
+    return out;
 }
 
-fn parseUpNext(value: ?std.json.Value) ?types.UpNextRef {
-    const obj = value orelse return null;
-    if (obj != .object) return null;
-    const season = obj.object.get("season") orelse return null;
-    const episode = obj.object.get("episode") orelse return null;
-    if (season != .integer or episode != .integer) return null;
-    const s = std.math.cast(u16, season.integer) orelse return null;
-    const e = std.math.cast(u16, episode.integer) orelse return null;
-    if (s == 0 or e == 0) return null;
-    return .{ .season = s, .episode = e };
-}
+const ConnKey = enum { role, kind, id, name, titles };
 
-fn parseSeriesRun(val: ?std.json.Value) ?types.SeriesRun {
-    const v = val orelse return null;
-    if (v != .object) return null;
-    const episodes = getU64(v.object, "episodes") orelse return null;
-    if (episodes == 0) return null;
-    return .{
-        .episodes = @intCast(@min(episodes, std.math.maxInt(u16))),
-        .total_mins = @intCast(@min(getU64(v.object, "total_mins") orelse 0, std.math.maxInt(u32))),
-        .finished_year = if (getU64(v.object, "finished_year")) |y| @intCast(@min(y, 9999)) else null,
-    };
-}
+const Conn = struct {
+    role: ?types.ConnectionRole = null,
+    kind: wire.String = .{},
+    id: wire.String = .{},
+    name: wire.String = .{},
+    titles: u32 = 0,
 
-/// `velvet_proto::WorkConnection` / `EntityHop` → a by-value ref; null when malformed.
-pub fn parseConnectionRef(obj: std.json.ObjectMap) ?types.ConnectionRef {
-    const role = types.ConnectionRole.fromWire(getStr(obj, "role") orelse return null) orelse return null;
-    const titles: u32 = @intCast(@min(getU64(obj, "titles") orelse 0, std.math.maxInt(u32)));
-    return types.ConnectionRef.init(
-        role,
-        getStr(obj, "kind") orelse return null,
-        getStr(obj, "id") orelse return null,
-        getStr(obj, "name") orelse return null,
-        titles,
-    );
-}
+    fn take(self: *Conn, r: *Cursor, key: ConnKey) Error!void {
+        switch (key) {
+            .role => self.role = try optTag(r, types.ConnectionRole, types.ConnectionRole.fromWire),
+            .kind => self.kind = try r.text(),
+            .id => self.id = try r.text(),
+            .name => self.name = try r.text(),
+            .titles => self.titles = (try r.uint(u32, std.math.maxInt(u32))) orelse 0,
+        }
+    }
 
-/// Fills `out` from a JSON array of connections; returns how many were kept.
-fn parseConnectionRefs(val: ?std.json.Value, out: []types.ConnectionRef) usize {
-    const v = val orelse return 0;
-    if (v != .array) return 0;
+    fn build(self: Conn, a: Allocator) Error!?types.ConnectionRef {
+        const role = self.role orelse return null;
+        if (self.kind.len == 0 or self.kind.len > 16 or self.id.len == 0 or self.id.len > 64 or self.name.len == 0) return null;
+        var kind_buf: [16]u8 = undefined;
+        var id_buf: [64]u8 = undefined;
+        const name = try self.name.dupe(a);
+        defer a.free(name);
+        return types.ConnectionRef.init(role, try self.kind.view(&kind_buf), try self.id.view(&id_buf), name, self.titles);
+    }
+};
+
+fn readConnections(r: *Cursor, out: []types.ConnectionRef) Error!usize {
+    if (!try r.begin('[')) return 0;
+    var arr = Array{};
     var n: usize = 0;
-    for (v.array.items) |elem| {
-        if (n == out.len) break;
-        if (elem != .object) continue;
-        if (parseConnectionRef(elem.object)) |c| {
-            out[n] = c;
+    while (try r.nextElement(&arr)) {
+        if (n == out.len) {
+            try r.skip();
+            continue;
+        }
+        if (!try r.begin('{')) continue;
+        var obj = Object{};
+        defer obj.deinit(r.a);
+        var c = Conn{};
+        while (try r.field(ConnKey, &obj)) |key| try c.take(r, key);
+        if (try c.build(r.a)) |ref| {
+            out[n] = ref;
             n += 1;
         }
     }
     return n;
 }
 
-/// `GET /api/v1/media/{id}/connections`, wrapped by the shell as `{media_id, connections}`.
 pub const ConnectionsPayload = struct {
     media_id_len: usize = 0,
     media_id_buf: [128]u8 = undefined,
@@ -307,644 +309,302 @@ pub const ConnectionsPayload = struct {
     }
 };
 
-pub fn parseConnectionsPayload(allocator: std.mem.Allocator, json_bytes: []const u8) !ConnectionsPayload {
-    var parsed = try parseDocument(allocator, json_bytes);
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidConnectionsPayload;
-    const o = parsed.value.object;
+/// `GET /api/v1/media/{id}/connections`, wrapped by the shell as `{media_id, connections}`.
+pub fn parseConnectionsPayload(a: Allocator, bytes: []const u8) !ConnectionsPayload {
+    var r = try start(a, bytes, error.InvalidConnectionsPayload);
     var out = ConnectionsPayload{};
-    const id = getStr(o, "media_id") orelse return error.InvalidConnectionsPayload;
-    if (id.len > out.media_id_buf.len) return error.InvalidConnectionsPayload;
-    @memcpy(out.media_id_buf[0..id.len], id);
+    var id: wire.String = .{};
+    var obj = Object{};
+    defer obj.deinit(a);
+    while (try r.field(enum { media_id, connections }, &obj)) |key| switch (key) {
+        .media_id => id = try r.text(),
+        .connections => out.count = try readConnections(&r, &out.items),
+    };
+    try r.finish();
+    if (id.len == 0 or id.len > out.media_id_buf.len) return error.InvalidConnectionsPayload;
+    id.copy(out.media_id_buf[0..id.len]);
     out.media_id_len = id.len;
-    out.count = parseConnectionRefs(o.get("connections"), &out.items);
     return out;
 }
 
 /// `GET /api/v1/connections/{kind}/{id}` (`velvet_proto::ConnectionWall`).
-pub fn parseConnectionWall(allocator: std.mem.Allocator, json_bytes: []const u8) !types.ConnectionWallData {
-    var parsed = try parseDocument(allocator, json_bytes);
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidConnectionWall;
-    const o = parsed.value.object;
-    const conn = parseConnectionRef(o) orelse return error.InvalidConnectionWall;
-    return .{
-        .conn = conn,
-        .total = @intCast(@min(getU64(o, "total") orelse 0, std.math.maxInt(u32))),
-        .watched = @intCast(@min(getU64(o, "watched") orelse 0, std.math.maxInt(u32))),
-        .enriched = getBoolOpt(o, "enriched") orelse false,
-        .items = try parseItemsArray(allocator, o.get("items")),
+pub fn parseConnectionWall(a: Allocator, bytes: []const u8) !types.ConnectionWallData {
+    var r = try start(a, bytes, error.InvalidConnectionWall);
+    var out = types.ConnectionWallData{};
+    errdefer out.deinit(a);
+    var conn = Conn{};
+    var obj = Object{};
+    defer obj.deinit(a);
+    const Key = enum { role, kind, id, name, titles, total, watched, enriched, items };
+    while (try r.field(Key, &obj)) |key| switch (key) {
+        .role => try conn.take(&r, .role),
+        .kind => try conn.take(&r, .kind),
+        .id => try conn.take(&r, .id),
+        .name => try conn.take(&r, .name),
+        .titles => try conn.take(&r, .titles),
+        .total => out.total = (try r.uint(u32, std.math.maxInt(u32))) orelse 0,
+        .watched => out.watched = (try r.uint(u32, std.math.maxInt(u32))) orelse 0,
+        .enriched => out.enriched = (try r.boolean()) orelse false,
+        .items => out.items = try payloads.items(&r),
     };
-}
-
-fn parseMediaItem(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.MediaItem {
-    // Owned fields start empty and cleanup is installed BEFORE the first allocation, so a failure on
-    // any later allocation never leaks the earlier ones.
-    var item = types.MediaItem{
-        .id = &.{},
-        .kind = types.MediaKind.fromStr(getStr(obj, "kind") orelse "movie"),
-        .title = &.{},
-        .year = if (getU64(obj, "year")) |n| @intCast(@min(n, 9999)) else null,
-        .overview = &.{},
-        .rating = if (getF64(obj, "rating")) |f| @floatCast(f) else null,
-        .mdblist_score = if (getU64(obj, "mdblist_score")) |n| @intCast(@min(n, 100)) else null,
-        .runtime_mins = if (getU64(obj, "runtime_mins")) |n| @intCast(@min(n, 65535)) else null,
-        .palette = parsePalette(obj.get("palette")),
-        .progress = parseProgress(obj.get("progress")),
-        .up_next = parseUpNext(obj.get("up_next")),
-        .work_id = getI64(obj, "work_id"),
-        // Omitted means titled art (every TMDb poster); only explicit `false` asks for a scrim.
-        .poster_has_title = getBoolOpt(obj, "poster_has_title") orelse true,
-        // Omitted means a real 16:9 backdrop; only explicit `true` prefers the landscape framing.
-        .backdrop_is_composed = getBoolOpt(obj, "backdrop_is_composed") orelse false,
-        .saved = getBoolOpt(obj, "saved") orelse false,
-        .run = parseSeriesRun(obj.get("run")),
-        // Only the brain's exact per-TV label counts: a stray truthy value never claims 4K.
-        .print_ready = if (getStr(obj, "print_ready")) |pr| std.mem.eql(u8, pr, "4K ready") else false,
-    };
-    if (obj.get("airing")) |av| {
-        if (av == .object) {
-            const ao = av.object;
-            item.airing = .{
-                .next_episode = if (getU64(ao, "next_episode")) |n| @intCast(@min(n, std.math.maxInt(u32))) else null,
-                .next_airing_at = getI64(ao, "next_airing_at"),
-                .episode_count = if (getU64(ao, "episode_count")) |n| @intCast(@min(n, std.math.maxInt(u32))) else null,
-            };
-        }
-    }
-    errdefer item.deinit(allocator);
-    item.id = try allocator.dupe(u8, getStr(obj, "id") orelse "unknown");
-    item.title = try allocator.dupe(u8, getStr(obj, "title") orelse "Untitled");
-    item.overview = try allocator.dupe(u8, getStrRaw(obj, "overview"));
-
-    if (obj.get("ids")) |ids_val| {
-        if (ids_val == .object) {
-            item.ids.tmdb = getU64(ids_val.object, "tmdb");
-            item.ids.imdb = try types.dupeOpt(allocator, getStr(ids_val.object, "imdb"));
-            item.ids.trakt = getU64(ids_val.object, "trakt");
-        }
-    }
-
-    item.premiered = try types.dupeOpt(allocator, getStr(obj, "premiered"));
-    item.certification = try types.dupeOpt(allocator, getStr(obj, "certification"));
-    item.director = try types.dupeOpt(allocator, getStr(obj, "director"));
-    item.poster_path = try types.dupeOpt(allocator, getStr(obj, "poster_path"));
-    item.landscape_path = try types.dupeOpt(allocator, getStr(obj, "landscape_path"));
-    item.backdrop_path = try types.dupeOpt(allocator, getStr(obj, "backdrop_path"));
-    item.clearlogo_path = try types.dupeOpt(allocator, getStr(obj, "clearlogo_path"));
-    item.trailer_youtube_key = try types.dupeOpt(allocator, getStr(obj, "trailer_youtube_key"));
-
-    if (obj.get("genres")) |gv| {
-        if (gv == .array and gv.array.items.len > 0) {
-            var list = std.ArrayList([]u8).init(allocator);
-            errdefer {
-                for (list.items) |g| allocator.free(g);
-                list.deinit();
-            }
-            for (gv.array.items) |elem| {
-                if (elem == .string and elem.string.len > 0) {
-                    try list.ensureUnusedCapacity(1);
-                    list.appendAssumeCapacity(try allocator.dupe(u8, elem.string));
-                }
-            }
-            item.genres = try list.toOwnedSlice();
-        }
-    }
-
-    return item;
-}
-
-/// Parses `velvet_proto::HomeSnapshot` JSON cleanly with defensive defaults.
-fn legacyHomeSnapshot(allocator: std.mem.Allocator, json_bytes: []const u8) !types.HomeSnapshot {
-    var parsed = try parseDocument(allocator, json_bytes);
-    defer parsed.deinit();
-
-    if (parsed.value != .object) return error.InvalidHomeSnapshot;
-    const root = parsed.value.object;
-
-    const brain_name = try allocator.dupe(u8, getStr(root, "brain_name") orelse "Velvet Brain");
-    errdefer allocator.free(brain_name);
-
-    var rails_list = std.ArrayList(types.HomeRail).init(allocator);
-    errdefer {
-        for (rails_list.items) |*r| r.deinit(allocator);
-        rails_list.deinit();
-    }
-    var hops: [types.MAX_SEARCH_HOPS]types.ConnectionRef = undefined;
-    var hop_count: usize = 0;
-
-    if (root.get("rails")) |rv| {
-        if (rv == .array) {
-            for (rv.array.items) |rail_val| {
-                if (rail_val != .object) continue;
-                const ro = rail_val.object;
-                try rails_list.ensureUnusedCapacity(1);
-                var rail = types.HomeRail{
-                    .id = &.{},
-                    .section = &.{},
-                    .title = &.{},
-                    .card_style = types.CardStyle.fromStr(getStr(ro, "card_style") orelse "poster"),
-                };
-                errdefer rail.deinit(allocator);
-                rail.id = try allocator.dupe(u8, getStr(ro, "id") orelse "rail");
-                rail.section = try allocator.dupe(u8, getStr(ro, "section") orelse "movies");
-                rail.title = try allocator.dupe(u8, getStr(ro, "title") orelse "Browse");
-                rail.items = try parseItemsArray(allocator, ro.get("items"));
-                if (hop_count == 0 and std.mem.eql(u8, rail.id, "search")) {
-                    hop_count = parseConnectionRefs(ro.get("entities"), &hops);
-                }
-                rails_list.appendAssumeCapacity(rail);
-            }
-        }
-    }
-
-    return .{
-        .brain_name = brain_name,
-        .rails = try rails_list.toOwnedSlice(),
-        .search_hops = hops,
-        .search_hop_count = hop_count,
-    };
-}
-
-fn parseStreamCandidate(allocator: std.mem.Allocator, obj: std.json.ObjectMap) !types.StreamCandidate {
-    // Pick each parsed-release string once (payload or default) and allocate it exactly once:
-    // the old free-then-dupe sequence double-freed when the dupe failed.
-    const po: ?std.json.ObjectMap = if (obj.get("parsed")) |pv| (if (pv == .object) pv.object else null) else null;
-    var cand = types.StreamCandidate{
-        .id = &.{},
-        .provider = &.{},
-        .raw_title = &.{},
-        .size_bytes = getU64(obj, "size_bytes") orelse 0,
-        .seeders = if (getU64(obj, "seeders")) |n| @intCast(@min(n, std.math.maxInt(u32))) else 0,
-        .cached = getBool(obj, "cached"),
-        .parsed = .{ .codec = &.{}, .hdr = &.{}, .audio = &.{}, .channels = &.{} },
-        .score = getI32(obj, "score") orelse 0,
-        .optical_badge = types.OpticalAudioBadge.fromStr(getStr(obj, "optical_badge") orelse "unknown"),
-        .veto = if (getU64(obj, "veto")) |n| @intCast(@min(n, std.math.maxInt(u32))) else 0,
-        .why = getU64(obj, "why") orelse 0,
-    };
-    errdefer cand.deinit(allocator);
-
-    if (po) |o| {
-        cand.parsed.resolution = if (getU64(o, "resolution")) |n| @intCast(@min(n, 8192)) else 0;
-        cand.parsed.is_remux = getBool(o, "is_remux");
-        cand.parsed.is_webdl = getBool(o, "is_webdl");
-        cand.parsed.is_cam = getBool(o, "is_cam");
-    }
-    cand.parsed.codec = try allocator.dupe(u8, if (po) |o| getStr(o, "codec") orelse "UNKNOWN" else "HEVC");
-    cand.parsed.hdr = try allocator.dupe(u8, if (po) |o| getStr(o, "hdr") orelse "SDR" else "SDR");
-    cand.parsed.audio = try allocator.dupe(u8, if (po) |o| getStr(o, "audio") orelse "UNKNOWN" else "AC3");
-    cand.parsed.channels = try allocator.dupe(u8, if (po) |o| getStrRaw(o, "channels") else "");
-    cand.id = try allocator.dupe(u8, getStr(obj, "id") orelse "stream");
-    cand.provider = try allocator.dupe(u8, getStr(obj, "provider") orelse "scraper");
-    cand.raw_title = try allocator.dupe(u8, getStr(obj, "raw_title") orelse "Unknown Release");
-
-    cand.debrid_provider = try types.dupeOpt(allocator, getStr(obj, "debrid_provider"));
-    cand.filename = try types.dupeOpt(allocator, getStr(obj, "filename"));
-    cand.direct_url = try types.dupeOpt(allocator, getStr(obj, "direct_url"));
-    cand.provenance = try types.dupeOpt(allocator, getStr(obj, "provenance"));
-    cand.print = try types.dupeOpt(allocator, getStr(obj, "print"));
-    cand.veto_line = try types.dupeOpt(allocator, getStr(obj, "veto_line"));
-    cand.release_group = try types.dupeOpt(allocator, getStr(obj, "release_group"));
-    return cand;
-}
-
-/// Parses `velvet_proto::StreamResolveResponse` JSON (plus optional shell-added target/control fields).
-fn legacyStreamResolveResponse(allocator: std.mem.Allocator, json_bytes: []const u8) !types.StreamResolveResponse {
-    var parsed = try parseDocument(allocator, json_bytes);
-    defer parsed.deinit();
-
-    if (parsed.value != .object) return error.InvalidStreamsResponse;
-    const root = parsed.value.object;
-
-    if (getBool(root, "close")) {
-        return .{ .close = true };
-    }
-
-    const media_id = try types.dupeOpt(allocator, getStr(root, "media_id"));
-    errdefer if (media_id) |s| allocator.free(s);
-
-    const title = try types.dupeOpt(allocator, getStr(root, "title"));
-    errdefer if (title) |s| allocator.free(s);
-
-    var cands = std.ArrayList(types.StreamCandidate).init(allocator);
-    errdefer {
-        for (cands.items) |*c| c.deinit(allocator);
-        cands.deinit();
-    }
-
-    if (root.get("candidates")) |cv| {
-        if (cv == .array) {
-            const max_cands: usize = 36;
-            for (cv.array.items) |elem| {
-                if (cands.items.len >= max_cands) break;
-                if (elem != .object) continue;
-                try cands.ensureUnusedCapacity(1);
-                cands.appendAssumeCapacity(try parseStreamCandidate(allocator, elem.object));
-            }
-        }
-    }
-
-    const owned_cands = try cands.toOwnedSlice();
-    return .{
-        .elapsed_ms = getU64(root, "elapsed_ms") orelse 0,
-        .candidates = owned_cands,
-        .media_id = media_id,
-        .title = title,
-        .season = if (getU64(root, "season")) |n| @intCast(@min(n, std.math.maxInt(u16))) else null,
-        .episode = if (getU64(root, "episode")) |n| @intCast(@min(n, std.math.maxInt(u16))) else null,
-        .request_id = if (getU64(root, "request_id")) |n| @intCast(@min(n, std.math.maxInt(u32))) else null,
-        .resolve_id = getU64(root, "resolve_id"),
-        .unsolicited = getOptBool(root, "unsolicited"),
-        .resume_secs = getF64(root, "resume_secs"),
-        .duration_secs = getF64(root, "duration_secs"),
-        .percent = if (getF64(root, "percent")) |p| @floatCast(p) else null,
-        .close = false,
-    };
+    try r.finish();
+    out.conn = try conn.build(a) orelse return error.InvalidConnectionWall;
+    return out;
 }
 
 /// Parses a shell-triggered Resume / Start Fresh prompt payload (or `{"close":true}`).
-pub fn parseResumePrompt(allocator: std.mem.Allocator, json_bytes: []const u8) !types.ResumePromptPayload {
-    var parsed = try parseDocument(allocator, json_bytes);
-    defer parsed.deinit();
-
-    if (parsed.value != .object) return error.InvalidResumePrompt;
-    const root = parsed.value.object;
-
-    if (getBool(root, "close")) {
-        return .{ .close = true };
-    }
-
-    const media_id = try types.dupeOpt(allocator, getStr(root, "media_id"));
-    errdefer if (media_id) |s| allocator.free(s);
-    const title = try types.dupeOpt(allocator, getStr(root, "title"));
-    errdefer if (title) |s| allocator.free(s);
-    const subtitle = try types.dupeOpt(allocator, getStr(root, "subtitle"));
-    errdefer if (subtitle) |s| allocator.free(s);
-    const stream_id = try types.dupeOpt(allocator, getStr(root, "stream_id"));
-    errdefer if (stream_id) |s| allocator.free(s);
-
-    return .{
-        .close = false,
-        .media_id = media_id,
-        .title = title,
-        .subtitle = subtitle,
-        .season = if (getU64(root, "season")) |n| @intCast(@min(n, std.math.maxInt(u16))) else null,
-        .episode = if (getU64(root, "episode")) |n| @intCast(@min(n, std.math.maxInt(u16))) else null,
-        .stream_id = stream_id,
-        .position_secs = getF64(root, "position_secs") orelse 0.0,
-        .duration_secs = getF64(root, "duration_secs"),
-        .percent = if (getF64(root, "percent")) |p| @floatCast(p) else 0.0,
-    };
-}
-
-fn parseItemsArray(allocator: std.mem.Allocator, val: ?std.json.Value) ![]types.MediaItem {
-    var list = std.ArrayList(types.MediaItem).init(allocator);
-    errdefer {
-        for (list.items) |*it| it.deinit(allocator);
-        list.deinit();
-    }
-    if (val) |iv| {
-        if (iv == .array) {
-            for (iv.array.items) |item_val| {
-                if (item_val != .object) continue;
-                try list.ensureUnusedCapacity(1);
-                list.appendAssumeCapacity(try parseMediaItem(allocator, item_val.object));
-            }
+pub fn parseResumePrompt(a: Allocator, bytes: []const u8) !types.ResumePromptPayload {
+    var r = try start(a, bytes, error.InvalidResumePrompt);
+    var out = types.ResumePromptPayload{};
+    errdefer out.deinit(a);
+    var obj = Object{};
+    defer obj.deinit(a);
+    const Key = enum { close, media_id, title, subtitle, season, episode, stream_id, position_secs, duration_secs, percent };
+    while (try r.field(Key, &obj)) |key| {
+        if (out.close) {
+            try r.skip();
+            continue;
+        }
+        switch (key) {
+            .close => out.close = (try r.boolean()) orelse false,
+            .media_id => out.media_id = try r.optString(),
+            .title => out.title = try r.optString(),
+            .subtitle => out.subtitle = try r.optString(),
+            .season => out.season = try r.uint(u16, 65535),
+            .episode => out.episode = try r.uint(u16, 65535),
+            .stream_id => out.stream_id = try r.optString(),
+            .position_secs => out.position_secs = (try r.real()) orelse 0,
+            .duration_secs => out.duration_secs = try r.real(),
+            .percent => if (try r.real()) |p| {
+                out.percent = @floatCast(p);
+            },
         }
     }
-    return try list.toOwnedSlice();
-}
-
-/// Parses `velvet_proto::FeedPageResponse` (infinite Browse / Genre / List walls).
-fn legacyFeedPage(allocator: std.mem.Allocator, json_bytes: []const u8) !types.FeedPage {
-    var parsed = try parseDocument(allocator, json_bytes);
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidFeedPage;
-    const root = parsed.value.object;
-
-    var page = types.FeedPage{
-        .feed = try allocator.dupe(u8, getStr(root, "feed") orelse "feed"),
-        .title = &.{},
-        .section = &.{},
-        .page = if (getU64(root, "page")) |n| @intCast(@min(n, std.math.maxInt(u32))) else 1,
-        .has_more = getBool(root, "has_more"),
-    };
-    errdefer page.deinit(allocator);
-    page.title = try allocator.dupe(u8, getStr(root, "title") orelse "");
-    page.section = try allocator.dupe(u8, getStr(root, "section") orelse "movies");
-    page.items = try parseItemsArray(allocator, root.get("items"));
-    return page;
+    try r.finish();
+    if (out.close) {
+        out.deinit(a);
+        return .{ .close = true };
+    }
+    return out;
 }
 
 /// Parses `velvet_proto::DiscoveryCatalog` (Genres & curated Lists per section).
-pub fn parseDiscovery(allocator: std.mem.Allocator, json_bytes: []const u8) !types.DiscoveryCatalog {
-    var parsed = try parseDocument(allocator, json_bytes);
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidDiscovery;
-    const root = parsed.value.object;
-
-    var list = std.ArrayList(types.DiscoveryCategory).init(allocator);
+pub fn parseDiscovery(a: Allocator, bytes: []const u8) !types.DiscoveryCatalog {
+    var r = try start(a, bytes, error.InvalidDiscovery);
+    var list: std.ArrayList(types.DiscoveryCategory) = .empty;
     errdefer {
-        for (list.items) |*c| c.deinit(allocator);
-        list.deinit();
+        for (list.items) |*cat| cat.deinit(a);
+        list.deinit(a);
     }
-    if (root.get("categories")) |cv| {
-        if (cv == .array) {
-            for (cv.array.items) |elem| {
-                if (elem != .object) continue;
-                const o = elem.object;
-                const id = getStr(o, "id") orelse continue;
-                const label = getStr(o, "label") orelse id;
-                var cat = types.DiscoveryCategory{
-                    .id = try allocator.dupe(u8, id),
-                    .label = &.{},
-                    .group = &.{},
-                    .section = &.{},
-                };
-                errdefer cat.deinit(allocator);
-                cat.label = try allocator.dupe(u8, label);
-                cat.group = try allocator.dupe(u8, getStr(o, "group") orelse "genre");
-                cat.section = try allocator.dupe(u8, getStr(o, "section") orelse "movies");
-                try list.append(cat);
-            }
+    var obj = Object{};
+    defer obj.deinit(a);
+    while (try r.field(enum { categories }, &obj)) |_| {
+        if (!try r.begin('[')) continue;
+        var arr = Array{};
+        while (try r.nextElement(&arr)) {
+            if (!try r.begin('{')) continue;
+            var row = Object{};
+            defer row.deinit(a);
+            var id: wire.String = .{};
+            var label: wire.String = .{};
+            var group: wire.String = .{};
+            var section: wire.String = .{};
+            while (try r.field(enum { id, label, group, section }, &row)) |key| switch (key) {
+                .id => id = try r.text(),
+                .label => label = try r.text(),
+                .group => group = try r.text(),
+                .section => section = try r.text(),
+            };
+            if (id.len == 0) continue;
+            const cat = try list.addOne(a);
+            cat.* = .{ .id = &.{}, .label = &.{}, .group = &.{}, .section = &.{} };
+            cat.id = try id.dupe(a);
+            cat.label = if (label.len == 0) try id.dupe(a) else try label.dupe(a);
+            cat.group = if (group.len == 0) try a.dupe(u8, "genre") else try group.dupe(a);
+            cat.section = if (section.len == 0) try a.dupe(u8, "movies") else try section.dupe(a);
         }
     }
-    return .{ .categories = try list.toOwnedSlice() };
-}
-
-/// Per-episode score on the 0–10 scale (TMDB episodes and anime work units adapted by the shell).
-/// Missing, zero/near-zero ("unrated") and out-of-range values are dropped.
-fn parseEpisodeRating(o: std.json.ObjectMap) ?f32 {
-    const f = getF64(o, "rating") orelse return null;
-    if (!(f > 0.05 and f <= 10.0)) return null;
-    return @floatCast(f);
-}
-
-fn parseEpisodes(allocator: std.mem.Allocator, val: ?std.json.Value) ![]types.EpisodeItem {
-    var list = std.ArrayList(types.EpisodeItem).init(allocator);
-    errdefer {
-        for (list.items) |*e| e.deinit(allocator);
-        list.deinit();
-    }
-    const v = val orelse return try list.toOwnedSlice();
-    if (v != .array) return try list.toOwnedSlice();
-    for (v.array.items) |elem| {
-        if (elem != .object) continue;
-        const o = elem.object;
-        var ep = types.EpisodeItem{
-            .season = if (getU64(o, "season")) |n| @intCast(@min(n, 65535)) else 1,
-            .episode = if (getU64(o, "episode")) |n| @intCast(@min(n, 65535)) else 1,
-            .title = try allocator.dupe(u8, getStr(o, "title") orelse "Episode"),
-            .overview = &.{},
-            .runtime_mins = if (getU64(o, "runtime_mins")) |n| @intCast(@min(n, 65535)) else null,
-            .rating = parseEpisodeRating(o),
-            .progress = parseProgress(o.get("progress")),
-        };
-        errdefer ep.deinit(allocator);
-        ep.overview = try allocator.dupe(u8, getStrRaw(o, "overview"));
-        ep.air_date = try types.dupeOpt(allocator, getStr(o, "air_date"));
-        ep.still_path = try types.dupeOpt(allocator, getStr(o, "still_path"));
-        try list.append(ep);
-    }
-    return try list.toOwnedSlice();
-}
-
-fn parseSeasons(allocator: std.mem.Allocator, val: ?std.json.Value) ![]types.SeasonSummary {
-    var list = std.ArrayList(types.SeasonSummary).init(allocator);
-    errdefer {
-        for (list.items) |*s| s.deinit(allocator);
-        list.deinit();
-    }
-    const v = val orelse return try list.toOwnedSlice();
-    if (v != .array) return try list.toOwnedSlice();
-    for (v.array.items) |elem| {
-        if (elem != .object) continue;
-        const o = elem.object;
-        const num: u16 = if (getU64(o, "season_number")) |n| @intCast(@min(n, 65535)) else 1;
-        var name_buf: [32]u8 = undefined;
-        const fallback_name = std.fmt.bufPrint(&name_buf, "Season {d}", .{num}) catch "Season";
-        var s = types.SeasonSummary{
-            .season_number = num,
-            .name = try allocator.dupe(u8, getStr(o, "name") orelse fallback_name),
-            .overview = &.{},
-            .episode_count = if (getU64(o, "episode_count")) |n| @intCast(@min(n, 65535)) else 0,
-            .watched_count = if (getU64(o, "watched_count")) |n| @intCast(@min(n, 65535)) else 0,
-            .in_progress_episode = if (getU64(o, "in_progress_episode")) |n| @intCast(@min(n, 65535)) else null,
-            .rating = if (getF64(o, "rating")) |score|
-                if (score > 0 and score <= 10) @floatCast(score) else null
-            else
-                null,
-        };
-        errdefer s.deinit(allocator);
-        s.overview = try allocator.dupe(u8, getStrRaw(o, "overview"));
-        s.poster_path = try types.dupeOpt(allocator, getStr(o, "poster_path"));
-        try list.append(s);
-    }
-    return try list.toOwnedSlice();
-}
-
-/// Parses EITHER `SeriesDetailResponse` (has `item`/`seasons`) OR `SeasonEpisodesResponse` (has `season` + `episodes`).
-fn legacySeriesPayload(allocator: std.mem.Allocator, json_bytes: []const u8) !types.SeriesPayload {
-    var parsed = try parseDocument(allocator, json_bytes);
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidSeriesPayload;
-    const root = parsed.value.object;
-
-    const item_val = root.get("item");
-    if (item_val != null and item_val.? == .object) {
-        var item = try parseMediaItem(allocator, item_val.?.object);
-        errdefer item.deinit(allocator);
-        const seasons = try parseSeasons(allocator, root.get("seasons"));
-        errdefer {
-            for (seasons) |*s| s.deinit(allocator);
-            if (seasons.len > 0) allocator.free(seasons);
-        }
-        const episodes = try parseEpisodes(allocator, root.get("episodes"));
-        errdefer types.freeEpisodes(allocator, episodes);
-
-        var next_up: ?types.NextUpEpisode = null;
-        if (root.get("next_up")) |nv| {
-            if (nv == .object) {
-                const o = nv.object;
-                next_up = .{
-                    .season = if (getU64(o, "season")) |n| @intCast(@min(n, 65535)) else 1,
-                    .episode = if (getU64(o, "episode")) |n| @intCast(@min(n, 65535)) else 1,
-                    .title = try allocator.dupe(u8, getStr(o, "title") orelse ""),
-                    .resume_secs = getF64(o, "resume_secs") orelse 0.0,
-                    .is_resume = getBool(o, "is_resume"),
-                };
-            }
-        }
-        const active: u16 = if (getU64(root, "active_season")) |n|
-            @intCast(@min(n, 65535))
-        else if (episodes.len > 0) episodes[0].season else if (seasons.len > 0) seasons[0].season_number else 1;
-        errdefer if (next_up) |*n| n.deinit(allocator);
-        const request_media_id = try types.dupeOpt(allocator, getStr(root, "request_media_id"));
-        return .{ .detail = .{
-            .item = item,
-            .seasons = seasons,
-            .active_season = active,
-            .episodes = episodes,
-            .next_up = next_up,
-            .work_native = getBool(root, "work_native"),
-            .request_media_id = request_media_id,
-        } };
-    }
-
-    if (root.get("episodes") != null) {
-        var out = types.SeasonEpisodes{
-            .media_id = try allocator.dupe(u8, getStr(root, "media_id") orelse ""),
-            .name = &.{},
-            .tmdb_id = getU64(root, "tmdb_id") orelse 0,
-            .season = if (getU64(root, "season")) |n| @intCast(@min(n, 65535)) else 1,
-        };
-        errdefer out.deinit(allocator);
-        out.name = try allocator.dupe(u8, getStr(root, "name") orelse "");
-        out.episodes = try parseEpisodes(allocator, root.get("episodes"));
-        return .{ .season = out };
-    }
-    return error.InvalidSeriesPayload;
+    try r.finish();
+    return .{ .categories = try list.toOwnedSlice(a) };
 }
 
 /// Parses `velvet_proto::PairingInfo` JSON.
-pub fn parsePairingInfo(allocator: std.mem.Allocator, json_bytes: []const u8) !types.PairingInfo {
-    var parsed = try parseDocument(allocator, json_bytes);
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidPairingInfo;
-    const root = parsed.value.object;
-
-    var info = types.PairingInfo{
-        .brain_name = &.{},
-        .lan_url = &.{},
-        .pair_code = &.{},
-        .remote_url = &.{},
+pub fn parsePairingInfo(a: Allocator, bytes: []const u8) !types.PairingInfo {
+    var r = try start(a, bytes, error.InvalidPairingInfo);
+    var info = types.PairingInfo{ .brain_name = &.{}, .lan_url = &.{}, .pair_code = &.{}, .remote_url = &.{} };
+    errdefer info.deinit(a);
+    var obj = Object{};
+    defer obj.deinit(a);
+    const Key = enum { brain_name, lan_url, tailscale_url, pair_code, remote_url };
+    while (try r.field(Key, &obj)) |key| switch (key) {
+        .brain_name => info.brain_name = try r.string(),
+        .lan_url => info.lan_url = try r.string(),
+        .tailscale_url => info.tailscale_url = try r.optString(),
+        .pair_code => info.pair_code = try r.string(),
+        .remote_url => info.remote_url = try r.string(),
     };
-    errdefer info.deinit(allocator);
-    info.brain_name = try allocator.dupe(u8, getStrRaw(root, "brain_name"));
-    info.lan_url = try allocator.dupe(u8, getStrRaw(root, "lan_url"));
-    info.tailscale_url = try types.dupeOpt(allocator, getStr(root, "tailscale_url"));
-    info.pair_code = try allocator.dupe(u8, getStrRaw(root, "pair_code"));
-    info.remote_url = try allocator.dupe(u8, getStrRaw(root, "remote_url"));
+    try r.finish();
     return info;
 }
 
-/// Parses active episodic playback queue + tray state from the Android shell.
-pub fn parsePlaybackQueuePayload(allocator: std.mem.Allocator, json_bytes: []const u8) !types.PlaybackQueuePayload {
-    var parsed = try parseDocument(allocator, json_bytes);
-    defer parsed.deinit();
-
-    if (parsed.value != .object) return error.InvalidPlaybackQueuePayload;
-    const root = parsed.value.object;
-
-    const current_season: u16 = if (getU64(root, "current_season")) |n| @intCast(@min(n, 65535)) else 1;
-    var payload = types.PlaybackQueuePayload{
-        .active = getBool(root, "active"),
-        .series_id = &.{},
-        .show_title = &.{},
-        .is_anime = getBool(root, "is_anime"),
-        .is_wrestling = getBool(root, "is_wrestling"),
-        .current_season = current_season,
-        .current_episode = if (getU64(root, "current_episode")) |n| @intCast(@min(n, 65535)) else 1,
-        .episode_title = &.{},
-        .credits_window_secs = if (getF64(root, "credits_window_secs")) |f| @max(0.0, @as(f32, @floatCast(f))) else 0.0,
-        .credits_exact = getBool(root, "credits_exact"),
-        .suppress_up_next = getBool(root, "suppress_up_next"),
-        .buffering = getBool(root, "buffering"),
-        .ended = getBool(root, "ended"),
-        .segments_settled = getBool(root, "segments_settled"),
-        .seekable = getBoolOpt(root, "seekable") orelse true,
-        .suppress_auto_skip = getBool(root, "suppress_auto_skip"),
-        .loaded_season = if (getU64(root, "loaded_season")) |n| @intCast(@min(n, 65535)) else current_season,
+fn readSegment(r: *Cursor) Error!?types.SkipSegment {
+    if (!try r.begin('{')) return null;
+    var obj = Object{};
+    defer obj.deinit(r.a);
+    var kind: ?types.SegmentKind = null;
+    var start_secs: ?f64 = null;
+    var end_secs: ?f64 = null;
+    var exact = false;
+    while (try r.field(enum { kind, start, end, exact }, &obj)) |key| switch (key) {
+        .kind => kind = try optTag(r, types.SegmentKind, types.SegmentKind.fromWire),
+        .start => start_secs = try r.real(),
+        .end => end_secs = try r.real(),
+        .exact => exact = (try r.boolean()) orelse false,
     };
-    errdefer payload.deinit(allocator);
+    const start_raw = start_secs orelse return null;
+    const end_raw = end_secs orelse return null;
+    const seg_kind = kind orelse return null;
+    if (start_raw < 0.0 or end_raw <= start_raw) return null;
+    const start_s: f32 = types.sanitizeSecs(@floatCast(start_raw));
+    const end_s: f32 = types.sanitizeSecs(@floatCast(end_raw));
+    if (end_s - start_s < 2.0) return null;
+    return .{ .kind = seg_kind, .start_secs = start_s, .end_secs = end_s, .exact = exact };
+}
 
-    if (getStr(root, "playback_id")) |pid| {
-        const n = @min(pid.len, payload.playback_id_buf.len);
-        @memcpy(payload.playback_id_buf[0..n], pid[0..n]);
-        payload.playback_id_len = n;
+fn readTicks(r: *Cursor, ticks: *[types.MAX_CHAPTER_TICKS]f32) Error!u8 {
+    if (!try r.begin('[')) return 0;
+    var arr = Array{};
+    var n: usize = 0;
+    while (try r.nextElement(&arr)) {
+        if (n >= ticks.len) {
+            try r.skip();
+            continue;
+        }
+        const v = (try r.real()) orelse continue;
+        if (v < 0.02 or v > 0.98) continue;
+        ticks[n] = @floatCast(v);
+        n += 1;
     }
+    return @intCast(n);
+}
 
-    if (root.get("segments")) |sv| {
-        if (sv == .array) {
-            var count: usize = 0;
-            for (sv.array.items) |entry| {
-                if (count >= types.MAX_SKIP_SEGMENTS) break;
-                if (entry != .object) continue;
-                const eo = entry.object;
-                const kind_str = getStr(eo, "kind") orelse continue;
-                const kind = types.SegmentKind.fromWire(kind_str) orelse continue;
-                const start_raw = getF64(eo, "start") orelse continue;
-                const end_raw = getF64(eo, "end") orelse continue;
-                if (!std.math.isFinite(start_raw) or !std.math.isFinite(end_raw)) continue;
-                if (start_raw < 0.0 or end_raw <= start_raw) continue;
-                const start_s: f32 = types.sanitizeSecs(@floatCast(start_raw));
-                const end_s: f32 = types.sanitizeSecs(@floatCast(end_raw));
-                if (end_s - start_s < 2.0) continue;
-                const seg = types.SkipSegment{
-                    .kind = kind,
-                    .start_secs = start_s,
-                    .end_secs = end_s,
-                    .exact = getBool(eo, "exact"),
-                };
-                // Insertion-sort by start_secs so segments are always chronological.
-                var idx = count;
-                while (idx > 0 and payload.segments[idx - 1].start_secs > seg.start_secs) : (idx -= 1) {
-                    payload.segments[idx] = payload.segments[idx - 1];
+fn putPlaybackId(r: *Cursor, payload: *types.PlaybackQueuePayload) Error!void {
+    const s = try r.text();
+    if (s.len == 0) return;
+    const n = @min(s.len, payload.playback_id_buf.len);
+    if (s.raw.len == s.len) {
+        @memcpy(payload.playback_id_buf[0..n], s.raw[0..n]);
+    } else {
+        const owned = try s.dupe(r.a);
+        defer r.a.free(owned);
+        @memcpy(payload.playback_id_buf[0..n], owned[0..n]);
+    }
+    payload.playback_id_len = n;
+}
+
+/// Parses active episodic playback queue + tray state from the Android shell.
+pub fn parsePlaybackQueuePayload(a: Allocator, bytes: []const u8) !types.PlaybackQueuePayload {
+    var r = try start(a, bytes, error.InvalidPlaybackQueuePayload);
+    var payload = types.PlaybackQueuePayload{ .series_id = &.{}, .show_title = &.{}, .episode_title = &.{} };
+    errdefer payload.deinit(a);
+    var current_season: ?u16 = null;
+    var loaded_season: ?u16 = null;
+    var segment_count: usize = 0;
+    var obj = Object{};
+    defer obj.deinit(a);
+    const Key = enum {
+        active,
+        series_id,
+        show_title,
+        is_anime,
+        is_wrestling,
+        current_season,
+        current_episode,
+        episode_title,
+        credits_window_secs,
+        credits_exact,
+        suppress_up_next,
+        buffering,
+        ended,
+        segments_settled,
+        seekable,
+        suppress_auto_skip,
+        loaded_season,
+        playback_id,
+        segments,
+        ticks,
+        current_still_path,
+        backdrop_path,
+        seasons,
+        episodes,
+        next_episode,
+    };
+    while (try r.field(Key, &obj)) |key| switch (key) {
+        .active => payload.active = (try r.boolean()) orelse false,
+        .series_id => payload.series_id = try r.string(),
+        .show_title => payload.show_title = try r.string(),
+        .is_anime => payload.is_anime = (try r.boolean()) orelse false,
+        .is_wrestling => payload.is_wrestling = (try r.boolean()) orelse false,
+        .current_season => current_season = try r.uint(u16, 65535),
+        .current_episode => payload.current_episode = (try r.uint(u16, 65535)) orelse 1,
+        .episode_title => payload.episode_title = try r.string(),
+        .credits_window_secs => if (try r.real()) |f| {
+            const v: f32 = @floatCast(f);
+            payload.credits_window_secs = if (std.math.isFinite(v)) @max(0, v) else 0;
+        },
+        .credits_exact => payload.credits_exact = (try r.boolean()) orelse false,
+        .suppress_up_next => payload.suppress_up_next = (try r.boolean()) orelse false,
+        .buffering => payload.buffering = (try r.boolean()) orelse false,
+        .ended => payload.ended = (try r.boolean()) orelse false,
+        .segments_settled => payload.segments_settled = (try r.boolean()) orelse false,
+        .seekable => payload.seekable = (try r.boolean()) orelse true,
+        .suppress_auto_skip => payload.suppress_auto_skip = (try r.boolean()) orelse false,
+        .loaded_season => loaded_season = try r.uint(u16, 65535),
+        .playback_id => try putPlaybackId(&r, &payload),
+        .segments => if (try r.begin('[')) {
+            var arr = Array{};
+            while (try r.nextElement(&arr)) {
+                if (segment_count >= types.MAX_SKIP_SEGMENTS) {
+                    try r.skip();
+                    continue;
                 }
-                payload.segments[idx] = seg;
-                count += 1;
+                if (try readSegment(&r)) |seg| {
+                    var idx = segment_count;
+                    while (idx > 0 and payload.segments[idx - 1].start_secs > seg.start_secs) : (idx -= 1) {
+                        payload.segments[idx] = payload.segments[idx - 1];
+                    }
+                    payload.segments[idx] = seg;
+                    segment_count += 1;
+                }
             }
-            payload.segment_count = @intCast(count);
-        }
-    }
-
-    if (root.get("ticks")) |tv| {
-        if (tv == .array) {
-            var tc: usize = 0;
-            for (tv.array.items) |entry| {
-                if (tc >= types.MAX_CHAPTER_TICKS) break;
-                const v_opt: ?f64 = switch (entry) {
-                    .float => |f| if (std.math.isFinite(f)) f else null,
-                    .integer => |n| @floatFromInt(n),
-                    else => null,
-                };
-                const v = v_opt orelse continue;
-                if (v < 0.02 or v > 0.98) continue;
-                payload.ticks[tc] = @floatCast(v);
-                tc += 1;
-            }
-            payload.tick_count = @intCast(tc);
-        }
-    }
-
-    payload.series_id = try allocator.dupe(u8, getStrRaw(root, "series_id"));
-    payload.show_title = try allocator.dupe(u8, getStrRaw(root, "show_title"));
-    payload.episode_title = try allocator.dupe(u8, getStrRaw(root, "episode_title"));
-    payload.current_still_path = try types.dupeOpt(allocator, getStr(root, "current_still_path"));
-    payload.backdrop_path = try types.dupeOpt(allocator, getStr(root, "backdrop_path"));
-    payload.seasons = try parseSeasons(allocator, root.get("seasons"));
-    payload.episodes = try parseEpisodes(allocator, root.get("episodes"));
-
-    if (root.get("next_episode")) |nv| {
-        if (nv == .object) {
-            const no = nv.object;
-            var next = types.NextEpisodeInfo{
-                .season = if (getU64(no, "season")) |n| @intCast(@min(n, 65535)) else 1,
-                .episode = if (getU64(no, "episode")) |n| @intCast(@min(n, 65535)) else 1,
-                .title = &.{},
-                .overview = &.{},
-                .runtime_mins = if (getU64(no, "runtime_mins")) |n| @intCast(@min(n, 65535)) else null,
-                .pre_resolved = getBool(no, "pre_resolved"),
+        },
+        .ticks => payload.tick_count = try readTicks(&r, &payload.ticks),
+        .current_still_path => payload.current_still_path = try r.optString(),
+        .backdrop_path => payload.backdrop_path = try r.optString(),
+        .seasons => payload.seasons = try payloads.seasons(&r),
+        .episodes => payload.episodes = try payloads.episodes(&r),
+        .next_episode => if (try r.begin('{')) {
+            payload.next_episode = .{ .title = &.{}, .overview = &.{} };
+            const next = &payload.next_episode.?;
+            var row = Object{};
+            defer row.deinit(a);
+            const Next = enum { season, episode, title, overview, runtime_mins, pre_resolved, still_path };
+            while (try r.field(Next, &row)) |nk| switch (nk) {
+                .season => next.season = (try r.uint(u16, 65535)) orelse 1,
+                .episode => next.episode = (try r.uint(u16, 65535)) orelse 1,
+                .title => next.title = try r.string(),
+                .overview => next.overview = try r.string(),
+                .runtime_mins => next.runtime_mins = try r.uint(u16, 65535),
+                .pre_resolved => next.pre_resolved = (try r.boolean()) orelse false,
+                .still_path => next.still_path = try r.optString(),
             };
-            errdefer next.deinit(allocator);
-            next.title = try allocator.dupe(u8, getStr(no, "title") orelse "Next Episode");
-            next.overview = try allocator.dupe(u8, getStrRaw(no, "overview"));
-            next.still_path = try types.dupeOpt(allocator, getStr(no, "still_path"));
-            payload.next_episode = next;
-        }
-    }
-
+            try fallback(a, &next.title, "Next Episode");
+        },
+    };
+    try r.finish();
+    payload.current_season = current_season orelse 1;
+    payload.loaded_season = loaded_season orelse payload.current_season;
+    payload.segment_count = @intCast(segment_count);
     return payload;
 }
 
@@ -983,12 +643,133 @@ pub const SettingsPatch = struct {
     runtime: types.RuntimeInfo = .{},
 };
 
-fn getBoolOpt(obj: std.json.ObjectMap, key: []const u8) ?bool {
-    const val = obj.get(key) orelse return null;
-    return switch (val) {
-        .bool => |b| b,
-        else => null,
+/// Parses a partial or full Settings + Runtime JSON payload from the Android shell.
+pub fn parseSettingsPatch(a: Allocator, bytes: []const u8) !SettingsPatch {
+    var r = try start(a, bytes, error.InvalidSettingsPayload);
+    var patch = SettingsPatch{};
+    var obj = Object{};
+    defer obj.deinit(a);
+    const Key = enum {
+        audio_output,
+        resolved_audio_output,
+        volume_leveling,
+        match_frame_rate,
+        audio_lang,
+        nav_sound,
+        seek_step_secs,
+        instant_trailer,
+        trailer_sound,
+        auto_play_next,
+        skip_segments,
+        chapters_enabled,
+        tray_hint_uses,
+        reduced_motion,
+        default_felt,
+        adaptive_color,
+        lights_out_mins,
+        wrestling_enabled,
+        sub_default,
+        sub_lang,
+        sub_style,
+        sub_color,
+        sub_opacity,
+        sub_size,
+        sub_position,
+        sub_stream_styling,
+        sub_speaker_sfx,
+        translate_foreign,
+        brain_url,
+        brain_error,
+        brain_source,
+        brain_reachable,
+        brain_socket_open,
+        device_name,
+        device_model,
+        device_id,
+        max_resolution,
+        codecs,
+        app_version,
+        max_bitrate_mbps,
     };
+    while (try r.field(Key, &obj)) |key| switch (key) {
+        .audio_output => patch.audio_output = try optTag(&r, types.AudioOutputSetting, types.AudioOutputSetting.fromWire),
+        .resolved_audio_output => if (try optTag(&r, types.AudioOutputSetting, types.AudioOutputSetting.fromWire)) |audio| {
+            if (audio != .auto) patch.resolved_audio_output = audio;
+        },
+        .volume_leveling => patch.volume_leveling = try r.boolean(),
+        .match_frame_rate => patch.match_frame_rate = try r.boolean(),
+        .audio_lang => patch.audio_lang = try optTag(&r, types.AudioLanguagePref, types.AudioLanguagePref.fromWire),
+        .nav_sound => patch.nav_sound = try optTag(&r, types.NavSound, types.NavSound.fromWire),
+        .seek_step_secs => if (try r.uint(u64, std.math.maxInt(u64))) |n| {
+            patch.seek_step = types.SeekStep.fromSecs(n);
+        },
+        .instant_trailer => patch.instant_trailer = try r.boolean(),
+        .trailer_sound => patch.trailer_sound = try r.boolean(),
+        .auto_play_next => patch.auto_play_next = try r.boolean(),
+        .skip_segments => patch.skip_segments = try optTag(&r, types.SkipSegmentsMode, types.SkipSegmentsMode.fromWire),
+        .chapters_enabled => patch.chapters_enabled = try r.boolean(),
+        .tray_hint_uses => patch.tray_hint_uses = try r.uint(u8, 255),
+        .reduced_motion => patch.reduced_motion = try r.boolean(),
+        .default_felt => patch.default_felt = try optTag(&r, dye.DyeId, dye.DyeId.fromWire),
+        .adaptive_color => patch.adaptive_color = try r.boolean(),
+        .lights_out_mins => if (r.rest.len != 0 and r.rest[0] == 'n') {
+            try r.skip();
+            patch.lights_out = types.LightsOut.off;
+        } else if (try jsonInt(&r)) |n| {
+            patch.lights_out = types.LightsOut.fromWireMins(n);
+        },
+        .wrestling_enabled => patch.wrestling_enabled = try r.boolean(),
+        .sub_default => patch.sub_default = try optTag(&r, types.SubtitleDefaultMode, types.SubtitleDefaultMode.fromWire),
+        .sub_lang => patch.sub_lang = try optTag(&r, types.SubtitleLanguagePref, types.SubtitleLanguagePref.fromWire),
+        .sub_style => patch.sub_style = try optTag(&r, types.SubtitleStyle, types.SubtitleStyle.fromWire),
+        .sub_color => patch.sub_color = try optTag(&r, types.SubtitleColor, types.SubtitleColor.fromWire),
+        .sub_opacity => patch.sub_opacity = try optTag(&r, types.SubtitleOpacity, types.SubtitleOpacity.fromWire),
+        .sub_size => patch.sub_size = try optTag(&r, types.SubtitleSize, types.SubtitleSize.fromWire),
+        .sub_position => patch.sub_position = try optTag(&r, types.SubtitlePosition, types.SubtitlePosition.fromWire),
+        .sub_stream_styling => patch.sub_stream_styling = try optTag(&r, types.StreamStyling, types.StreamStyling.fromWire),
+        .sub_speaker_sfx => patch.sub_speaker_sfx = try r.boolean(),
+        .translate_foreign => patch.sub_translate_foreign = try r.boolean(),
+        .brain_url => {
+            patch.has_runtime = true;
+            try putBuf(&r, &patch.runtime, types.RuntimeInfo.setBrainUrl, false);
+        },
+        .brain_error => try putBuf(&r, &patch.runtime, types.RuntimeInfo.setBrainError, false),
+        .brain_source => {
+            patch.has_runtime = true;
+            if (try optTag(&r, types.BrainSourceKind, types.BrainSourceKind.fromWire)) |kind| patch.runtime.brain_source = kind;
+        },
+        .brain_reachable => {
+            patch.has_runtime = true;
+            if (try r.boolean()) |b| {
+                patch.runtime.brain_reachable = b;
+                patch.runtime.brain_status_known = true;
+            }
+        },
+        .brain_socket_open => if (try r.boolean()) |b| {
+            patch.runtime.brain_socket_open = b;
+            patch.runtime.brain_status_known = true;
+        },
+        .device_name => try putBuf(&r, &patch.runtime, types.RuntimeInfo.setDeviceName, true),
+        .device_model => {
+            patch.has_runtime = true;
+            try putBuf(&r, &patch.runtime, types.RuntimeInfo.setDeviceModel, true);
+        },
+        .device_id => try putBuf(&r, &patch.runtime, types.RuntimeInfo.setDeviceId, true),
+        .max_resolution => try putBuf(&r, &patch.runtime, types.RuntimeInfo.setMaxResolution, true),
+        .codecs => try putBuf(&r, &patch.runtime, types.RuntimeInfo.setCodecs, true),
+        .app_version => {
+            patch.has_runtime = true;
+            try putBuf(&r, &patch.runtime, types.RuntimeInfo.setAppVersion, true);
+        },
+        .max_bitrate_mbps => if (try r.uint(u16, 65535)) |n| {
+            patch.runtime.max_bitrate_mbps = n;
+        },
+    };
+    try r.finish();
+    if (patch.has_runtime) if (patch.resolved_audio_output) |audio| {
+        patch.runtime.resolved_audio_output = audio;
+    };
+    return patch;
 }
 
 /// Parses the Brain's `GET /api/v1/system/update` body (`velvet_proto::UpdateStatus`) verbatim.
@@ -996,16 +777,18 @@ fn getBoolOpt(obj: std.json.ObjectMap, key: []const u8) ?bool {
 /// `enabled`, `release_url`, `checked_at` and `install_kind` are deliberately ignored (the TV has
 /// no browser to open a release page, and the Brain already folds every state into
 /// `update_available`). An empty body clears the notice.
-pub fn parseBrainUpdate(allocator: std.mem.Allocator, json_bytes: []const u8) !types.BrainUpdate {
+pub fn parseBrainUpdate(a: Allocator, bytes: []const u8) !types.BrainUpdate {
     var out = types.BrainUpdate{};
-    if (std.mem.trim(u8, json_bytes, " \t\r\n").len == 0) return out;
-    var parsed = try parseDocument(allocator, json_bytes);
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidBrainUpdatePayload;
-    const o = parsed.value.object;
-    out.setCurrent(getStrRaw(o, "current_version"));
-    out.setLatest(getStrRaw(o, "latest_version"));
-    out.update_available = getBoolOpt(o, "update_available") orelse false;
+    if (std.mem.trim(u8, bytes, " \t\r\n").len == 0) return out;
+    var r = try start(a, bytes, error.InvalidBrainUpdatePayload);
+    var obj = Object{};
+    defer obj.deinit(a);
+    while (try r.field(enum { current_version, latest_version, update_available }, &obj)) |key| switch (key) {
+        .current_version => try copyVersion(&r, &out, true),
+        .latest_version => try copyVersion(&r, &out, false),
+        .update_available => out.update_available = (try r.boolean()) orelse false,
+    };
+    try r.finish();
     return out;
 }
 
@@ -1015,259 +798,238 @@ pub const VideoGeometry = struct {
 };
 
 /// `nativeSetVideoGeometryJson`: `{"aspect":2.39,"fit":"fill"}` (either key optional).
-pub fn parseVideoGeometry(allocator: std.mem.Allocator, json_bytes: []const u8) !VideoGeometry {
-    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidVideoGeometry;
-    const o = parsed.value.object;
+pub fn parseVideoGeometry(a: Allocator, bytes: []const u8) !VideoGeometry {
+    var r = try start(a, bytes, error.InvalidVideoGeometry);
     var g = VideoGeometry{};
-    if (getF64(o, "aspect")) |a| {
-        // 0 clears; anything outside a sane 0.5..4.0 band is noise from a broken stream.
-        if (a == 0.0) {
-            g.aspect = 0.0;
-        } else if (std.math.isFinite(a) and a >= 0.5 and a <= 4.0) {
-            g.aspect = @floatCast(a);
-        }
-    }
-    if (getStr(o, "fit")) |s| g.fit = types.VideoFit.fromWire(s);
+    var obj = Object{};
+    defer obj.deinit(a);
+    while (try r.field(enum { aspect, fit }, &obj)) |key| switch (key) {
+        .aspect => if (try r.real()) |aspect| {
+            if (aspect == 0.0) g.aspect = 0 else if (aspect >= 0.5 and aspect <= 4.0) g.aspect = @floatCast(aspect);
+        },
+        .fit => if (try optTag(&r, types.VideoFit, types.VideoFit.fromWire)) |fit| {
+            g.fit = fit;
+        },
+    };
+    try r.finish();
     return g;
 }
 
-/// Parses a partial or full Settings + Runtime JSON payload from the Android shell.
-pub fn parseSettingsPatch(allocator: std.mem.Allocator, json_bytes: []const u8) !SettingsPatch {
-    var parsed = try parseDocument(allocator, json_bytes);
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidSettingsPayload;
-    const o = parsed.value.object;
-
-    var patch = SettingsPatch{};
-    if (getStr(o, "audio_output")) |s| patch.audio_output = types.AudioOutputSetting.fromWire(s);
-    if (getStr(o, "resolved_audio_output")) |s| {
-        if (types.AudioOutputSetting.fromWire(s)) |a| {
-            if (a != .auto) patch.resolved_audio_output = a;
-        }
-    }
-    patch.volume_leveling = getBoolOpt(o, "volume_leveling");
-    patch.match_frame_rate = getBoolOpt(o, "match_frame_rate");
-    if (getStr(o, "audio_lang")) |s| patch.audio_lang = types.AudioLanguagePref.fromWire(s);
-    if (getStr(o, "nav_sound")) |s| patch.nav_sound = types.NavSound.fromWire(s);
-    if (getU64(o, "seek_step_secs")) |n| patch.seek_step = types.SeekStep.fromSecs(n);
-    patch.instant_trailer = getBoolOpt(o, "instant_trailer");
-    patch.trailer_sound = getBoolOpt(o, "trailer_sound");
-    patch.auto_play_next = getBoolOpt(o, "auto_play_next");
-    if (getStr(o, "skip_segments")) |s| patch.skip_segments = types.SkipSegmentsMode.fromWire(s);
-    patch.chapters_enabled = getBoolOpt(o, "chapters_enabled");
-    if (getU64(o, "tray_hint_uses")) |n| patch.tray_hint_uses = @intCast(@min(n, 255));
-    patch.reduced_motion = getBoolOpt(o, "reduced_motion");
-    if (getStr(o, "default_felt")) |s| patch.default_felt = dye.DyeId.fromWire(s);
-    patch.adaptive_color = getBoolOpt(o, "adaptive_color");
-    patch.wrestling_enabled = getBoolOpt(o, "wrestling_enabled");
-    // `null` is Off (distinct from a missing key, which leaves Lights out unchanged); a number
-    // must be a plausible bedtime (17:00..24:00 or 00:00..04:00, 1440 -> 0).
-    if (o.get("lights_out_mins")) |v| switch (v) {
-        .null => patch.lights_out = types.LightsOut.off,
-        .integer => |n| patch.lights_out = types.LightsOut.fromWireMins(n),
-        else => {},
+fn subtitleTrack(r: *Cursor, out: *types.SubtitleTrackInfo) Error!bool {
+    out.* = .{ .id = &.{}, .label = &.{}, .detail = &.{}, .format = &.{}, .lang = &.{}, .lang_name = &.{} };
+    var obj = Object{};
+    defer obj.deinit(r.a);
+    var id: wire.String = .{};
+    var label: wire.String = .{};
+    var detail: wire.String = .{};
+    var format: wire.String = .{};
+    var lang: wire.String = .{};
+    var lang_name: wire.String = .{};
+    const Key = enum { id, label, detail, format, lang, lang_name, preferred, selected, forced, sdh, external, is_bitmap };
+    while (try r.field(Key, &obj)) |key| switch (key) {
+        .id => id = try r.text(),
+        .label => label = try r.text(),
+        .detail => detail = try r.text(),
+        .format => format = try r.text(),
+        .lang => lang = try r.text(),
+        .lang_name => lang_name = try r.text(),
+        .preferred => out.preferred = (try r.boolean()) orelse false,
+        .selected => out.selected = (try r.boolean()) orelse false,
+        .forced => out.forced = (try r.boolean()) orelse false,
+        .sdh => out.sdh = (try r.boolean()) orelse false,
+        .external => out.external = (try r.boolean()) orelse false,
+        .is_bitmap => out.is_bitmap = (try r.boolean()) orelse false,
     };
+    if (id.len == 0) return false;
+    out.id = try id.dupe(r.a);
+    out.label = if (label.len == 0) try r.a.dupe(u8, "Unknown") else try label.dupe(r.a);
+    out.detail = try own(r.a, detail);
+    out.format = try own(r.a, format);
+    out.lang = try own(r.a, lang);
+    out.lang_name = try own(r.a, lang_name);
+    return true;
+}
 
-    if (getStr(o, "sub_default")) |s| patch.sub_default = types.SubtitleDefaultMode.fromWire(s);
-    if (getStr(o, "sub_lang")) |s| patch.sub_lang = types.SubtitleLanguagePref.fromWire(s);
-    if (getStr(o, "sub_style")) |s| patch.sub_style = types.SubtitleStyle.fromWire(s);
-    if (getStr(o, "sub_color")) |s| patch.sub_color = types.SubtitleColor.fromWire(s);
-    if (getStr(o, "sub_opacity")) |s| patch.sub_opacity = types.SubtitleOpacity.fromWire(s);
-    if (getStr(o, "sub_size")) |s| patch.sub_size = types.SubtitleSize.fromWire(s);
-    if (getStr(o, "sub_position")) |s| patch.sub_position = types.SubtitlePosition.fromWire(s);
-    if (getStr(o, "sub_stream_styling")) |s| patch.sub_stream_styling = types.StreamStyling.fromWire(s);
-    patch.sub_speaker_sfx = getBoolOpt(o, "sub_speaker_sfx");
-    patch.sub_translate_foreign = getBoolOpt(o, "translate_foreign");
+fn own(a: Allocator, s: wire.String) Error![]u8 {
+    if (s.len == 0) return &.{};
+    return s.dupe(a);
+}
 
-    if (o.get("brain_url") != null or o.get("brain_reachable") != null or o.get("brain_source") != null or o.get("device_model") != null or o.get("app_version") != null) {
-        patch.has_runtime = true;
-        if (o.get("brain_url") != null) patch.runtime.setBrainUrl(getStrRaw(o, "brain_url"));
-        if (o.get("brain_error") != null) patch.runtime.setBrainError(getStrRaw(o, "brain_error"));
-        if (getStr(o, "brain_source")) |s| {
-            if (types.BrainSourceKind.fromWire(s)) |k| patch.runtime.brain_source = k;
-        }
-        if (getBoolOpt(o, "brain_reachable")) |b| {
-            patch.runtime.brain_reachable = b;
-            patch.runtime.brain_status_known = true;
-        }
-        if (getBoolOpt(o, "brain_socket_open")) |b| {
-            patch.runtime.brain_socket_open = b;
-            patch.runtime.brain_status_known = true;
-        }
-        if (getStr(o, "device_name")) |s| patch.runtime.setDeviceName(s);
-        if (getStr(o, "device_model")) |s| patch.runtime.setDeviceModel(s);
-        if (getStr(o, "device_id")) |s| patch.runtime.setDeviceId(s);
-        if (getStr(o, "max_resolution")) |s| patch.runtime.setMaxResolution(s);
-        if (getStr(o, "codecs")) |s| patch.runtime.setCodecs(s);
-        if (getStr(o, "app_version")) |s| patch.runtime.setAppVersion(s);
-        if (getU64(o, "max_bitrate_mbps")) |n| patch.runtime.max_bitrate_mbps = @intCast(@min(n, 65535));
-        if (patch.resolved_audio_output) |r| patch.runtime.resolved_audio_output = r;
+fn audioTrack(r: *Cursor, out: *types.AudioTrackInfo) Error!bool {
+    out.* = .{ .id = &.{}, .label = &.{}, .codec = &.{}, .detail = &.{}, .lang = &.{} };
+    var obj = Object{};
+    defer obj.deinit(r.a);
+    var id: wire.String = .{};
+    var label: wire.String = .{};
+    var codec: wire.String = .{};
+    var detail: wire.String = .{};
+    var lang: wire.String = .{};
+    while (try r.field(enum { id, label, codec, detail, lang, selected }, &obj)) |key| switch (key) {
+        .id => id = try r.text(),
+        .label => label = try r.text(),
+        .codec => codec = try r.text(),
+        .detail => detail = try r.text(),
+        .lang => lang = try r.text(),
+        .selected => out.selected = (try r.boolean()) orelse false,
+    };
+    if (id.len == 0) return false;
+    out.id = try id.dupe(r.a);
+    out.label = if (label.len == 0) try r.a.dupe(u8, "Unknown") else try label.dupe(r.a);
+    out.codec = try own(r.a, codec);
+    out.detail = try own(r.a, detail);
+    out.lang = try own(r.a, lang);
+    return true;
+}
+
+fn trackList(r: *Cursor, comptime T: type, comptime read: fn (*Cursor, *T) Error!bool) Error![]T {
+    if (!try r.begin('[')) return &.{};
+    var arr = Array{};
+    var list: std.ArrayList(T) = .empty;
+    errdefer {
+        for (list.items) |*item| item.deinit(r.a);
+        list.deinit(r.a);
     }
-    return patch;
+    while (try r.nextElement(&arr)) {
+        if (!try r.begin('{')) continue;
+        const row = try list.addOne(r.a);
+        if (!try read(r, row)) {
+            row.deinit(r.a);
+            list.items.len -= 1;
+        }
+    }
+    return list.toOwnedSlice(r.a);
 }
 
 /// Parses `PlaybackTracksJson` pushed from Android (`VelvetPlaybackController`) whenever
 /// tracks load, selection changes, or external subtitles arrive.
-pub fn parsePlaybackTracks(allocator: std.mem.Allocator, json_bytes: []const u8) !types.PlaybackTracksPayload {
-    var parsed = try parseDocument(allocator, json_bytes);
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidPlaybackTracksPayload;
-    const o = parsed.value.object;
-
-    const audio_label = try allocator.dupe(u8, getStrRaw(o, "audio_label"));
-    errdefer allocator.free(audio_label);
-    const subtitle_label = try allocator.dupe(u8, getStrRaw(o, "subtitle_label"));
-    errdefer allocator.free(subtitle_label);
-    const preferred_lang_label = try allocator.dupe(u8, getStr(o, "preferred_lang_label") orelse "English");
-    errdefer allocator.free(preferred_lang_label);
-    const external_message = try allocator.dupe(u8, getStrRaw(o, "external_message"));
-    errdefer allocator.free(external_message);
-
-    var sub_list = std.ArrayList(types.SubtitleTrackInfo).init(allocator);
-    errdefer {
-        for (sub_list.items) |*t| t.deinit(allocator);
-        sub_list.deinit();
-    }
-    if (o.get("subtitle_tracks")) |sv| {
-        if (sv == .array) {
-            for (sv.array.items) |item| {
-                if (item != .object) continue;
-                const to = item.object;
-                const id_raw = getStr(to, "id") orelse continue;
-                const id = try allocator.dupe(u8, id_raw);
-                errdefer allocator.free(id);
-                const label = try allocator.dupe(u8, getStr(to, "label") orelse "Unknown");
-                errdefer allocator.free(label);
-                const detail = try allocator.dupe(u8, getStrRaw(to, "detail"));
-                errdefer allocator.free(detail);
-                const format = try allocator.dupe(u8, getStrRaw(to, "format"));
-                errdefer allocator.free(format);
-                const lang = try allocator.dupe(u8, getStrRaw(to, "lang"));
-                errdefer allocator.free(lang);
-                const lang_name = try allocator.dupe(u8, getStrRaw(to, "lang_name"));
-                errdefer allocator.free(lang_name);
-                try sub_list.append(.{
-                    .id = id,
-                    .label = label,
-                    .detail = detail,
-                    .format = format,
-                    .lang = lang,
-                    .lang_name = lang_name,
-                    .preferred = getBoolOpt(to, "preferred") orelse false,
-                    .selected = getBoolOpt(to, "selected") orelse false,
-                    .forced = getBoolOpt(to, "forced") orelse false,
-                    .sdh = getBoolOpt(to, "sdh") orelse false,
-                    .external = getBoolOpt(to, "external") orelse false,
-                    .is_bitmap = getBoolOpt(to, "is_bitmap") orelse false,
-                });
-            }
-        }
-    }
-
-    var aud_list = std.ArrayList(types.AudioTrackInfo).init(allocator);
-    errdefer {
-        for (aud_list.items) |*t| t.deinit(allocator);
-        aud_list.deinit();
-    }
-    if (o.get("audio_tracks")) |av| {
-        if (av == .array) {
-            for (av.array.items) |item| {
-                if (item != .object) continue;
-                const to = item.object;
-                const id_raw = getStr(to, "id") orelse continue;
-                const id = try allocator.dupe(u8, id_raw);
-                errdefer allocator.free(id);
-                const label = try allocator.dupe(u8, getStr(to, "label") orelse "Unknown");
-                errdefer allocator.free(label);
-                const codec = try allocator.dupe(u8, getStrRaw(to, "codec"));
-                errdefer allocator.free(codec);
-                const detail = try allocator.dupe(u8, getStrRaw(to, "detail"));
-                errdefer allocator.free(detail);
-                const lang = try allocator.dupe(u8, getStrRaw(to, "lang"));
-                errdefer allocator.free(lang);
-                try aud_list.append(.{
-                    .id = id,
-                    .label = label,
-                    .codec = codec,
-                    .detail = detail,
-                    .lang = lang,
-                    .selected = getBoolOpt(to, "selected") orelse false,
-                });
-            }
-        }
-    }
-
-    const unsup = getU64(o, "unsupported_sub_count") orelse 0;
-    var sync_available = false;
-    var sync_original = false;
-    if (o.get("sync_timing")) |sv| {
-        if (sv == .object) {
-            sync_available = getBoolOpt(sv.object, "available") orelse false;
-            sync_original = getBoolOpt(sv.object, "original") orelse false;
-        }
-    }
-    return .{
-        .audio_label = audio_label,
-        .subtitle_label = subtitle_label,
-        .text_disabled = getBoolOpt(o, "text_disabled") orelse false,
-        .active_is_bitmap = getBoolOpt(o, "active_is_bitmap") orelse false,
-        .unsupported_sub_count = @intCast(@min(unsup, 65535)),
-        .has_preferred_sub = getBoolOpt(o, "has_preferred_sub") orelse false,
-        .preferred_lang_label = preferred_lang_label,
-        .external_status = types.ExternalSubStatus.fromWire(getStrRaw(o, "external_status")),
-        .external_message = external_message,
-        .subtitle_tracks = try sub_list.toOwnedSlice(),
-        .audio_tracks = try aud_list.toOwnedSlice(),
-        .sync_available = sync_available,
-        .sync_original = sync_original,
+pub fn parsePlaybackTracks(a: Allocator, bytes: []const u8) !types.PlaybackTracksPayload {
+    var r = try start(a, bytes, error.InvalidPlaybackTracksPayload);
+    var out = types.PlaybackTracksPayload{
+        .audio_label = &.{},
+        .subtitle_label = &.{},
+        .preferred_lang_label = &.{},
+        .external_message = &.{},
     };
+    errdefer out.deinit(a);
+    var obj = Object{};
+    defer obj.deinit(a);
+    const Key = enum {
+        audio_label,
+        subtitle_label,
+        text_disabled,
+        active_is_bitmap,
+        unsupported_sub_count,
+        has_preferred_sub,
+        preferred_lang_label,
+        external_status,
+        external_message,
+        subtitle_tracks,
+        audio_tracks,
+        sync_timing,
+    };
+    while (try r.field(Key, &obj)) |key| switch (key) {
+        .audio_label => out.audio_label = try r.string(),
+        .subtitle_label => out.subtitle_label = try r.string(),
+        .text_disabled => out.text_disabled = (try r.boolean()) orelse false,
+        .active_is_bitmap => out.active_is_bitmap = (try r.boolean()) orelse false,
+        .unsupported_sub_count => out.unsupported_sub_count = (try r.uint(u16, 65535)) orelse 0,
+        .has_preferred_sub => out.has_preferred_sub = (try r.boolean()) orelse false,
+        .preferred_lang_label => out.preferred_lang_label = try r.string(),
+        .external_status => {
+            const s = try r.text();
+            if (s.len == 0 or s.len > 16) {
+                out.external_status = .idle;
+            } else {
+                var buf: [16]u8 = undefined;
+                out.external_status = types.ExternalSubStatus.fromWire(try s.view(&buf));
+            }
+        },
+        .external_message => out.external_message = try r.string(),
+        .subtitle_tracks => out.subtitle_tracks = try trackList(&r, types.SubtitleTrackInfo, subtitleTrack),
+        .audio_tracks => out.audio_tracks = try trackList(&r, types.AudioTrackInfo, audioTrack),
+        .sync_timing => if (try r.begin('{')) {
+            var row = Object{};
+            defer row.deinit(a);
+            while (try r.field(enum { available, original }, &row)) |sk| switch (sk) {
+                .available => out.sync_available = (try r.boolean()) orelse false,
+                .original => out.sync_original = (try r.boolean()) orelse false,
+            };
+        },
+    };
+    try r.finish();
+    try fallback(a, &out.preferred_lang_label, "English");
+    return out;
+}
+
+fn chapterTitle(a: Allocator, s: wire.String) Error![]u8 {
+    if (s.len == 0) return &.{};
+    if (s.raw.len == s.len) return types.chapterDisplayTitle(a, s.raw);
+    const owned = try s.dupe(a);
+    defer a.free(owned);
+    return types.chapterDisplayTitle(a, owned);
+}
+
+fn trimmedPrint(a: Allocator, s: wire.String) Error!?[]u8 {
+    if (s.len == 0) return null;
+    const owned = try s.dupe(a);
+    const trimmed = std.mem.trim(u8, owned, " \t\r\n");
+    if (trimmed.len == 0) {
+        a.free(owned);
+        return null;
+    }
+    if (trimmed.ptr == owned.ptr and trimmed.len == owned.len) return owned;
+    defer a.free(owned);
+    return try a.dupe(u8, trimmed);
 }
 
 /// Parses `nativeSetPlaybackInfoJson` (Wave 2A contract §1):
 /// `{"chapters":[{"start":0.0,"title":"Prologue"},...],"print":"4K · …"|null,"print_verified":bool}`.
 /// Chapters are kept ascending, deduped within 0.5 s, capped at 128, with display-ready titles.
-pub fn parsePlaybackInfo(allocator: std.mem.Allocator, json_bytes: []const u8) !types.PlaybackInfoPayload {
-    var parsed = try parseDocument(allocator, json_bytes);
-    defer parsed.deinit();
-    if (parsed.value != .object) return error.InvalidPlaybackInfoPayload;
-    const root = parsed.value.object;
-
-    var out = types.PlaybackInfoPayload{ .print_verified = getBool(root, "print_verified") };
-    errdefer out.deinit(allocator);
-
-    var list = std.ArrayList(types.PlaybackChapter).init(allocator);
+pub fn parsePlaybackInfo(a: Allocator, bytes: []const u8) !types.PlaybackInfoPayload {
+    var r = try start(a, bytes, error.InvalidPlaybackInfoPayload);
+    var out = types.PlaybackInfoPayload{};
+    errdefer out.deinit(a);
+    var list: std.ArrayList(types.PlaybackChapter) = .empty;
     errdefer {
-        for (list.items) |c| {
-            if (c.title.len > 0) allocator.free(c.title);
-        }
-        list.deinit();
+        for (list.items) |chapter| if (chapter.title.len > 0) a.free(chapter.title);
+        list.deinit(a);
     }
-    if (root.get("chapters")) |cv| {
-        if (cv == .array) {
+    var obj = Object{};
+    defer obj.deinit(a);
+    while (try r.field(enum { chapters, print, print_verified }, &obj)) |key| switch (key) {
+        .print_verified => out.print_verified = (try r.boolean()) orelse false,
+        .print => out.print = try trimmedPrint(a, try r.text()),
+        .chapters => if (try r.begin('[')) {
+            var arr = Array{};
             var last_start: f32 = -1.0;
-            for (cv.array.items) |entry| {
-                if (list.items.len >= types.MAX_PLAYBACK_CHAPTERS) break;
-                if (entry != .object) continue;
-                const eo = entry.object;
-                const start_raw = getF64(eo, "start") orelse continue;
-                if (start_raw < 0.0) continue;
-                const start: f32 = types.sanitizeSecs(@floatCast(start_raw));
-                if (list.items.len > 0 and start < last_start + 0.5) continue;
-                const title = try types.chapterDisplayTitle(allocator, getStrRaw(eo, "title"));
-                list.append(.{ .start_secs = start, .title = title }) catch |err| {
-                    if (title.len > 0) allocator.free(title);
+            while (try r.nextElement(&arr)) {
+                if (list.items.len >= types.MAX_PLAYBACK_CHAPTERS) {
+                    try r.skip();
+                    continue;
+                }
+                if (!try r.begin('{')) continue;
+                var row = Object{};
+                defer row.deinit(a);
+                var start_raw: ?f64 = null;
+                var title = wire.String{};
+                while (try r.field(enum { start, title }, &row)) |ck| switch (ck) {
+                    .start => start_raw = try r.real(),
+                    .title => title = try r.text(),
+                };
+                const raw = start_raw orelse continue;
+                if (raw < 0.0) continue;
+                const start_secs: f32 = types.sanitizeSecs(@floatCast(raw));
+                if (list.items.len > 0 and start_secs < last_start + 0.5) continue;
+                const display = try chapterTitle(a, title);
+                list.append(a, .{ .start_secs = start_secs, .title = display }) catch |err| {
+                    if (display.len > 0) a.free(display);
                     return err;
                 };
-                last_start = start;
+                last_start = start_secs;
             }
-        }
-    }
-    out.chapters = try list.toOwnedSlice();
-    if (getStr(root, "print")) |p| {
-        const trimmed = std.mem.trim(u8, p, " \t\r\n");
-        if (trimmed.len > 0) out.print = try allocator.dupe(u8, trimmed);
-    }
+        },
+    };
+    try r.finish();
+    out.chapters = try list.toOwnedSlice(a);
     return out;
 }

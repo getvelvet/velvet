@@ -38,8 +38,8 @@ pub const FeedKind = enum(u32) {
     brain_update = 20,
 
     pub fn fromCode(code: u32) ?FeedKind {
-        inline for (@typeInfo(FeedKind).@"enum".fields) |f| {
-            if (code == f.value) return @enumFromInt(f.value);
+        inline for (@typeInfo(FeedKind).@"enum".field_values) |f_value| {
+            if (code == f_value) return @fromBackingInt(@intCast(f_value));
         }
         return null;
     }
@@ -50,11 +50,11 @@ pub const WasmCore = struct {
     state: core.AppState,
     frame: fb.FrameBlock = .{},
     snapshots: snap.SnapshotTracker,
-    input_buf: std.ArrayListUnmanaged(u8) = .{},
-    cmd_buf: std.ArrayListUnmanaged(u8) = .{},
-    pb_title_buf: [160]u8 = .{0} ** 160,
+    input_buf: std.ArrayList(u8) = .empty,
+    cmd_buf: std.ArrayList(u8) = .empty,
+    pb_title_buf: [160]u8 = @splat(0),
     pb_title_len: usize = 0,
-    pb_badge_buf: [160]u8 = .{0} ** 160,
+    pb_badge_buf: [160]u8 = @splat(0),
     pb_badge_len: usize = 0,
     /// Regions an input may have changed since the last refresh.
     dirty_mask: u32 = ALL_REGIONS,
@@ -263,6 +263,6 @@ pub const WasmCore = struct {
     }
 
     pub fn pollNavSound(self: *WasmCore) i32 {
-        return @intFromEnum(self.state.pollNavSound());
+        return @backingInt(self.state.pollNavSound());
     }
 };

@@ -49,6 +49,12 @@ if [[ "$BUILD_WASM" -eq 1 ]]; then
   cp "$ROOT_DIR/client-tv/engine/zig-out/web/velvet_core.wasm" "$APP_DIR/wasm/"
   cp "$ROOT_DIR/client-tv/engine/zig-out/web/velvet_core_simd.wasm" "$APP_DIR/wasm/"
   cp "$ROOT_DIR/client-tv/engine/zig-out/web/abi_layout.js" "$APP_DIR/js/abi_layout.js"
+  # Gate the exact copied artifacts (MVP + SIMD cores, ABI v2 layout) before anything ships.
+  if ! command -v node >/dev/null 2>&1; then
+    echo "Error: node is required to verify the freshly built Wasm cores" >&2
+    exit 1
+  fi
+  node --test "$ROOT_DIR/client-tv/webos/tests/core-and-captions.test.mjs"
 fi
 
 if [[ ! -f "$APP_DIR/wasm/velvet_core.wasm" ]]; then

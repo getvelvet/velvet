@@ -67,8 +67,8 @@ pub const VelvetEngine = struct {
         fn hash(self: StableFrame) u64 {
             var h = std.hash.Wyhash.init(0x5645_4C56_4554_4652); // "VELVETFR"
             h.update(&.{
-                @intCast(@intFromEnum(self.section)),
-                @intCast(@intFromEnum(self.screen)),
+                @intCast(@backingInt(self.section)),
+                @intCast(@backingInt(self.screen)),
                 @intFromBool(self.caret_lit),
                 self.hour,
                 self.minute,
@@ -90,15 +90,11 @@ pub const VelvetEngine = struct {
     }
 
     fn createGfx(allocator: std.mem.Allocator, width: i32, height: i32) !Gfx {
-        var timer: ?std.time.Timer = std.time.Timer.start() catch null;
-        defer if (timer) |*t| std.log.info("Velvet GL init (atlas + shaders + Clay) {d:.1} ms", .{render_mod.nsToMs(t.read())});
+        const timer = core.clock.Stopwatch.start();
+        defer std.log.info("Velvet GL init (atlas + shaders + Clay) {d:.1} ms", .{render_mod.nsToMs(timer.read())});
         const renderer = try render_mod.GlesRenderer.init(allocator, width, height);
         errdefer renderer.deinit();
-        const ui = try ui_mod.VelvetUi.init(
-            allocator,
-            render_mod.text.TextAtlas.measureCallback,
-            renderer.text_atlas,
-        );
+        const ui = try ui_mod.VelvetUi.init(allocator, renderer.text_atlas);
         return .{ .renderer = renderer, .ui = ui };
     }
 
@@ -132,7 +128,7 @@ pub const VelvetEngine = struct {
     }
 
     pub fn frame(self: *VelvetEngine, dt_seconds: f32) void {
-        var timer: ?std.time.Timer = if (is_android and !self.pacer.status.transparent_idle) std.time.Timer.start() catch null else null;
+        var timer: ?core.clock.Stopwatch = if (is_android and !self.pacer.status.transparent_idle) core.clock.Stopwatch.start() else null;
         // When waking out of a 4 Hz low-rate idle tick, the shell preserves wall time since the
         // previous tick (up to ~0.25 s). Keep animation springs on a normal 1/60 s first step so
         // focus/scroll never visibly jumps on input, while wall-clock timers still see real time.
@@ -153,7 +149,9 @@ pub const VelvetEngine = struct {
             // When a settled screen has permanently missing art (e.g. a 404 clearlogo),
             // still replay retained frames between periodic retry windows (~6 s at 4 Hz).
             const retry_due = self.renderer.textures.has_unloaded_art and self.pacer.retained_replays >= 24;
-            replayed = self.pacer.canReplay(stable_key, retry_due);
+            // The pacer key covers state; the renderer covers GPU resources (texture churn,
+            // dynamic content, no frame yet) so a stale retained frame can never be replayed.
+            replayed = self.pacer.canReplay(stable_key, retry_due or !self.renderer.canReplayRetained());
             const cmds = if (replayed) null else self.ui.layout(&self.state);
             const layout_ns = if (timer) |*t| t.lap() else 0;
             if (cmds) |list| {
@@ -184,7 +182,20 @@ pub const VelvetEngine = struct {
             }
         }
         self.forwardArtRequests();
-        const wants_low_rate = ticking or (!transparent_idle and self.renderer.animated_halo);
+        self.finishFrame(replayed, stable_key, moving, ticking, transparent_idle, self.renderer.animated_halo);
+    }
+
+    /// Commit the same pacing decision after either a GLES frame or a CPU layout step.
+    pub inline fn finishFrame(
+        self: *VelvetEngine,
+        replayed: bool,
+        stable_key: ?u64,
+        moving: bool,
+        ticking: bool,
+        transparent_idle: bool,
+        animated_halo: bool,
+    ) void {
+        const wants_low_rate = ticking or (!transparent_idle and animated_halo);
         var status = self.pacer.finishFrame(
             replayed,
             stable_key,
@@ -206,12 +217,12 @@ pub const VelvetEngine = struct {
         while (self.renderer.textures.popPendingLoad()) |art_key| {
             defer self.allocator.free(art_key);
             var buf: [1024]u8 = undefined;
-            var fbs = std.io.fixedBufferStream(&buf);
-            const w = fbs.writer();
+            var fbs: std.Io.Writer = .fixed(&buf);
+            const w = &fbs;
             w.writeAll("{\"cmd\":\"load_art\",\"key\":") catch continue;
-            std.json.encodeJsonString(art_key, .{}, w) catch continue;
+            std.json.Stringify.encodeJsonString(art_key, .{}, w) catch continue;
             w.writeAll("}") catch continue;
-            self.state.pushCommand(fbs.getWritten());
+            self.state.pushCommand(fbs.buffered());
         }
     }
 
@@ -384,7 +395,7 @@ pub const VelvetEngine = struct {
     }
 
     pub fn pollNavSound(self: *VelvetEngine) i32 {
-        return @intFromEnum(self.state.pollNavSound());
+        return @backingInt(self.state.pollNavSound());
     }
 
     pub fn pollCommand(self: *VelvetEngine) ?[:0]u8 {
@@ -443,7 +454,24 @@ pub fn getGlobal() ?*VelvetEngine {
     return global_engine;
 }
 
-pub export fn velvet_set_shader_cache_dir(dir: ?[*:0]const u8) callconv(.C) void {
+// CPU layout tests import the engine setters without linking the GLES lifecycle entry points.
+comptime {
+    if (!@import("builtin").is_test) {
+        for (.{
+            "velvet_set_shader_cache_dir",
+            "velvet_init",
+            "velvet_resize",
+            "velvet_frame",
+            "velvet_on_dpad",
+            "velvet_on_dpad_ex",
+            "velvet_on_seek_input",
+            "velvet_remote_skip_segment",
+            "velvet_destroy",
+        }) |name| @export(&@field(@This(), name), .{ .name = name });
+    }
+}
+
+pub fn velvet_set_shader_cache_dir(dir: ?[*:0]const u8) callconv(.c) void {
     const ptr = dir orelse {
         render_mod.shaders.setCacheDir("");
         return;
@@ -451,7 +479,7 @@ pub export fn velvet_set_shader_cache_dir(dir: ?[*:0]const u8) callconv(.C) void
     render_mod.shaders.setCacheDir(std.mem.span(ptr));
 }
 
-pub export fn velvet_init(width: i32, height: i32) callconv(.C) i32 {
+pub fn velvet_init(width: i32, height: i32) callconv(.c) i32 {
     if (global_engine) |eng| {
         // Re-init on a live engine = new EGL context.
         eng.recreateGl(width, height) catch {
@@ -465,32 +493,32 @@ pub export fn velvet_init(width: i32, height: i32) callconv(.C) i32 {
     return 0;
 }
 
-pub export fn velvet_resize(width: i32, height: i32) callconv(.C) void {
+pub fn velvet_resize(width: i32, height: i32) callconv(.c) void {
     if (global_engine) |eng| eng.resize(width, height);
 }
 
-pub export fn velvet_frame(dt_seconds: f32) callconv(.C) void {
+pub fn velvet_frame(dt_seconds: f32) callconv(.c) void {
     if (global_engine) |eng| eng.frame(dt_seconds);
 }
 
-pub export fn velvet_on_dpad(action_code: i32) callconv(.C) void {
+pub fn velvet_on_dpad(action_code: i32) callconv(.c) void {
     if (global_engine) |eng| eng.onDpad(action_code);
 }
 
-pub export fn velvet_on_dpad_ex(action_code: i32, is_repeat: bool) callconv(.C) void {
+pub fn velvet_on_dpad_ex(action_code: i32, is_repeat: bool) callconv(.c) void {
     if (global_engine) |eng| eng.onDpadRepeat(action_code, is_repeat);
 }
 
-pub export fn velvet_on_seek_input(direction: i32, is_repeat: bool) callconv(.C) void {
+pub fn velvet_on_seek_input(direction: i32, is_repeat: bool) callconv(.c) void {
     if (global_engine) |eng| eng.onSeekInput(direction, is_repeat);
 }
 
-pub export fn velvet_remote_skip_segment(
+pub fn velvet_remote_skip_segment(
     playback_id_ptr: [*]const u8,
     playback_id_len: usize,
     offer_id_ptr: [*]const u8,
     offer_id_len: usize,
-) callconv(.C) i32 {
+) callconv(.c) i32 {
     if (global_engine) |eng| {
         const pid = playback_id_ptr[0..playback_id_len];
         const oid = offer_id_ptr[0..offer_id_len];
@@ -499,7 +527,7 @@ pub export fn velvet_remote_skip_segment(
     return 0;
 }
 
-pub export fn velvet_destroy() callconv(.C) void {
+pub fn velvet_destroy() callconv(.c) void {
     if (global_engine) |eng| {
         eng.deinit();
         global_engine = null;

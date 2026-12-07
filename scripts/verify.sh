@@ -73,10 +73,10 @@ run_contracts_and_web() {
     if [[ -f "$ROOT/web-remote/app.test.mjs" ]]; then
       node --test "$ROOT/web-remote/app.test.mjs"
     fi
-    if [[ -f "$ROOT/client-tv/webos/tests/core-and-captions.test.mjs" ]]; then
+    if [[ -d "$ROOT/client-tv/webos/tests" ]]; then
       node --check "$ROOT/client-tv/webos/js/app.js"
       node --check "$ROOT/client-tv/webos/js/brain.js"
-      node --test "$ROOT/client-tv/webos/tests/core-and-captions.test.mjs"
+      node --test "$ROOT"/client-tv/webos/tests/*.test.mjs
     fi
     if [[ -d "$ROOT/site" ]]; then
       (

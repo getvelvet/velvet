@@ -39,7 +39,7 @@ fn payload(ptr: [*]const u8) []const u8 {
 }
 
 const Revs = struct {
-    last: [fb.REGION_COUNT]u32 = [_]u32{0} ** fb.REGION_COUNT,
+    last: [fb.REGION_COUNT]u32 = @splat(0),
 
     fn dirty(self: *Revs, core: *abi.WasmCore) u32 {
         var mask: u32 = 0;
@@ -54,9 +54,9 @@ const Revs = struct {
 };
 
 fn trendingFeed(allocator: std.mem.Allocator, key: []const u8, count: usize, has_more: bool, retitle: ?usize) ![]u8 {
-    var out = std.ArrayList(u8).init(allocator);
+    var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
-    const w = out.writer();
+    const w = &out.writer;
     try w.print("{{\"feed\":\"{s}\",\"title\":\"Trending Movies\",\"section\":\"movies\",\"page\":1,\"has_more\":{},\"items\":[", .{ key, has_more });
     for (0..count) |i| {
         if (i > 0) try w.writeByte(',');
@@ -72,11 +72,11 @@ fn trendingFeed(allocator: std.mem.Allocator, key: []const u8, count: usize, has
 fn feedKeyFromCommands(cmds: []const u8, buf: []u8) ?[]const u8 {
     var it = std.mem.splitScalar(u8, cmds, 0);
     while (it.next()) |cmd| {
-        if (std.mem.indexOf(u8, cmd, "\"load_feed\"") == null) continue;
+        if (std.mem.find(u8, cmd, "\"load_feed\"") == null) continue;
         const key = "\"feed\":\"";
-        const at = std.mem.indexOf(u8, cmd, key) orelse continue;
+        const at = std.mem.find(u8, cmd, key) orelse continue;
         const rest = cmd[at + key.len ..];
-        const end = std.mem.indexOfScalar(u8, rest, '"') orelse continue;
+        const end = std.mem.findScalar(u8, rest, '"') orelse continue;
         @memcpy(buf[0..end], rest[0..end]);
         return buf[0..end];
     }
@@ -112,9 +112,9 @@ test "ABI v2 appends hero and grid without renumbering the original regions" {
     try t.expectEqual(@as(u32, 2), (fb.FrameBlock{}).abi_version);
     try t.expectEqual(@as(usize, 12), fb.REGION_COUNT);
     const names = [_][]const u8{ "chrome", "browse", "detail", "series", "picker", "overlays", "playback", "settings", "search", "wall", "hero", "grid" };
-    inline for (@typeInfo(fb.Region).@"enum".fields, 0..) |f, i| {
-        try t.expectEqual(i, f.value);
-        try t.expectEqualStrings(names[i], f.name);
+    inline for (@typeInfo(fb.Region).@"enum".field_names, @typeInfo(fb.Region).@"enum".field_values, 0..) |f_name, f_value, i| {
+        try t.expectEqual(i, f_value);
+        try t.expectEqualStrings(names[i], f_name);
     }
 }
 
@@ -131,23 +131,23 @@ test "a wall focus move dirties only hero and chrome, and the hero payload stays
 
     const snap = payload(core.snapshot(mask));
     try t.expect(snap.len < 2048);
-    try t.expect(std.mem.indexOf(u8, snap, "\"hero\":{\"item\":{\"id\":\"movie:101\"") != null);
-    try t.expect(std.mem.indexOf(u8, snap, "\"ends_at\":\"") != null);
-    try t.expect(std.mem.indexOf(u8, snap, "\"backdrop\":\"/api/v1/artwork/backdrop/b1.jpg\"") != null);
-    try t.expect(std.mem.indexOf(u8, snap, "prev_backdrop") == null);
+    try t.expect(std.mem.find(u8, snap, "\"hero\":{\"item\":{\"id\":\"movie:101\"") != null);
+    try t.expect(std.mem.find(u8, snap, "\"ends_at\":\"") != null);
+    try t.expect(std.mem.find(u8, snap, "\"backdrop\":\"/api/v1/artwork/backdrop/b1.jpg\"") != null);
+    try t.expect(std.mem.find(u8, snap, "prev_backdrop") == null);
 
     // The wall itself is a separate region of slim cards (no overviews, genres or ratings).
     const grid = payload(core.snapshot(bit(.grid)));
     try t.expect(std.mem.startsWith(u8, grid, "{\"grid\":{\"landscape\":false,\"items\":[{\"id\":\"movie:100\",\"title\":\"Feature 0\""));
-    try t.expect(std.mem.indexOf(u8, grid, "overview") == null);
-    try t.expect(std.mem.indexOf(u8, grid, "genres") == null);
+    try t.expect(std.mem.find(u8, grid, "overview") == null);
+    try t.expect(std.mem.find(u8, grid, "genres") == null);
     try t.expectEqual(@as(usize, 120), std.mem.count(u8, grid, "\"poster_has_title\":"));
 
     const browse = payload(core.snapshot(bit(.browse)));
-    try t.expect(std.mem.indexOf(u8, browse, "\"items\"") == null);
-    try t.expect(std.mem.indexOf(u8, browse, "\"hero\"") == null);
-    try t.expect(std.mem.indexOf(u8, browse, "\"ends_at\"") == null);
-    try t.expect(std.mem.indexOf(u8, browse, "\"tabs\":[") != null);
+    try t.expect(std.mem.find(u8, browse, "\"items\"") == null);
+    try t.expect(std.mem.find(u8, browse, "\"hero\"") == null);
+    try t.expect(std.mem.find(u8, browse, "\"ends_at\"") == null);
+    try t.expect(std.mem.find(u8, browse, "\"tabs\":[") != null);
 }
 
 test "a feed loading flip dirties browse but never rebuilds the grid" {
@@ -159,7 +159,7 @@ test "a feed loading flip dirties browse but never rebuilds the grid" {
     try t.expect(core.state.feed_loading);
     var revs = Revs{};
     _ = revs.dirty(core);
-    try t.expect(std.mem.indexOf(u8, payload(core.snapshot(bit(.browse))), "\"loading\":true") != null);
+    try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.browse))), "\"loading\":true") != null);
 
     core.feedFailed(.feed);
     _ = core.tick(0.016);
@@ -167,8 +167,8 @@ test "a feed loading flip dirties browse but never rebuilds the grid" {
     try t.expect((mask & bit(.browse)) != 0);
     try t.expectEqual(@as(u32, 0), mask & (bit(.grid) | bit(.hero)));
     const browse = payload(core.snapshot(bit(.browse)));
-    try t.expect(std.mem.indexOf(u8, browse, "\"loading\":false") != null);
-    try t.expect(std.mem.indexOf(u8, browse, "\"failed\":true") != null);
+    try t.expect(std.mem.find(u8, browse, "\"loading\":false") != null);
+    try t.expect(std.mem.find(u8, browse, "\"failed\":true") != null);
 }
 
 test "the grid key follows card content, not buffer identity" {
@@ -192,7 +192,7 @@ test "the grid key follows card content, not buffer identity" {
     try feed(core, .feed, edited, 0);
     _ = core.tick(0.016);
     try t.expect((revs.dirty(core) & bit(.grid)) != 0);
-    try t.expect(std.mem.indexOf(u8, payload(core.snapshot(bit(.grid))), "\"title\":\"Recut 7\"") != null);
+    try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.grid))), "\"title\":\"Recut 7\"") != null);
 }
 
 test "grid and hero are null outside browsable sections" {
@@ -232,11 +232,11 @@ test "a position-only playback clock dirties only the playback region" {
 test "an on-demand snapshot refreshes regions an input dirtied since the last tick" {
     const core = try wallCore(24, false);
     defer core.deinit();
-    try t.expect(std.mem.indexOf(u8, payload(core.snapshot(bit(.hero))), "\"id\":\"movie:100\"") != null);
+    try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.hero))), "\"id\":\"movie:100\"") != null);
 
     core.onDpad(DPAD_RIGHT, false);
     const hero = payload(core.snapshot(bit(.hero)));
-    try t.expect(std.mem.indexOf(u8, hero, "\"id\":\"movie:101\"") != null);
+    try t.expect(std.mem.find(u8, hero, "\"id\":\"movie:101\"") != null);
     try t.expectEqual(@as(u32, 0), core.dirty_mask & bit(.hero));
     try t.expect((core.dirty_mask & bit(.chrome)) != 0);
 }
