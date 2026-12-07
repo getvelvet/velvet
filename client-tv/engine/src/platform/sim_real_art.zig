@@ -5,7 +5,7 @@ const std = @import("std");
 const engine_mod = @import("engine.zig");
 const core = @import("../core/core.zig");
 const sim = @import("sim.zig");
-const gl = @import("../render/gl.zig").c;
+const gl = @import("kiln").gfx.gl.c;
 
 const ArtFile = struct { path: []const u8, w: i32, h: i32 };
 
@@ -229,7 +229,7 @@ fn readAll(allocator: std.mem.Allocator, dir: []const u8, name: []const u8) ![]u
 }
 
 pub fn run(allocator: std.mem.Allocator, dir: []const u8, media_dir: []const u8) !void {
-    var headless = try sim.EglHeadless.init();
+    var headless = try sim.EglHeadless.init(.{ .width = sim.SIM_W, .height = sim.SIM_H });
     defer headless.deinit();
     if (gl.glGetString(gl.GL_RENDERER)) |r| std.debug.print("[velvet-sim:real-art] Headless EGL + GLES ready: {s}\n", .{std.mem.span(r)});
 

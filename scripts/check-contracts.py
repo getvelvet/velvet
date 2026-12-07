@@ -130,7 +130,24 @@ def check_jni_parity(so_paths: list[pathlib.Path]) -> None:
         ]
         if missing:
             raise AssertionError(f"{so} is missing exported JNI symbols: {missing}")
-    print(f"  [ok] JNI parity: {len(kt)} exports match VelvetNativeBridge.kt <-> jni.zig" + (f" + {len(so_paths)} .so ELF(s)" if so_paths else ""))
+        # Android API 28 bionic lacks ELF TLS (`__tls_get_addr` / `R_AARCH64_TLSDESC`, added in API 29).
+        undef = subprocess.run(["nm", "-D", "-u", str(so)], capture_output=True, text=True, check=True)
+        tls_syms = [
+            line.split()[-1]
+            for line in undef.stdout.splitlines()
+            if line.strip() and "__tls_get_addr" in line
+        ]
+        if tls_syms:
+            raise AssertionError(
+                f"{so} imports API 29+ ELF TLS symbol(s) {tls_syms} (breaks Android API 28 bionic)"
+            )
+        relocs = subprocess.run(["readelf", "-rW", str(so)], capture_output=True, text=True, check=True)
+        tls_relocs = [line.strip() for line in relocs.stdout.splitlines() if "TLSDESC" in line]
+        if tls_relocs:
+            raise AssertionError(
+                f"{so} contains API 29+ ELF TLS relocations ({len(tls_relocs)} TLSDESC entries; breaks Android API 28 bionic)"
+            )
+    print(f"  [ok] JNI parity: {len(kt)} exports match VelvetNativeBridge.kt <-> jni.zig" + (f" + {len(so_paths)} .so ELF(s) (API 28 TLS-free)" if so_paths else ""))
 
 
 def check_enum_parity() -> None:

@@ -1,0 +1,19 @@
+.{
+    .name = .velvet_engine,
+    .version = "0.1.0",
+    .fingerprint = 0xb61476120e668c8e,
+    .minimum_zig_version = "0.14.1",
+    .dependencies = .{
+        .kiln = .{
+            .url = "https://github.com/0xBreadguy/kiln/archive/refs/tags/v0.4.2.tar.gz",
+            .hash = "kiln-0.4.2-9beOTmYGFwBvXEbDYBJvQ5UCPdPH_eTTjrbF68UjdBau",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "deps",
+        "assets",
+    },
+}

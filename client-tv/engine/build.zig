@@ -1,4 +1,5 @@
 const std = @import("std");
+const kiln_build = @import("kiln");
 
 const DEFAULT_NDK_VERSION = "27.2.12479018";
 
@@ -153,27 +154,40 @@ fn resolveNdkSysroot(b: *std.Build) ?[]const u8 {
 
 pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
+    const kiln_host_dep = b.dependency("kiln", .{
+        .target = b.graph.host,
+        .optimize = optimize,
+    });
+    const kiln_host_mod = kiln_host_dep.module("kiln");
+    const kiln_core_mod = kiln_host_dep.module("kiln-core");
 
     // -------------------------------------------------------------------------
-    // 0. Build-time text atlas: `velvet-bake-atlas` rasterizes every glyph on the host and the output
-    //    (`velvet_atlas.bin`: metrics + kerning + LZ4 R8 bitmap) is embedded as `baked_atlas`.
-    //    Regenerated automatically whenever the fonts or the atlas code change; no .ttf ships on device.
+    // 0. Build-time text atlas: Kiln's `kiln-bake-atlas` rasterizes every glyph on the host and
+    //    writes `velvet_atlas.bin` (`KLA1`: metrics + kerning + EAC R11 + LZ4), embedded as
+    //    `baked_atlas`. Regenerated automatically when fonts change; no .ttf ships on device.
     // -------------------------------------------------------------------------
-    const baker = b.addExecutable(.{
-        .name = "velvet-bake-atlas",
-        .root_source_file = b.path("src/bake_atlas.zig"),
-        .target = b.graph.host,
-        .optimize = .ReleaseFast,
+    const baked_atlas = kiln_build.addBakeAtlasStep(b, kiln_host_dep.artifact("kiln-bake-atlas"), .{
+        .output_name = "velvet_atlas.bin",
+        .width = 2048,
+        .max_height = 2048,
+        .min_space_em = 0.0,
+        .fonts = &.{
+            // 0: FONT_ID_REGULAR — Plus Jakarta Sans Regular 400
+            .{ .path = b.path("assets/PlusJakartaSans-Regular.ttf"), .sizes = "18,20,22,23,25,26,30" },
+            // 1: FONT_ID_BOLD — Plus Jakarta Sans Bold 700
+            .{ .path = b.path("assets/PlusJakartaSans-Bold.ttf"), .sizes = "18,20,22,24,25,26,32" },
+            // 2: FONT_ID_TITLE — Fraunces Soft SemiBold 600
+            .{ .path = b.path("assets/Fraunces-SoftSemiBold.ttf"), .sizes = "26,30,36,40,44,48,64" },
+            // 3: FONT_ID_MONO — JetBrains Mono Medium 500 (64px pair-code subset)
+            .{
+                .path = b.path("assets/JetBrainsMono-Medium.ttf"),
+                .sizes = "20,22,24",
+                .subset_sizes = &.{.{ .sizes = "64", .chars = "0123456789 -?" }},
+            },
+            // 4: FONT_ID_BRAND — Fraunces Soft SemiBold 600 (lowercase "velvet" wordmark only)
+            .{ .path = b.path("assets/Fraunces-SoftSemiBold.ttf"), .sizes = "36", .subset = "velt?" },
+        },
     });
-    addFontImports(b, baker);
-    baker.addIncludePath(b.path("deps"));
-    baker.addCSourceFiles(.{
-        .files = &.{"deps/stb_truetype_impl.c"},
-        .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined" },
-    });
-    baker.linkLibC();
-    const run_baker = b.addRunArtifact(baker);
-    const baked_atlas = run_baker.addOutputFileArg("velvet_atlas.bin");
     const bake_step = b.step("bake-atlas", "Bake the text atlas (velvet_atlas.bin) on the host");
     bake_step.dependOn(&b.addInstallFile(baked_atlas, "velvet_atlas.bin").step);
 
@@ -185,6 +199,7 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     });
+    core_tests.root_module.addImport("kiln-core", kiln_core_mod);
     core_tests.root_module.addAnonymousImport("contract_home", .{ .root_source_file = b.path("../../testdata/contract/home.json") });
     core_tests.root_module.addAnonymousImport("contract_feed", .{ .root_source_file = b.path("../../testdata/contract/feed.json") });
     core_tests.root_module.addAnonymousImport("contract_series", .{ .root_source_file = b.path("../../testdata/contract/series.json") });
@@ -199,6 +214,7 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     });
+    pointer_tests.root_module.addImport("kiln-core", kiln_core_mod);
     const run_pointer_tests = b.addRunArtifact(pointer_tests);
     test_step.dependOn(&run_pointer_tests.step);
 
@@ -208,12 +224,9 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     });
+    text_tests.root_module.addImport("kiln", kiln_host_mod);
+    text_tests.root_module.addImport("kiln-core", kiln_core_mod);
     text_tests.root_module.addAnonymousImport("baked_atlas", .{ .root_source_file = baked_atlas });
-    text_tests.addIncludePath(b.path("deps"));
-    text_tests.addCSourceFiles(.{
-        .files = &.{"deps/c_impl.c"},
-        .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD" },
-    });
     text_tests.linkLibC();
     const run_text_tests = b.addRunArtifact(text_tests);
     test_step.dependOn(&run_text_tests.step);
@@ -224,6 +237,7 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     });
+    web_tests.root_module.addImport("kiln-core", kiln_core_mod);
     const run_web_tests = b.addRunArtifact(web_tests);
     test_step.dependOn(&run_web_tests.step);
 
@@ -237,13 +251,15 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .strip = optimize == .ReleaseFast,
     });
+    sim.root_module.addImport("kiln", kiln_host_mod);
+    sim.root_module.addImport("kiln-core", kiln_core_mod);
     sim.root_module.addAnonymousImport("baked_atlas", .{ .root_source_file = baked_atlas });
     // The simulator's own synthetic Clearlogos rasterize with Plus Jakarta Sans Bold (host only).
     sim.root_module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/PlusJakartaSans-Bold.ttf") });
     sim.addIncludePath(b.path("deps"));
     sim.addCSourceFiles(.{
-        .files = &.{ "deps/c_impl.c", "deps/stb_write_impl.c" },
-        .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-DCLAY_DISABLE_SIMD", "-ffunction-sections", "-fdata-sections" },
+        .files = &.{"deps/stb_truetype_impl.c"},
+        .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-ffunction-sections", "-fdata-sections" },
     });
     sim.link_gc_sections = true;
     sim.linkLibC();
@@ -272,6 +288,7 @@ pub fn build(b: *std.Build) void {
             .cpu_arch = .arm,
             .os_tag = .linux,
             .abi = .androideabi,
+            .android_api_level = 28,
             .cpu_model = .{ .explicit = &std.Target.arm.cpu.generic },
             .cpu_features_add = std.Target.arm.featureSet(&.{ .v7a, .vfp3, .neon }),
         }),
@@ -289,6 +306,7 @@ pub fn build(b: *std.Build) void {
             .cpu_arch = .aarch64,
             .os_tag = .linux,
             .abi = .android,
+            .android_api_level = 28,
         }),
         .optimize = if (optimize == .Debug) .ReleaseFast else optimize,
     });
@@ -298,7 +316,7 @@ pub fn build(b: *std.Build) void {
     //    Independent of JNI, NDK, Clay, and the GLES text atlas.
     // -------------------------------------------------------------------------
     const wasm_step = b.step("wasm", "Build Wasm32 TV core (MVP + SIMD) and abi_layout.js");
-    addWasmCore(b, wasm_step);
+    addWasmCore(b, wasm_step, kiln_core_mod);
 
     // -------------------------------------------------------------------------
     // 6. `zig build webos-bench -Doptimize=ReleaseFast` — host microbench of the webOS core's
@@ -310,12 +328,13 @@ pub fn build(b: *std.Build) void {
         .target = b.graph.host,
         .optimize = optimize,
     });
+    webos_bench.root_module.addImport("kiln-core", kiln_core_mod);
     const run_webos_bench = b.addRunArtifact(webos_bench);
     const webos_bench_step = b.step("webos-bench", "Run the webOS Wasm core snapshot/tick microbench");
     webos_bench_step.dependOn(&run_webos_bench.step);
 }
 
-fn addWasmCore(b: *std.Build, step: *std.Build.Step) void {
+fn addWasmCore(b: *std.Build, step: *std.Build.Step, kiln_core_mod: *std.Build.Module) void {
     const mvp_target = b.resolveTargetQuery(.{
         .cpu_arch = .wasm32,
         .os_tag = .freestanding,
@@ -328,6 +347,7 @@ fn addWasmCore(b: *std.Build, step: *std.Build.Step) void {
         .optimize = .ReleaseSmall,
         .strip = true,
     });
+    mvp.root_module.addImport("kiln-core", kiln_core_mod);
     mvp.entry = .disabled;
     mvp.rdynamic = true;
     mvp.max_memory = 64 * 1024 * 1024;
@@ -347,6 +367,7 @@ fn addWasmCore(b: *std.Build, step: *std.Build.Step) void {
         .optimize = .ReleaseSmall,
         .strip = true,
     });
+    simd.root_module.addImport("kiln-core", kiln_core_mod);
     simd.entry = .disabled;
     simd.rdynamic = true;
     simd.max_memory = 64 * 1024 * 1024;
@@ -359,18 +380,11 @@ fn addWasmCore(b: *std.Build, step: *std.Build.Step) void {
         .target = b.graph.host,
         .optimize = .ReleaseSafe,
     });
+    gen.root_module.addImport("kiln-core", kiln_core_mod);
     const run_gen = b.addRunArtifact(gen);
     const out_js = run_gen.addOutputFileArg("abi_layout.js");
     const install_js = b.addInstallFileWithDir(out_js, .{ .custom = "web" }, "abi_layout.js");
     step.dependOn(&install_js.step);
-}
-
-fn addFontImports(b: *std.Build, exe: *std.Build.Step.Compile) void {
-    exe.root_module.addAnonymousImport("font_regular", .{ .root_source_file = b.path("assets/PlusJakartaSans-Regular.ttf") });
-    exe.root_module.addAnonymousImport("font_bold", .{ .root_source_file = b.path("assets/PlusJakartaSans-Bold.ttf") });
-    exe.root_module.addAnonymousImport("font_title", .{ .root_source_file = b.path("assets/Fraunces-SoftSemiBold.ttf") });
-    exe.root_module.addAnonymousImport("font_mono", .{ .root_source_file = b.path("assets/JetBrainsMono-Medium.ttf") });
-    exe.root_module.addAnonymousImport("font_brand", .{ .root_source_file = b.path("assets/Fraunces-SoftSemiBold.ttf") });
 }
 
 const AndroidBuildSpec = struct {
@@ -403,6 +417,16 @@ fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot_opt: ?[
     const wf = b.addWriteFiles();
     const libc_file = wf.add(b.fmt("libc-{s}.txt", .{spec.out_subdir}), libc_contents);
 
+    const kiln_android_dep = b.dependency("kiln", .{
+        .target = spec.target,
+        .optimize = spec.optimize,
+        .android_api_level = @as(u32, 28),
+    });
+    const kiln_mod = kiln_android_dep.module("kiln");
+    const kiln_core_mod = kiln_android_dep.module("kiln-core");
+    kiln_mod.addSystemIncludePath(.{ .cwd_relative = include_dir });
+    kiln_mod.addSystemIncludePath(.{ .cwd_relative = sys_include_dir });
+
     const lib = b.addSharedLibrary(.{
         .name = "velvet_engine",
         .root_source_file = b.path("src/android_main.zig"),
@@ -410,20 +434,15 @@ fn addAndroidSharedLib(b: *std.Build, step: *std.Build.Step, ndk_sysroot_opt: ?[
         .optimize = spec.optimize,
         .strip = spec.optimize == .ReleaseFast,
     });
+    lib.root_module.addImport("kiln", kiln_mod);
+    lib.root_module.addImport("kiln-core", kiln_core_mod);
     lib.root_module.addAnonymousImport("baked_atlas", .{ .root_source_file = baked_atlas });
 
     lib.setLibCFile(libc_file);
-    lib.addIncludePath(b.path("deps"));
     lib.addSystemIncludePath(.{ .cwd_relative = include_dir });
     lib.addSystemIncludePath(.{ .cwd_relative = sys_include_dir });
     lib.addLibraryPath(.{ .cwd_relative = crt_dir });
     lib.addLibraryPath(.{ .cwd_relative = base_lib_dir });
-
-    lib.addCSourceFiles(.{
-        .files = &.{"deps/c_impl.c"},
-        // CLAY_DISABLE_SIMD: Clay's NEON hash drops bytes 9-16 of the tail block on ARM64 (cache collisions).
-        .flags = &.{ "-std=c99", "-O2", "-fno-sanitize=undefined", "-femulated-tls", "-D__ANDROID_API__=28", "-DCLAY_DISABLE_SIMD", "-DVELVET_NO_STB_TRUETYPE" },
-    });
 
     lib.linkLibC();
     lib.linkSystemLibrary("GLESv3");

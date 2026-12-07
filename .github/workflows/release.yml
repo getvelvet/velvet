@@ -1348,6 +1348,13 @@ jobs:
           "$zig_home/zig" version
           echo "$zig_home" >> "$GITHUB_PATH"
 
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/zig
+          key: zig-pkg-${{ runner.os }}-${{ env.ZIG_VERSION }}-${{ hashFiles('client-tv/engine/build.zig.zon') }}
+          restore-keys: |
+            zig-pkg-${{ runner.os }}-${{ env.ZIG_VERSION }}-
+
       - name: Build Zig engine (armeabi-v7a + arm64-v8a)
         shell: bash
         working-directory: client-tv/engine

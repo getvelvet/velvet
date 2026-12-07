@@ -1,73 +1,13 @@
 const std = @import("std");
 const core = @import("../core/core.zig");
-const clay_wrap = @import("clay_c.zig");
+const clay_wrap = @import("kiln").layout.clay;
 const clay = clay_wrap.c;
 const theme = @import("theme.zig");
 const custom = @import("custom.zig");
 
 const S = core.state; // shared layout constants
 
-pub const MeasureTextFn = *const fn (
-    text: []const u8,
-    font_id: u16,
-    font_size: u16,
-    letter_spacing: u16,
-    user_data: ?*anyopaque,
-) clay.Clay_Dimensions;
-
-const MeasureBridge = struct {
-    func: MeasureTextFn,
-    user_data: ?*anyopaque,
-};
-
-const VelvetMeasureTextFlatFn = *const fn (
-    chars: [*c]const u8,
-    len: i32,
-    font_id: u16,
-    font_size: u16,
-    letter_spacing: u16,
-    user_data: ?*anyopaque,
-    out_w: *f32,
-    out_h: *f32,
-) callconv(.C) void;
-
-extern fn velvet_clay_set_measure_text_flat(fn_ptr: VelvetMeasureTextFlatFn, user_data: ?*anyopaque) callconv(.C) void;
-extern fn velvet_clay_release_context(ctx: ?*anyopaque) callconv(.C) void;
-
-fn clayMeasureFlatAdapter(
-    chars: [*c]const u8,
-    len_i32: i32,
-    font_id: u16,
-    font_size: u16,
-    letter_spacing: u16,
-    user_data: ?*anyopaque,
-    out_w: *f32,
-    out_h: *f32,
-) callconv(.C) void {
-    const bridge: *const MeasureBridge = @ptrCast(@alignCast(user_data orelse {
-        out_w.* = 0.0;
-        out_h.* = 20.0;
-        return;
-    }));
-    const len: usize = if (len_i32 > 0) @intCast(len_i32) else 0;
-    const bytes: []const u8 = if (len > 0 and chars != null) chars[0..len] else "";
-    const dims = bridge.func(bytes, font_id, font_size, letter_spacing, bridge.user_data);
-    out_w.* = dims.width;
-    out_h.* = dims.height;
-}
-
-var clay_error_logged: [16]bool = [_]bool{false} ** 16;
-
-fn clayErrorHandler(err: clay.Clay_ErrorData) callconv(.C) void {
-    // Stay resilient (never abort), but surface each capacity/arena error type once.
-    const t: usize = @intCast(err.errorType);
-    if (t < clay_error_logged.len and !clay_error_logged[t]) {
-        clay_error_logged[t] = true;
-        const len: usize = if (err.errorText.length > 0) @intCast(err.errorText.length) else 0;
-        const msg: []const u8 = if (len > 0 and err.errorText.chars != null) err.errorText.chars[0..len] else "";
-        std.log.warn("Velvet Clay error {d}: {s}", .{ t, msg });
-    }
-}
+pub const MeasureTextFn = clay_wrap.MeasureTextFn;
 
 // -----------------------------------------------------------------------------
 // Shared geometry (1920x1080 virtual canvas)
@@ -117,16 +57,12 @@ const SEASON_STACK_BOTTOM: f32 = 968.0;
 
 /// Swappable Clay 10-foot cinema UI layout engine.
 /// Consumes `core.AppState` and produces `Clay_RenderCommandArray` in 1920x1080 virtual coordinates.
-extern fn velvet_clay_element_count() i32;
-
 pub const VelvetUi = struct {
     allocator: std.mem.Allocator,
-    clay_mem: []u8,
-    clay_ctx: *clay.Clay_Context,
-    measure_bridge: MeasureBridge,
+    ctx: *clay_wrap.LayoutContext,
+    measure_fn: MeasureTextFn,
+    measure_user_data: ?*anyopaque,
 
-    // Per-frame scratch arena (reset every frame, zero per-frame heap churn)
-    frame_arena: std.heap.ArenaAllocator,
     // Velvet v3 live Swatch Book dyes (refreshed each frame from AppState)
     ui_dye: core.DyeColors = core.DyeColors.fromId(.oxblood),
     focus_dye: core.DyeColors = core.DyeColors.fromId(.oxblood),
@@ -139,39 +75,28 @@ pub const VelvetUi = struct {
         const self = try allocator.create(VelvetUi);
         errdefer allocator.destroy(self);
 
-        // Never let Clay's global point at a previous (freed) context while we size the new one.
-        clay.Clay_SetCurrentContext(null);
-        clay.Clay_SetMaxElementCount(1536);
-        const min_mem: usize = @intCast(clay.Clay_MinMemorySize());
-        const clay_mem = try allocator.alloc(u8, min_mem);
-        errdefer allocator.free(clay_mem);
+        const ctx = try clay_wrap.LayoutContext.init(
+            allocator,
+            .{
+                .width = theme.VIRTUAL_WIDTH,
+                .height = theme.VIRTUAL_HEIGHT,
+                .max_elements = 1536,
+            },
+            measure_fn,
+            measure_user_data,
+        );
 
         self.* = .{
             .allocator = allocator,
-            .clay_mem = clay_mem,
-            .clay_ctx = undefined,
-            .measure_bridge = .{ .func = measure_fn, .user_data = measure_user_data },
-            .frame_arena = std.heap.ArenaAllocator.init(allocator),
+            .ctx = ctx,
+            .measure_fn = measure_fn,
+            .measure_user_data = measure_user_data,
         };
-
-        const arena = clay.Clay_CreateArenaWithCapacityAndMemory(clay_mem.len, clay_mem.ptr);
-        const ctx = clay.Clay_Initialize(
-            arena,
-            .{ .width = theme.VIRTUAL_WIDTH, .height = theme.VIRTUAL_HEIGHT },
-            .{ .errorHandlerFunction = clayErrorHandler, .userData = null },
-        ) orelse return error.ClayInitFailed;
-        self.clay_ctx = ctx;
-
-        velvet_clay_set_measure_text_flat(clayMeasureFlatAdapter, &self.measure_bridge);
         return self;
     }
 
     pub fn deinit(self: *VelvetUi) void {
-        // Detach Clay's global context BEFORE freeing its arena (EGL recreation used to write through
-        // the stale pointer in Clay_SetMaxElementCount / read it in Clay_MinMemorySize).
-        velvet_clay_release_context(self.clay_ctx);
-        self.frame_arena.deinit();
-        self.allocator.free(self.clay_mem);
+        self.ctx.deinit();
         self.allocator.destroy(self);
     }
 
@@ -181,22 +106,20 @@ pub const VelvetUi = struct {
 
     /// Null on frame-arena OOM: the custom draw is simply omitted for that frame.
     fn allocCustom(self: *VelvetUi, elem: custom.CustomElement) ?*anyopaque {
-        const ptr = self.frame_arena.allocator().create(custom.CustomElement) catch return null;
-        ptr.* = elem;
-        return ptr;
+        return self.ctx.allocCustom(elem);
     }
 
     fn fmt(self: *VelvetUi, comptime format: []const u8, args: anytype) []const u8 {
-        return @import("frame_format.zig").allocPrint(self.frame_arena.allocator(), format, args);
+        return self.ctx.fmt(format, args);
     }
 
     /// Copies into the frame arena; on OOM returns a static empty string (never the caller's stack slice).
     fn dupeStr(self: *VelvetUi, s: []const u8) []const u8 {
-        return self.frame_arena.allocator().dupe(u8, s) catch "";
+        return self.ctx.dupeStr(s);
     }
 
     fn measure(self: *VelvetUi, s: []const u8, font: u16, size: u16) f32 {
-        return self.measure_bridge.func(s, font, size, 0, self.measure_bridge.user_data).width;
+        return self.measure_fn(s, font, size, 0, self.measure_user_data).width;
     }
 
     const Fitted = struct { s: []const u8, size: u16 };
@@ -212,7 +135,7 @@ pub const VelvetUi = struct {
         }
         if (width <= max_w) return .{ .s = s, .size = sz };
 
-        const scratch = self.frame_arena.allocator().alloc(u8, s.len + "…".len) catch return .{ .s = "…", .size = sz };
+        const scratch = self.ctx.frameAllocator().alloc(u8, s.len + "…".len) catch return .{ .s = "…", .size = sz };
         @memcpy(scratch[0..s.len], s);
         var lo: usize = 0;
         var hi = s.len;
@@ -500,17 +423,13 @@ pub const VelvetUi = struct {
     // =========================================================================
 
     pub fn elementCount(self: *const VelvetUi) usize {
-        clay.Clay_SetCurrentContext(self.clay_ctx);
-        return @intCast(velvet_clay_element_count());
+        return @intCast(self.ctx.elementCount());
     }
 
     pub fn layout(self: *VelvetUi, app: *const core.AppState) clay.Clay_RenderCommandArray {
-        _ = self.frame_arena.reset(.retain_capacity);
+        self.ctx.beginLayout();
         self.ui_dye = app.ui_dye.current();
         self.focus_dye = app.focus_dye.current();
-        clay.Clay_SetCurrentContext(self.clay_ctx);
-        clay.Clay_SetLayoutDimensions(.{ .width = theme.VIRTUAL_WIDTH, .height = theme.VIRTUAL_HEIGHT });
-        clay.Clay_BeginLayout();
 
         open(.{
             .id = clay_wrap.id("VelvetRoot"),
@@ -570,7 +489,7 @@ pub const VelvetUi = struct {
         }
 
         close(); // VelvetRoot
-        return clay.Clay_EndLayout();
+        return self.ctx.endLayout();
     }
 
     fn buildBackdrop(self: *VelvetUi, app: *const core.AppState, mode: custom.BackdropMode) void {
@@ -1114,7 +1033,7 @@ pub const VelvetUi = struct {
         const gap: f32 = 44.0;
 
         const Word = struct { label: []const u8, x: f32, w: f32 };
-        var words = std.ArrayList(Word).init(self.frame_arena.allocator());
+        var words = std.ArrayList(Word).init(self.ctx.frameAllocator());
         var categories = app.categories(tab);
         var x_cursor: f32 = 0.0;
         var sel_right: f32 = 0.0;
@@ -3844,7 +3763,7 @@ pub const VelvetUi = struct {
     }
 
     fn upper(self: *VelvetUi, s: []const u8) []const u8 {
-        const out = self.frame_arena.allocator().alloc(u8, s.len) catch return s;
+        const out = self.ctx.frameAllocator().alloc(u8, s.len) catch return s;
         for (s, 0..) |ch, i| out[i] = std.ascii.toUpper(ch);
         return out;
     }

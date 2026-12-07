@@ -1,18 +1,16 @@
 const std = @import("std");
 const text = @import("render/text.zig");
 const textures = @import("render/textures.zig");
-const eac_r11 = @import("eac_r11.zig");
 const core_types = @import("core/types.zig");
 const core_dye = @import("core/dye.zig");
 
 test {
     _ = textures;
-    _ = eac_r11;
     _ = core_dye;
 }
 
 fn atlas() !*text.TextAtlas {
-    return text.TextAtlas.initEx(std.testing.allocator, false);
+    return text.initAtlas(std.testing.allocator, false, true);
 }
 
 test "atlas bakes ASCII + Latin-1 + Latin Extended-A for every face with zero dropped glyphs" {
@@ -61,20 +59,20 @@ test "kerning tightens classic pairs in both measure and render" {
     const to_sep = a.measureText("T", text.trackedPx(text.FONT_ID_REGULAR, 0), 26, 0).width + a.measureText("o", text.trackedPx(text.FONT_ID_REGULAR, 0), 26, 0).width;
     try std.testing.expect(to < to_sep);
 
-    // Render quads use the same pen: the 'V' quad starts strictly left of where an unkerned pen places it.
-    var verts = std.ArrayList(f32).init(std.testing.allocator);
-    defer verts.deinit();
-    a.appendQuads(&verts, "AV", 0, 0, 80, f, 64, 0);
-    try std.testing.expectEqual(@as(usize, 2 * 24), verts.items.len);
-    for (verts.items, 0..) |v, idx| {
-        if (idx % 4 == 0) try std.testing.expectEqual(@round(v), v); // glyph x origins snap to whole pixels
+    // Render instances use the same pen: the 'V' glyph starts strictly left of where an unkerned pen places it.
+    var insts = std.ArrayList(text.GlyphInstance).init(std.testing.allocator);
+    defer insts.deinit();
+    _ = a.appendGlyphInstancesBounded(&insts, "AV", 0, 0, 80, f, 64, 0, .{ 255, 255, 255, 255 });
+    try std.testing.expectEqual(@as(usize, 2), insts.items.len);
+    for (insts.items) |g| {
+        try std.testing.expectEqual(@round(g.pos[0]), g.pos[0]); // glyph x origins snap to whole pixels
     }
-    const kerned_v_x = verts.items[24]; // first vertex x of the 2nd glyph ('V')
+    const kerned_v_x = insts.items[1].pos[0]; // x0 of the 2nd glyph ('V')
     const unkerned_a_adv = a.measureText("A", f, 64, 0).width;
-    var single_v = std.ArrayList(f32).init(std.testing.allocator);
+    var single_v = std.ArrayList(text.GlyphInstance).init(std.testing.allocator);
     defer single_v.deinit();
-    a.appendQuads(&single_v, "V", unkerned_a_adv, 0, 80, f, 64, 0);
-    const unkerned_v_x = single_v.items[0];
+    _ = a.appendGlyphInstancesBounded(&single_v, "V", unkerned_a_adv, 0, 80, f, 64, 0, .{ 255, 255, 255, 255 });
+    const unkerned_v_x = single_v.items[0].pos[0];
     try std.testing.expect(kerned_v_x < unkerned_v_x - 1.5);
 }
 
@@ -108,14 +106,14 @@ test "unbaked codepoints render a visible fallback glyph" {
     const cjk = a.measureText("鬼", text.FONT_ID_REGULAR, 22, 0).width;
     const q = a.measureText("?", text.FONT_ID_REGULAR, 22, 0).width;
     try std.testing.expectEqual(q, cjk);
-    var cjk_verts = std.ArrayList(f32).init(std.testing.allocator);
-    defer cjk_verts.deinit();
-    var q_verts = std.ArrayList(f32).init(std.testing.allocator);
-    defer q_verts.deinit();
-    a.appendQuads(&cjk_verts, "鬼", 0, 0, 32, text.FONT_ID_REGULAR, 22, 0);
-    a.appendQuads(&q_verts, "?", 0, 0, 32, text.FONT_ID_REGULAR, 22, 0);
-    try std.testing.expectEqual(@as(usize, 24), cjk_verts.items.len);
-    try std.testing.expectEqualSlices(f32, q_verts.items, cjk_verts.items);
+    var cjk_insts = std.ArrayList(text.GlyphInstance).init(std.testing.allocator);
+    defer cjk_insts.deinit();
+    var q_insts = std.ArrayList(text.GlyphInstance).init(std.testing.allocator);
+    defer q_insts.deinit();
+    _ = a.appendGlyphInstancesBounded(&cjk_insts, "鬼", 0, 0, 32, text.FONT_ID_REGULAR, 22, 0, .{ 255, 255, 255, 255 });
+    _ = a.appendGlyphInstancesBounded(&q_insts, "?", 0, 0, 32, text.FONT_ID_REGULAR, 22, 0, .{ 255, 255, 255, 255 });
+    try std.testing.expectEqual(@as(usize, 1), cjk_insts.items.len);
+    try std.testing.expectEqualSlices(text.GlyphInstance, q_insts.items, cjk_insts.items);
 }
 
 // -----------------------------------------------------------------------------
@@ -123,7 +121,7 @@ test "unbaked codepoints render a visible fallback glyph" {
 // -----------------------------------------------------------------------------
 const core = @import("core/core.zig");
 const ui_mod = @import("ui/ui.zig");
-const clay = @import("ui/clay_c.zig").c;
+const clay = @import("kiln").layout.clay.c;
 
 fn scissorBalance(cmds: clay.Clay_RenderCommandArray) !void {
     var arr = cmds;
@@ -217,7 +215,7 @@ test "baked atlas blob inflates to glyph ink exactly where the UVs point" {
     defer a.deinit();
 
     // Every visible glyph of every face has ink inside its rect (catches metric/bitmap drift).
-    for (&a.faces) |*face| {
+    for (a.faces) |*face| {
         for (face.glyphs) |g| {
             if (g.w == 0 or g.h == 0) continue;
             const x0: usize = @intFromFloat(@round(g.u0 * text.ATLAS_W));
@@ -238,15 +236,15 @@ test "baked atlas blob inflates to glyph ink exactly where the UVs point" {
 
 test "corrupt or truncated atlas blobs are rejected, never half-loaded" {
     const blob = text.embeddedAtlasBlob();
-    try std.testing.expectError(error.BadTextAtlas, text.TextAtlas.initFromBlob(std.testing.allocator, blob[0 .. blob.len - 1], false));
-    try std.testing.expectError(error.BadTextAtlas, text.TextAtlas.initFromBlob(std.testing.allocator, blob[0..16], false));
+    try std.testing.expectError(error.BadTextAtlas, text.initAtlasFromBlob(std.testing.allocator, blob[0 .. blob.len - 1], false, true));
+    try std.testing.expectError(error.BadTextAtlas, text.initAtlasFromBlob(std.testing.allocator, blob[0..16], false, true));
 
     const bad = try std.testing.allocator.dupe(u8, blob);
     defer std.testing.allocator.free(bad);
     bad[0] = 'X';
     try std.testing.expectError(error.BadTextAtlas, text.parseAtlasBlob(bad));
-    bad[0] = 'V';
-    bad[bad.len - 8] ^= 0xFF; // flip bits inside the zlib stream: inflate must fail cleanly
+    bad[0] = 'K';
+    bad[bad.len - 8] ^= 0xFF; // flip bits inside the compressed stream: inflate must fail cleanly
     const parsed = try text.parseAtlasBlob(bad);
     if (text.inflateAtlasBitmap(std.testing.allocator, parsed)) |bm| {
         std.testing.allocator.free(bm);

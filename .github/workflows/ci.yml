@@ -265,6 +265,12 @@ jobs:
           mkdir -p "$zig_home"
           tar -xJf "$archive" --no-same-owner --strip-components=1 -C "$zig_home"
           echo "$zig_home" >> "$GITHUB_PATH"
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.cache/zig
+          key: zig-pkg-${{ runner.os }}-${{ env.ZIG_VERSION }}-${{ hashFiles('client-tv/engine/build.zig.zon') }}
+          restore-keys: |
+            zig-pkg-${{ runner.os }}-${{ env.ZIG_VERSION }}-
       - name: Install GLES/EGL headers for host tests and simulator
         run: |
           set -euo pipefail
@@ -273,10 +279,32 @@ jobs:
       - name: Run Zig unit tests
         working-directory: client-tv/engine
         run: zig build test --summary all
+      - name: Build LG webOS Wasm32 core and run webOS tests
+        run: |
+          set -euo pipefail
+          (cd client-tv/engine && zig build wasm)
+          cp client-tv/engine/zig-out/web/velvet_core.wasm client-tv/webos/wasm/velvet_core.wasm
+          cp client-tv/engine/zig-out/web/velvet_core_simd.wasm client-tv/webos/wasm/velvet_core_simd.wasm
+          cp client-tv/engine/zig-out/web/abi_layout.js client-tv/webos/js/abi_layout.js
+          node --test client-tv/webos/tests/core-and-captions.test.mjs
       - name: Compile headless EGL simulator (Tier 2)
         if: (inputs.tier || 'tier1') == 'tier2'
         working-directory: client-tv/engine
         run: zig build
+      - uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3.2.2
+        if: (inputs.tier || 'tier1') == 'tier2'
+        with:
+          packages: "ndk;${{ env.ANDROID_NDK_VERSION }}"
+      - name: Cross-compile Android .so ABIs and verify JNI + 16 KB alignment (Tier 2)
+        if: (inputs.tier || 'tier1') == 'tier2'
+        run: |
+          set -euo pipefail
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          (cd client-tv/engine && zig build android-armv7 android-arm64)
+          python3 scripts/check-contracts.py \
+            --so client-tv/engine/zig-out/android-armv7/libvelvet_engine.so \
+            --so client-tv/engine/zig-out/android-arm64/libvelvet_engine.so
+          readelf -lW client-tv/engine/zig-out/android-arm64/libvelvet_engine.so | awk '/LOAD/{if ($NF != "0x4000") { print "bad arm64 LOAD align:", $0; exit 1 }}'
 
   android:
     name: Android TV (${{ inputs.tier || 'tier1' }})

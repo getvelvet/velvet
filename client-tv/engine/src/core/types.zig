@@ -45,28 +45,7 @@ pub const OpticalAudioBadge = enum {
     }
 };
 
-pub const Rgb = struct {
-    r: f32,
-    g: f32,
-    b: f32,
-
-    pub fn fromU8(rgb: [3]u8) Rgb {
-        return .{
-            .r = @as(f32, @floatFromInt(rgb[0])) / 255.0,
-            .g = @as(f32, @floatFromInt(rgb[1])) / 255.0,
-            .b = @as(f32, @floatFromInt(rgb[2])) / 255.0,
-        };
-    }
-
-    pub fn lerp(a: Rgb, b: Rgb, t: f32) Rgb {
-        const k = std.math.clamp(t, 0.0, 1.0);
-        return .{
-            .r = a.r + (b.r - a.r) * k,
-            .g = a.g + (b.g - a.g) * k,
-            .b = a.b + (b.b - a.b) * k,
-        };
-    }
-};
+pub const Rgb = @import("kiln-core").motion.Rgb;
 
 pub const AdaptivePalette = struct {
     focus_rgb: [3]u8 = .{ 0x7A, 0x1E, 0x2E }, // Velvet Oxblood Sheen (#7A1E2E)

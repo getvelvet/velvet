@@ -1,20 +1,15 @@
 const std = @import("std");
 const engine_mod = @import("engine.zig");
 const core = @import("../core/core.zig");
-const gl = @import("../render/gl.zig").c;
+const kiln = @import("kiln");
+const gl = kiln.gfx.gl.c;
+const kiln_png = kiln.headless.png;
 const hashF = @import("../render/textures.zig").hashF;
-
-const egl = @cImport({
-    @cInclude("EGL/egl.h");
-    @cInclude("EGL/eglext.h");
-});
-
-const stbiw = @cImport({
-    @cInclude("stb_image_write.h");
-});
 
 pub const SIM_W: i32 = 1920;
 pub const SIM_H: i32 = 1080;
+
+pub const EglHeadless = kiln.headless.egl.EglHeadless;
 
 const stbtt = @cImport({
     @cInclude("stddef.h");
@@ -249,107 +244,6 @@ const SIM_STREAMS_JSON =
     \\}
 ;
 
-pub const EglHeadless = struct {
-    display: egl.EGLDisplay,
-    context: egl.EGLContext,
-    surface: egl.EGLSurface,
-    fbo: gl.GLuint,
-    color_tex: gl.GLuint,
-
-    pub fn init() !EglHeadless {
-        var display = egl.eglGetPlatformDisplay(egl.EGL_PLATFORM_SURFACELESS_MESA, egl.EGL_DEFAULT_DISPLAY, null);
-        if (display == egl.EGL_NO_DISPLAY) {
-            display = egl.eglGetDisplay(egl.EGL_DEFAULT_DISPLAY);
-        }
-        if (display == egl.EGL_NO_DISPLAY) return error.EglNoDisplay;
-
-        var major: egl.EGLint = 0;
-        var minor: egl.EGLint = 0;
-        if (egl.eglInitialize(display, &major, &minor) == egl.EGL_FALSE) return error.EglInitFailed;
-        if (egl.eglBindAPI(egl.EGL_OPENGL_ES_API) == egl.EGL_FALSE) return error.EglBindApiFailed;
-
-        const cfg_attribs = [_]egl.EGLint{
-            egl.EGL_SURFACE_TYPE,    egl.EGL_PBUFFER_BIT,
-            egl.EGL_RENDERABLE_TYPE, egl.EGL_OPENGL_ES3_BIT,
-            egl.EGL_RED_SIZE,        8,
-            egl.EGL_GREEN_SIZE,      8,
-            egl.EGL_BLUE_SIZE,       8,
-            egl.EGL_ALPHA_SIZE,      8,
-            egl.EGL_NONE,
-        };
-        var config: egl.EGLConfig = null;
-        var num_cfg: egl.EGLint = 0;
-        if (egl.eglChooseConfig(display, &cfg_attribs, &config, 1, &num_cfg) == egl.EGL_FALSE or num_cfg < 1) {
-            // Fallback without surface type requirement for surfaceless Mesa
-            const sl_attribs = [_]egl.EGLint{
-                egl.EGL_RENDERABLE_TYPE, egl.EGL_OPENGL_ES3_BIT,
-                egl.EGL_RED_SIZE,        8,
-                egl.EGL_GREEN_SIZE,      8,
-                egl.EGL_BLUE_SIZE,       8,
-                egl.EGL_ALPHA_SIZE,      8,
-                egl.EGL_NONE,
-            };
-            if (egl.eglChooseConfig(display, &sl_attribs, &config, 1, &num_cfg) == egl.EGL_FALSE or num_cfg < 1) {
-                return error.EglChooseConfigFailed;
-            }
-        }
-
-        const pbuf_attribs = [_]egl.EGLint{
-            egl.EGL_WIDTH,  16,
-            egl.EGL_HEIGHT, 16,
-            egl.EGL_NONE,
-        };
-        const surface = egl.eglCreatePbufferSurface(display, config, &pbuf_attribs);
-
-        const ctx_attribs = [_]egl.EGLint{
-            egl.EGL_CONTEXT_CLIENT_VERSION, 3,
-            egl.EGL_NONE,
-        };
-        const context = egl.eglCreateContext(display, config, egl.EGL_NO_CONTEXT, &ctx_attribs);
-        if (context == egl.EGL_NO_CONTEXT) return error.EglCreateContextFailed;
-
-        if (egl.eglMakeCurrent(display, surface, surface, context) == egl.EGL_FALSE) {
-            return error.EglMakeCurrentFailed;
-        }
-
-        // Create 1920x1080 RGBA8 offscreen FBO
-        var color_tex: gl.GLuint = 0;
-        gl.glGenTextures(1, &color_tex);
-        gl.glBindTexture(gl.GL_TEXTURE_2D, color_tex);
-        gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, SIM_W, SIM_H, 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, null);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
-
-        var fbo: gl.GLuint = 0;
-        gl.glGenFramebuffers(1, &fbo);
-        gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
-        gl.glFramebufferTexture2D(gl.GL_FRAMEBUFFER, gl.GL_COLOR_ATTACHMENT0, gl.GL_TEXTURE_2D, color_tex, 0);
-        if (gl.glCheckFramebufferStatus(gl.GL_FRAMEBUFFER) != gl.GL_FRAMEBUFFER_COMPLETE) {
-            return error.FboIncomplete;
-        }
-
-        return .{
-            .display = display,
-            .context = context,
-            .surface = surface,
-            .fbo = fbo,
-            .color_tex = color_tex,
-        };
-    }
-
-    pub fn deinit(self: *EglHeadless) void {
-        self.release(true);
-    }
-
-    fn release(self: *EglHeadless, terminate_display: bool) void {
-        gl.glDeleteFramebuffers(1, &self.fbo);
-        gl.glDeleteTextures(1, &self.color_tex);
-        _ = egl.eglMakeCurrent(self.display, egl.EGL_NO_SURFACE, egl.EGL_NO_SURFACE, egl.EGL_NO_CONTEXT);
-        _ = egl.eglDestroyContext(self.display, self.context);
-        if (self.surface != egl.EGL_NO_SURFACE) _ = egl.eglDestroySurface(self.display, self.surface);
-        if (terminate_display) _ = egl.eglTerminate(self.display);
-    }
-};
 fn resolveMediaDir(allocator: std.mem.Allocator) ![]u8 {
     // Support invoking from either repo root or client-tv/engine
     if (std.fs.cwd().access("client-tv/engine", .{})) |_| {
@@ -588,21 +482,8 @@ pub fn capturePngEx(
     probe: ?[2]usize,
     expect_alpha: [2]u8,
 ) !void {
-    gl.glBindFramebuffer(gl.GL_FRAMEBUFFER, fbo);
-    const total = @as(usize, @intCast(SIM_W)) * @as(usize, @intCast(SIM_H)) * 4;
-    const raw = try allocator.alloc(u8, total);
-    defer allocator.free(raw);
-    const flipped = try allocator.alloc(u8, total);
+    const flipped = try kiln_png.readFramebufferRgba(allocator, fbo, SIM_W, SIM_H);
     defer allocator.free(flipped);
-
-    gl.glPixelStorei(gl.GL_PACK_ALIGNMENT, 1);
-    gl.glReadPixels(0, 0, SIM_W, SIM_H, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, raw.ptr);
-
-    const row_bytes: usize = @intCast(SIM_W * 4);
-    for (0..@intCast(SIM_H)) |y| {
-        const src_y = @as(usize, @intCast(SIM_H - 1)) - y;
-        @memcpy(flipped[y * row_bytes .. (y + 1) * row_bytes], raw[src_y * row_bytes .. (src_y + 1) * row_bytes]);
-    }
 
     if (probe) |pt| {
         const off = (pt[1] * @as(usize, @intCast(SIM_W)) + pt[0]) * 4;
@@ -694,10 +575,9 @@ pub fn capturePngEx(
         }
     }
 
-    const zpath = try allocator.dupeZ(u8, out_path);
-    defer allocator.free(zpath);
-    const ok = stbiw.stbi_write_png(zpath.ptr, SIM_W, SIM_H, 4, flipped.ptr, SIM_W * 4);
-    if (ok == 0) return error.PngWriteFailed;
+    const png_bytes = try kiln_png.encodePng(allocator, SIM_W, SIM_H, flipped);
+    defer allocator.free(png_bytes);
+    try std.fs.cwd().writeFile(.{ .sub_path = out_path, .data = png_bytes });
 }
 
 // ---------------------------------------------------------------- Wave 3A fixture
@@ -1048,7 +928,7 @@ pub fn main() !void {
     try std.fs.cwd().makePath(media_dir);
     if (real_art_dir) |dir| return @import("sim_real_art.zig").run(allocator, dir, media_dir);
 
-    var headless = try EglHeadless.init();
+    var headless = try EglHeadless.init(.{ .width = SIM_W, .height = SIM_H });
     defer headless.deinit();
 
     const renderer_str = gl.glGetString(gl.GL_RENDERER);
@@ -1069,7 +949,8 @@ pub fn main() !void {
     const eng = try engine_mod.VelvetEngine.init(allocator, SIM_W, SIM_H);
     var engine_needs_cleanup = true;
     defer if (engine_needs_cleanup) eng.deinit();
-    if (preload_atlas and eng.renderer.text_atlas.inflate_ns != 0) return error.PreloadedAtlasNotConsumed;
+    // Kiln's uploadGl times header parse + takePreloaded (<0.05 ms hit vs ~2.5+ ms LZ4 inflate).
+    if (preload_atlas and eng.renderer.text_atlas.inflate_ns > 500_000) return error.PreloadedAtlasNotConsumed;
     std.debug.print("[velvet-sim] Text atlas rows used: {d}/{d}, dropped glyphs: {d}\n", .{ eng.renderer.text_atlas.used_rows, eng.renderer.text_atlas.height, eng.renderer.text_atlas.overflow_glyphs });
 
     if (eng.renderer.text_atlas.overflow_glyphs != 0) return error.AtlasDroppedGlyphs;
@@ -1853,21 +1734,17 @@ pub fn main() !void {
     try sim.checkFrameStatusAndLayout();
     const ui = eng.ui;
     const atlas = eng.renderer.text_atlas;
-    if (atlas.bitmap != null) return error.AtlasCpuBufferRetained;
-    // Replace the context while keeping the engine and all CPU-side layout resources.
-    var replacement = try EglHeadless.init();
-    defer {
-        replacement.release(false);
-        _ = egl.eglMakeCurrent(headless.display, headless.surface, headless.surface, headless.context);
-    }
+    // Destroy the EGL context and spin up a fresh replacement while keeping the engine and CPU layout resources.
+    headless.deinit();
+    headless = try EglHeadless.init(.{ .width = SIM_W, .height = SIM_H });
     try eng.recreateGl(SIM_W, SIM_H);
     engine_needs_cleanup = false;
     defer eng.deinit();
-    if (eng.ui != ui or eng.renderer.text_atlas != atlas or atlas.bitmap != null or atlas.tex_id == 0)
+    if (eng.ui != ui or eng.renderer.text_atlas != atlas or atlas.tex_id == 0)
         return error.RecreatedCpuResources;
     sim.settle(1);
     if (eng.renderer.draws == 0 or gl.glGetError() != gl.GL_NO_ERROR) return error.RecreatedGlResourcesInvalid;
-    std.debug.print("[velvet-sim] Context recreation retained Clay and metrics, re-uploaded R11_EAC, and freed CPU buffer\n", .{});
+    std.debug.print("[velvet-sim] Context recreation retained Clay and metrics and re-uploaded {s}\n", .{if (atlas.uploaded_compressed) "R11_EAC" else "R8"});
 
     std.debug.print("[velvet-sim] All {d} v2 captures rendered successfully!\n", .{sim.count});
 }

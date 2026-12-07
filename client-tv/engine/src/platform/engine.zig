@@ -3,6 +3,7 @@ const is_android = @import("builtin").abi.isAndroid();
 const core = @import("../core/core.zig");
 const ui_mod = @import("../ui/ui.zig");
 const render_mod = @import("../render/render.zig");
+const kiln_loop = @import("kiln-core").loop;
 
 /// Integrates the 3 decoupled layers (`core` + `ui` + `render`) into one TV engine instance.
 pub const VelvetEngine = struct {
@@ -10,12 +11,9 @@ pub const VelvetEngine = struct {
     state: core.AppState,
     renderer: *render_mod.GlesRenderer,
     ui: *ui_mod.VelvetUi,
-    transparent_idle: bool = false,
-    was_low_rate: bool = false,
+    pacer: kiln_loop.FramePacer = .{},
     frame_status: i32 = 0,
-    retained: ?StableFrame = null,
-    retained_replays: u32 = 0,
-    perf: if (is_android) FrameTelemetry else void = if (is_android) .{} else {},
+    perf: if (is_android) kiln_loop.FrameTelemetry else void = if (is_android) .{} else {},
 
     pub fn init(allocator: std.mem.Allocator, width: i32, height: i32) !*VelvetEngine {
         const self = try allocator.create(VelvetEngine);
@@ -65,12 +63,29 @@ pub const VelvetEngine = struct {
                 .utc_offset_secs = clock.utc_offset_secs,
             };
         }
+
+        fn hash(self: StableFrame) u64 {
+            var h = std.hash.Wyhash.init(0x5645_4C56_4554_4652); // "VELVETFR"
+            h.update(&.{
+                @intCast(@intFromEnum(self.section)),
+                @intCast(@intFromEnum(self.screen)),
+                @intFromBool(self.caret_lit),
+                self.hour,
+                self.minute,
+                self.month,
+                self.day,
+                self.wday,
+            });
+            h.update(std.mem.asBytes(&self.year));
+            h.update(std.mem.asBytes(&self.utc_offset_secs));
+            return h.final();
+        }
     };
 
     /// All external writers of visual state must invalidate before touching it,
     /// including before replacing data borrowed by the retained render list.
     pub fn mutableState(self: *VelvetEngine) *core.AppState {
-        self.retained = null;
+        self.pacer.invalidate();
         return &self.state;
     }
 
@@ -95,9 +110,7 @@ pub const VelvetEngine = struct {
         old.owns_atlas = false;
         old.deinitEx(false);
         self.renderer = next;
-        self.retained = null;
-        self.transparent_idle = false;
-        self.was_low_rate = false;
+        self.pacer = .{};
         self.frame_status = 0;
     }
 
@@ -114,56 +127,79 @@ pub const VelvetEngine = struct {
 
     pub fn resize(self: *VelvetEngine, width: i32, height: i32) void {
         self.renderer.resize(width, height);
-        self.retained = null;
-        self.transparent_idle = false;
+        self.pacer.invalidate();
+        self.pacer.status.transparent_idle = false;
     }
 
     pub fn frame(self: *VelvetEngine, dt_seconds: f32) void {
-        var timer: ?std.time.Timer = if (is_android and !self.transparent_idle) std.time.Timer.start() catch null else null;
+        var timer: ?std.time.Timer = if (is_android and !self.pacer.status.transparent_idle) std.time.Timer.start() catch null else null;
         // When waking out of a 4 Hz low-rate idle tick, the shell preserves wall time since the
         // previous tick (up to ~0.25 s). Keep animation springs on a normal 1/60 s first step so
         // focus/scroll never visibly jumps on input, while wall-clock timers still see real time.
-        const max_motion_dt: f32 = if (self.was_low_rate) 1.0 / 60.0 else 0.1;
+        const max_motion_dt: f32 = if (self.pacer.was_low_rate) 1.0 / 60.0 else 0.1;
         self.state.updateWithMotionCap(dt_seconds, max_motion_dt);
         const moving = self.state.needsNextFrame();
         const ticking = !moving and self.state.wantsLowRateFrames();
-        const next = StableFrame.capture(&self.state, moving, ticking);
+        const stable_key: ?u64 = if (StableFrame.capture(&self.state, moving, ticking)) |sf| sf.hash() else null;
         const update_ns = if (timer) |*t| t.lap() else 0;
-        if (self.state.transparentPlayback()) {
+        var replayed = false;
+        const transparent_idle = self.state.transparentPlayback();
+        if (transparent_idle) {
             // GLSurfaceView always calls eglSwapBuffers() after onDrawFrame(), so every
             // back buffer swapped while transparent must be cleared to (0, 0, 0, 0) or
             // stale triple-buffered overlay frames (tray / Up Next / OSD) will reappear.
             self.renderer.clear(true);
-            self.retained = null;
-            self.transparent_idle = true;
         } else {
-            self.transparent_idle = false;
             // When a settled screen has permanently missing art (e.g. a 404 clearlogo),
             // still replay retained frames between periodic retry windows (~6 s at 4 Hz).
-            const retry_due = self.renderer.textures.has_unloaded_art and self.retained_replays >= 24;
-            const replay = next != null and !retry_due and std.meta.eql(next, self.retained);
-            const cmds = if (replay) null else self.ui.layout(&self.state);
+            const retry_due = self.renderer.textures.has_unloaded_art and self.pacer.retained_replays >= 24;
+            replayed = self.pacer.canReplay(stable_key, retry_due);
+            const cmds = if (replayed) null else self.ui.layout(&self.state);
             const layout_ns = if (timer) |*t| t.lap() else 0;
             if (cmds) |list| {
-                self.retained_replays = 0;
                 self.renderer.render(list, self.state.playback.active or self.state.trailer_surface_ready, self.state.elapsed_secs);
             } else {
-                self.retained_replays +|= 1;
                 self.renderer.replayStable(self.state.elapsed_secs);
             }
-            self.retained = next;
             if (is_android) {
-                if (timer) |*t| self.perf.record(dt_seconds, update_ns, layout_ns, t.read(), self.renderer);
+                if (timer) |*t| {
+                    if (self.perf.record(dt_seconds, update_ns, layout_ns, t.read(), self.renderer.draws, self.renderer.text_draws)) |s| {
+                        std.log.scoped(.VelvetPerf).info(
+                            "fps={d:.1} frame_ms={d:.2}/{d:.2} (p50/p95) upd/lay/ren={d:.2}/{d:.2}/{d:.2} draws={d} text_draws={d} vram_mb={d:.1} textures={d}",
+                            .{
+                                s.fps,
+                                s.p50_ms,
+                                s.p95_ms,
+                                s.update_ms,
+                                s.layout_ms,
+                                s.render_ms,
+                                s.avg_draws,
+                                s.avg_text_draws,
+                                @as(f64, @floatFromInt(self.renderer.textures.totalVramBytes())) / (1024.0 * 1024.0),
+                                self.renderer.textures.textureCount(),
+                            },
+                        );
+                    }
+                }
             }
         }
         self.forwardArtRequests();
-        self.frame_status = if (moving) 1 else 0;
-        if (self.state.commands.items.len != 0) self.frame_status |= 2;
-        if (self.transparent_idle) self.frame_status |= 4;
-        // Bit 8: no full-rate work, but a slow (~4 Hz) wall-clock tick is wanted.
-        if (self.frame_status & 1 == 0 and
-            (ticking or (!self.transparent_idle and self.renderer.animated_halo))) self.frame_status |= 8;
-        self.was_low_rate = (self.frame_status & 1 == 0) and (self.frame_status & 8 != 0);
+        const wants_low_rate = ticking or (!transparent_idle and self.renderer.animated_halo);
+        var status = self.pacer.finishFrame(
+            replayed,
+            stable_key,
+            moving,
+            wants_low_rate,
+            self.state.commands.items.len != 0,
+            transparent_idle,
+        );
+        // Preserve low-rate ticking for pending feed/series deadlines even while playback overlay is transparent.
+        if (transparent_idle and !moving and ticking) {
+            status.low_rate = true;
+            self.pacer.status.low_rate = true;
+            self.pacer.was_low_rate = true;
+        }
+        self.frame_status = status.toMask();
     }
 
     fn forwardArtRequests(self: *VelvetEngine) void {
@@ -361,7 +397,7 @@ pub const VelvetEngine = struct {
 
     pub fn tryUploadTextureRgba(self: *VelvetEngine, key: []const u8, width: i32, height: i32, rgba: []const u8) bool {
         // Even a failed upload may have evicted an older texture first.
-        self.retained = null;
+        self.pacer.invalidate();
         self.renderer.uploadTextureRgba(key, width, height, rgba) catch |err| {
             std.log.warn("Velvet uploadTextureRgba failed: {}", .{err});
             return false;
@@ -380,7 +416,7 @@ pub const VelvetEngine = struct {
         levels: i32,
         data: []const u8,
     ) i32 {
-        self.retained = null;
+        self.pacer.invalidate();
         self.renderer.uploadTextureCompressed(key, width, height, gl_format, levels, data) catch |err| {
             std.log.warn("Velvet uploadTextureCompressed failed: {}", .{err});
             return switch (err) {
@@ -395,51 +431,6 @@ pub const VelvetEngine = struct {
 
     pub fn compressedArtFormats(self: *const VelvetEngine) i32 {
         return self.renderer.compressedArtFormats();
-    }
-};
-
-const FrameTelemetry = struct {
-    const window = 120;
-    frames: [window]u64 = undefined,
-    count: usize = 0,
-    seconds: f32 = 0,
-    update_ns: u64 = 0,
-    layout_ns: u64 = 0,
-    render_ns: u64 = 0,
-    draws: usize = 0,
-    text_draws: usize = 0,
-
-    fn record(self: *FrameTelemetry, dt: f32, update: u64, layout: u64, render: u64, renderer: *const render_mod.GlesRenderer) void {
-        self.frames[self.count] = update + layout + render;
-        self.count += 1;
-        // Preserve real wall-clock dt (up to 1 s) so 4 Hz low-rate windows report ~4.0 fps instead of 10.0.
-        self.seconds += std.math.clamp(dt, 0.0, 1.0);
-        self.update_ns += update;
-        self.layout_ns += layout;
-        self.render_ns += render;
-        self.draws += renderer.draws;
-        self.text_draws += renderer.text_draws;
-        if (self.count < window and self.seconds < 2.0) return;
-
-        const samples = self.frames[0..self.count];
-        std.mem.sort(u64, samples, {}, std.sort.asc(u64));
-        const n: f64 = @floatFromInt(self.count);
-        std.log.scoped(.VelvetPerf).info(
-            "fps={d:.1} frame_ms={d:.2}/{d:.2} (p50/p95) upd/lay/ren={d:.2}/{d:.2}/{d:.2} draws={d} text_draws={d} vram_mb={d:.1} textures={d}",
-            .{
-                n / @max(@as(f64, self.seconds), 0.001),
-                render_mod.nsToMs(samples[(self.count - 1) / 2]),
-                render_mod.nsToMs(samples[(self.count * 95 + 99) / 100 - 1]),
-                render_mod.nsToMs(self.update_ns) / n,
-                render_mod.nsToMs(self.layout_ns) / n,
-                render_mod.nsToMs(self.render_ns) / n,
-                self.draws / self.count,
-                self.text_draws / self.count,
-                @as(f64, @floatFromInt(renderer.textures.total_vram_bytes)) / (1024.0 * 1024.0),
-                renderer.textures.texture_count,
-            },
-        );
-        self.* = .{};
     }
 };
 

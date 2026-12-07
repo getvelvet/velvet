@@ -3,7 +3,7 @@ const dye = @import("dye.zig");
 const types = @import("types.zig");
 const clock = @import("clock.zig");
 
-const JsonScanner = @import("json_scan.zig").Scanner;
+const JsonScanner = @import("kiln-core").json.scan.Scanner;
 const payloads = @import("json_payloads.zig");
 
 pub const parseHomeSnapshot = payloads.parseHomeSnapshot;

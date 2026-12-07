@@ -1,5 +1,5 @@
 const std = @import("std");
-const clay = @import("clay_c.zig").c;
+const clay = @import("kiln").layout.clay.c;
 const core = @import("../core/core.zig");
 
 pub const VIRTUAL_WIDTH: f32 = 1920.0;

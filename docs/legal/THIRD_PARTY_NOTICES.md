@@ -9,7 +9,7 @@ Neither license grants rights to the Velvet name, the Notched Swatch mark, or ot
 
 This repository vendors or bundles the following third-party source libraries, generated runtime code, and font assets, each governed by its respective license. All of them are compatible with distributing Velvet under `AGPL-3.0-only` (and with the MIT-licensed protocol crate, which uses none of them):
 
-- **Clay** (zlib/libpng) and **`stb_truetype` / `stb_image_write`** (MIT or Unlicense) are permissive and GPL-compatible.
+- **Kiln** (MIT), **Clay** (zlib/libpng, bundled via Kiln), and **`stb_truetype`** (MIT or Unlicense) are permissive and GPL-compatible.
 - **Goose runtime** (Apache-2.0) can be combined into GPLv3-family works, including AGPLv3; its full license text stays with the generated code in [`GOOSE-LICENSE`](../../crates/velvet-ranker/generated/GOOSE-LICENSE).
 - **Fraunces, Plus Jakarta Sans, JetBrains Mono, Inter, Newsreader, and Noto Sans** (SIL OFL 1.1) may be bundled with software under any license, as long as the fonts aren't sold on their own.
 
@@ -17,9 +17,9 @@ This repository vendors or bundles the following third-party source libraries, g
 
 | Component | Version / Ref | Location | License | Scope |
 | :--- | :--- | :--- | :--- | :--- |
-| Clay | `0.14` | [`client-tv/engine/deps/clay.h`](../../client-tv/engine/deps/clay.h) | zlib/libpng | Shipped in TV engine & simulator |
-| `stb_truetype` | `1.28` | [`client-tv/engine/deps/stb_truetype.h`](../../client-tv/engine/deps/stb_truetype.h) | MIT or Public Domain (Unlicense) | Host-only build/simulator tool (excluded from Android `.so`) |
-| `stb_image_write` | `1.19` | [`client-tv/engine/deps/stb_image_write.h`](../../client-tv/engine/deps/stb_image_write.h) | MIT or Public Domain (Unlicense) | Host-only simulator PNG output |
+| Kiln | `v0.4.2` (`e205051`) | [`client-tv/engine/build.zig.zon`](../../client-tv/engine/build.zig.zon) (`0xBreadguy/kiln`) | MIT | TV engine micro-engine (`kiln`, `kiln-core`) across Android TV, simulator, and webOS Wasm32 |
+| Clay | `0.14` | Provided via Kiln `v0.4.2` (`deps/clay.h`) | zlib/libpng | Shipped in TV engine & simulator |
+| `stb_truetype` | `1.28` | [`client-tv/engine/deps/stb_truetype.h`](../../client-tv/engine/deps/stb_truetype.h) | MIT or Public Domain (Unlicense) | Host-only simulator synthetic Clearlogo tool (excluded from Android `.so`) |
 | Goose Runtime / Compiler | Runtime `ce832afee04f` / Compiler `96bc6e2` | [`crates/velvet-ranker/generated/ranker_goose.c`](../../crates/velvet-ranker/generated/ranker_goose.c) | Apache-2.0 | Compiled into `velvet-ranker` |
 | Fraunces | `1.000` (`SOFT=100`, `opsz=72`) | `client-tv/engine/assets/Fraunces-SoftSemiBold.ttf`, `client-tv/webos/fonts/fraunces-soft-semibold.woff2`, `web-remote/fonts/fraunces-variable.woff2`, `site/public/assets/fonts/fraunces-variable.woff2` | SIL OFL 1.1 | Brand display, wordmark, and editorial titles across TV engine, webOS, Web Remote, and `getvelvet.tv` |
 | Plus Jakarta Sans | `2.7` | `client-tv/engine/assets/PlusJakartaSans-{Regular,SemiBold,Bold}.ttf`, `client-tv/android/app/src/main/assets/fonts/PlusJakartaSans-{Regular,SemiBold}.ttf`, `client-tv/webos/fonts/plus-jakarta-sans-*.woff2`, `web-remote/fonts/plus-jakarta-sans-variable.woff2`, `site/public/assets/fonts/plus-jakarta-sans-variable.woff2` | SIL OFL 1.1 | Primary UI & display typeface across TV, webOS, Web Remote, and `getvelvet.tv` |
@@ -32,11 +32,18 @@ This repository vendors or bundles the following third-party source libraries, g
 
 ## Vendored Libraries & Generated Code
 
+### Kiln v0.4.2 (`e205051`)
+
+- **Upstream:** `https://github.com/0xBreadguy/kiln` (pinned in [`client-tv/engine/build.zig.zon`](../../client-tv/engine/build.zig.zon))
+- **Copyright:** `Copyright (c) 2026 BREAD (0xBreadguy)`
+- **License:** MIT License
+- **Usage:** Standalone Zig + Clay + GLES3/OpenGL micro-engine (`kiln` native/Android module and libc-free `kiln-core` module shared with LG webOS Wasm32).
+
 ### Clay v0.14
 
-- **Files:** [`client-tv/engine/deps/clay.h`](../../client-tv/engine/deps/clay.h)
+- **Source:** Provided via Kiln `v0.4.2` (`deps/clay.h`)
 - **Copyright:** `Copyright (c) 2024 Nic Barker`
-- **License:** zlib/libpng License (reproduced in [License Texts](#license-texts) below and embedded at the bottom of [`client-tv/engine/deps/clay.h`](../../client-tv/engine/deps/clay.h))
+- **License:** zlib/libpng License (reproduced in [License Texts](#license-texts) below)
 - **Usage:** Layout engine compiled into both `libvelvet_engine.so` (Android TV / Fire TV) and `velvet-sim` (Linux headless simulator).
 
 ### stb_truetype v1.28
@@ -44,14 +51,7 @@ This repository vendors or bundles the following third-party source libraries, g
 - **Files:** [`client-tv/engine/deps/stb_truetype.h`](../../client-tv/engine/deps/stb_truetype.h)
 - **Copyright:** `Copyright (c) 2017 Sean Barrett` (authored 2009–2021 by Sean Barrett / RAD Game Tools)
 - **License:** Dual-licensed under the MIT License or Public Domain (Unlicense) (full text embedded at the bottom of [`client-tv/engine/deps/stb_truetype.h`](../../client-tv/engine/deps/stb_truetype.h))
-- **Usage:** Host-only build and simulator tool (`velvet-bake-atlas` and `velvet-sim`). Excluded from Android `.so` builds via `-DVELVET_NO_STB_TRUETYPE`.
-
-### stb_image_write v1.19
-
-- **Files:** [`client-tv/engine/deps/stb_image_write.h`](../../client-tv/engine/deps/stb_image_write.h)
-- **Copyright:** `Copyright (c) 2017 Sean Barrett`
-- **License:** Dual-licensed under the MIT License or Public Domain (Unlicense) (full text embedded at the bottom of [`client-tv/engine/deps/stb_image_write.h`](../../client-tv/engine/deps/stb_image_write.h))
-- **Usage:** Host-only PNG output in `velvet-sim`; not compiled into Android targets.
+- **Usage:** Host-only simulator synthetic Clearlogo rasterizer in `velvet-sim` (and bundled inside Kiln's host-only `kiln-bake-atlas` build tool); excluded from Android `.so` builds.
 
 ### Goose Runtime (`ce832afee04f`) & Compiler (`96bc6e2`)
 

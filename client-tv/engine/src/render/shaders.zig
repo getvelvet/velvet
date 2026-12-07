@@ -1,38 +1,16 @@
 const std = @import("std");
-const gl = @import("gl.zig").c;
+const kiln_shaders = @import("kiln").gfx.shaders;
+const gl_mod = @import("kiln").gfx.gl;
+const gl = gl_mod.c;
 
-pub const QUAD_VERT_SRC =
-    \\#version 300 es
-    \\precision highp float;
-    \\
-    \\layout(location = 0) in vec2 aPos; // 0..1 unit quad
-    \\
-    \\uniform vec4 uRect;       // x, y, w, h in virtual 1920x1080 space
-    \\uniform vec2 uVirtualRes; // (1920.0, 1080.0)
-    \\
-    \\out vec2 vUv;
-    \\out vec2 vLocalPx;
-    \\
-    \\void main() {
-    \\    vUv = aPos;
-    \\    vLocalPx = aPos * uRect.zw;
-    \\    vec2 px = uRect.xy + vLocalPx;
-    \\    vec2 ndc = vec2(
-    \\        (px.x / uVirtualRes.x) * 2.0 - 1.0,
-    \\        1.0 - (px.y / uVirtualRes.y) * 2.0
-    \\    );
-    \\    gl_Position = vec4(ndc, 0.0, 1.0);
-    \\}
-;
+pub const QUAD_VERT_SRC = kiln_shaders.QUAD_VERT_SRC;
+pub const DITHER_GLSL = kiln_shaders.DITHER_GLSL;
 
-/// Interleaved gradient noise dither (+-1 LSB) — kills 8-bit banding on obsidian ramps — and a static
-/// warm film grain hash for atmospheric surfaces. Spliced into fragment shaders after the precision line.
-pub const DITHER_GLSL =
-    \\mediump float ign(highp vec2 p) { return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
-    \\mediump float grainHash(highp vec2 p) { highp vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
-    \\mediump vec3 dither8(mediump vec3 c) { return c + (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0); }
-    \\
-;
+pub const DecodedBinary = kiln_shaders.DecodedBinary;
+pub const programCacheKey = kiln_shaders.programCacheKey;
+pub const encodeCachedBinary = kiln_shaders.encodeCachedBinary;
+pub const decodeCachedBinary = kiln_shaders.decodeCachedBinary;
+pub const ProgramCache = kiln_shaders.ProgramCache;
 
 fn withDither(comptime body: []const u8) []const u8 {
     const head = "#version 300 es\nprecision mediump float;\n";
@@ -125,17 +103,7 @@ pub const SDF_RECT_FRAG_SRC = withDither("#define VARYING in\n" ++ SDF_VARYINGS 
     \\    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y) * 2.0 - 1.0;
     \\}
     \\
-    \\highp float sdRoundedBox(highp vec2 p, highp vec2 b, highp vec4 r) {
-    \\    // Flat rails and hairlines skip corner selection while keeping the same outside AA.
-    \\    highp float rad = 0.0;
-    \\    if (any(notEqual(r, vec4(0.0)))) {
-    \\        highp float corner = p.x > 0.0 ? (p.y > 0.0 ? r.z : r.y) : (p.y > 0.0 ? r.w : r.x);
-    \\        rad = min(corner, min(b.x, b.y));
-    \\    }
-    \\    highp vec2 q = abs(p) - b + vec2(rad);
-    \\    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - rad;
-    \\}
-    \\
+++ kiln_shaders.SD_ROUNDED_BOX_GLSL ++
     \\void main() {
     \\    highp vec2 halfSize = uBoxSize * 0.5;
     \\    highp vec2 center = vec2(uGlowMargin) + halfSize;
@@ -340,7 +308,7 @@ const CARD_VARYINGS =
     \\
 ;
 
-const MEDIA_CARD_VERT_SRC = "#version 300 es\nprecision highp float;\n#define VARYING out\n" ++ CARD_VARYINGS ++
+pub const MEDIA_CARD_VERT_SRC = "#version 300 es\nprecision highp float;\n#define VARYING out\n" ++ CARD_VARYINGS ++
     \\layout(location=0) in vec4 aRect;
     \\layout(location=1) in vec4 aGeometry; // size, margin, radius
     \\layout(location=2) in vec4 aLight;    // luminance, halo, breathing enabled, scrim
@@ -908,70 +876,6 @@ pub const ICON_FRAG_SRC =
     \\}
 ;
 
-/// 7. Crisp Alpha-Mask Text Glyph Shader
-pub const TEXT_VERT_SRC =
-    \\#version 300 es
-    \\precision highp float;
-    \\
-    \\layout(location = 0) in vec2 aPos;
-    \\layout(location = 1) in vec2 aUv;
-    \\layout(location = 2) in vec4 aColor;
-    \\
-    \\uniform vec2 uVirtualRes;
-    \\
-    \\out vec2 vUv;
-    \\flat out vec4 vColor;
-    \\
-    \\void main() {
-    \\    vUv = aUv;
-    \\    vColor = aColor;
-    \\    vec2 ndc = vec2(
-    \\        (aPos.x / uVirtualRes.x) * 2.0 - 1.0,
-    \\        1.0 - (aPos.y / uVirtualRes.y) * 2.0
-    \\    );
-    \\    gl_Position = vec4(ndc, 0.0, 1.0);
-    \\}
-;
-
-pub const TEXT_FRAG_SRC =
-    \\#version 300 es
-    \\precision mediump float;
-    \\
-    \\in highp vec2 vUv;
-    \\
-    \\uniform sampler2D uAtlas;
-    \\flat in vec4 vColor;
-    \\
-    \\out vec4 fragColor;
-    \\
-    \\void main() {
-    \\    float a = texture(uAtlas, vUv).r;
-    \\    fragColor = a < 0.004 ? vec4(0.0) : vec4(vColor.rgb, vColor.a * a);
-    \\}
-;
-
-/// 8. Linear Scrim Gradient Shader (Top/Bottom transparent HUD fade)
-pub const SCRIM_FRAG_SRC = withDither(
-    \\in highp vec2 vUv;
-    \\
-    \\uniform vec4 uColorA;
-    \\uniform vec4 uColorB;
-    \\uniform float uHorizontal;
-    \\
-    \\out vec4 fragColor;
-    \\
-    \\void main() {
-    \\    float t = (uHorizontal > 0.5) ? vUv.x : vUv.y;
-    \\    vec4 c = mix(uColorA, uColorB, smoothstep(0.0, 1.0, t));
-    \\    if (c.a < 0.002) {
-    \\        fragColor = vec4(0.0);
-    \\        return;
-    \\    }
-    \\    c.rgb += (ign(gl_FragCoord.xy) - 0.5) * (2.0 / 255.0) / max(c.a, 0.25);
-    \\    fragColor = c;
-    \\}
-);
-
 /// 9. Clearlogo: aspect-fit (alpha-bbox cropped at upload), mipmapped. Tint maps the logo's own
 /// luminance (normalised to its 5th..95th percentile) into warm ivory, preserving internal chrome,
 /// knock-outs and depth; dark studio wordmarks are inverted so they glow instead of vanishing.
@@ -1030,284 +934,25 @@ pub const GLASS_FRAG_SRC = withDither(MIX_BLUR_GLSL ++
     \\}
 );
 
-/// 10. Video hole: writes transparent black (alpha = 0) with blending disabled
-pub const VIDEO_HOLE_FRAG_SRC =
-    \\#version 300 es
-    \\precision mediump float;
-    \\
-    \\out vec4 fragColor;
-    \\
-    \\void main() {
-    \\    fragColor = vec4(0.0, 0.0, 0.0, 0.0);
-    \\}
-;
+/// Routes Kiln's `KSH1` shader binary cache into an isolated `<dir>/ksh1` subdirectory so an APK
+/// rollback can immediately reuse any prior `VSH1` binaries in `<dir>`.
+var isolated_dir_buf: [512]u8 = undefined;
 
-pub fn compileShader(shader_type: gl.GLenum, src: []const u8) !gl.GLuint {
-    const sh = gl.glCreateShader(shader_type);
-    if (sh == 0) return error.ShaderCreateFailed;
-
-    var ptrs = [_][*c]const gl.GLchar{src.ptr};
-    var lens = [_]gl.GLint{@intCast(src.len)};
-    gl.glShaderSource(sh, 1, &ptrs, &lens);
-    gl.glCompileShader(sh);
-
-    var ok: gl.GLint = 0;
-    gl.glGetShaderiv(sh, gl.GL_COMPILE_STATUS, &ok);
-    if (ok == 0) {
-        var log_buf: [1024]u8 = undefined;
-        var log_len: gl.GLsizei = 0;
-        gl.glGetShaderInfoLog(sh, log_buf.len, &log_len, &log_buf);
-        std.log.err("GLES shader compile failed: {s}", .{log_buf[0..@intCast(@max(log_len, 0))]});
-        gl.glDeleteShader(sh);
-        return error.ShaderCompileFailed;
-    }
-    return sh;
-}
-
-pub fn linkProgram(vert_src: []const u8, frag_src: []const u8) !gl.GLuint {
-    const vs = try compileShader(gl.GL_VERTEX_SHADER, vert_src);
-    defer gl.glDeleteShader(vs);
-    return linkWithVertexShader(vs, frag_src, false);
-}
-
-fn linkWithVertexShader(vs: gl.GLuint, frag_src: []const u8, retrievable: bool) !gl.GLuint {
-    const fs = try compileShader(gl.GL_FRAGMENT_SHADER, frag_src);
-    defer gl.glDeleteShader(fs);
-
-    const prog = gl.glCreateProgram();
-    if (prog == 0) return error.ProgramCreateFailed;
-    if (retrievable) {
-        gl.glProgramParameteri(prog, gl.GL_PROGRAM_BINARY_RETRIEVABLE_HINT, gl.GL_TRUE);
-    }
-    gl.glAttachShader(prog, vs);
-    gl.glAttachShader(prog, fs);
-    gl.glLinkProgram(prog);
-
-    var ok: gl.GLint = 0;
-    gl.glGetProgramiv(prog, gl.GL_LINK_STATUS, &ok);
-    if (ok == 0) {
-        var log_buf: [1024]u8 = undefined;
-        var log_len: gl.GLsizei = 0;
-        gl.glGetProgramInfoLog(prog, log_buf.len, &log_len, &log_buf);
-        std.log.err("GLES program link failed: {s}", .{log_buf[0..@intCast(@max(log_len, 0))]});
-        gl.glDeleteProgram(prog);
-        return error.ProgramLinkFailed;
-    }
-    return prog;
-}
-
-// =============================================================================
-// GLES 3.0 Program Binary Disk Cache (`glProgramBinary` / `glGetProgramBinary`)
-// =============================================================================
-const CACHE_MAGIC = "VSH1";
-const CACHE_HEADER_LEN: usize = 12; // 4B magic + u32 format + u32 binary_len
-const MAX_CACHED_BINARY_BYTES: usize = 4 * 1024 * 1024;
-
-var cache_dir_buf: [512]u8 = undefined;
-var cache_dir_len: usize = 0;
-
-/// Sets the directory where compiled GLES 3.0 program binaries are cached across launches.
-/// Call before `velvet_init` (safe to leave unset in headless/test runs).
 pub fn setCacheDir(dir: []const u8) void {
     const trimmed = std.mem.trimRight(u8, dir, "/");
-    if (trimmed.len == 0 or trimmed.len > cache_dir_buf.len) {
-        cache_dir_len = 0;
+    if (trimmed.len == 0) {
+        kiln_shaders.setCacheDir("");
         return;
     }
-    @memcpy(cache_dir_buf[0..trimmed.len], trimmed);
-    cache_dir_len = trimmed.len;
+    // Ensure parent exists before Kiln creates `<trimmed>/ksh1`.
+    std.fs.makeDirAbsolute(trimmed) catch {};
+    const sub = std.fmt.bufPrint(&isolated_dir_buf, "{s}/ksh1", .{trimmed}) catch {
+        kiln_shaders.setCacheDir("");
+        return;
+    };
+    kiln_shaders.setCacheDir(sub);
 }
 
 pub fn cacheDir() []const u8 {
-    return cache_dir_buf[0..cache_dir_len];
+    return kiln_shaders.cacheDir();
 }
-
-pub fn programCacheKey(driver_sig: []const u8, vert_src: []const u8, frag_src: []const u8) u64 {
-    var h = std.hash.Wyhash.init(0x5645_4C56_4554_5348); // "VELVETSH"
-    h.update(driver_sig);
-    h.update(&.{0});
-    h.update(vert_src);
-    h.update(&.{0});
-    h.update(frag_src);
-    return h.final();
-}
-
-pub const DecodedBinary = struct {
-    format: u32,
-    bytes: []const u8,
-};
-
-pub fn encodeCachedBinary(allocator: std.mem.Allocator, format: u32, binary: []const u8) ![]u8 {
-    if (binary.len == 0 or binary.len > MAX_CACHED_BINARY_BYTES) return error.InvalidBinarySize;
-    const out = try allocator.alloc(u8, CACHE_HEADER_LEN + binary.len);
-    @memcpy(out[0..4], CACHE_MAGIC);
-    std.mem.writeInt(u32, out[4..8], format, .little);
-    std.mem.writeInt(u32, out[8..12], @intCast(binary.len), .little);
-    @memcpy(out[CACHE_HEADER_LEN..], binary);
-    return out;
-}
-
-pub fn decodeCachedBinary(raw: []const u8) ?DecodedBinary {
-    if (raw.len <= CACHE_HEADER_LEN) return null;
-    if (!std.mem.eql(u8, raw[0..4], CACHE_MAGIC)) return null;
-    const format = std.mem.readInt(u32, raw[4..8], .little);
-    const bin_len = std.mem.readInt(u32, raw[8..12], .little);
-    if (bin_len == 0 or bin_len > MAX_CACHED_BINARY_BYTES) return null;
-    if (raw.len != CACHE_HEADER_LEN + bin_len) return null;
-    return .{ .format = format, .bytes = raw[CACHE_HEADER_LEN..] };
-}
-
-fn glStrSlice(name: gl.GLenum) []const u8 {
-    const p = gl.glGetString(name);
-    if (p == null) return "";
-    return std.mem.span(@as([*:0]const u8, @ptrCast(p)));
-}
-
-pub const ProgramCache = struct {
-    allocator: std.mem.Allocator,
-    enabled: bool = false,
-    dir: []const u8 = "",
-    driver_sig_buf: [384]u8 = undefined,
-    driver_sig_len: usize = 0,
-    /// Shared compiled `QUAD_VERT_SRC` (compiled at most once on cache misses, reused across all 11 quad shaders).
-    shared_quad_vs: gl.GLuint = 0,
-    hits: usize = 0,
-    misses: usize = 0,
-
-    pub fn init(allocator: std.mem.Allocator) ProgramCache {
-        var self = ProgramCache{ .allocator = allocator };
-        const dir = cacheDir();
-        if (dir.len == 0) return self;
-
-        var num_formats: gl.GLint = 0;
-        gl.glGetIntegerv(gl.GL_NUM_PROGRAM_BINARY_FORMATS, &num_formats);
-        if (num_formats <= 0) return self;
-
-        std.fs.makeDirAbsolute(dir) catch |err| switch (err) {
-            error.PathAlreadyExists => {},
-            else => return self,
-        };
-
-        var fbs = std.io.fixedBufferStream(&self.driver_sig_buf);
-        const w = fbs.writer();
-        w.print("{s}|{s}|{s}|{s}", .{
-            glStrSlice(gl.GL_VENDOR),
-            glStrSlice(gl.GL_RENDERER),
-            glStrSlice(gl.GL_VERSION),
-            glStrSlice(gl.GL_SHADING_LANGUAGE_VERSION),
-        }) catch {};
-        self.driver_sig_len = fbs.pos;
-        self.dir = dir;
-        self.enabled = self.driver_sig_len > 0;
-        return self;
-    }
-
-    pub fn deinit(self: *ProgramCache) void {
-        if (self.shared_quad_vs != 0) {
-            gl.glDeleteShader(self.shared_quad_vs);
-            self.shared_quad_vs = 0;
-        }
-    }
-
-    fn driverSig(self: *const ProgramCache) []const u8 {
-        return self.driver_sig_buf[0..self.driver_sig_len];
-    }
-
-    pub fn linkQuad(self: *ProgramCache, frag_src: []const u8) !gl.GLuint {
-        return self.link(QUAD_VERT_SRC, frag_src, true);
-    }
-
-    pub fn linkText(self: *ProgramCache, frag_src: []const u8) !gl.GLuint {
-        return self.link(TEXT_VERT_SRC, frag_src, false);
-    }
-
-    pub fn linkSdfRect(self: *ProgramCache) !gl.GLuint {
-        return self.link(SDF_RECT_VERT_SRC, SDF_RECT_FRAG_SRC, false);
-    }
-
-    pub fn linkCard(self: *ProgramCache) !gl.GLuint {
-        return self.link(MEDIA_CARD_VERT_SRC, MEDIA_CARD_FRAG_SRC, false);
-    }
-
-    fn link(self: *ProgramCache, vert_src: []const u8, frag_src: []const u8, is_quad: bool) !gl.GLuint {
-        var path_buf: [600]u8 = undefined;
-        var cache_path: ?[]const u8 = null;
-
-        if (self.enabled) {
-            const key = programCacheKey(self.driverSig(), vert_src, frag_src);
-            if (std.fmt.bufPrint(&path_buf, "{s}/vsh1_{x:0>16}.bin", .{ self.dir, key })) |path| {
-                cache_path = path;
-                if (self.tryLoadBinary(path)) |prog| {
-                    self.hits += 1;
-                    return prog;
-                }
-            } else |_| {}
-        }
-
-        self.misses += 1;
-        const prog = if (is_quad) blk: {
-            if (self.shared_quad_vs == 0) {
-                self.shared_quad_vs = try compileShader(gl.GL_VERTEX_SHADER, QUAD_VERT_SRC);
-            }
-            break :blk try linkWithVertexShader(self.shared_quad_vs, frag_src, self.enabled);
-        } else blk: {
-            const vs = try compileShader(gl.GL_VERTEX_SHADER, vert_src);
-            defer gl.glDeleteShader(vs);
-            break :blk try linkWithVertexShader(vs, frag_src, self.enabled);
-        };
-
-        if (cache_path) |path| {
-            self.trySaveBinary(prog, path);
-        }
-        return prog;
-    }
-
-    fn tryLoadBinary(self: *ProgramCache, path: []const u8) ?gl.GLuint {
-        const file = std.fs.openFileAbsolute(path, .{}) catch return null;
-        defer file.close();
-        const raw = file.readToEndAlloc(self.allocator, CACHE_HEADER_LEN + MAX_CACHED_BINARY_BYTES) catch return null;
-        defer self.allocator.free(raw);
-
-        const decoded = decodeCachedBinary(raw) orelse return null;
-        const prog = gl.glCreateProgram();
-        if (prog == 0) return null;
-        gl.glProgramBinary(prog, decoded.format, decoded.bytes.ptr, @intCast(decoded.bytes.len));
-        var ok: gl.GLint = 0;
-        gl.glGetProgramiv(prog, gl.GL_LINK_STATUS, &ok);
-        if (ok == 0) {
-            gl.glDeleteProgram(prog);
-            return null;
-        }
-        return prog;
-    }
-
-    fn trySaveBinary(self: *ProgramCache, prog: gl.GLuint, path: []const u8) void {
-        var bin_len: gl.GLint = 0;
-        gl.glGetProgramiv(prog, gl.GL_PROGRAM_BINARY_LENGTH, &bin_len);
-        if (bin_len <= 0 or @as(usize, @intCast(bin_len)) > MAX_CACHED_BINARY_BYTES) return;
-
-        const bin_buf = self.allocator.alloc(u8, @intCast(bin_len)) catch return;
-        defer self.allocator.free(bin_buf);
-
-        var actual_len: gl.GLsizei = 0;
-        var bin_fmt: gl.GLenum = 0;
-        gl.glGetProgramBinary(prog, bin_len, &actual_len, &bin_fmt, bin_buf.ptr);
-        if (actual_len <= 0 or actual_len > bin_len) return;
-
-        const encoded = encodeCachedBinary(self.allocator, bin_fmt, bin_buf[0..@intCast(actual_len)]) catch return;
-        defer self.allocator.free(encoded);
-
-        var tmp_buf: [620]u8 = undefined;
-        const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.tmp", .{path}) catch return;
-        const tmp_file = std.fs.createFileAbsolute(tmp_path, .{ .truncate = true }) catch return;
-        const wrote = tmp_file.writeAll(encoded);
-        tmp_file.close();
-        if (wrote) |_| {
-            std.fs.renameAbsolute(tmp_path, path) catch {
-                std.fs.deleteFileAbsolute(tmp_path) catch {};
-            };
-        } else |_| {
-            std.fs.deleteFileAbsolute(tmp_path) catch {};
-        }
-    }
-};

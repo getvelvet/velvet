@@ -114,6 +114,12 @@ for p in sorted(app_dir.rglob("*")):
     else:
         data_files[f"{prefix}/{rel.as_posix()}"] = p.read_bytes()
 
+# Ship third-party license notices (including Kiln MIT notice compiled into Wasm) inside standalone IPKs.
+notices_path = app_dir.parent.parent / "docs" / "legal" / "THIRD_PARTY_NOTICES.md"
+if not notices_path.is_file():
+    raise SystemExit(f"Missing required third-party notices file: {notices_path}")
+data_files[f"{prefix}/THIRD_PARTY_NOTICES.md"] = notices_path.read_bytes()
+
 data_tgz = make_tgz(data_files)
 control = (
     f"Package: {app_id}\n"

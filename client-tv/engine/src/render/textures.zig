@@ -1,5 +1,10 @@
+//! Velvet artwork texture cache wrapping `kiln.gfx.textures.TextureCache`.
+//! Preserves VET2 contract constants (verified by `scripts/check-contracts.py`), Clearlogo
+//! alpha-bbox cropping + luminance analysis, host retry queue, and fast cinema gradient fallbacks.
 const std = @import("std");
-const gl = @import("gl.zig").c;
+const kiln_gl = @import("kiln").gfx.gl;
+const gl = kiln_gl.c;
+const kiln_tex = @import("kiln").gfx.textures;
 const core = @import("../core/core.zig");
 
 /// Browse + Continue Watching + Popular + Genres + Episodes stay resident together (no evict/pop-in).
@@ -20,19 +25,10 @@ pub const RETRY_FRAMES: u64 = 360;
 const PENDING_QUEUE_CAP: usize = 32;
 const MAX_MISSING_LOGOS: usize = 160;
 
-pub const CachedTexture = struct {
-    key: []u8,
+pub const UploadedLogoRef = struct {
     tex_id: gl.GLuint,
     width: i32,
     height: i32,
-    vram_bytes: usize = 0,
-    last_used_frame: u64,
-    is_uploaded: bool, // true = real brain artwork, false = procedural cinema fallback
-    /// Content revision; bumps whenever new pixels land in `tex_id` (blur cache invalidation).
-    revision: u32 = 0,
-    /// Frame at which real art was last requested from the host (0 = not requested yet).
-    request_frame: u64 = 0,
-    // Clearlogo analysis (computed at upload over the cropped alpha bounding box)
     invert_luma: bool = false,
     luma_lo: f32 = 0.0,
     luma_hi: f32 = 1.0,
@@ -40,13 +36,22 @@ pub const CachedTexture = struct {
 
 pub const TexRef = struct { tex_id: gl.GLuint, revision: u32, is_uploaded: bool = false };
 
+const VelvetMeta = struct {
+    key: []u8,
+    is_uploaded: bool = false,
+    request_frame: u64 = 0,
+    last_used_frame: u64 = 0,
+    invert_luma: bool = false,
+    luma_lo: f32 = 0.0,
+    luma_hi: f32 = 1.0,
+};
+
 pub fn isClearlogoKey(key: []const u8) bool {
     return std.mem.indexOf(u8, key, "/clearlogo/") != null or std.mem.indexOf(u8, key, "/logo/") != null;
 }
 
 /// Backdrops (1280x720) are shown upscaled full-bleed or heavily blurred (240x135 linear-light Gaussian),
-/// so they skip the mip chain: -33% VRAM and no glGenerateMipmap stall. Measured on the real-art fixtures,
-/// the blurred result moves by at most 3/255 versus mipmapped sampling.
+/// so they skip the mip chain: -33% VRAM and no glGenerateMipmap stall.
 pub fn isBackdropKey(key: []const u8) bool {
     return std.mem.indexOf(u8, key, "/backdrop/") != null;
 }
@@ -54,67 +59,27 @@ pub fn isBackdropKey(key: []const u8) bool {
 /// Overflow-safe RGBA byte count for host-supplied dimensions (null when invalid or oversized).
 pub fn rgbaByteCount(width: i32, height: i32) ?usize {
     if (width <= 0 or height <= 0 or width > MAX_TEXTURE_EDGE or height > MAX_TEXTURE_EDGE) return null;
-    const px = std.math.mul(usize, @intCast(width), @intCast(height)) catch return null;
-    return std.math.mul(usize, px, 4) catch null;
+    return kiln_tex.rgbaByteCount(width, height);
 }
 
 /// Exact number of mip levels in a full chain down to 1x1.
-pub fn maxMipLevels(width: usize, height: usize) usize {
-    if (width == 0 or height == 0) return 0;
-    const max_dim: u32 = @intCast(@max(width, height));
-    return 32 - @clz(max_dim);
-}
+pub const maxMipLevels = kiln_tex.maxMipLevels;
 
 /// Overflow-safe byte count for one ETC2 RGB8 mip level (8 bytes per 4x4 block).
 pub fn etc2LevelBytes(width: usize, height: usize) ?usize {
     if (width == 0 or height == 0 or width > MAX_TEXTURE_EDGE or height > MAX_TEXTURE_EDGE) return null;
-    const bx = (width + 3) / 4;
-    const by = (height + 3) / 4;
-    const blocks = std.math.mul(usize, bx, by) catch return null;
-    return std.math.mul(usize, blocks, 8) catch return null;
+    return kiln_tex.etc2LevelBytes(width, height);
 }
 
 /// Overflow-safe total byte count for `levels` concatenated ETC2 RGB8 mip levels starting at `width x height`.
 pub fn etc2ByteCount(width: i32, height: i32, levels: i32) ?usize {
     if (width <= 0 or height <= 0 or width > MAX_TEXTURE_EDGE or height > MAX_TEXTURE_EDGE) return null;
-    const uw: usize = @intCast(width);
-    const uh: usize = @intCast(height);
-    const max_l = maxMipLevels(uw, uh);
-    if (levels <= 0 or @as(usize, @intCast(levels)) > max_l) return null;
-    var total: usize = 0;
-    var w = uw;
-    var h = uh;
-    for (0..@intCast(levels)) |_| {
-        const lvl = etc2LevelBytes(w, h) orelse return null;
-        total = std.math.add(usize, total, lvl) catch return null;
-        w = @max(1, w / 2);
-        h = @max(1, h / 2);
-    }
-    return total;
+    return kiln_tex.etc2ByteCount(width, height, levels);
 }
 
 /// Probes the active GLES3 context for hardware-supported compressed artwork formats.
 pub fn queryCompressedArtFormats() i32 {
-    var count: gl.GLint = 0;
-    gl.glGetIntegerv(gl.GL_NUM_COMPRESSED_TEXTURE_FORMATS, &count);
-    if (count <= 0) return 0;
-    const n: usize = @min(@as(usize, @intCast(count)), 128);
-    var formats: [128]gl.GLint = undefined;
-    if (@as(usize, @intCast(count)) <= formats.len) {
-        gl.glGetIntegerv(gl.GL_COMPRESSED_TEXTURE_FORMATS, &formats);
-        for (formats[0..n]) |fmt| {
-            if (fmt == GL_COMPRESSED_RGB8_ETC2) return COMPRESSED_FORMAT_BIT_ETC2_RGB8;
-        }
-        return 0;
-    }
-    // Drivers advertising >128 formats: allocate dynamically on C allocator.
-    const alloc = std.heap.c_allocator.alloc(gl.GLint, @intCast(count)) catch return 0;
-    defer std.heap.c_allocator.free(alloc);
-    gl.glGetIntegerv(gl.GL_COMPRESSED_TEXTURE_FORMATS, alloc.ptr);
-    for (alloc) |fmt| {
-        if (fmt == GL_COMPRESSED_RGB8_ETC2) return COMPRESSED_FORMAT_BIT_ETC2_RGB8;
-    }
-    return 0;
+    return if (kiln_gl.GlCaps.probe().has_etc2_rgb8) COMPRESSED_FORMAT_BIT_ETC2_RGB8 else 0;
 }
 
 pub const LogoAnalysis = struct {
@@ -135,13 +100,12 @@ pub fn analyzeLogo(rgba: []const u8, w: usize, h: usize) ?LogoAnalysis {
     var max_x: usize = 0;
     var max_y: usize = 0;
     var hist = [_]u32{0} ** 64;
-    // Integer Rec.709 luma (54 + 183 + 19 = 256, so white stays 255): no per-pixel float on ARMv7.
-    var luma_sum: u64 = 0; // sum(luma * alpha)
-    var weight_sum: u64 = 0; // sum(alpha)
+    var luma_sum: u64 = 0;
+    var weight_sum: u64 = 0;
     var count: u32 = 0;
     for (0..h) |y| {
         const row = rgba[y * w * 4 .. (y + 1) * w * 4];
-        var row_luma: u32 = 0; // <= 255 * 255 * MAX_TEXTURE_EDGE: fits u32
+        var row_luma: u32 = 0;
         var row_weight: u32 = 0;
         for (0..w) |x| {
             const a = row[x * 4 + 3];
@@ -166,7 +130,6 @@ pub fn analyzeLogo(rgba: []const u8, w: usize, h: usize) ?LogoAnalysis {
         @floatCast(@as(f64, @floatFromInt(luma_sum)) / (@as(f64, @floatFromInt(weight_sum)) * 255.0))
     else
         1.0;
-    // 5th / 95th percentile of opaque luminance (robust against anti-aliased edges)
     var lo: f32 = 0.0;
     var hi: f32 = 1.0;
     if (count > 0) {
@@ -199,39 +162,29 @@ pub fn analyzeLogo(rgba: []const u8, w: usize, h: usize) ?LogoAnalysis {
 
 pub const TextureCache = struct {
     allocator: std.mem.Allocator,
-    entries: std.StringHashMap(CachedTexture),
+    inner: *kiln_tex.TextureCache,
+    meta: std.StringHashMap(VelvetMeta),
     pending_loads: std.ArrayList([]u8),
-    frame_counter: u64 = 1,
-    revision_counter: u32 = 1,
-    total_vram_bytes: usize = 0,
-    texture_count: usize = 0,
     /// True when the latest render frame drew at least one still-missing artwork key.
     has_unloaded_art: bool = false,
-    /// True once the first compressed upload in this GL context passed `glGetError()`.
-    compressed_gl_verified: bool = false,
 
-    pub fn init(allocator: std.mem.Allocator) TextureCache {
+    /// Wraps `kiln.gfx.Renderer.textures` so Velvet and Kiln share a single VRAM budget and LRU.
+    pub fn initBorrowed(allocator: std.mem.Allocator, inner: *kiln_tex.TextureCache) TextureCache {
         return .{
             .allocator = allocator,
-            .entries = std.StringHashMap(CachedTexture).init(allocator),
+            .inner = inner,
+            .meta = std.StringHashMap(VelvetMeta).init(allocator),
             .pending_loads = std.ArrayList([]u8).init(allocator),
         };
     }
 
-    /// `gl_valid == false` skips GL deletes (EGL context already lost/replaced).
-    pub fn deinitEx(self: *TextureCache, gl_valid: bool) void {
-        var it = self.entries.iterator();
-        while (it.next()) |kv| {
-            if (gl_valid and kv.value_ptr.tex_id != 0) gl.glDeleteTextures(1, &kv.value_ptr.tex_id);
-            self.allocator.free(kv.value_ptr.key);
-        }
-        self.entries.deinit();
+    /// Frees Velvet-side metadata and pending queues; `inner` is owned and freed by `kiln.gfx.Renderer`.
+    pub fn deinit(self: *TextureCache) void {
+        var it = self.meta.iterator();
+        while (it.next()) |kv| self.allocator.free(kv.value_ptr.key);
+        self.meta.deinit();
         for (self.pending_loads.items) |k| self.allocator.free(k);
         self.pending_loads.deinit();
-    }
-
-    pub fn deinit(self: *TextureCache) void {
-        self.deinitEx(true);
     }
 
     pub fn popPendingLoad(self: *TextureCache) ?[]u8 {
@@ -239,15 +192,53 @@ pub const TextureCache = struct {
         return self.pending_loads.orderedRemove(0);
     }
 
-    pub fn nextFrame(self: *TextureCache) void {
-        self.frame_counter += 1;
+    pub fn resetFrameFlags(self: *TextureCache) void {
         self.has_unloaded_art = false;
     }
 
-    fn nextRevision(self: *TextureCache) u32 {
-        self.revision_counter +%= 1;
-        if (self.revision_counter == 0) self.revision_counter = 1;
-        return self.revision_counter;
+    pub fn revisionCounter(self: *const TextureCache) u32 {
+        return self.inner.revision_counter;
+    }
+
+    pub fn frameCounter(self: *const TextureCache) u64 {
+        return self.inner.frame_counter;
+    }
+
+    pub fn totalVramBytes(self: *const TextureCache) usize {
+        return self.inner.total_vram_bytes;
+    }
+
+    pub fn textureCount(self: *const TextureCache) usize {
+        return self.inner.texture_count;
+    }
+
+    fn upsertMeta(self: *TextureCache, key: []const u8) !*VelvetMeta {
+        if (self.meta.getPtr(key)) |m| {
+            m.last_used_frame = self.inner.frame_counter;
+            return m;
+        }
+        // Keep metadata bounded by evicting stale unbacked placeholder keys when over cap.
+        if (self.meta.count() >= MAX_TEXTURES + MAX_MISSING_LOGOS) {
+            var oldest: ?*const VelvetMeta = null;
+            var it = self.meta.valueIterator();
+            while (it.next()) |m| {
+                if (self.inner.entries.get(m.key) == null and (oldest == null or m.last_used_frame < oldest.?.last_used_frame)) {
+                    oldest = m;
+                }
+            }
+            if (oldest) |m| {
+                const stale = m.key;
+                _ = self.meta.remove(stale);
+                self.allocator.free(stale);
+            }
+        }
+        const owned = try self.allocator.dupe(u8, key);
+        errdefer self.allocator.free(owned);
+        try self.meta.put(owned, .{
+            .key = owned,
+            .last_used_frame = self.inner.frame_counter,
+        });
+        return self.meta.getPtr(owned).?;
     }
 
     /// Uploads straight-alpha RGBA artwork (top row first) keyed by artwork path.
@@ -257,84 +248,31 @@ pub const TextureCache = struct {
         if (rgba.len < expected) return error.TextureDataTooShort;
         if (key.len == 0) return error.EmptyTextureKey;
 
-        var sub_x: usize = 0;
-        var sub_y: usize = 0;
-        var up_w: usize = @intCast(width);
-        var up_h: usize = @intCast(height);
+        var rect = kiln_tex.SubRect{ .x = 0, .y = 0, .w = width, .h = height };
         var logo: ?LogoAnalysis = null;
         if (isClearlogoKey(key)) {
-            logo = analyzeLogo(rgba[0..expected], up_w, up_h);
+            logo = analyzeLogo(rgba[0..expected], @intCast(width), @intCast(height));
             if (logo) |l| {
-                sub_x = l.x0;
-                sub_y = l.y0;
-                up_w = l.w;
-                up_h = l.h;
+                rect = .{
+                    .x = @intCast(l.x0),
+                    .y = @intCast(l.y0),
+                    .w = @intCast(l.w),
+                    .h = @intCast(l.h),
+                };
             }
         }
 
-        const use_mipmaps = !isBackdropKey(key);
-        var incoming_vram = up_w * up_h * 4;
-        if (use_mipmaps) {
-            var w = up_w;
-            var h = up_h;
-            while (w > 1 or h > 1) {
-                w = @max(1, w / 2);
-                h = @max(1, h / 2);
-                incoming_vram += w * h * 4;
-            }
-        }
-
-        if (incoming_vram > MAX_VRAM_BYTES) return error.TextureBudgetExceeded;
-
-        // Protect the destination entry while evicting and credit its existing storage.
-        const existing = self.entries.getPtr(key);
-        const extra_vram = incoming_vram -| if (existing) |e| e.vram_bytes else 0;
-        const extra_slot: usize = if (existing != null and existing.?.tex_id != 0) 0 else 1;
-        if (!self.evictForBudget(key, extra_slot, extra_vram)) return error.TextureBudgetExceeded;
-
-        var owned_key: ?[]u8 = null;
-        if (existing == null) {
-            owned_key = try self.allocator.dupe(u8, key);
-            errdefer self.allocator.free(owned_key.?);
-            try self.entries.ensureUnusedCapacity(1);
-        }
-
-        errdefer if (owned_key) |k| self.allocator.free(k);
-        var tid: gl.GLuint = if (existing) |e| e.tex_id else 0;
-        if (tid == 0) gl.glGenTextures(1, &tid);
-        if (tid == 0) {
-            return error.GlTextureCreateFailed;
-        }
-        // No glGetError() here: it forces a full GPU pipeline flush on Mali for every poster. Size, edge and
-        // buffer length are validated above, so glTexImage2D gets only well-formed input.
-        uploadSubImage(tid, rgba.ptr, @intCast(width), sub_x, sub_y, up_w, up_h, use_mipmaps);
-
-        const rev = self.nextRevision();
-        const entry: *CachedTexture = if (existing) |e| e else blk: {
-            self.entries.putAssumeCapacity(owned_key.?, .{
-                .key = owned_key.?,
-                .tex_id = tid,
-                .width = 0,
-                .height = 0,
-                .vram_bytes = 0,
-                .last_used_frame = self.frame_counter - 1,
-                .is_uploaded = true,
-            });
-            break :blk self.entries.getPtr(owned_key.?).?;
-        };
-        self.total_vram_bytes = self.total_vram_bytes -| entry.vram_bytes + incoming_vram;
-        self.texture_count += extra_slot;
-        entry.tex_id = tid;
-        entry.width = @intCast(up_w);
-        entry.height = @intCast(up_h);
-        entry.vram_bytes = incoming_vram;
-        entry.is_uploaded = true;
-        entry.revision = rev;
-        entry.request_frame = 0;
+        _ = try self.inner.uploadRgbaSubRect(key, width, height, rect, rgba, .{
+            .mipmaps = !isBackdropKey(key),
+            .heavy_evict_first = isBackdropKey(key),
+        });
+        const m = try self.upsertMeta(key);
+        m.is_uploaded = true;
+        m.request_frame = 0;
         if (logo) |l| {
-            entry.invert_luma = l.invert;
-            entry.luma_lo = l.luma_lo;
-            entry.luma_hi = l.luma_hi;
+            m.invert_luma = l.invert;
+            m.luma_lo = l.luma_lo;
+            m.luma_hi = l.luma_hi;
         }
     }
 
@@ -352,70 +290,12 @@ pub const TextureCache = struct {
         if (key.len == 0) return error.EmptyTextureKey;
         if (isClearlogoKey(key)) return error.ClearlogoRequiresRgba;
         if (gl_format != GL_COMPRESSED_RGB8_ETC2) return error.UnsupportedCompressedFormat;
-        const expected = etc2ByteCount(width, height, levels) orelse return error.InvalidTextureSize;
-        if (data.len != expected) return error.TextureDataSizeMismatch;
+        if (etc2ByteCount(width, height, levels) == null) return error.InvalidTextureSize;
 
-        const incoming_vram = expected;
-        if (incoming_vram > MAX_VRAM_BYTES) return error.TextureBudgetExceeded;
-
-        const existing = self.entries.getPtr(key);
-        const extra_vram = incoming_vram -| if (existing) |e| e.vram_bytes else 0;
-        const extra_slot: usize = if (existing != null and existing.?.tex_id != 0) 0 else 1;
-        if (!self.evictForBudget(key, extra_slot, extra_vram)) return error.TextureBudgetExceeded;
-
-        var owned_key: ?[]u8 = null;
-        if (existing == null) {
-            owned_key = try self.allocator.dupe(u8, key);
-            errdefer self.allocator.free(owned_key.?);
-            try self.entries.ensureUnusedCapacity(1);
-        }
-
-        errdefer if (owned_key) |k| self.allocator.free(k);
-        // Immutable glTexStorage2D cannot be called twice on one texture ID, so always allocate
-        // a fresh texture object and delete any prior ID for this key once the upload succeeds.
-        var tid: gl.GLuint = 0;
-        gl.glGenTextures(1, &tid);
-        if (tid == 0) return error.GlTextureCreateFailed;
-
-        // Clear any pre-existing error once before the first compressed upload in
-        // this context so a driver rejection surfaces cleanly and falls back to RGBA.
-        if (!self.compressed_gl_verified) {
-            while (gl.glGetError() != gl.GL_NO_ERROR) {}
-        }
-        uploadCompressedLevels(tid, @intCast(width), @intCast(height), @intCast(gl_format), @intCast(levels), data);
-        if (!self.compressed_gl_verified) {
-            if (gl.glGetError() != gl.GL_NO_ERROR) {
-                gl.glDeleteTextures(1, &tid);
-                return error.GlCompressedUploadFailed;
-            }
-            self.compressed_gl_verified = true;
-        }
-        if (existing) |e| {
-            if (e.tex_id != 0) gl.glDeleteTextures(1, &e.tex_id);
-        }
-
-        const rev = self.nextRevision();
-        const entry: *CachedTexture = if (existing) |e| e else blk: {
-            self.entries.putAssumeCapacity(owned_key.?, .{
-                .key = owned_key.?,
-                .tex_id = tid,
-                .width = 0,
-                .height = 0,
-                .vram_bytes = 0,
-                .last_used_frame = self.frame_counter - 1,
-                .is_uploaded = true,
-            });
-            break :blk self.entries.getPtr(owned_key.?).?;
-        };
-        self.total_vram_bytes = self.total_vram_bytes -| entry.vram_bytes + incoming_vram;
-        self.texture_count += extra_slot;
-        entry.tex_id = tid;
-        entry.width = width;
-        entry.height = height;
-        entry.vram_bytes = incoming_vram;
-        entry.is_uploaded = true;
-        entry.revision = rev;
-        entry.request_frame = 0;
+        _ = try self.inner.uploadCompressedEtc2(key, width, height, levels, data, isBackdropKey(key));
+        const m = try self.upsertMeta(key);
+        m.is_uploaded = true;
+        m.request_frame = 0;
     }
 
     fn alreadyQueued(self: *const TextureCache, key: []const u8) bool {
@@ -425,7 +305,6 @@ pub const TextureCache = struct {
         return false;
     }
 
-    /// Queues a host request; returns true only when the request is (or already was) enqueued.
     fn requestLoad(self: *TextureCache, key: []const u8) bool {
         if (!(std.mem.startsWith(u8, key, "/") or std.mem.startsWith(u8, key, "http"))) return false;
         if (self.alreadyQueued(key)) return true;
@@ -438,49 +317,37 @@ pub const TextureCache = struct {
         return true;
     }
 
-    /// Re-requests a visible, still-missing artwork after a backoff (or immediately if never enqueued).
-    fn maybeRetry(self: *TextureCache, entry: *CachedTexture) void {
-        if (entry.is_uploaded) return;
+    fn maybeRetry(self: *TextureCache, m: *VelvetMeta) void {
+        if (m.is_uploaded) return;
         self.has_unloaded_art = true;
-        if (entry.request_frame != 0 and self.frame_counter -% entry.request_frame < RETRY_FRAMES) return;
-        if (self.requestLoad(entry.key)) entry.request_frame = self.frame_counter;
+        if (m.request_frame != 0 and self.inner.frame_counter -% m.request_frame < RETRY_FRAMES) return;
+        if (self.requestLoad(m.key)) m.request_frame = self.inner.frame_counter;
     }
 
     /// Returns real uploaded artwork only (e.g. Clearlogos). On a miss it requests the art from the host
-    /// and reserves a zero-texture placeholder; visible misses retry with backoff instead of sticking.
-    pub fn lookupUploaded(self: *TextureCache, key: []const u8) ?*const CachedTexture {
+    /// and tracks retry backoff.
+    pub fn lookupUploaded(self: *TextureCache, key: []const u8) ?UploadedLogoRef {
         if (key.len == 0) return null;
-        if (self.entries.getPtr(key)) |entry| {
-            entry.last_used_frame = self.frame_counter;
-            if (entry.is_uploaded and entry.tex_id != 0) return entry;
-            self.maybeRetry(entry);
-            return null;
-        }
-        if (self.entries.count() - self.texture_count >= MAX_MISSING_LOGOS) {
-            var oldest: ?*const CachedTexture = null;
-            var entries = self.entries.valueIterator();
-            while (entries.next()) |entry| {
-                if (entry.tex_id == 0 and (oldest == null or entry.last_used_frame < oldest.?.last_used_frame)) oldest = entry;
+        if (self.inner.lookup(key)) |ref| {
+            if (self.meta.getPtr(key)) |m| {
+                m.last_used_frame = self.inner.frame_counter;
+                if (m.is_uploaded) {
+                    return .{
+                        .tex_id = ref.tex_id,
+                        .width = ref.width,
+                        .height = ref.height,
+                        .invert_luma = m.invert_luma,
+                        .luma_lo = m.luma_lo,
+                        .luma_hi = m.luma_hi,
+                    };
+                }
+                self.maybeRetry(m);
+                return null;
             }
-            if (oldest) |entry| {
-                const stale_key = entry.key;
-                _ = self.entries.remove(stale_key);
-                self.allocator.free(stale_key);
-            }
         }
-        const owned_key = self.allocator.dupe(u8, key) catch return null;
-        self.entries.put(owned_key, .{
-            .key = owned_key,
-            .tex_id = 0,
-            .width = 0,
-            .height = 0,
-            .last_used_frame = self.frame_counter,
-            .is_uploaded = false,
-        }) catch {
-            self.allocator.free(owned_key);
-            return null;
-        };
-        if (self.entries.getPtr(key)) |entry| self.maybeRetry(entry);
+        const m = self.upsertMeta(key) catch return null;
+        m.is_uploaded = false;
+        self.maybeRetry(m);
         return null;
     }
 
@@ -500,170 +367,34 @@ pub const TextureCache = struct {
         else
             std.fmt.bufPrint(&proc_key_buf, "proc:{x}:{s}", .{ seed, if (is_landscape) "L" else "P" }) catch "proc:default";
 
-        const existing = self.entries.getPtr(cache_key);
-        if (existing) |entry| {
-            entry.last_used_frame = self.frame_counter;
-            if (entry.tex_id != 0) {
-                if (key.len > 0) self.maybeRetry(entry);
-                return .{ .tex_id = entry.tex_id, .revision = entry.revision, .is_uploaded = entry.is_uploaded };
+        if (self.inner.lookup(cache_key)) |ref| {
+            var is_up = false;
+            if (self.meta.getPtr(cache_key)) |m| {
+                m.last_used_frame = self.inner.frame_counter;
+                is_up = m.is_uploaded;
+                if (key.len > 0) self.maybeRetry(m);
             }
+            return .{ .tex_id = ref.tex_id, .revision = ref.revision, .is_uploaded = is_up };
         }
 
-        // Keep fallback synthesis tiny (24x14 / 16x24) so uncached tiles never stall the GL thread.
         const w: usize = if (is_landscape) 24 else 16;
         const h: usize = if (is_landscape) 14 else 24;
         var pixels_buf: [24 * 24 * 4]u8 = undefined;
         const pixels = pixels_buf[0 .. w * h * 4];
         generateFastCinemaGradient(pixels, w, h, seed, focus_rgb, ambient_rgb);
 
-        const bytes = pixels.len;
-        if (!self.evictForBudget(cache_key, 1, bytes)) return .{ .tex_id = 0, .revision = 0 };
-        const owned_key = if (existing == null) self.allocator.dupe(u8, cache_key) catch return .{ .tex_id = 0, .revision = 0 } else null;
-        if (owned_key) |k| self.entries.ensureUnusedCapacity(1) catch {
-            self.allocator.free(k);
-            return .{ .tex_id = 0, .revision = 0 };
-        };
-        var tid: gl.GLuint = 0;
-        gl.glGenTextures(1, &tid);
-        if (tid == 0) {
-            if (owned_key) |k| self.allocator.free(k);
-            return .{ .tex_id = 0, .revision = 0 };
-        }
-        uploadSubImage(tid, pixels.ptr, w, 0, 0, w, h, false);
-        const rev = self.nextRevision();
-        const entry = existing orelse self.entries.getOrPutAssumeCapacity(owned_key.?).value_ptr;
-        entry.* = .{
-            .key = if (existing) |old| old.key else owned_key.?,
-            .tex_id = tid,
-            .width = @intCast(w),
-            .height = @intCast(h),
-            .vram_bytes = bytes,
-            .last_used_frame = self.frame_counter,
-            .is_uploaded = false,
-            .revision = rev,
-            .request_frame = if (existing) |old| old.request_frame else 0,
-        };
-        self.texture_count += 1;
-        self.total_vram_bytes += bytes;
-        if (key.len > 0) self.maybeRetry(entry);
-        return .{ .tex_id = tid, .revision = rev };
-    }
+        const ref = self.inner.uploadRgba(cache_key, @intCast(w), @intCast(h), pixels, .{
+            .mipmaps = false,
+            .heavy_evict_first = false,
+        }) catch return .{ .tex_id = 0, .revision = 0 };
 
-    /// Evicts oldest offscreen textures until both slot count (`MAX_TEXTURES`) and VRAM (`MAX_VRAM_BYTES`)
-    /// have headroom. Under VRAM pressure, evicts offscreen 1280x720 backdrops first so posters stay hot.
-    fn evictForBudget(self: *TextureCache, keep: []const u8, add_slots: usize, add_bytes: usize) bool {
-        if (add_bytes > MAX_VRAM_BYTES) return false;
-        while (self.texture_count + add_slots > MAX_TEXTURES or self.total_vram_bytes + add_bytes > MAX_VRAM_BYTES) {
-            const vram_pressure = self.total_vram_bytes + add_bytes > MAX_VRAM_BYTES;
-            var best_key: ?[]const u8 = null;
-            var best_is_heavy = false;
-            var oldest_frame: u64 = std.math.maxInt(u64);
-            var it = self.entries.iterator();
-            while (it.next()) |kv| {
-                // Never evict something drawn this frame (keeps a stationary wall resident).
-                if (kv.value_ptr.tex_id == 0 or kv.value_ptr.last_used_frame >= self.frame_counter or
-                    std.mem.eql(u8, kv.key_ptr.*, keep)) continue;
-                const heavy = vram_pressure and (isBackdropKey(kv.key_ptr.*) or kv.value_ptr.vram_bytes >= 2 * 1024 * 1024);
-                const better = if (best_key == null)
-                    true
-                else if (heavy != best_is_heavy)
-                    heavy
-                else
-                    kv.value_ptr.last_used_frame < oldest_frame;
-                if (better) {
-                    best_key = kv.key_ptr.*;
-                    best_is_heavy = heavy;
-                    oldest_frame = kv.value_ptr.last_used_frame;
-                }
-            }
-            const victim = best_key orelse return false;
-            if (self.entries.fetchRemove(victim)) |removed| {
-                self.total_vram_bytes -|= removed.value.vram_bytes;
-                gl.glDeleteTextures(1, &removed.value.tex_id);
-                self.texture_count -= 1;
-                _ = self.nextRevision();
-                self.allocator.free(removed.value.key);
-            } else unreachable;
-        }
-        return true;
+        if (self.upsertMeta(cache_key)) |m| {
+            m.is_uploaded = false;
+            if (key.len > 0) self.maybeRetry(m);
+        } else |_| {}
+        return .{ .tex_id = ref.tex_id, .revision = ref.revision, .is_uploaded = false };
     }
 };
-
-/// Uploads a (sub-)rectangle of a top-row-first RGBA image. Posters, landscapes/stills and Clearlogos get a
-/// full mip chain (trilinear minification: no shimmer on 2x-minified art); backdrops do not.
-fn uploadSubImage(tid: gl.GLuint, ptr: [*]const u8, row_len: usize, x0: usize, y0: usize, w: usize, h: usize, mipmaps: bool) void {
-    gl.glBindTexture(gl.GL_TEXTURE_2D, tid);
-    gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 1);
-    gl.glPixelStorei(gl.GL_UNPACK_ROW_LENGTH, @intCast(row_len));
-    gl.glPixelStorei(gl.GL_UNPACK_SKIP_PIXELS, @intCast(x0));
-    gl.glPixelStorei(gl.GL_UNPACK_SKIP_ROWS, @intCast(y0));
-    gl.glTexImage2D(gl.GL_TEXTURE_2D, 0, gl.GL_RGBA8, @intCast(w), @intCast(h), 0, gl.GL_RGBA, gl.GL_UNSIGNED_BYTE, ptr);
-    gl.glPixelStorei(gl.GL_UNPACK_ROW_LENGTH, 0);
-    gl.glPixelStorei(gl.GL_UNPACK_SKIP_PIXELS, 0);
-    gl.glPixelStorei(gl.GL_UNPACK_SKIP_ROWS, 0);
-    gl.glPixelStorei(gl.GL_UNPACK_ALIGNMENT, 4);
-    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_BASE_LEVEL, 0);
-    if (mipmaps) {
-        const max_level: gl.GLint = @intCast(maxMipLevels(w, h) -| 1);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, max_level);
-        gl.glGenerateMipmap(gl.GL_TEXTURE_2D);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR_MIPMAP_LINEAR);
-    } else {
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, 0);
-        gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MIN_FILTER, gl.GL_LINEAR);
-    }
-    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
-    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);
-    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
-}
-
-fn uploadCompressedLevels(
-    tid: gl.GLuint,
-    width: usize,
-    height: usize,
-    gl_format: gl.GLenum,
-    levels: usize,
-    data: []const u8,
-) void {
-    gl.glBindTexture(gl.GL_TEXTURE_2D, tid);
-    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_BASE_LEVEL, 0);
-    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAX_LEVEL, @intCast(levels - 1));
-    gl.glTexParameteri(
-        gl.GL_TEXTURE_2D,
-        gl.GL_TEXTURE_MIN_FILTER,
-        if (levels > 1) gl.GL_LINEAR_MIPMAP_LINEAR else gl.GL_LINEAR,
-    );
-    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_MAG_FILTER, gl.GL_LINEAR);
-    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_S, gl.GL_CLAMP_TO_EDGE);
-    gl.glTexParameteri(gl.GL_TEXTURE_2D, gl.GL_TEXTURE_WRAP_T, gl.GL_CLAMP_TO_EDGE);
-    gl.glTexStorage2D(
-        gl.GL_TEXTURE_2D,
-        @intCast(levels),
-        gl_format,
-        @intCast(width),
-        @intCast(height),
-    );
-    var w = width;
-    var h = height;
-    var offset: usize = 0;
-    for (0..levels) |level| {
-        const level_bytes = etc2LevelBytes(w, h) orelse unreachable;
-        gl.glCompressedTexSubImage2D(
-            gl.GL_TEXTURE_2D,
-            @intCast(level),
-            0,
-            0,
-            @intCast(w),
-            @intCast(h),
-            gl_format,
-            @intCast(level_bytes),
-            data.ptr + offset,
-        );
-        offset += level_bytes;
-        w = @max(1, w / 2);
-        h = @max(1, h / 2);
-    }
-}
 
 pub fn hashF(x: u32) f32 {
     var v = x;
@@ -676,7 +407,6 @@ pub fn hashF(x: u32) f32 {
 }
 
 /// Ultra-fast (<0.05 ms on ARMv7) atmospheric velvet fallback gradient.
-/// Upscaled with GL_LINEAR so uncached tiles never cause a single dropped frame.
 fn generateFastCinemaGradient(
     out: []u8,
     w: usize,

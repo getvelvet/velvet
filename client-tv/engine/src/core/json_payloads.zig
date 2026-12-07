@@ -2,7 +2,7 @@
 //! are decoded as they arrive, in any order, and unrecognized values are skipped.
 const std = @import("std");
 const types = @import("types.zig");
-const wire = @import("json_cursor.zig");
+const wire = @import("kiln-core").json.cursor;
 const Cursor = wire.Cursor;
 const Object = wire.Object;
 const Array = wire.Array;
@@ -42,7 +42,7 @@ fn objectList(r: *Cursor, comptime T: type, comptime read: fn (*Cursor, *T) Erro
 fn enumText(r: *Cursor, comptime T: type, comptime max_len: usize) Error!T {
     const s = try r.text();
     var buf: [max_len]u8 = undefined;
-    return T.fromStr(if (s.len <= buf.len) s.view(&buf) else "");
+    return T.fromStr(if (s.len <= buf.len) try s.view(&buf) else "");
 }
 
 fn defaultString(a: Allocator, s: *[]u8, fallback: []const u8) Error!void {
@@ -280,7 +280,7 @@ fn mediaItem(r: *Cursor, out: *types.MediaItem) Error!void {
         .print_ready => {
             const s = try r.text();
             var buf: [8]u8 = undefined;
-            out.print_ready = s.len == buf.len and std.mem.eql(u8, s.view(&buf), "4K ready");
+            out.print_ready = s.len == buf.len and std.mem.eql(u8, try s.view(&buf), "4K ready");
         },
         .saved => out.saved = (try r.boolean()) orelse false,
         .airing => out.airing = try airing(r),
@@ -313,14 +313,14 @@ const ConnectionFields = struct {
         const temp = scratch.get();
         const name = try textView(self.name, temp);
         defer if (self.name.raw.len != self.name.len) temp.free(name);
-        return types.ConnectionRef.init(role, self.kind.view(&kind_buf), self.id.view(&id_buf), name, self.titles);
+        return types.ConnectionRef.init(role, try self.kind.view(&kind_buf), try self.id.view(&id_buf), name, self.titles);
     }
 };
 
 fn roleValue(r: *Cursor) Error!?types.ConnectionRole {
     const s = try r.text();
     var buf: [16]u8 = undefined;
-    return if (s.len <= buf.len) types.ConnectionRole.fromWire(s.view(&buf)) else null;
+    return if (s.len <= buf.len) types.ConnectionRole.fromWire(try s.view(&buf)) else null;
 }
 
 fn connection(r: *Cursor) Error!?types.ConnectionRef {
