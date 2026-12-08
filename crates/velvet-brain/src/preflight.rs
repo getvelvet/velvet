@@ -1332,7 +1332,9 @@ pub fn truth_and_language_from_facts(
         // Within one codec the TV takes the default track, then the most channels.
         let slot = &mut choice.per_codec[bit.trailing_zeros() as usize];
         *slot = (*slot).max((track.is_default, channels));
-        if matches!(codec, AudioCodec::Ac3 | AudioCodec::Dts | AudioCodec::Pcm) {
+        if matches!(codec, AudioCodec::Ac3 | AudioCodec::Dts)
+            || (codec == AudioCodec::Pcm && (1..=2).contains(&channels))
+        {
             choice.optical_channels = choice.optical_channels.max(channels);
         }
         if matches!(
@@ -1420,8 +1422,17 @@ pub struct PlaybackAttempt {
     pub info_hash: String,
     pub file_key: i64,
     pub device_model: String,
+    pub owner: Option<String>,
     pub reported: bool,
     pub(crate) adapter: Option<crate::adapters::byte_truth::Key>,
+}
+
+/// Result of claiming an attempt for `POST /api/v1/playback/outcome`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClaimAttempt {
+    Claimed(PlaybackAttempt),
+    Missing,
+    Forbidden,
 }
 
 /// Bounded insertion-ordered map (oldest evicted first).
@@ -1679,11 +1690,23 @@ impl PreflightService {
 
     /// Register a play and return its attempt id for outcome reports.
     pub fn register_attempt(&self, info_hash: &str, file_key: i64, device_model: &str) -> String {
+        self.register_attempt_for(info_hash, file_key, device_model, None)
+    }
+
+    /// Register a play scoped to an optional enrolled principal owner (`tv:<id>` / `remote:<hash>`).
+    pub fn register_attempt_for(
+        &self,
+        info_hash: &str,
+        file_key: i64,
+        device_model: &str,
+        owner: Option<&str>,
+    ) -> String {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let attempt = PlaybackAttempt {
             info_hash: normalize_hash(info_hash),
             file_key,
             device_model: device_model.to_string(),
+            owner: owner.map(str::to_owned),
             reported: false,
             adapter: None,
         };
@@ -1705,13 +1728,29 @@ impl PreflightService {
     /// Claim the single terminal report an attempt may make. `None` when the id
     /// is unknown or was already reported (retries never double-count).
     pub fn claim_attempt(&self, playback_id: &str) -> Option<PlaybackAttempt> {
+        match self.claim_attempt_for(playback_id, None) {
+            ClaimAttempt::Claimed(attempt) => Some(attempt),
+            ClaimAttempt::Missing | ClaimAttempt::Forbidden => None,
+        }
+    }
+
+    /// Claim an attempt while enforcing principal ownership: when either the attempt or caller is
+    /// enrolled, they must match before the attempt is marked reported.
+    pub fn claim_attempt_for(&self, playback_id: &str, caller_owner: Option<&str>) -> ClaimAttempt {
         let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
-        let attempt = attempts.get_mut(&playback_id.to_string())?;
+        let Some(attempt) = attempts.get_mut(&playback_id.to_string()) else {
+            return ClaimAttempt::Missing;
+        };
+        if (caller_owner.is_some() || attempt.owner.is_some())
+            && attempt.owner.as_deref() != caller_owner
+        {
+            return ClaimAttempt::Forbidden;
+        }
         if attempt.reported {
-            return None;
+            return ClaimAttempt::Missing;
         }
         attempt.reported = true;
-        Some(attempt.clone())
+        ClaimAttempt::Claimed(attempt.clone())
     }
 
     /// Undo a claim whose report could not be stored, so a retry can record it.

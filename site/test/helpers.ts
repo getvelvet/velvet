@@ -11,7 +11,10 @@ export const ORIGIN = "https://getvelvet.tv";
 export const APP_ID = "424242";
 export const WEBHOOK_SECRET = "test-webhook-secret";
 export const SESSION_SECRET = "test-session-secret-0123456789abcdef";
-export const TURNSTILE_OK = "turnstile-pass-token";
+export const TURNSTILE_CLA_OK = "turnstile-pass-token";
+export const TURNSTILE_PROBE_OK = "turnstile-probe-token";
+export const TURNSTILE_NO_ACTION = "turnstile-no-action";
+export const TURNSTILE_OK = TURNSTILE_CLA_OK;
 export const START = Date.parse("2026-12-02T10:00:00Z");
 
 const keyPair = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -171,7 +174,12 @@ export class FakeGitHub {
     if (url.host === "challenges.cloudflare.com" && url.pathname === "/turnstile/v0/siteverify") {
       const params = new URLSearchParams(rawBody);
       this.turnstileCalls.push(params);
-      return json({ success: params.get("response") === TURNSTILE_OK && params.get("secret") === "turnstile-secret" });
+      const secretOk = params.get("secret") === "turnstile-secret";
+      const token = params.get("response");
+      if (secretOk && token === TURNSTILE_CLA_OK) return json({ success: true, action: "cla-sign" });
+      if (secretOk && token === TURNSTILE_PROBE_OK) return json({ success: true, action: "probe" });
+      if (secretOk && token === TURNSTILE_NO_ACTION) return json({ success: true });
+      return json({ success: false });
     }
 
     if (url.host === "github.com" && url.pathname === "/login/oauth/access_token") {

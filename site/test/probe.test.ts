@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
 import { normalizeEmail } from "../src/probe.ts";
-import { createApp, ORIGIN, TURNSTILE_OK, type App, bodyOf } from "./helpers.ts";
+import { createApp, ORIGIN, TURNSTILE_CLA_OK, TURNSTILE_NO_ACTION, TURNSTILE_PROBE_OK, type App, bodyOf } from "./helpers.ts";
 
 const EMAIL = "viewer.one@example.org";
 
@@ -9,7 +13,7 @@ function vote(app: App, body: Record<string, unknown>, options: { ip?: string; o
   return app.request("/api/probe/vote", {
     method: "POST",
     headers: { "Content-Type": "application/json", Origin: options.origin ?? ORIGIN },
-    body: JSON.stringify({ "cf-turnstile-response": TURNSTILE_OK, ...body }),
+    body: JSON.stringify({ "cf-turnstile-response": TURNSTILE_PROBE_OK, ...body }),
     ip: options.ip,
   });
 }
@@ -135,6 +139,12 @@ test("Turnstile is enforced on votes whenever its secret is configured", async (
   assert.deepEqual(await bodyOf(bad), { ok: false, error: "turnstile" });
   const missing = await vote(app, { feature_key: "tvos", "cf-turnstile-response": "" });
   assert.equal(missing.status, 403);
+  // D5-11: a token minted for another action ("cla-sign") or without an action is rejected.
+  const wrongAction = await vote(app, { feature_key: "tvos", "cf-turnstile-response": TURNSTILE_CLA_OK });
+  assert.equal(wrongAction.status, 403);
+  assert.deepEqual(await bodyOf(wrongAction), { ok: false, error: "turnstile" });
+  const noAction = await vote(app, { feature_key: "tvos", "cf-turnstile-response": TURNSTILE_NO_ACTION });
+  assert.equal(noAction.status, 403);
   assert.equal(votes(app).length, 0);
 
   const open = createApp({ TURNSTILE_SECRET_KEY: "" });
@@ -162,7 +172,7 @@ test("the form works without JavaScript: a plain post redirects back to the road
   body.append("feature_keys", "tvos");
   body.append("feature_keys", "media_adapters");
   body.append("email", EMAIL);
-  body.append("cf-turnstile-response", TURNSTILE_OK);
+  body.append("cf-turnstile-response", TURNSTILE_PROBE_OK);
   const response = await app.request("/api/probe/vote", {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", Origin: ORIGIN },
@@ -190,4 +200,219 @@ test("an oversized or unparseable body is rejected", async () => {
   });
   assert.equal(broken.status, 400);
   assert.equal(votes(app).length, 0);
+});
+
+test("D5-08: site.js serializes probeToken on rapid checkbox clicks and handles Turnstile expiry/timeout callbacks", async () => {
+  const siteJs = readFileSync(join(dirname(fileURLToPath(import.meta.url)), "../public/assets/site.js"), "utf8");
+
+  interface FakeNode {
+    checked?: boolean;
+    value?: string;
+    hidden?: boolean;
+    textContent: string;
+    clientWidth?: number;
+    attrs: Map<string, string>;
+    listeners: Map<string, ((event?: unknown) => void)[]>;
+    getAttribute(name: string): string | null;
+    setAttribute(name: string, value: string): void;
+    removeAttribute(name: string): void;
+    hasAttribute(name: string): boolean;
+    addEventListener(type: string, fn: (event?: unknown) => void): void;
+    dispatch(type: string, event?: unknown): void;
+    querySelector(sel: string): FakeNode | null;
+    querySelectorAll(sel: string): FakeNode[];
+    classList: { add(): void; remove(): void };
+    action?: string;
+  }
+
+  function makeNode(extra: Partial<FakeNode> = {}): FakeNode {
+    const attrs = new Map<string, string>();
+    const listeners = new Map<string, ((event?: unknown) => void)[]>();
+    return {
+      textContent: "",
+      attrs,
+      listeners,
+      getAttribute(name) { return attrs.get(name) ?? null; },
+      setAttribute(name, value) { attrs.set(name, String(value)); },
+      removeAttribute(name) { attrs.delete(name); },
+      hasAttribute(name) { return attrs.has(name); },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type)!.push(fn);
+      },
+      dispatch(type, event = {}) {
+        for (const fn of listeners.get(type) || []) fn(event);
+      },
+      querySelector() { return null; },
+      querySelectorAll() { return []; },
+      classList: { add() {}, remove() {} },
+      ...extra,
+    };
+  }
+
+  const slot = makeNode({ clientWidth: 320 });
+  const status = makeNode();
+  const box1 = makeNode({ value: "tvos", checked: false });
+  const box2 = makeNode({ value: "webos", checked: false });
+  const form = makeNode({
+    action: "/api/probe/vote",
+    querySelector(sel) {
+      if (sel === "[data-turnstile-slot]") return slot;
+      if (sel === "[data-probe-status]") return status;
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === 'input[name="feature_keys"]') return [box1, box2];
+      return [];
+    },
+  });
+  form.setAttribute("data-sitekey", "site-key-1");
+
+  const claSlot = makeNode({ clientWidth: 320 });
+  const claForm = makeNode({
+    querySelector(sel) {
+      if (sel === "[data-turnstile-slot]") return claSlot;
+      return null;
+    },
+  });
+  claForm.setAttribute("data-sitekey", "site-key-1");
+
+  const renders: Record<string, unknown>[] = [];
+  const executions: number[] = [];
+  const resets: number[] = [];
+  const fetchBodies: Record<string, unknown>[] = [];
+  const domLoaded: (() => void)[] = [];
+  const sandbox: Record<string, unknown> = {
+    Promise,
+    Date,
+    Object,
+    Array,
+    Number,
+    String,
+    Boolean,
+    Error,
+    JSON,
+    URL,
+    URLSearchParams,
+    setTimeout,
+    clearTimeout,
+    fetch: async (_url: string, init: { body: string }) => {
+      const parsed = JSON.parse(init.body) as Record<string, unknown>;
+      fetchBodies.push(parsed);
+      return {
+        ok: true,
+        json: async () => ({ ok: true, counts: {}, voted: [parsed.feature_key] }),
+      };
+    },
+    document: {
+      documentElement: makeNode(),
+      readyState: "complete",
+      addEventListener(type: string, fn: () => void) {
+        if (type === "DOMContentLoaded") domLoaded.push(fn);
+      },
+      getElementById() { return null; },
+      querySelector() { return null; },
+      querySelectorAll(sel: string) {
+        if (sel === "[data-probe]") return [form];
+        if (sel === "[data-sign]") return [claForm];
+        return [];
+      },
+    },
+    navigator: {},
+  };
+  const win = {
+    location: { pathname: "/", hash: "", search: "" },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    setTimeout,
+    clearTimeout,
+    addEventListener() {},
+    turnstile: {
+      render(_el: unknown, opts: Record<string, unknown>) {
+        renders.push(opts);
+        return renders.length;
+      },
+      execute(id: number) { executions.push(id); },
+      reset(id: number) { resets.push(id); },
+    },
+  };
+  sandbox.window = win;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(siteJs, sandbox, { filename: "site/public/assets/site.js" });
+  for (const fn of domLoaded) fn();
+
+  // CLA widget registers expired-callback and timeout-callback that reset the widget.
+  const claRender = renders.find((r) => r.action === "cla-sign")!;
+  assert.equal(typeof claRender["expired-callback"], "function");
+  assert.equal(typeof claRender["timeout-callback"], "function");
+  (claRender["expired-callback"] as () => void)();
+  (claRender["timeout-callback"] as () => void)();
+  assert.equal(resets.length, 2);
+
+  // Rapid multi-checkbox clicks serialize probeToken so box2 waits for box1 instead of stranding it.
+  box1.checked = true;
+  box1.dispatch("change");
+  box2.checked = true;
+  box2.dispatch("change");
+  await new Promise((r) => setTimeout(r, 10));
+
+  const probeRender = renders.find((r) => r.action === "probe")!;
+  assert.equal(probeRender.action, "probe");
+  assert.equal(typeof probeRender["expired-callback"], "function");
+  assert.equal(typeof probeRender["timeout-callback"], "function");
+  assert.equal(executions.length, 1, "second click must wait in queue until first Turnstile execution finishes");
+
+  // Complete click 1 -> click 2 starts automatically.
+  (probeRender.callback as (token: string) => void)("tok-1");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(executions.length, 2, "second click executes once first settles");
+  assert.equal(fetchBodies.length, 1);
+  assert.equal(fetchBodies[0]!["cf-turnstile-response"], "tok-1");
+
+  // Expire/timeout on click 2 resolves cleanly (empty token) instead of hanging forever.
+  (probeRender["timeout-callback"] as () => void)();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchBodies.length, 2);
+  assert.equal(fetchBodies[1]!["cf-turnstile-response"], undefined);
+
+  // If turnstile.render returns undefined on a fresh form, probeToken resolves "" without stalling the queue.
+  const badSlot = makeNode({ clientWidth: 320 });
+  const badBox = makeNode({ value: "tvos", checked: false });
+  const badForm = makeNode({
+    action: "/api/probe/vote",
+    querySelector(sel) { return sel === "[data-turnstile-slot]" ? badSlot : null; },
+    querySelectorAll(sel) { return sel === 'input[name="feature_keys"]' ? [badBox] : []; },
+  });
+  badForm.setAttribute("data-sitekey", "site-key-1");
+  const badDomLoaded: (() => void)[] = [];
+  const badFetches: unknown[] = [];
+  const badSandbox: Record<string, unknown> = {
+    Promise, Date, Object, Array, Number, String, Boolean, Error, JSON, URL, URLSearchParams, setTimeout, clearTimeout,
+    fetch: async (_u: string, init: { body: string }) => {
+      badFetches.push(JSON.parse(init.body));
+      return { ok: true, json: async () => ({ ok: true, counts: {}, voted: ["tvos"] }) };
+    },
+    document: {
+      documentElement: makeNode(),
+      addEventListener(type: string, fn: () => void) { if (type === "DOMContentLoaded") badDomLoaded.push(fn); },
+      getElementById() { return null; },
+      querySelector() { return null; },
+      querySelectorAll(sel: string) { return sel === "[data-probe]" ? [badForm] : []; },
+    },
+    navigator: {},
+  };
+  badSandbox.window = {
+    location: { pathname: "/", hash: "", search: "" },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    sessionStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    setTimeout, clearTimeout, addEventListener() {},
+    turnstile: { render() { return undefined; }, execute() { throw new Error("should not execute undefined widget"); }, reset() {} },
+  };
+  badSandbox.globalThis = badSandbox;
+  vm.runInNewContext(siteJs, badSandbox, { filename: "site/public/assets/site.js" });
+  for (const fn of badDomLoaded) fn();
+  badBox.checked = true;
+  badBox.dispatch("change");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(badFetches.length, 1, "undefined widget must resolve '' instead of stalling probe queue");
 });

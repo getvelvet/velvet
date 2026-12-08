@@ -6,9 +6,7 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use turso::{Connection, Row, params};
 
-use crate::{
-    ReleaseFactsRow, VelvetDb, check_failpoint, commit_or_rollback, releases::write_facts,
-};
+use crate::{ReleaseFactsRow, VelvetDb, check_failpoint, releases::write_facts};
 
 /// Exact normalized title recall on a held connection (at most two ids).
 pub(crate) async fn title_works_conn(
@@ -460,9 +458,7 @@ impl VelvetDb {
         if ops.is_empty() {
             return Ok(());
         }
-        let conn = self.lock_conn().await?;
-        conn.execute("BEGIN IMMEDIATE", ()).await?;
-        let write = async {
+        self.write_tx("failed to reconcile local libraries", async move |conn| {
             for op in ops {
                 match op {
                     LocalLibraryReconcileOp::MarkPending {
@@ -576,14 +572,9 @@ impl VelvetDb {
                     }
                 }
             }
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        if write.is_err() {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            return write;
-        }
-        commit_or_rollback(&conn, "failed to reconcile local libraries").await
+            Ok(())
+        })
+        .await
     }
 
     /// Upsert a library row as `pending` (keeping existing inventory and root
@@ -596,31 +587,29 @@ impl VelvetDb {
         kind: &str,
         clear_sentinel_stamp: bool,
     ) -> Result<()> {
-        let conn = self.lock_conn().await?;
-        conn.execute("BEGIN IMMEDIATE", ()).await?;
-        let sql = if clear_sentinel_stamp {
-            "INSERT INTO local_libraries
-             (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
-             VALUES (?1, ?2, ?3, NULL, NULL, 'pending', NULL, NULL, NULL)
-             ON CONFLICT(library_id) DO UPDATE SET
-               root_path = excluded.root_path,
-               kind = excluded.kind,
-               status = 'pending',
-               sentinel_stamp = NULL"
-        } else {
-            "INSERT INTO local_libraries
-             (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
-             VALUES (?1, ?2, ?3, NULL, NULL, 'pending', NULL, NULL, NULL)
-             ON CONFLICT(library_id) DO UPDATE SET
-               root_path = excluded.root_path,
-               kind = excluded.kind,
-               status = 'pending'"
-        };
-        if let Err(err) = conn.execute(sql, params![library_id, root_path, kind]).await {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            return Err(err.into());
-        }
-        commit_or_rollback(&conn, "failed to mark local library pending").await
+        self.write_tx("failed to mark local library pending", async move |conn| {
+            let sql = if clear_sentinel_stamp {
+                "INSERT INTO local_libraries
+                 (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
+                 VALUES (?1, ?2, ?3, NULL, NULL, 'pending', NULL, NULL, NULL)
+                 ON CONFLICT(library_id) DO UPDATE SET
+                   root_path = excluded.root_path,
+                   kind = excluded.kind,
+                   status = 'pending',
+                   sentinel_stamp = NULL"
+            } else {
+                "INSERT INTO local_libraries
+                 (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
+                 VALUES (?1, ?2, ?3, NULL, NULL, 'pending', NULL, NULL, NULL)
+                 ON CONFLICT(library_id) DO UPDATE SET
+                   root_path = excluded.root_path,
+                   kind = excluded.kind,
+                   status = 'pending'"
+            };
+            conn.execute(sql, params![library_id, root_path, kind]).await?;
+            Ok(())
+        })
+        .await
     }
 
     /// Mark a library `disabled` while preserving its indexed inventory and
@@ -631,10 +620,8 @@ impl VelvetDb {
         root_path: &str,
         kind: &str,
     ) -> Result<()> {
-        let conn = self.lock_conn().await?;
-        conn.execute("BEGIN IMMEDIATE", ()).await?;
-        let res = conn
-            .execute(
+        self.write_tx("failed to disable local library", async move |conn| {
+            conn.execute(
                 "INSERT INTO local_libraries
                  (library_id, root_path, kind, root_dev, root_ino, status, last_scan_at, scan_ms, sentinel_stamp)
                  VALUES (?1, ?2, ?3, NULL, NULL, 'disabled', NULL, NULL, NULL)
@@ -644,12 +631,10 @@ impl VelvetDb {
                    status = 'disabled'",
                 params![library_id, root_path, kind],
             )
-            .await;
-        if let Err(err) = res {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            return Err(err.into());
-        }
-        commit_or_rollback(&conn, "failed to disable local library").await
+            .await?;
+            Ok(())
+        })
+        .await
     }
 
     /// Clear a library's indexed files, units, and sidecars and reset its root
@@ -662,9 +647,7 @@ impl VelvetDb {
         kind: &str,
         status: &str,
     ) -> Result<()> {
-        let conn = self.lock_conn().await?;
-        conn.execute("BEGIN IMMEDIATE", ()).await?;
-        let write = async {
+        self.write_tx("failed to reset local library inventory", async move |conn| {
             conn.execute(
                 "DELETE FROM local_file_units WHERE file_id IN (SELECT file_id FROM local_files WHERE library_id = ?1)",
                 (library_id,),
@@ -693,22 +676,15 @@ impl VelvetDb {
                 params![library_id, new_root_path, kind, status],
             )
             .await?;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        if write.is_err() {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            return write;
-        }
-        commit_or_rollback(&conn, "failed to reset local library inventory").await
+            Ok(())
+        })
+        .await
     }
 
     /// Remove a local library row and its child inventory in one transaction.
     /// Watch progress, history, pins, and release facts are intentionally preserved.
     pub async fn local_library_delete(&self, library_id: &str) -> Result<()> {
-        let conn = self.lock_conn().await?;
-        conn.execute("BEGIN IMMEDIATE", ()).await?;
-        let write = async {
+        self.write_tx("failed to delete local library", async move |conn| {
             conn.execute(
                 "DELETE FROM local_file_units WHERE file_id IN (SELECT file_id FROM local_files WHERE library_id = ?1)",
                 (library_id,),
@@ -726,14 +702,9 @@ impl VelvetDb {
                 (library_id,),
             )
             .await?;
-            Ok::<_, anyhow::Error>(())
-        }
-        .await;
-        if write.is_err() {
-            let _ = conn.execute("ROLLBACK", ()).await;
-            return write;
-        }
-        commit_or_rollback(&conn, "failed to delete local library").await
+            Ok(())
+        })
+        .await
     }
 
     /// The scanner publishes only verified snapshots. Empty/offline roots contribute

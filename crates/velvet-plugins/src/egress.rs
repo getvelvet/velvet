@@ -7,13 +7,12 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures::future::BoxFuture;
 use url::Url;
 
 use crate::addons::{AddonUrlError, NetworkScope};
-use crate::transport::{Lookup, ScopedResolver, SystemLookup};
+use crate::transport::{Lookup, ScopedResolver, SystemLookup, base_client_builder};
 
 /// Validate a URL's host literal or hostname against `scope`.
 ///
@@ -66,17 +65,8 @@ impl Lookup for LookupBridge {
 ///   or `X-Emby-Token` cross-origin.
 /// - Referer headers and automatic protocol retries are disabled.
 pub fn scoped_client_builder(scope: NetworkScope) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(3))
-        .dns_resolver(Arc::new(ScopedResolver {
-            scope,
-            lookup: Arc::new(SystemLookup),
-        }))
-        .no_proxy()
-        .referer(false)
+    base_client_builder(Arc::new(ScopedResolver { scope, lookup: Arc::new(SystemLookup) }))
         .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
 }
 
 /// Same as [`scoped_client_builder`] with a custom DNS lookup for tests.
@@ -84,15 +74,9 @@ pub fn scoped_client_builder_with_lookup(
     scope: NetworkScope,
     lookup: Arc<dyn DnsLookup>,
 ) -> reqwest::ClientBuilder {
-    reqwest::Client::builder()
-        .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(Duration::from_secs(3))
-        .dns_resolver(Arc::new(ScopedResolver {
-            scope,
-            lookup: Arc::new(LookupBridge(lookup)),
-        }))
-        .no_proxy()
-        .referer(false)
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
+    base_client_builder(Arc::new(ScopedResolver {
+        scope,
+        lookup: Arc::new(LookupBridge(lookup)),
+    }))
+    .redirect(reqwest::redirect::Policy::none())
 }

@@ -12,7 +12,7 @@ use turso::{Connection, Value as TursoValue};
 use super::{VelvetDb, nullable_text, parse_timestamp};
 
 /// Committed plans are kept this long for reconciliation (`GET /api/v1/plans/{id}`).
-const PLAN_RETENTION_HOURS: i64 = 24;
+pub(crate) const PLAN_RETENTION_HOURS: i64 = 24;
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS plans (
@@ -141,7 +141,7 @@ impl VelvetDb {
     /// Store a freshly minted plan, or return the one this principal already made under
     /// the same idempotency key.
     pub async fn insert_plan(&self, plan: StoredPlan) -> Result<InsertPlan> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin plan transaction")?;
@@ -217,7 +217,7 @@ impl VelvetDb {
         epoch_of: Option<&crate::PlayheadKey>,
         check: impl FnOnce(&StoredPlan, Option<i64>) -> Vec<String>,
     ) -> Result<CommitDecision> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin plan commit")?;
@@ -291,7 +291,7 @@ impl VelvetDb {
 
     /// Record how a committed plan's dispatch settled.
     pub async fn finish_plan(&self, plan_id: &str, commit_state: &str, result_json: &str) -> Result<()> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         conn.execute(
             "UPDATE plans SET commit_state = ?2, result_json = ?3 WHERE plan_id = ?1",
             (plan_id.to_string(), commit_state.to_string(), result_json.to_string()),
@@ -303,7 +303,7 @@ impl VelvetDb {
 
     /// Drop plans older than the retention window.
     pub async fn prune_plans(&self) -> Result<u64> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let cutoff = (Utc::now() - Duration::hours(PLAN_RETENTION_HOURS)).to_rfc3339();
         conn.execute("DELETE FROM plans WHERE created_at < ?1", (cutoff,))
             .await

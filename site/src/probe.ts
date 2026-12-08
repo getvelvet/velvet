@@ -42,7 +42,7 @@ export async function handleProbeVote(request: Request, env: Env, deps: Deps): P
   const interested = field(fields, "interested") !== "false";
   const ip = clientIp(request);
   if (env.TURNSTILE_SECRET_KEY) {
-    if (!(await verifyTurnstile(deps, env.TURNSTILE_SECRET_KEY, field(fields, "cf-turnstile-response"), ip))) {
+    if (!(await verifyTurnstile(deps, env.TURNSTILE_SECRET_KEY, field(fields, "cf-turnstile-response"), ip, "probe"))) {
       return fail("turnstile", 403);
     }
   }

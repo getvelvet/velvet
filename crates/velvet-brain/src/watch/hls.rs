@@ -79,6 +79,33 @@ pub fn vod_playlist(segments: &[Segment], query: &str) -> String {
 pub const EMPTY_EVENT_PLAYLIST: &str =
     "#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:4\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n";
 
+/// Parse `ffmpeg`'s own event playlist into a sequential segment timeline (`0.m4s`, `1.m4s`, …)
+/// matching VOD's [`Segment`] layout so Event remuxes share identical lead pacing and behind-pruning.
+pub fn event_segments(raw: &str) -> Option<Vec<Segment>> {
+    let mut segments = Vec::new();
+    let mut start = 0.0;
+    let mut pending_dur: Option<f64> = None;
+    for line in raw.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("#EXTINF:") {
+            pending_dur = rest
+                .split(',')
+                .next()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|d| d.is_finite() && *d >= 0.0);
+        } else if let Some(n) = line
+            .strip_suffix(".m4s")
+            .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|n| n.parse::<usize>().ok())
+            && let Some(duration) = pending_dur.take()
+            && n == segments.len()
+        {
+            segments.push(Segment { start, duration });
+            start += duration;
+        }
+    }
+    (!segments.is_empty()).then_some(segments)
+}
+
 /// Re-point `ffmpeg`'s own event playlist at generation-scoped brain URLs.
 pub fn rewrite_event_playlist(raw: &str, generation: u32, query: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 256);

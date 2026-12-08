@@ -39,8 +39,26 @@ export function claVersion(env: Env): string {
   return env.CLA_VERSION_SHA?.trim() || CLA_TEXT_SHA256;
 }
 
+export class ScanIncompleteError extends GitHubError {
+  constructor(message = "open pull request scan incomplete") {
+    super(503, message);
+    this.name = "ScanIncompleteError";
+  }
+}
+
+const GITHUB_LOGIN = /^[a-z0-9](?:[a-z0-9-]{0,38})$/i;
+
+function inlineCode(raw: string): string {
+  const clean = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069`]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const bounded = clean.length > 80 ? `${clean.slice(0, 79).trimEnd()}…` : clean;
+  return `\`${bounded || "unrecognised"}\``;
+}
+
 function mention(login: string): string {
-  return `@${login}`;
+  return GITHUB_LOGIN.test(login) ? `@${login}` : inlineCode(login);
 }
 
 function list(items: string[]): string {
@@ -51,8 +69,8 @@ export function describe(evaluation: Evaluation, signUrl: string): { title: stri
   if (evaluation.conclusion === "success") {
     const lines: string[] = [];
     if (evaluation.signed.length > 0) lines.push(`Signed: ${list(evaluation.signed.map((person) => mention(person.login)))}.`);
-    if (evaluation.exempt.length > 0) lines.push(`No signature needed: ${list(evaluation.exempt)}.`);
-    if (evaluation.agents.length > 0) lines.push(`AI and bot co-authors, covered by a signed person: ${list(evaluation.agents)}.`);
+    if (evaluation.exempt.length > 0) lines.push(`No signature needed: ${list(evaluation.exempt.map(inlineCode))}.`);
+    if (evaluation.agents.length > 0) lines.push(`AI and bot co-authors, covered by a signed person: ${list(evaluation.agents.map(inlineCode))}.`);
     const summary = lines.join("\n") || "Every contributor is covered.";
     return {
       title: "Every contributor is covered",
@@ -69,12 +87,12 @@ export function describe(evaluation: Evaluation, signUrl: string): { title: stri
   }
   if (evaluation.unmapped.length > 0) {
     steps.push(
-      `These commit authors or co-authors are not linked to a GitHub account: ${list(evaluation.unmapped.map((label) => `\`${label}\``))}. Add the address to the right GitHub account, or rewrite the commit with a GitHub-linked address, then push again.`,
+      `These commit authors or co-authors are not linked to a GitHub account: ${list(evaluation.unmapped.map(inlineCode))}. Add the address to the right GitHub account, or rewrite the commit with a GitHub-linked address, then push again.`,
     );
   }
   if (evaluation.agentOnly) {
     steps.push(
-      `This pull request was opened by a bot or AI account (${list(evaluation.agents)}). Bots cannot sign the CLA, and self-declared \`Co-authored-by\` trailers do not satisfy human ownership. A human contributor who has signed the [Velvet CLA](${signUrl}) must open the pull request themselves.`,
+      `This pull request was opened by a bot or AI account (${list(evaluation.agents.map(inlineCode))}). Bots cannot sign the CLA, and self-declared \`Co-authored-by\` trailers do not satisfy human ownership. A human contributor who has signed the [Velvet CLA](${signUrl}) must open the pull request themselves.`,
     );
   }
   if (evaluation.truncated) {
@@ -180,6 +198,7 @@ async function syncPrComment(
 interface ShaEvalOutcome {
   evaluatedFocus: boolean;
   focusConclusion: "success" | "action_required" | null;
+  conclusion: "success" | "action_required" | null;
 }
 
 /**
@@ -380,7 +399,8 @@ async function evaluateSha(
         const didRelease = await releaseShaLeaseIfUnchanged(env.DB, targetSha, leaseOwner, rev);
         if (didRelease) {
           released = true;
-          return { evaluatedFocus: false, focusConclusion: null };
+          if (scanIncomplete) throw new ScanIncompleteError();
+          return { evaluatedFocus: false, focusConclusion: null, conclusion: null };
         }
         racedAfterWrite = true;
         if (pass + 1 < MAX_EVAL_PASSES) continue;
@@ -395,12 +415,13 @@ async function evaluateSha(
       let checkConclusion: "success" | "action_required" = blocked.length > 0 ? "action_required" : "success";
       let checkTitle = primary.text.title;
       let checkSummary = primary.text.summary;
+      const incompleteBlock = checkConclusion === "success" && scanIncomplete;
       if (primary.evaluation.conclusion === "success" && blocked.length > 0) {
         checkConclusion = "action_required";
         checkTitle = "Shared commit blocked by another pull request";
         const refs = blocked.map((item) => `#${item.pull.number}`).join(", ");
         checkSummary = `Pull request #${primary.pull.number} is covered, but this commit is shared with open pull request(s) ${refs} that have not passed the Velvet CLA check.`;
-      } else if (checkConclusion === "success" && scanIncomplete) {
+      } else if (incompleteBlock) {
         // Never publish a false `success` if the open-PR list scan was truncated or incomplete
         // and could have missed an unsigned sibling sharing `targetSha`.
         checkConclusion = "action_required";
@@ -446,9 +467,11 @@ async function evaluateSha(
       if (pruneIfAbsentPr !== null && !evaluated.some((item) => item.pull.number === pruneIfAbsentPr)) {
         await clearPendingIfLeaseHeld(env.DB, pruneIfAbsentPr, targetSha, leaseOwner, deps.now(), rev);
       }
-      for (const item of covered) {
-        const cleared = await clearPendingIfLeaseHeld(env.DB, item.pull.number, targetSha, leaseOwner, deps.now(), rev);
-        if (cleared > 0) clearedCovered.add(item.pull.number);
+      if (!incompleteBlock) {
+        for (const item of covered) {
+          const cleared = await clearPendingIfLeaseHeld(env.DB, item.pull.number, targetSha, leaseOwner, deps.now(), rev);
+          if (cleared > 0) clearedCovered.add(item.pull.number);
+        }
       }
 
       // Atomically release the lease ONLY IF `rev` is still `rev` — zero race window between
@@ -461,6 +484,10 @@ async function evaluateSha(
       }
       released = true;
 
+      if (incompleteBlock) {
+        throw new ScanIncompleteError();
+      }
+
       for (const item of covered) {
         const hadComment = clearedCovered.has(item.pull.number) || (await getPrComment(env.DB, item.pull.number))?.comment_id != null;
         if (hadComment) await syncPrComment(env, deps, api, item.pull.number, appId, item.text.comment, false);
@@ -472,6 +499,7 @@ async function evaluateSha(
       return {
         evaluatedFocus: focusEntry !== null,
         focusConclusion: focusEntry !== null ? checkConclusion : null,
+        conclusion: checkConclusion,
       };
     }
     throw new GitHubError(503, "pull request evaluation exhausted retries");
@@ -592,6 +620,23 @@ export async function onPullClosed(
     const focusPr = live.state === "open" && sha === live.headSha ? pull.number : null;
     await evaluateSha(env, deps, api, sha, focusPr, installationId, origin, pull.number);
   }
+}
+
+/**
+ * Re-evaluates a commit SHA in response to a GitHub `check_run` `rerequested` webhook event.
+ * Runs under the same per-SHA D1 mutual-exclusion lease as pull_request webhooks.
+ */
+export async function recheckSha(
+  env: Env,
+  deps: Deps,
+  api: GitHubApi,
+  headSha: string,
+  focusPr: number | null,
+  installationId: number,
+  origin: string,
+): Promise<{ headSha: string; conclusion: "success" | "action_required" | "none" }> {
+  const res = await evaluateSha(env, deps, api, headSha, focusPr, installationId, origin);
+  return { headSha, conclusion: res.conclusion ?? "none" };
 }
 
 export interface RecheckResult {

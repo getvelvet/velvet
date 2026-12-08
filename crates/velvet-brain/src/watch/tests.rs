@@ -1029,7 +1029,7 @@ fn prune_vod_behind_removes_only_segments_older_than_keep_window_and_keeps_init(
     }
     // Viewer at seg/5 (starts at 100 s): cutoff = 40 s. seg/0 (0..20) is strictly < 40 s -> pruned;
     // seg/1 (20..40) ends at 40 s (kept); seg/2..5 and init.mp4 stay intact.
-    prune_vod_behind(&segments, &dir, 5);
+    prune_segments_behind(&segments, &dir, 5);
     assert!(dir.join("init.mp4").exists(), "init.mp4 is never pruned");
     assert!(!dir.join("0.m4s").exists(), "seg older than 60 s behind viewer is pruned");
     assert!(dir.join("2.m4s").exists());
@@ -1768,4 +1768,89 @@ async fn direct_play_embedded_mkv_subtitles_are_device_bound_and_windowed() {
     u_srv.abort();
     state.watch.shutdown().await;
     let _ = std::fs::remove_dir_all(&data);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn vod_early_eof_releases_ffmpeg_permit_while_keeping_segments() {
+    let rig = fake(
+        "vod-eof-permit",
+        r#"
+        for last; do :; done
+        out=$(dirname "$last")
+        printf 'init' > "$out/init.mp4"
+        printf 'seg0' > "$out/0.m4s"
+        printf 'seg1' > "$out/1.m4s"
+        exit 0
+        "#,
+    );
+    let session = rig.session(PlaylistKind::Vod, 0.0);
+    // Fetching 0.m4s starts fake ffmpeg, which writes 0.m4s + 1.m4s and exits immediately.
+    let seg0 = rig.service.vod_file(&session, Some(0)).await.unwrap();
+    assert_eq!(read_scratch(seg0).await.unwrap(), b"seg0");
+
+    // Wait briefly for the exited child to be observed, then pace via reap_once.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while rig.service.permits.available_permits() < supervisor::MAX_FFMPEG && Instant::now() < deadline {
+        rig.service.reap_once().await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        rig.service.permits.available_permits(),
+        supervisor::MAX_FFMPEG,
+        "early-EOF VOD child must release its global ffmpeg semaphore permit"
+    );
+    // Already-written segment 1.m4s stays servable without respawning ffmpeg.
+    let seg1 = rig.service.vod_file(&session, Some(1)).await.unwrap();
+    assert_eq!(read_scratch(seg1).await.unwrap(), b"seg1");
+    assert_eq!(rig.service.permits.available_permits(), supervisor::MAX_FFMPEG);
+    rig.service.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn event_remux_paces_lead_prunes_behind_and_bounds_scratch() {
+    let rig = fake(
+        "event-pace-prune",
+        r#"
+        for last; do :; done
+        out=$(dirname "$last")
+        printf 'init' > "$out/init.mp4"
+        {
+            printf '#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:20\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:EVENT\n#EXT-X-MAP:URI="init.mp4"\n'
+            for i in 0 1 2 3 4 5; do
+                printf 'seg-%d' "$i" > "$out/$i.m4s"
+                printf '#EXTINF:20.000,\n%d.m4s\n' "$i"
+            done
+        } > "$out/index.m3u8"
+        sleep 30
+        "#,
+    );
+    let session = rig.session(PlaylistKind::Event, 0.0);
+    let (generation, raw) = rig.service.event_playlist(&session).await.unwrap();
+    let parsed = hls::event_segments(&raw).expect("event_segments parses ffmpeg playlist");
+    assert_eq!(parsed.len(), 6);
+    assert!((parsed[5].start - 100.0).abs() < 1e-6);
+
+    // Lead is 6*20 - 20 = 100 s (> MAX_LEAD_SECS = 75 s) -> loopback pacing engaged!
+    assert!(session.is_paced(), "event generation >75s ahead must engage loopback pacing");
+
+    // Viewer catches up to seg 5 (start=100s, cutoff=40s): lead drops to 0s (< RESUME_LEAD_SECS)
+    // and seg 0 (0..20s) is strictly pruned while init.mp4 stays.
+    let seg5 = rig.service.event_file(&session, generation, Some(5)).await.unwrap();
+    assert_eq!(read_scratch(seg5).await.unwrap(), b"seg-5");
+    assert!(!session.is_paced(), "catching up under RESUME_LEAD_SECS must unthrottle pacing");
+
+    let (_, dir, _) = session.generation_for_tests().await;
+    let dir = dir.unwrap();
+    assert!(dir.join("init.mp4").exists(), "init.mp4 is never pruned");
+    assert!(!dir.join("0.m4s").exists(), "event segment >60s behind viewer must be pruned");
+    assert!(dir.join("5.m4s").exists());
+
+    // Asking event_file for the already-pruned segment returns NotFound immediately (not Timeout).
+    let t0 = Instant::now();
+    assert_eq!(rig.service.event_file(&session, generation, Some(0)).await, Err(WatchError::NotFound));
+    assert!(t0.elapsed() < Duration::from_secs(1), "pruned event segment must fail fast");
+
+    rig.service.shutdown().await;
 }

@@ -33,7 +33,7 @@ It doesn't transcode video. 4K HDR and Dolby Vision streams flow straight from D
 - **Sandboxed Provider Plugins (`crates/velvet-plugins` + `plugins/`)** — **MoonBit** WebAssembly components running in **Wasmtime 51**. Core ships `tmdb`, `trakt`, and `anilist`; the [companion provider pack](https://github.com/getvelvet/provider-pack) adds 8 Wasm scraper and debrid plugins. Plugins use capability-gated HTTP where the host injects API keys only on allowlisted domains and redacts echoes. Bring your own Stremio addons too (AIOStreams, self-hosted Comet, MediaFusion, Torrentio) — a host-side client scrapes them alongside plugins so their secret URLs never enter Wasm guest memory ([details](docs/PLUGINS.md#custom-stremio-addons)).
 - **TV Clients (`client-tv/engine` + `client-tv/android` + `client-tv/webos`)** — Modular **Zig + Clay + OpenGL ES 3.2** cinema UI wrapped in a zero-GMS Kotlin + **Media3 (`ExoPlayer`)** shell (`armeabi-v7a` + `arm64-v8a`) with zero-copy `SurfaceView` playback and native **Projection Glass** subtitles. The same Zig core also compiles to `wasm32` for the **LG webOS** preview client (`client-tv/webos/`; see [Multi-OS TV Clients](docs/MULTI-OS-CLIENTS.md)).
 - **Phone Pairing, Web Remote & Watch Here (`web-remote/`)** — Pure-Zig QR modal and 6-digit code in TV Settings, paired with a self-hosted, zero-install mobile PWA served from the brain at `/remote` (device switching, live Now Playing + scrub, D-pad, phone-keyboard search, send-to-TV, `/remote#setup` wizard, live Diagnostics sheet, and **Watch Here** on your phone or laptop with `-c:v copy` video remux, Night Mix audio, and windowed embedded MKV subtitles).
-- **Brand Identity (`assets/brand/` + `docs/BRAND-LANGUAGE.md`)** — **Parted Curtain** identity system (`velvet` lowercase Newsreader wordmark on wide/UI surfaces; standalone Parted Curtain `V` on icons, favicons, and title cards).
+- **Brand Identity (`assets/brand/` + `docs/BRAND-LANGUAGE.md`)** — **Nap × Oxblood** (v3) identity system (**Notched Swatch** mark + lowercase `Fraunces` Soft SemiBold `velvet` wordmark, 5-dye Swatch Book led by Velvet Oxblood `#5C1420`, `Plus Jakarta Sans` UI copy, and `JetBrains Mono` telemetry).
 
 ## Compatibility, scope & roadmap
 
@@ -44,7 +44,7 @@ Velvet is deliberately narrow. Here's what it runs on, what it does and doesn't 
 - **Android TV, Google TV, or Fire TV on Android 9+** (`minSdk 28`) with an OpenGL ES 3.0+ GPU (Fire OS 7+ on Fire TV; Amazon's Linux-based Vega OS doesn't run Android apps). Android 8 and GPUs below GLES 3.0 (such as the Mali-450 in the 2018 Mi TV 4A) aren't supported.
 - **Tuned presets + automatic probe:** Insignia Fire TV (`AFTDCT31`) and Chromecast with Google TV 4K (`sabrina`) ship tuned presets. Other devices probe decoders, HDR10, and physical display resolution automatically (65 Mbps at 4K, 40 at 1080p, 25 below; stereo PCM default; 1080p/40 Mbps fallback if Android reports no usable mode). Override any device via the brain's [device profile API](docs/AGENT-SETUP.md#discovery-and-diagnostics) ([how the probe works](client-tv/android/README.md#device-profiles)).
 - **"Chromecast" means Chromecast with Google TV** (the model with a remote). Classic Cast-only dongles don't run Android apps.
-- **LG webOS (Preview):** webOS 6+ TVs can sideload `client-tv/webos` (`scripts/sideload-webos.sh --tv <tv-ip>`), running the same Zig core as `wasm32` inside a retained-DOM cinema shell with native `<video>` hardware decode, Magic Remote + D-pad parity, and windowed MKV/external subtitles.
+- **LG webOS (Preview):** webOS 6+ TVs can sideload [`velvet-webos.ipk`](https://github.com/getvelvet/velvet/releases/latest/download/velvet-webos.ipk) (or pack and push from source with `scripts/sideload-webos.sh --tv <tv-ip>`), running the same Zig core as `wasm32` inside a retained-DOM cinema shell with native `<video>` hardware decode, Magic Remote + D-pad parity, and windowed MKV/external subtitles.
 
 ### What Velvet is (and isn't)
 
@@ -113,7 +113,7 @@ Config lives in `./config`, and the database and artwork cache live in `./data`.
 
 ### Prebuilt binary
 
-Install with checksum verification via the hosted installer scripts or download directly from [Releases](https://github.com/getvelvet/velvet/releases/latest) (Linux `x86_64` / `arm64` glibc 2.36+, macOS Apple silicon & Intel, Windows 10/11 `x64`):
+Install with checksum verification via the hosted installer scripts or download directly from [Releases](https://github.com/getvelvet/velvet/releases/latest) (Linux `x86_64` / `arm64` glibc 2.28+, macOS Apple silicon & Intel, Windows 10/11 `x64`):
 
 ```bash
 # Linux & macOS
@@ -145,7 +145,7 @@ velvet-brain auth realdebrid         # device-code sign-in (same for trakt)
 velvet-brain setup-url               # short-lived /remote#setup link for TMDb, Premiumize, TorBox, AllDebrid, MDBList
 ```
 
-- **TVs:** Install [`velvet-tv.apk`](https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk) (on Fire TV, the Downloader app can fetch that URL directly), or sideload over ADB with `velvet-brain tv discover` and `velvet-brain tv sideload <tv-ip> --apk ./velvet-tv.apk`.
+- **TVs:** On Fire TV, enter Downloader code `354 5682` (or fetch [`velvet-tv.apk`](https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk) directly). On Android TV / Google TV, install `velvet-tv.apk` or sideload over ADB with `velvet-brain tv discover` and `velvet-brain tv sideload <tv-ip> --apk ./velvet-tv.apk`. For LG webOS 6+ (preview), grab [`velvet-webos.ipk`](https://github.com/getvelvet/velvet/releases/latest/download/velvet-webos.ipk) and install over Developer Mode or rooted SSH.
 - **Phone remote:** Open `http://<brain-lan-ip>:7420/remote`, or scan the QR code under **Settings → Remote & Brain → Phone Remote & Pairing** on the TV.
 - **Away from home:** With Tailscale on the Brain host and your phone or laptop, open `http://<tailscale-address>:7420/remote` (`velvet-brain doctor --json` prints it as `tailscale_url`, and `/remote` auto-detects it under **Phone Pairing → Away from home**). Guide and zero-knowledge launcher: <https://getvelvet.tv/away>. Never port-forward `7420`.
 - **Kodi history:** `velvet-brain import redlight /path/to/watched.db --dry-run`, then drop `--dry-run`.
@@ -192,7 +192,7 @@ BRAIN_URL="http://<brain-lan-ip>:7420" ./scripts/sideload-tv.sh
 | :--- | :--- |
 | [Docs Index](docs/README.md) | Full map of Velvet documentation |
 | [Agent Setup, CLI & MCP](docs/AGENT-SETUP.md) | `velvet-brain` setup subcommands, `velvet-brain mcp` stdio tools, `/remote#setup` & diagnostics API |
-| [Architecture & API](docs/ARCHITECTURE.md) | System diagram, `:7420` HTTP/WS contract, WS tickets, P-256 Brain identity, security boundary, v2 visual tokens |
+| [Architecture & API](docs/ARCHITECTURE.md) | System diagram, `:7420` HTTP/WS contract, WS tickets, P-256 Brain identity, security boundary, v3 visual tokens |
 | [TV Client & Engine](docs/TV-CLIENT.md) | Zig + Clay + GLES 3.2 engine, pre-baked font atlas, shader binary cache, simulator, Android builds |
 | [Multi-OS TV Clients](docs/MULTI-OS-CLIENTS.md) | `wasm32` LG webOS preview client and scaling Velvet's Zig core across TV platforms |
 | [Android Shell & JNI Contract](client-tv/android/README.md) | Zero-GMS Kotlin/Media3 shell, JNI symbols, texture budgets, remote keys, network guards |
@@ -203,7 +203,7 @@ BRAIN_URL="http://<brain-lan-ip>:7420" ./scripts/sideload-tv.sh
 | [Watch History Import](docs/HISTORY-IMPORT.md) | `POST /api/v1/progress/batch` API, `velvet-brain import` CLI, and MCP `velvet_import_history` |
 | [Deploying on Linux](docs/DEPLOY-LINUX.md) | Always-on `velvet-brain` host setup, secrets, systemd user service, TV sideloading |
 | [Brand Language](docs/BRAND-LANGUAGE.md) | Unified palette, typography, materials, motion, surface playbooks, and voice |
-| [Brand Identity](assets/brand/BRAND.md) | Approved Parted Curtain rules, palette split, typography, and SVG asset inventory |
+| [Brand Identity](assets/brand/BRAND.md) | Approved Nap × Oxblood (v3) rules, Notched Swatch mark, 5-dye Swatch Book, typography, and SVG asset inventory |
 | [Contributing](.github/CONTRIBUTING.md) | What to send (and what needs a Discussion first), PR evidence rules, repository map, prerequisites, local tests, `velvet-sim`, WIT plugins |
 | [Security Policy](.github/SECURITY.md) | Private vulnerability reporting, trust boundaries, and deployment caveats |
 | [Contributor License Agreement](docs/legal/CLA.md) | One-time plain-English CLA for external PRs, including the AI/agent-assisted code clause |
@@ -214,7 +214,7 @@ BRAIN_URL="http://<brain-lan-ip>:7420" ./scripts/sideload-tv.sh
 
 - **Apps and core engine: [`AGPL-3.0-only`](LICENSE).** Covers `velvet-brain` and the other workspace crates, the core catalog plugins (`plugins/`), the TV engine, the Android and webOS shells, and the Web Remote. If you modify Velvet and let other people use it over a network, the AGPL requires you to offer them your source.
 - **Protocol and plugin ABI: [MIT](docs/legal/LICENSE-MIT).** [`crates/velvet-proto`](crates/velvet-proto/LICENSE) and [`wit/`](wit/LICENSE) are MIT-licensed so independent clients and plugins can implement them under any license. The separate [companion provider pack](https://github.com/getvelvet/provider-pack) is also MIT-licensed.
-- **Brand: not open source.** The Velvet name, the Parted Curtain marks, and everything in [`assets/brand/`](assets/brand/BRAND.md) are excluded from both licenses. Forks are welcome; public ones need their own name and icons and must say they're unofficial. See [TRADEMARK.md](docs/legal/TRADEMARK.md).
+- **Brand: not open source.** The Velvet name, the Notched Swatch marks, and everything in [`assets/brand/`](assets/brand/BRAND.md) are excluded from both licenses. Forks are welcome; public ones need their own name and icons and must say they're unofficial. See [TRADEMARK.md](docs/legal/TRADEMARK.md).
 - **Contributing:** Read [CONTRIBUTING.md](.github/CONTRIBUTING.md) first. External PRs need a one-time 1-click sign of the [CLA](docs/legal/CLA.md). You keep your copyright.
 
 Third-party components and their licenses are listed in [THIRD_PARTY_NOTICES.md](docs/legal/THIRD_PARTY_NOTICES.md).

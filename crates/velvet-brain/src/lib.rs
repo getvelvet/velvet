@@ -274,6 +274,8 @@ const FEED_PAGE_MEMO_CAPACITY: usize = 256;
 const LEGACY_SWEEP_DELAY: Duration = Duration::from_secs(30);
 /// Pause after each converted file so the sweep never competes with traffic.
 const LEGACY_SWEEP_PAUSE: Duration = Duration::from_millis(50);
+/// Periodic DB TTL pruning and on-disk artwork cache eviction cadence.
+const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Bound for the in-memory palette / pending-artwork maps (cleared when full).
 const MEMO_CAPACITY: usize = 16_384;
@@ -707,9 +709,52 @@ impl BrainState {
         memo.insert(key.to_string(), (page, updated_at));
     }
 
+    /// Run one bounded DB TTL prune and on-disk artwork cache LRU eviction pass.
+    pub async fn run_housekeeping_once(&self) {
+        match self
+            .db
+            .run_housekeeping(chrono::Utc::now(), velvet_db::HousekeepingPolicy::default())
+            .await
+        {
+            Ok(report) if report.total() > 0 => {
+                tracing::info!(
+                    retired_playheads = report.retired_playheads,
+                    trailer_cache = report.trailer_cache,
+                    release_facts = report.release_facts,
+                    release_outcome = report.release_outcome,
+                    debrid_cache = report.debrid_cache,
+                    plans = report.plans,
+                    "periodic database housekeeping pruned expired rows"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => tracing::warn!(error = %err, "periodic database housekeeping failed"),
+        }
+        let artwork_dir = self.config.data_dir.join("artwork");
+        match tokio::task::spawn_blocking(move || {
+            velvet_artwork::evict_cache_to_budget(
+                &artwork_dir,
+                velvet_artwork::DEFAULT_CACHE_BUDGET_BYTES,
+            )
+        })
+        .await
+        {
+            Ok(stats) if stats.files_evicted > 0 => {
+                tracing::info!(
+                    evicted = stats.files_evicted,
+                    freed_mib = stats.bytes_before.saturating_sub(stats.bytes_after) / (1024 * 1024),
+                    "artwork cache evicted oldest files to budget"
+                );
+            }
+            Ok(_) => {}
+            Err(err) => tracing::warn!(error = %err, "artwork cache eviction task failed"),
+        }
+    }
+
     /// Low-priority startup maintenance: after a short delay, transcode legacy
     /// lossless opaque artwork to JPEG q84 on two throttled plain threads
-    /// (outside the async runtime and its blocking pool).
+    /// (outside the async runtime and its blocking pool), and run periodic DB
+    /// TTL pruning + bounded on-disk artwork cache eviction.
     pub fn spawn_maintenance(self: &Arc<Self>) {
         let data_dir = self.config.data_dir.clone();
         let spawned = std::thread::Builder::new()
@@ -731,6 +776,16 @@ impl BrainState {
         if let Err(err) = spawned {
             tracing::warn!(error = %err, "failed to start artwork maintenance");
         }
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            tokio::time::sleep(LEGACY_SWEEP_DELAY).await;
+            let mut ticker = tokio::time::interval(HOUSEKEEPING_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                ticker.tick().await;
+                state.run_housekeeping_once().await;
+            }
+        });
     }
 
     pub async fn initialize(&self) -> Result<()> {

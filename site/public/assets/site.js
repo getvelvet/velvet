@@ -330,41 +330,61 @@
     })();
   }
   // Resolves with a fresh single-use token, or "" when the site has no Turnstile key.
+  // Serialized per slot so rapid multi-checkbox clicks never overwrite `slot.__finish` or strand promises.
   function probeToken(form) {
     var sitekey = form.getAttribute("data-sitekey");
     var slot = form.querySelector("[data-turnstile-slot]");
     if (!sitekey || !slot) return Promise.resolve("");
-    return new Promise(function (resolve) {
-      whenTurnstile(function (turnstile) {
-        if (!turnstile) return resolve("");
-        var done = false;
-        function finish(token) {
-          if (!done) {
-            done = true;
-            resolve(token || "");
+    var run = function () {
+      return new Promise(function (resolve) {
+        whenTurnstile(function (turnstile) {
+          if (!turnstile) return resolve("");
+          var done = false;
+          function finish(token) {
+            if (!done) {
+              done = true;
+              resolve(token || "");
+            }
           }
-        }
-        slot.__finish = finish;
-        if (slot.__widget === undefined) {
-          slot.__widget = turnstile.render(slot, {
-            sitekey: sitekey,
-            theme: "dark",
-            action: "probe",
-            execution: "execute",
-            appearance: "interaction-only",
-            callback: function (token) {
-              slot.__finish(token);
-            },
-            "error-callback": function () {
-              slot.__finish("");
-            },
-          });
-        } else {
-          turnstile.reset(slot.__widget);
-        }
-        turnstile.execute(slot.__widget);
+          slot.__finish = finish;
+          try {
+            if (slot.__widget === undefined) {
+              slot.__widget = turnstile.render(slot, {
+                sitekey: sitekey,
+                theme: "dark",
+                action: "probe",
+                execution: "execute",
+                appearance: "interaction-only",
+                callback: function (token) {
+                  slot.__finish(token);
+                },
+                "error-callback": function () {
+                  slot.__finish("");
+                },
+                "expired-callback": function () {
+                  slot.__finish("");
+                },
+                "timeout-callback": function () {
+                  slot.__finish("");
+                },
+              });
+              if (slot.__widget === undefined) return finish("");
+            } else {
+              turnstile.reset(slot.__widget);
+            }
+            turnstile.execute(slot.__widget);
+          } catch (error) {
+            finish("");
+          }
+        });
       });
-    });
+    };
+    var next = (slot.__queue || Promise.resolve()).then(run, run);
+    slot.__queue = next.then(
+      function () {},
+      function () {}
+    );
+    return next;
   }
 
   // ---- Roadmap probe --------------------------------------------------------------------
@@ -470,7 +490,19 @@
       if (!turnstile) return;
       // "flexible" fills the slot but needs 300px; on the narrowest phones fall back to the compact widget.
       var size = slot.clientWidth >= 300 ? "flexible" : "compact";
-      turnstile.render(slot, { sitekey: sitekey, theme: "dark", action: "cla-sign", size: size });
+      var widgetId;
+      widgetId = turnstile.render(slot, {
+        sitekey: sitekey,
+        theme: "dark",
+        action: "cla-sign",
+        size: size,
+        "expired-callback": function () {
+          if (widgetId !== undefined) turnstile.reset(widgetId);
+        },
+        "timeout-callback": function () {
+          if (widgetId !== undefined) turnstile.reset(widgetId);
+        },
+      });
     });
   }
 

@@ -6,6 +6,8 @@ import android.net.Uri
 import androidx.media3.common.C
 import androidx.media3.common.MimeTypes
 import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
@@ -26,6 +28,10 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [28])
@@ -304,5 +310,170 @@ class MkvIgnitionDataSourceTest {
         assertNull(
             MkvIgnitionController.inferContainerMimeType("https://cdn.example.com/d/opaque", null),
         )
+    }
+
+    private class StubHttpDataSource(
+        private val onOpen: () -> Long,
+        private val closeCount: AtomicInteger,
+    ) : HttpDataSource {
+        override fun addTransferListener(transferListener: TransferListener) {}
+        override fun open(dataSpec: DataSpec): Long = onOpen()
+        override fun read(buffer: ByteArray, offset: Int, length: Int): Int = C.RESULT_END_OF_INPUT
+        override fun getUri(): Uri? = null
+        override fun getResponseHeaders(): Map<String, List<String>> = emptyMap()
+        override fun close() {
+            closeCount.incrementAndGet()
+        }
+        override fun setRequestProperty(name: String, value: String) {}
+        override fun clearRequestProperty(name: String) {}
+        override fun clearAllRequestProperties() {}
+        override fun getResponseCode(): Int = 206
+    }
+
+    private fun stubHttpFactory(onOpen: () -> Long, closeCount: AtomicInteger): HttpDataSource.Factory =
+        object : HttpDataSource.Factory {
+            override fun createDataSource(): HttpDataSource = StubHttpDataSource(onOpen, closeCount)
+            override fun setDefaultRequestProperties(defaultRequestProperties: Map<String, String>): HttpDataSource.Factory = this
+        }
+
+    @Test
+    fun preopenedRangeClosesDataSourceOnStartCancelRace() {
+        val openEntered = CountDownLatch(1)
+        val allowOpenFinish = CountDownLatch(1)
+        val closes = AtomicInteger(0)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val pre = MkvIgnitionController.PreopenedRange("https://cdn.example/a.mkv", 512L)
+            pre.start(
+                stubHttpFactory({
+                    openEntered.countDown()
+                    allowOpenFinish.await(5, TimeUnit.SECONDS)
+                    1024L
+                }, closes),
+                executor,
+            )
+            assertTrue(openEntered.await(5, TimeUnit.SECONDS))
+            pre.cancel()
+            allowOpenFinish.countDown()
+            executor.shutdown()
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))
+            assertEquals("open completing after cancel must close HttpDataSource exactly once", 1, closes.get())
+            assertNull(pre.claim("https://cdn.example/a.mkv", 512L))
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun preopenedRangeClosesDataSourceAfterClaimTimeout() {
+        val openEntered = CountDownLatch(1)
+        val allowOpenFinish = CountDownLatch(1)
+        val closes = AtomicInteger(0)
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            val pre = MkvIgnitionController.PreopenedRange("https://cdn.example/b.mkv", 1024L, awaitTimeoutMs = 25L)
+            pre.start(
+                stubHttpFactory({
+                    openEntered.countDown()
+                    allowOpenFinish.await(5, TimeUnit.SECONDS)
+                    2048L
+                }, closes),
+                executor,
+            )
+            assertTrue(openEntered.await(5, TimeUnit.SECONDS))
+            assertNull("claim must time out while open is still blocked", pre.claim("https://cdn.example/b.mkv", 1024L))
+            allowOpenFinish.countDown()
+            executor.shutdown()
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))
+            assertEquals("late open after claim timeout must close HttpDataSource exactly once", 1, closes.get())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun preopenedRangeClaimCancelRaceNeverLeaksOrDoubleCloses() {
+        val executor = Executors.newCachedThreadPool()
+        try {
+            repeat(50) {
+                val closes = AtomicInteger(0)
+                val openDone = CountDownLatch(1)
+                val pre = MkvIgnitionController.PreopenedRange("https://cdn.example/c.mkv", 2048L)
+                pre.start(
+                    stubHttpFactory({
+                        openDone.countDown()
+                        4096L
+                    }, closes),
+                    executor,
+                )
+                assertTrue(openDone.await(5, TimeUnit.SECONDS))
+                val gate = CountDownLatch(1)
+                var claimedDs: HttpDataSource? = null
+                val claimFuture = executor.submit {
+                    gate.await(5, TimeUnit.SECONDS)
+                    claimedDs = pre.claim("https://cdn.example/c.mkv", 2048L)?.first
+                }
+                val cancelFuture = executor.submit {
+                    gate.await(5, TimeUnit.SECONDS)
+                    pre.cancel()
+                }
+                gate.countDown()
+                claimFuture.get(5, TimeUnit.SECONDS)
+                cancelFuture.get(5, TimeUnit.SECONDS)
+                if (claimedDs != null) {
+                    assertEquals("cancel must not close a claimed HttpDataSource", 0, closes.get())
+                    claimedDs!!.close()
+                }
+                assertEquals("HttpDataSource must be closed exactly once", 1, closes.get())
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun preopenedRangeCancelWakesBlockedClaimImmediately() {
+        val openEntered = CountDownLatch(1)
+        val allowOpenFinish = CountDownLatch(1)
+        val closes = AtomicInteger(0)
+        val executor = Executors.newCachedThreadPool()
+        try {
+            // Default 1500ms await timeout: cancel() must wake claim() immediately instead of stalling.
+            val pre = MkvIgnitionController.PreopenedRange("https://cdn.example/wake.mkv", 4096L)
+            pre.start(
+                stubHttpFactory({
+                    openEntered.countDown()
+                    allowOpenFinish.await(5, TimeUnit.SECONDS)
+                    8192L
+                }, closes),
+                executor,
+            )
+            assertTrue(openEntered.await(5, TimeUnit.SECONDS))
+            val claimStart = System.nanoTime()
+            val claimFuture = executor.submit<Pair<HttpDataSource, Long>?> {
+                pre.claim("https://cdn.example/wake.mkv", 4096L)
+            }
+            Thread.sleep(30)
+            pre.cancel()
+            assertNull(claimFuture.get(1, TimeUnit.SECONDS))
+            val elapsedMs = (System.nanoTime() - claimStart) / 1_000_000L
+            assertTrue("cancel() should wake claim() well before 1500ms timeout (took ${elapsedMs}ms)", elapsedMs < 500L)
+            allowOpenFinish.countDown()
+            executor.shutdown()
+            assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS))
+            assertEquals(1, closes.get())
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun controllerReleaseShutsDownBothExecutorsAndGuardsPrefetch() {
+        val controller = MkvIgnitionController(tempFolder.newFolder("release-test"))
+        assertTrue(!controller.isReleased())
+        controller.release()
+        assertTrue(controller.isReleased())
+        // Must be a safe no-op after release (never throws RejectedExecutionException).
+        controller.prefetchCapsuleAsync("0123456789abcdef0123456789abcdef01234567:0")
     }
 }

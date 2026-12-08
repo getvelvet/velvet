@@ -152,9 +152,32 @@ pub const VelvetUi = struct {
         }
     }
 
+    /// Strips trailing ASCII whitespace/punctuation and UTF-8 em/en dashes (`—`, `–`)
+    /// without ever touching continuation bytes of unrelated UTF-8 characters.
+    pub fn trimClauseEnd(s: []const u8) []const u8 {
+        var cur = s;
+        while (cur.len > 0) {
+            const trimmed = std.mem.trimEnd(u8, cur, " \n\r\t,;:-");
+            if (trimmed.len != cur.len) {
+                cur = trimmed;
+                continue;
+            }
+            if (std.mem.endsWith(u8, cur, "—")) {
+                cur = cur[0 .. cur.len - "—".len];
+                continue;
+            }
+            if (std.mem.endsWith(u8, cur, "–")) {
+                cur = cur[0 .. cur.len - "–".len];
+                continue;
+            }
+            break;
+        }
+        return cur;
+    }
+
     /// Word-wraps `s` up to `max_lines` within `max_w`; if text overflows, truncates cleanly on a
     /// word boundary and appends `…` so synopses never guillotine mid-sentence.
-    fn clampLines(self: *VelvetUi, s: []const u8, font: u16, size: u16, max_w: f32, max_lines: usize) []const u8 {
+    pub fn clampLines(self: *VelvetUi, s: []const u8, font: u16, size: u16, max_w: f32, max_lines: usize) []const u8 {
         if (s.len == 0 or max_lines == 0) return "";
         const safe_w = @max(40.0, max_w - 24.0);
         const sp_w = self.measure(" ", font, size);
@@ -182,11 +205,11 @@ pub const VelvetUi = struct {
             line_idx += 1;
             if (line_idx >= max_lines) {
                 // Overflowed `max_lines`: trim back from `w_start` until the last line + `…` fits `safe_w`.
-                var cut = std.mem.trimEnd(u8, s[0..w_start], " \n\r\t,;:-—").len;
+                var cut = trimClauseEnd(s[0..w_start]).len;
                 while (cut > line_start) {
-                    const tail = std.mem.trimEnd(u8, s[line_start..cut], " \n\r\t,;:-—");
+                    const tail = trimClauseEnd(s[line_start..cut]);
                     if (self.measure(tail, font, size) + ell_w <= safe_w) {
-                        const clean = std.mem.trimEnd(u8, s[0..cut], " \n\r\t,;:-—");
+                        const clean = trimClauseEnd(s[0..cut]);
                         return self.fmt("{s}…", .{clean});
                     }
                     // Step back to previous word boundary
@@ -199,10 +222,10 @@ pub const VelvetUi = struct {
                     end -= 1;
                     while (end > line_start and (s[end] & 0xC0) == 0x80) end -= 1;
                     if (self.measure(s[line_start..end], font, size) + ell_w <= safe_w) {
-                        return self.fmt("{s}…", .{std.mem.trimEnd(u8, s[0..end], " ,;:-—")});
+                        return self.fmt("{s}…", .{trimClauseEnd(s[0..end])});
                     }
                 }
-                return self.fmt("{s}…", .{std.mem.trimEnd(u8, s[0..line_start], " \n\r\t,;:-—")});
+                return self.fmt("{s}…", .{trimClauseEnd(s[0..line_start])});
             }
 
             line_start = w_start;
@@ -712,7 +735,7 @@ pub const VelvetUi = struct {
             if (lens != .none and self.buildLensMetaLine(app, item, size, lens)) return;
         }
         const line_h: u16 = size + 10;
-        const is_history_browse = app.tab == .history and app.screen_mode == .browse;
+        const is_history_browse = app.section != .saved and app.tab == .history and app.screen_mode == .browse;
         open(.{ .layout = .{
             .sizing = .{ .width = clay_wrap.sizingFit(), .height = clay_wrap.sizingFixed(@floatFromInt(line_h)) },
             .childGap = 12,
@@ -755,7 +778,7 @@ pub const VelvetUi = struct {
                     }
                 }
             }
-            const up_next = if (with_ends and (app.tab == .continue_watching or app.screen_mode == .detail)) item.up_next else null;
+            const up_next = if (with_ends and ((app.section != .saved and app.tab == .continue_watching) or app.screen_mode == .detail)) item.up_next else null;
             if (up_next) |next| {
                 if (!first) dot(theme.COLOR_PEWTER, size);
                 text(self.fmt("Up Next · S{d} · E{d}", .{ next.season, next.episode }), theme.FONT_BOLD, size, theme.COLOR_INK, line_h);
@@ -923,7 +946,8 @@ pub const VelvetUi = struct {
                 const items = if (rail) |r| r.items else &.{};
                 if (app.usesLandscapeRail(rail)) self.buildLandscapeWall(app, items) else self.buildPosterWall(app, items);
                 const focused = app.focusedItem();
-                const from_cw = app.tab == .continue_watching;
+                const from_cw = app.section != .saved and app.tab == .continue_watching;
+                const from_history = app.section != .saved and app.tab == .history;
                 if (app.drawerT() < 0.35) {
                     // Back names the tier it steps out to: grid -> category (or tabs) -> tabs -> menu.
                     switch (app.focus_zone) {
@@ -940,7 +964,7 @@ pub const VelvetUi = struct {
                             else
                                 "";
                             const hold_label: []const u8 = if (focused != null)
-                                (if (from_cw or app.tab == .history) "Hold OK  Details · Remove" else "Hold OK for details")
+                                (if (from_cw or from_history) "Hold OK  Details · Remove" else "Hold OK for details")
                             else
                                 "";
                             const back_to: []const u8 = if (app.tabHasCategoryStrip(app.tab))
@@ -2533,11 +2557,15 @@ pub const VelvetUi = struct {
     }
 
     fn subtitleInkColor(color: core.types.SubtitleColor, is_hc: bool) clay.Clay_Color {
-        return switch (color) {
-            .white => if (is_hc) theme.rgba(248, 248, 246, 255) else theme.rgba(246, 246, 244, 255),
-            .ivory => if (is_hc) theme.COLOR_INK else theme.rgba(236, 230, 220, 255),
-            .gold => if (is_hc) theme.rgba(248, 226, 148, 255) else theme.rgba(244, 216, 123, 255),
-        };
+        if (is_hc) {
+            return switch (color) {
+                .white => theme.rgba(248, 248, 246, 255),
+                .ivory => theme.COLOR_INK,
+                .gold => theme.rgba(248, 226, 148, 255),
+            };
+        }
+        const c = color.rgb();
+        return theme.rgba(@floatFromInt(c[0]), @floatFromInt(c[1]), @floatFromInt(c[2]), 255);
     }
 
     fn buildAudioInspector(self: *VelvetUi, app: *const core.AppState, focused_row: core.SettingsRowId, opts_focused: bool) void {

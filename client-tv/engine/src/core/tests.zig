@@ -6994,3 +6994,206 @@ test "brain update: survives settings pushes, and a bad body clears instead of g
     try std.testing.expect(app.brain_update.notice() == null);
     try std.testing.expectEqualStrings("0.3.0", app.brain_update.current());
 }
+
+test "D3-01: parseResumePrompt clamps percent and picker/resume mins never trap on huge or NaN floats" {
+    const alloc = std.testing.allocator;
+    {
+        var p = try json_parse.parseResumePrompt(alloc, "{\"media_id\":\"movie:1\",\"percent\":1e300}");
+        defer p.deinit(alloc);
+        try std.testing.expect(std.math.isFinite(p.percent));
+        try std.testing.expect(p.percent >= 0.0 and p.percent <= 100.0);
+    }
+    {
+        var p = try json_parse.parseResumePrompt(alloc, "{\"media_id\":\"movie:1\",\"percent\":150.5}");
+        defer p.deinit(alloc);
+        try std.testing.expectEqual(@as(f32, 100.0), p.percent);
+    }
+    {
+        var p = try json_parse.parseResumePrompt(alloc, "{\"media_id\":\"movie:1\",\"percent\":-12.5}");
+        defer p.deinit(alloc);
+        try std.testing.expectEqual(@as(f32, 0.0), p.percent);
+    }
+    {
+        // Overflowed (1e400 -> +inf) and negative position_secs / duration_secs are sanitized.
+        var p = try json_parse.parseResumePrompt(alloc, "{\"media_id\":\"movie:1\",\"position_secs\":1e400,\"duration_secs\":1e400,\"percent\":0}");
+        defer p.deinit(alloc);
+        try std.testing.expectEqual(@as(f64, 0.0), p.position_secs);
+        try std.testing.expectEqual(@as(?f64, null), p.duration_secs);
+    }
+    {
+        var p = try json_parse.parseResumePrompt(alloc, "{\"media_id\":\"movie:1\",\"position_secs\":-5,\"duration_secs\":-10,\"percent\":0}");
+        defer p.deinit(alloc);
+        try std.testing.expectEqual(@as(f64, 0.0), p.position_secs);
+        try std.testing.expectEqual(@as(?f64, null), p.duration_secs);
+    }
+    {
+        // setResumePromptJson clamps derived percent (never NaN/inf or >100).
+        var app = state.AppState.init(alloc);
+        defer app.deinit();
+        try app.setResumePromptJson("{\"media_id\":\"movie:1\",\"title\":\"One\",\"position_secs\":1e400,\"duration_secs\":1e400,\"percent\":0}");
+        try std.testing.expectEqual(@as(f64, 0.0), app.resume_prompt.position_secs);
+        try std.testing.expectEqual(@as(?f64, null), app.resume_prompt.duration_secs);
+        try std.testing.expectEqual(@as(f32, 0.0), app.resume_prompt.percent);
+
+        try app.setResumePromptJson("{\"media_id\":\"movie:1\",\"title\":\"One\",\"position_secs\":9000,\"duration_secs\":100,\"percent\":0}");
+        try std.testing.expectEqual(@as(f32, 100.0), app.resume_prompt.percent);
+    }
+    {
+        // WatchProgress & MediaItem.rating sanitize 1e400/negative floats.
+        var home = try json_parse.parseHomeSnapshot(alloc,
+            \\{"brain_name":"b","rails":[{"id":"r","section":"movies","title":"t","card_style":"poster","items":[
+            \\  {"id":"movie:1","title":"BadFloats","rating":1e400,"progress":{"position_secs":1e400,"duration_secs":-5,"percent":1e400}},
+            \\  {"id":"movie:2","title":"NegRating","rating":-3.2,"progress":{"position_secs":-10,"duration_secs":1e400,"percent":-8}}
+            \\]}]}
+        );
+        defer home.deinit(alloc);
+        const it0 = home.rails[0].items[0];
+        try std.testing.expectEqual(@as(?f32, null), it0.rating);
+        try std.testing.expectEqual(@as(f64, 0.0), it0.progress.?.position_secs);
+        try std.testing.expectEqual(@as(?f64, null), it0.progress.?.duration_secs);
+        try std.testing.expectEqual(@as(f32, 0.0), it0.progress.?.percent);
+        const it1 = home.rails[0].items[1];
+        try std.testing.expectEqual(@as(?f32, null), it1.rating);
+        try std.testing.expectEqual(@as(f64, 0.0), it1.progress.?.position_secs);
+        try std.testing.expectEqual(@as(?f64, null), it1.progress.?.duration_secs);
+        try std.testing.expectEqual(@as(f32, 0.0), it1.progress.?.percent);
+    }
+    {
+        // parsePlaybackInfo skips non-finite (1e400, 1e40 -> f32 inf) and negative chapter starts.
+        var info = try json_parse.parsePlaybackInfo(alloc,
+            \\{"chapters":[{"title":"Inf64","start":1e400},{"title":"Inf32","start":1e40},{"title":"Neg","start":-5},{"title":"Real","start":120}]}
+        );
+        defer info.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), info.chapters.len);
+        try std.testing.expectEqualStrings("Real", info.chapters[0].title);
+        try std.testing.expectEqual(@as(f32, 120.0), info.chapters[0].start_secs);
+    }
+
+    var sp = state.SourcePickerState{
+        .progress = .{ .position_secs = 60.0, .duration_secs = 1e308, .percent = 50.0 },
+    };
+    try std.testing.expectEqual(@as(?u16, 65535), sp.remainingMins());
+    try std.testing.expectEqual(@as(?u16, 65535), sp.totalMins());
+    sp.progress = .{ .position_secs = 60.0, .duration_secs = std.math.inf(f64), .percent = std.math.nan(f32) };
+    try std.testing.expectEqual(@as(?u16, null), sp.remainingMins());
+    try std.testing.expectEqual(@as(?u16, null), sp.totalMins());
+    try std.testing.expectEqual(@as(f32, 0.0), sp.progressFraction());
+
+    var rp = state.ResumePromptState{
+        .position_secs = 60.0,
+        .duration_secs = 1e308,
+        .percent = 50.0,
+    };
+    try std.testing.expectEqual(@as(?u16, 65535), rp.remainingMins());
+    try std.testing.expectEqual(@as(?u16, 65535), rp.totalMins());
+    rp.duration_secs = std.math.inf(f64);
+    rp.percent = std.math.nan(f32);
+    try std.testing.expectEqual(@as(?u16, null), rp.remainingMins());
+    try std.testing.expectEqual(@as(?u16, null), rp.totalMins());
+    try std.testing.expectEqual(@as(f32, 0.0), rp.progressFraction());
+}
+
+test "D3-08: goHome tears down chapters, geometry, House Lights, Credit Dark, chapter rail, and prepare_play" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+
+    // Active playback with chapters, video geometry, House Lights, Credit Dark, and chapter rail open.
+    app.setChaptersEnabled(true);
+    app.setPlaybackState(true, true, 120.0, 5400.0, "Arrival", "4K");
+    try app.setPlaybackInfoJson(
+        \\{"print":"4K · DV · TrueHD","chapters":[{"title":"Opening","start":0},{"title":"Arrival","start":600}]}
+    );
+    try app.setVideoGeometryJson("{\"aspect\":2.39,\"fit\":\"fill\"}");
+    app.openChapterRail();
+    app.house_veil.snap(true);
+    app.house_text.snap(true);
+    app.house_chrome.snap(true);
+    app.credit_dark.snap(true);
+    while (app.popCommand()) |c| alloc.free(c);
+
+    app.onDpad(.home);
+    try std.testing.expect(!app.playback.active);
+    try std.testing.expectEqual(@as(usize, 0), app.chapters().len);
+    try std.testing.expectEqual(@as(f32, 0.0), app.playback.video_aspect);
+    try std.testing.expectEqual(types.VideoFit.fit, app.playback.video_fit);
+    try std.testing.expect(!app.house_veil.on and !app.house_veil.visible());
+    try std.testing.expect(!app.credit_dark.on and !app.credit_dark.visible());
+    try std.testing.expect(!app.playback_rail.open and !app.playback_rail.chapters);
+    var saw_stop = false;
+    while (app.popCommand()) |c| {
+        defer alloc.free(c);
+        if (std.mem.find(u8, c, "\"cmd\":\"stop\"") != null) saw_stop = true;
+    }
+    try std.testing.expect(saw_stop);
+
+    // goHome from open Resume Prompt emits cancel_prepare_play.
+    try app.setResumePromptJson("{\"media_id\":\"movie:9\",\"title\":\"Nine\",\"position_secs\":300,\"duration_secs\":3600,\"percent\":8.3}");
+    try std.testing.expect(app.resume_prompt.open);
+    while (app.popCommand()) |c| alloc.free(c);
+    app.onDpad(.home);
+    try std.testing.expect(!app.resume_prompt.open);
+    var saw_cancel = false;
+    while (app.popCommand()) |c| {
+        defer alloc.free(c);
+        if (std.mem.find(u8, c, "\"cmd\":\"cancel_prepare_play\"") != null) saw_cancel = true;
+    }
+    try std.testing.expect(saw_cancel);
+}
+
+test "D3-09: FocusSnapshot fires nav sound on saved_tab_idx, trending_strip_idx, and popular_strip_idx moves" {
+    const alloc = std.testing.allocator;
+    var app = state.AppState.init(alloc);
+    defer app.deinit();
+    app.setNavSound("velvet_felt");
+    try app.setDiscoveryJson(
+        \\{"categories":[
+        \\  {"id":"studio:a24","label":"A24","group":"studio","section":"movies"},
+        \\  {"id":"studio:neon","label":"NEON","group":"studio","section":"movies"},
+        \\  {"id":"season:spring","label":"Spring 2026","group":"season","section":"anime"},
+        \\  {"id":"season:summer","label":"Summer 2026","group":"season","section":"anime"}
+        \\]}
+    );
+    while (app.popCommand()) |c| alloc.free(c);
+
+    // Saved top tab move (saved_tab_idx 0 -> 1) emits nav sound.
+    app.onDpad(.left);
+    const saved_idx = std.mem.findScalar(types.Section, app.drawerSections(), .saved) orelse return error.TestUnexpectedResult;
+    while (app.drawer_idx < saved_idx) app.onDpad(.down);
+    app.onDpad(.select);
+    try std.testing.expectEqual(types.Section.saved, app.section);
+    app.focus_zone = .top_tabs;
+    _ = app.pollNavSound();
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(usize, 1), app.saved_tab_idx);
+    try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
+
+    // Movies Popular (Studios) strip move (popular_strip_idx 0 -> 1) emits nav sound.
+    app.onDpad(.home);
+    app.focus_zone = .top_tabs;
+    app.onDpad(.right); // trending
+    app.onDpad(.right); // popular (Studios)
+    app.onDpad(.down); // category_strip
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    _ = app.pollNavSound();
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(usize, 1), app.popular_strip_idx);
+    try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
+
+    // Anime Trending (This Season) strip move (trending_strip_idx 0 -> 1) emits nav sound.
+    app.onDpad(.left); // back to 0
+    app.onDpad(.left); // drawer
+    const anime_idx = std.mem.findScalar(types.Section, app.drawerSections(), .anime) orelse return error.TestUnexpectedResult;
+    while (app.drawer_idx < anime_idx) app.onDpad(.down);
+    while (app.drawer_idx > anime_idx) app.onDpad(.up);
+    app.onDpad(.select);
+    app.focus_zone = .top_tabs;
+    app.setTopTabIndex(@backingInt(types.FilterTab.trending)); // This Season
+    app.onDpad(.down); // category_strip
+    try std.testing.expectEqual(types.FocusZone.category_strip, app.focus_zone);
+    _ = app.pollNavSound();
+    app.onDpad(.right);
+    try std.testing.expectEqual(@as(usize, 1), app.trending_strip_idx);
+    try std.testing.expectEqual(types.NavSound.velvet_felt, app.pollNavSound());
+    while (app.popCommand()) |c| alloc.free(c);
+}

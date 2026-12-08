@@ -23,6 +23,7 @@ set -euo pipefail
 main() {
   local base platform os arch target tarball sums_line verified tool mac_major shell_name
   base="\${VELVET_RELEASE_BASE:-https://github.com/${repo.owner}/${repo.name}/releases/latest/download}"
+  while [ "\${base%/}" != "$base" ]; do base="\${base%/}"; done
 
   platform="$(uname -sm)"
   os="\${platform%% *}"
@@ -62,8 +63,8 @@ main() {
   cd "$velvet_tmp"
 
   echo "velvet: downloading $tarball"
-  curl -fsSL --globoff -o "$tarball" -- "$base/$tarball"
-  curl -fsSL --globoff -o SHA256SUMS.txt -- "$base/SHA256SUMS.txt"
+  curl -fsSL --proto '=https,file' --proto-redir '=https' --globoff -o "$tarball" -- "$base/$tarball"
+  curl -fsSL --proto '=https,file' --proto-redir '=https' --globoff -o SHA256SUMS.txt -- "$base/SHA256SUMS.txt"
 
   # Exactly one checksum line must name this tarball. Anything else is treated as tampering.
   sums_line="$(grep -E "^[0-9a-fA-F]{64}[[:space:]]+[*]?$tarball\\$" SHA256SUMS.txt || true)"

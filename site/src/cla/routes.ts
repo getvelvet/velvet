@@ -3,11 +3,11 @@
 import { constantTimeEqual, hexDecode, hexEncode, hmacSha256, hmacVerify, randomToken, signToken, verifyToken, type TokenClaims } from "../crypto.ts";
 import { bumpShaRevisionsForUser, getSignature, insertSignature } from "../db.ts";
 import { repoOf, repoUrl, siteOrigin, type Deps, type Env } from "../env.ts";
-import { createInstallationToken, fetchOAuthUser, GitHubApi, GitHubError, parsePull } from "../github.ts";
+import { CHECK_NAME, createInstallationToken, fetchOAuthUser, GitHubApi, GitHubError, parsePull } from "../github.ts";
 import { clearCookie, clientIp, field, htmlResponse, jsonResponse, parseCookies, parsePrNumber, readBody, redirect, sameOrigin, setCookie, wantsJson } from "../http.ts";
 import { isClaError, renderCla, type ClaError } from "../pages/cla.ts";
 import { verifyTurnstile } from "../turnstile.ts";
-import { claVersion, evaluateAndPublish, onPullClosed, recheckPendingFor } from "./service.ts";
+import { claVersion, evaluateAndPublish, onPullClosed, recheckPendingFor, recheckSha, ScanIncompleteError } from "./service.ts";
 import { CLA_MARKDOWN, CLA_SOURCE } from "./text.ts";
 
 const STATE_COOKIE = "__Host-velvet_cla_state";
@@ -197,7 +197,7 @@ export async function handleSign(request: Request, env: Env, deps: Deps): Promis
   if (!constantTimeEqual(submittedVersion, version)) return fail("version_changed", 409, pr);
 
   const ip = clientIp(request);
-  if (!(await verifyTurnstile(deps, env.TURNSTILE_SECRET_KEY!, field(fields, "cf-turnstile-response"), ip))) {
+  if (!(await verifyTurnstile(deps, env.TURNSTILE_SECRET_KEY!, field(fields, "cf-turnstile-response"), ip, "cla-sign"))) {
     return fail("turnstile", 403, pr);
   }
 
@@ -244,12 +244,20 @@ export async function handleWebhook(request: Request, env: Env, deps: Deps): Pro
 
   const event = request.headers.get("X-GitHub-Event") ?? "";
   if (event === "ping") return jsonResponse({ ok: true, pong: true });
-  if (event !== "pull_request") return jsonResponse({ ok: true, ignored: `event:${event || "none"}` });
+  if (event !== "pull_request" && event !== "check_run") {
+    return jsonResponse({ ok: true, ignored: `event:${event || "none"}` });
+  }
 
   let payload: {
     action?: unknown;
     before?: unknown;
     pull_request?: unknown;
+    check_run?: {
+      head_sha?: unknown;
+      name?: unknown;
+      app?: { id?: unknown };
+      pull_requests?: unknown;
+    };
     repository?: { full_name?: unknown };
     installation?: { id?: unknown };
   };
@@ -267,8 +275,51 @@ export async function handleWebhook(request: Request, env: Env, deps: Deps): Pro
   }
 
   const action = typeof payload.action === "string" ? payload.action : "";
-  const pull = parsePull(payload.pull_request);
   const installationId = payload.installation?.id;
+
+  if (event === "check_run") {
+    if (action !== "rerequested") return jsonResponse({ ok: true, ignored: `action:${action || "none"}` });
+    const run = payload.check_run;
+    const rawHeadSha = typeof run?.head_sha === "string" ? run.head_sha : "";
+    if (!/^[0-9a-f]{40,64}$/i.test(rawHeadSha) || typeof installationId !== "number" || !Number.isSafeInteger(installationId) || installationId <= 0) {
+      return jsonResponse({ ok: false, error: "invalid_payload" }, { status: 400 });
+    }
+    const headSha = rawHeadSha.toLowerCase();
+    if (typeof run?.name === "string" && run.name !== "" && run.name !== CHECK_NAME) {
+      return jsonResponse({ ok: true, ignored: "check_run:other" });
+    }
+    if (env.GITHUB_APP_ID && run?.app?.id !== undefined && run.app.id !== null && String(run.app.id) !== env.GITHUB_APP_ID) {
+      return jsonResponse({ ok: true, ignored: "check_run:other" });
+    }
+    let focusPr: number | null = null;
+    if (Array.isArray(run?.pull_requests)) {
+      for (const item of run.pull_requests) {
+        if (!item || typeof item !== "object") continue;
+        const entry = item as { number?: unknown; head?: { sha?: unknown } };
+        if (typeof entry.number === "number" && Number.isSafeInteger(entry.number) && entry.number > 0) {
+          if (typeof entry.head?.sha === "string" && entry.head.sha.toLowerCase() === headSha) {
+            focusPr = entry.number;
+            break;
+          }
+          if (focusPr === null) focusPr = entry.number;
+        }
+      }
+    }
+    try {
+      const token = await createInstallationToken(deps, env, repo, installationId);
+      const api = new GitHubApi(deps, repo, token);
+      const result = await recheckSha(env, deps, api, headSha, focusPr, installationId, siteOrigin(env, request));
+      return jsonResponse({ ok: true, sha: result.headSha, conclusion: result.conclusion });
+    } catch (error) {
+      if (error instanceof ScanIncompleteError) {
+        return jsonResponse({ ok: false, error: "scan_incomplete", conclusion: "action_required" }, { status: 503 });
+      }
+      const status = error instanceof GitHubError && error.status === 503 ? 503 : 502;
+      return jsonResponse({ ok: false, error: "github_unavailable" }, { status });
+    }
+  }
+
+  const pull = parsePull(payload.pull_request);
   if (action === "closed" && pull) {
     if (typeof installationId === "number" && Number.isSafeInteger(installationId) && installationId > 0 && env.GITHUB_APP_ID && env.GITHUB_APP_PRIVATE_KEY) {
       try {
@@ -276,6 +327,9 @@ export async function handleWebhook(request: Request, env: Env, deps: Deps): Pro
         const api = new GitHubApi(deps, repo, token);
         await onPullClosed(env, deps, api, pull, installationId, siteOrigin(env, request));
       } catch (error) {
+        if (error instanceof ScanIncompleteError) {
+          return jsonResponse({ ok: false, error: "scan_incomplete", conclusion: "action_required" }, { status: 503 });
+        }
         if (error instanceof GitHubError && error.status === 503) {
           return jsonResponse({ ok: false, error: "github_retry" }, { status: 503 });
         }
@@ -302,6 +356,9 @@ export async function handleWebhook(request: Request, env: Env, deps: Deps): Pro
     const result = await evaluateAndPublish(env, deps, api, pull, installationId, siteOrigin(env, request), beforeSha);
     return jsonResponse({ ok: true, pr: result.pr, conclusion: result.conclusion });
   } catch (error) {
+    if (error instanceof ScanIncompleteError) {
+      return jsonResponse({ ok: false, error: "scan_incomplete", conclusion: "action_required" }, { status: 503 });
+    }
     // No check run was written as passing. GitHub shows the delivery as failed and it can be redelivered.
     const status = error instanceof GitHubError && error.status === 503 ? 503 : 502;
     return jsonResponse({ ok: false, error: "github_unavailable" }, { status });

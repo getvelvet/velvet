@@ -303,4 +303,56 @@ class TrackCatalogTest {
             ),
         )
     }
+
+    @Test
+    fun opticalSpdifGatesLpcmNativeToStereoAndDemotesMultichannelPcm() {
+        assertEquals("Optical native", TrackCatalog.audioOpticalTruth("audio/raw", AudioOutput.OPTICAL_SPDIF, channelCount = 1))
+        assertEquals("Optical native", TrackCatalog.audioOpticalTruth("audio/raw", AudioOutput.OPTICAL_SPDIF, channelCount = 2))
+        assertEquals("Optical downmix", TrackCatalog.audioOpticalTruth("audio/raw", AudioOutput.OPTICAL_SPDIF, channelCount = 6))
+        assertEquals("Optical downmix", TrackCatalog.audioOpticalTruth("audio/raw", AudioOutput.OPTICAL_SPDIF, channelCount = 8))
+
+        // On Optical S/PDIF, DD+ 5.1 ranks ahead of multichannel PCM 5.1 (which cannot pass natively over TOSLINK).
+        val multiPcmVsEac3 = listOf(
+            TrackCatalog.AudioInput(
+                id = "1:0", containerIndex = 1, rawLanguage = "eng", rawLabel = "PCM 5.1",
+                sampleMimeType = "audio/raw", channelCount = 6, defaultFlag = true,
+                commentaryRole = false, audioDescriptionRole = false, selected = false,
+            ),
+            TrackCatalog.AudioInput(
+                id = "1:1", containerIndex = 2, rawLanguage = "eng", rawLabel = "DD+ 5.1",
+                sampleMimeType = "audio/eac3", channelCount = 6, defaultFlag = false,
+                commentaryRole = false, audioDescriptionRole = false, selected = false,
+            ),
+        )
+        assertEquals(
+            1,
+            TrackCatalog.pickBestDefaultAudioIndex(
+                tracks = multiPcmVsEac3,
+                preferredLangs = listOf("en"),
+                audioOutput = AudioOutput.OPTICAL_SPDIF,
+            ),
+        )
+
+        // Stereo LPCM 2.0 remains optical-native and ranks ahead of DD+.
+        val stereoPcmVsEac3 = listOf(
+            TrackCatalog.AudioInput(
+                id = "1:0", containerIndex = 1, rawLanguage = "eng", rawLabel = "DD+ 5.1",
+                sampleMimeType = "audio/eac3", channelCount = 6, defaultFlag = true,
+                commentaryRole = false, audioDescriptionRole = false, selected = false,
+            ),
+            TrackCatalog.AudioInput(
+                id = "1:1", containerIndex = 2, rawLanguage = "eng", rawLabel = "PCM 2.0",
+                sampleMimeType = "audio/raw", channelCount = 2, defaultFlag = false,
+                commentaryRole = false, audioDescriptionRole = false, selected = false,
+            ),
+        )
+        assertEquals(
+            1,
+            TrackCatalog.pickBestDefaultAudioIndex(
+                tracks = stereoPcmVsEac3,
+                preferredLangs = listOf("en"),
+                audioOutput = AudioOutput.OPTICAL_SPDIF,
+            ),
+        )
+    }
 }

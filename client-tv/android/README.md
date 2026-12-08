@@ -28,7 +28,7 @@ The standalone boot test runs the real activity under Robolectric at API 28 agai
 
 ## Device profiles
 
-The Insignia Fire TV and Chromecast presets report 4K at 65 Mbps and default to optical SPDIF. At launch on other devices, Velvet probes the available decoders and uses the highest valid physical resolution Android reports for the attached display. That includes supported modes, so a box with a 1080p interface can still report 4K to the Brain for stream ranking.
+The Insignia Fire TV (`AFTDCT31`) preset reports 4K at 65 Mbps and defaults to optical SPDIF. Chromecast with Google TV (`sabrina`) is HDMI-only, defaults to stereo PCM, and probes the attached display's supported modes (falling back to 4K at 65 Mbps if none are reported). At launch on other devices, Velvet probes the available decoders and uses the highest valid physical resolution Android reports for the attached display. That includes supported modes, so a box with a 1080p interface can still report 4K to the Brain for stream ranking.
 
 The ranking bitrate cap is 65 Mbps at 2160p and above, 25 Mbps below 1080p, and 40 Mbps in between. If Android reports no usable mode, Velvet falls back to 1920×1080 at 40 Mbps. The result depends on the modes exposed by the TV or HDMI connection.
 
@@ -184,7 +184,8 @@ There are 32, and `scripts/check-contracts.py` checks `VelvetNativeBridge.kt`, `
 | --- | --- |
 | `nativePreloadAtlas` | `()V` |
 | `nativeSetShaderCacheDir` | `(Ljava/lang/String;)V` |
-| `nativeInit`, `nativeResize` | `(II)V` |
+| `nativeInit` | `(II)I` |
+| `nativeResize` | `(II)V` |
 | `nativeFrame` | `(F)V` |
 | `nativeFrameStatus` | `()I` |
 | `nativeOnDpad` | `(I)V` |

@@ -38,12 +38,34 @@ pub(crate) fn authorize_url(raw: &str, allowed_hosts: &[String]) -> Result<Url, 
     Ok(url)
 }
 
+/// True when a declared `allowed_hosts` pattern is safe to accept: either an
+/// exact hostname with no wildcards/empty labels, or a `*.domain.tld` wildcard
+/// whose base has at least two non-empty, wildcard-free labels (so single-label
+/// TLD wildcards like `*.com` or `*.org` are always refused).
+pub(crate) fn valid_allowed_host_pattern(pattern: &str) -> bool {
+    let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    if p.is_empty() {
+        return false;
+    }
+    if let Some(base) = p.strip_prefix("*.") {
+        let mut labels = base.split('.');
+        let valid_label = |l: &str| !l.is_empty() && !l.contains('*');
+        matches!((labels.next(), labels.next()), (Some(a), Some(b)) if valid_label(a) && valid_label(b))
+            && labels.all(valid_label)
+    } else {
+        !p.contains('*') && p.split('.').all(|l| !l.is_empty())
+    }
+}
+
 pub(crate) fn host_matches(pattern: &str, host: &str) -> bool {
+    if !valid_allowed_host_pattern(pattern) {
+        return false;
+    }
     let pattern = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
     if let Some(base) = pattern.strip_prefix("*.") {
         host.len() > base.len() + 1 && host.ends_with(base) && host.as_bytes()[host.len() - base.len() - 1] == b'.'
     } else {
-        !pattern.is_empty() && pattern == host
+        pattern == host
     }
 }
 
@@ -319,12 +341,12 @@ pub(crate) fn header_allowed(name: &str) -> bool {
     ) && !n.is_empty()
 }
 
-/// Every configured secret (plus its percent-encoded form) that must never be
-/// reflected back into plugin memory, including custom addon URLs and their
-/// secret paths.
-pub(crate) fn redaction_needles(secrets: &SecretConfig) -> Vec<Vec<u8>> {
+/// Distinct configured secret strings (length >= 4) across API keys, extra
+/// slots, custom Stremio addons, and media-server adapters, sorted longest first.
+fn raw_secret_strings(secrets: &SecretConfig) -> Vec<String> {
     let addon_values = crate::addons::redaction_values(&secrets.addons);
-    let mut values: Vec<&str> = [
+    let adapter_values = crate::adapter_secrets::redaction_values(&secrets.adapters);
+    let mut values: Vec<String> = [
         secrets.tmdb_api_key.as_deref(),
         secrets.trakt_client_id.as_deref(),
         secrets.mdblist_api_key.as_deref(),
@@ -335,18 +357,28 @@ pub(crate) fn redaction_needles(secrets: &SecretConfig) -> Vec<Vec<u8>> {
     .flatten()
     .chain(secrets.extra_slots.values().map(String::as_str))
     .chain(addon_values.iter().map(String::as_str))
+    .chain(adapter_values.iter().map(String::as_str))
     .map(str::trim)
     .filter(|v| v.len() >= 4)
+    .map(str::to_owned)
     .collect();
     values.sort();
     values.dedup();
+    // Longest first so a secret containing another is fully replaced.
+    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
+    values
+}
+
+/// Every configured secret (plus its percent-encoded form) that must never be
+/// reflected back into plugin memory, including custom addon and adapter secrets.
+pub(crate) fn redaction_needles(secrets: &SecretConfig) -> Vec<Vec<u8>> {
     let mut needles = Vec::new();
-    for v in values {
-        needles.push(v.as_bytes().to_vec());
+    for v in raw_secret_strings(secrets) {
         let encoded: String = url::form_urlencoded::byte_serialize(v.as_bytes()).collect();
         if encoded != v {
             needles.push(encoded.into_bytes());
         }
+        needles.push(v.into_bytes());
     }
     // Longest first so a secret containing another is fully replaced.
     needles.sort_by_key(|n| std::cmp::Reverse(n.len()));
@@ -901,28 +933,7 @@ fn redactable_secret(secret: &str) -> bool {
 /// Raw secret values (at least 4 bytes, any UTF-8) that [`redact_encoded`]
 /// matches through escapes.
 pub(crate) fn secret_values(secrets: &SecretConfig) -> Vec<Vec<u8>> {
-    let addon_values = crate::addons::redaction_values(&secrets.addons);
-    let mut values: Vec<Vec<u8>> = [
-        secrets.tmdb_api_key.as_deref(),
-        secrets.trakt_client_id.as_deref(),
-        secrets.mdblist_api_key.as_deref(),
-        secrets.premiumize_api_key.as_deref(),
-        secrets.realdebrid_api_key.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(secrets.extra_slots.values().map(String::as_str))
-    .chain(addon_values.iter().map(String::as_str))
-    .map(str::trim)
-    .filter(|v| v.len() >= 4)
-    .map(|v| v.as_bytes().to_vec())
-    .collect();
-    values.sort();
-    values.dedup();
-    // Longest first (like `redaction_needles`): a secret that contains
-    // another is replaced whole, never leaving its tail behind.
-    values.sort_by_key(|v| std::cmp::Reverse(v.len()));
-    values
+    raw_secret_strings(secrets).into_iter().map(String::into_bytes).collect()
 }
 
 /// One UTF-8 scalar (1..=4 bytes) an escape spells.
@@ -1681,5 +1692,69 @@ mod tests {
         let catalog = vec!["catalog".to_string()];
         let rate = Url::parse("https://api.themoviedb.org/3/movie/1/rating").unwrap();
         assert!(credential_injections("tmdb", "POST", &rate, "tmdb", &catalog, &s).is_err());
+    }
+
+    #[test]
+    fn single_label_tld_wildcards_are_rejected() {
+        for bad in ["*.com", "*.org", "*.org.", "*.", "*", "*.*", "*.*.com", "*..com", ".example.com", "a..b"] {
+            assert!(!valid_allowed_host_pattern(bad), "pattern {bad} must be rejected");
+            assert!(!host_matches(bad, "evil.com"), "{bad} must not match evil.com");
+            assert!(!host_matches(bad, "sub.evil.org"), "{bad} must not match sub.evil.org");
+            let allowed = vec![bad.to_string()];
+            assert!(authorize_url("https://evil.com/x", &allowed).is_err(), "{bad}");
+            assert!(authorize_url("https://sub.evil.org/x", &allowed).is_err(), "{bad}");
+        }
+        assert!(valid_allowed_host_pattern("*.example.com"));
+        assert!(valid_allowed_host_pattern("api.themoviedb.org"));
+        assert!(host_matches("*.example.com", "api.example.com"));
+        assert!(!host_matches("*.example.com", "example.com"));
+    }
+
+    #[test]
+    fn redaction_covers_media_adapter_secrets() {
+        let mut s = SecretConfig::default();
+        s.adapters.insert(
+            "home-jf".into(),
+            crate::AdapterSecret {
+                url: "https://davuser:URLPASS99@nas.example.com/dav/SECRETSEGMENT123456/?api_key=QUERYSECRET987654".into(),
+                token: Some("jf-token-88776655".into()),
+                username: Some("media".into()),
+                password: Some("dav-pass/with+chars".into()),
+                ..Default::default()
+            },
+        );
+        // Short unparseable URL must not become a global redaction needle.
+        s.adapters.insert(
+            "broken".into(),
+            crate::AdapterSecret {
+                url: "video".into(),
+                ..Default::default()
+            },
+        );
+        let needles = redaction_needles(&s);
+        let values = secret_values(&s);
+        let matcher = SecretMatcher::new(&needles, &values);
+
+        // Common username / short unparseable URL must NOT corrupt plugin JSON.
+        let catalog_json = r#"{"media_type":"movie","video":false,"user":"admin"}"#;
+        assert_eq!(
+            redact_encoded_string(redact_str(catalog_json, &needles), &values),
+            catalog_json
+        );
+
+        let sample = "tok=jf-token-88776655 pw=dav-pass/with+chars \
+                      enc=dav-pass%2Fwith%2Bchars seg=SECRETSEGMENT123456 q=QUERYSECRET987654 upw=URLPASS99";
+        let scrubbed = redact_encoded_string(redact_str(sample, &needles), &values);
+        for secret in [
+            "jf-token-88776655",
+            "dav-pass/with+chars",
+            "dav-pass%2Fwith%2Bchars",
+            "SECRETSEGMENT123456",
+            "QUERYSECRET987654",
+            "URLPASS99",
+        ] {
+            assert!(!scrubbed.contains(secret), "{secret} leaked in {scrubbed}");
+            assert!(matcher.contains(secret.as_bytes()), "{secret} missing from matcher");
+        }
     }
 }

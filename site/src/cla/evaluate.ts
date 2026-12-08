@@ -77,11 +77,26 @@ export interface Evaluation {
 
 const NOREPLY = /^(?:(\d{1,12})\+)?([a-z0-9](?:[a-z0-9_-]{0,38})(?:\[bot\])?)@users\.noreply\.github\.com$/;
 
+/** Strips control/bidi chars and Markdown/HTML/mention syntax from untrusted git author labels. */
+export function sanitizeLabel(raw: string, maxLen = 64): string {
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069]/g, " ")
+    .replace(/[`\\<>[\]()!*_~|#@]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length <= maxLen) return cleaned;
+  return `${cleaned.slice(0, maxLen - 1).trimEnd()}…`;
+}
+
 /** `jane.doe@example.com` -> `j***@example.com`. Check output is public; the full address stays in git. */
 export function maskEmail(email: string): string {
-  const at = email.lastIndexOf("@");
+  const trimmed = email.trim();
+  const at = trimmed.lastIndexOf("@");
   if (at <= 0) return "an unrecognised address";
-  return `${email[0]}***${email.slice(at)}`;
+  const domain = trimmed.slice(at + 1);
+  if (!/^[a-z0-9.-]+$/i.test(domain) || !domain.includes(".")) return "an unrecognised address";
+  const first = /[a-z0-9]/i.test(trimmed[0]!) ? trimmed[0]! : "*";
+  return `${first}***@${domain}`;
 }
 
 function isBotAccount(user: GhUser): boolean {
@@ -96,10 +111,11 @@ export function classifyUser(user: GhUser, ownerLogin: string): Classified {
   return { kind: "person", id: user.id, login: user.login };
 }
 
-export function classifyEmail(rawEmail: string, name: string, allowHumanNoreply = true): Classified {
+export function classifyEmail(rawEmail: string, name: string, allowHumanNoreply = true, ownerLogin = ""): Classified {
   const email = rawEmail.trim().toLowerCase();
-  if (email === "") return { kind: "unmapped", label: name.trim() ? `${name.trim()} (no email)` : "an author with no email" };
-  if (AI_EMAILS.has(email)) return { kind: "agent", label: name.trim() || email };
+  const safeName = sanitizeLabel(name);
+  if (email === "") return { kind: "unmapped", label: safeName ? `${safeName} (no email)` : "an author with no email" };
+  if (AI_EMAILS.has(email)) return { kind: "agent", label: safeName || email };
   const match = NOREPLY.exec(email);
   if (match) {
     const login = match[2]!;
@@ -108,7 +124,10 @@ export function classifyEmail(rawEmail: string, name: string, allowHumanNoreply 
     if (allowHumanNoreply) {
       if (match[1]) {
         const id = Number(match[1]);
-        if (Number.isSafeInteger(id) && id > 0) return { kind: "person", id, login };
+        if (Number.isSafeInteger(id) && id > 0) {
+          if (ownerLogin && login === ownerLogin.toLowerCase()) return { kind: "owner", login: ownerLogin };
+          return { kind: "person", id, login };
+        }
       }
       return { kind: "legacy", login };
     }
@@ -141,7 +160,9 @@ export async function evaluate(input: EvaluateInput): Promise<Evaluation> {
     classified.push(
       commit.author ? classifyUser(commit.author, input.ownerLogin) : classifyEmail(commit.authorEmail, commit.authorName, false),
     );
-    for (const trailer of coAuthors(commit.message)) classified.push(classifyEmail(trailer.email, trailer.name, true));
+    for (const trailer of coAuthors(commit.message)) {
+      classified.push(classifyEmail(trailer.email, trailer.name, true, input.ownerLogin));
+    }
   }
 
   const people = new Map<number, string>();

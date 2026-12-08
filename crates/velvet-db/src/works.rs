@@ -1820,7 +1820,7 @@ impl VelvetDb {
     /// mirrors `watch_progress` exactly (see the module docs). Runs on every
     /// open; a consistent database costs two narrow scans and no writes.
     pub(crate) async fn reconcile_works(&self) -> Result<ReconcileReport> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         // Tokens first: everything reconcile writes then uses the current
         // tokenizer, and a crash between the two can never leave stale
         // tokens under a current version stamp.

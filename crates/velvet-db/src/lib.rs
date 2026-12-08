@@ -307,6 +307,64 @@ impl DbCache {
     }
 }
 
+/// Connection guard proven to hold `write_gate` before `conn`.
+/// Taking `&WriteConn<'_>` in commit/tx helpers makes bypassing
+/// [`VelvetDb::lock_write_conn`] a compile error.
+pub(crate) struct WriteConn<'a> {
+    _gate: tokio::sync::OwnedMutexGuard<()>,
+    conn: tokio::sync::MutexGuard<'a, Connection>,
+}
+
+impl std::ops::Deref for WriteConn<'_> {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+/// Retention policy for [`VelvetDb::run_housekeeping`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HousekeepingPolicy {
+    /// Drop `trailer_cache` rows older than this many days (default: 7).
+    pub trailer_cache_ttl_days: i64,
+    /// Drop `release_facts` rows older than this many days (default: 90).
+    pub release_facts_ttl_days: i64,
+    /// Drop `release_outcome` rows older than this many days (default: 180).
+    pub release_outcome_ttl_days: i64,
+}
+
+impl Default for HousekeepingPolicy {
+    fn default() -> Self {
+        Self {
+            trailer_cache_ttl_days: 7,
+            release_facts_ttl_days: 90,
+            release_outcome_ttl_days: 180,
+        }
+    }
+}
+
+/// Row counts deleted by [`VelvetDb::run_housekeeping`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HousekeepingReport {
+    pub retired_playheads: u64,
+    pub trailer_cache: u64,
+    pub release_facts: u64,
+    pub release_outcome: u64,
+    pub debrid_cache: u64,
+    pub plans: u64,
+}
+
+impl HousekeepingReport {
+    pub fn total(self) -> u64 {
+        self.retired_playheads
+            + self.trailer_cache
+            + self.release_facts
+            + self.release_outcome
+            + self.debrid_cache
+            + self.plans
+    }
+}
+
 impl VelvetDb {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -356,15 +414,22 @@ impl VelvetDb {
     /// Acquire the writer gate before `conn`, so a foreground write waiting on
     /// an active bulk publish never holds `conn` and stalls foreground reads.
     /// Lock ordering: always `write_gate` -> `conn` (or `write_gate` -> `bulk`).
-    pub(crate) async fn lock_write_conn(
-        &self,
-    ) -> Result<(
-        tokio::sync::OwnedMutexGuard<()>,
-        tokio::sync::MutexGuard<'_, Connection>,
-    )> {
-        let gate = self.write_gate.clone().lock_owned().await;
+    pub(crate) async fn lock_write_conn(&self) -> Result<WriteConn<'_>> {
+        let _gate = self.write_gate.clone().lock_owned().await;
         let conn = self.lock_conn().await?;
-        Ok((gate, conn))
+        Ok(WriteConn { _gate, conn })
+    }
+
+    /// Run `write` inside one `BEGIN IMMEDIATE` transaction on the foreground
+    /// connection while holding `write_gate`, committing on `Ok` and rolling
+    /// back on `Err`.
+    pub(crate) async fn write_tx<T>(
+        &self,
+        context: &'static str,
+        write: impl AsyncFnOnce(&Connection) -> Result<T>,
+    ) -> Result<T> {
+        let conn = self.lock_write_conn().await?;
+        run_write_tx(&conn, context, write).await
     }
 
     /// Run `write` inside one `BEGIN IMMEDIATE` transaction on the bulk
@@ -487,7 +552,7 @@ impl VelvetDb {
     /// is detected by the next [`Self::lock_conn`].
     pub(crate) async fn commit_and_publish(
         &self,
-        conn: &Connection,
+        conn: &WriteConn<'_>,
         context: &'static str,
         publish: impl FnOnce(),
     ) -> Result<()> {
@@ -747,7 +812,7 @@ impl VelvetDb {
     }
 
     pub async fn upsert_watch_progress(&self, progress: &WatchProgress) -> Result<u64> {
-        let (_gate, conn) = self.lock_write_conn().await?;
+        let conn = self.lock_write_conn().await?;
         self.upsert_watch_progress_locked(&conn, progress).await
     }
 
@@ -761,7 +826,7 @@ impl VelvetDb {
         progress: &WatchProgress,
         dated: bool,
     ) -> Result<bool> {
-        let (_gate, conn) = self.lock_write_conn().await?;
+        let conn = self.lock_write_conn().await?;
         self.import_adapter_watch_state_locked(&conn, progress, dated).await
     }
 
@@ -772,7 +837,7 @@ impl VelvetDb {
     pub async fn import_adapter_watch_states(&self, observations: &[(WatchProgress, bool)]) -> usize {
         let mut changed = 0;
         for chunk in observations.chunks(256) {
-            let Ok((_gate, conn)) = self.lock_write_conn().await else {
+            let Ok(conn) = self.lock_write_conn().await else {
                 continue;
             };
             for (progress, dated) in chunk {
@@ -786,7 +851,7 @@ impl VelvetDb {
 
     async fn import_adapter_watch_state_locked(
         &self,
-        conn: &Connection,
+        conn: &WriteConn<'_>,
         progress: &WatchProgress,
         dated: bool,
     ) -> Result<bool> {
@@ -846,7 +911,7 @@ impl VelvetDb {
     /// (per the authoritative progress cache) skip the transaction.
     pub(crate) async fn upsert_watch_progress_locked(
         &self,
-        conn: &Connection,
+        conn: &WriteConn<'_>,
         progress: &WatchProgress,
     ) -> Result<u64> {
         let title_key = canonical_history_key(&progress.media_id);
@@ -905,7 +970,7 @@ impl VelvetDb {
         if items.is_empty() {
             return Ok(0);
         }
-        let (_gate, conn) = self.lock_write_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let eligible: Vec<&WatchProgress> = {
             let map = read(&self.cache.tombstones);
             if map.is_empty() {
@@ -1126,7 +1191,7 @@ impl VelvetDb {
             }
         }
 
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         // Group spellings by their canonical history key so each touched title
         // clears and re-projects all of its own survivors together.
         let mut spellings_by_title: HashMap<String, Vec<String>> = HashMap::new();
@@ -1325,7 +1390,7 @@ impl VelvetDb {
 
     pub async fn upsert_catalog_item_observed(&self, item: &MediaItem, observed_at: DateTime<Utc>) -> Result<()> {
         let observed_at = observed_at.to_rfc3339();
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let items = std::slice::from_ref(item);
         if !works::catalog_may_promote(&self.cache, items) {
             upsert_catalog_items_conn(&conn, items, &Utc::now().to_rfc3339(), &observed_at).await?;
@@ -1369,7 +1434,7 @@ impl VelvetDb {
             return Ok(Vec::new());
         }
         let observed_at = observed_at.to_rfc3339();
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin catalog upsert")?;
@@ -1494,7 +1559,7 @@ impl VelvetDb {
 
     pub async fn upsert_home_rail(&self, rail: &HomeRail, position: i64) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin home rail transaction")?;
@@ -1566,7 +1631,7 @@ impl VelvetDb {
         observed_at: DateTime<Utc>,
     ) -> Result<()> {
         let now = Utc::now().to_rfc3339();
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin warm rail transaction")?;
@@ -1676,7 +1741,7 @@ impl VelvetDb {
     }
 
     pub async fn register_device(&self, profile: &DeviceProfile) -> Result<()> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         conn
             .execute(
                 r#"
@@ -1747,7 +1812,7 @@ impl VelvetDb {
     }
 
     pub async fn delete_device(&self, device_id: &str) -> Result<bool> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let deleted = conn
             .execute(
                 "DELETE FROM devices WHERE device_id = ?1",
@@ -1760,7 +1825,7 @@ impl VelvetDb {
     }
 
     pub async fn cache_trailer(&self, cache_key: &str, response: &TrailerResponse) -> Result<()> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         conn
             .execute(
                 r#"
@@ -1806,6 +1871,84 @@ impl VelvetDb {
         Ok(Some((response, fetched_at)))
     }
 
+    /// Run periodic bounded TTL housekeeping across ephemeral and cache tables
+    /// (`playhead_retired`, `trailer_cache`, `release_facts`, `release_outcome`,
+    /// expired `debrid_cache_state`, and expired `plans`) in a single
+    /// `write_gate`-serialized transaction.
+    pub async fn run_housekeeping(
+        &self,
+        now: DateTime<Utc>,
+        policy: HousekeepingPolicy,
+    ) -> Result<HousekeepingReport> {
+        let retired_cutoff =
+            (now - chrono::Duration::days(works::playheads::RETIRED_TTL_DAYS)).to_rfc3339();
+        let trailer_cutoff =
+            (now - chrono::Duration::days(policy.trailer_cache_ttl_days.max(0))).to_rfc3339();
+        let facts_cutoff = releases::fmt_ts(
+            now - chrono::Duration::days(policy.release_facts_ttl_days.max(0)),
+        );
+        let outcome_cutoff = releases::fmt_ts(
+            now - chrono::Duration::days(policy.release_outcome_ttl_days.max(0)),
+        );
+        let debrid_cutoff = releases::fmt_ts(now);
+        let plans_cutoff =
+            (now - chrono::Duration::hours(plans::PLAN_RETENTION_HOURS)).to_rfc3339();
+
+        self.write_tx("failed to commit housekeeping", async move |conn| {
+            let retired_playheads = conn
+                .execute(
+                    "DELETE FROM playhead_retired WHERE retired_at < ?1",
+                    (retired_cutoff,),
+                )
+                .await
+                .context("failed to prune playhead_retired")?;
+            let trailer_cache = conn
+                .execute(
+                    "DELETE FROM trailer_cache WHERE fetched_at < ?1",
+                    (trailer_cutoff,),
+                )
+                .await
+                .context("failed to prune trailer_cache")?;
+            let release_facts = conn
+                .execute(
+                    "DELETE FROM release_facts WHERE probed_at < ?1",
+                    (facts_cutoff,),
+                )
+                .await
+                .context("failed to prune release_facts")?;
+            let release_outcome = conn
+                .execute(
+                    "DELETE FROM release_outcome WHERE updated_at < ?1",
+                    (outcome_cutoff,),
+                )
+                .await
+                .context("failed to prune release_outcome")?;
+            let debrid_cache = conn
+                .execute(
+                    "DELETE FROM debrid_cache_state WHERE expires_at <= ?1",
+                    (debrid_cutoff,),
+                )
+                .await
+                .context("failed to prune debrid_cache_state")?;
+            let plans = conn
+                .execute(
+                    "DELETE FROM plans WHERE created_at < ?1",
+                    (plans_cutoff,),
+                )
+                .await
+                .context("failed to prune plans")?;
+            Ok(HousekeepingReport {
+                retired_playheads,
+                trailer_cache,
+                release_facts,
+                release_outcome,
+                debrid_cache,
+                plans,
+            })
+        })
+        .await
+    }
+
     /// Read a `brain_kv` entry along with its `updated_at` timestamp in one query.
     pub async fn kv_get_with_updated_at(
         &self,
@@ -1842,40 +1985,61 @@ impl VelvetDb {
             EnrolledRole::Remote => ("remote", None),
             EnrolledRole::Tv(id) => ("tv", Some(id.clone())),
         };
-        let mut conn = self.lock_conn().await?;
-        let tx = conn.transaction().await?;
-        let now = Utc::now().to_rfc3339();
-        let inserted = tx
-            .execute(
-                "INSERT INTO enrolled_devices(token_hash, device_name, created_at, role, device_id)
-             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(device_id) DO NOTHING",
-                (
-                    token_hash.to_string(),
-                    device_name.to_string(),
-                    now.clone(),
-                    role_name,
-                    device_id.clone(),
-                ),
-            )
+        let conn = self.lock_write_conn().await?;
+        conn.execute("BEGIN IMMEDIATE", ())
             .await
-            .context("failed to enroll device")?;
-        if inserted == 0 {
-            tx.rollback().await?;
-            return Ok(false);
+            .context("failed to begin device enrollment")?;
+        let now = Utc::now().to_rfc3339();
+        let result: Result<bool> = async {
+            let inserted = conn
+                .execute(
+                    "INSERT INTO enrolled_devices(token_hash, device_name, created_at, role, device_id)
+                     VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(device_id) DO NOTHING",
+                    (
+                        token_hash.to_string(),
+                        device_name.to_string(),
+                        now.clone(),
+                        role_name,
+                        device_id.clone(),
+                    ),
+                )
+                .await
+                .context("failed to enroll device")?;
+            if inserted == 0 {
+                return Ok(false);
+            }
+            if matches!(role, EnrolledRole::Remote) {
+                conn.execute(
+                    "INSERT INTO brain_kv(key, value, updated_at) VALUES ('pair_code', ?1, ?2)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    (next_code.to_string(), now),
+                )
+                .await
+                .context("failed to rotate pairing code")?;
+            }
+            Ok(true)
         }
-        if matches!(role, EnrolledRole::Remote) {
-            tx.execute(
-                "INSERT INTO brain_kv(key, value, updated_at) VALUES ('pair_code', ?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                (next_code.to_string(), now),
-            ).await.context("failed to rotate pairing code")?;
+        .await;
+        match result {
+            Ok(true) => {
+                self.commit_and_publish(&conn, "failed to commit device enrollment", || {
+                    if let Some(id) = device_id {
+                        write(&self.cache.enrolled_tvs).insert(id);
+                    }
+                    write(&self.cache.enrolled).insert(token_hash.to_string(), role.clone());
+                })
+                .await?;
+                Ok(true)
+            }
+            Ok(false) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Ok(false)
+            }
+            Err(err) => {
+                let _ = conn.execute("ROLLBACK", ()).await;
+                Err(err)
+            }
         }
-        tx.commit().await?;
-        if let Some(id) = device_id {
-            write(&self.cache.enrolled_tvs).insert(id);
-        }
-        write(&self.cache.enrolled).insert(token_hash.to_string(), role.clone());
-        Ok(true)
     }
 
     /// O(1) memory lookup of a bearer token hash's enrollment role.
@@ -1889,7 +2053,7 @@ impl VelvetDb {
     }
 
     pub async fn kv_set(&self, key: &str, value: &str) -> Result<()> {
-        let (_gate, conn) = self.lock_write_conn().await?;
+        let conn = self.lock_write_conn().await?;
         conn
             .execute(
                 r#"
@@ -1919,7 +2083,7 @@ impl VelvetDb {
     }
 
     pub async fn kv_delete(&self, key: &str) -> Result<()> {
-        let (_gate, conn) = self.lock_write_conn().await?;
+        let conn = self.lock_write_conn().await?;
         conn.execute("DELETE FROM brain_kv WHERE key = ?1", (key.to_string(),))
             .await
             .context("failed to delete brain key/value entry")?;
@@ -1959,7 +2123,7 @@ impl VelvetDb {
     /// so the caller can re-hydrate them from AniList. Idempotent; a clean
     /// database costs one narrow scan.
     pub async fn purge_poisoned_native_catalog_rows(&self) -> Result<Vec<String>> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let mut rows = conn
             .query(
                 "SELECT id, payload FROM catalog_items \
@@ -3058,7 +3222,7 @@ impl VelvetDb {
     /// `series:` / `anime:` aliases), record a 24h undo snapshot when rows existed,
     /// and write a per-title tombstone so stale heartbeats or imports cannot resurrect it.
     pub async fn remove_history(&self, media_id: &str) -> Result<HistoryRemoveResponse> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let title_key = canonical_history_key(media_id);
         let aliases = progress_alias_ids(media_id);
 
@@ -3205,7 +3369,7 @@ impl VelvetDb {
         &self,
         removal_id: &str,
     ) -> Result<Option<(HistoryRestoreResponse, bool)>> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let now = Utc::now();
         let cutoff = now - chrono::Duration::hours(24);
         let mut query_rows = conn
@@ -6235,6 +6399,281 @@ mod tests {
         let left: Vec<Option<u16>> =
             reopened.series_watch_progress(7).await.unwrap().iter().map(|r| r.episode).collect();
         assert_eq!(left, [Some(1), Some(2)]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn foreground_writers_serialize_behind_write_gate_and_do_not_stall_reads() {
+        let (db, path) = test_db("write-gate").await;
+        db.kv_set("probe", "ok").await.unwrap();
+
+        // Hold `write_gate` (simulating a bulk publish in progress).
+        let gate = db.write_gate.clone().lock_owned().await;
+
+        let w_device = tokio::spawn({
+            let db = db.clone();
+            async move {
+                db.register_device(&DeviceProfile::fire_tv_aftdct31("tv-gate"))
+                    .await
+                    .unwrap();
+            }
+        });
+        let w_trailer = tokio::spawn({
+            let db = db.clone();
+            async move {
+                db.cache_trailer(
+                    "movie:603",
+                    &TrailerResponse {
+                        youtube_key: "abc12345678".into(),
+                        stream_url: None,
+                        mime_type: None,
+                        width: None,
+                        height: None,
+                        title: None,
+                    },
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let w_enroll = tokio::spawn({
+            let db = db.clone();
+            async move {
+                assert!(
+                    db.enroll_device("gate-tok", "Living Room", &EnrolledRole::Remote, "654321")
+                        .await
+                        .unwrap()
+                );
+            }
+        });
+        let w_plan = tokio::spawn({
+            let db = db.clone();
+            async move {
+                let now = Utc::now();
+                let _ = db
+                    .insert_plan(crate::plans::StoredPlan {
+                        plan_id: "plan-gate".into(),
+                        principal_id: "p1".into(),
+                        idempotency_key: None,
+                        intent: "play".into(),
+                        payload_hash: "h".into(),
+                        plan_json: "{}".into(),
+                        created_at: now,
+                        expires_at: now + chrono::Duration::minutes(5),
+                        state: "planned".into(),
+                        command_id: None,
+                        commit_state: None,
+                        committed_at: None,
+                        result_json: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+        });
+
+        // Give writer tasks a moment to park on `write_gate`.
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(!w_device.is_finished());
+        assert!(!w_trailer.is_finished());
+        assert!(!w_enroll.is_finished());
+        assert!(!w_plan.is_finished());
+
+        // Foreground reads on `conn` must NOT be stalled by waiting writers.
+        let val = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            db.kv_get("probe"),
+        )
+        .await
+        .expect("read must not stall while writers queue on write_gate")
+        .unwrap();
+        assert_eq!(val.as_deref(), Some("ok"));
+
+        // Release the gate and confirm all queued writers complete cleanly.
+        drop(gate);
+        w_device.await.unwrap();
+        w_trailer.await.unwrap();
+        w_enroll.await.unwrap();
+        w_plan.await.unwrap();
+        assert!(db.get_device("tv-gate").await.unwrap().is_some());
+        assert!(db.cached_trailer_entry("movie:603").await.unwrap().is_some());
+        assert_eq!(
+            db.enrolled_role("gate-tok").await.unwrap(),
+            Some(EnrolledRole::Remote)
+        );
+        assert!(db.get_plan("plan-gate").await.unwrap().is_some());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn enroll_device_publishes_via_commit_and_publish_and_recovers_cache() {
+        let (db, path) = test_db("enroll-publish").await;
+        let tv = EnrolledRole::Tv("tv-pub".into());
+        assert!(db.enroll_device("tok-tv", "TV", &tv, "000000").await.unwrap());
+        assert!(db.tv_enrolled("tv-pub").await.unwrap());
+        assert_eq!(db.enrolled_role("tok-tv").await.unwrap(), Some(tv.clone()));
+        // Duplicate TV device_id rolls back cleanly without corrupting connection or cache.
+        assert!(!db.enroll_device("tok-tv-2", "TV2", &tv, "000000").await.unwrap());
+        assert!(db.conn.lock().await.is_autocommit().unwrap());
+        assert_eq!(db.enrolled_role("tok-tv-2").await.unwrap(), None);
+
+        // Simulate a cancelled commit_and_publish where the row committed on disk
+        // before the in-memory cache was updated (`publishing = true`).
+        write(&db.cache.enrolled).clear();
+        write(&db.cache.enrolled_tvs).clear();
+        db.cache.publishing.store(true, AtomicOrdering::Release);
+        let _ = db.kv_get("any").await.unwrap();
+        assert!(db.tv_enrolled("tv-pub").await.unwrap());
+        assert_eq!(db.enrolled_role("tok-tv").await.unwrap(), Some(tv));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn run_housekeeping_prunes_expired_caches_and_preserves_fresh_rows() {
+        let (db, path) = test_db("housekeeping").await;
+        let now = Utc.with_ymd_and_hms(2026, 12, 8, 12, 0, 0).unwrap();
+        let policy = HousekeepingPolicy::default();
+
+        // Seed stale and fresh rows in every table covered by run_housekeeping.
+        {
+            let conn = db.lock_write_conn().await.unwrap();
+            let old_retired = (now - chrono::Duration::days(works::playheads::RETIRED_TTL_DAYS + 2)).to_rfc3339();
+            let new_retired = (now - chrono::Duration::days(1)).to_rfc3339();
+            conn.execute(
+                "INSERT INTO playhead_retired (playback_id, viewer_id, title_key, season_num, unit_num, owner_name, retired_at)
+                 VALUES (?1, 'household', 'movie:1', -1, -1, 'tv', ?2)",
+                ("pb-old", old_retired),
+            )
+            .await
+            .unwrap();
+            conn.execute(
+                "INSERT INTO playhead_retired (playback_id, viewer_id, title_key, season_num, unit_num, owner_name, retired_at)
+                 VALUES (?1, 'household', 'movie:2', -1, -1, 'tv', ?2)",
+                ("pb-new", new_retired),
+            )
+            .await
+            .unwrap();
+
+            let old_trailer = (now - chrono::Duration::days(policy.trailer_cache_ttl_days + 2)).to_rfc3339();
+            let new_trailer = (now - chrono::Duration::days(1)).to_rfc3339();
+            conn.execute(
+                "INSERT INTO trailer_cache (cache_key, payload, fetched_at) VALUES (?1, '{}', ?2)",
+                ("tr-old", old_trailer),
+            )
+            .await
+            .unwrap();
+            conn.execute(
+                "INSERT INTO trailer_cache (cache_key, payload, fetched_at) VALUES (?1, '{}', ?2)",
+                ("tr-new", new_trailer),
+            )
+            .await
+            .unwrap();
+
+            let old_plan = (now - chrono::Duration::hours(plans::PLAN_RETENTION_HOURS + 2)).to_rfc3339();
+            let new_plan = (now - chrono::Duration::hours(1)).to_rfc3339();
+            for (id, ts) in [("plan-old", old_plan), ("plan-new", new_plan)] {
+                conn.execute(
+                    "INSERT INTO plans (plan_id, principal_id, intent, payload_hash, plan_json, created_at, expires_at, state)
+                     VALUES (?1, 'p1', 'play', 'h', '{}', ?2, ?2, 'planned')",
+                    (id, ts),
+                )
+                .await
+                .unwrap();
+            }
+        }
+
+        let old_facts_at = now - chrono::Duration::days(policy.release_facts_ttl_days + 5);
+        let new_facts_at = now - chrono::Duration::days(5);
+        for (h, at) in [("1".repeat(40), old_facts_at), ("2".repeat(40), new_facts_at)] {
+            db.upsert_release_facts(&ReleaseFactsRow {
+                info_hash: h,
+                file_idx: 0,
+                container: "mkv".into(),
+                duration_ms: None,
+                vcodec: Some("hevc".into()),
+                width: Some(1920),
+                height: Some(1080),
+                bit_depth: Some(10),
+                fps_num: None,
+                fps_den: None,
+                hdr: None,
+                dv_profile: None,
+                dv_bl_compat: None,
+                dv_has_el: false,
+                has_cues: -1,
+                has_font_attachments: false,
+                attachment_bytes: 0,
+                has_ordered_chapters: false,
+                os_file_hash: None,
+                size_bytes: None,
+                audio_tracks_json: "[]".into(),
+                sub_tracks_json: "[]".into(),
+                evidence: 0,
+                probed_at: at,
+            })
+            .await
+            .unwrap();
+        }
+
+        let old_out_at = now - chrono::Duration::days(policy.release_outcome_ttl_days + 5);
+        let new_out_at = now - chrono::Duration::days(5);
+        for (h, at) in [("1".repeat(40), old_out_at), ("2".repeat(40), new_out_at)] {
+            db.record_release_outcome(&OutcomeReport {
+                info_hash: h,
+                file_idx: 0,
+                device_model: "Shield TV".into(),
+                kind: PlaybackOutcomeKind::Ok,
+                ttff_ms: Some(500),
+                drops_per_min: None,
+                error_code: None,
+                at,
+            })
+            .await
+            .unwrap();
+        }
+
+        db.upsert_debrid_cache_states(&[
+            CacheStateRow {
+                provider_id: "rd".into(),
+                info_hash: "1".repeat(40),
+                state: CacheState::Ready,
+                observed_at: now - chrono::Duration::hours(2),
+                expires_at: now - chrono::Duration::minutes(1),
+            },
+            CacheStateRow {
+                provider_id: "rd".into(),
+                info_hash: "2".repeat(40),
+                state: CacheState::Ready,
+                observed_at: now,
+                expires_at: now + chrono::Duration::hours(1),
+            },
+        ])
+        .await
+        .unwrap();
+
+        let report = db.run_housekeeping(now, policy).await.unwrap();
+        assert_eq!(report.retired_playheads, 1);
+        assert_eq!(report.trailer_cache, 1);
+        assert_eq!(report.release_facts, 1);
+        assert_eq!(report.release_outcome, 1);
+        assert_eq!(report.debrid_cache, 1);
+        assert_eq!(report.plans, 1);
+        assert_eq!(report.total(), 6);
+
+        // Fresh rows survive; stale rows are gone.
+        let facts = db
+            .release_facts(&[("1".repeat(40), 0), ("2".repeat(40), 0)])
+            .await
+            .unwrap();
+        assert_eq!(facts.len(), 1);
+        assert!(facts.contains_key(&("2".repeat(40), 0)));
+        let outcomes = db
+            .release_outcomes("Shield TV", &[("1".repeat(40), 0), ("2".repeat(40), 0)])
+            .await
+            .unwrap();
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes.contains_key(&("2".repeat(40), 0)));
+        assert!(db.get_plan("plan-old").await.unwrap().is_none());
+        assert!(db.get_plan("plan-new").await.unwrap().is_some());
         let _ = std::fs::remove_file(path);
     }
 }

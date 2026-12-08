@@ -10,7 +10,7 @@
   "bgColor": "#0A0908",
   "iconColor": "#5C1420",
   "resolution": "1920x1080",
-  "inspectable": true,
+  "inspectable": false,
   "disableBackHistoryAPI": true,
   "handlesRelaunch": true,
   "noSplashOnLaunch": false,

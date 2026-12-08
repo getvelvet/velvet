@@ -88,7 +88,7 @@ jobs:
             python3 scripts/check-contracts.py
           fi
           for script in plugins/{build,build-component}.sh \
-                        scripts/{build-all,deploy-linux,sideload-tv,verify,check-hygiene}.sh; do
+                        scripts/{build-all,deploy-linux,sideload-tv,sideload-webos,verify,check-hygiene}.sh; do
             bash -n "$script"
           done
           node --check web-remote/app.js

@@ -419,7 +419,7 @@ impl VelvetDb {
         kind: &str,
         error: &str,
     ) -> Result<()> {
-        let (_gate, conn) = self.lock_write_conn().await?;
+        let conn = self.lock_write_conn().await?;
         conn.execute(
             "INSERT INTO adapter_scopes (adapter_id, kind, status, last_error)
              VALUES (?1, ?2, 'error', ?3)

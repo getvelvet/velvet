@@ -245,7 +245,6 @@ impl MeterSnapshot {
 /// The network contract of one guest call.
 #[derive(Debug, Clone)]
 pub(crate) struct CallContext {
-    pub(crate) abi: Abi,
     pub(crate) mode: CallMode,
     /// Prepaid upstream requests (debrid calls); `None` keeps the plain
     /// per-call fetch budget.
@@ -256,11 +255,11 @@ pub(crate) struct CallContext {
 
 impl CallContext {
     pub(crate) fn v1() -> Self {
-        Self { abi: Abi::V1, mode: CallMode::Standard, allowance: None, meter: Arc::default(), torbox_cleanup: None }
+        Self { mode: CallMode::Standard, allowance: None, meter: Arc::default(), torbox_cleanup: None }
     }
 
     pub(crate) fn v2(mode: CallMode, allowance: Option<u32>) -> Self {
-        Self { abi: Abi::V2, mode, allowance, meter: Arc::default(), torbox_cleanup: None }
+        Self { mode, allowance, meter: Arc::default(), torbox_cleanup: None }
     }
 }
 

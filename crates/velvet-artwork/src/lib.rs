@@ -672,6 +672,93 @@ pub fn sweep_legacy_artwork(
     stats.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Default on-disk artwork cache budget (512 MiB).
+pub const DEFAULT_CACHE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Outcome of [`evict_cache_to_budget`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CacheEvictionStats {
+    pub files_scanned: u64,
+    pub files_evicted: u64,
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+}
+
+/// Evict the oldest cached artwork files (`.webp` and `.etc2`, oldest mtime
+/// first) under `cache_dir` (and its immediate variant subdirectories) until
+/// total disk usage is at or below `max_bytes`.
+///
+/// Ignores hidden temp files (`.`-prefixed), symlinks, and non-artwork files,
+/// and removes evicted `.webp` paths from the in-memory verified memo via
+/// [`forget_cached`].
+pub fn evict_cache_to_budget(cache_dir: &Path, max_bytes: u64) -> CacheEvictionStats {
+    let mut dirs = vec![cache_dir.to_path_buf()];
+    if let Ok(entries) = std::fs::read_dir(cache_dir) {
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut sizes: HashMap<PathBuf, u64> = HashMap::new();
+    let mut total_bytes: u64 = 0;
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
+            let path = entry.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if name.starts_with('.') || (!name.ends_with(".webp") && !name.ends_with(".etc2")) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let len = meta.len();
+            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            total_bytes = total_bytes.saturating_add(len);
+            sizes.insert(path.clone(), len);
+            files.push((mtime, len, path));
+        }
+    }
+    let mut stats = CacheEvictionStats {
+        files_scanned: files.len() as u64,
+        files_evicted: 0,
+        bytes_before: total_bytes,
+        bytes_after: total_bytes,
+    };
+    if total_bytes <= max_bytes {
+        return stats;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    for (_, len, path) in files {
+        if stats.bytes_after <= max_bytes {
+            break;
+        }
+        if sizes.remove(&path).is_none() {
+            continue;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            stats.files_evicted += 1;
+            stats.bytes_after = stats.bytes_after.saturating_sub(len);
+            if path.extension().and_then(|e| e.to_str()) == Some("webp") {
+                forget_cached(&path);
+                let sibling = path.with_extension("etc2");
+                if let Some(sib_len) = sizes.remove(&sibling) {
+                    if std::fs::remove_file(&sibling).is_ok() {
+                        stats.files_evicted += 1;
+                        stats.bytes_after = stats.bytes_after.saturating_sub(sib_len);
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&sibling);
+                }
+            }
+        }
+    }
+    stats
+}
+
 pub fn encode_webp(img: &DynamicImage) -> Result<Vec<u8>> {
     let owned;
     let rgba = if let Some(rgba) = img.as_rgba8() {
@@ -2085,6 +2172,65 @@ mod tests {
         let repaired_logo = cache_image(&dir, ArtworkVariant::Clearlogo, logo_key, &img).unwrap();
         assert!(probe_cached_artwork(&repaired_logo.path).is_some());
         assert!(open_cached(&repaired_logo.path).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn evict_cache_to_budget_removes_oldest_artwork_and_clears_memo() {
+        let dir = temp_dir("cache-evict");
+        let cache_dir = dir.join("artwork");
+        let poster_dir = cache_dir.join("poster");
+        let backdrop_dir = cache_dir.join("backdrop");
+        std::fs::create_dir_all(&poster_dir).unwrap();
+        std::fs::create_dir_all(&backdrop_dir).unwrap();
+
+        let p_old = poster_dir.join("aaa.webp");
+        let p_etc2 = poster_dir.join("aaa.etc2");
+        let p_new = backdrop_dir.join("bbb.webp");
+        let hidden_tmp = poster_dir.join(".tmp-in-flight.webp");
+        let non_artwork = cache_dir.join("readme.txt");
+
+        let write_with_age = |path: &Path, len: usize, age_secs: u64| {
+            let file = std::fs::File::create(path).unwrap();
+            use std::io::Write;
+            (&file).write_all(&vec![b'x'; len]).unwrap();
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(age_secs);
+            file.set_modified(t).unwrap();
+        };
+
+        // Give p_etc2 a *newer* mtime than p_new so eviction of p_old MUST
+        // remove its sibling p_etc2 together without leaving an orphan or
+        // double-counting bytes.
+        write_with_age(&p_old, 1000, 300);
+        write_with_age(&p_new, 1000, 100);
+        write_with_age(&p_etc2, 1000, 5);
+        write_with_age(&hidden_tmp, 5000, 999);
+        write_with_age(&non_artwork, 5000, 999);
+
+        remember_cached(&p_old, (300, 450));
+        remember_cached(&p_new, (1280, 720));
+        assert_eq!(known_cached(&p_old), Some((300, 450)));
+
+        // Within budget: nothing evicted.
+        let under = evict_cache_to_budget(&cache_dir, 3000);
+        assert_eq!(under.files_scanned, 3);
+        assert_eq!(under.files_evicted, 0);
+        assert_eq!((under.bytes_before, under.bytes_after), (3000, 3000));
+
+        // Over budget (1500 bytes): evicting oldest p_old also evicts its newer
+        // sibling p_etc2 (total -2000 bytes -> 1000 bytes), sparing p_new.
+        let stats = evict_cache_to_budget(&cache_dir, 1500);
+        assert_eq!(stats.files_scanned, 3);
+        assert_eq!(stats.files_evicted, 2);
+        assert_eq!((stats.bytes_before, stats.bytes_after), (3000, 1000));
+        assert!(!p_old.exists());
+        assert!(!p_etc2.exists(), "sibling .etc2 must be evicted with its .webp");
+        assert!(p_new.exists());
+        assert!(hidden_tmp.exists(), "hidden temp files must never be evicted");
+        assert!(non_artwork.exists(), "non-artwork files must never be evicted");
+        assert_eq!(known_cached(&p_old), None, "evicted webp must be dropped from verified memo");
+        assert_eq!(known_cached(&p_new), Some((1280, 720)));
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

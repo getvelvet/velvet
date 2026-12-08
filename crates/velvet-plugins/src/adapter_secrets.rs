@@ -1,8 +1,11 @@
 //! Secret configuration model for user-configured media-server adapters
 //! (`[adapters.<id>]` in `secrets.toml` and `VELVET_ADAPTER_<ID>_*` env vars).
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use url::Url;
 use velvet_proto::AdapterKind;
 
 use crate::addons::{NetworkScope, is_reserved_addon_id, valid_addon_id};
@@ -210,4 +213,53 @@ impl AdapterSecret {
         h.update(adapter_timeout_ms(self.timeout_ms).to_be_bytes());
         h.finalize().into()
     }
+}
+
+/// Sensitive values from configured media-server adapters to scrub from plugin
+/// responses and error strings.
+///
+/// Deliberately excludes bare `username` (often common short words like `"media"`
+/// or `"admin"` that would corrupt unrelated catalog JSON across all plugins).
+pub(crate) fn redaction_values(adapters: &BTreeMap<String, AdapterSecret>) -> Vec<String> {
+    let mut values = Vec::new();
+    for secret in adapters.values() {
+        for field in [secret.token.as_deref(), secret.password.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            let trimmed = field.trim();
+            if !trimmed.is_empty() {
+                values.push(trimmed.to_string());
+            }
+        }
+        let raw_url = secret.url.trim();
+        if raw_url.is_empty() {
+            continue;
+        }
+        match Url::parse(raw_url) {
+            Ok(parsed) => {
+                values.push(raw_url.to_string());
+                let trimmed_slash = raw_url.trim_end_matches('/');
+                if trimmed_slash != raw_url && !trimmed_slash.is_empty() {
+                    values.push(trimmed_slash.to_string());
+                }
+                if let Some(pw) = parsed.password().filter(|p| !p.is_empty()) {
+                    values.push(pw.to_string());
+                }
+                for seg in parsed.path().split('/').filter(|s| s.len() >= 16) {
+                    values.push(seg.to_string());
+                }
+                for (_, val) in parsed.query_pairs() {
+                    if val.len() >= 16 {
+                        values.push(val.into_owned());
+                    }
+                }
+            }
+            // Mirror `addons::redaction_values`: only redact unparseable URLs
+            // when long enough to avoid common short words.
+            Err(_) if raw_url.len() >= 16 => values.push(raw_url.to_string()),
+            Err(_) => {}
+        }
+    }
+    values
 }

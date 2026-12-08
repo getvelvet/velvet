@@ -236,7 +236,8 @@ COPY --chown=${VELVET_UID}:${VELVET_GID} --from=plugins /out/ /usr/share/velvet/
 COPY web-remote/ /usr/share/velvet/web-remote/
 COPY docs/velvet.example.toml /usr/share/velvet/velvet.example.toml
 COPY LICENSE docs/legal/LICENSE-MIT docs/legal/THIRD_PARTY_NOTICES.md crates/velvet-ranker/generated/GOOSE-LICENSE /usr/share/velvet/
-RUN ln -s velvet-brain /usr/local/bin/velvet
+RUN ln -s velvet-brain /usr/local/bin/velvet \
+ && find /usr/share/velvet/web-remote -type f -name '*.test.*' -delete
 
 COPY --chmod=0755 <<'EOF' /usr/local/bin/velvet-entrypoint
 #!/bin/sh

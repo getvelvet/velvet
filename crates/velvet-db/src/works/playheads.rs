@@ -24,7 +24,7 @@ use super::super::{VelvetDb, canonical_history_key, nullable_text, parse_timesta
 /// The shared household audience.
 pub const HOUSEHOLD_VIEWER: &str = "household";
 /// Retired ids older than this are forgotten (a report that late is a legacy writer).
-const RETIRED_TTL_DAYS: i64 = 30;
+pub(crate) const RETIRED_TTL_DAYS: i64 = 30;
 
 pub(crate) const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS playheads (
@@ -443,7 +443,7 @@ impl VelvetDb {
         playback_id: &str,
         position_secs: Option<f64>,
     ) -> Result<Acquired> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin playhead transaction")?;
@@ -471,7 +471,7 @@ impl VelvetDb {
         position_secs: Option<f64>,
         expect: Option<&LeaseExpectation>,
     ) -> Result<Option<Acquired>> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin playhead transaction")?;
@@ -505,7 +505,7 @@ impl VelvetDb {
     /// Give a handed-off unit back to the lease it replaced (undo), when `playback_id`
     /// still owns it and the previous id is known. Returns the restored lease.
     pub async fn restore_previous_playhead(&self, playback_id: &str) -> Result<Option<Playhead>> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin playhead restore")?;
@@ -582,7 +582,7 @@ impl VelvetDb {
 
     /// Forget retired ids past their TTL (a report that late follows the legacy rule).
     pub async fn prune_retired_playheads(&self) -> Result<u64> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let cutoff = (Utc::now() - Duration::days(RETIRED_TTL_DAYS)).to_rfc3339();
         conn.execute("DELETE FROM playhead_retired WHERE retired_at < ?1", (cutoff,))
             .await
@@ -592,7 +592,7 @@ impl VelvetDb {
     /// Fence one live progress write against the lease, and (when accepted) write the
     /// legacy row and its receipt projection in the same transaction.
     pub async fn apply_fenced_progress(&self, write: FencedProgress) -> Result<FenceOutcome> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         conn.execute("BEGIN IMMEDIATE", ())
             .await
             .context("failed to begin fenced progress transaction")?;

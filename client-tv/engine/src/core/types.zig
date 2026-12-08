@@ -1371,6 +1371,14 @@ pub const SubtitleColor = enum {
             .gold => .white,
         };
     }
+
+    pub fn rgb(self: SubtitleColor) [3]u8 {
+        return switch (self) {
+            .white => .{ 0xF6, 0xF6, 0xF4 },
+            .ivory => .{ 0xEC, 0xE6, 0xDC },
+            .gold => .{ 0xF4, 0xD8, 0x7B },
+        };
+    }
 };
 
 pub const SubtitleSize = enum {
@@ -2801,4 +2809,19 @@ pub fn floatToIntClamped(comptime T: type, f: anytype) ?T {
 pub fn sanitizeSecs(v: f32) f32 {
     if (std.math.isNan(v) or std.math.isInf(v)) return 0.0;
     return std.math.clamp(v, 0.0, 1.0e7);
+}
+
+/// Non-negative finite seconds (f64): non-finite or negative -> 0.0.
+pub fn sanitizePosSecs(v: f64) f64 {
+    return if (std.math.isFinite(v) and v >= 0.0) v else 0.0;
+}
+
+/// Positive finite duration (f64): non-finite or <= 0 -> null.
+pub fn sanitizeDurSecs(v: f64) ?f64 {
+    return if (std.math.isFinite(v) and v > 0.0) v else null;
+}
+
+/// Finite percentage clamped to [0, 100]: non-finite -> 0.0.
+pub fn sanitizePercent(v: f32) f32 {
+    return if (std.math.isFinite(v)) std.math.clamp(v, 0.0, 100.0) else 0.0;
 }

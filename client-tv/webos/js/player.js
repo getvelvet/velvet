@@ -70,6 +70,7 @@
     this.preferredSubLang = "device_default";
     this.manifest = null;
     this.syncAvailable = false;
+    this._checkedSyncId = "";
     this.externalStatus = "idle";
     this.externalMessage = "";
 
@@ -209,16 +210,22 @@
     }
   };
 
-  StarfishPlayer.prototype._sendOutcome = function (status) {
+  StarfishPlayer.prototype._sendOutcome = function (result) {
     if (this._outcomeSent || !this.brain || !this.brain.postPlaybackOutcome) return;
     this._outcomeSent = true;
-    this.brain.postPlaybackOutcome({
+    var dur = this.video && isFinite(this.video.duration) && this.video.duration > 0 ? this.video.duration : undefined;
+    var payload = {
       media_id: this.mediaId,
-      stream_id: this.streamId || undefined,
       playback_id: this.playbackId || undefined,
-      status: status,
-      ttff_ms: this._firstFrameMs || undefined
-    });
+      lease_id: this.leaseId || undefined,
+      result: result,
+      ttff_ms: this._firstFrameMs || undefined,
+      watched_secs: this._sustainedSecs > 0 ? this._sustainedSecs : undefined,
+      duration_secs: dur
+    };
+    if (this.season != null) payload.season = this.season;
+    if (this.episode != null) payload.episode = this.episode;
+    this.brain.postPlaybackOutcome(payload);
   };
 
   StarfishPlayer.prototype._reportVideoGeometry = function () {
@@ -228,10 +235,9 @@
     if (w <= 0 || h <= 0) return;
     var savedFit = getFitMemory(this.mediaId) || "fit";
     this.setVideoFit(savedFit, false);
+    var aspect = Math.round((w / h) * 1000) / 1000;
     this.core.feed(this.core.abi.FeedKind.video_geometry, JSON.stringify({
-      width: w,
-      height: h,
-      pixel_aspect: 1.0,
+      aspect: aspect,
       fit: savedFit
     }), 0);
   };
@@ -283,6 +289,7 @@
     this.badge = String(opts.badge || "");
     this.manifest = null;
     this.syncAvailable = false;
+    this._checkedSyncId = "";
     this.externalStatus = "idle";
     this.externalMessage = "";
     this._startMs = Date.now();
@@ -325,16 +332,35 @@
 
     if (this.playbackId) {
       this._loadDirectTracks(gen, opts.startSecs || 0, undefined, false);
-      this._checkSubtitleSync(gen);
     }
 
     return Promise.resolve();
   };
 
-  StarfishPlayer.prototype._checkSubtitleSync = function (gen) {
+  StarfishPlayer.prototype._activeSyncId = function () {
+    if (!this.manifest) return "";
+    if (this.manifest.sync_id) return String(this.manifest.sync_id);
+    var activeSubId = this.captions ? this.captions.activeTrackId : null;
+    var subs = Array.isArray(this.manifest.subtitles) ? this.manifest.subtitles : [];
+    for (var i = 0; i < subs.length; i++) {
+      if (subs[i] && subs[i].sync_id && activeSubId !== null && subs[i].id === activeSubId) {
+        return String(subs[i].sync_id);
+      }
+    }
+    return "";
+  };
+
+  StarfishPlayer.prototype._checkSubtitleSync = function (gen, syncId) {
     var self = this;
-    if (!this.brain || !this.brain.getSubtitleSync || !this.playbackId) return;
-    this.brain.getSubtitleSync(this.playbackId).then(function (info) {
+    var id = syncId ? String(syncId) : "";
+    if (!id) {
+      this.syncAvailable = false;
+      this._checkedSyncId = "";
+      return;
+    }
+    if (!this.brain || !this.brain.getSubtitleSync || id === this._checkedSyncId) return;
+    this._checkedSyncId = id;
+    this.brain.getSubtitleSync(id).then(function (info) {
       if (gen !== self.sessionGen || !self.active || !info) return;
       if (info.synced || info.available || typeof info.offset_ms === "number") {
         self.syncAvailable = true;
@@ -351,10 +377,12 @@
     this._loadDirectTracks(this.sessionGen, this.video ? (this.video.currentTime || 0) : 0, undefined, true);
   };
 
-  StarfishPlayer.prototype.setSubtitleTiming = function (action) {
+  StarfishPlayer.prototype.setSubtitleTiming = function (originalOrAction) {
     var self = this;
     if (!this.captions) return;
-    var nextOrig = action === "original" ? true : (action === "synced" ? false : !this.captions.useOriginalTiming);
+    var nextOrig = typeof originalOrAction === "boolean"
+      ? originalOrAction
+      : (originalOrAction === "original" ? true : (originalOrAction === "synced" ? false : !this.captions.useOriginalTiming));
     var cur = this.video ? (this.video.currentTime || 0) : 0;
     this.captions.setOriginalTiming(nextOrig, cur).then(function () {
       self._pushTracksToCore();
@@ -396,6 +424,7 @@
         if (self.captions) {
           self.captions.applyManifest(manifest, self.video.currentTime || startSecs);
         }
+        self._checkSubtitleSync(gen, self._activeSyncId());
         self._pushTracksToCore();
 
         if (!forceExternals && manifest && manifest.externals_pending) {
@@ -415,6 +444,7 @@
               if (self.captions) {
                 self.captions.applyManifest(full, self.video.currentTime || startSecs);
               }
+              self._checkSubtitleSync(gen, self._activeSyncId());
               self._pushTracksToCore();
             })
             .catch(function () {});
@@ -500,8 +530,10 @@
       preferred_lang_label: langLabelForCode(this.preferredSubLang),
       external_status: this.externalStatus,
       external_message: this.externalMessage || "",
-      sync_timing_available: !!this.syncAvailable,
-      sync_timing_original: !!(this.captions && this.captions.useOriginalTiming),
+      sync_timing: {
+        available: !!this.syncAvailable,
+        original: !!(this.captions && this.captions.useOriginalTiming)
+      },
       subtitle_tracks: mappedSubs,
       audio_tracks: audioTracks
     };
@@ -513,8 +545,10 @@
     if (!this.captions) return;
     var cur = this.video ? (this.video.currentTime || 0) : 0;
     this.captions.selectTrack(trackId, cur, true).then(function () {
+      self._checkSubtitleSync(self.sessionGen, self._activeSyncId());
       self._pushTracksToCore();
     });
+    this._checkSubtitleSync(this.sessionGen, this._activeSyncId());
     this._pushTracksToCore();
   };
 
@@ -604,7 +638,7 @@
       duration_secs: dur,
       percent: pct,
       watched: force ? true : (pct >= watchedThreshold),
-      last_played: Math.floor(Date.now() / 1000),
+      last_played: new Date().toISOString(),
       event_seq: this._eventSeq,
       playback_id: this.playbackId || undefined,
       playback_stopped: !!stopped,
@@ -650,5 +684,9 @@
     }
   };
 
-  root.VelvetStarfishPlayer = StarfishPlayer;
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = { StarfishPlayer: StarfishPlayer };
+  } else {
+    root.VelvetStarfishPlayer = StarfishPlayer;
+  }
 })(typeof globalThis !== "undefined" ? globalThis : this);

@@ -1699,3 +1699,105 @@ fn suspected_upscale_demotes_sourceless_4k_only_when_no_real_4k_master_exists() 
     rank_candidates_v2(&mut akira, &fire, &movie(), &akira_sigs);
     assert_eq!(akira[0].id, "0", "real 4K UHD Remux must win");
 }
+
+#[test]
+fn optical_spdif_gates_lpcm_native_on_stereo_channels() {
+    let fire = fire_tv();
+    let hdmi = earc();
+
+    // Release-name scoring (v2 + legacy): stereo / bare LPCM is OpticalNative;
+    // multichannel LPCM 5.1 / 7.1 must downmix over TOSLINK (not OpticalNative).
+    for stereo_title in [
+        "Film.2020.1080p.BluRay.x264.LPCM.2.0.mkv",
+        "Film.2020.1080p.BluRay.x264.PCM.2.0.mkv",
+        "Film.2020.1080p.BluRay.x264.LPCM.mkv",
+    ] {
+        let s = score(stereo_title, &fire, &movie(), &plain());
+        assert_eq!(s.optical_badge(), OpticalAudioBadge::OpticalNative, "{stereo_title}");
+        assert_eq!(audio_fit(s), 7, "{stereo_title}");
+        let legacy = crate::KernelRelease::parse(stereo_title, None)
+            .score(10 * GB, 10, true, &DeviceProfile::fire_tv_aftdct31("opt"), 7200);
+        assert_eq!(legacy.1, OpticalAudioBadge::OpticalNative, "legacy {stereo_title}");
+    }
+
+    for multi_title in [
+        "Film.2020.1080p.BluRay.x264.LPCM.5.1.mkv",
+        "Film.2020.1080p.BluRay.x264.PCM.5.1.mkv",
+        "Film.2020.1080p.BluRay.x264.LPCM.7.1.mkv",
+        "Film.2020.1080p.BluRay.x264.PCM.7.1.mkv",
+        "Film.2020.1080p.BluRay.LPCM.x264.5.1.mkv",
+    ] {
+        let s = score(multi_title, &fire, &movie(), &plain());
+        assert_eq!(s.optical_badge(), OpticalAudioBadge::OpticalDownmix, "{multi_title}");
+        assert_eq!(audio_fit(s), 3, "{multi_title}");
+        // eARC still scores multichannel LPCM at the top lossless tier (7).
+        assert_eq!(audio_fit(score(multi_title, &hdmi, &movie(), &plain())), 7, "eARC {multi_title}");
+        let legacy = crate::KernelRelease::parse(multi_title, None)
+            .score(10 * GB, 10, true, &DeviceProfile::fire_tv_aftdct31("opt"), 7200);
+        assert_eq!(legacy.1, OpticalAudioBadge::OpticalDownmix, "legacy {multi_title}");
+    }
+
+    // Multichannel LPCM cannot act as an optical compatibility track for TrueHD.
+    let truehd_pcm51 = score("Film.2020.2160p.BluRay.REMUX.TrueHD.7.1.LPCM.5.1.mkv", &fire, &movie(), &plain());
+    assert_eq!(truehd_pcm51.optical_badge(), OpticalAudioBadge::OpticalHeavy);
+    let truehd_pcm20 = score("Film.2020.2160p.BluRay.REMUX.TrueHD.7.1.LPCM.2.0.mkv", &fire, &movie(), &plain());
+    assert_eq!(truehd_pcm20.optical_badge(), OpticalAudioBadge::OpticalNative);
+
+    // Anime optical scoring: LPCM 2.0 beats LPCM 5.1.
+    let anime_20 = score("[G] Show - 01 [1080p BD HEVC LPCM 2.0]", &fire, &anime(AudioMode::Sub), &plain());
+    let anime_51 = score("[G] Show - 01 [1080p BD HEVC LPCM 5.1]", &fire, &anime(AudioMode::Sub), &plain());
+    assert!(anime_20.key > anime_51.key);
+    assert_eq!(anime_20.optical_badge(), OpticalAudioBadge::OpticalNative);
+    assert_eq!(anime_51.optical_badge(), OpticalAudioBadge::OpticalDownmix);
+
+    // Verified container truth: PCM 5.1 gets OpticalDownmix (fit 3), PCM 2.0 gets OpticalNative (fit 7).
+    let mut ch_51 = [0u8; 10];
+    ch_51[6] = 6;
+    let truth_51 = with_truth(ContainerTruth {
+        audio_codec_mask: AUDIO_PCM,
+        best_channels: 6,
+        lossless_channels: 6,
+        optical_channels: 6,
+        channels_by_codec: ch_51,
+        ..mkv_truth()
+    });
+    let s_51 = score("Film.1080p.BluRay.x264", &fire, &movie(), &truth_51);
+    assert_eq!(s_51.optical_badge(), OpticalAudioBadge::OpticalDownmix);
+    assert_eq!(audio_fit(s_51), 3);
+
+    let mut ch_20 = [0u8; 10];
+    ch_20[6] = 2;
+    let truth_20 = with_truth(ContainerTruth {
+        audio_codec_mask: AUDIO_PCM,
+        best_channels: 2,
+        lossless_channels: 2,
+        optical_channels: 2,
+        channels_by_codec: ch_20,
+        stereo_codecs: AUDIO_PCM,
+        has_stereo_audio: true,
+        ..mkv_truth()
+    });
+    let s_20 = score("Film.1080p.BluRay.x264", &fire, &movie(), &truth_20);
+    assert_eq!(s_20.optical_badge(), OpticalAudioBadge::OpticalNative);
+    assert_eq!(audio_fit(s_20), 7);
+
+    // Split (title, filename): codec in one field, 5.1/7.1 channels in the other
+    // must clear OPTICAL_COMPAT so Optical gets OpticalDownmix (fit 3) and eARC
+    // keeps PCM 5.1/7.1 at lossless fit 7 (not downgraded to AC-3 fit 5).
+    for (title, filename, expected_ch) in [
+        ("Film 2020 1080p BluRay 5.1", "Film.2020.1080p.BluRay.LPCM.mkv", "5.1"),
+        ("Film 2020 1080p BluRay LPCM", "Film.2020.1080p.BluRay.5.1.mkv", "5.1"),
+        ("Film 2020 1080p BluRay LPCM 7.1", "Film.2020.1080p.BluRay.LPCM.mkv", "7.1"),
+    ] {
+        let opt = score_release_v2(title, Some(filename), 10 * GB, 10, true, &fire, &movie(), &plain());
+        assert_eq!(opt.optical_badge(), OpticalAudioBadge::OpticalDownmix, "{title} / {filename}");
+        assert_eq!(audio_fit(opt), 3, "optical fit for {title} / {filename}");
+        let opt_why = Why(opt.why);
+        assert_eq!((opt_why.audio(), opt_why.channels()), (Some(WhyAudio::Pcm), Some(expected_ch)));
+
+        let earc_res = score_release_v2(title, Some(filename), 10 * GB, 10, true, &hdmi, &movie(), &plain());
+        assert_eq!(audio_fit(earc_res), 7, "eARC fit for {title} / {filename}");
+        let earc_why = Why(earc_res.why);
+        assert_eq!((earc_why.audio(), earc_why.channels()), (Some(WhyAudio::Pcm), Some(expected_ch)));
+    }
+}

@@ -306,16 +306,12 @@ pub(crate) async fn progress(
         return crate::http::api_error(StatusCode::BAD_REQUEST, "progress needs a media_id and a position").into_response();
     }
     progress.percent = progress.percent.clamp(0.0, 100.0);
-    if report.playback_stopped
-        && let Some(pid) = report.playback_id.as_deref().map(str::trim).filter(|p| !p.is_empty())
-    {
-        state.watch.release_direct_playback(pid);
-    }
     if let Some(id) = report.lease_id {
+        let caller_owner = principal.enrolled().then_some(principal.id.as_str());
         if report.playback_stopped {
-            state.preflight.debrid_routes.release(id);
+            state.preflight.debrid_routes.release_for(id, caller_owner);
         } else {
-            state.preflight.debrid_routes.renew(id);
+            state.preflight.debrid_routes.renew_for(id, caller_owner);
         }
     } else {
         let stopped = report.playback_stopped || progress.percent >= 100.0;
@@ -411,10 +407,13 @@ pub(crate) async fn progress(
     };
     match outcome {
         FenceOutcome::Applied { changed, progress, .. } => {
-            if let Some(id) = probe_playback.as_deref()
-                && (report.playback_stopped || progress.position_secs > 0.0)
-            {
-                state.preflight.playback_probe_signal(id.trim(), report.playback_stopped);
+            if let Some(id) = probe_playback.as_deref().map(str::trim).filter(|id| !id.is_empty()) {
+                if report.playback_stopped {
+                    state.watch.release_direct_playback(id);
+                }
+                if report.playback_stopped || progress.position_secs > 0.0 {
+                    state.preflight.playback_probe_signal(id, report.playback_stopped);
+                }
             }
             // Only household history is broadcast (a named viewer's lives on their lease).
             if changed > 0 && household {
@@ -672,7 +671,8 @@ pub(crate) async fn source_subtitles(
     let Ok(mut response) = state.search_subtitles_for_peer(request.clone(), peer).await else {
         return None;
     };
-    if let (Some(hash), Some(key)) = (source.info_hash.as_deref(), source.file_key)
+    if peer.is_some()
+        && let (Some(hash), Some(key)) = (source.info_hash.as_deref(), source.file_key)
         && source.demuxer() == "matroska"
     {
         state.subsync.remember_stream(

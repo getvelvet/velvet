@@ -241,7 +241,7 @@ impl VelvetDb {
     ) -> Result<(String, Option<DateTime<Utc>>)> {
         let media_id = media_id.trim();
         let canonical_key = canonical_history_key(media_id);
-        let (_gate, conn) = self.lock_write_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let eff_wid = self.effective_work_id(&canonical_key, work_id);
 
         if saved {
@@ -282,8 +282,8 @@ impl VelvetDb {
             };
 
             conn.execute("BEGIN IMMEDIATE", ()).await?;
-            let write_res = conn
-                .prepare_cached(
+            let write_res: Result<()> = async {
+                conn.prepare_cached(
                     "INSERT INTO saved_items (canonical_key, media_id, kind, title, work_id, saved_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                      ON CONFLICT(canonical_key) DO UPDATE SET
@@ -303,7 +303,10 @@ impl VelvetDb {
                     saved_at_str
                 ])
                 .await
-                .context("upsert saved_items");
+                .context("upsert saved_items")?;
+                Ok(())
+            }
+            .await;
 
             if let Err(err) = write_res {
                 let _ = conn.execute("ROLLBACK", ()).await;
@@ -669,5 +672,30 @@ mod tests {
             .unwrap();
         assert!(cleared_anime.is_none());
         assert!(!db.is_saved("al:154587", Some(77)));
+    }
+
+    #[tokio::test]
+    async fn set_saved_rolls_back_cleanly_when_prepare_fails() {
+        let (db, _dir) = test_db().await;
+        // Drop `saved_items` so `prepare_cached` fails inside the active BEGIN IMMEDIATE.
+        {
+            let conn = db.lock_write_conn().await.unwrap();
+            conn.execute("DROP TABLE saved_items", ()).await.unwrap();
+        }
+        assert!(
+            db.set_saved("movie:603", MediaKind::Movie, "The Matrix", None, true)
+                .await
+                .is_err()
+        );
+        // Rollback must have executed before returning so the raw connection is
+        // back in autocommit mode without relying on next-holder recovery.
+        assert!(db.conn.lock().await.is_autocommit().unwrap());
+
+        assert!(
+            db.set_saved("movie:603", MediaKind::Movie, "", None, false)
+                .await
+                .is_err()
+        );
+        assert!(db.conn.lock().await.is_autocommit().unwrap());
     }
 }

@@ -1049,17 +1049,21 @@ async fn start_watch(
         chosen.facts.as_ref(),
     )
     .await;
+    let direct_peer = crate::http::peer_ip(connect.as_ref()).filter(|_| !crate::http::forwarded(&headers));
+    let sync_peer = crate::http::direct_lan_sync_peer(&state, connect.as_ref(), &headers);
+    let caller_owner = principal.enrolled().then_some(principal.id.as_str());
     // Commit the debrid lease BEFORE publishing the session so eviction or shutdown can never miss it.
     let debrid_lease = chosen.reservation.map(|reservation| {
-        let lease_id = reservation.commit(
+        let lease_id = reservation.commit_owned(
             &crate::debrid_play::Viewer {
-                peer: principal.peer,
+                peer: direct_peer,
                 media_id: Some(&wire_media_id),
                 season: wire_season,
                 episode: wire_episode,
             },
             Some(&playback_id),
             false,
+            caller_owner,
         );
         super::DebridLease::new(state.preflight.debrid_routes.clone(), lease_id)
     });
@@ -1094,7 +1098,7 @@ async fn start_watch(
             return crate::http::api_error(StatusCode::INTERNAL_SERVER_ERROR, err).into_response();
         }
     };
-    session.set_sync_peer(principal.peer);
+    session.set_sync_peer(sync_peer);
     state.watch.spawn_reaper();
     state.watch.prewarm_auto_embedded_subtitle(&session);
     if let Some(guard) = idem_guard {
@@ -1358,7 +1362,27 @@ pub(crate) fn loopback_router(service: Weak<WatchService>) -> Router {
                     Err(proxy::Unsatisfiable) => return proxy::unsatisfiable(session.source.size_bytes),
                 };
                 // ffmpeg's reads are not viewer consumption: no idle renewal here.
-                proxy::relay(service.relay_ctx_for(&session), &session.source, range, method == Method::HEAD, "application/octet-stream", |_| {}).await
+                let head = method == Method::HEAD;
+                let response = proxy::relay(
+                    service.relay_ctx_for(&session),
+                    &session.source,
+                    range,
+                    head,
+                    "application/octet-stream",
+                    |_| {},
+                )
+                .await;
+                if head {
+                    response
+                } else {
+                    proxy::pace_response(
+                        response,
+                        session.pace_rx(),
+                        service.shutdown_rx(),
+                        session.cancel_rx(),
+                        proxy::PACE_TRICKLE_INTERVAL,
+                    )
+                }
             }
         }),
     )
@@ -1786,7 +1810,8 @@ async fn preferred_session_subtitles(state: &Arc<BrainState>, session: &Session)
     let Ok(mut response) = state.search_subtitles_for_peer(request.clone(), peer).await else {
         return Vec::new();
     };
-    if let (Some(hash), Some(key)) = (session.source.info_hash.as_deref(), session.source.file_key)
+    if peer.is_some()
+        && let (Some(hash), Some(key)) = (session.source.info_hash.as_deref(), session.source.file_key)
         && session.source.demuxer() == "matroska"
     {
         state.subsync.remember_stream(

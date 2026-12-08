@@ -24,7 +24,7 @@ use velvet_proto::pins::{
 };
 use velvet_proto::{UnitKind, WatchCut};
 
-use crate::BrainState;
+use crate::{BrainState, ClientAccess};
 use crate::http::{ApiError, api_error, coded_error, direct_lan_peer, peer_ip};
 use crate::preflight::budget::Priority;
 
@@ -248,13 +248,22 @@ async fn forgive(
 async fn resolve(
     State(state): State<Arc<BrainState>>,
     Path(work): Path<i64>,
+    access: Option<Extension<ClientAccess>>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
     Json(req): Json<PinResolveRequest>,
 ) -> axum::response::Response {
     let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
+    let peer = peer_ip(connect.as_ref()).filter(|_| !crate::http::forwarded(&headers));
+    let principal = crate::playhead::principal(
+        &state,
+        access.as_ref().map(|Extension(a)| a),
+        &headers,
+        peer,
+    );
+    let owner = principal.enrolled().then_some(principal.id.as_str());
     let base = crate::http::local_media_origin(&state, &headers);
-    let response = match resolve_pin(&state, work, req, lan, peer_ip(connect.as_ref()).filter(|_| !crate::http::forwarded(&headers)), &base).await {
+    let response = match resolve_pin(&state, work, req, lan, peer, owner, &base).await {
         Ok(response) => Json(response).into_response(),
         Err(error) => error.into_response(),
     };
@@ -267,7 +276,22 @@ async fn resolve_pin(
     req: PinResolveRequest,
     lan: bool,
     peer: Option<IpAddr>,
+    owner: Option<&str>,
     local_origin: &str,
+) -> Result<PinResolveResponse, ApiError> {
+    resolve_pin_with(state, work, req, lan, peer, owner, local_origin, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_pin_with(
+    state: &BrainState,
+    work: i64,
+    req: PinResolveRequest,
+    lan: bool,
+    peer: Option<IpAddr>,
+    owner: Option<&str>,
+    local_origin: &str,
+    custom_resolver: Option<&dyn ExactResolver>,
 ) -> Result<PinResolveResponse, ApiError> {
     valid_work(work)?;
     let (hit, binding, confirm) = match req {
@@ -355,6 +379,9 @@ async fn resolve_pin(
         (primary, None, Vec::new())
     } else if confirm {
         (None, None, Vec::new())
+    } else if let Some(resolver) = custom_resolver {
+        let (main, fallback, guards) = hedged_exact(&hit, credits_window, resolver, None).await?;
+        (Some(main), fallback, guards)
     } else {
         if !state.plugins.supports_exact_resolve(provider)
             || credits_window && !matches!(provider.as_str(), "premiumize" | "realdebrid" | "torbox")
@@ -386,7 +413,7 @@ async fn resolve_pin(
     }
     let media_id = format!("work:{}", hit.pin.work_id);
     let is_episode = hit.unit.unit_kind == UnitKind::Episode;
-    let lease_id = reservation.map(|reservation| reservation.commit(
+    let lease_id = reservation.map(|reservation| reservation.commit_owned(
         &crate::debrid_play::Viewer {
             peer,
             media_id: Some(&media_id),
@@ -395,6 +422,7 @@ async fn resolve_pin(
         },
         None,
         credits_window,
+        owner,
     ).to_string());
     Ok(PinResolveResponse {
         pin_hit: hit,
@@ -2370,5 +2398,150 @@ mod tests {
             .unwrap();
         assert_eq!(winner.direct_url, fast.url);
         assert_eq!(fallback.unwrap().direct_url, slow.url);
+    }
+
+    #[tokio::test]
+    async fn enrolled_tv_owns_and_releases_its_print_pin_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = Arc::new(
+            BrainState::new(
+                crate::config::BrainConfig {
+                    data_dir: dir.path().to_owned(),
+                    plugins_dir: dir.path().join("plugins"),
+                    require_auth: true,
+                    ..Default::default()
+                },
+                velvet_plugins::SecretConfig::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let work = state
+            .db
+            .create_work(&WorkRecord::new(
+                EntityKind::Cour,
+                WorkDomain::Anime,
+                "Pin Lease Fixture",
+            ))
+            .await
+            .unwrap();
+        let tv1_code = crate::identity::load_tv_pair_code(dir.path()).unwrap();
+        let tv1 = state
+            .exchange_pairing(
+                "127.0.0.1".parse().unwrap(),
+                &tv1_code,
+                "TV 1",
+                crate::EnrolledRole::Tv("tv-1".into()),
+            )
+            .await
+            .unwrap();
+        let tv2_code = crate::identity::load_tv_pair_code(dir.path()).unwrap();
+        let tv2 = state
+            .exchange_pairing(
+                "127.0.0.1".parse().unwrap(),
+                &tv2_code,
+                "TV 2",
+                crate::EnrolledRole::Tv("tv-2".into()),
+            )
+            .await
+            .unwrap();
+        let (origin, task) = server(crate::http::create_router(state.clone())).await;
+        let client = reqwest::Client::new();
+
+        // Upsert a single-IP Real-Debrid print pin on the work.
+        let pack = json!({
+            "provider_id": "realdebrid",
+            "info_hash": HASH,
+            "numbering_scheme": "cour_relative",
+            "files": [{"file_idx": 0, "file_path": "Pack/E01.mkv", "byte_length": 500}]
+        });
+        let upserted = client
+            .post(format!("{origin}/api/v1/pins/{work}/upsert"))
+            .bearer_auth(&tv1)
+            .json(&pack)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upserted.status(), StatusCode::OK);
+
+        // Resolve the print pin as enrolled tv-1 (committing a single-IP Real-Debrid lease owned by tv:tv-1).
+        let mock = MockResolver {
+            mutating: false,
+            delay: Duration::ZERO,
+            calls: 0.into(),
+            url: "https://cdn.example/pin.mkv",
+        };
+        let resolved = resolve_pin_with(
+            &state,
+            work,
+            PinResolveRequest::CreditsWindow {
+                cut: WatchCut::Default,
+                target: PinUnit { unit_kind: UnitKind::Episode, season_num: None, unit: 1 },
+            },
+            true,
+            Some("192.168.1.20".parse().unwrap()),
+            Some("tv:tv-1"),
+            &origin,
+            Some(&mock),
+        )
+        .await
+        .ok()
+        .unwrap();
+        let lease_id: Uuid = resolved
+            .lease_id
+            .expect("single-IP pin resolve must commit a lease")
+            .parse()
+            .unwrap();
+        assert!(
+            state
+                .preflight
+                .debrid_routes
+                .reserve("realdebrid", crate::debrid_play::RouteOrigin::Remote(None))
+                .is_err(),
+            "active pin lease blocks conflicting remote route"
+        );
+
+        // Another enrolled TV (tv-2) cannot release tv-1's print-pin lease.
+        assert_eq!(
+            client
+                .post(format!("{origin}/api/v1/streams/release"))
+                .bearer_auth(&tv2)
+                .json(&json!({ "lease_id": lease_id }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            state
+                .preflight
+                .debrid_routes
+                .reserve("realdebrid", crate::debrid_play::RouteOrigin::Remote(None))
+                .is_err(),
+            "other enrolled TV must not release tv-1's print-pin lease"
+        );
+
+        // Owning enrolled TV (tv-1) CAN release its own print-pin lease.
+        assert_eq!(
+            client
+                .post(format!("{origin}/api/v1/streams/release"))
+                .bearer_auth(&tv1)
+                .json(&json!({ "lease_id": lease_id }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        assert!(
+            state
+                .preflight
+                .debrid_routes
+                .reserve("realdebrid", crate::debrid_play::RouteOrigin::Remote(None))
+                .is_ok(),
+            "owning enrolled TV must be able to release its print-pin lease"
+        );
+        task.abort();
     }
 }

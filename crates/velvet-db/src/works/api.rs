@@ -179,7 +179,7 @@ impl VelvetDb {
     /// returned index changes. Rolls back on error.
     async fn in_write_tx<T>(
         &self,
-        conn: &Connection,
+        conn: &crate::WriteConn<'_>,
         context: &'static str,
         result: impl std::future::Future<Output = Result<(T, PendingIndex)>>,
     ) -> Result<T> {
@@ -210,7 +210,7 @@ impl VelvetDb {
         validate_title_length(&work.canonical_title)?;
         let mut record = work.clone();
         record.sort_title = normalized_sort_title(&record);
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         self.in_write_tx(&conn, "create work", async {
             let mut ids = WorkIdAllocator::load(&conn).await?;
             let work_id = ids.next_id();
@@ -227,7 +227,7 @@ impl VelvetDb {
     pub async fn update_work(&self, work: &WorkRecord) -> Result<bool> {
         validate_work(work)?;
         ensure!(work.work_id > 0, "update_work needs a work_id");
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let legacy_key = read(&self.cache.works)
             .key_of(work.work_id)
             .map(str::to_string);
@@ -323,7 +323,7 @@ impl VelvetDb {
         if aliases.is_empty() {
             return Ok(0);
         }
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let mut work_ids: Vec<i64> = Vec::new();
         let mut groups: HashMap<(&str, &str), Vec<&str>> = HashMap::new();
         for (namespace, kind, external_id) in aliases {
@@ -401,7 +401,7 @@ impl VelvetDb {
     /// every graph edge touching it. Legacy-backed works belong to watch
     /// history and are refused (use `remove_history`).
     pub async fn delete_work(&self, work_id: i64) -> Result<bool> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         if read(&self.cache.works).key_of(work_id).is_some() {
             bail!("work {work_id} is owned by legacy watch history; remove its history instead");
         }
@@ -491,7 +491,7 @@ impl VelvetDb {
             validate_span(span)?;
         }
         let span_key = span.as_ref().map(span_json).unwrap_or_default();
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         ensure!(
             fetch_work(&conn, alias.work_id).await?.is_some(),
             "work {} does not exist",
@@ -556,7 +556,7 @@ impl VelvetDb {
     }
 
     pub async fn delete_alias(&self, alias_id: i64) -> Result<bool> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let n = conn
             .execute(
                 "DELETE FROM entity_aliases WHERE alias_id = ?1 AND namespace != 'legacy'",
@@ -745,7 +745,7 @@ impl VelvetDb {
                 "titles must be 1-{MAX_TITLE_BYTES} bytes"
             );
         }
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         ensure!(
             fetch_work(&conn, work_id).await?.is_some(),
             "work {work_id} does not exist"
@@ -785,7 +785,7 @@ impl VelvetDb {
         title_kind: TitleKind,
         title: &str,
     ) -> Result<bool> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         self.in_write_tx(&conn, "remove work title", async {
             let n = conn
                 .execute(
@@ -1044,7 +1044,7 @@ impl VelvetDb {
             ensure!(!t.tag_name.trim().is_empty(), "tag_name must not be blank");
             ensure!(t.rank <= 100, "tag rank must be 0..=100");
         }
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         ensure!(
             fetch_work(&conn, work_id).await?.is_some(),
             "work {work_id} does not exist"
@@ -1079,7 +1079,7 @@ impl VelvetDb {
     }
 
     pub async fn remove_work_tag(&self, work_id: i64, tag_slug: &str) -> Result<bool> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let n = conn
             .execute(
                 "DELETE FROM work_tags WHERE work_id = ?1 AND tag_slug = ?2",
@@ -1188,7 +1188,7 @@ impl VelvetDb {
         let src_id = canonical_endpoint(edge.src_kind, &edge.src_id)?;
         let dst_id = canonical_endpoint(edge.dst_kind, &edge.dst_id)?;
         let metadata = serde_json::to_string(&edge.metadata)?;
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         // Endpoint reads, kind checks, and the insert share one IMMEDIATE
         // transaction: no other connection can change an endpoint between.
         self.in_write_tx(&conn, "upsert edge", async {
@@ -1232,7 +1232,7 @@ impl VelvetDb {
 
     /// Remove the edge with `edge`'s primary key.
     pub async fn remove_edge(&self, edge: &EntityEdge) -> Result<bool> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let n = conn
             .execute(
                 "DELETE FROM entity_edges WHERE src_kind = ?1 AND src_id = ?2 AND edge_kind = ?3 AND dst_kind = ?4 AND dst_id = ?5",
@@ -1395,7 +1395,7 @@ impl VelvetDb {
     /// rows changed.
     pub async fn upsert_watch_receipt(&self, receipt: &WatchReceipt) -> Result<u64> {
         validate_receipt(receipt)?;
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let domain = work_domain(&conn, receipt.work_id)
             .await?
             .ok_or_else(|| anyhow!("work {} does not exist", receipt.work_id))?;
@@ -1510,7 +1510,7 @@ impl VelvetDb {
     /// projection is owned by watch history (use `remove_history`) and is
     /// left untouched. Returns rows deleted.
     pub async fn delete_watch_receipts(&self, viewer_id: &str, work_id: i64) -> Result<u64> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let legacy = read(&self.cache.works).key_of(work_id).is_some();
         let sql = if legacy && viewer_id == HOUSEHOLD_VIEWER {
             format!(
@@ -1704,8 +1704,8 @@ impl VelvetDb {
         context: &'static str,
         body: impl AsyncFnOnce(&Connection) -> Result<T>,
     ) -> Result<T> {
-        let conn = self.lock_conn().await?;
-        let conn_ref: &Connection = &conn;
+        let conn = self.lock_write_conn().await?;
+        let conn_ref: &crate::WriteConn<'_> = &conn;
         self.in_write_tx(conn_ref, context, async move {
             Ok((body(conn_ref).await?, PendingIndex::default()))
         })

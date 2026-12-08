@@ -22,7 +22,6 @@ use std::sync::LazyLock;
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
-use turso::transaction::{DropBehavior, Transaction, TransactionBehavior};
 use turso::{Connection, Row, Value};
 
 use super::VelvetDb;
@@ -368,7 +367,7 @@ impl VelvetDb {
     /// Insert or replace the facts for `(info_hash, file_idx)`. A row with an older
     /// `probed_at` than the stored one is ignored.
     pub async fn upsert_release_facts(&self, row: &ReleaseFactsRow) -> Result<()> {
-        let (_gate, conn) = self.lock_write_conn().await?;
+        let conn = self.lock_write_conn().await?;
         write_facts(&conn, row).await.map(|_| ())
     }
 
@@ -383,8 +382,7 @@ impl VelvetDb {
             return Ok(HashMap::new());
         }
         let rows = {
-            let conn = self.conn.lock().await;
-            heal_abandoned_tx(&conn).await?;
+            let conn = self.lock_conn().await?;
             query_in_chunks(&conn, &SELECT_FACTS_SQL, &[], &hashes, &[])
                 .await
                 .context("failed to read release facts")?
@@ -444,8 +442,7 @@ impl VelvetDb {
             Value::Text(fmt_ts(report.at)),
         ];
         let row = {
-            let conn = self.conn.lock().await;
-            heal_abandoned_tx(&conn).await?;
+            let conn = self.lock_write_conn().await?;
             let mut stmt = conn.prepare_cached(RECORD_OUTCOME_SQL.as_str()).await?;
             let mut rows = stmt
                 .query(params)
@@ -476,8 +473,7 @@ impl VelvetDb {
         }
         let model = [Value::Text(normalize_device_model(device_model))];
         let rows = {
-            let conn = self.conn.lock().await;
-            heal_abandoned_tx(&conn).await?;
+            let conn = self.lock_conn().await?;
             query_in_chunks(&conn, &SELECT_OUTCOMES_SQL, &model, &hashes, &[])
                 .await
                 .context("failed to read release outcomes")?
@@ -528,14 +524,7 @@ impl VelvetDb {
         if batch.is_empty() {
             return Ok(());
         }
-        let conn = self.conn.lock().await;
-        heal_abandoned_tx(&conn).await?;
-        // Until it is settled below, dropping the transaction (a cancelled caller) flags it
-        // for rollback before the connection's next statement.
-        let mut tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
-            .await
-            .context("failed to begin debrid cache state transaction")?;
-        let body: Result<()> = async {
+        self.write_tx("failed to commit debrid cache states", async move |conn| {
             let full_chunks = batch.len() / CACHE_UPSERT_CHUNK;
             let mut rows = batch.into_iter();
             if full_chunks > 0 {
@@ -553,29 +542,9 @@ impl VelvetDb {
                 }
             }
             Ok(())
-        }
-        .await;
-        // Settle explicitly from here on: a rollback flag left behind by a failed COMMIT that
-        // already ended the transaction would make every later statement on the shared
-        // connection fail on its own ROLLBACK.
-        tx.set_drop_behavior(DropBehavior::Ignore);
-        match body {
-            Ok(()) => {
-                if let Err(err) = tx.commit().await {
-                    let _ = heal_abandoned_tx(&conn).await;
-                    return Err(
-                        anyhow::Error::new(err).context("failed to commit debrid cache states")
-                    );
-                }
-                Ok(())
-            }
-            Err(err) => {
-                if tx.rollback().await.is_err() {
-                    let _ = heal_abandoned_tx(&conn).await;
-                }
-                Err(err.context("failed to upsert debrid cache states"))
-            }
-        }
+        })
+        .await
+        .context("failed to upsert debrid cache states")
     }
 
     /// Unexpired (`expires_at > now`) cache answers for the given hashes, every provider,
@@ -596,8 +565,7 @@ impl VelvetDb {
         }
         let now = [Value::Text(fmt_ts(now))];
         let rows = {
-            let conn = self.conn.lock().await;
-            heal_abandoned_tx(&conn).await?;
+            let conn = self.lock_conn().await?;
             query_in_chunks(&conn, &SELECT_FRESH_CACHE_SQL, &[], &unique, &now)
                 .await
                 .context("failed to read debrid cache states")?
@@ -636,8 +604,7 @@ impl VelvetDb {
             normalize_info_hash(info_hash),
             fmt_ts(before),
         );
-        let conn = self.conn.lock().await;
-        heal_abandoned_tx(&conn).await?;
+        let conn = self.lock_write_conn().await?;
         let mut stmt = conn.prepare_cached(DELETE_READY_BEFORE_SQL).await?;
         let removed = stmt
             .execute(params)
@@ -656,8 +623,7 @@ impl VelvetDb {
             provider_id.trim().to_string(),
             normalize_info_hash(info_hash),
         );
-        let conn = self.conn.lock().await;
-        heal_abandoned_tx(&conn).await?;
+        let conn = self.lock_write_conn().await?;
         let mut stmt = conn.prepare_cached(DELETE_CACHE_SQL).await?;
         stmt.execute(params)
             .await
@@ -669,8 +635,7 @@ impl VelvetDb {
     /// [`Self::fresh_debrid_cache_states`] treats as stale) and return how many went.
     pub async fn prune_debrid_cache_states(&self, now: DateTime<Utc>) -> Result<u64> {
         let now = fmt_ts(now);
-        let conn = self.conn.lock().await;
-        heal_abandoned_tx(&conn).await?;
+        let conn = self.lock_write_conn().await?;
         let mut stmt = conn.prepare_cached(PRUNE_CACHE_SQL).await?;
         stmt.execute((now,))
             .await
@@ -726,25 +691,6 @@ fn facts_params(row: &ReleaseFactsRow) -> Result<Vec<Value>> {
         Value::Integer(row.evidence),
         Value::Text(fmt_ts(row.probed_at)),
     ])
-}
-
-/// Every transactional path holds the connection mutex from `BEGIN` to `COMMIT`/`ROLLBACK`,
-/// so a transaction that is still open when the mutex is acquired belongs to a future that
-/// was cancelled mid-transaction. It never committed: roll it back rather than read its
-/// uncommitted writes or append to it.
-async fn heal_abandoned_tx(conn: &Connection) -> Result<()> {
-    if conn.is_autocommit()? {
-        return Ok(());
-    }
-    tracing::warn!("rolling back a transaction abandoned by a cancelled database call");
-    // `execute` first settles any rollback flag a dropped `Transaction` left, in which case
-    // this explicit ROLLBACK finds nothing open and fails harmlessly.
-    let _ = conn.execute("ROLLBACK", ()).await;
-    if conn.is_autocommit()? {
-        Ok(())
-    } else {
-        bail!("database connection is stuck inside an abandoned transaction")
-    }
 }
 
 /// Run `sql` once per fixed-width chunk of `keys`, binding `prefix ++ chunk ++ suffix`, and
@@ -937,7 +883,7 @@ static TS_MAX: LazyLock<DateTime<Utc>> = LazyLock::new(|| {
 
 /// Fixed-width RFC 3339 (`YYYY-MM-DDTHH:MM:SS.mmmZ`). Clamping to four-digit years and
 /// truncating to milliseconds are both monotone, so stored order equals time order.
-fn fmt_ts(at: DateTime<Utc>) -> String {
+pub(crate) fn fmt_ts(at: DateTime<Utc>) -> String {
     at.clamp(*TS_MIN, *TS_MAX)
         .to_rfc3339_opts(SecondsFormat::Millis, true)
 }
@@ -1985,7 +1931,10 @@ mod tests {
         // A dropped (cancelled) `Transaction` is settled the same way.
         {
             let conn = db.conn.lock().await;
-            let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)
+            let tx = turso::transaction::Transaction::new_unchecked(
+                &conn,
+                turso::transaction::TransactionBehavior::Immediate,
+            )
                 .await
                 .unwrap();
             conn.execute(

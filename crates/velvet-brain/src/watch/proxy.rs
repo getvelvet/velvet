@@ -406,6 +406,95 @@ pub async fn relay(
     (code, headers, Body::from_stream(stream)).into_response()
 }
 
+/// While lead pacing is engaged on a loopback `ffmpeg` relay, trickle 1 KiB every 2 s
+/// (512 B/s): stays well inside `ffmpeg`'s 10 s `-rw_timeout` while halting scratch disk
+/// growth identically on Linux, macOS, and Windows.
+const PACE_TRICKLE_BYTES: usize = 1024;
+pub(crate) const PACE_TRICKLE_INTERVAL: Duration = Duration::from_secs(2);
+
+pub(crate) fn pace_response(
+    response: Response,
+    pace: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    session_cancel: tokio::sync::watch::Receiver<bool>,
+    trickle_interval: Duration,
+) -> Response {
+    if !response.status().is_success() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let stream = pace_data_stream(
+        body.into_data_stream(),
+        pace,
+        shutdown,
+        session_cancel,
+        trickle_interval,
+    );
+    Response::from_parts(parts, Body::from_stream(stream))
+}
+
+pub(crate) fn pace_data_stream<S, E>(
+    stream: S,
+    pace: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    session_cancel: tokio::sync::watch::Receiver<bool>,
+    trickle_interval: Duration,
+) -> impl futures::Stream<Item = Result<axum::body::Bytes, std::io::Error>> + Send + 'static
+where
+    S: futures::Stream<Item = Result<axum::body::Bytes, E>> + Unpin + Send + 'static,
+    E: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    futures::stream::unfold(
+        (stream, axum::body::Bytes::new(), pace, shutdown, session_cancel, false),
+        move |(mut stream, mut pending, mut pace, mut shutdown, mut session_cancel, mut wait_before_next)| async move {
+            loop {
+                if wait_before_next && *pace.borrow() {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.wait_for(|s| *s) => return None,
+                        _ = session_cancel.wait_for(|s| *s) => return None,
+                        res = pace.wait_for(|p| !*p) => {
+                            if res.is_err() {
+                                return None;
+                            }
+                        }
+                        _ = tokio::time::sleep(trickle_interval) => {}
+                    }
+                }
+                wait_before_next = false;
+
+                if pending.is_empty() {
+                    let next = tokio::select! {
+                        biased;
+                        _ = shutdown.wait_for(|s| *s) => return None,
+                        _ = session_cancel.wait_for(|s| *s) => return None,
+                        item = futures::StreamExt::next(&mut stream) => item,
+                    };
+                    match next {
+                        Some(Ok(bytes)) if bytes.is_empty() => continue,
+                        Some(Ok(bytes)) => pending = bytes,
+                        Some(Err(err)) => {
+                            return Some((
+                                Err(std::io::Error::other(err)),
+                                (stream, pending, pace, shutdown, session_cancel, false),
+                            ));
+                        }
+                        None => return None,
+                    }
+                }
+
+                if *pace.borrow() {
+                    let take = pending.len().min(PACE_TRICKLE_BYTES);
+                    let chunk = pending.split_to(take);
+                    return Some((Ok(chunk), (stream, pending, pace, shutdown, session_cancel, true)));
+                }
+                let chunk = std::mem::take(&mut pending);
+                return Some((Ok(chunk), (stream, pending, pace, shutdown, session_cancel, false)));
+            }
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,5 +593,64 @@ mod tests {
         for bad in ["bytes=0-1,5-9", "items=0-1", "bytes=9-1", "bytes=-0", "bytes=a-b", "bytes=-", "bytes=99999999999999999999-"] {
             assert_eq!(parse_range(Some(bad)), Err(Unsatisfiable), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn pace_data_stream_throttles_when_paced_and_wakes_immediately_on_resume_or_cancel() {
+        use futures::StreamExt;
+
+        let payload = axum::body::Bytes::from(vec![b'x'; PACE_TRICKLE_BYTES * 3 + 17]);
+        let input = futures::stream::iter(vec![Ok::<_, std::io::Error>(payload.clone())]);
+        let (pace_tx, pace_rx) = tokio::sync::watch::channel(true);
+        let (_stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+        let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+        let mut paced = Box::pin(pace_data_stream(
+            input,
+            pace_rx,
+            stop_rx,
+            cancel_rx,
+            Duration::from_secs(30),
+        ));
+        // First trickle slice yields immediately, capped to PACE_TRICKLE_BYTES.
+        let first = paced.next().await.unwrap().unwrap();
+        assert_eq!(first.len(), PACE_TRICKLE_BYTES);
+
+        // While paced, the next slice waits rather than flooding the consumer.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), paced.next())
+                .await
+                .is_err(),
+            "paced stream must hold back bytes while throttled"
+        );
+
+        // Unpacing wakes immediately (well before the 30 s trickle interval) and flushes remainder.
+        pace_tx.send_replace(false);
+        let rest = tokio::time::timeout(Duration::from_millis(200), paced.next())
+            .await
+            .expect("unpacing must wake immediately")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.len() + rest.len(), payload.len());
+        assert!(paced.next().await.is_none());
+
+        // Session cancellation ends a sleeping paced stream immediately.
+        let input2 = futures::stream::iter(vec![Ok::<_, std::io::Error>(payload)]);
+        let (_pace_tx2, pace_rx2) = tokio::sync::watch::channel(true);
+        let (_stop_tx2, stop_rx2) = tokio::sync::watch::channel(false);
+        let (cancel_tx2, cancel_rx2) = tokio::sync::watch::channel(false);
+        let mut paced2 = Box::pin(pace_data_stream(
+            input2,
+            pace_rx2,
+            stop_rx2,
+            cancel_rx2,
+            Duration::from_secs(30),
+        ));
+        let _ = paced2.next().await.unwrap().unwrap();
+        cancel_tx2.send_replace(true);
+        let ended = tokio::time::timeout(Duration::from_millis(200), paced2.next())
+            .await
+            .expect("cancel must wake sleeping paced stream");
+        assert!(ended.is_none());
     }
 }

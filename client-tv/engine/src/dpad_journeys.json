@@ -328,7 +328,7 @@
         {"feed": "wall", "expect": "movies/connection_wall/wall_grid/wall.item.0"},
         {"key": "right", "expect": "movies/connection_wall/wall_grid/wall.item.1"},
         {"key": "select", "expect": "movies/detail/detail_actions/detail.action.play", "commands": [{"cmd": "load_connections", "media_id": "movie:20"}]},
-        {"key": "home", "expect": "movies/browse/content_grid/browse.item.0"}
+        {"key": "home", "expect": "movies/browse/content_grid/browse.item.0", "commands": [{"cmd": "cancel_prepare_play"}]}
       ]
     },
     {

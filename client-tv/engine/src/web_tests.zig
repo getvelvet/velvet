@@ -240,3 +240,141 @@ test "an on-demand snapshot refreshes regions an input dirtied since the last ti
     try t.expectEqual(@as(u32, 0), core.dirty_mask & bit(.hero));
     try t.expect((core.dirty_mask & bit(.chrome)) != 0);
 }
+
+test "D3-05 + V3-02: OOM command/snapshot headers stay 4-byte aligned and UTF-8 feeds never split codepoints" {
+    const core = try abi.WasmCore.init(t.allocator, 0);
+    defer core.deinit();
+
+    // Trigger OOM on drainCommands and buildSnapshot via a failing allocator swap.
+    const saved_alloc = core.allocator;
+    const saved_snap_alloc = core.snapshots.allocator;
+    var failing = std.testing.FailingAllocator.init(t.allocator, .{ .fail_index = 0 });
+    core.cmd_buf.deinit(saved_alloc);
+    core.cmd_buf = .empty;
+    core.snapshots.out.deinit(saved_snap_alloc);
+    core.snapshots.out = .empty;
+    core.allocator = failing.allocator();
+    core.snapshots.allocator = failing.allocator();
+    const cmd_ptr = core.drainCommands();
+    const snap_ptr = core.snapshots.buildSnapshot(bit(.chrome));
+    core.allocator = saved_alloc;
+    core.snapshots.allocator = saved_snap_alloc;
+
+    try t.expectEqual(@as(usize, 0), @intFromPtr(cmd_ptr) % 4);
+    try t.expectEqual(@as(u32, 0), std.mem.readInt(u32, cmd_ptr[0..4], .little));
+    try t.expectEqual(@as(usize, 0), @intFromPtr(snap_ptr) % 4);
+    try t.expectEqual(@as(u32, 0), std.mem.readInt(u32, snap_ptr[0..4], .little));
+
+    // Multi-byte UTF-8 truncated across 160-byte playback_meta and 64-byte search_query buffers stays valid UTF-8.
+    var meta: [400]u8 = undefined;
+    var mi: usize = 0;
+    meta[mi] = 'x';
+    mi += 1;
+    while (mi + 3 <= 165) : (mi += 3) @memcpy(meta[mi .. mi + 3], "漢");
+    meta[mi] = 0;
+    mi += 1;
+    meta[mi] = 'y';
+    mi += 1;
+    while (mi + 4 <= 340) : (mi += 4) @memcpy(meta[mi .. mi + 4], "🎬");
+    try feed(core, .playback_meta, meta[0..mi], 0);
+    try t.expect(std.unicode.utf8ValidateSlice(core.pb_title_buf[0..core.pb_title_len]));
+    try t.expect(std.unicode.utf8ValidateSlice(core.pb_badge_buf[0..core.pb_badge_len]));
+    try t.expect(core.pb_title_len <= core.pb_title_buf.len and core.pb_title_len >= 157);
+    try t.expect(core.pb_badge_len <= core.pb_badge_buf.len and core.pb_badge_len >= 157);
+
+    var qbuf: [100]u8 = undefined;
+    var qi: usize = 0;
+    qbuf[qi] = 'a';
+    qi += 1;
+    while (qi + 3 <= 90) : (qi += 3) @memcpy(qbuf[qi .. qi + 3], "あ");
+    try feed(core, .search_query, qbuf[0..qi], 0);
+    try t.expect(std.unicode.utf8ValidateSlice(core.state.search_query_buf[0..core.state.search_query_len]));
+    try t.expect(core.state.search_query_len <= core.state.search_query_buf.len and core.state.search_query_len >= 61);
+}
+
+test "D3-06 + D3-07: snapshot uses chaptersUsable/videoZoomable, canonical dye/sub hexes, and uncapped >300 grid" {
+    // 1) Grid with 320 cards emits all 320 cards and keeps focus valid past card 299.
+    const core = try wallCore(320, false);
+    defer core.deinit();
+    const grid = payload(core.snapshot(bit(.grid)));
+    try t.expectEqual(@as(usize, 320), std.mem.count(u8, grid, "\"poster_has_title\":"));
+    try t.expect(std.mem.find(u8, grid, "\"id\":\"movie:419\"") != null);
+    for (0..51) |_| core.onDpad(DPAD_DOWN, false); // row 51 * 6 = 306
+    _ = core.tick(0.016);
+    try t.expectEqual(@as(u32, 306), core.frame.focused_index);
+    try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.hero))), "\"id\":\"movie:406\"") != null);
+
+    // 2) Playback has_chapters matches chaptersUsable (false when disabled or <120s; true when enabled & >=2 & >=120s).
+    core.state.setChaptersEnabled(true);
+    core.setPlaybackClock(1, 10.0, 90.0);
+    try feed(core, .playback_info, "{\"chapters\":[{\"title\":\"A\",\"start\":0},{\"title\":\"B\",\"start\":30}]}", 0);
+    _ = core.tick(0.016);
+    try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.playback))), "\"has_chapters\":false") != null);
+    core.setPlaybackClock(1, 10.0, 600.0);
+    _ = core.tick(0.016);
+    try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.playback))), "\"has_chapters\":true") != null);
+
+    // has_video_fit matches videoZoomable() (false for 16:9, true for 2.39:1).
+    try feed(core, .video_geometry, "{\"aspect\":1.777,\"fit\":\"fit\"}", 0);
+    _ = core.tick(0.016);
+    try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.playback))), "\"has_video_fit\":false") != null);
+    try feed(core, .video_geometry, "{\"aspect\":2.39,\"fit\":\"fit\"}", 0);
+    _ = core.tick(0.016);
+    try t.expect(std.mem.find(u8, payload(core.snapshot(bit(.playback))), "\"has_video_fit\":true") != null);
+
+    // 3) Settings default_felt & sub_color emit canonical SWATCH_BOOK sheen & SubtitleColor hexes.
+    core.setPlaybackClock(0, 0.0, 0.0);
+    core.state.section = .settings;
+    core.state.settings_tab = .system;
+    core.state.settings_idx = 0; // default_felt
+    core.dirty_mask = abi.ALL_REGIONS;
+    _ = core.tick(0.016);
+    const felt_snap = payload(core.snapshot(bit(.settings)));
+    for ([_][]const u8{ "#7A1E2E", "#337958", "#B36E1E", "#AE4328", "#266E83" }) |hex| {
+        try t.expect(std.mem.find(u8, felt_snap, hex) != null);
+    }
+
+    core.state.settings_tab = .subtitles;
+    // Focus sub_color row
+    var rbuf: [@import("core/state.zig").SETTINGS_MAX_ROWS]@import("core/types.zig").SettingsRowId = undefined;
+    const rows = core.state.settingsRows(&rbuf);
+    for (rows, 0..) |r, idx| {
+        if (r == .sub_color) core.state.settings_idx = idx;
+    }
+    core.dirty_mask = abi.ALL_REGIONS;
+    _ = core.tick(0.016);
+    const sub_snap = payload(core.snapshot(bit(.settings)));
+    for ([_][]const u8{ "#F6F6F4", "#ECE6DC", "#F4D87B" }) |hex| {
+        try t.expect(std.mem.find(u8, sub_snap, hex) != null);
+    }
+}
+
+test "D3-01: snapshot JSON stays strictly parseable after 1e400/negative resume prompt, progress, and ratings" {
+    const core = try abi.WasmCore.init(t.allocator, 0);
+    defer core.deinit();
+    try feed(core, .home,
+        \\{"brain_name":"b","rails":[{"id":"continue_watching","section":"movies","title":"CW","card_style":"landscape","items":[
+        \\  {"id":"movie:1","kind":"movie","title":"Extreme","rating":1e400,"progress":{"position_secs":1e400,"duration_secs":1e400,"percent":1e400}}
+        \\]}]}
+    , 0);
+    try feed(core, .resume_prompt,
+        \\{"media_id":"movie:1","title":"Extreme","position_secs":1e400,"duration_secs":1e400,"percent":0}
+    , 0);
+    _ = core.tick(0.016);
+    const snap = payload(core.snapshot(bit(.hero) | bit(.grid) | bit(.overlays)));
+    // Must parse cleanly as strict JSON (no literal `inf` or `nan`).
+    var parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, snap, .{});
+    defer parsed.deinit();
+    try t.expect(std.mem.find(u8, snap, "inf") == null);
+    try t.expect(std.mem.find(u8, snap, "nan") == null);
+
+    // Also test position_secs > duration_secs with percent=0 -> clamped to 100.0 in JSON.
+    try feed(core, .resume_prompt,
+        \\{"media_id":"movie:1","title":"Extreme","position_secs":9000,"duration_secs":100,"percent":0}
+    , 0);
+    _ = core.tick(0.016);
+    const snap2 = payload(core.snapshot(bit(.overlays)));
+    var parsed2 = try std.json.parseFromSlice(std.json.Value, t.allocator, snap2, .{});
+    defer parsed2.deinit();
+    try t.expect(std.mem.find(u8, snap2, "\"percent\":100.0") != null);
+}

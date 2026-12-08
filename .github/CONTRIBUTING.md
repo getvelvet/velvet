@@ -46,7 +46,7 @@ An unsolicited large PR in one of these categories may be closed without review.
 
 ### Licensing and Brand
 
-Your contribution ships under the license of the code it touches: [`AGPL-3.0-only`](../LICENSE) for most of the repo, and [MIT](../docs/legal/LICENSE-MIT) for `crates/velvet-proto` and `wit/`. The separate [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) companion repository is also MIT-licensed. The [CLA](../docs/legal/CLA.md) also lets the maintainer ship it in official store and packaged builds. The Velvet name and the Parted Curtain marks aren't covered by either license. Public forks have to rebrand and say they're unofficial; see [TRADEMARK.md](../docs/legal/TRADEMARK.md).
+Your contribution ships under the license of the code it touches: [`AGPL-3.0-only`](../LICENSE) for most of the repo, and [MIT](../docs/legal/LICENSE-MIT) for `crates/velvet-proto` and `wit/`. The separate [`getvelvet/provider-pack`](https://github.com/getvelvet/provider-pack) companion repository is also MIT-licensed. The [CLA](../docs/legal/CLA.md) also lets the maintainer ship it in official store and packaged builds. The Velvet name and the Notched Swatch marks aren't covered by either license. Public forks have to rebrand and say they're unofficial; see [TRADEMARK.md](../docs/legal/TRADEMARK.md).
 
 ---
 
@@ -68,7 +68,7 @@ The codebase spans a few languages, **but you only need the toolchain for the la
 | `client-tv/engine` | Zig + Clay + GLES 3.2 | TV cinema UI engine, build-time pre-baked LZ4 font atlas, shader binary cache, headless EGL simulator |
 | `client-tv/android` | Kotlin + Media3 | Zero-GMS Android TV / Fire TV shell, JNI bridge, zero-copy `SurfaceView`, Projection Glass subtitles |
 | `web-remote/` | Vanilla HTML/CSS/JS | Self-hosted zero-install companion PWA and `/remote#setup` wizard |
-| `assets/brand/` | SVG / PNG | Parted Curtain brand identity assets and usage rules |
+| `assets/brand/` | SVG / PNG | Nap × Oxblood (v3) brand identity assets (Notched Swatch mark, wordmark) and usage rules |
 
 ---
 
@@ -139,12 +139,12 @@ Plugins never touch raw API keys, raw sockets, or the filesystem. Tag authentica
 If you're changing TV UI, subtitles, launcher assets, or Web Remote styling, read:
 
 - [`docs/BRAND-LANGUAGE.md`](../docs/BRAND-LANGUAGE.md) — palette tokens, typography, materials, motion, and surface playbooks.
-- [`assets/brand/BRAND.md`](../assets/brand/BRAND.md) — Parted Curtain identity rules.
+- [`assets/brand/BRAND.md`](../assets/brand/BRAND.md) — Nap × Oxblood (v3) Notched Swatch identity rules.
 - [`docs/legal/TRADEMARK.md`](../docs/legal/TRADEMARK.md) — who may use the Velvet name and marks, and what forks must change.
 
 Two hard rules:
-1. **Either/Or mark rule:** Use either the lowercase `velvet` wordmark OR the standalone Parted Curtain `V` mark on a given surface — never both together.
-2. **Keep chrome quiet:** Never use neon colors or Theatrical Oxblood (`#5C1420`) inside in-app UI chrome. Oxblood is reserved strictly for external brand surfaces (app icon, TV launcher banner, title cards).
+1. **Mark usage:** Use the standalone **Notched Swatch** on app icons and favicons (zero text), the standalone `velvet` wordmark on debossed supergraphics, and the horizontal lockup on banners, navbars, and docs — never swap the Notched Swatch for the initial `v` of `velvet`.
+2. **Dark-room discipline:** Follow the **Nap × Oxblood** (v3) palette — Mineral Obsidian (`#0A0908`) ground, Espresso/Basalt surfaces, the 5-dye OKLCH Swatch Book led by Velvet Oxblood (`#5C1420`) for tactile felt controls, and Quiet Champagne (`#E9DABB`) strictly for subtle lamplight highlights (never solid cream fills, neon strokes, or outer glow halos).
 
 ---
 

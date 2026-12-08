@@ -424,7 +424,7 @@ fn mdns_origins(state: &BrainState) -> Vec<String> {
 /// remote shell and content-addressed artwork carry no private data (image
 /// loaders on the TV cannot attach headers); `/api/v1/pairing` and
 /// `/api/v1/pairing/qr.svg` redact the code for callers without an admin or
-/// bearer token when auth is required.
+/// remote bearer token when auth is required.
 fn auth_exempt(path: &str) -> bool {
     path == "/"
         || path == "/health"
@@ -645,7 +645,9 @@ async fn pairing_code_visible(
         return true;
     }
     // The host middleware checks both the Host header and URI authority.
-    // Any enrolled bearer (phone remote or TV) may read the phone pairing code.
+    // Under `require_auth = true`, the 6-digit phone pair code exchanges for an
+    // admin-capable `Remote` bearer, so only admin tokens and enrolled `Remote`
+    // bearers may read it — never device-scoped `Tv` bearers.
     let host = uri
         .authority()
         .map(|authority| authority.as_str())
@@ -653,7 +655,7 @@ async fn pairing_code_visible(
     !admin::forwarded(headers)
         && admin::scoped_origin_allowed(state, headers, host)
         && (admin::admin_token_matches(state, headers)
-            || bearer_role(state, headers).await.is_some())
+            || admin::bearer_token_matches(state, headers).await)
 }
 
 async fn pairing(
@@ -1459,13 +1461,12 @@ async fn search_subtitles(
     headers: HeaderMap,
     Json(request): Json<SubtitleSearchRequest>,
 ) -> Result<Json<SubtitleSearchResponse>, ApiError> {
-    let lan = direct_lan_peer(&state, connect.as_ref(), &headers);
-    let peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
+    let peer = direct_lan_sync_peer(&state, connect.as_ref(), &headers);
     let mut response = state
         .search_subtitles_for_peer(request.clone(), peer)
         .await
         .map_err(|err| api_error(StatusCode::BAD_GATEWAY, err))?;
-    if lan {
+    if peer.is_some() {
         // Leases only against a stream this same peer played.
         state.lease_subtitle_sync(&request, &mut response.subtitles, peer).await;
     }
@@ -1481,6 +1482,26 @@ pub(crate) fn direct_lan_peer(
 ) -> bool {
     !forwarded(headers)
         && (peer_ip(connect).is_some_and(crate::preflight::peer_on_lan) || state.preflight.prober().allows_private())
+}
+
+/// Direct socket peer IP, or `None` when the request arrived through a proxy.
+pub(crate) fn direct_peer(
+    connect: Option<&Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> Option<IpAddr> {
+    peer_ip(connect).filter(|_| !forwarded(headers))
+}
+
+/// Direct-LAN peer IP for Cue-Clock subtitle sync: `None` whenever the request arrived
+/// through a proxy or from a non-LAN peer (unless local fixtures allow private hosts).
+pub(crate) fn direct_lan_sync_peer(
+    state: &BrainState,
+    connect: Option<&Extension<ConnectInfo<SocketAddr>>>,
+    headers: &HeaderMap,
+) -> Option<IpAddr> {
+    direct_lan_peer(state, connect, headers)
+        .then(|| peer_ip(connect))
+        .flatten()
 }
 
 #[derive(Deserialize)]
@@ -1526,7 +1547,7 @@ async fn subtitle_sync_status(
     let Ok(Query(query)) = query else {
         return api_error(StatusCode::BAD_REQUEST, "missing subtitle sync id").into_response();
     };
-    let peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
+    let peer = direct_peer(connect.as_ref(), &headers);
     state
         .subsync
         .status(&query.id, peer)
@@ -1924,9 +1945,7 @@ fn is_definitive_miss(provider: &str, message: &str) -> bool {
 
 /// A request a reverse proxy forwarded: its socket peer is the proxy, not the TV.
 pub(crate) fn forwarded(headers: &HeaderMap) -> bool {
-    ["forwarded", "x-forwarded-for", "x-real-ip", "tailscale-user-login"]
-        .iter()
-        .any(|name| headers.contains_key(*name))
+    admin::forwarded(headers) || headers.contains_key("tailscale-user-login")
 }
 
 fn playback_error(err: velvet_plugins::PlaybackError) -> ApiError {
@@ -1961,13 +1980,14 @@ async fn play_stream(
     Json(request): Json<StreamPlayRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let principal = crate::playhead::principal(&state, access.as_ref().map(|Extension(a)| a), &headers, peer_ip(connect.as_ref()));
+    let owner = principal.enrolled().then(|| principal.id.clone());
     let media_id = request.media_id.clone();
     let season = request.season;
     let episode = request
         .episode
         .or_else(|| request.unit.filter(|&u| u > 0).and_then(|u| u16::try_from(u).ok()));
     let claimed = request.device_id.clone();
-    let outcome = play_stream_inner(state.clone(), access, connect, headers, request).await?;
+    let outcome = play_stream_inner(state.clone(), access, connect, headers, owner, request).await?;
     let mut body = outcome.body;
     let attempt_id = body.get("playback_id").and_then(|v| v.as_str()).map(str::to_owned);
     let local_media_id = outcome.source.as_ref().and_then(|source| match &source.origin {
@@ -1997,6 +2017,7 @@ async fn play_stream_inner(
     access: Option<Extension<ClientAccess>>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     headers: HeaderMap,
+    owner: Option<String>,
     request: StreamPlayRequest,
 ) -> Result<PlayOutcome, ApiError> {
     let peer = peer_ip(connect.as_ref()).filter(|_| !forwarded(&headers));
@@ -2022,7 +2043,7 @@ async fn play_stream_inner(
             Some(id) => state.db.get_device(id).await.ok().flatten().map(|d| d.model),
             None => None,
         };
-        let attempt = model.map(|model| state.preflight.register_attempt(&local.file.uid, 0, &model));
+        let attempt = model.map(|model| state.preflight.register_attempt_for(&local.file.uid, 0, &model, owner.as_deref()));
         return Ok(PlayOutcome {
             body: json!({ "direct_url": url, "filename": name, "size_bytes": size, "headers": [],
                           "playback_id": attempt }),
@@ -2041,7 +2062,7 @@ async fn play_stream_inner(
             None => None,
         };
         let attempt = model.map(|model| {
-            let id = state.preflight.register_attempt(&adapter_src.facts_hash, 0, &model);
+            let id = state.preflight.register_attempt_for(&adapter_src.facts_hash, 0, &model, owner.as_deref());
             state.preflight.note_adapter_attempt(&id, &adapter_src);
             id
         });
@@ -2285,6 +2306,8 @@ async fn play_stream_inner(
         file_idx,
         (request.season, request.episode),
         device_id.as_deref(),
+        owner.as_deref(),
+        lan,
         peer,
     )
     .await;
@@ -2292,12 +2315,13 @@ async fn play_stream_inner(
         guard.keep();
         state.preflight.memo.publish(memo_key, playback.clone());
     }
-    let lease_id = reservation.map(|reservation| reservation.commit(
+    let lease_id = reservation.map(|reservation| reservation.commit_owned(
         &crate::debrid_play::Viewer {
             peer, media_id: request.media_id.as_deref(), season: request.season, episode: req_episode,
         },
         playback_id.as_deref(),
         false,
+        owner.as_deref(),
     ));
     let mut body = json!({
         "direct_url": playback.direct_url,
@@ -2692,6 +2716,8 @@ async fn after_debrid_play(
     file_idx: Option<u32>,
     (season, episode): (Option<u16>, Option<u16>),
     device_id: Option<&str>,
+    owner: Option<&str>,
+    local_peer: bool,
     peer: Option<IpAddr>,
 ) -> (Option<i64>, Option<String>) {
     use crate::preflight::{file_key, normalized_basename};
@@ -2724,10 +2750,9 @@ async fn after_debrid_play(
         Some(id) => state.db.get_device(id).await.ok().flatten().map(|profile| profile.model),
         None => None,
     };
-    let attempt = model.map(|model| state.preflight.register_attempt(info_hash, key, &model));
+    let attempt = model.map(|model| state.preflight.register_attempt_for(info_hash, key, &model, owner));
     // Probe only from the viewer's own network: a debrid sees one public IP,
     // never the brain at home and a remote TV at once.
-    let local_peer = peer.is_some_and(crate::preflight::peer_on_lan) || state.preflight.prober().allows_private();
     if local_peer {
         // In memory only, for Cue-Clock subtitle auto-sync on this same play.
         state
@@ -2753,9 +2778,13 @@ struct StreamRelease {
 
 async fn release_stream(
     State(state): State<Arc<BrainState>>,
+    access: Option<Extension<ClientAccess>>,
+    headers: HeaderMap,
     Json(release): Json<StreamRelease>,
 ) -> StatusCode {
-    state.preflight.debrid_routes.release(release.lease_id);
+    let principal = crate::playhead::principal(&state, access.as_ref().map(|Extension(a)| a), &headers, None);
+    let caller_owner = principal.enrolled().then_some(principal.id.as_str());
+    state.preflight.debrid_routes.release_for(release.lease_id, caller_owner);
     StatusCode::NO_CONTENT
 }
 
@@ -2815,6 +2844,7 @@ pub(crate) fn is_sustained_ok_play(watched_secs: Option<f64>, duration_secs: Opt
 async fn playback_outcome(
     State(state): State<Arc<BrainState>>,
     access: Option<Extension<ClientAccess>>,
+    headers: HeaderMap,
     Json(request): Json<PlaybackOutcomeRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let kind = velvet_db::PlaybackOutcomeKind::parse(request.result.trim()).ok_or_else(|| {
@@ -2834,20 +2864,28 @@ async fn playback_outcome(
     {
         return Ok(Json(json!({ "ok": true, "recorded": false, "reason": "short_play" })));
     }
+    let principal = crate::playhead::principal(&state, access.as_ref().map(|Extension(a)| a), &headers, None);
+    let caller_owner = principal.enrolled().then_some(principal.id.as_str());
     let attempt_id = request.playback_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
-    if kind != velvet_db::PlaybackOutcomeKind::Ok {
-        if let Some(lease_id) = request.lease_id {
-            state.preflight.debrid_routes.release(lease_id);
-        }
-        if let Some(id) = attempt_id {
-            state.preflight.debrid_routes.release_failed_attempt(id);
-        }
-    }
     let (info_hash, file_idx, device_model, adapter) = match attempt_id {
-        Some(id) => match state.preflight.claim_attempt(id) {
-            Some(attempt) => (attempt.info_hash, attempt.file_key, attempt.device_model, attempt.adapter),
-            // Unknown, expired or already reported: never double-count.
-            None => return Ok(Json(json!({ "ok": true, "recorded": false }))),
+        Some(id) => match state.preflight.claim_attempt_for(id, caller_owner) {
+            crate::preflight::ClaimAttempt::Claimed(attempt) => {
+                (attempt.info_hash, attempt.file_key, attempt.device_model, attempt.adapter)
+            }
+            crate::preflight::ClaimAttempt::Forbidden => {
+                return Err(api_error(StatusCode::FORBIDDEN, "playback does not belong to this screen"));
+            }
+            // Unknown, expired or already reported: never double-count, but still
+            // release the caller's own failed lease so unregistered plays don't strand it.
+            crate::preflight::ClaimAttempt::Missing => {
+                if kind != velvet_db::PlaybackOutcomeKind::Ok {
+                    if let Some(lease_id) = request.lease_id {
+                        state.preflight.debrid_routes.release_for(lease_id, caller_owner);
+                    }
+                    state.preflight.debrid_routes.release_failed_attempt_for(id, caller_owner);
+                }
+                return Ok(Json(json!({ "ok": true, "recorded": false })));
+            }
         },
         // A repeated decoder report could veto a release, so it needs an attempt id.
         None if kind == velvet_db::PlaybackOutcomeKind::DecoderError => {
@@ -2876,6 +2914,14 @@ async fn playback_outcome(
             (hash, key, profile.model, None)
         }
     };
+    if kind != velvet_db::PlaybackOutcomeKind::Ok {
+        if let Some(lease_id) = request.lease_id {
+            state.preflight.debrid_routes.release_for(lease_id, caller_owner);
+        }
+        if let Some(id) = attempt_id {
+            state.preflight.debrid_routes.release_failed_attempt_for(id, caller_owner);
+        }
+    }
     if kind == velvet_db::PlaybackOutcomeKind::NetworkError
         && let Some(id) = attempt_id
     {
@@ -3580,35 +3626,22 @@ fn content_etag(bytes: &[u8]) -> HeaderValue {
 }
 
 /// Read `safe` from the configured web-remote root, resolving symlinks and
-/// requiring the real target to stay under the root.
+/// requiring the real target to be an allowlisted static web asset under the
+/// remote root and strictly outside `data_dir`.
 async fn read_remote_disk_asset(
     state: &BrainState,
     safe: &std::path::Path,
     key: &str,
 ) -> Option<StaticAsset> {
+    allowed_remote_content_type(safe)?;
     let root = state.remote_root()?;
+    let data_dir = tokio::fs::canonicalize(&state.config.data_dir).await.ok()?;
     let file = tokio::fs::canonicalize(root.join(safe)).await.ok()?;
-    // Keep startup credentials private if the configured asset root overlaps
-    // the data directory, including aliases through in-root symlinks and
-    // Windows case-insensitive aliases.
-    if !file.starts_with(&root)
-        || file
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| {
-                let lower = name.to_ascii_lowercase();
-                matches!(
-                    lower.as_str(),
-                    crate::config::ADMIN_TOKEN_FILE
-                        | crate::setup::FIRST_RUN_LINK
-                        | "secrets.toml"
-                        | "brain-identity.pk8"
-                        | "tv-pairing-code"
-                )
-            })
-    {
+    let rel = file.strip_prefix(&root).ok()?;
+    if file.starts_with(&data_dir) {
         return None;
     }
+    let content_type = allowed_remote_content_type(rel)?;
     let (bytes, meta) = match tokio::join!(tokio::fs::read(&file), tokio::fs::metadata(&file)) {
         (Ok(bytes), Ok(meta)) if meta.is_file() => (bytes, meta),
         (Err(err), _) | (_, Err(err)) => {
@@ -3617,7 +3650,6 @@ async fn read_remote_disk_asset(
         }
         _ => return None,
     };
-    let content_type = content_type_for(&file);
     Some(StaticAsset {
         content_type,
         len: meta.len(),
@@ -3651,22 +3683,42 @@ fn remote_fallback(message: &str) -> Response {
     .into_response())
 }
 
+/// Allowlist of static web asset types served from an on-disk `web_remote_dir`.
+/// Excludes hidden dotfiles/dotdirs, test files (`*.test.*`), configs, databases, and keys.
+fn allowed_remote_content_type(path: &std::path::Path) -> Option<&'static str> {
+    let name = path.file_name()?.to_str()?;
+    if name.starts_with('.') || name.to_ascii_lowercase().contains(".test.") {
+        return None;
+    }
+    if path.components().any(|c| {
+        matches!(c, PathComponent::Normal(part) if part.to_str().is_some_and(|s| s.starts_with('.')))
+    }) {
+        return None;
+    }
+    match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+        "html" => Some("text/html; charset=utf-8"),
+        "js" => Some("text/javascript; charset=utf-8"),
+        "css" => Some("text/css; charset=utf-8"),
+        "webmanifest" => Some("application/manifest+json"),
+        "svg" => Some("image/svg+xml"),
+        "png" => Some("image/png"),
+        "webp" => Some("image/webp"),
+        "woff2" => Some("font/woff2"),
+        _ => None,
+    }
+}
+
 fn content_type_for(path: &std::path::Path) -> &'static str {
+    if let Some(ct) = allowed_remote_content_type(path) {
+        return ct;
+    }
     match path
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or_default()
     {
-        "html" => "text/html; charset=utf-8",
-        "js" => "text/javascript; charset=utf-8",
-        "css" => "text/css; charset=utf-8",
         "json" => "application/json",
         "txt" => "text/plain; charset=utf-8",
-        "webmanifest" => "application/manifest+json",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "webp" => "image/webp",
-        "woff2" => "font/woff2",
         _ => "application/octet-stream",
     }
 }
@@ -7794,6 +7846,521 @@ mod tests {
             .list_devices()
             .iter()
             .any(|d| d.device_id == "lg-ur8000-probe"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn enrolled_tv_cannot_escalate_to_remote_via_pairing_under_require_auth() {
+        let (base, state, dir) = test_server_with(|c| {
+            c.require_auth = true;
+            c.lan_url = Some("http://192.168.1.50:7420".into());
+        })
+        .await;
+        let client = reqwest::Client::new();
+
+        // Enroll a native Android-style TV (no Origin header).
+        let tv_code = crate::identity::load_tv_pair_code(&dir).unwrap();
+        let tv_token = state
+            .exchange_pairing(
+                IpAddr::from([127, 0, 0, 1]),
+                &tv_code,
+                "Living Room TV",
+                EnrolledRole::Tv("android-tv-1".into()),
+            )
+            .await
+            .unwrap();
+
+        // 1. Enrolled TV bearer (even with no Origin header) must NEVER receive the 6-digit phone pair_code.
+        let tv_pairing: serde_json::Value = client
+            .get(format!("{base}/api/v1/pairing"))
+            .bearer_auth(&tv_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(tv_pairing["pair_code"].as_str(), Some(""));
+
+        let tv_qr = client
+            .get(format!("{base}/api/v1/pairing/qr.svg?target=lan"))
+            .bearer_auth(&tv_token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(
+            tv_qr,
+            crate::cli::qr::render_svg_qr("http://192.168.1.50:7420").unwrap(),
+            "TV bearer QR must omit #pair=<code>"
+        );
+
+        // TV bearer remains blocked from admin routes.
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/diagnostics"))
+                .bearer_auth(&tv_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/setup/token"))
+                .bearer_auth(&tv_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 2. Local admin token and enrolled Remote bearer still see pair_code + QR #pair=<code>.
+        let admin_pairing: serde_json::Value = client
+            .get(format!("{base}/api/v1/pairing"))
+            .header(&ADMIN_HEADER, &state.admin_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let phone_code = admin_pairing["pair_code"].as_str().unwrap().to_string();
+        assert_eq!(phone_code.len(), 6);
+
+        let remote_token = state
+            .exchange_pairing(
+                IpAddr::from([127, 0, 0, 1]),
+                &phone_code,
+                "Phone",
+                EnrolledRole::Remote,
+            )
+            .await
+            .unwrap();
+        let next_code = state.pairing_info().pair_code;
+        let remote_pairing: serde_json::Value = client
+            .get(format!("{base}/api/v1/pairing"))
+            .bearer_auth(&remote_token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(remote_pairing["pair_code"].as_str(), Some(next_code.as_str()));
+
+        let remote_qr = client
+            .get(format!("{base}/api/v1/pairing/qr.svg?target=lan"))
+            .bearer_auth(&remote_token)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(
+            remote_qr,
+            crate::cli::qr::render_svg_qr(&format!("http://192.168.1.50:7420#pair={next_code}")).unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn remote_static_excludes_data_dir_and_enforces_asset_allowlist() {
+        let client = reqwest::Client::new();
+
+        // 1. Misconfigured web_remote_dir overlapping data_dir must never leak DB, configs, keys, or scratch.
+        let (base, _state, dir) = test_server_with(|c| {
+            c.web_remote_dir = c.data_dir.clone();
+        })
+        .await;
+        std::fs::write(dir.join("velvet.toml"), "secret_cfg = true").unwrap();
+        std::fs::write(dir.join("secrets.toml"), "api_key = 'secret'").unwrap();
+        std::fs::write(dir.join("adapter-uid.key"), "raw-key-bytes").unwrap();
+        std::fs::write(dir.join("injected.js"), "console.log('inside-data-dir')").unwrap();
+        std::fs::create_dir_all(dir.join("watch/s1/gen-1")).unwrap();
+        std::fs::write(dir.join("watch/s1/gen-1/0.m4s"), b"segment").unwrap();
+
+        for sensitive in [
+            "velvet.db",
+            "velvet.toml",
+            "secrets.toml",
+            "adapter-uid.key",
+            "injected.js",
+            "watch/s1/gen-1/0.m4s",
+        ] {
+            let resp = client.get(format!("{base}/remote/{sensitive}")).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "must block {sensitive}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+
+        // 2. Real web-remote dir serves app.js but refuses test files (app.test.mjs).
+        let web_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web-remote");
+        let (base, _state, dir) = test_server_with(move |c| c.web_remote_dir = web_dir).await;
+        assert_eq!(
+            client.get(format!("{base}/remote/app.js")).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client.get(format!("{base}/remote/app.test.mjs")).send().await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let _ = std::fs::remove_dir_all(dir);
+
+        // 3. Custom web_remote_dir under a hidden parent directory (e.g. ~/.local/... or .t3/...)
+        //    serves on-disk-only assets while still rejecting dotfiles, *.test.js, and symlinks into data_dir.
+        let hidden_parent = std::env::temp_dir().join(format!(".velvet-hidden-{}", uuid::Uuid::new_v4().simple()));
+        let custom = hidden_parent.join("web-remote");
+        std::fs::create_dir_all(custom.join(".git")).unwrap();
+        std::fs::write(custom.join("disk-only-marker.js"), "disk-marker-ok").unwrap();
+        std::fs::write(custom.join("foo.test.js"), "test-code").unwrap();
+        std::fs::write(custom.join(".env"), "SECRET=1").unwrap();
+        std::fs::write(custom.join(".git/config.js"), "git-cfg").unwrap();
+        let root_clone = custom.clone();
+        let (base, _state, dir) = test_server_with(move |c| c.web_remote_dir = root_clone).await;
+        #[cfg(unix)]
+        {
+            std::fs::write(dir.join("secret.js"), "data-dir-secret").unwrap();
+            std::os::unix::fs::symlink(dir.join("secret.js"), custom.join("linked.js")).unwrap();
+            let linked = client.get(format!("{base}/remote/linked.js")).send().await.unwrap();
+            assert_eq!(linked.status(), StatusCode::NOT_FOUND);
+        }
+        for blocked in ["foo.test.js", ".env", ".git/config.js"] {
+            assert_eq!(
+                client.get(format!("{base}/remote/{blocked}")).send().await.unwrap().status(),
+                StatusCode::NOT_FOUND,
+                "must block {blocked}"
+            );
+        }
+        let disk_only = client
+            .get(format!("{base}/remote/disk-only-marker.js"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(disk_only.status(), StatusCode::OK);
+        assert_eq!(disk_only.text().await.unwrap(), "disk-marker-ok");
+        let _ = std::fs::remove_dir_all(hidden_parent);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn playback_outcome_enforces_owner_and_protects_leases_and_goose() {
+        let (base, state, dir) = test_server_with(|c| c.require_auth = true).await;
+        let client = reqwest::Client::new();
+
+        let tv1_code = crate::identity::load_tv_pair_code(&dir).unwrap();
+        let tv1 = state
+            .exchange_pairing("127.0.0.1".parse().unwrap(), &tv1_code, "TV 1", EnrolledRole::Tv("tv-1".into()))
+            .await
+            .unwrap();
+        let tv2_code = crate::identity::load_tv_pair_code(&dir).unwrap();
+        let tv2 = state
+            .exchange_pairing("127.0.0.1".parse().unwrap(), &tv2_code, "TV 2", EnrolledRole::Tv("tv-2".into()))
+            .await
+            .unwrap();
+        let remote_code = state.pairing_info().pair_code;
+        let remote = state
+            .exchange_pairing("127.0.0.1".parse().unwrap(), &remote_code, "Phone", EnrolledRole::Remote)
+            .await
+            .unwrap();
+
+        let hash = "a".repeat(40);
+        let pid = state
+            .preflight
+            .register_attempt_for(&hash, 0, "AFTDCT31", Some("tv:tv-1"));
+        let lease_id = state
+            .preflight
+            .debrid_routes
+            .reserve("realdebrid", crate::debrid_play::RouteOrigin::Lan)
+            .unwrap()
+            .commit_owned(
+                &crate::debrid_play::Viewer { peer: None, media_id: Some("movie:1"), season: None, episode: None },
+                Some(&pid),
+                false,
+                Some("tv:tv-1"),
+            );
+
+        // Neither tv-2 nor an enrolled remote can report an outcome or release tv-1's lease.
+        for intruder in [&tv2, &remote] {
+            let denied = client
+                .post(format!("{base}/api/v1/playback/outcome"))
+                .bearer_auth(intruder)
+                .json(&json!({ "playback_id": pid, "lease_id": lease_id, "result": "decoder_error" }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        }
+        assert_eq!(
+            client
+                .post(format!("{base}/api/v1/streams/release"))
+                .bearer_auth(&tv2)
+                .json(&json!({ "lease_id": lease_id }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        // Lease is still active (remote origin conflict) and Goose has no recorded outcome.
+        assert!(
+            state
+                .preflight
+                .debrid_routes
+                .reserve("realdebrid", crate::debrid_play::RouteOrigin::Remote(None))
+                .is_err(),
+            "intruder must not release victim's debrid lease"
+        );
+
+        // Owning TV can still claim its own attempt and release its lease.
+        let ok: serde_json::Value = client
+            .post(format!("{base}/api/v1/playback/outcome"))
+            .bearer_auth(&tv1)
+            .json(&json!({ "playback_id": pid, "lease_id": lease_id, "result": "decoder_error" }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(ok["recorded"], true);
+        assert_eq!(ok["decoder_fails"], 1);
+        assert!(
+            state
+                .preflight
+                .debrid_routes
+                .reserve("realdebrid", crate::debrid_play::RouteOrigin::Remote(None))
+                .is_ok(),
+            "owner's failure outcome releases its debrid lease"
+        );
+
+        // Missing/unregistered attempt on failure still releases the caller's own lease (never another TV's).
+        let unreg_lease = state
+            .preflight
+            .debrid_routes
+            .reserve("realdebrid", crate::debrid_play::RouteOrigin::Lan)
+            .unwrap()
+            .commit_owned(
+                &crate::debrid_play::Viewer { peer: None, media_id: Some("movie:2"), season: None, episode: None },
+                Some("missing-attempt"),
+                false,
+                Some("tv:tv-1"),
+            );
+        let other_missing: serde_json::Value = client
+            .post(format!("{base}/api/v1/playback/outcome"))
+            .bearer_auth(&tv2)
+            .json(&json!({ "playback_id": "missing-attempt", "lease_id": unreg_lease, "result": "network_error" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(other_missing["recorded"], false);
+        assert!(
+            state
+                .preflight
+                .debrid_routes
+                .reserve("realdebrid", crate::debrid_play::RouteOrigin::Remote(None))
+                .is_err(),
+            "missing-attempt outcome from another TV must not release victim's lease"
+        );
+        let owner_missing: serde_json::Value = client
+            .post(format!("{base}/api/v1/playback/outcome"))
+            .bearer_auth(&tv1)
+            .json(&json!({ "playback_id": "missing-attempt", "lease_id": unreg_lease, "result": "network_error" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(owner_missing["recorded"], false);
+        assert!(
+            state
+                .preflight
+                .debrid_routes
+                .reserve("realdebrid", crate::debrid_play::RouteOrigin::Remote(None))
+                .is_ok(),
+            "missing-attempt failure from owner releases its own lease"
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn fenced_progress_only_releases_direct_playback_after_apply() {
+        let (base, state, dir) = test_server_with(|c| c.require_auth = true).await;
+        let client = reqwest::Client::new();
+
+        let tv1_code = crate::identity::load_tv_pair_code(&dir).unwrap();
+        let tv1 = state
+            .exchange_pairing("127.0.0.1".parse().unwrap(), &tv1_code, "TV 1", EnrolledRole::Tv("tv-1".into()))
+            .await
+            .unwrap();
+        let tv2_code = crate::identity::load_tv_pair_code(&dir).unwrap();
+        let tv2 = state
+            .exchange_pairing("127.0.0.1".parse().unwrap(), &tv2_code, "TV 2", EnrolledRole::Tv("tv-2".into()))
+            .await
+            .unwrap();
+
+        let pid = "pid-fenced-direct";
+        let source = crate::watch::SourceRecord::new(
+            pid.into(),
+            "https://203.0.113.10/movie.mkv".into(),
+            Vec::new(),
+            Some("movie.mkv".into()),
+            None,
+            None,
+            None,
+            (Some("movie:505".into()), None, None),
+        )
+        .with_owner_device(Some("tv-1".into()));
+        state.watch.set_allow_private(true);
+        state.watch.remember_source(source);
+        // Seed direct_subs cache via owning TV hitting /tracks (using cached probe to avoid network).
+        state.watch.remember_probe(
+            pid,
+            crate::watch::ProbedSource {
+                facts: crate::watch::lanes::SourceFacts::from_container(
+                    &crate::preflight::model::ContainerFacts::default(),
+                    None,
+                ),
+                keyframes_ms: None,
+                cue_index: None,
+            },
+        );
+        let key = velvet_db::PlayheadKey::for_media("household", "movie:505", None, None);
+        let owner = velvet_db::LeaseOwner {
+            device: Some("tv-1".into()),
+            peer: None,
+            name: "TV 1".into(),
+        };
+        state.db.acquire_playhead(&key, &owner, pid, None).await.unwrap();
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/streams/{pid}/tracks"))
+                .bearer_auth(&tv1)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        let now = Utc::now();
+        // Wrong TV sends playback_stopped for victim's playback_id -> superseded; direct_subs untouched.
+        let stale: serde_json::Value = client
+            .post(format!("{base}/api/v1/progress"))
+            .bearer_auth(&tv2)
+            .json(&json!({
+                "media_id": "movie:505", "kind": "movie", "title": "Test",
+                "position_secs": 30.0, "duration_secs": 120.0, "percent": 25.0,
+                "watched": false, "last_played": now,
+                "playback_id": pid, "playback_stopped": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stale["applied"], false);
+        assert_eq!(stale["reason"], "superseded");
+        // Verify direct_subs cache still holds the entry by removing source and seeing cache hit.
+        assert_eq!(
+            client
+                .get(format!("{base}/api/v1/streams/{pid}/tracks"))
+                .bearer_auth(&tv1)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Owning TV stops playback -> applied; direct_subs cache is released.
+        let applied: serde_json::Value = client
+            .post(format!("{base}/api/v1/progress"))
+            .bearer_auth(&tv1)
+            .json(&json!({
+                "media_id": "movie:505", "kind": "movie", "title": "Test",
+                "position_secs": 40.0, "duration_secs": 120.0, "percent": 33.0,
+                "watched": false, "last_played": now,
+                "playback_id": pid, "playback_stopped": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(applied["applied"], true);
+        // Re-fetching /tracks would have to re-init (direct_subs no longer holds the cached entry).
+        assert!(state.watch.direct_subs().lock().unwrap().is_empty_for_tests(pid));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn subsync_peer_rejects_forwarded_and_non_lan_headers() {
+        let (_base, state, dir) = test_server().await;
+        let lan = Some(Extension(ConnectInfo(SocketAddr::from(([192, 168, 1, 20], 40000)))));
+        let wan = Some(Extension(ConnectInfo(SocketAddr::from(([203, 0, 113, 20], 40000)))));
+
+        let clean = HeaderMap::new();
+        assert_eq!(
+            direct_lan_sync_peer(&state, lan.as_ref(), &clean),
+            Some(IpAddr::from([192, 168, 1, 20]))
+        );
+        assert_eq!(direct_lan_sync_peer(&state, wan.as_ref(), &clean), None);
+
+        for (hdr, val) in [
+            ("forwarded", "for=203.0.113.5"),
+            ("x-forwarded-for", "203.0.113.5"),
+            ("x-forwarded-host", "velvet.example"),
+            ("x-real-ip", "203.0.113.5"),
+            ("tailscale-user-login", "alice@example.com"),
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                axum::http::HeaderName::from_bytes(hdr.as_bytes()).unwrap(),
+                HeaderValue::from_static(val),
+            );
+            assert_eq!(
+                direct_lan_sync_peer(&state, lan.as_ref(), &headers),
+                None,
+                "header {hdr} must disable direct_lan_sync_peer"
+            );
+        }
+
+        // SubSyncService itself refuses to store or lease with peer = None.
+        let hash = "b".repeat(40);
+        state.subsync.remember_stream(&hash, 0, None, "https://203.0.113.9/never.mkv", &[]);
+        assert!(!state.subsync.knows_stream(&hash, 0, None));
+        assert!(
+            state
+                .subsync
+                .issue(
+                    &hash,
+                    0,
+                    None,
+                    crate::subsync::LeasedSubtitle {
+                        file: "a.srt".into(),
+                        language: "en".into(),
+                        hearing_impaired: false,
+                    }
+                )
+                .is_none()
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

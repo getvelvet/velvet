@@ -219,7 +219,7 @@ mod serde_json_value {
     wire_enum!(CurationTier, FileDefect, NumberingScheme, PinScope);
 }
 
-async fn pin_tx<T>(conn: &Connection, work: impl Future<Output = Result<T>>) -> Result<T> {
+async fn pin_tx<T>(conn: &crate::WriteConn<'_>, work: impl Future<Output = Result<T>>) -> Result<T> {
     conn.execute("BEGIN IMMEDIATE", ()).await?;
     match work.await {
         Ok(value) => {
@@ -611,7 +611,7 @@ impl VelvetDb {
         }
         files.sort_unstable_by_key(|file| file.file_idx);
         let runs = build_runs(&mut files);
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         pin_tx(&conn, async {
             let current = active(&conn, work_id, spec.cut).await?;
             ensure!(
@@ -709,7 +709,7 @@ impl VelvetDb {
         cut: WatchCut,
         expected: PinRevision,
     ) -> Result<()> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         pin_tx(&conn, async {
             let pin = active(&conn, work_id, cut)
                 .await?
@@ -783,7 +783,7 @@ impl VelvetDb {
         playback_id: &str,
         mode: PinBindMode<'_>,
     ) -> Result<PinHit> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         pin_tx(&conn, async {
             if let Some(hit) = binding(&conn, playback_id).await? {
                 ensure!(
@@ -824,7 +824,7 @@ impl VelvetDb {
     }
 
     pub async fn finish_print_pin_play(&self, work_id: i64, playback_id: &str) -> Result<()> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         pin_tx(&conn, async {
             let hit = binding(&conn, playback_id)
                 .await?
@@ -851,7 +851,7 @@ impl VelvetDb {
         report: PinFileReport<'_>,
         reason: FileDefect,
     ) -> Result<()> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         pin_tx(&conn, async {
             let identity = match report {
                 PinFileReport::Binding(playback_id) => {
@@ -904,7 +904,7 @@ impl VelvetDb {
     }
 
     pub async fn forgive_print_file(&self, work_id: i64, identity: &FileIdentity) -> Result<()> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         pin_tx(&conn, async {
             let deleted = conn
                 .prepare_cached(DELETE_FAILURE)
@@ -1486,7 +1486,7 @@ mod tests {
         let pin_id = old.pin.revision.pin_id;
         let (started, interrupted) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(async move {
-            let conn = owner.lock_conn().await.unwrap();
+            let conn = owner.lock_write_conn().await.unwrap();
             pin_tx(&conn, async {
                 conn.prepare_cached(DELETE_PIN)
                     .await?

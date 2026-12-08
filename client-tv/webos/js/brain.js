@@ -10,9 +10,13 @@
   var KEY_URL = "velvet_brain_url_v2";
   var KEY_BRAIN_ID = "velvet_brain_id_v2";
   var KEY_TOKENS = "velvet_tokens_by_brain_v2";
+  var KEY_IDENTITY_PINS = "velvet_identity_pins_v1";
   var KEY_HOME_CACHE = "velvet_home_cache_v2";
   var RESPONSE_CACHE_MAX = 20;
   var RESPONSE_CACHE_TTL_MS = 90000;
+  var IDENTITY_CONTEXT = "velvet-brain-identity-v1\0";
+  // SubjectPublicKeyInfo prefix for id-ecPublicKey/prime256v1 + 65-byte uncompressed SEC1 point.
+  var P256_SPKI_PREFIX_HEX = "3059301306072a8648ce3d020106082a8648ce3d030107034200";
 
   function extend(a, b) {
     var out = {};
@@ -69,12 +73,193 @@
     }
   }
 
+  function hexToBytes(hex) {
+    var s = String(hex || "");
+    if (!s || (s.length % 2) !== 0 || !/^[0-9a-fA-F]+$/.test(s)) {
+      throw new Error("Invalid hex encoding");
+    }
+    var out = new Uint8Array(s.length / 2);
+    for (var i = 0; i < out.length; i++) {
+      out[i] = parseInt(s.slice(i * 2, i * 2 + 2), 16);
+    }
+    return out;
+  }
+
+  function bytesToHex(bytes) {
+    var out = "";
+    for (var i = 0; i < bytes.length; i++) {
+      var b = bytes[i] & 0xff;
+      out += (b < 16 ? "0" : "") + b.toString(16);
+    }
+    return out;
+  }
+
+  function asciiToBytes(str) {
+    var out = new Uint8Array(str.length);
+    for (var i = 0; i < str.length; i++) {
+      out[i] = str.charCodeAt(i) & 0xff;
+    }
+    return out;
+  }
+
+  // Convert an ASN.1 DER-encoded ECDSA signature (`SEQUENCE { INTEGER r, INTEGER s }`)
+  // into the fixed-width IEEE P1363 `(r || s)` format required by WebCrypto ECDSA verify.
+  function derEcdsaToP1363(der, coordLen) {
+    var size = coordLen || 32;
+    if (!(der instanceof Uint8Array) || der.length < 8 || der[0] !== 0x30) {
+      throw new Error("Invalid DER ECDSA signature");
+    }
+    var offset = 1;
+    var seqLen = der[offset++];
+    if ((seqLen & 0x80) !== 0) {
+      var lenBytes = seqLen & 0x7f;
+      if (lenBytes === 0 || lenBytes > 2 || offset + lenBytes > der.length) {
+        throw new Error("Invalid DER sequence length");
+      }
+      seqLen = 0;
+      for (var lb = 0; lb < lenBytes; lb++) {
+        seqLen = (seqLen << 8) | der[offset++];
+      }
+    }
+    if (offset + seqLen !== der.length) {
+      throw new Error("DER signature length mismatch");
+    }
+
+    function readInteger() {
+      if (offset >= der.length || der[offset++] !== 0x02) {
+        throw new Error("Expected DER integer");
+      }
+      if (offset >= der.length) throw new Error("Truncated DER integer");
+      var intLen = der[offset++];
+      if (intLen === 0 || (intLen & 0x80) !== 0 || offset + intLen > der.length) {
+        throw new Error("Invalid DER integer length");
+      }
+      var start = offset;
+      offset += intLen;
+      if ((der[start] & 0x80) !== 0) {
+        throw new Error("Negative DER integer");
+      }
+      if (der[start] === 0x00) {
+        if (intLen > 1 && (der[start + 1] & 0x80) === 0) {
+          throw new Error("Non-minimal DER integer");
+        }
+        start += 1;
+        intLen -= 1;
+      }
+      if (intLen > size) {
+        throw new Error("DER integer exceeds coordinate size");
+      }
+      return der.subarray(start, start + intLen);
+    }
+
+    var r = readInteger();
+    var s = readInteger();
+    if (offset !== der.length) {
+      throw new Error("Trailing bytes in DER signature");
+    }
+    var raw = new Uint8Array(size * 2);
+    raw.set(r, size - r.length);
+    raw.set(s, size * 2 - s.length);
+    return raw;
+  }
+
+  function resolveWebCrypto(cryptoOverride) {
+    var c = cryptoOverride || (typeof crypto !== "undefined" ? crypto : (root && root.crypto));
+    if (!c || !c.subtle || typeof c.getRandomValues !== "function") {
+      return null;
+    }
+    return c;
+  }
+
+  function importP256PublicKey(subtle, publicKeyBytes) {
+    var rawCopy = new Uint8Array(publicKeyBytes.length);
+    rawCopy.set(publicKeyBytes);
+    return subtle.importKey(
+      "raw",
+      rawCopy,
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"]
+    ).catch(function () {
+      var prefix = hexToBytes(P256_SPKI_PREFIX_HEX);
+      var spki = new Uint8Array(prefix.length + rawCopy.length);
+      spki.set(prefix, 0);
+      spki.set(rawCopy, prefix.length);
+      return subtle.importKey(
+        "spki",
+        spki,
+        { name: "ECDSA", namedCurve: "P-256" },
+        false,
+        ["verify"]
+      );
+    });
+  }
+
+  // Verify Brain's `/api/v1/identity/challenge` P-256 ECDSA proof matching
+  // `crates/velvet-brain/src/identity.rs` and Android `BrainIdentity.kt`.
+  function verifyIdentityProof(nonceBytes, proof, cryptoOverride) {
+    var c = resolveWebCrypto(cryptoOverride);
+    if (!c) {
+      return Promise.reject(new Error("WebCrypto unavailable for Brain identity verification"));
+    }
+    var publicKeyBytes;
+    var rawSig;
+    var requireAuth;
+    try {
+      if (!(nonceBytes instanceof Uint8Array) || nonceBytes.length !== 32) {
+        throw new Error("Invalid identity nonce");
+      }
+      if (!proof || typeof proof !== "object" || typeof proof.require_auth !== "boolean") {
+        throw new Error("Invalid Brain identity proof");
+      }
+      publicKeyBytes = hexToBytes(proof.public_key);
+      if (publicKeyBytes.length !== 65 || publicKeyBytes[0] !== 0x04) {
+        throw new Error("Invalid Brain identity public key");
+      }
+      var derSig = hexToBytes(proof.signature);
+      rawSig = derEcdsaToP1363(derSig, 32);
+      requireAuth = proof.require_auth;
+    } catch (err) {
+      return Promise.reject(err);
+    }
+
+    var ctx = asciiToBytes(IDENTITY_CONTEXT);
+    var message = new Uint8Array(ctx.length + nonceBytes.length + 1);
+    message.set(ctx, 0);
+    message.set(nonceBytes, ctx.length);
+    message[ctx.length + nonceBytes.length] = requireAuth ? 1 : 0;
+
+    return importP256PublicKey(c.subtle, publicKeyBytes).then(function (key) {
+      return c.subtle.verify(
+        { name: "ECDSA", hash: { name: "SHA-256" } },
+        key,
+        rawSig,
+        message
+      );
+    }).then(function (ok) {
+      if (!ok) {
+        throw new Error("Invalid Brain identity signature");
+      }
+      var pubCopy = new Uint8Array(publicKeyBytes.length);
+      pubCopy.set(publicKeyBytes);
+      return c.subtle.digest("SHA-256", pubCopy);
+    }).then(function (digestBuf) {
+      return {
+        fingerprint: bytesToHex(new Uint8Array(digestBuf)),
+        requireAuth: requireAuth
+      };
+    });
+  }
+
   function BrainClient(opts) {
     this.opts = opts || {};
+    this._crypto = this.opts.crypto || null;
     this.baseUrl = normalizeBaseUrl(localStorage.getItem(KEY_URL) || "");
     this.brainId = localStorage.getItem(KEY_BRAIN_ID) || "";
     this.brainName = "";
     this.verifiedBrainId = "";
+    this.verifiedFingerprint = "";
+    this._connectGen = 0;
     this.deviceProfile = null;
     this.ws = null;
     this._wsGen = 0;
@@ -179,7 +364,7 @@
     if (home && Array.isArray(home.rails)) {
       for (var i = 0; i < home.rails.length; i++) {
         var r = home.rails[i];
-        if (r && r.section !== "search" && r.id !== "search_results") {
+        if (r && r.section !== "search" && r.id !== "search" && r.id !== "search_results") {
           rails.push(r);
         }
       }
@@ -192,14 +377,6 @@
       else if (sr && Array.isArray(sr.results)) items = sr.results;
     } catch (_) {}
 
-    rails.push({
-      id: "search_results",
-      section: "search",
-      title: "Search Results",
-      card_style: "poster",
-      items: items
-    });
-
     var hops = [];
     try {
       var rc = recallRaw ? JSON.parse(recallRaw) : null;
@@ -208,13 +385,41 @@
       else if (rc && Array.isArray(rc.entities)) hops = rc.entities;
     } catch (_) {}
 
-    var snapshot = {
+    var searchRail = {
+      id: "search",
+      section: "search",
+      title: "Search Results",
+      card_style: "poster",
+      items: items
+    };
+    if (hops.length) searchRail.entities = hops;
+    rails.push(searchRail);
+
+    return JSON.stringify({
       generated_at: (home && home.generated_at) || new Date().toISOString(),
       brain_name: (home && home.brain_name) || "Velvet Brain",
       rails: rails
-    };
-    if (hops.length) snapshot.search_hops = hops;
-    return JSON.stringify(snapshot);
+    });
+  }
+
+  function mapWorkUnitsToEpisodes(rawEps, defaultSeason, forceSeason) {
+    var episodes = [];
+    for (var i = 0; i < rawEps.length; i++) {
+      var ep = rawEps[i];
+      var epNum = ep.unit != null ? ep.unit : (ep.episode != null ? ep.episode : (ep.number != null ? ep.number : (i + 1)));
+      episodes.push({
+        season: (!forceSeason && ep.season != null) ? ep.season : defaultSeason,
+        episode: epNum,
+        title: ep.title || ("Episode " + epNum),
+        overview: ep.overview || "",
+        air_date: ep.is_aired === false ? "2999-12-31" : (ep.air_date || null),
+        runtime_mins: ep.runtime_mins != null ? ep.runtime_mins : null,
+        rating: ep.rating != null ? ep.rating : null,
+        still_path: ep.still_path || null,
+        progress: ep.progress || null
+      });
+    }
+    return episodes;
   }
 
   // Adapt Brain `/api/v1/works/{id}` (`WorkDetailResponse`) into the canonical `SeriesDetail` shape expected by Zig.
@@ -300,25 +505,11 @@
       });
     }
 
-    var rawEps = (units && Array.isArray(units.episodes)) ? units.episodes
+    var rawEps = Array.isArray(units) ? units
+      : ((units && Array.isArray(units.episodes)) ? units.episodes
       : ((units && Array.isArray(units.units)) ? units.units
-      : (Array.isArray(work.units) ? work.units : (Array.isArray(work.episodes) ? work.episodes : [])));
-    var episodes = [];
-    for (var j = 0; j < rawEps.length; j++) {
-      var ep = rawEps[j];
-      var epNum = ep.unit != null ? ep.unit : (ep.episode != null ? ep.episode : (ep.number != null ? ep.number : (j + 1)));
-      episodes.push({
-        season: ep.season != null ? ep.season : activeSeason,
-        episode: epNum,
-        title: ep.title || ("Episode " + epNum),
-        overview: ep.overview || "",
-        air_date: ep.is_aired === false ? "2999-12-31" : (ep.air_date || null),
-        runtime_mins: ep.runtime_mins != null ? ep.runtime_mins : null,
-        rating: ep.rating != null ? ep.rating : null,
-        still_path: ep.still_path || null,
-        progress: ep.progress || null
-      });
-    }
+      : (Array.isArray(work.units) ? work.units : (Array.isArray(work.episodes) ? work.episodes : []))));
+    var episodes = mapWorkUnitsToEpisodes(rawEps, activeSeason, false);
 
     var out = {
       item: item,
@@ -342,6 +533,25 @@
       };
     }
     return JSON.stringify(out);
+  }
+
+  // Adapt paginated `/api/v1/works/{work_id}/units` rows into the canonical `SeasonEpisodesResponse` shape.
+  function adaptWorkUnitsToSeason(unitsJson, seasonNumber, rootMediaId, partName) {
+    var parsed = null;
+    try { parsed = typeof unitsJson === "string" ? JSON.parse(unitsJson) : unitsJson; } catch (_) { parsed = null; }
+    var rawEps = Array.isArray(parsed) ? parsed
+      : ((parsed && Array.isArray(parsed.units)) ? parsed.units
+      : ((parsed && Array.isArray(parsed.episodes)) ? parsed.episodes : []));
+    var sn = Number(seasonNumber) > 0 ? Number(seasonNumber) : 1;
+    return JSON.stringify({
+      media_id: rootMediaId || "",
+      tmdb_id: 0,
+      season: sn,
+      season_number: sn,
+      name: partName || ("Part " + sn),
+      overview: "",
+      episodes: mapWorkUnitsToEpisodes(rawEps, sn, true)
+    });
   }
 
   BrainClient.prototype._cacheGet = function (key) {
@@ -425,24 +635,47 @@
     return readJson(KEY_TOKENS, {});
   };
 
+  BrainClient.prototype._pinMap = function () {
+    return readJson(KEY_IDENTITY_PINS, {});
+  };
+
+  BrainClient.prototype.getPinnedFingerprint = function (brainId) {
+    var id = brainId || this.brainId;
+    if (!id) return "";
+    var map = this._pinMap();
+    return typeof map[id] === "string" ? map[id] : "";
+  };
+
+  BrainClient.prototype.savePinnedFingerprint = function (brainId, fingerprint) {
+    if (!brainId || !fingerprint) return;
+    var map = this._pinMap();
+    map[brainId] = String(fingerprint);
+    writeJson(KEY_IDENTITY_PINS, map);
+  };
+
   BrainClient.prototype.getBearerForVerifiedBrain = function () {
-    if (!this.verifiedBrainId) return "";
+    if (!this.verifiedBrainId || !this.verifiedFingerprint) return "";
     var map = this._tokenMap();
-    return typeof map[this.verifiedBrainId] === "string" ? map[this.verifiedBrainId] : "";
+    var entry = map[this.verifiedBrainId];
+    if (entry && typeof entry === "object") {
+      return (entry.fingerprint === this.verifiedFingerprint && typeof entry.token === "string")
+        ? entry.token
+        : "";
+    }
+    // Legacy string token (pre-pinning): only honor once the brain's pin matches.
+    if (typeof entry === "string" && this.getPinnedFingerprint(this.verifiedBrainId) === this.verifiedFingerprint) {
+      return entry;
+    }
+    return "";
   };
 
-  BrainClient.prototype.saveBearer = function (brainId, token) {
+  BrainClient.prototype.saveBearer = function (brainId, token, fingerprint) {
     if (!brainId || !token) return;
+    var fp = fingerprint || this.verifiedFingerprint || this.getPinnedFingerprint(brainId);
+    if (!fp) return;
+    this.savePinnedFingerprint(brainId, fp);
     var map = this._tokenMap();
-    map[brainId] = String(token);
-    writeJson(KEY_TOKENS, map);
-  };
-
-  BrainClient.prototype.clearBearer = function (brainId) {
-    var id = brainId || this.verifiedBrainId || this.brainId;
-    if (!id) return;
-    var map = this._tokenMap();
-    delete map[id];
+    map[brainId] = { token: String(token), fingerprint: String(fp) };
     writeJson(KEY_TOKENS, map);
   };
 
@@ -466,9 +699,11 @@
 
   BrainClient.prototype.setBaseUrl = function (rawUrl) {
     var norm = normalizeBaseUrl(rawUrl);
+    this._connectGen += 1;
     this.disconnectWs();
     this.connected = false;
     this.verifiedBrainId = "";
+    this.verifiedFingerprint = "";
     this.baseUrl = norm;
     this.clearResponseCache();
     try {
@@ -500,31 +735,58 @@
     return h;
   };
 
+  BrainClient.prototype._fetchWithTimeout = function (url, fetchOpts, timeoutMs, errPrefix, readBody) {
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, timeoutMs) : null;
+    function done() { if (timer) clearTimeout(timer); }
+    var reqOpts = extend(fetchOpts, ctrl ? { signal: ctrl.signal } : null);
+    return fetch(url, reqOpts).then(function (r) {
+      if (!r.ok) {
+        done();
+        var err = new Error((errPrefix || "HTTP") + " " + r.status);
+        err.status = r.status;
+        throw err;
+      }
+      return readBody(r).then(function (val) { done(); return val; }, function (err) { done(); throw err; });
+    }, function (err) {
+      done();
+      throw err;
+    });
+  };
+
   // Unauthenticated /health probe: verifies brain_id BEFORE any bearer is ever sent.
   BrainClient.prototype.probeHealth = function (candidateUrl, timeoutMs) {
     var norm = normalizeBaseUrl(candidateUrl || this.baseUrl);
     if (!norm) return Promise.reject(new Error("Invalid Brain address"));
-    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, timeoutMs || 3500) : null;
-    return fetch(norm + "/health", {
-      method: "GET",
-      signal: ctrl ? ctrl.signal : undefined
-    })
-      .then(function (r) {
-        if (timer) clearTimeout(timer);
-        if (!r.ok) throw new Error("Health HTTP " + r.status);
-        return r.json();
-      })
-      .then(function (info) {
-        if (!info || info.status !== "ok" || !info.brain_id) {
-          throw new Error("Not a Velvet Brain");
-        }
-        return { url: norm, info: info };
-      })
-      .catch(function (err) {
-        if (timer) clearTimeout(timer);
-        throw err;
-      });
+    return this._fetchWithTimeout(norm + "/health", { method: "GET" }, timeoutMs || 3500, "Health HTTP", function (r) {
+      return r.json();
+    }).then(function (info) {
+      if (!info || info.status !== "ok" || !info.brain_id) {
+        throw new Error("Not a Velvet Brain");
+      }
+      return { url: norm, info: info };
+    });
+  };
+
+  // Unauthenticated `/api/v1/identity/challenge`: proves Brain P-256 identity BEFORE any bearer is sent.
+  BrainClient.prototype.verifyIdentity = function (candidateUrl, timeoutMs) {
+    var self = this;
+    var norm = normalizeBaseUrl(candidateUrl || this.baseUrl);
+    if (!norm) return Promise.reject(new Error("Invalid Brain address"));
+    var c = resolveWebCrypto(this._crypto);
+    if (!c) return Promise.reject(new Error("WebCrypto unavailable for Brain identity verification"));
+    var nonce = new Uint8Array(32);
+    c.getRandomValues(nonce);
+
+    return this._fetchWithTimeout(
+      norm + "/api/v1/identity/challenge",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ nonce: bytesToHex(nonce) }) },
+      timeoutMs || 4500,
+      "Identity challenge HTTP",
+      function (r) { return r.json(); }
+    ).then(function (proof) {
+      return verifyIdentityProof(nonce, proof, self._crypto);
+    });
   };
 
   BrainClient.prototype.connect = function (urlOverride, deviceProfile) {
@@ -533,28 +795,70 @@
     if (urlOverride) this.setBaseUrl(urlOverride);
     if (!this.baseUrl) return Promise.reject(new Error("No Brain address set"));
 
-    return this.probeHealth(this.baseUrl, 4500).then(function (res) {
-      self.verifiedBrainId = String(res.info.brain_id);
-      self.brainId = self.verifiedBrainId;
-      self.brainName = String(res.info.brain_name || "Velvet Brain");
-      self.connected = true;
-      self.requireAuth = false;
-      try {
-        localStorage.setItem(KEY_BRAIN_ID, self.verifiedBrainId);
-      } catch (_) {}
-      self._emitStatus();
-      return self.registerDevice().catch(function (err) {
-        if (err && err.status === 401) {
+    var gen = ++this._connectGen;
+    var targetUrl = this.baseUrl;
+    function ensureCurrent() {
+      if (gen !== self._connectGen || self.baseUrl !== targetUrl) {
+        var stale = new Error("Connection superseded");
+        stale.code = "CONNECT_SUPERSEDED";
+        throw stale;
+      }
+    }
+
+    return this.probeHealth(targetUrl, 4500).then(function (res) {
+      ensureCurrent();
+      return self.verifyIdentity(targetUrl, 4500).then(function (proof) {
+        ensureCurrent();
+        var brainId = String(res.info.brain_id);
+        var pinned = self.getPinnedFingerprint(brainId);
+        if (pinned && pinned !== proof.fingerprint) {
+          self.connected = false;
+          self.verifiedBrainId = "";
+          self.verifiedFingerprint = "";
+          self._emitStatus();
+          var mismatch = new Error("Brain identity mismatch");
+          mismatch.code = "IDENTITY_MISMATCH";
+          throw mismatch;
+        }
+        if (!pinned && !proof.requireAuth) {
+          self.savePinnedFingerprint(brainId, proof.fingerprint);
+        }
+        self.verifiedBrainId = brainId;
+        self.verifiedFingerprint = proof.fingerprint;
+        self.brainId = brainId;
+        self.brainName = String(res.info.brain_name || "Velvet Brain");
+        self.connected = true;
+        self.requireAuth = false;
+        try {
+          localStorage.setItem(KEY_BRAIN_ID, self.verifiedBrainId);
+        } catch (_) {}
+
+        if (proof.requireAuth && !self.getBearerForVerifiedBrain()) {
           self.requireAuth = true;
           self._emitStatus();
-          return { needsPairing: true, health: res.info };
+          return { health: res.info, needsPairing: true, fingerprint: proof.fingerprint };
         }
-        return { needsPairing: false, health: res.info };
-      }).then(function (reg) {
-        if (!reg || !reg.needsPairing) {
-          self.connectWs();
-        }
-        return { health: res.info, needsPairing: !!(reg && reg.needsPairing) };
+
+        self._emitStatus();
+        return self.registerDevice().catch(function (err) {
+          ensureCurrent();
+          if (err && err.status === 401) {
+            self.requireAuth = true;
+            self._emitStatus();
+            return { needsPairing: true, health: res.info };
+          }
+          return { needsPairing: false, health: res.info };
+        }).then(function (reg) {
+          ensureCurrent();
+          if (!reg || !reg.needsPairing) {
+            self.connectWs();
+          }
+          return {
+            health: res.info,
+            needsPairing: !!(reg && reg.needsPairing),
+            fingerprint: proof.fingerprint
+          };
+        });
       });
     });
   };
@@ -563,16 +867,37 @@
     var self = this;
     if (!this.baseUrl) return Promise.reject(new Error("Brain not connected"));
     var o = opts || {};
-    var url = path.indexOf("http") === 0 ? path : (this.baseUrl + path);
+    var resolved;
+    var baseOrigin;
+    try {
+      baseOrigin = new URL(this.baseUrl).origin;
+      resolved = new URL(String(path || ""), this.baseUrl);
+    } catch (_) {
+      return Promise.reject(new Error("Invalid request URL"));
+    }
+    if (!isSafeHttpUrl(resolved.href)) {
+      return Promise.reject(new Error("Unsafe request URL"));
+    }
+    var sameOrigin = resolved.origin === baseOrigin;
+    var extraHeaders = o.headers;
+    if (!sameOrigin && extraHeaders) {
+      var filtered = {};
+      for (var hk in extraHeaders) {
+        if (Object.prototype.hasOwnProperty.call(extraHeaders, hk) && hk.toLowerCase() !== "authorization") {
+          filtered[hk] = extraHeaders[hk];
+        }
+      }
+      extraHeaders = filtered;
+    }
     var fetchOpts = {
       method: o.method || "GET",
-      headers: this._headers(o.headers, o.auth !== false),
+      headers: this._headers(extraHeaders, o.auth !== false && sameOrigin),
       body: o.body,
       signal: o.signal
     };
     if (o.keepalive) fetchOpts.keepalive = true;
-    return fetch(url, fetchOpts).then(function (r) {
-      if (r.status === 401) {
+    return fetch(resolved.href, fetchOpts).then(function (r) {
+      if (r.status === 401 && sameOrigin) {
         self.requireAuth = true;
         self._emitStatus();
       }
@@ -621,7 +946,7 @@
       })
     }).then(function (res) {
       if (!res || !res.token) throw new Error("Enrollment returned no token");
-      self.saveBearer(self.verifiedBrainId, res.token);
+      self.saveBearer(self.verifiedBrainId, res.token, self.verifiedFingerprint);
       self.requireAuth = false;
       return self.registerDevice().then(function () {
         self.connectWs();
@@ -711,27 +1036,80 @@
     });
   };
 
-  BrainClient.prototype.getWorkRaw = function (workId, season) {
+  BrainClient.prototype._fetchAllWorkUnits = function (workId, expectedTotal) {
     var self = this;
-    var q = season ? ("?season=" + encodeURIComponent(String(season))) : "";
-    var base = "/api/v1/works/" + encodeURIComponent(String(workId));
-    return this.requestRaw(base + q).then(function (workTxt) {
+    var all = [];
+    var pageLimit = 100;
+    var maxPages = 20;
+    var total = expectedTotal || 0;
+
+    function fetchPage(from, pageNum) {
+      if (pageNum >= maxPages) return Promise.resolve(all);
+      var url = "/api/v1/works/" + encodeURIComponent(String(workId)) +
+        "/units?from=" + encodeURIComponent(String(from)) +
+        "&limit=" + encodeURIComponent(String(pageLimit));
+      return self.requestJson(url).then(function (pageJson) {
+        var units = pageJson && Array.isArray(pageJson.units) ? pageJson.units : [];
+        for (var i = 0; i < units.length; i++) all.push(units[i]);
+        if (pageJson && typeof pageJson.total === "number" && pageJson.total > total) {
+          total = pageJson.total;
+        }
+        if (units.length === 0 || all.length >= total || units.length < pageLimit) {
+          return all;
+        }
+        return fetchPage(from + units.length, pageNum + 1);
+      });
+    }
+
+    return fetchPage(1, 0);
+  };
+
+  BrainClient.prototype.getWorkRaw = function (workIdOrOpts, fallbackMediaId) {
+    var self = this;
+    var workId = 0;
+    var mediaId = "";
+    if (workIdOrOpts && typeof workIdOrOpts === "object") {
+      workId = Number(workIdOrOpts.workId || workIdOrOpts.work_id || 0);
+      mediaId = String(workIdOrOpts.mediaId || workIdOrOpts.media_id || "");
+    } else {
+      workId = Number(workIdOrOpts || 0);
+      mediaId = typeof fallbackMediaId === "string" ? fallbackMediaId : "";
+    }
+    var path;
+    if (workId > 0) {
+      path = "/api/v1/works/" + encodeURIComponent(String(workId));
+    } else if (mediaId) {
+      path = "/api/v1/works/by-media/" + encodeURIComponent(mediaId);
+    } else {
+      return Promise.reject(new Error("Missing work_id and media_id"));
+    }
+    return this.requestRaw(path).then(function (workTxt) {
       self._indexMediaFromRaw(workTxt);
-      var adapted = adaptWorkDetailToSeries(workTxt, null);
-      return adapted || workTxt;
+      var parsed = null;
+      try { parsed = JSON.parse(workTxt); } catch (_) { parsed = null; }
+      var activeWorkId = parsed && (parsed.active_work_id || parsed.work_id || 0);
+      var totalUnits = parsed && typeof parsed.total_units === "number" ? parsed.total_units : 0;
+      var inlineCount = parsed && Array.isArray(parsed.units) ? parsed.units.length : 0;
+      var unitsPromise = (activeWorkId > 0 && totalUnits > inlineCount)
+        ? self._fetchAllWorkUnits(activeWorkId, totalUnits).catch(function () { return null; })
+        : Promise.resolve(null);
+      return unitsPromise.then(function (fullUnits) {
+        var adapted = adaptWorkDetailToSeries(parsed || workTxt, fullUnits, mediaId || undefined);
+        if (adapted) self._indexMediaFromRaw(adapted);
+        return adapted || workTxt;
+      });
     });
   };
 
-  BrainClient.prototype.getWorkSeasonRaw = function (workId, season) {
+  BrainClient.prototype.getWorkSeasonRaw = function (workId, seasonNumber, rootMediaId, partName) {
     var self = this;
-    var base = "/api/v1/works/" + encodeURIComponent(String(workId));
-    return Promise.all([
-      this.requestRaw(base),
-      this.requestRaw(base + "/units?season=" + encodeURIComponent(String(season || 1))).catch(function () { return null; })
-    ]).then(function (parts) {
-      var adapted = adaptWorkDetailToSeries(parts[0], parts[1]);
-      if (adapted) self._indexMediaFromRaw(adapted);
-      return adapted || parts[0];
+    var wid = Number(workId || 0);
+    if (wid <= 0) return Promise.reject(new Error("Invalid work_id"));
+    var sn = Number(seasonNumber) > 0 ? Number(seasonNumber) : 1;
+    return this._fetchAllWorkUnits(wid, 0).then(function (allUnits) {
+      var adapted = adaptWorkUnitsToSeason(allUnits, sn, rootMediaId || ("work:" + wid), partName);
+      self._indexMediaFromRaw(adapted);
+      return adapted;
     });
   };
 
@@ -785,13 +1163,19 @@
   };
 
   BrainClient.prototype.markWatched = function (req) {
+    var r = req || {};
+    var kind = r.kind || inferKindFromMediaId(r.media_id, r.season, r.episode);
+    var scope = r.scope || (r.episode != null ? "episode" : (r.season != null ? "season" : "title"));
     var body = {
-      media_id: req.media_id,
-      watched: !!req.watched
+      media_id: r.media_id,
+      kind: kind,
+      title: r.title || "",
+      watched: !!r.watched,
+      scope: scope
     };
-    if (req.season != null) body.season = req.season;
-    if (req.episode != null) body.episode = req.episode;
-    if (req.scope) body.scope = req.scope;
+    if (r.season != null) body.season = r.season;
+    if (r.episode != null) body.episode = r.episode;
+    if (r.work_id != null && r.work_id > 0) body.work_id = r.work_id;
     return this.postJson("/api/v1/watched", body);
   };
 
@@ -799,16 +1183,25 @@
     return this.postJson("/api/v1/history/remove", { media_id: mediaId });
   };
 
-  BrainClient.prototype.restoreHistory = function (mediaId) {
-    return this.postJson("/api/v1/history/restore", { media_id: mediaId });
+  BrainClient.prototype.restoreHistory = function (removalId) {
+    return this.postJson("/api/v1/history/restore", { removal_id: removalId });
   };
 
-  BrainClient.prototype.getSegments = function (mediaId, season, episode) {
+  BrainClient.prototype.getSegments = function (mediaId, season, episode, workId) {
+    var sn = Number(season || 0);
+    var ep = Number(episode || 0);
+    if (workId && Number(workId) > 0 && ep > 0) {
+      return this.requestJson(
+        "/api/v1/works/" + encodeURIComponent(String(workId)) +
+        "/units/" + encodeURIComponent(String(ep)) + "/timeline"
+      ).catch(function () { return null; });
+    }
     var m = /^(?:series|tv|anime):(\d+)$/.exec(String(mediaId || ""));
-    if (!m) return Promise.resolve(null);
+    if (!m || sn <= 0 || ep <= 0) return Promise.resolve(null);
     return this.requestJson(
-      "/api/v1/series/" + encodeURIComponent(m[1]) + "/segments?season=" + encodeURIComponent(String(season || 1)) +
-      "&episode=" + encodeURIComponent(String(episode || 1))
+      "/api/v1/series/" + encodeURIComponent(m[1]) +
+      "/season/" + encodeURIComponent(String(sn)) +
+      "/episode/" + encodeURIComponent(String(ep)) + "/segments"
     ).catch(function () { return null; });
   };
 
@@ -823,36 +1216,29 @@
     var body = extend(payload, {
       device_id: this.deviceProfile ? this.deviceProfile.device_id : undefined
     });
+    if (!body.result && body.status) {
+      body.result = body.status;
+    }
+    delete body.status;
     return this.postJson("/api/v1/playback/outcome", body).catch(function () {});
   };
 
-  BrainClient.prototype.getSubtitleSync = function (playbackId) {
-    if (!playbackId) return Promise.resolve(null);
-    return this.requestJson("/api/v1/subtitles/sync?playback_id=" + encodeURIComponent(String(playbackId)))
+  BrainClient.prototype.getSubtitleSync = function (syncId) {
+    if (!syncId) return Promise.resolve(null);
+    return this.requestJson("/api/v1/subtitles/sync?id=" + encodeURIComponent(String(syncId)))
       .catch(function () { return null; });
   };
 
   // Lazy Brain release status (`GET /api/v1/system/update`, a cache-only read on the Brain).
   BrainClient.prototype.getUpdateStatusRaw = function (timeoutMs) {
     if (!this.baseUrl || !this.connected) return Promise.reject(new Error("Brain not connected"));
-    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, timeoutMs || 4000) : null;
-    function done() { if (timer) clearTimeout(timer); }
-    return fetch(this.baseUrl + "/api/v1/system/update", {
-      method: "GET",
-      headers: this._headers(),
-      cache: "no-store",
-      signal: ctrl ? ctrl.signal : undefined
-    }).then(function (r) {
-      if (!r.ok) {
-        done();
-        throw new Error("HTTP " + r.status);
-      }
-      return r.text().then(function (txt) { done(); return txt; });
-    }, function (err) {
-      done();
-      throw err;
-    });
+    return this._fetchWithTimeout(
+      this.baseUrl + "/api/v1/system/update",
+      { method: "GET", headers: this._headers(), cache: "no-store" },
+      timeoutMs || 4000,
+      "HTTP",
+      function (r) { return r.text(); }
+    );
   };
 
   BrainClient.prototype.resolveStreamsRaw = function (req) {
@@ -1074,8 +1460,13 @@
     mergeDiscoveryPayloads: mergeDiscoveryPayloads,
     composeSearchHomeSnapshot: composeSearchHomeSnapshot,
     adaptWorkDetailToSeries: adaptWorkDetailToSeries,
+    adaptWorkUnitsToSeason: adaptWorkUnitsToSeason,
     normalizeBaseUrl: normalizeBaseUrl,
-    isSafeHttpUrl: isSafeHttpUrl
+    isSafeHttpUrl: isSafeHttpUrl,
+    hexToBytes: hexToBytes,
+    bytesToHex: bytesToHex,
+    derEcdsaToP1363: derEcdsaToP1363,
+    verifyIdentityProof: verifyIdentityProof
   };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = exported;

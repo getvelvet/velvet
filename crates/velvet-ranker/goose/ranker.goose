@@ -506,7 +506,9 @@ fn record_audio(result: Release&, text: const u8[:], end: i64, audio: u8, optica
     } else if audio == result.audio && channels > result.channels {
         result.channels = channels;
     }
-    if optical || (audio == AC3 && channels != 0) { result.flags |= OPTICAL_COMPAT; }
+    if (optical && (audio != PCM || channels <= STEREO)) || (audio == AC3 && channels != 0) {
+        result.flags |= OPTICAL_COMPAT;
+    }
     return true;
 }
 
@@ -1587,6 +1589,9 @@ fn finish(result: Release) -> Release {
         file.flags &= ~PENDING_SBS;
     }
     if (file.tags & (TAG_MULTI_SUB | TAG_HARDSUB)) != 0 { file.tags &= ~TAG_RAW; }
+    // Multichannel LPCM (5.1/7.1) cannot pass through TOSLINK even when the
+    // codec and channel count arrived in separate fields (title vs filename).
+    if file.audio == PCM && file.channels > STEREO { file.flags &= ~OPTICAL_COMPAT; }
     let hdr = file.hdr;
     if (hdr & DV) != 0 && (hdr & (HDR10 | HDR10_PLUS)) != 0 { file.hdr = DV_HDR10; }
     else if (hdr & DV) != 0 { file.hdr = DV; }
@@ -1690,7 +1695,8 @@ export fn velvet_score(
     }
 
     let heavy = release.audio == TRUEHD || release.audio == DTS_HD;
-    let optical_native = release.audio == AC3 || release.audio == DTS || release.audio == PCM;
+    let pcm_stereo = release.audio == PCM && release.channels <= STEREO;
+    let optical_native = release.audio == AC3 || release.audio == DTS || pcm_stereo;
     if output == OPTICAL {
         if optical_native {
             result.score += 180;
@@ -1698,7 +1704,7 @@ export fn velvet_score(
         } else if heavy && (release.flags & OPTICAL_COMPAT) != 0 {
             result.score += 60;
             result.badge = OPTICAL_NATIVE;
-        } else if release.audio == EAC3 {
+        } else if release.audio == EAC3 || (release.audio == PCM && release.channels > STEREO) {
             result.score -= 40;
             result.badge = OPTICAL_DOWNMIX;
         } else if heavy {
@@ -1708,7 +1714,7 @@ export fn velvet_score(
     } else if output == EARC {
         if heavy { result.score += 180; }
         else if release.audio == EAC3 { result.score += 50; }
-        else if optical_native { result.score += 30; }
+        else if optical_native || release.audio == PCM { result.score += 30; }
     } else if output == STEREO_PCM {
         let stereo_friendly = release.audio == AAC || release.audio == PCM || release.audio == AC3;
         if stereo_friendly && release.channels == STEREO { result.score += 180; }
@@ -1930,6 +1936,12 @@ fn unlisted_pick(sound: const Sound&, mask: u16) -> u32 {
     return best;
 }
 
+// TOSLINK/S/PDIF only carries uncompressed LPCM up to 2.0 stereo; 5.1/7.1 PCM
+// must be downmixed just like any other multichannel lossless track.
+fn pcm_optical_native(sound: const Sound&) -> bool {
+    return picked_stereo(sound, A_PCM) || picked_channels(sound, A_PCM) <= 2;
+}
+
 // The track the TV plays for this output: its preferred MIME order per output
 // (DeviceProfiles.kt), then the rest by channel count (TrackCatalog.kt).
 fn tv_pick(sound: const Sound&, output: u8) -> u32 {
@@ -1937,7 +1949,7 @@ fn tv_pick(sound: const Sound&, output: u8) -> u32 {
     if output == OPTICAL {
         if (mask & M_AC3) != 0 { return A_AC3; }
         if (mask & M_DTS) != 0 { return A_DTS; }
-        if (mask & M_PCM) != 0 { return A_PCM; }
+        if (mask & M_PCM) != 0 && pcm_optical_native(sound) { return A_PCM; }
         if (mask & M_AAC) != 0 { return A_AAC; }
         if (mask & M_EAC3) != 0 { return A_EAC3; }
     } else if output == EARC {
@@ -1979,7 +1991,8 @@ fn picked_stereo(sound: const Sound&, class: u32) -> bool {
 fn movie_audio_fit(sound: const Sound&, output: u8, class: u32, channels: u8, stereo: bool) -> u64 {
     if output == OPTICAL {
         return match class {
-            A_AC3 => 7, A_DTS => 7, A_PCM => 7,
+            A_AC3 => 7, A_DTS => 7,
+            A_PCM => if stereo || channels <= 2 { 7 } else { 3 },
             A_EAC3 => 5,
             A_TRUEHD => 1, A_DTS_HD => 1,
             _ => if stereo { 6 } else { 3 },
@@ -2003,10 +2016,10 @@ fn movie_audio_fit(sound: const Sound&, output: u8, class: u32, channels: u8, st
     return 1;
 }
 
-fn anime_audio_fit(sound: const Sound&, output: u8, class: u32, stereo: bool) -> u64 {
+fn anime_audio_fit(sound: const Sound&, output: u8, class: u32, channels: u8, stereo: bool) -> u64 {
     if output == OPTICAL {
-        // FLAC/Opus/AAC 2.0 decode to clean LPCM stereo over S/PDIF.
-        if class == A_AC3 || class == A_DTS || class == A_PCM { return 3; }
+        // FLAC/Opus/AAC/PCM 2.0 carry or decode to clean LPCM stereo over S/PDIF.
+        if class == A_AC3 || class == A_DTS || (class == A_PCM && (stereo || channels <= 2)) { return 3; }
         if (class == A_FLAC || class == A_OPUS || class == A_AAC) && (stereo || sound.best_ch == 0) { return 3; }
         if class == A_EAC3 { return 2; }
         return 0;
@@ -2036,12 +2049,12 @@ const NAMED_AUDIO: u16[432] = [
     0x1e54, 0x1e51, 0x1f52, 0x1f55, 0x1f57, 0x1556, 0x0158, 0x0159, 0x1e53,
     0x1f45, 0x1f45, 0x1f55, 0x1f55, 0x1f55, 0x1f45, 0x1f45, 0x1f45, 0x1f45,
     0x1f45, 0x1f45, 0x1f55, 0x1f55, 0x1f55, 0x1f45, 0x1f45, 0x1f45, 0x1f45,
-    0x0c20, 0x0321, 0x1f62, 0x1f65, 0x1f67, 0x15a6, 0x01e8, 0x01e9, 0x0323,
-    0x0324, 0x0321, 0x1f62, 0x1f65, 0x1f67, 0x15a6, 0x01e8, 0x01e9, 0x0323,
+    0x0c20, 0x0321, 0x03a2, 0x1f65, 0x1f67, 0x15a6, 0x01e8, 0x01e9, 0x0323,
+    0x0324, 0x0321, 0x03a2, 0x1f65, 0x1f67, 0x15a6, 0x01e8, 0x01e9, 0x0323,
     0x1f45, 0x1f45, 0x1f65, 0x1f65, 0x1f65, 0x1f45, 0x1f45, 0x1f45, 0x1f45,
     0x1f45, 0x1f45, 0x1f65, 0x1f65, 0x1f65, 0x1f45, 0x1f45, 0x1f45, 0x1f45,
-    0x0c30, 0x0331, 0x1f72, 0x1f75, 0x1f77, 0x15b6, 0x01f8, 0x01f9, 0x0333,
-    0x0334, 0x0331, 0x1f72, 0x1f75, 0x1f77, 0x15b6, 0x01f8, 0x01f9, 0x0333,
+    0x0c30, 0x0331, 0x03b2, 0x1f75, 0x1f77, 0x15b6, 0x01f8, 0x01f9, 0x0333,
+    0x0334, 0x0331, 0x03b2, 0x1f75, 0x1f77, 0x15b6, 0x01f8, 0x01f9, 0x0333,
     0x1f45, 0x1f45, 0x1f75, 0x1f75, 0x1f75, 0x1f45, 0x1f45, 0x1f45, 0x1f45,
     0x1f45, 0x1f45, 0x1f75, 0x1f75, 0x1f75, 0x1f45, 0x1f45, 0x1f45, 0x1f45,
     // eARC: four channel groups, then (compat, Opus), then main codec.
@@ -2100,15 +2113,15 @@ fn scored_audio(release: const Release&, truth: const Truth&, verified: bool, ou
     let stereo = picked_stereo(sound, picked);
     var badge: u32 = 0;
     if output == OPTICAL {
-        if picked == A_AC3 || picked == A_DTS || picked == A_PCM || stereo {
+        if picked == A_AC3 || picked == A_DTS || (picked == A_PCM && (stereo || channels <= 2)) || stereo {
             badge = OPTICAL_NATIVE;
-        } else if picked == A_EAC3 {
+        } else if picked == A_EAC3 || picked == A_PCM {
             badge = OPTICAL_DOWNMIX;
         } else if picked == A_TRUEHD || picked == A_DTS_HD {
             badge = OPTICAL_HEAVY;
         }
     }
-    let fit = if anime { (anime_audio_fit(sound, output, picked, stereo) as u32) << 11 }
+    let fit = if anime { (anime_audio_fit(sound, output, picked, channels, stereo) as u32) << 11 }
         else { (movie_audio_fit(sound, output, picked, channels, stereo) as u32) << 8 };
     return picked | (channel_class(channels) << 4) | (badge << 6) | fit;
 }

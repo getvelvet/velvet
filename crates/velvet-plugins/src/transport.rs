@@ -125,17 +125,28 @@ pub struct ReqwestTransport {
     no_redirect: reqwest::Client,
 }
 
+/// Maximum initial `Vec::with_capacity` hint from an untrusted
+/// `Content-Length` header so a lying server cannot trigger a multi-MiB
+/// allocation while streaming a tiny body.
+pub(crate) const MAX_BODY_PREALLOC_BYTES: usize = 64 * 1024;
+
+/// Shared hardened `reqwest::ClientBuilder` used by plugin transports (v1 & v2),
+/// Stremio addons, and media-server adapters: pinned DNS resolver, no ambient
+/// proxies, no `Referer`, and no automatic protocol retries.
+pub(crate) fn base_client_builder<R: reqwest::dns::Resolve + 'static>(resolver: Arc<R>) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(3))
+        .dns_resolver(resolver)
+        .no_proxy()
+        .referer(false)
+        .retry(reqwest::retry::never())
+}
+
 impl ReqwestTransport {
     pub fn new() -> anyhow::Result<Self> {
-        let builder = || {
-            reqwest::Client::builder()
-                .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
-                .connect_timeout(Duration::from_secs(3))
-                .dns_resolver(Arc::new(PublicOnlyResolver))
-                // Never leak the (possibly key-bearing) URL in a Referer header.
-                .referer(false)
-        };
-        let client = builder()
+        let resolver = Arc::new(PublicOnlyResolver);
+        let client = base_client_builder(resolver.clone())
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 let allowed = attempt
                     .previous()
@@ -146,13 +157,9 @@ impl ReqwestTransport {
             .build()?;
         // One admitted dispatch is exactly one network attempt: no redirect
         // hops and no automatic protocol-NACK retries, so a prepaid request
-        // allowance is a transport invariant. v2 requests carry host-injected
-        // credentials, so they never ride an environment proxy either: the
-        // public-only resolver must be the one deciding where they connect.
-        let no_redirect = builder()
+        // allowance (and credentialed route policy) is a transport invariant.
+        let no_redirect = base_client_builder(resolver)
             .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .no_proxy()
             .build()?;
         Ok(Self { client, no_redirect })
     }
@@ -168,15 +175,8 @@ impl ReqwestTransport {
     }
 
     pub(crate) fn for_addons_with_lookup(scope: NetworkScope, lookup: Arc<dyn Lookup>) -> anyhow::Result<Self> {
-        let builder = || {
-            reqwest::Client::builder()
-                .user_agent(concat!("Velvet/", env!("CARGO_PKG_VERSION")))
-                .connect_timeout(Duration::from_secs(3))
-                .dns_resolver(Arc::new(ScopedResolver { scope, lookup: lookup.clone() }))
-                .no_proxy()
-                .referer(false)
-        };
-        let client = builder()
+        let resolver = Arc::new(ScopedResolver { scope, lookup });
+        let client = base_client_builder(resolver.clone())
             .redirect(reqwest::redirect::Policy::custom(|attempt| {
                 let allowed = attempt
                     .previous()
@@ -185,12 +185,8 @@ impl ReqwestTransport {
                 if allowed { attempt.follow() } else { attempt.stop() }
             }))
             .build()?;
-        // One admitted dispatch is exactly one network attempt: no redirect
-        // hops and no automatic protocol-NACK retries, so a prepaid request
-        // allowance is a transport invariant.
-        let no_redirect = builder()
+        let no_redirect = base_client_builder(resolver)
             .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
             .build()?;
         Ok(Self { client, no_redirect })
     }
@@ -257,15 +253,20 @@ tokio::task_local! {
 /// transport's timeout (and its 429/503 header-keeping path) always wins.
 pub(crate) const TRANSPORT_GRACE: Duration = Duration::from_millis(1500);
 
+pub(crate) fn body_prealloc_hint(content_length: Option<u64>, max_bytes: usize) -> usize {
+    content_length.map_or(0, |n| {
+        n.min(max_bytes as u64).min(MAX_BODY_PREALLOC_BYTES as u64) as usize
+    })
+}
+
 async fn read_body(resp: &mut reqwest::Response, max_bytes: usize) -> Result<Vec<u8>, String> {
     // A declared length over the cap fails before any body is read.
     if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
         return Err(format!("response exceeds {max_bytes} bytes"));
     }
-    // Size the buffer once from Content-Length (capped) instead of
-    // re-growing it chunk by chunk.
-    let hint = resp.content_length().map_or(0, |n| n.min(max_bytes as u64) as usize);
-    let mut body = Vec::with_capacity(hint);
+    // Cap initial pre-allocation from untrusted Content-Length headers; the
+    // streaming loop still enforces `max_bytes` as chunks arrive.
+    let mut body = Vec::with_capacity(body_prealloc_hint(resp.content_length(), max_bytes));
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.without_url().to_string())? {
         if body.len() + chunk.len() > max_bytes {
             return Err(format!("response exceeds {max_bytes} bytes"));
@@ -627,5 +628,20 @@ mod tests {
             assert!(!redirect_hop_allowed(&orig, &Url::parse(bad).unwrap(), 1), "{bad} must stop");
         }
         assert!(!redirect_hop_allowed(&orig, &ok, MAX_REDIRECT_HOPS + 1));
+    }
+
+    #[test]
+    fn body_prealloc_hint_caps_untrusted_content_length() {
+        assert_eq!(body_prealloc_hint(None, MAX_RESPONSE_BYTES), 0);
+        assert_eq!(body_prealloc_hint(Some(128), MAX_RESPONSE_BYTES), 128);
+        assert_eq!(body_prealloc_hint(Some(4096), 1024), 1024);
+        assert_eq!(
+            body_prealloc_hint(Some(MAX_RESPONSE_BYTES as u64), MAX_RESPONSE_BYTES),
+            MAX_BODY_PREALLOC_BYTES
+        );
+        assert_eq!(
+            body_prealloc_hint(Some(u64::MAX), MAX_RESPONSE_BYTES),
+            MAX_BODY_PREALLOC_BYTES
+        );
     }
 }

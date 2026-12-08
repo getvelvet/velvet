@@ -373,10 +373,10 @@ pub fn parseResumePrompt(a: Allocator, bytes: []const u8) !types.ResumePromptPay
             .season => out.season = try r.uint(u16, 65535),
             .episode => out.episode = try r.uint(u16, 65535),
             .stream_id => out.stream_id = try r.optString(),
-            .position_secs => out.position_secs = (try r.real()) orelse 0,
-            .duration_secs => out.duration_secs = try r.real(),
-            .percent => if (try r.real()) |p| {
-                out.percent = @floatCast(p);
+            .position_secs => out.position_secs = types.sanitizePosSecs((try r.real()) orelse 0),
+            .duration_secs => out.duration_secs = if (try r.real()) |d| types.sanitizeDurSecs(d) else null,
+            .percent => if (try r.real32()) |p| {
+                out.percent = types.sanitizePercent(p);
             },
         }
     }
@@ -464,7 +464,7 @@ fn readSegment(r: *Cursor) Error!?types.SkipSegment {
     const start_raw = start_secs orelse return null;
     const end_raw = end_secs orelse return null;
     const seg_kind = kind orelse return null;
-    if (start_raw < 0.0 or end_raw <= start_raw) return null;
+    if (!std.math.isFinite(start_raw) or !std.math.isFinite(end_raw) or start_raw < 0.0 or end_raw <= start_raw) return null;
     const start_s: f32 = types.sanitizeSecs(@floatCast(start_raw));
     const end_s: f32 = types.sanitizeSecs(@floatCast(end_raw));
     if (end_s - start_s < 2.0) return null;
@@ -1017,8 +1017,10 @@ pub fn parsePlaybackInfo(a: Allocator, bytes: []const u8) !types.PlaybackInfoPay
                     .title => title = try r.text(),
                 };
                 const raw = start_raw orelse continue;
-                if (raw < 0.0) continue;
-                const start_secs: f32 = types.sanitizeSecs(@floatCast(raw));
+                if (!std.math.isFinite(raw) or raw < 0.0) continue;
+                const raw_f32: f32 = @floatCast(raw);
+                if (!std.math.isFinite(raw_f32)) continue;
+                const start_secs: f32 = types.sanitizeSecs(raw_f32);
                 if (list.items.len > 0 and start_secs < last_start + 0.5) continue;
                 const display = try chapterTitle(a, title);
                 list.append(a, .{ .start_secs = start_secs, .title = display }) catch |err| {

@@ -175,10 +175,16 @@ class VelvetEngineView(
     private val ops = ConcurrentLinkedQueue<() -> Unit>()
     private val textures = PendingTextureQueue()
     @Volatile private var destroyed = false
+    @Volatile private var failed = false
     @Volatile private var transparentIdle = false
 
     /** Overridable hook for unit tests to observe dirty-mode `requestRender()` calls. */
     internal var renderRequester: () -> Unit = ::requestRender
+
+    /** Overridable JNI hooks for unit tests covering nativeInit failure & EGL recreate. */
+    internal var shaderCacheDirSetter: (String) -> Unit = VelvetNativeBridge::nativeSetShaderCacheDir
+    internal var nativeInitializer: (Int, Int) -> Int = VelvetNativeBridge::nativeInit
+    internal var compressedArtFormatsQuerier: () -> Int = VelvetNativeBridge::compressedArtFormats
 
     // Sticky state: only the latest value matters, and it is replayed after a context loss.
     @Volatile private var homeJson: String? = null
@@ -210,7 +216,6 @@ class VelvetEngineView(
     // GL thread only.
     private var initialised = false
     private var freshContext = false
-    private var failed = false
     private var lastFrameNanos = 0L
     private var lastFrameStatus = 0
     private val lowRateTick = Runnable { scheduleRender() }
@@ -493,9 +498,20 @@ class VelvetEngineView(
             // No nativeDestroy first: nativeInit keeps the UI state across a lost context and
             // only rebuilds GL resources.
             val startNanos = System.nanoTime()
-            VelvetNativeBridge.nativeSetShaderCacheDir(File(context.cacheDir, "velvet-shaders").absolutePath)
-            VelvetNativeBridge.nativeInit(width, height)
-            val compressedFormats = VelvetNativeBridge.compressedArtFormats()
+            shaderCacheDirSetter(File(context.cacheDir, "velvet-shaders").absolutePath)
+            val initResult = nativeInitializer(width, height)
+            if (initResult != 0) {
+                failed = true
+                Log.e(TAG, "nativeInit ${width}x${height} failed with code $initResult (recreated=$recreated)")
+                val reason = if (recreated) {
+                    "nativeInit failed after EGL recreate (code=$initResult)"
+                } else {
+                    "nativeInit failed (code=$initResult)"
+                }
+                main.post { listener.onEngineFailed(reason) }
+                return@guard
+            }
+            val compressedFormats = compressedArtFormatsQuerier()
             val etc2Supported = (compressedFormats and Etc2Art.COMPRESSED_FORMAT_BIT_ETC2_RGB8) != 0
             val ms = (System.nanoTime() - startNanos) / 1_000_000
             Log.i(TAG, "nativeInit ${width}x${height} took ${ms}ms (etc2=$etc2Supported)")
@@ -616,9 +632,7 @@ class VelvetEngineView(
                 }
             }
 
-            val hasPendingOpsOrState = !ops.isEmpty() || homeDirty || discoveryDirty ||
-                pairingDirty || playbackQueueDirty || playbackDirty || subtitleSettingsDirty ||
-                navSoundDirty || settingsDirty || playbackTracksDirty || playbackInfoDirty
+            val hasPendingOpsOrState = hasPendingOpsOrState()
             val hasPendingTextures = allowTextureUploads && textures.isNotEmpty()
             if (EngineRenderPolicy.shouldRequestNextFrame(status, hasPendingOpsOrState, hasPendingTextures)) {
                 main.removeCallbacks(lowRateTick)
@@ -635,6 +649,11 @@ class VelvetEngineView(
             }
         }
     }
+
+    internal fun hasPendingOpsOrState(): Boolean =
+        !ops.isEmpty() || homeDirty || discoveryDirty || pairingDirty || playbackQueueDirty ||
+            playbackDirty || subtitleSettingsDirty || navSoundDirty || settingsDirty ||
+            brainUpdateDirty || playbackTracksDirty || playbackInfoDirty || videoGeometryDirty
 
     /** Spreads artwork across frames without overshooting budget so Mali stays at 60 fps. */
     private fun uploadWithinBudget() {

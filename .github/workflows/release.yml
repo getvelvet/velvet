@@ -17,7 +17,7 @@
 #   velvet-plugins.tar.gz          core catalog and metadata components
 #   velvet-tv.apk                  multi-ABI (armeabi-v7a + arm64-v8a) Android TV / Fire TV
 #   velvet-webos.ipk               LG webOS TV client (Path A2 Wasm32)
-#   THIRD_PARTY_NOTICES.md         third-party attributions and licenses (also inside the APK)
+#   THIRD_PARTY_NOTICES.md         third-party attributions and licenses (also inside the APK and webOS IPK)
 #   SHA256SUMS.txt                 checksums for every asset above
 #
 # Conditional signing & distribution (all fail loudly on partial configuration;
@@ -172,10 +172,40 @@ jobs:
             major="${BASH_REMATCH[1]}"
             minor="${BASH_REMATCH[2]}"
             patch="${BASH_REMATCH[3]}"
+            pre="${BASH_REMATCH[5]:-}"
             ref="refs/tags/$tag"
             version="${tag#v}"
-            version_code=$(( 10#$major * 10000 + 10#$minor * 100 + 10#$patch ))
-            (( version_code < 1 )) && version_code=1
+            if (( ${#major} > 3 || ${#minor} > 2 || ${#patch} > 2 )) || (( 10#$major > 200 || 10#$minor > 99 || 10#$patch > 99 )); then
+              echo "::error::tag '$tag' exceeds Android versionCode bounds (major<=200, minor<=99, patch<=99)"
+              exit 1
+            fi
+            base_slot=$(( 10#$major * 10000 + 10#$minor * 100 + 10#$patch ))
+            if [[ -z "$pre" ]]; then
+              pre_offset=999
+            else
+              pre_lc="$(tr '[:upper:]' '[:lower:]' <<<"$pre")"
+              pre_re='^(dev|alpha|a|beta|b|preview|pre|rc)([.-]?(0|[1-9][0-9]*))?$'
+              if [[ "$pre_lc" =~ $pre_re ]]; then
+                chan="${BASH_REMATCH[1]}"
+                pre_num="${BASH_REMATCH[3]:-0}"
+                case "$chan" in
+                  dev)         band=100; max_n=99 ;;
+                  alpha|a)     band=200; max_n=99 ;;
+                  beta|b)      band=300; max_n=99 ;;
+                  preview|pre) band=500; max_n=99 ;;
+                  rc)          band=700; max_n=199 ;;
+                esac
+                if (( ${#pre_num} > 3 )) || (( 10#$pre_num > max_n )); then
+                  echo "::error::prerelease number '$pre_num' in '$tag' exceeds max $max_n for channel '$chan'"
+                  exit 1
+                fi
+                pre_offset=$(( band + 10#$pre_num ))
+              else
+                echo "::error::unsupported prerelease '$pre' for Android versionCode; use dev|alpha|beta|preview|rc[.<N>]"
+                exit 1
+              fi
+            fi
+            version_code=$(( base_slot * 1000 + pre_offset ))
             webos_version="${major}.${minor}.${patch}"
           else
             ref="$GITHUB_SHA"
@@ -1393,6 +1423,25 @@ jobs:
           ipk="client-tv/webos/dist/dev.bread.velvet_${WEBOS_VERSION}_all.ipk"
           test -s "$ipk" || { echo "::error::missing packed LG webOS .ipk: $ipk"; exit 1; }
           cp "$ipk" dist/release/velvet-webos.ipk
+          # Gate all three license files and non-inspectable production manifest inside the webOS IPK.
+          python3 -I - dist/release/velvet-webos.ipk <<'PY'
+          import io, json, subprocess, sys, tarfile
+          ipk = sys.argv[1]
+          data_tgz = subprocess.check_output(["ar", "p", ipk, "data.tar.gz"])
+          base = "usr/palm/applications/dev.bread.velvet"
+          with tarfile.open(fileobj=io.BytesIO(data_tgz), mode="r:gz") as tf:
+              members = {m.name.lstrip("./"): m for m in tf.getmembers() if m.isfile()}
+              for notice in ("LICENSE", "LICENSE-MIT", "THIRD_PARTY_NOTICES.md"):
+                  key = f"{base}/{notice}"
+                  if key not in members or members[key].size <= 0:
+                      raise SystemExit(f"::error::missing or empty {notice} in {ipk}")
+              appinfo_key = f"{base}/appinfo.json"
+              if appinfo_key not in members:
+                  raise SystemExit(f"::error::missing appinfo.json in {ipk}")
+              appinfo = json.loads(tf.extractfile(members[appinfo_key]).read().decode("utf-8"))
+              if appinfo.get("inspectable") is not False:
+                  raise SystemExit(f"::error::expected inspectable=false in {ipk}, got {appinfo.get('inspectable')!r}")
+          PY
           ls -lh dist/release/velvet-webos.ipk
 
       - name: Align + sign
@@ -1792,6 +1841,7 @@ jobs:
       IMAGE: ${{ needs.meta.outputs.image }}
       APK_SIGNING: ${{ needs.apk.outputs.signing }}
       PUBLISH_IMAGE: ${{ needs.meta.outputs.publish_image }}
+      PRERELEASE: ${{ needs.meta.outputs.prerelease }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -1901,7 +1951,18 @@ jobs:
 
           image_note=""
           if [[ "$PUBLISH_IMAGE" == true ]]; then
-            image_note="- **Docker:** \`docker pull $IMAGE:$VERSION\` (linux/amd64 + linux/arm64), or \`docker compose up -d\` from the repo."
+            if [[ "$PRERELEASE" == true ]]; then
+              image_note="- **Docker:** \`docker pull $IMAGE:$VERSION\` (linux/amd64 + linux/arm64)."
+            else
+              image_note="- **Docker:** \`docker pull $IMAGE:$VERSION\` (linux/amd64 + linux/arm64), or \`docker compose up -d\` from the repo."
+            fi
+          fi
+          if [[ "$PRERELEASE" == true ]]; then
+            win_install_hint=""
+            fire_tv_note="On Fire TV, the Downloader app can fetch \`$dl/velvet-tv.apk\` directly (prerelease: $repo/releases/tag/$TAG)."
+          else
+            win_install_hint=" (or PowerShell: \`irm https://getvelvet.tv/install.ps1 | iex\`)"
+            fire_tv_note="On Fire TV, enter Downloader code \`354 5682\` or fetch \`$dl/velvet-tv.apk\` directly."
           fi
           cat > notes.md <<EOF
           ## Install
@@ -1916,14 +1977,14 @@ jobs:
           - **macOS Apple silicon:** [velvet-brain-aarch64-apple-darwin.tar.gz]($dl/velvet-brain-aarch64-apple-darwin.tar.gz)
           - **macOS Intel:** [velvet-brain-x86_64-apple-darwin.tar.gz]($dl/velvet-brain-x86_64-apple-darwin.tar.gz)
             $mac_note
-          - **Windows 10/11 x64:** [velvet-brain-x86_64-pc-windows-msvc.zip]($dl/velvet-brain-x86_64-pc-windows-msvc.zip) (or PowerShell: \`irm https://getvelvet.tv/install.ps1 | iex\`). $win_note
+          - **Windows 10/11 x64:** [velvet-brain-x86_64-pc-windows-msvc.zip]($dl/velvet-brain-x86_64-pc-windows-msvc.zip)${win_install_hint}. $win_note
           - **Android TV / Fire TV:** [velvet-tv.apk]($dl/velvet-tv.apk) (armeabi-v7a + arm64-v8a). $apk_note
-            On Fire TV, the Downloader app can fetch \`$repo/releases/latest/download/velvet-tv.apk\` directly.
+            $fire_tv_note
           - **LG webOS (Preview):** [velvet-webos.ipk]($dl/velvet-webos.ipk) (webOS 6+, Wasm32 Path A2). Install over Developer Mode or rooted SSH with \`scripts/sideload-webos.sh\`.
 
           Core packages ship TMDb, Trakt, and AniList. For scraper and debrid plugins, install the [companion provider pack](https://github.com/getvelvet/provider-pack): \`velvet-brain plugin install https://github.com/getvelvet/provider-pack/releases/latest/download/velvet-provider-pack.tar.gz\`.
 
-          Each tarball holds \`velvet-brain\` (+ \`velvet\` symlink), \`plugins/*.component.wasm\`, \`velvet.example.toml\`, and its own \`SHA256SUMS.txt\`. Verify downloads with \`sha256sum -c --ignore-missing SHA256SUMS.txt\`. Velvet is licensed under AGPL-3.0-only, with the \`velvet-proto\` wire protocol and \`wit/\` plugin ABI under MIT ([License & brand]($repo/blob/$TAG/README.md#license--brand)). Third-party attributions and licenses are in [THIRD_PARTY_NOTICES.md]($dl/THIRD_PARTY_NOTICES.md) (also bundled inside \`velvet-tv.apk\` under \`assets/licenses/\`).
+          Each tarball holds \`velvet-brain\` (+ \`velvet\` symlink), \`plugins/*.component.wasm\`, \`velvet.example.toml\`, and its own \`SHA256SUMS.txt\`. Verify downloads with \`sha256sum -c --ignore-missing SHA256SUMS.txt\`. Velvet is licensed under AGPL-3.0-only, with the \`velvet-proto\` wire protocol and \`wit/\` plugin ABI under MIT ([License & brand]($repo/blob/$TAG/README.md#license--brand)). Third-party attributions and licenses are in [THIRD_PARTY_NOTICES.md]($dl/THIRD_PARTY_NOTICES.md) (also bundled inside \`velvet-tv.apk\` under \`assets/licenses/\` and inside \`velvet-webos.ipk\`).
 
           Then: \`velvet-brain init --json\` → \`velvet-brain doctor --json --probe\` → open the link from \`velvet-brain setup-url\` to add provider keys in your browser. Full guide: [docs/AGENT-SETUP.md]($repo/blob/$TAG/docs/AGENT-SETUP.md).
           EOF

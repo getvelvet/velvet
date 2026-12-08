@@ -48,8 +48,8 @@ pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeInit(
     _: jni.jobject,
     width: jni.jint,
     height: jni.jint,
-) callconv(.c) void {
-    _ = engine.velvet_init(width, height);
+) callconv(.c) jni.jint {
+    return engine.velvet_init(width, height);
 }
 
 pub export fn Java_dev_bread_velvet_VelvetNativeBridge_nativeResize(

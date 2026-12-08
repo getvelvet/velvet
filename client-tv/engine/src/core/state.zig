@@ -323,18 +323,19 @@ pub const SourcePickerState = struct {
     pub fn progressFraction(self: *const SourcePickerState) f32 {
         const p = self.progress orelse return 0.0;
         if (p.duration_secs) |d| {
-            if (d > 1.0 and p.position_secs > 0.0) {
+            if (std.math.isFinite(d) and std.math.isFinite(p.position_secs) and d > 1.0 and p.position_secs > 0.0) {
                 return std.math.clamp(@as(f32, @floatCast(p.position_secs / d)), 0.0, 1.0);
             }
         }
-        return std.math.clamp(p.percent / 100.0, 0.0, 1.0);
+        return if (std.math.isFinite(p.percent)) std.math.clamp(p.percent / 100.0, 0.0, 1.0) else 0.0;
     }
 
     pub fn remainingMins(self: *const SourcePickerState) ?u16 {
         const p = self.progress orelse return null;
         if (p.duration_secs) |d| {
             if (d > p.position_secs and p.position_secs > 0.0) {
-                return @max(1, @as(u16, @intFromFloat(@ceil((d - p.position_secs) / 60.0))));
+                const mins = types.floatToIntClamped(u16, @ceil((d - p.position_secs) / 60.0)) orelse return null;
+                return @max(1, mins);
             }
         }
         return null;
@@ -343,7 +344,10 @@ pub const SourcePickerState = struct {
     pub fn totalMins(self: *const SourcePickerState) ?u16 {
         const p = self.progress orelse return null;
         if (p.duration_secs) |d| {
-            if (d > 1.0) return @max(1, @as(u16, @intFromFloat(@ceil(d / 60.0))));
+            if (d > 1.0) {
+                const mins = types.floatToIntClamped(u16, @ceil(d / 60.0)) orelse return null;
+                return @max(1, mins);
+            }
         }
         return null;
     }
@@ -538,18 +542,18 @@ pub const ResumePromptState = struct {
 
     pub fn progressFraction(self: *const ResumePromptState) f32 {
         if (self.duration_secs) |d| {
-            if (d > 1.0 and self.position_secs > 0.0) {
+            if (std.math.isFinite(d) and std.math.isFinite(self.position_secs) and d > 1.0 and self.position_secs > 0.0) {
                 return std.math.clamp(@as(f32, @floatCast(self.position_secs / d)), 0.0, 1.0);
             }
         }
-        return std.math.clamp(self.percent / 100.0, 0.0, 1.0);
+        return if (std.math.isFinite(self.percent)) std.math.clamp(self.percent / 100.0, 0.0, 1.0) else 0.0;
     }
 
     pub fn remainingMins(self: *const ResumePromptState) ?u16 {
         if (self.duration_secs) |d| {
             if (d > self.position_secs and self.position_secs > 0.0) {
-                const rem = d - self.position_secs;
-                return @max(1, @as(u16, @intFromFloat(@ceil(rem / 60.0))));
+                const mins = types.floatToIntClamped(u16, @ceil((d - self.position_secs) / 60.0)) orelse return null;
+                return @max(1, mins);
             }
         }
         return null;
@@ -557,7 +561,10 @@ pub const ResumePromptState = struct {
 
     pub fn totalMins(self: *const ResumePromptState) ?u16 {
         if (self.duration_secs) |d| {
-            if (d > 1.0) return @max(1, @as(u16, @intFromFloat(@ceil(d / 60.0))));
+            if (d > 1.0) {
+                const mins = types.floatToIntClamped(u16, @ceil(d / 60.0)) orelse return null;
+                return @max(1, mins);
+            }
         }
         return null;
     }
@@ -2246,9 +2253,14 @@ pub const AppState = struct {
             if (resp.unsolicited == true) self.source_picker.skip_resume_prompt = true;
         }
         if (resp.resume_secs) |rs| {
-            if (rs > 30.0) {
-                const dur = resp.duration_secs;
-                const pct: f32 = resp.percent orelse if (dur) |d| (if (d > 1.0) @as(f32, @floatCast((rs / d) * 100.0)) else 0.0) else 0.0;
+            if (std.math.isFinite(rs) and rs > 30.0) {
+                const dur = if (resp.duration_secs) |d| types.sanitizeDurSecs(d) else null;
+                const pct: f32 = if (resp.percent) |p|
+                    types.sanitizePercent(p)
+                else if (dur) |d|
+                    (if (d > 1.0) types.sanitizePercent(@floatCast((rs / d) * 100.0)) else 0.0)
+                else
+                    0.0;
                 self.source_picker.progress = .{
                     .season = self.source_picker.season,
                     .episode = self.source_picker.episode,
@@ -2327,12 +2339,15 @@ pub const AppState = struct {
         self.resume_prompt.season = payload.season;
         self.resume_prompt.episode = payload.episode;
         if (payload.stream_id) |sid| self.resume_prompt.setStreamId(sid);
-        self.resume_prompt.position_secs = payload.position_secs;
-        self.resume_prompt.duration_secs = payload.duration_secs;
+        self.resume_prompt.position_secs = types.sanitizePosSecs(payload.position_secs);
+        self.resume_prompt.duration_secs = if (payload.duration_secs) |d| types.sanitizeDurSecs(d) else null;
         self.resume_prompt.percent = if (payload.percent > 0.0)
-            payload.percent
-        else if (payload.duration_secs) |d|
-            (if (d > 1.0 and payload.position_secs > 0.0) @as(f32, @floatCast((payload.position_secs / d) * 100.0)) else 0.0)
+            types.sanitizePercent(payload.percent)
+        else if (self.resume_prompt.duration_secs) |d|
+            (if (d > 1.0 and self.resume_prompt.position_secs > 0.0)
+                types.sanitizePercent(@floatCast((self.resume_prompt.position_secs / d) * 100.0))
+            else
+                0.0)
         else
             0.0;
         self.resume_prompt.open = true;
@@ -3611,6 +3626,7 @@ pub const AppState = struct {
                 if (self.detail_history_state != .idle) self.resetDetailHistory();
                 self.playback.osd_control = .scrub;
                 self.playback_rail.open = false;
+                self.playback_rail.chapters = false;
                 self.playback_rail.slide.set(false, true);
                 self.playback_rail.other_langs_expanded = false;
                 self.osd_dismissed_by_back = false;
@@ -3645,27 +3661,7 @@ pub const AppState = struct {
                 if (self.trailer_surface_ready) self.trailer_wait_secs = 0.0;
             }
             if (was_active) {
-                self.playback.clearSkip();
-                self.playback.osd_timer = 0.0;
-                self.playback.osd_control = .scrub;
-                self.playback.clearTracks(self.allocator);
-                self.clearPlaybackInfo();
-                self.resetHouseLights();
-                self.credit_dark.snap(false);
-                self.playback_rail.open = false;
-                self.playback_rail.slide.set(false, true);
-                self.playback_rail.other_langs_expanded = false;
-                self.osd_dismissed_by_back = false;
-                self.osd_resume_pending = false;
-                self.osd_resume_pending_secs = 0.0;
-                self.osd_alpha.setTarget(0.0, self.reduced_motion);
-                self.up_next_tween.open = false;
-                self.up_next_visible_secs = 0.0;
-                self.resetUpNextCountdown(false);
-                self.resetSkipSegmentState(true);
-                self.episode_tray.open = false;
-                self.episode_tray.loading_season = null;
-                self.episode_tray.tween.snap(false);
+                self.teardownPlaybackState(false);
                 if (self.source_picker.open) {
                     // Playback stopped underneath the picker: close it and return to the screen below.
                     self.closeSourcePicker();
@@ -3732,39 +3728,51 @@ pub const AppState = struct {
         self.syncPlaybackOverlayState();
     }
 
-    fn stopPlayback(self: *AppState) void {
+    /// Shared playback teardown used by shell-stopped playback, `stopPlayback`, and `goHome`.
+    /// `full_teardown` also dismisses Post-Episode / Up Next / queue state (kept on natural end).
+    fn teardownPlaybackState(self: *AppState, full_teardown: bool) void {
         self.playback.clearSkip();
-        self.pushCommand("{\"cmd\":\"stop\"}");
-        self.playback.active = false;
-        self.playback.paused = false;
         self.playback.osd_timer = 0.0;
         self.playback.osd_control = .scrub;
         self.playback.clearTracks(self.allocator);
+        self.playback_rail.open = false;
+        self.playback_rail.chapters = false;
+        self.playback_rail.slide.set(false, true);
+        self.playback_rail.other_langs_expanded = false;
         self.clearPlaybackInfo();
         self.resetHouseLights();
         self.credit_dark.snap(false);
-        self.playback_rail.open = false;
-        self.playback_rail.slide.set(false, true);
-        self.playback_rail.other_langs_expanded = false;
         self.osd_dismissed_by_back = false;
         self.osd_resume_pending = false;
         self.osd_resume_pending_secs = 0.0;
-        self.playback_stop_pending = true;
-        self.playback_stop_pending_secs = 0.0;
         self.osd_alpha.setTarget(0.0, self.reduced_motion);
         self.episode_tray.open = false;
         self.episode_tray.loading_season = null;
         self.episode_tray.tween.snap(false);
-        self.up_next_tween.snap(false);
         self.up_next_visible_secs = 0.0;
-        self.up_next_dismissed = false;
-        self.resetUpNextCountdown(true);
         self.resetSkipSegmentState(true);
-        self.post_episode.active = false;
-        self.post_episode.countdown_active = false;
-        self.post_episode.countdown_emitted = false;
-        self.post_episode.tween.snap(false);
-        self.playback_queue.deinit(self.allocator);
+        if (full_teardown) {
+            self.up_next_tween.snap(false);
+            self.up_next_dismissed = false;
+            self.resetUpNextCountdown(true);
+            self.post_episode.active = false;
+            self.post_episode.countdown_active = false;
+            self.post_episode.countdown_emitted = false;
+            self.post_episode.tween.snap(false);
+            self.playback_queue.deinit(self.allocator);
+        } else {
+            self.up_next_tween.open = false;
+            self.resetUpNextCountdown(false);
+        }
+    }
+
+    fn stopPlayback(self: *AppState) void {
+        self.pushCommand("{\"cmd\":\"stop\"}");
+        self.playback.active = false;
+        self.playback.paused = false;
+        self.playback_stop_pending = true;
+        self.playback_stop_pending_secs = 0.0;
+        self.teardownPlaybackState(true);
         self.restoreScreenFocus(self.playback_return_zone);
         if (self.tab == .history and self.section.isBrowsable()) {
             self.requestFeed(1, false);
@@ -4301,12 +4309,15 @@ pub const AppState = struct {
         screen_mode: types.ScreenMode,
         section: types.Section,
         tab: types.FilterTab,
+        saved_tab_idx: usize,
         focus_zone: types.FocusZone,
         drawer_open: bool,
         drawer_idx: usize,
         focused_item_idx: usize,
         genre_idx: usize,
         list_idx: usize,
+        trending_strip_idx: usize,
+        popular_strip_idx: usize,
         search_key_idx: usize,
         search_filter: types.SearchFilter,
         detail_action_idx: usize,
@@ -4339,12 +4350,15 @@ pub const AppState = struct {
             .screen_mode = self.screen_mode,
             .section = self.section,
             .tab = self.tab,
+            .saved_tab_idx = self.saved_tab_idx,
             .focus_zone = self.focus_zone,
             .drawer_open = self.drawer.open,
             .drawer_idx = self.drawer_idx,
             .focused_item_idx = self.focused_item_idx,
             .genre_idx = self.genre_idx,
             .list_idx = self.list_idx,
+            .trending_strip_idx = self.trending_strip_idx,
+            .popular_strip_idx = self.popular_strip_idx,
             .search_key_idx = self.search_key_idx,
             .search_filter = self.search_filter,
             .detail_action_idx = self.detail_action_idx,
@@ -4536,6 +4550,9 @@ pub const AppState = struct {
         self.stopTrailerIfActive();
         self.closeSourcePicker();
         self.closePairingModal();
+        if (self.resume_prompt.open or (!self.playback.active and self.detail_item != null)) {
+            self.emitCancelPreparePlay();
+        }
         if (self.resume_prompt.open) {
             self.resume_prompt.open = false;
             self.resume_prompt.tween.snap(false);
@@ -4543,36 +4560,13 @@ pub const AppState = struct {
             self.resume_prompt.clearPayload();
         }
         if (self.playback.active) {
-            self.playback.clearSkip();
             self.pushCommand("{\"cmd\":\"stop\"}");
             self.playback.active = false;
             self.playback.paused = false;
-            self.playback.osd_timer = 0.0;
-            self.playback.osd_control = .scrub;
-            self.playback.clearTracks(self.allocator);
-            self.playback_rail.open = false;
-            self.playback_rail.slide.set(false, true);
-            self.playback_rail.other_langs_expanded = false;
-            self.osd_dismissed_by_back = false;
-            self.osd_resume_pending = false;
-            self.osd_resume_pending_secs = 0.0;
             self.playback_stop_pending = true;
             self.playback_stop_pending_secs = 0.0;
-            self.osd_alpha.setTarget(0.0, self.reduced_motion);
         }
-        self.episode_tray.open = false;
-        self.episode_tray.loading_season = null;
-        self.episode_tray.tween.snap(false);
-        self.up_next_tween.snap(false);
-        self.up_next_visible_secs = 0.0;
-        self.up_next_dismissed = false;
-        self.resetUpNextCountdown(true);
-        self.resetSkipSegmentState(true);
-        self.post_episode.active = false;
-        self.post_episode.countdown_active = false;
-        self.post_episode.countdown_emitted = false;
-        self.post_episode.tween.snap(false);
-        self.playback_queue.deinit(self.allocator);
+        self.teardownPlaybackState(true);
         if (self.detail_item) |*d| d.deinit(self.allocator);
         self.detail_item = null;
         self.resetDetailHistory();
@@ -8198,7 +8192,7 @@ pub const AppState = struct {
         self.syncPlaybackOverlayState();
     }
 
-    fn setPlaybackRailTab(self: *AppState, tab: types.PlaybackRailTab) void {
+    pub fn setPlaybackRailTab(self: *AppState, tab: types.PlaybackRailTab) void {
         if (self.playback_rail.tab == tab) return;
         self.playback_rail.tab = tab;
         if (tab == .subtitles and self.railNeedsOtherLangsExpanded()) {

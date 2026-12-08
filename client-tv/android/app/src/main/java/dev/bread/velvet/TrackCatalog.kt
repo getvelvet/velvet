@@ -407,12 +407,19 @@ object TrackCatalog {
         return listOf(codec, channels).filter { it.isNotEmpty() }.joinToString(" ")
     }
 
-    fun audioOpticalTruth(sampleMimeType: String?, audioOutput: AudioOutput): String? {
+    fun audioOpticalTruth(
+        sampleMimeType: String?,
+        audioOutput: AudioOutput,
+        channelCount: Int = 2,
+    ): String? {
         val mime = sampleMimeType?.lowercase(Locale.ROOT).orEmpty()
         if (mime.isEmpty()) return null
         return when (audioOutput) {
             AudioOutput.OPTICAL_SPDIF -> when {
-                mime == "audio/ac3" || mime == "audio/vnd.dts" || mime == "audio/raw" -> "Optical native"
+                mime == "audio/ac3" || mime == "audio/vnd.dts" -> "Optical native"
+                // IEC 60958 Optical S/PDIF carries uncompressed LPCM up to 2.0 stereo only;
+                // multichannel LPCM (5.1/7.1) cannot pass through natively and must be downmixed.
+                mime == "audio/raw" -> if (channelCount <= 2) "Optical native" else "Optical downmix"
                 mime.startsWith("audio/eac3") || mime == "audio/mp4a-latm" || mime == "audio/opus" || mime == "audio/mpeg" -> "Optical downmix"
                 mime == "audio/true-hd" || mime.startsWith("audio/vnd.dts.hd") || mime.startsWith("audio/vnd.dts.uhd") -> "Heavy for optical"
                 else -> null
@@ -507,6 +514,10 @@ object TrackCatalog {
         fun mimeRank(t: AudioInput): Int {
             val mime = t.sampleMimeType?.lowercase(Locale.ROOT).orEmpty()
             val prefs = audioOutput.preferredAudioMimeTypes
+            // Multichannel LPCM (> 2 ch) is NOT native over Optical S/PDIF.
+            if (audioOutput == AudioOutput.OPTICAL_SPDIF && mime == "audio/raw" && t.channelCount > 2) {
+                return prefs.size
+            }
             val idx = prefs.indexOfFirst { pref ->
                 mime == pref || (pref == "audio/vnd.dts.hd" && mime.startsWith("audio/vnd.dts.hd"))
             }
@@ -741,7 +752,7 @@ object TrackCatalog {
                 append(langName)
                 if (commentary) append(" · Commentary") else if (audioDesc) append(" · AD")
             }
-            val truth = audioOpticalTruth(inp.sampleMimeType, audioOutput)
+            val truth = audioOpticalTruth(inp.sampleMimeType, audioOutput, inp.channelCount)
             val cleanTitle = sanitizeForEngine(inp.rawLabel)
                 .takeIf { it.isNotEmpty() && !it.equals(langName, ignoreCase = true) && !it.equals(codec, ignoreCase = true) }
             val detailParts = listOfNotNull(

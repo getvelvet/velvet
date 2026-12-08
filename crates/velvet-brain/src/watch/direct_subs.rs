@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
@@ -73,6 +73,11 @@ impl DirectSubCache {
     pub(crate) fn remove(&mut self, pid: &str) {
         self.entries.remove(pid);
         self.order.retain(|k| k != pid);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty_for_tests(&self, pid: &str) -> bool {
+        !self.entries.contains_key(pid)
     }
 }
 
@@ -272,6 +277,7 @@ async fn direct_tracks(
     State(state): State<Arc<BrainState>>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     access: Option<Extension<ClientAccess>>,
+    headers: HeaderMap,
     Path(playback_id): Path<String>,
     Query(query): Query<TracksQuery>,
 ) -> Result<Response, ApiError> {
@@ -281,7 +287,7 @@ async fn direct_tracks(
     }
     let entry = get_or_init_entry(&state, pid, access.as_ref().map(|Extension(a)| a)).await?;
     if query.externals == Some(1) {
-        let peer = connect.map(|Extension(ConnectInfo(addr))| addr.ip());
+        let peer = crate::http::direct_lan_sync_peer(&state, connect.as_ref(), &headers);
         ensure_externals(&state, &entry, peer).await;
     }
 
@@ -367,6 +373,7 @@ async fn direct_subtitle_vtt(
     State(state): State<Arc<BrainState>>,
     connect: Option<Extension<ConnectInfo<SocketAddr>>>,
     access: Option<Extension<ClientAccess>>,
+    headers: HeaderMap,
     Path((playback_id, raw_id)): Path<(String, String)>,
     Query(query): Query<DirectSubQuery>,
 ) -> Result<Response, ApiError> {
@@ -441,7 +448,7 @@ async fn direct_subtitle_vtt(
             .ok_or_else(|| api_error(StatusCode::BAD_GATEWAY, "embedded subtitle window unavailable"))?
         }
         SessionSubKind::External(subtitle) => {
-            let peer = connect.map(|Extension(ConnectInfo(addr))| addr.ip());
+            let peer = crate::http::direct_lan_sync_peer(&state, connect.as_ref(), &headers);
             let base = external_title_vtt(&state, &entry.source, &subtitle, &siblings, peer)
                 .await
                 .ok_or_else(|| api_error(StatusCode::BAD_GATEWAY, "external subtitle unavailable"))?;

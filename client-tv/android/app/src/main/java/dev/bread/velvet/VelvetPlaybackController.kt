@@ -304,7 +304,9 @@ class VelvetPlaybackController(
         OkHttpDataSource.Factory(PlaybackHttp.callFactory(brainUrl, manualBrain = manualBrain, manualResolver = manualResolver))
             .setUserAgent(Util.getUserAgent(context, "Velvet"))
     }
-    private val mkvIgnition: MkvIgnitionController by lazy { MkvIgnitionController(context.cacheDir) }
+    private val mkvIgnitionDelegate = lazy { MkvIgnitionController(context.cacheDir) }
+    private val mkvIgnition: MkvIgnitionController by mkvIgnitionDelegate
+    internal fun isMkvIgnitionInitialized(): Boolean = mkvIgnitionDelegate.isInitialized()
     private var ignitionLoadControl: IgnitionLoadControl? = null
 
     /** Reveals the video SurfaceView ahead of `/streams/play` so SurfaceFlinger finishes creation during Brain RTT. */
@@ -1021,6 +1023,14 @@ class VelvetPlaybackController(
         }
         player = null
         audioSinkWrapper = null
+    }
+
+    /** Permanent teardown on Activity destroy: releases the player and shuts down MKV executors. */
+    fun shutdown() {
+        release()
+        if (mkvIgnitionDelegate.isInitialized()) {
+            mkvIgnition.release()
+        }
     }
 
     /** Updates audio/subtitle track preferences live and for future titles. */
@@ -2143,7 +2153,7 @@ class VelvetPlaybackController(
         telemetry.endItem()
         mediaReady = false
         isHoldingMediaForFallback = true
-        mkvIgnition.clearSession()
+        if (mkvIgnitionDelegate.isInitialized()) mkvIgnition.clearSession()
         resetStreamState()
         player?.run {
             stop()
@@ -2170,7 +2180,7 @@ class VelvetPlaybackController(
         isHoldingMediaForFallback = false
         fallbackTitle = ""
         fallbackBadge = ""
-        mkvIgnition.clearSession()
+        if (mkvIgnitionDelegate.isInitialized()) mkvIgnition.clearSession()
         resetStreamState()
         player?.run {
             stop()

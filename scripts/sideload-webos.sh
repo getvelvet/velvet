@@ -120,11 +120,18 @@ for p in sorted(app_dir.rglob("*")):
     else:
         data_files[f"{prefix}/{rel.as_posix()}"] = p.read_bytes()
 
-# Ship third-party license notices (including Kiln MIT notice compiled into Wasm) inside standalone IPKs.
-notices_path = app_dir.parent.parent / "docs" / "legal" / "THIRD_PARTY_NOTICES.md"
-if not notices_path.is_file():
-    raise SystemExit(f"Missing required third-party notices file: {notices_path}")
-data_files[f"{prefix}/THIRD_PARTY_NOTICES.md"] = notices_path.read_bytes()
+# Ship project licenses (AGPL-3.0-only + MIT protocol/WIT) and third-party notices
+# (including Kiln MIT notice compiled into Wasm) inside standalone IPKs.
+repo_root = app_dir.parent.parent
+for dest_name, rel_src in (
+    ("LICENSE", Path("LICENSE")),
+    ("LICENSE-MIT", Path("docs") / "legal" / "LICENSE-MIT"),
+    ("THIRD_PARTY_NOTICES.md", Path("docs") / "legal" / "THIRD_PARTY_NOTICES.md"),
+):
+    src_path = repo_root / rel_src
+    if not src_path.is_file():
+        raise SystemExit(f"Missing required license/notice file: {src_path}")
+    data_files[f"{prefix}/{dest_name}"] = src_path.read_bytes()
 
 data_tgz = make_tgz(data_files)
 control = (
@@ -134,7 +141,7 @@ control = (
     f"Priority: optional\n"
     f"Architecture: all\n"
     f"Installed-Size: {len(data_tgz)}\n"
-    f"Maintainer: Velvet <maintainers@getvelvet.tv>\n"
+    f"Maintainer: Velvet <https://github.com/getvelvet/velvet>\n"
     f"Description: Velvet cinema TV client for LG webOS\n"
     f"webOS-Package-Format-Version: 2\n"
     f"webOS-Packager-Version: 1.0.0\n"
@@ -163,19 +170,23 @@ fi
 port_open() {
   python3 -c 'import socket,sys; s=socket.socket(); s.settimeout(1.5); sys.exit(0 if s.connect_ex((sys.argv[1], int(sys.argv[2])))==0 else 1)' "$1" "$2"
 }
+DEFAULT_DEV_KEY="$HOME/.config/velvet/webos_tv_key"
+DEFAULT_ROOT_KEY="$HOME/.config/velvet/webos_tv_root_ed25519"
 if [[ -z "$SSH_PORT" ]]; then
   if [[ "$USE_ROOT" -eq 1 ]] && port_open "$TV_IP" 22; then
     SSH_PORT=22
     SSH_USER="${SSH_USER:-root}"
-    SSH_KEY="${SSH_KEY:-$HOME/.config/velvet/webos_root_ed25519}"
-  elif [[ -f "$HOME/.config/velvet/webos_dev_rsa" ]] && port_open "$TV_IP" 9922; then
+    if [[ -z "$SSH_KEY" && -f "$DEFAULT_ROOT_KEY" ]]; then
+      SSH_KEY="$DEFAULT_ROOT_KEY"
+    fi
+  elif [[ -n "$SSH_KEY" || -f "$DEFAULT_DEV_KEY" ]] && port_open "$TV_IP" 9922; then
     SSH_PORT=9922
     SSH_USER="${SSH_USER:-prisoner}"
-    SSH_KEY="${SSH_KEY:-$HOME/.config/velvet/webos_dev_rsa}"
-  elif [[ -f "$HOME/.config/velvet/webos_root_ed25519" ]] && port_open "$TV_IP" 22; then
+    SSH_KEY="${SSH_KEY:-$DEFAULT_DEV_KEY}"
+  elif [[ -f "$DEFAULT_ROOT_KEY" ]] && port_open "$TV_IP" 22; then
     SSH_PORT=22
     SSH_USER="${SSH_USER:-root}"
-    SSH_KEY="${SSH_KEY:-$HOME/.config/velvet/webos_root_ed25519}"
+    SSH_KEY="${SSH_KEY:-$DEFAULT_ROOT_KEY}"
   else
     SSH_PORT=9922
     SSH_USER="${SSH_USER:-prisoner}"

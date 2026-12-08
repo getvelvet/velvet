@@ -79,13 +79,17 @@ const MAX_START_KEYS: usize = 128;
 /// replaced with a freshly seeked child. At `-readrate 2`, 16 s of media finishes in ~8 s,
 /// staying comfortably inside `STARTUP_DEADLINE` even if upstream delivers 1.3×.
 const AHEAD_SECS: f64 = 16.0;
-/// Closed-loop lead cap for VOD remuxing: pause `ffmpeg` (`SIGSTOP`) when it gets more than
-/// this many media seconds ahead of the viewer's last requested segment, and resume below
-/// `RESUME_LEAD_SECS`. Keeps scratch disk and debrid bandwidth bounded on long 4K remuxes.
+/// Closed-loop lead cap for VOD & Event remuxing: throttle the loopback relay feeding
+/// `ffmpeg` when it gets more than this many media seconds ahead of the viewer's last
+/// requested segment (or when scratch `.m4s` bytes exceed `MAX_SCRATCH_BYTES`), and resume
+/// below `RESUME_LEAD_SECS` and `RESUME_SCRATCH_BYTES`. Keeps scratch disk and debrid
+/// bandwidth bounded cross-platform (Linux, macOS, Windows).
 const MAX_LEAD_SECS: f64 = 75.0;
 const RESUME_LEAD_SECS: f64 = 45.0;
-/// Prune finished VOD `.m4s` segments older than this behind the viewer's current segment
-/// (never pruning `init.mp4`). A rewind further back simply respawns a seeked generation.
+const MAX_SCRATCH_BYTES: u64 = 512 * 1024 * 1024;
+const RESUME_SCRATCH_BYTES: u64 = 384 * 1024 * 1024;
+/// Prune finished `.m4s` segments older than this behind the viewer's current segment
+/// (never pruning `init.mp4`). A rewind further back respawns a seeked generation.
 const KEEP_BEHIND_SECS: f64 = 60.0;
 const REAP_EVERY: Duration = Duration::from_secs(5);
 
@@ -811,6 +815,8 @@ pub struct Session {
     last_playlist: Mutex<Option<(u32, String)>>,
     /// Flipped when this session ends/evicts/shuts down so in-flight `/file` & loopback relays stop immediately.
     cancelled: tokio::sync::watch::Sender<bool>,
+    /// Closed-loop loopback pacing flag (`true` = trickle input to `ffmpeg` until lead drops).
+    paced: tokio::sync::watch::Sender<bool>,
     /// Drop-owned debrid route lease shared with active relays (released once teardown cancels & drains relays).
     debrid_lease: Mutex<Option<Arc<DebridLease>>>,
 }
@@ -918,6 +924,24 @@ impl Session {
 
     pub(crate) fn cancel_relays(&self) {
         self.cancelled.send_replace(true);
+    }
+
+    pub(crate) fn cancel_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.cancelled.subscribe()
+    }
+
+    pub(crate) fn is_paced(&self) -> bool {
+        *self.paced.borrow()
+    }
+
+    pub(crate) fn set_paced(&self, paced: bool) {
+        if *self.paced.borrow() != paced {
+            self.paced.send_replace(paced);
+        }
+    }
+
+    pub(crate) fn pace_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.paced.subscribe()
     }
 
     pub(crate) fn debrid_lease_handle(&self) -> Option<Arc<DebridLease>> {
@@ -1467,6 +1491,10 @@ impl WatchService {
         self.upstream.client(self.allows_private())
     }
 
+    pub(crate) fn shutdown_rx(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.stopping.subscribe()
+    }
+
     /// What a relay of one of this service's sessions runs with: tracks both brain shutdown
     /// and per-session teardown, and keeps the session's debrid lease alive until the body drops.
     pub(crate) fn relay_ctx_for(&self, session: &Session) -> proxy::RelayCtx<'_> {
@@ -1806,6 +1834,7 @@ impl WatchService {
             parked: AtomicBool::new(false),
             last_playlist: Mutex::new(None),
             cancelled: tokio::sync::watch::channel(false).0,
+            paced: tokio::sync::watch::channel(false).0,
             debrid_lease: Mutex::new(new.debrid_lease.map(Arc::new)),
         });
         let evicted = {
@@ -2016,11 +2045,21 @@ impl WatchService {
                     slot.failed_event = failed_event;
                     session.parked.store(!failed_event, Ordering::SeqCst);
                 }
+                session.set_paced(false);
                 let _ = tokio::fs::remove_dir_all(&session.dir).await;
-            } else if let Some(segments) = session.segments()
-                && let Ok(mut slot) = session.slot.try_lock()
-            {
-                pace_vod_generation(segments, &mut slot);
+            } else if let Ok(mut slot) = session.slot.try_lock() {
+                if let Some(segments) = session.segments() {
+                    pace_generation(Some(segments), &session, &mut slot);
+                } else if session.is_event() {
+                    let event_segs = match slot.dir.as_deref() {
+                        Some(dir) if slot.child.is_some() => read_event_playlist(dir)
+                            .await
+                            .ok()
+                            .and_then(|raw| hls::event_segments(&raw)),
+                        _ => None,
+                    };
+                    pace_generation(event_segs.as_deref(), &session, &mut slot);
+                }
             }
         }
     }
@@ -2105,18 +2144,15 @@ impl WatchService {
                     let ready = regular_file(&file) && (segment.is_some() || highest_segment(&dir).is_some());
                     if ready {
                         if let Some(n) = segment {
-                            prune_vod_behind(segments, &dir, n);
+                            prune_segments_behind(segments, &dir, n);
                         }
-                        pace_vod_generation(segments, &mut slot);
+                        pace_generation(Some(segments), session, &mut slot);
                         return Ok(file);
                     }
                 }
-                // Resume a lead-paused child immediately when the viewer needs a segment that
-                // isn't on disk yet.
-                if let Some(child) = slot.child.as_mut()
-                    && child.is_paused()
-                {
-                    child.resume();
+                // Unthrottle immediately when the viewer needs a segment that isn't on disk yet.
+                if session.is_paced() {
+                    session.set_paced(false);
                     let cur = slot.dir.as_deref().and_then(highest_segment);
                     slot.last_progress = Some((cur, Instant::now()));
                 }
@@ -2135,9 +2171,10 @@ impl WatchService {
                     );
                     if spawned_gen == Some(slot.generation)
                         || self.stalled(&slot, Output::Media)
-                        || self.vod_progress_stalled(&slot)
+                        || self.vod_progress_stalled(session, &slot)
                     {
                         discard_generation(&mut slot).await;
+                        session.set_paced(false);
                     }
                     return Err(WatchError::Timeout);
                 }
@@ -2145,9 +2182,10 @@ impl WatchService {
                 // that is past its own deadline without media (or stopped making progress)
                 // is dead: it goes, and this request starts clean on its own clock.
                 if spawned_gen.is_none()
-                    && (self.stalled(&slot, Output::Media) || self.vod_progress_stalled(&slot))
+                    && (self.stalled(&slot, Output::Media) || self.vod_progress_stalled(session, &slot))
                 {
                     discard_generation(&mut slot).await;
+                    session.set_paced(false);
                 }
                 let highest = slot.dir.as_deref().and_then(highest_segment);
                 let alive = slot.child.as_mut().is_some_and(|c| !c.exited());
@@ -2259,10 +2297,14 @@ impl WatchService {
                     if !alive {
                         // A finished generation keeps its files but frees the FFmpeg slot.
                         slot.child.take();
+                        session.set_paced(false);
                     }
                     let raw = read_event_playlist(&dir).await?;
                     if !alive && !event_ended(&raw) {
                         return Err(WatchError::Failed);
+                    }
+                    if alive {
+                        pace_generation(hls::event_segments(&raw).as_deref(), session, &mut slot);
                     }
                     *session.last_playlist.lock().unwrap() = Some((slot.generation, raw.clone()));
                     return Ok(Some((slot.generation, dir, raw)));
@@ -2309,16 +2351,42 @@ impl WatchService {
         let deadline = Instant::now() + self.startup_deadline();
         loop {
             {
-                let slot = lock_slot_until(&session.slot, deadline).await?;
+                let mut slot = lock_slot_until(&session.slot, deadline).await?;
                 let Some(dir) = slot.dir.clone().filter(|_| slot.generation == generation) else {
                     return Err(WatchError::NotFound);
                 };
+                if let Some(n) = segment {
+                    slot.last_requested_segment = Some(n as usize);
+                }
                 let file = match segment {
                     Some(n) => dir.join(format!("{n}.m4s")),
                     None => dir.join("init.mp4"),
                 };
                 if regular_file(&file) {
+                    let event_segs = read_event_playlist(&dir)
+                        .await
+                        .ok()
+                        .and_then(|raw| hls::event_segments(&raw));
+                    if let (Some(n), Some(segs)) = (segment, event_segs.as_deref()) {
+                        prune_segments_behind(segs, &dir, n as usize);
+                    }
+                    pace_generation(event_segs.as_deref(), session, &mut slot);
                     return Ok(file);
+                }
+                // A segment already pruned behind the viewer (or past a finished child) will never reappear.
+                if let Some(n) = segment
+                    && highest_segment(&dir).is_some_and(|h| (n as usize) < h)
+                {
+                    return Err(WatchError::NotFound);
+                }
+                let alive = slot.child.as_mut().is_some_and(|c| !c.exited());
+                if !alive {
+                    slot.child = None;
+                    session.set_paced(false);
+                    return Err(WatchError::NotFound);
+                }
+                if session.is_paced() {
+                    session.set_paced(false);
                 }
             }
             if Instant::now() >= deadline {
@@ -2335,11 +2403,8 @@ impl WatchService {
 
     /// An unpaused VOD generation that has produced no new segment for an entire startup
     /// deadline while a viewer is waiting for a later segment.
-    fn vod_progress_stalled(&self, slot: &GenSlot) -> bool {
-        let Some(child) = slot.child.as_ref() else {
-            return false;
-        };
-        if child.is_paused() {
+    fn vod_progress_stalled(&self, session: &Session, slot: &GenSlot) -> bool {
+        if slot.child.is_none() || session.is_paced() {
             return false;
         }
         slot.last_progress
@@ -2371,6 +2436,7 @@ impl WatchService {
             return Err(WatchError::Timeout);
         }
         discard_generation(slot).await;
+        session.set_paced(false);
         slot.generation += 1;
         let dir = session.dir.join(format!("gen-{}", slot.generation));
         create_private_dir(&dir).map_err(|_| WatchError::Failed)?;
@@ -2442,40 +2508,49 @@ fn update_vod_progress(slot: &mut GenSlot, highest: Option<usize>) {
     }
 }
 
-/// Closed-loop lead pacing: pause `ffmpeg` when it gets more than `MAX_LEAD_SECS` ahead of
-/// the viewer's last requested segment, and resume when the lead falls under `RESUME_LEAD_SECS`.
-fn pace_vod_generation(segments: &[hls::Segment], slot: &mut GenSlot) {
+/// Closed-loop lead & disk pacing (VOD and Event, all OSes):
+/// - Releases the global `ffmpeg` semaphore permit immediately on early EOF while keeping
+///   already-written segments on disk.
+/// - Throttles the loopback relay feeding `ffmpeg` when lead exceeds `MAX_LEAD_SECS` or
+///   scratch `.m4s` disk usage exceeds `MAX_SCRATCH_BYTES` (with >= 2 segments of runway),
+///   and resumes below `RESUME_LEAD_SECS` and `RESUME_SCRATCH_BYTES`.
+fn pace_generation(segments: Option<&[hls::Segment]>, session: &Session, slot: &mut GenSlot) {
+    if slot.child.as_mut().is_some_and(Supervised::exited) {
+        slot.child = None;
+        session.set_paced(false);
+        return;
+    }
+    if slot.child.is_none() {
+        return;
+    }
     let Some(dir) = slot.dir.as_deref() else {
         return;
     };
-    let Some(child) = slot.child.as_mut() else {
-        return;
-    };
-    if child.exited() {
-        return;
-    }
-    let Some(highest) = highest_segment(dir) else {
-        return;
-    };
-    let Some(highest_seg) = segments.get(highest) else {
+    let Some((highest, scratch_bytes)) = scratch_stats(dir) else {
         return;
     };
     let anchor = slot.last_requested_segment.unwrap_or(slot.start_segment);
-    let Some(anchor_seg) = segments.get(anchor) else {
-        return;
-    };
-    let lead = (highest_seg.start + highest_seg.duration) - (anchor_seg.start + anchor_seg.duration);
-    if lead > MAX_LEAD_SECS {
-        child.pause();
-    } else if lead < RESUME_LEAD_SECS && child.is_paused() {
-        child.resume();
+    let lead = segments.and_then(|segs| {
+        let hi = segs.get(highest)?;
+        let lo = segs.get(anchor)?;
+        Some((hi.start + hi.duration) - (lo.start + lo.duration))
+    });
+    let over_lead = lead.is_some_and(|l| l > MAX_LEAD_SECS);
+    let over_bytes = highest > anchor.saturating_add(2) && scratch_bytes > MAX_SCRATCH_BYTES;
+    if over_lead || over_bytes {
+        session.set_paced(true);
+    } else if session.is_paced()
+        && lead.is_none_or(|l| l < RESUME_LEAD_SECS)
+        && scratch_bytes < RESUME_SCRATCH_BYTES
+    {
+        session.set_paced(false);
         slot.last_progress = Some((Some(highest), Instant::now()));
     }
 }
 
-/// Delete finished VOD `.m4s` files strictly older than `KEEP_BEHIND_SECS` behind segment `at`,
-/// keeping `init.mp4` intact so scratch disk stays bounded on long movies.
-fn prune_vod_behind(segments: &[hls::Segment], dir: &Path, at: usize) {
+/// Delete finished `.m4s` files strictly older than `KEEP_BEHIND_SECS` behind segment `at`,
+/// keeping `init.mp4` and `index.m3u8` intact so scratch disk stays bounded on long movies.
+fn prune_segments_behind(segments: &[hls::Segment], dir: &Path, at: usize) {
     let Some(cur) = segments.get(at) else {
         return;
     };
@@ -2554,6 +2629,7 @@ impl Session {
 async fn stop_generation(session: &Arc<Session>) -> bool {
     let mut slot = session.slot.lock().await;
     slot.failed_event = false;
+    session.set_paced(false);
     discard_generation(&mut slot).await
 }
 
@@ -2589,12 +2665,23 @@ pub(crate) fn regular_file(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file())
 }
 
+fn scratch_stats(dir: &Path) -> Option<(usize, u64)> {
+    let mut highest: Option<usize> = None;
+    let mut bytes = 0u64;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name();
+        if let Some(n) = name.to_str().and_then(|s| s.strip_suffix(".m4s")).and_then(|s| s.parse::<usize>().ok()) {
+            highest = Some(highest.map_or(n, |cur| cur.max(n)));
+            if let Ok(meta) = entry.metadata() {
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    highest.map(|h| (h, bytes))
+}
+
 fn highest_segment(dir: &Path) -> Option<usize> {
-    std::fs::read_dir(dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".m4s")?.parse::<usize>().ok())
-        .max()
+    scratch_stats(dir).map(|(h, _)| h)
 }
 
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {

@@ -1709,7 +1709,7 @@ impl VelvetDb {
     }
 
     pub async fn clear_work_schedule(&self, work_id: i64) -> Result<bool> {
-        let conn = self.lock_conn().await?;
+        let conn = self.lock_write_conn().await?;
         let n = conn
             .execute("DELETE FROM work_schedule WHERE work_id = ?1", (work_id,))
             .await?;

@@ -547,20 +547,12 @@ to clearly secondary lines.
 **Don't:** show stack traces, raw status codes or jargon as the headline. Don't switch to a stock
 Android/browser error look.
 
-### 6.6 Title card, poster, GitHub & social collateral
+### 6.6 Title card, GitHub & social collateral
 
-- **Title card** (`velvet-titlecard-16x9.svg`): the `V` alone, centered, on the oxblood drape, with
-  CinemaScope matte guides and a micro-caps caption, **THE PROJECTION ROOM**.
-- **Poster** (`velvet-poster-2x3.svg`): the monumental `V`, a projector beam and center light seam,
-  pleats, 35mm grain, a proscenium frame with registration ticks, a header (*PROJECTION ROOM ·
-  EDITION II*), the tagline (*PRIVATE LIVING ROOM CINEMA*) and a technical colophon. All text is
-  outlined, tracked sans micro-caps in champagne/stone. **No wordmark.**
-- **Social / Open Graph:** use the title card for 16:9 slots and the poster for 2:3. For wide
-  banners that need the name, use the wordmark on an oxblood drape, never the `V` alongside it.
-- **GitHub README:** the outlined lowercase `velvet` wordmark SVG (`<picture>` switching between `velvet-wordmark-dark.svg` and `velvet-wordmark-light.svg`), with accessible `alt="Velvet"`. Badges use
-  brand tokens only. Theatrical Oxblood `#5C1420` is the one seal (license), because a README is a
-  brand/social surface. Then Smoked Espresso `#12100E` (brain), Warm Basalt `#1C1815` (ranker,
-  plugins) and Quiet Champagne `#E9DABB` (TV client, where shields.io renders dark text). No
+- **Title card / Open Graph** (`velvet-titlecard-16x9.svg`, rendered to `site/public/assets/brand/og-titlecard.png`): the horizontal lockup (Notched Swatch + `Fraunces` Soft SemiBold `velvet`) centered inside a matte safe frame over the debossed Velvet Oxblood nap ground.
+- **GitHub README:** the horizontal lockup SVG (`<picture>` switching between `velvet-lockup-dark.svg` and `velvet-lockup-light.svg`), with accessible `alt="Velvet"`. Badges use
+  brand tokens only: Velvet Oxblood `#5C1420` (licenses), Smoked Espresso `#12100E` (brain), Warm Basalt `#1C1815` (ranker,
+  plugins), and Quiet Champagne `#E9DABB` (TV client, where shields.io renders dark text). No
   ecosystem or rainbow colors.
 - **Writing about Velvet:** **Velvet** (capitalized) in prose, never `VELVET` or `velvet` outside the
   wordmark itself.

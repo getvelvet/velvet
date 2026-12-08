@@ -74,6 +74,7 @@ struct Lease {
     started_at: Instant,
     expires: Instant,
     playback_id: Option<String>,
+    owner: Option<String>,
 }
 
 #[derive(Default)]
@@ -175,18 +176,50 @@ impl DebridRoutes {
         }
     }
 
+    /// Renew `lease_id` only if its recorded owner matches `caller_owner` (or both are open-LAN).
+    pub(crate) fn renew_for(&self, lease_id: uuid::Uuid, caller_owner: Option<&str>) {
+        let now = Instant::now();
+        for route in self.0.lock().unwrap().values_mut() {
+            if let Some(lease) = route.leases.get_mut(&lease_id)
+                && lease.expires > now
+                && lease.owner.as_deref() == caller_owner
+            {
+                lease.expires = now + PLAY_LEASE;
+            }
+        }
+    }
+
     pub(crate) fn release(&self, lease_id: uuid::Uuid) {
         for route in self.0.lock().unwrap().values_mut() {
             route.leases.remove(&lease_id);
         }
     }
 
-    pub(crate) fn release_failed_attempt(&self, playback_id: &str) {
+    /// Release `lease_id` only if its recorded owner matches `caller_owner` (or both are open-LAN).
+    pub(crate) fn release_for(&self, lease_id: uuid::Uuid, caller_owner: Option<&str>) {
         for route in self.0.lock().unwrap().values_mut() {
-            route
+            if route
                 .leases
-                .retain(|_, lease| lease.playback_id.as_deref() != Some(playback_id));
+                .get(&lease_id)
+                .is_some_and(|lease| lease.owner.as_deref() == caller_owner)
+            {
+                route.leases.remove(&lease_id);
+            }
         }
+    }
+
+    pub(crate) fn release_failed_attempt_for(&self, playback_id: &str, caller_owner: Option<&str>) {
+        for route in self.0.lock().unwrap().values_mut() {
+            route.leases.retain(|_, lease| {
+                !(lease.playback_id.as_deref() == Some(playback_id)
+                    && lease.owner.as_deref() == caller_owner)
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_failed_attempt(&self, playback_id: &str) {
+        self.release_failed_attempt_for(playback_id, None);
     }
 }
 
@@ -202,11 +235,22 @@ struct ReservationInner {
 pub(crate) struct Reservation(Arc<ReservationInner>);
 
 impl Reservation {
+    #[cfg(test)]
     pub(crate) fn commit(
         self,
         viewer: &Viewer<'_>,
         playback_id: Option<&str>,
         prefetch: bool,
+    ) -> uuid::Uuid {
+        self.commit_owned(viewer, playback_id, prefetch, None)
+    }
+
+    pub(crate) fn commit_owned(
+        self,
+        viewer: &Viewer<'_>,
+        playback_id: Option<&str>,
+        prefetch: bool,
+        owner: Option<&str>,
     ) -> uuid::Uuid {
         let mut routes = self.0.routes.lock().unwrap();
         let route = routes.get_mut(&self.0.provider).unwrap();
@@ -226,6 +270,7 @@ impl Reservation {
                         INITIAL_PLAY_LEASE
                     },
                 playback_id: playback_id.map(str::to_owned),
+                owner: owner.map(str::to_owned),
             },
         );
         if !self

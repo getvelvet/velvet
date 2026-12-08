@@ -650,6 +650,7 @@ class MainActivity :
         engine = null
         navSounds?.release()
         navSounds = null
+        playback.shutdown()
         artwork.shutdown()
         brain.shutdown()
         chapterExecutor.shutdownNow()
@@ -1112,12 +1113,26 @@ class MainActivity :
         window.attributes = attrs
     }
 
+    private fun probeLiveHdr10(): Boolean {
+        @Suppress("DEPRECATION")
+        val hdrTypes = try {
+            profileDisplay()?.hdrCapabilities?.supportedHdrTypes
+        } catch (_: IllegalStateException) {
+            // Android can consult the active mode when reading HDR capabilities.
+            null
+        }
+        return hdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_HDR10) == true
+    }
+
     private fun probeCodecs(): CodecSupport {
+        // HDMI display HDR10 capability changes when a box moves between panels or HDMI settings;
+        // always probe it live while keeping static SoC decoder codecs cached per Build.FINGERPRINT.
+        val hdr10 = probeLiveHdr10()
         val prefs = preferences()
         val fp = Build.FINGERPRINT.orEmpty()
         if (fp.isNotEmpty() && prefs.getString(PREF_CODEC_CACHE_FP, null) == fp) {
             val cachedMask = prefs.getInt(PREF_CODEC_CACHE_MASK, -1)
-            if (cachedMask >= 0) return DeviceProfiles.decodeCodecSupport(cachedMask)
+            if (cachedMask >= 0) return DeviceProfiles.decodeCodecSupport(cachedMask).copy(hdr10 = hdr10)
         }
         val decoders = runCatching {
             MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filterNot { it.isEncoder }
@@ -1150,24 +1165,17 @@ class MainActivity :
                 }
             }
         }.getOrDefault(false)
-        @Suppress("DEPRECATION")
-        val hdrTypes = try {
-            profileDisplay()?.hdrCapabilities?.supportedHdrTypes
-        } catch (_: IllegalStateException) {
-            // Android can consult the active mode when reading HDR capabilities.
-            null
-        }
         val probed = CodecSupport(
             hevc = MediaFormat.MIMETYPE_VIDEO_HEVC in types,
             av1 = "video/av01" in types,
             dolbyVision = "video/dolby-vision" in types,
-            hdr10 = hdrTypes?.contains(Display.HdrCapabilities.HDR_TYPE_HDR10) == true,
+            hdr10 = hdr10,
             hi10pHw = hi10pHw,
         )
         if (fp.isNotEmpty()) {
             prefs.edit()
                 .putString(PREF_CODEC_CACHE_FP, fp)
-                .putInt(PREF_CODEC_CACHE_MASK, DeviceProfiles.encodeCodecSupport(probed))
+                .putInt(PREF_CODEC_CACHE_MASK, DeviceProfiles.encodeCodecSupport(probed.copy(hdr10 = false)))
                 .apply()
         }
         return probed
@@ -2245,7 +2253,12 @@ class MainActivity :
         val defaultCaptions = CaptionSettings()
         saveNavSound(NavSound.DEFAULT)
         saveTrayHintUses(0)
-        preferences().edit().remove(PREF_LIGHTS_OUT).remove(PREF_LIGHTS_OUT_PENDING).apply()
+        preferences().edit()
+            .remove(PREF_LIGHTS_OUT)
+            .remove(PREF_LIGHTS_OUT_PENDING)
+            .remove(PREF_CODEC_CACHE_FP)
+            .remove(PREF_CODEC_CACHE_MASK)
+            .apply()
         // Lights out is the household's: a TV reset takes the shared value back, not 11 PM.
         syncHouseholdPrefs()
         saveCaptionSettings(defaultCaptions)
@@ -2296,6 +2309,7 @@ class MainActivity :
         val view = engineView ?: return
         engineView = null
         engine = null
+        view.destroyEngine()
         root.removeView(view)
         attachFallback(reason)
     }

@@ -70,65 +70,125 @@ internal class MkvIgnitionController(
     internal class PreopenedRange(
         val url: String,
         val position: Long,
+        private val awaitTimeoutMs: Long = PREOPEN_AWAIT_MS,
     ) {
+        private val lock = Any()
         private val ready = CountDownLatch(1)
-        private val claimed = AtomicBoolean(false)
-        private val cancelled = AtomicBoolean(false)
 
-        @Volatile var dataSource: HttpDataSource? = null
-        @Volatile var openResult: Long = C.LENGTH_UNSET.toLong()
-        @Volatile var error: Throwable? = null
+        // All state transitions below are guarded by `lock`.
+        private var state: State = State.OPENING
+        private var dataSource: HttpDataSource? = null
+        private var openResult: Long = C.LENGTH_UNSET.toLong()
+        var error: Throwable? = null
+            private set
+
+        private enum class State {
+            OPENING,
+            READY,
+            CLAIMED,
+            CLOSED,
+        }
 
         fun start(factory: HttpDataSource.Factory, executor: java.util.concurrent.Executor) {
-            executor.execute {
-                if (cancelled.get()) {
-                    ready.countDown()
-                    return@execute
-                }
-                val ds = factory.createDataSource()
-                try {
-                    val spec = DataSpec.Builder()
-                        .setUri(Uri.parse(url))
-                        .setPosition(position)
-                        .setLength(C.LENGTH_UNSET.toLong())
-                        .build()
-                    val ret = ds.open(spec)
-                    if (cancelled.get()) {
-                        runCatching { ds.close() }
-                    } else {
-                        dataSource = ds
-                        openResult = ret
+            val shouldRun = synchronized(lock) { state == State.OPENING }
+            if (!shouldRun) {
+                ready.countDown()
+                return
+            }
+            try {
+                executor.execute {
+                    val stillOpening = synchronized(lock) { state == State.OPENING }
+                    if (!stillOpening) {
+                        ready.countDown()
+                        return@execute
                     }
-                } catch (t: Throwable) {
-                    runCatching { ds.close() }
-                    error = t
-                } finally {
-                    ready.countDown()
+                    val ds = factory.createDataSource()
+                    var closeAfterUnlock = false
+                    try {
+                        val spec = DataSpec.Builder()
+                            .setUri(Uri.parse(url))
+                            .setPosition(position)
+                            .setLength(C.LENGTH_UNSET.toLong())
+                            .build()
+                        val ret = ds.open(spec)
+                        synchronized(lock) {
+                            if (state == State.OPENING) {
+                                dataSource = ds
+                                openResult = ret
+                                state = State.READY
+                            } else {
+                                // Cancelled or timed-out claim already moved state to CLOSED.
+                                closeAfterUnlock = true
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        closeAfterUnlock = true
+                        synchronized(lock) {
+                            error = t
+                            if (state == State.OPENING) state = State.CLOSED
+                        }
+                    } finally {
+                        ready.countDown()
+                        if (closeAfterUnlock) {
+                            runCatching { ds.close() }
+                        }
+                    }
                 }
+            } catch (t: Throwable) {
+                synchronized(lock) {
+                    error = t
+                    if (state == State.OPENING) state = State.CLOSED
+                }
+                ready.countDown()
             }
         }
 
         /** Claims the pre-opened [HttpDataSource] if it matches `(url, position)`. */
         fun claim(reqUrl: String, reqPos: Long): Pair<HttpDataSource, Long>? {
             if (reqUrl != url || reqPos != position) return null
-            if (!claimed.compareAndSet(false, true)) return null
-            runCatching { ready.await(PREOPEN_AWAIT_MS, TimeUnit.MILLISECONDS) }
-            val ds = dataSource
-            if (ds != null && !cancelled.get()) {
-                dataSource = null
-                return ds to openResult
+            val completed = runCatching { ready.await(awaitTimeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            var toClose: HttpDataSource? = null
+            val result = synchronized(lock) {
+                if (completed && state == State.READY) {
+                    val ds = dataSource
+                    dataSource = null
+                    if (ds != null) {
+                        state = State.CLAIMED
+                        ds to openResult
+                    } else {
+                        state = State.CLOSED
+                        null
+                    }
+                } else {
+                    if (state == State.OPENING || state == State.READY) {
+                        toClose = dataSource
+                        dataSource = null
+                        state = State.CLOSED
+                    }
+                    null
+                }
             }
-            return null
+            if (toClose != null) {
+                runCatching { toClose!!.close() }
+            }
+            return result
         }
 
         fun cancel() {
-            cancelled.set(true)
-            if (claimed.compareAndSet(false, true)) {
-                val ds = dataSource
-                dataSource = null
-                if (ds != null) {
-                    runCatching { ds.close() }
+            val toClose = synchronized(lock) {
+                if (state == State.CLAIMED || state == State.CLOSED) {
+                    null
+                } else {
+                    val ds = dataSource
+                    dataSource = null
+                    state = State.CLOSED
+                    ds
                 }
+            }
+            // Wake any thread blocked inside `claim()` immediately instead of waiting out the timeout.
+            ready.countDown()
+            if (toClose != null) {
+                runCatching { toClose.close() }
             }
         }
 
@@ -259,10 +319,12 @@ internal class MkvIgnitionController(
 
     /** Starts loading a disk capsule off the main thread in parallel with `/api/v1/streams/play`. */
     fun prefetchCapsuleAsync(capsuleKey: String?) {
-        if (capsuleKey == null) return
+        if (capsuleKey == null || bgExecutor.isShutdown) return
         if (cache.peekMemory(capsuleKey) != null) return
-        bgExecutor.execute {
-            runCatching { loadAndUpgradeCapsule(capsuleKey) }
+        runCatching {
+            bgExecutor.execute {
+                runCatching { loadAndUpgradeCapsule(capsuleKey) }
+            }
         }
     }
 
@@ -339,7 +401,7 @@ internal class MkvIgnitionController(
 
         // Start speculative continuation GET in parallel with ExoPlayer tracks + vdec init!
         val factory = upstreamFactoryRef
-        if (preopenOffset != null && factory != null) {
+        if (preopenOffset != null && factory != null && !bgExecutor.isShutdown) {
             val pre = PreopenedRange(url, preopenOffset)
             session.preopenedRange = pre
             pre.start(factory, bgExecutor)
@@ -415,9 +477,14 @@ internal class MkvIgnitionController(
             session.deferredSeekMap?.markUnavailable()
             return
         }
+        if (bgExecutor.isShutdown) {
+            session.deferredSeekMap?.markUnavailable()
+            return
+        }
         if (!session.cuesHydrationStarted.compareAndSet(false, true)) return
 
-        bgExecutor.execute {
+        try {
+            bgExecutor.execute {
             val map = session.deferredSeekMap
             try {
                 val headInfo = MkvEbmlParser.parseHead(head, total)
@@ -473,6 +540,9 @@ internal class MkvIgnitionController(
                 map?.markUnavailable()
             }
         }
+        } catch (_: Throwable) {
+            session.deferredSeekMap?.markUnavailable()
+        }
     }
 
     fun clearSession() {
@@ -480,6 +550,15 @@ internal class MkvIgnitionController(
         activeSession?.deferredSeekMap?.markUnavailable()
         activeSession = null
     }
+
+    /** Shuts down background executors and releases any active pre-opened upstream socket. */
+    fun release() {
+        clearSession()
+        bgExecutor.shutdownNow()
+        cache.release()
+    }
+
+    internal fun isReleased(): Boolean = bgExecutor.isShutdown && cache.isReleased()
 
     fun currentSummary(): String = activeSession?.summary() ?: "capsule=none"
 
@@ -600,8 +679,11 @@ internal class MkvIgnitionCache(
 
     fun saveAsync(capsule: MkvIgnitionCapsule) {
         synchronized(memLock) { memLru[capsule.key] = capsule }
-        ioExecutor.execute {
-            runCatching { saveBlocking(capsule) }
+        if (ioExecutor.isShutdown) return
+        runCatching {
+            ioExecutor.execute {
+                runCatching { saveBlocking(capsule) }
+            }
         }
     }
 
@@ -621,10 +703,19 @@ internal class MkvIgnitionCache(
 
     fun invalidate(key: String) {
         synchronized(memLock) { memLru.remove(key) }
-        ioExecutor.execute {
-            runCatching { fileFor(key).delete() }
+        if (ioExecutor.isShutdown) return
+        runCatching {
+            ioExecutor.execute {
+                runCatching { fileFor(key).delete() }
+            }
         }
     }
+
+    fun release() {
+        ioExecutor.shutdown()
+    }
+
+    internal fun isReleased(): Boolean = ioExecutor.isShutdown
 
     private fun fileFor(key: String): File {
         val digest = MessageDigest.getInstance("SHA-256").digest(key.toByteArray(Charsets.UTF_8))

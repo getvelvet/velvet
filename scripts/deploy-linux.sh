@@ -57,7 +57,13 @@ fi
 echo "==> Syncing binary, WIT plugins, and web-remote to $REMOTE_HOST..."
 shopt -s nullglob
 plugins=("$PLUGIN_DIST"/*.component.wasm)
-web_assets=("$ROOT"/web-remote/*)
+web_assets=()
+for entry in "$ROOT"/web-remote/*; do
+  case "$(basename -- "$entry")" in
+    *.test.*) continue ;;
+  esac
+  web_assets+=("$entry")
+done
 shopt -u nullglob
 
 if [ "${#plugins[@]}" -eq 0 ]; then
@@ -89,17 +95,21 @@ ssh -- "$REMOTE_HOST" sh -eu -s -- "$STAGE_REL" <<'EOF'
 stage="$HOME/$1"
 share="$HOME/.local/share/velvet"
 chmod +x -- "$stage/velvet-brain"
-rm -rf -- "$share/plugins.old" "$share/web-remote.old"
-if [ -d "$share/plugins" ]; then
-  mv -- "$share/plugins" "$share/plugins.old"
-fi
+mkdir -p -- "$share/plugins"
+# Replace only the built-in plugins staged here so user-installed companion
+# provider-pack plugins in $share/plugins remain intact.
+for f in "$stage"/plugins/*.component.wasm; do
+  [ -f "$f" ] || continue
+  mv -f -- "$f" "$share/plugins/$(basename -- "$f")"
+done
+find "$stage/web-remote" -type f -name '*.test.*' -delete
+rm -rf -- "$share/web-remote.old"
 if [ -d "$share/web-remote" ]; then
   mv -- "$share/web-remote" "$share/web-remote.old"
 fi
-mv -- "$stage/plugins" "$share/plugins"
 mv -- "$stage/web-remote" "$share/web-remote"
 mv -- "$stage/velvet-brain" "$HOME/.local/bin/velvet-brain"
-rm -rf -- "$share/plugins.old" "$share/web-remote.old" "$stage"
+rm -rf -- "$share/web-remote.old" "$stage"
 EOF
 
 trap - EXIT

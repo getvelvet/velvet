@@ -82,11 +82,18 @@ test("webhook answers ping and ignores other events, actions, and repositories w
   const app = createApp();
   app.github.addPull(7, SHA_A, ADA, [{ author: ADA }]);
   assert.deepEqual(await bodyOf(deliver(app, { zen: "hi" }, { event: "ping" })), { ok: true, pong: true });
-  for (const event of ["push", "issues", "check_run", "installation"]) {
+  for (const event of ["push", "issues", "installation"]) {
     const response = await deliver(app, pullEvent(app, 7), { event });
     assert.equal(response.status, 200);
     assert.equal((await bodyOf(response)).ignored, `event:${event}`);
   }
+  const ignoredCheckRun = await deliver(
+    app,
+    { action: "created", check_run: { head_sha: SHA_A, name: "Velvet CLA" }, repository: { full_name: "getvelvet/velvet" }, installation: { id: 99 } },
+    { event: "check_run" },
+  );
+  assert.equal(ignoredCheckRun.status, 200);
+  assert.equal((await bodyOf(ignoredCheckRun)).ignored, "action:created");
   for (const action of ["labeled", "edited", "assigned", "review_requested"]) {
     const response = await deliver(app, pullEvent(app, 7, action));
     assert.equal(response.status, 200);
@@ -1013,7 +1020,10 @@ test("a covered focus PR omitted by an incomplete open-PR scan fails closed inst
     return baseFetch(input, init);
   };
   const response = await deliver(app, pullEvent(app, 52));
-  assert.equal((await bodyOf(response)).conclusion, "action_required");
+  assert.equal(response.status, 503, "incomplete scan must return non-200 so valid PRs are not silently stranded");
+  const body = await bodyOf(response);
+  assert.equal(body.error, "scan_incomplete");
+  assert.equal(body.conclusion, "action_required");
   assert.equal(app.github.checkFor(SHA_A)[0]!.conclusion, "action_required", "incomplete scan must never certify success while unseen siblings may exist");
 });
 
@@ -1040,8 +1050,77 @@ test("a truncated open-PR scan that finds no matching PRs fails closed instead o
     return baseFetch(input, init);
   };
   const closeRes = await deliver(app, pullEvent(app, 54, "closed"));
-  assert.equal(closeRes.status, 200);
+  assert.equal(closeRes.status, 503, "truncated close scan must return 503 instead of silently returning 200");
   assert.equal(app.github.checkFor(SHA_A)[0]!.conclusion, "action_required", "truncated scan with 0 matches must reset existing green check");
+});
+
+test("D5-04: check_run rerequested re-evaluates the commit and recovers from scanIncomplete or new signatures", async () => {
+  const app = createApp();
+  app.github.addPull(60, SHA_A, OWNER, [{ author: OWNER }]);
+
+  // First delivery hits an incomplete open-PR scan -> fails closed with 503.
+  const baseFetch = app.github.fetch;
+  let omitScan = true;
+  app.deps.fetch = async (input, init) => {
+    if (omitScan && /\/pulls\?state=open/.test(input)) {
+      return new Response("[]", { status: 200, headers: { "Content-Type": "application/json" } });
+    }
+    return baseFetch(input, init);
+  };
+  const first = await deliver(app, pullEvent(app, 60));
+  assert.equal(first.status, 503);
+  assert.equal(app.github.checkFor(SHA_A)[0]!.conclusion, "action_required");
+
+  // Once the open-PR list settles, clicking Re-run on GitHub sends check_run rerequested (even with empty pull_requests and uppercase SHA).
+  omitScan = false;
+  const rerun = await deliver(
+    app,
+    {
+      action: "rerequested",
+      check_run: { head_sha: SHA_A.toUpperCase(), name: "Velvet CLA", app: { id: 424242 }, pull_requests: [] },
+      repository: { full_name: "getvelvet/velvet" },
+      installation: { id: 99 },
+    },
+    { event: "check_run" },
+  );
+  assert.equal(rerun.status, 200);
+  assert.deepEqual(await bodyOf(rerun), { ok: true, sha: SHA_A, conclusion: "success" });
+  assert.equal(app.github.checkFor(SHA_A)[0]!.conclusion, "success");
+
+  // A rerequested check_run belonging to a different check/app is ignored cleanly.
+  const other = await deliver(
+    app,
+    {
+      action: "rerequested",
+      check_run: { head_sha: SHA_A, name: "CI Build", app: { id: 99999 }, pull_requests: [] },
+      repository: { full_name: "getvelvet/velvet" },
+      installation: { id: 99 },
+    },
+    { event: "check_run" },
+  );
+  assert.equal(other.status, 200);
+  assert.equal((await bodyOf(other)).ignored, "check_run:other");
+});
+
+test("D5-02: hostile git author names, trailers, and emails cannot inject Markdown links, images, HTML, or @mentions", async () => {
+  const app = createApp();
+  markSigned(app, ADA);
+  const hostileName = "[Click me](https://evil.example) ![](https://evil.example/px.png) <img src=x> @0xBreadguy `break`";
+  app.github.addPull(61, SHA_A, ADA, [
+    { author: ADA, message: `Fix\n\nCo-authored-by: ${hostileName} <noreply@anthropic.com>\nCo-authored-by: ${hostileName}\nCo-authored-by: x <a@b\`[phish](https://evil.example)\`>` },
+    { author: null, email: "", name: hostileName },
+  ]);
+  const response = await deliver(app, pullEvent(app, 61));
+  assert.equal(response.status, 200);
+  const summary = app.github.checkFor(SHA_A)[0]!.output.summary;
+  const comment = app.github.comments.get(61)![0]!.body;
+  for (const output of [summary, comment]) {
+    assert.ok(!output.includes("[Click me]("), "no injected Markdown link");
+    assert.ok(!output.includes("![]("), "no injected Markdown image");
+    assert.ok(!output.includes("<img"), "no injected HTML");
+    assert.ok(!output.includes("@0xBreadguy"), "no injected @mention");
+    assert.ok(!output.includes("[phish]("), "no backtick breakout from malformed email");
+  }
 });
 
 test("a bot-opened pull request with an unsigned human co-author waits on that human", async () => {

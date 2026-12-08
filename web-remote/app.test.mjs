@@ -5814,3 +5814,504 @@ test("Appearance felt color picker persists choice, stays steady with Adaptive o
   await settle();
   assert.equal(api.dyeView.dye, "teal");
 });
+
+test("D5-01: Watch Here online subtitle search sends SubtitleSearchRequest, parses SRT commas, and leaves #watch-subs enabled", async () => {
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+  const subtitleBodies = [];
+  const noSubsSession = {
+    ...SESSION,
+    sid: "s1",
+    media_id: "series:95396",
+    season: 1,
+    episode: 2,
+    preferred_subtitle_lang: "es",
+    subtitles: [],
+  };
+  const routes = catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", command_id: "c1", state: "confirmed", watch: noSubsSession }],
+    "GET /api/v1/watch/s1": () => [200, noSubsSession],
+    "POST /api/v1/subtitles/search": (body) => {
+      subtitleBodies.push(body);
+      return [200, {
+        elapsed_ms: 12,
+        subtitles: [{
+          id: "os-1",
+          provider: "OpenSubtitles",
+          language: "es",
+          language_name: "Spanish",
+          label: "Español (OpenSubtitles)",
+          format: "srt",
+          mime_type: "application/x-subrip",
+          url: "/api/v1/subtitles/file/ticket-es.srt",
+          hearing_impaired: false,
+          forced: false,
+          sync_id: "sync-42",
+        }],
+      }];
+    },
+    "GET /api/v1/media/al%3A999": () => [200, {
+      id: "al:999",
+      kind: "anime",
+      ids: { imdb: "tt1234567", tmdb: 55555, trakt: null },
+      title: "Frieren",
+    }],
+  });
+
+  const { remote } = await caught(routes, { dom: true });
+  const { api } = remote;
+
+  // SRT comma timestamps, whitespace-only blank lines, compact arrows, NOTE/STYLE/REGION, line clamping, and ASS/SSA parse cleanly.
+  assert.equal(api.parseVttTimestamp("00:01:23,456"), 83.456);
+  assert.equal(api.parseVttTimestamp("01:02:03,005"), 3723.005);
+  const parsedSrt = api.parseWebVtt("\uFEFF1\r\n00:01:23,456 --> 00:01:26,789\r\nHello SRT\r\n   \t \r\n2\r\n00:02:00,000-->00:02:02,500\r\nCompact arrow\r\n");
+  assert.equal(parsedSrt.cues.length, 2);
+  assert.equal(parsedSrt.cues[0].start, 83.456);
+  assert.equal(parsedSrt.cues[0].end, 86.789);
+  assert.equal(parsedSrt.cues[0].text, "Hello SRT");
+  assert.equal(parsedSrt.cues[1].start, 120);
+  assert.equal(parsedSrt.cues[1].end, 122.5);
+  assert.equal(parsedSrt.cues[1].text, "Compact arrow");
+
+  // NOTE/STYLE/REGION blocks are skipped (while NOTE velvet metadata is kept), and out-of-range line:110% is clamped.
+  const parsedVtt = api.parseWebVtt([
+    "WEBVTT",
+    "",
+    "NOTE velvet from=0 until=60 complete=1",
+    "00:00:01.000 --> 00:00:02.000",
+    "Should not become a cue",
+    "",
+    "STYLE",
+    "::cue { color: white; /* 00:00:01.000 --> 00:00:02.000 */ }",
+    "",
+    "REGION",
+    "id:r1",
+    "",
+    "00:00:05.000 --> 00:00:08.000 line:110% align:center",
+    "Clamped cue",
+  ].join("\n"));
+  assert.deepEqual(plain(parsedVtt.note), { from: 0, until: 60, complete: true });
+  assert.equal(parsedVtt.cues.length, 1);
+  assert.equal(parsedVtt.cues[0].text, "Clamped cue");
+  assert.equal(parsedVtt.cues[0].line.value, 100);
+
+  // makeVttCue guards throwing browser setters so one bad cue never aborts the track.
+  const prevCue = remote.sandbox.VTTCue;
+  remote.sandbox.VTTCue = class {
+    constructor(s, e, t) { this.startTime = s; this.endTime = e; this.text = t; }
+    set line(_v) { throw new Error("IndexSizeError"); }
+    set align(_v) { throw new Error("TypeError"); }
+  };
+  try {
+    const safeCue = api.makeVttCue({ start: 1, end: 4, line: { value: 110, pct: true }, align: "center", text: "Still renders" }, 0);
+    assert.equal(safeCue.text, "Still renders");
+  } finally {
+    remote.sandbox.VTTCue = prevCue;
+  }
+
+  // ASS/SSA Dialogue parsing strips override tags, converts \N/\n/\h, preserves commas, and skips vector drawings.
+  const parsedAss = api.parseWebVtt([
+    "[Script Info]",
+    "Title: Test Anime",
+    "",
+    "[Events]",
+    "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+    "Dialogue: 0,0:00:10.50,0:00:14.25,Default,,0,0,0,,{\\an8\\i1}Hello, world!\\NSecond\\hline",
+    "Dialogue: 0,0:00:15.00,0:00:16.00,Signs,,0,0,0,,{\\p1}m 0 0 l 100 0 100 100",
+    "Dialogue: 0,0:00:20.00,0:00:22.00,Default,,0,0,0,,Line 1\\nLine 2",
+  ].join("\n"));
+  assert.equal(parsedAss.cues.length, 2);
+  assert.equal(parsedAss.cues[0].start, 10.5);
+  assert.equal(parsedAss.cues[0].end, 14.25);
+  assert.equal(parsedAss.cues[0].text, "Hello, world!\nSecond line");
+  assert.equal(parsedAss.cues[1].text, "Line 1\nLine 2");
+
+  // cuesToWebVtt produces valid WebVTT for the <track> fallback path.
+  const vttOut = api.cuesToWebVtt(parsedAss.cues, 0);
+  assert.match(vttOut, /^WEBVTT\n\n00:00:10\.500 --> 00:00:14\.250\nHello, world!\nSecond line/);
+
+  // SubtitleSearchRequest builder handles movies, series, and IMDb IDs cleanly.
+  assert.deepEqual(
+    plain(api.subtitleSearchRequestFor({ media_id: "movie:603", season: 1, episode: 1 }, "en")),
+    { kind: "movie", tmdb_id: 603, languages: ["en"] },
+  );
+  assert.deepEqual(
+    plain(api.subtitleSearchRequestFor({ media_id: "series:tt0903747", season: 2, episode: 4 }, "fr")),
+    { kind: "series", imdb_id: "tt0903747", season: 2, episode: 4, languages: ["fr"] },
+  );
+
+  // With 0 embedded subtitles, #watch-subs stays enabled because online search is available.
+  const subsChip = remote.elementById("watch-subs");
+  assert.notEqual(subsChip.getAttribute("aria-disabled"), "true", "#watch-subs must not be aria-disabled when online search is available");
+
+  // Clicking Find online subtitles sends valid SubtitleSearchRequest (kind + tmdb_id + season + episode + languages).
+  await api.searchOnlineSubtitles();
+  assert.equal(subtitleBodies.length, 1);
+  assert.deepEqual(plain(subtitleBodies[0]), {
+    kind: "series",
+    tmdb_id: 95396,
+    season: 1,
+    episode: 2,
+    languages: ["es"],
+  });
+  assert.equal(api.watchState.session.subtitles.length, 1);
+  assert.equal(api.watchState.session.subtitles[0].vtt_url, "/api/v1/subtitles/file/ticket-es.srt?sync=sync-42");
+  assert.equal(api.watchState.session.subtitles[0].detail, "OpenSubtitles");
+
+  // Native AniList media_id falls back to /api/v1/media/{id} to resolve imdb_id/tmdb_id.
+  api.watchState.session.media_id = "al:999";
+  api.watchState.session.season = 1;
+  api.watchState.session.episode = 3;
+  await api.searchOnlineSubtitles();
+  assert.equal(subtitleBodies.length, 2);
+  assert.deepEqual(plain(subtitleBodies[1]), {
+    kind: "anime",
+    imdb_id: "tt1234567",
+    tmdb_id: 55555,
+    season: 1,
+    episode: 3,
+    languages: ["es"],
+  });
+  remote.elementById("watch-stop").dispatch("click");
+
+  // Fallback <track> path (no addTextTrack/VTTCue) converts non-VTT SRT/ASS to a WEBVTT Blob URL.
+  const blobContents = [];
+  const trackNoSubs = {
+    ...SESSION,
+    sid: "s1",
+    subtitles: [{ id: 7, label: "Anime ASS", lang: "en", format: "ass", vtt_url: "/api/v1/subtitles/file/anime.ass" }],
+    auto_subtitle: 7,
+  };
+  const fallback = await caught(catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", command_id: "c1", state: "confirmed", watch: trackNoSubs }],
+    "GET /api/v1/watch/s1": () => [200, trackNoSubs],
+    "GET /api/v1/subtitles/file/anime.ass": () => [200, "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,{\\i1}Sub line"],
+  }), {
+    dom: true,
+    globals: {
+      Blob: class { constructor(parts, opts) { this.parts = parts; this.type = opts?.type; } },
+      URL: Object.assign(URL, {
+        createObjectURL(blob) { blobContents.push(blob); return "blob:vtt-converted"; },
+        revokeObjectURL() {},
+      }),
+    },
+  });
+  await settle();
+  assert.equal(blobContents.length, 1);
+  assert.equal(blobContents[0].type, "text/vtt");
+  assert.match(blobContents[0].parts[0], /^WEBVTT\n\n00:00:01\.000 --> 00:00:03\.500\nSub line/);
+  assert.equal(fallback.remote.api.watchState.activeTrackEl.src, "blob:vtt-converted");
+  fallback.remote.elementById("watch-stop").dispatch("click");
+});
+
+test("V5-01: Settings setup token gate 'Use 6-digit Phone Pairing' opens pairing sheet without ReferenceError and keeps manual entry open", async () => {
+  const { remote } = watchRemote(catchRoutes({
+    "GET /api/v1/pairing": () => [200, { brain_name: "Home Brain", lan_url: "http://192.168.1.5:7420", pair_code: "654321" }],
+    "GET /health": () => [200, { ok: true }],
+  }), { dom: true });
+  const setupSheet = remote.elementById("setup-sheet");
+  const pairingSheet = remote.elementById("pairing-sheet");
+  setupSheet.showModal();
+  assert.equal(setupSheet.open, true);
+
+  assert.doesNotThrow(() => {
+    remote.elementById("setup-open-pairing").dispatch("click");
+  });
+  await settle();
+  assert.equal(setupSheet.open, false);
+  assert.equal(pairingSheet.open, true);
+  assert.equal(remote.elementById("pair-manual").open, true, "loadPairing resolving with a pair_code must not snap manual entry shut");
+});
+
+test("D5-05: Watch Here MediaSession uses full-title coordinates across duration, position, and seekto", async () => {
+  const positionStates = [];
+  const actionHandlers = {};
+  const eventSession = {
+    ...SESSION,
+    sid: "s1",
+    lane: "direct",
+    playlist: "event",
+    start_secs: 1200,
+    duration_secs: 5400,
+    offset_secs: 1200,
+    subtitles: [],
+  };
+  const { remote, video } = await caught(catchRoutes({
+    "POST /api/v1/plans/p-catch/commit": () => [200, { plan_id: "p-catch", command_id: "c1", state: "confirmed", watch: eventSession }],
+    "GET /api/v1/watch/s1": () => [200, eventSession],
+  }), {
+    dom: true,
+    navigator: {
+      mediaSession: {
+        playbackState: "none",
+        metadata: null,
+        setPositionState(state) { positionStates.push(state); },
+        setActionHandler(action, fn) { actionHandlers[action] = fn; },
+      },
+    },
+  });
+
+  remote.api.watchState.pendingSeek = null;
+  video.currentTime = 300; // title time = 1200 + 300 = 1500
+  video.seekable = { length: 1, start: () => 0, end: () => 2000 };
+
+  positionStates.length = 0;
+  try {
+    video.dispatch("playing");
+    remote.api.renderWatchTimes();
+    assert.ok(positionStates.length >= 2);
+    for (const state of positionStates) {
+      assert.equal(state.duration, 5400, "MediaSession duration must be full-title duration");
+      assert.equal(state.position, 1500, "MediaSession position must be full-title position");
+    }
+
+    // Lockscreen seekto passes full-title time 1800 -> media target must be 600 (1800 - 1200), never 3000.
+    assert.equal(typeof actionHandlers.seekto, "function");
+    actionHandlers.seekto({ seekTime: 1800 });
+    assert.equal(video.currentTime, 600);
+
+    // Paused state also syncs full-title position, and clearMediaSession clears position state.
+    positionStates.length = 0;
+    remote.api.setMediaSessionPlaybackState("paused");
+    assert.equal(positionStates.length, 1);
+    assert.equal(positionStates[0].duration, 5400);
+    assert.equal(positionStates[0].position, 1800);
+
+    positionStates.length = 0;
+    remote.api.clearMediaSession();
+    assert.equal(positionStates.length, 1);
+    assert.equal(positionStates[0], undefined, "clearMediaSession resets position state");
+  } finally {
+    remote.elementById("watch-stop").dispatch("click");
+  }
+});
+
+test("D5-06: Stale velvet.token 401 clears token, prompts re-pairing on auth Brain, and reconnects cleanly on open LAN", async () => {
+  // 1) Auth-enabled Brain (pair_code redacted): clears stale token, opens pairing sheet, stops WS loop.
+  let ticketCalls = 0;
+  let wsConstructed = 0;
+  const authRemote = loadRemoteHelpers({
+    dom: true,
+    preset: { "velvet.token": "revoked-token" },
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/ws/ticket") {
+        ticketCalls += 1;
+        return jsonReply(401, { code: "UNAUTHORIZED", error: "missing or invalid bearer token" });
+      }
+      if (path === "/api/v1/pairing") {
+        return jsonReply(200, { brain_name: "Locked Brain", lan_url: "http://192.168.1.5:7420", pair_code: "" });
+      }
+      if (path === "/health") return jsonReply(200, { ok: true });
+      if (path === "/api/v1/setup/status") {
+        return jsonReply(401, { code: "SETUP_TOKEN_REQUIRED", error: "setup token required" });
+      }
+      return jsonReply(200, {});
+    },
+    globals: {
+      WebSocket: class {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        constructor() { wsConstructed += 1; }
+        addEventListener() {}
+        close() {}
+      },
+    },
+  });
+
+  await authRemote.api.connect();
+  await settle();
+  assert.equal(ticketCalls, 1);
+  assert.equal(wsConstructed, 0, "must not open WS or loop when auth Brain rejects stale token");
+  assert.equal(authRemote.api.authToken, null);
+  assert.equal(authRemote.storage.get("velvet.token"), undefined);
+  assert.equal(authRemote.elementById("link-state").dataset.state, "pairing");
+  assert.equal(authRemote.elementById("pairing-sheet").open, true);
+  assert.equal(authRemote.elementById("pair-manual").open, true);
+  assert.equal(authRemote.elementById("pair-status").hidden, true, "must not claim 'This phone is paired'");
+
+  // 2) Open-LAN Brain (pair_code present): clears stale token and connects WS directly without ?ticket=.
+  const wsUrls = [];
+  const openRemote = loadRemoteHelpers({
+    dom: true,
+    preset: { "velvet.token": "stale-open-lan-token" },
+    fetchImpl: async (url) => {
+      const path = String(url);
+      if (path === "/api/v1/ws/ticket") {
+        return jsonReply(401, { code: "UNAUTHORIZED", error: "missing or invalid bearer token" });
+      }
+      if (path === "/api/v1/pairing") {
+        return jsonReply(200, { brain_name: "Open Brain", lan_url: "http://192.168.1.5:7420", pair_code: "123456" });
+      }
+      if (path === "/health") return jsonReply(200, { ok: true });
+      return jsonReply(200, {});
+    },
+    globals: {
+      WebSocket: class {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        constructor(u) { wsUrls.push(String(u)); this.readyState = 1; }
+        addEventListener() {}
+        close() {}
+      },
+    },
+  });
+
+  await openRemote.api.connect();
+  await settle();
+  assert.equal(openRemote.api.authToken, null);
+  assert.equal(openRemote.storage.get("velvet.token"), undefined);
+  assert.equal(wsUrls.length, 1);
+  assert.equal(new URL(wsUrls[0]).searchParams.has("ticket"), false, "open-LAN reconnect must omit stale ticket");
+  await openRemote.api.loadPairing();
+  assert.equal(openRemote.elementById("pair-status-title").textContent, "Connected on LAN");
+
+  // 3) SETUP_TOKEN_REQUIRED 401 on HTTP must NOT clear a valid bearer token, whereas bearer 401 DOES.
+  const httpRemote = loadRemoteHelpers({
+    dom: true,
+    preset: { "velvet.token": "live-bearer" },
+    fetchImpl: async (url) => {
+      if (String(url) === "/api/v1/admin-only") return jsonReply(401, { code: "SETUP_TOKEN_REQUIRED", error: "setup token required" });
+      if (String(url) === "/api/v1/bearer-only") return jsonReply(401, { code: "UNAUTHORIZED", error: "missing or invalid bearer token" });
+      if (String(url) === "/api/v1/pairing") return jsonReply(200, { brain_name: "Brain", pair_code: "" });
+      return jsonReply(200, {});
+    },
+  });
+  await assert.rejects(() => httpRemote.api.getJson("/api/v1/admin-only"));
+  assert.equal(httpRemote.api.authToken, "live-bearer", "SETUP_TOKEN_REQUIRED must not wipe bearer token");
+  await assert.rejects(() => httpRemote.api.getJson("/api/v1/bearer-only"));
+  assert.equal(httpRemote.api.authToken, null, "bearer 401 must clear stale bearer token");
+  assert.equal(httpRemote.storage.get("velvet.token"), undefined);
+
+  // 4) In-flight connect() awaiting /api/v1/ws/ticket is aborted when an HTTP 401 triggers promptRepairing().
+  let releaseTicket;
+  let ticketAborted = false;
+  let raceWsCount = 0;
+  const raceRemote = loadRemoteHelpers({
+    dom: true,
+    preset: { "velvet.token": "race-token" },
+    fetchImpl: (url, init = {}) => {
+      const path = String(url);
+      if (path === "/api/v1/ws/ticket") {
+        return new Promise((resolve) => {
+          init.signal?.addEventListener("abort", () => { ticketAborted = true; });
+          releaseTicket = () => resolve(jsonReply(200, { ticket: "stale-ticket" }));
+        });
+      }
+      if (path === "/api/v1/bearer-only") return Promise.resolve(jsonReply(401, { code: "UNAUTHORIZED", error: "revoked" }));
+      if (path === "/api/v1/pairing") return Promise.resolve(jsonReply(200, { brain_name: "Locked", pair_code: "" }));
+      if (path === "/health") return Promise.resolve(jsonReply(200, { ok: true }));
+      return Promise.resolve(jsonReply(200, {}));
+    },
+    globals: {
+      WebSocket: class {
+        static OPEN = 1;
+        static CONNECTING = 0;
+        constructor() { raceWsCount += 1; }
+        addEventListener() {}
+        close() {}
+      },
+    },
+  });
+  const pendingConnect = raceRemote.api.connect();
+  await assert.rejects(() => raceRemote.api.getJson("/api/v1/bearer-only"));
+  await settle();
+  assert.equal(ticketAborted, true, "promptRepairing must abort an in-flight /api/v1/ws/ticket connect");
+  releaseTicket?.();
+  await pendingConnect;
+  assert.equal(raceWsCount, 0, "aborted in-flight connect must never open WebSocket after re-pair prompt");
+});
+
+test("D5-07: Settings Preferences TV Audio Output hydrates from device_list, survives mid-POST WS rebuild, and merges live TVs", async () => {
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+  const profilePosts = [];
+  let resolvePost;
+  let failPost = false;
+  const { remote } = watchRemote(catchRoutes({
+    [`POST /api/v1/devices/${TV.device_id}/profile`]: (body) => new Promise((resolve) => {
+      profilePosts.push(body);
+      resolvePost = () => resolve(failPost ? [500, { error: "boom" }] : [200, { audio_output: body.audio_output }]);
+    }),
+    "GET /api/v1/diagnostics": () => [200, {
+      brain_name: "Brain",
+      devices: [
+        { ...TV, profile: { audio_output: "optical_spdif" } },
+        { device_id: "tv-offline", name: "Guest Room", model: "FireTV", online: false, profile: { audio_output: "stereo_pcm" } },
+      ],
+    }],
+  }), { dom: true });
+  const { api } = remote;
+  await api.connect();
+
+  // Deliver device_list with profile.audio_output (never visiting Diagnostics first).
+  remote.socket.receive({
+    type: "device_list",
+    devices: [{
+      ...TV,
+      profile: { audio_output: "hdmi_earc" },
+    }],
+  });
+  await settle();
+
+  api.openSetupSheet("prefs");
+  await settle();
+
+  const radios = () => {
+    const card = remote.elementById("prefs-tv-audio-list").children[0];
+    const segment = card?.children?.find((c) => c.getAttribute("role") === "radiogroup");
+    return segment ? segment.children : [];
+  };
+  const checkedValue = () => radios().find((b) => b.getAttribute("aria-checked") === "true")?.dataset.audioOutput ?? null;
+
+  assert.equal(remote.elementById("prefs-tv-audio-section").hidden, false);
+  assert.equal(checkedValue(), "hdmi_earc", "current audio output must render checked immediately without Diagnostics");
+
+  // Click Optical S/PDIF -> Brain broadcasts device_list BEFORE POST returns HTTP 200.
+  const opticalBtn = radios().find((b) => b.dataset.audioOutput === "optical_spdif");
+  assert.ok(opticalBtn);
+  opticalBtn.dispatch("click");
+  remote.socket.receive({
+    type: "device_list",
+    devices: [{
+      ...TV,
+      profile: { audio_output: "optical_spdif" },
+    }],
+  });
+  // During in-flight POST, rebuilt radios are disabled.
+  assert.equal(radios().every((b) => b.disabled === true), true);
+
+  // Now POST resolves -> detached segment triggers re-render so live radios are re-enabled!
+  resolvePost();
+  await settle();
+  assert.deepEqual(plain(profilePosts), [{ audio_output: "optical_spdif" }]);
+  assert.equal(checkedValue(), "optical_spdif");
+  assert.equal(radios().every((b) => b.disabled === false), true, "radios must not remain stuck disabled after mid-POST WS rebuild");
+
+  // Same race on POST error path: radios re-enable and revert cleanly.
+  failPost = true;
+  radios().find((b) => b.dataset.audioOutput === "stereo_pcm").dispatch("click");
+  remote.socket.receive({
+    type: "device_list",
+    devices: [{ ...TV, profile: { audio_output: "optical_spdif" } }],
+  });
+  resolvePost();
+  await settle();
+  assert.equal(radios().every((b) => b.disabled === false), true, "radios must re-enable after mid-POST WS rebuild on error");
+  assert.equal(checkedValue(), "optical_spdif");
+
+  // Visit Diagnostics (hydrates diagnosticsData), then receive a new live TV via WS device_list:
+  // Preferences merges live devices (so the new TV appears and stays live even after Diagnostics loaded).
+  api.setActiveSetupTab("diagnostics", { load: true });
+  await settle();
+  remote.socket.receive({
+    type: "device_list",
+    devices: [
+      { ...TV, profile: { audio_output: "optical_spdif" } },
+      { device_id: "tv-bedroom", name: "Bedroom", model: "AppleTV", online: true, profile: { audio_output: "stereo_pcm" } },
+    ],
+  });
+  await settle();
+  api.setActiveSetupTab("prefs", { load: false });
+  api.renderPreferences();
+  const cardIds = remote.elementById("prefs-tv-audio-list").children.map((c) => c.children[0].children[0].textContent);
+  assert.ok(cardIds.includes("Bedroom"), "newly connected TV must appear in Preferences even after Diagnostics loaded");
+});

@@ -661,6 +661,19 @@ fn truth_counts_only_tracks_the_viewer_hears() {
         ),
         (6, 8, 8)
     );
+    // Multichannel PCM is lossless (not S/PDIF optical-native); only stereo/mono PCM carries optical.
+    let pcm_multi = row_with(&[audio(1, "pcm", 6, Some("eng"), false)], &[]);
+    let pcm_multi_truth = truth_from_facts(&pcm_multi, &langs, MediaKind::Movie, true);
+    assert_eq!(
+        (pcm_multi_truth.optical_channels, pcm_multi_truth.lossless_channels),
+        (0, 6)
+    );
+    let pcm_stereo = row_with(&[audio(1, "pcm", 2, Some("eng"), false)], &[]);
+    let pcm_stereo_truth = truth_from_facts(&pcm_stereo, &langs, MediaKind::Movie, true);
+    assert_eq!(
+        (pcm_stereo_truth.optical_channels, pcm_stereo_truth.lossless_channels),
+        (2, 2)
+    );
     assert_eq!(
         (truth.channels_by_codec[1], truth.channels_by_codec[5]),
         (6, 8),

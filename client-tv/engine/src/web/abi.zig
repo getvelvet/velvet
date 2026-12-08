@@ -51,7 +51,7 @@ pub const WasmCore = struct {
     frame: fb.FrameBlock = .{},
     snapshots: snap.SnapshotTracker,
     input_buf: std.ArrayList(u8) = .empty,
-    cmd_buf: std.ArrayList(u8) = .empty,
+    cmd_buf: std.array_list.Aligned(u8, .@"4") = .empty,
     pb_title_buf: [160]u8 = @splat(0),
     pb_title_len: usize = 0,
     pb_badge_buf: [160]u8 = @splat(0),
@@ -130,10 +130,10 @@ pub const WasmCore = struct {
                 var it = std.mem.splitScalar(u8, payload, 0);
                 const t = it.next() orelse "";
                 const b = it.next() orelse "";
-                const tn = @min(t.len, self.pb_title_buf.len);
+                const tn = core.types.utf8FloorLen(t, self.pb_title_buf.len);
                 @memcpy(self.pb_title_buf[0..tn], t[0..tn]);
                 self.pb_title_len = tn;
-                const bn = @min(b.len, self.pb_badge_buf.len);
+                const bn = core.types.utf8FloorLen(b, self.pb_badge_buf.len);
                 @memcpy(self.pb_badge_buf[0..bn], b[0..bn]);
                 self.pb_badge_len = bn;
                 break :blk {};
@@ -144,7 +144,7 @@ pub const WasmCore = struct {
                 break :blk {};
             },
             .search_query => blk: {
-                const n = @min(payload.len, self.state.search_query_buf.len);
+                const n = core.types.utf8FloorLen(payload, self.state.search_query_buf.len);
                 @memcpy(self.state.search_query_buf[0..n], payload[0..n]);
                 self.state.search_query_len = n;
                 break :blk {};
@@ -252,11 +252,12 @@ pub const WasmCore = struct {
     /// Drain all pending commands into `{u32 byte_len, cmd1\0cmd2\0...}`.
     pub fn drainCommands(self: *WasmCore) [*]const u8 {
         self.cmd_buf.clearRetainingCapacity();
-        self.cmd_buf.appendNTimes(self.allocator, 0, 4) catch return self.cmd_buf.items.ptr;
+        self.cmd_buf.appendNTimes(self.allocator, 0, 4) catch return &snap.EMPTY_HEADER;
         while (self.state.popCommand()) |cmd| {
             defer self.allocator.free(cmd);
-            self.cmd_buf.appendSlice(self.allocator, cmd) catch break;
-            self.cmd_buf.append(self.allocator, 0) catch break;
+            self.cmd_buf.ensureUnusedCapacity(self.allocator, cmd.len + 1) catch break;
+            self.cmd_buf.appendSliceAssumeCapacity(cmd);
+            self.cmd_buf.appendAssumeCapacity(0);
         }
         const payload_len: u32 = @intCast(self.cmd_buf.items.len - 4);
         std.mem.writeInt(u32, self.cmd_buf.items[0..4], payload_len, .little);

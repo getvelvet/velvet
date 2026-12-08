@@ -65,7 +65,7 @@ class DeviceProfilesTest {
         val profile = DeviceProfiles.resolve("AFTDCT31", "croma", "id", unexpectedProbe, displayModes = unexpectedProbe)
         assertEquals(
             VelvetDeviceProfile(
-                "id", "Living Room Fire TV", "AFTDCT31", 3840, 2160,
+                "id", "Fire TV (AFTDCT31)", "AFTDCT31", 3840, 2160,
                 supportsHevc = true, supportsAv1 = true, supportsDolbyVision = true,
                 supportsHdr10 = true, audioOutput = AudioOutput.OPTICAL_SPDIF, maxBitrateMbps = 65,
             ),
@@ -75,7 +75,10 @@ class DeviceProfilesTest {
 
     @Test
     fun androidDolbyVisionDoesNotAdvertiseFelSupport() {
-        val preset = DeviceProfiles.resolve("Chromecast", "sabrina", "id", unexpectedProbe, displayModes = unexpectedProbe).toJson()
+        val preset = DeviceProfiles.resolve(
+            "Chromecast", "sabrina", "id", unexpectedProbe,
+            displayModes = { listOf(DisplayResolution(3840, 2160)) },
+        ).toJson()
         assertTrue(preset.getBoolean("supports_dolby_vision"))
         assertEquals(false, preset.has("supports_dv_fel"))
 
@@ -85,16 +88,39 @@ class DeviceProfilesTest {
     }
 
     @Test
-    fun chromecastKeepsItsPresetWhenRecognizedByDeviceCodename() {
-        val profile = DeviceProfiles.resolve("Chromecast", "sabrina", "id", unexpectedProbe, displayModes = unexpectedProbe)
+    fun chromecastDefaultsToStereoPcmAndProbesDisplayModesFor4kAnd1080p() {
+        val on4kTv = DeviceProfiles.resolve(
+            "Chromecast", "sabrina", "id", unexpectedProbe,
+            displayModes = { listOf(DisplayResolution(1920, 1080), DisplayResolution(3840, 2160)) },
+        )
         assertEquals(
             VelvetDeviceProfile(
-                "id", "Chromecast (sabrina)", "sabrina", 3840, 2160,
+                "id", "Chromecast with Google TV", "sabrina", 3840, 2160,
                 supportsHevc = true, supportsAv1 = false, supportsDolbyVision = true,
-                supportsHdr10 = true, audioOutput = AudioOutput.OPTICAL_SPDIF, maxBitrateMbps = 65,
+                supportsHdr10 = true, audioOutput = AudioOutput.STEREO_PCM, maxBitrateMbps = 65,
             ),
-            profile,
+            on4kTv,
         )
+
+        val on1080pTv = DeviceProfiles.resolve(
+            "Chromecast", "sabrina", "id", unexpectedProbe,
+            displayModes = { listOf(DisplayResolution(1920, 1080)) },
+        )
+        assertDisplay(on1080pTv, 1920, 1080, 40)
+        assertEquals(AudioOutput.STEREO_PCM, on1080pTv.audioOutput)
+
+        // Empty display modes fall back to 4K for the known-4K sabrina dongle.
+        val noModes = DeviceProfiles.resolve("Chromecast", "sabrina", "id", unexpectedProbe, displayModes = { emptyList() })
+        assertDisplay(noModes, 3840, 2160, 65)
+        assertEquals(AudioOutput.STEREO_PCM, noModes.audioOutput)
+
+        // Explicit audio override still works.
+        val overridden = DeviceProfiles.resolve(
+            "Chromecast", "sabrina", "id", unexpectedProbe,
+            audioOverride = "hdmi_earc",
+            displayModes = { listOf(DisplayResolution(3840, 2160)) },
+        )
+        assertEquals(AudioOutput.HDMI_EARC, overridden.audioOutput)
     }
 
     @Test

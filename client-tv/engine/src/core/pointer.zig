@@ -45,7 +45,7 @@ fn zoneAllowedInActiveLayer(s: *const AppState, zone: types.FocusZone) bool {
 
     if (s.playback.active) {
         if (s.playback_rail.open) {
-            return zone == .playback_rail_tabs or zone == .playback_rail_list;
+            return (zone == .playback_rail_tabs and !s.playback_rail.chapters) or zone == .playback_rail_list;
         }
         if (s.episode_tray.open) {
             return zone == .playback_tray_seasons or zone == .playback_tray_episodes;
@@ -93,7 +93,12 @@ pub fn handle(s: *AppState, kind: PointerKind, zone: types.FocusZone, index: usi
 
     if (kind == .click) {
         s.focus_from_pointer = false;
-        if (zone == .settings_options) {
+        if (zone == .top_tabs) {
+            if (index != s.activeTopTabIndex()) {
+                s.setTopTabIndex(index);
+                return true;
+            }
+        } else if (zone == .settings_options) {
             const row = s.focusedSettingsRow();
             if (row.optionCount() > 0) {
                 s.selectSettingsOption(row, index);
@@ -117,19 +122,6 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
         .top_tabs => {
             if (index >= s.topTabCount()) return false;
             s.focus_zone = .top_tabs;
-            const cur = s.activeTopTabIndex();
-            if (cur != index) {
-                // Moving focus onto another tab switches to it cleanly on click;
-                // on hover, move tab selection identically to D-pad left/right.
-                if (index > cur) {
-                    var step = cur;
-                    while (step < index) : (step += 1) s.dispatchDpad(.right, false);
-                } else {
-                    var step = cur;
-                    while (step > index) : (step -= 1) s.dispatchDpad(.left, false);
-                }
-                s.focus_from_pointer = true;
-            }
             return true;
         },
         .category_strip => {
@@ -267,19 +259,20 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             return true;
         },
         .playback_osd => {
+            if (index >= types.OsdControl.count) return false;
+            const ctrl: types.OsdControl = @fromBackingInt(@intCast(index));
+            if (ctrl == .chapters and !s.chaptersUsable()) return false;
             s.wakeOsd();
             s.focus_zone = .playback_osd;
-            const fields = @typeInfo(types.OsdControl).@"enum".field_names;
-            if (index < fields.len) {
-                s.playback.osd_control = @fromBackingInt(@intCast(index));
-            }
+            s.playback.osd_control = ctrl;
             return true;
         },
         .playback_rail_tabs => {
-            if (index > 3) return false;
+            if (s.playback_rail.chapters or index >= types.PlaybackRailTab.count) return false;
+            const tab: types.PlaybackRailTab = @fromBackingInt(@intCast(index));
+            if (!s.railTabAvailable(tab)) return false;
             s.focus_zone = .playback_rail_tabs;
-            s.playback_rail.tab = @fromBackingInt(@intCast(index));
-            s.playback_rail.selected_idx = 0;
+            s.setPlaybackRailTab(tab);
             return true;
         },
         .playback_rail_list => {
@@ -289,10 +282,12 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             return true;
         },
         .playback_up_next => {
+            if (!s.isUpNextVisible()) return false;
             s.focus_zone = .playback_up_next;
             return true;
         },
         .playback_skip_segment => {
+            if (!s.isSkipChipVisible()) return false;
             s.focus_zone = .playback_skip_segment;
             return true;
         },
@@ -359,4 +354,49 @@ test "pointer hover sets focus silently, respects modal trap and bounds, and han
     s.source_picker.open = true;
     try std.testing.expect(!handle(&s, .hover, .content_grid, 1));
     try std.testing.expectEqual(@as(usize, 3), s.focused_item_idx);
+}
+
+test "D3-11: top_tabs hover never loads feeds, click jumps directly, and playback OSD/rail validate bounds & availability" {
+    const allocator = std.testing.allocator;
+    var s = AppState.init(allocator);
+    defer s.deinit();
+
+    // Hovering across top_tabs does not switch tab or emit load_feed.
+    try std.testing.expect(handle(&s, .hover, .top_tabs, 3));
+    try std.testing.expectEqual(types.FocusZone.top_tabs, s.focus_zone);
+    try std.testing.expectEqual(types.FilterTab.continue_watching, s.tab);
+    try std.testing.expectEqual(@as(usize, 0), s.commands.items.len);
+
+    // Clicking tab 3 (Genres) switches directly with a single load_feed (no intermediate tabs).
+    try std.testing.expect(handle(&s, .click, .top_tabs, 3));
+    try std.testing.expectEqual(types.FilterTab.genres, s.tab);
+    var load_feeds: usize = 0;
+    while (s.popCommand()) |cmd| {
+        defer allocator.free(cmd);
+        if (std.mem.find(u8, cmd, "\"load_feed\"") != null) load_feeds += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), load_feeds);
+
+    // Playback OSD rejects out-of-bounds and unavailable Chapters pill.
+    s.setChaptersEnabled(true);
+    s.setPlaybackState(true, false, 30.0, 600.0, "Film", "4K");
+    try std.testing.expect(!handle(&s, .hover, .playback_osd, types.OsdControl.count));
+    try std.testing.expect(!handle(&s, .click, .playback_osd, @backingInt(types.OsdControl.chapters)));
+    try std.testing.expectEqual(types.OsdControl.scrub, s.playback.osd_control);
+    try s.setPlaybackInfoJson("{\"chapters\":[{\"title\":\"One\",\"start\":0},{\"title\":\"Two\",\"start\":300}]}");
+    try std.testing.expect(handle(&s, .hover, .playback_osd, @backingInt(types.OsdControl.chapters)));
+    try std.testing.expectEqual(types.OsdControl.chapters, s.playback.osd_control);
+
+    // Playback rail tabs reject Picture when 16:9 and reject all tabs in Chapters rail.
+    s.openPlaybackRail(.subtitles);
+    try std.testing.expect(!handle(&s, .hover, .playback_rail_tabs, types.PlaybackRailTab.count));
+    try std.testing.expect(!handle(&s, .hover, .playback_rail_tabs, @backingInt(types.PlaybackRailTab.picture)));
+    try std.testing.expectEqual(types.PlaybackRailTab.subtitles, s.playback_rail.tab);
+    try s.setVideoGeometryJson("{\"aspect\":2.39,\"fit\":\"fit\"}");
+    try std.testing.expect(handle(&s, .hover, .playback_rail_tabs, @backingInt(types.PlaybackRailTab.picture)));
+    try std.testing.expectEqual(types.PlaybackRailTab.picture, s.playback_rail.tab);
+
+    s.openChapterRail();
+    try std.testing.expect(!handle(&s, .hover, .playback_rail_tabs, 0));
+    while (s.popCommand()) |cmd| allocator.free(cmd);
 }

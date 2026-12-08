@@ -17,11 +17,10 @@ const state_mod = @import("../core/state.zig");
 const fb = @import("frame_block.zig");
 const AppState = state_mod.AppState;
 
-/// Cards the shell mounts for one wall; `FrameBlock.grid_count` still reports the full count.
-pub const GRID_CARD_LIMIT: usize = 300;
 pub const SEARCH_CARD_LIMIT: usize = 120;
 
-const EMPTY_SNAPSHOT = [4]u8{ 0, 0, 0, 0 };
+/// 4-byte aligned zero-length header returned on OOM so JS `Uint32Array` reads stay valid.
+pub const EMPTY_HEADER: [4]u8 align(4) = .{ 0, 0, 0, 0 };
 
 pub const SnapshotTracker = struct {
     allocator: std.mem.Allocator,
@@ -29,7 +28,7 @@ pub const SnapshotTracker = struct {
     cache: [fb.REGION_COUNT]std.ArrayList(u8) = @splat(.empty),
     grid_key: ?u64 = null,
     scratch: std.ArrayList(u8) = .empty,
-    out: std.ArrayList(u8) = .empty,
+    out: std.array_list.Aligned(u8, .@"4") = .empty,
 
     pub fn init(allocator: std.mem.Allocator) SnapshotTracker {
         return .{ .allocator = allocator };
@@ -85,7 +84,7 @@ pub const SnapshotTracker = struct {
             if ((mask & region.bit()) != 0) total += @tagName(region).len + 4 + @max(self.cache[r_idx].items.len, 4);
         }
         self.out.clearRetainingCapacity();
-        self.out.ensureTotalCapacity(self.allocator, total) catch return &EMPTY_SNAPSHOT;
+        self.out.ensureTotalCapacity(self.allocator, total) catch return &EMPTY_HEADER;
         self.out.appendNTimesAssumeCapacity(0, 4);
         self.out.appendAssumeCapacity('{');
         var first = true;
@@ -311,9 +310,8 @@ fn gridKey(s: *const AppState) u64 {
     const rail = s.activeRail();
     sink.word(1 + @as(u64, @intFromBool(s.usesLandscapeRail(rail))));
     if (rail) |r| {
-        const limit = @min(r.items.len, GRID_CARD_LIMIT);
-        sink.word(limit);
-        for (r.items[0..limit]) |*it| emitCard(&sink, it) catch unreachable;
+        sink.word(r.items.len);
+        for (r.items) |*it| emitCard(&sink, it) catch unreachable;
     }
     return sink.final();
 }
@@ -474,8 +472,7 @@ fn writeGrid(s: *const AppState, w: anytype) !void {
     try jbool(w, s.usesLandscapeRail(rail));
     try w.writeAll(",\"items\":[");
     if (rail) |r| {
-        const limit = @min(r.items.len, GRID_CARD_LIMIT);
-        for (r.items[0..limit], 0..) |*it, i| {
+        for (r.items, 0..) |*it, i| {
             if (i > 0) try w.writeByte(',');
             try writeCard(w, it);
         }
@@ -798,16 +795,6 @@ fn railStyleValue(s: *const AppState, row: state_mod.RailStyleRow) []const u8 {
     };
 }
 
-fn videoFitAvailable(s: *const AppState) bool {
-    if (s.playback.video_aspect <= 0.01) return false;
-    const screen_aspect: f32 = 16.0 / 9.0;
-    const ratio = if (s.playback.video_aspect > screen_aspect)
-        s.playback.video_aspect / screen_aspect
-    else
-        screen_aspect / s.playback.video_aspect;
-    return ratio > 1.04;
-}
-
 fn writePlayback(s: *const AppState, w: anytype) !void {
     if (!s.playback.active and !s.post_episode.active) {
         try w.writeAll("null");
@@ -818,8 +805,8 @@ fn writePlayback(s: *const AppState, w: anytype) !void {
     const ends_str = if (rem_mins > 0) s.clock.formatEndsAt12(rem_mins, &ends_buf) else "";
 
     const is_anime = if (s.playback_queue.payload) |*q| q.is_anime else false;
-    const has_fit = videoFitAvailable(s);
-    const has_chapters = s.chapters_enabled and s.playback_info.chapters.len > 0;
+    const has_fit = s.videoZoomable();
+    const has_chapters = s.chaptersUsable();
 
     try w.writeAll("{\"title\":");
     try jstr(w, s.playback.title());
@@ -879,7 +866,7 @@ fn writePlayback(s: *const AppState, w: anytype) !void {
             for (s.playback_info.chapters, 0..) |ch, i| {
                 if (i > 0) try w.writeByte(',');
                 var tb: [16]u8 = undefined;
-                const total_s: u32 = @intFromFloat(@max(0.0, ch.start_secs));
+                const total_s: u32 = types.floatToIntClamped(u32, @max(0.0, ch.start_secs)) orelse 0;
                 const hrs = total_s / 3600;
                 const mins = (total_s % 3600) / 60;
                 const secs = total_s % 60;
@@ -1152,6 +1139,10 @@ fn settingsRowKind(row: types.SettingsRowId) []const u8 {
     if (row.isToggle()) return "toggle";
     if (row == .device_codecs or row == .about_velvet) return "info";
     return "action";
+}
+
+fn fmtRgbHex(rgb: [3]u8, buf: *[7]u8) []const u8 {
+    return std.fmt.bufPrint(buf, "#{X:0>2}{X:0>2}{X:0>2}", .{ rgb[0], rgb[1], rgb[2] }) catch "#000000";
 }
 
 fn writeSettingOption(w: anytype, first: *bool, label: []const u8, detail: []const u8, active: bool, swatch: ?[]const u8) !void {
@@ -1525,9 +1516,9 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
         },
         .sub_color => {
             const opts = [_]types.SubtitleColor{ .white, .ivory, .gold };
-            const hexes = [_][]const u8{ "#F6F6F4", "#ECE5D4", "#F2CF7E" };
-            for (opts, 0..) |o, ci| {
-                try writeSettingOption(w, &opt_first, o.label(), o.description(), s.subtitle_color == o, hexes[ci]);
+            var hex_buf: [7]u8 = undefined;
+            for (opts) |o| {
+                try writeSettingOption(w, &opt_first, o.label(), o.description(), s.subtitle_color == o, fmtRgbHex(o.rgb(), &hex_buf));
             }
         },
         .sub_size => {
@@ -1553,16 +1544,9 @@ fn writeSettingsInspector(s: *const AppState, row: types.SettingsRowId, w: anyty
         },
         .default_felt => {
             const opts = [_]dye.DyeId{ .oxblood, .bottle, .ochre, .rust, .teal };
-            const hexes = [_][]const u8{ "#7A1E2E", "#2F6E50", "#AA6A1B", "#A54025", "#246A7D" };
-            const details = [_][]const u8{
-                "Velvet house oxblood",
-                "Deep bottle felt green",
-                "Warm projection ochre",
-                "Kiln terracotta rust",
-                "Midnight cinema teal",
-            };
-            for (opts, 0..) |o, di| {
-                try writeSettingOption(w, &opt_first, o.label(), details[di], s.default_felt_dye == o, hexes[di]);
+            var hex_buf: [7]u8 = undefined;
+            for (opts) |o| {
+                try writeSettingOption(w, &opt_first, o.label(), o.shortDetail(), s.default_felt_dye == o, fmtRgbHex(o.spec().sheen, &hex_buf));
             }
         },
         else => {},

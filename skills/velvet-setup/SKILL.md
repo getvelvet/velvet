@@ -148,7 +148,7 @@ Make sure `~/.local/bin` is on `PATH`:
 - macOS default (`zsh`): `echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc && source ~/.zshrc`
 - macOS `bash`: `~/.bash_profile`; Linux `bash`: `~/.bashrc`
 
-For browser/phone **Watch Here** remuxing, install `ffmpeg` (`brew install ffmpeg` on macOS, `apt install ffmpeg` on Debian/Ubuntu). Linux binaries need glibc ≥ 2.36 (Debian 12, Ubuntu 22.10+, Raspberry Pi OS bookworm, Fedora 37+); on older systems use Docker.
+For browser/phone **Watch Here** remuxing, install `ffmpeg` (`brew install ffmpeg` on macOS, `apt install ffmpeg` on Debian/Ubuntu). Linux binaries need glibc ≥ 2.28 (Debian 10+, Ubuntu 20.04+, Raspberry Pi OS Bullseye/Bookworm, RHEL/Alma/Rocky 8+); on older systems use Docker.
 
 ### 1b. Docker Compose (Linux)
 
@@ -351,7 +351,7 @@ Run `tv` commands from a host with `adb`. The Docker image doesn't ship it, so D
 binary from Step 1a just for this, or use `adb connect <tv-ip>:5555 && adb install -r velvet-tv.apk`.
 
 **Option B — no ADB (the user does it).** Fire TV: install **Downloader** from the Appstore, enable
-*Install unknown apps* for it, and enter:
+*Install unknown apps* for it, and enter code `354 5682` (or the direct URL):
 
 ```
 https://github.com/getvelvet/velvet/releases/latest/download/velvet-tv.apk

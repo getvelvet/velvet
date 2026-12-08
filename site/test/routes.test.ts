@@ -231,6 +231,39 @@ test("install.sh stops on a platform without a prebuilt binary", { skip: unixOnl
   }
 });
 
+test("D5-09: install.sh trims trailing slashes on VELVET_RELEASE_BASE and enforces https/file protocols only", { skip: unixOnly }, async () => {
+  const script = await (await createApp().request("/install.sh")).text();
+  assert.ok(script.includes("--proto '=https,file' --proto-redir '=https'"), "curl must enforce https/file and https-only redirects");
+
+  // Trailing slash(es) on VELVET_RELEASE_BASE still install cleanly.
+  const fx = fixture();
+  try {
+    const ok = spawnSync("bash", ["-s"], {
+      input: script,
+      encoding: "utf8",
+      env: { PATH: `${fx.bin}:${process.env.PATH}`, HOME: fx.home, TMPDIR: fx.tmp, VELVET_RELEASE_BASE: `${pathToFileURL(fx.release).href}///` },
+    });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.ok(existsSync(join(fx.home, ".local/bin/velvet-brain")));
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+
+  // Plain http:// VELVET_RELEASE_BASE is refused by curl --proto '=https,file'.
+  const httpFx = fixture();
+  try {
+    const denied = spawnSync("bash", ["-s"], {
+      input: script,
+      encoding: "utf8",
+      env: { PATH: `${httpFx.bin}:${process.env.PATH}`, HOME: httpFx.home, TMPDIR: httpFx.tmp, VELVET_RELEASE_BASE: "http://127.0.0.1:1/velvet" },
+    });
+    assert.notEqual(denied.status, 0, "http:// base must be rejected");
+    assert.ok(!existsSync(join(httpFx.home, ".local")), "nothing may be installed when protocol is refused");
+  } finally {
+    rmSync(httpFx.root, { recursive: true, force: true });
+  }
+});
+
 // ---- Windows PowerShell installer (/install.ps1) ---------------------------------------------
 
 test("GET /install.ps1 serves a PowerShell script with the documented headers and security invariants", async () => {

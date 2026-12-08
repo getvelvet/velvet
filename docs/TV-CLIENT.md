@@ -22,7 +22,7 @@ Video never takes a trip through OpenGL. During playback, the engine clears the 
 | Layer | Files | Role |
 | :--- | :--- | :--- |
 | `core/` | `state.zig`, `types.zig`, `motion.zig`, `json_parse.zig`, `clock.zig`, `qr.zig`, `tests.zig` | Renderer-agnostic TV state store, spatial D-pad focus navigation, critically-damped spring motion, JSON parsers, and pure-Zig ISO/IEC 18004 QR encoder. Zero GL or Clay dependencies. |
-| `ui/` | `ui.zig`, `theme.zig`, `custom.zig` | Swappable Clay layout tree and v2 "Projection Room x Monolith" tokens (`1920x1080` virtual coordinate space). |
+| `ui/` | `ui.zig`, `theme.zig`, `custom.zig` | Swappable Clay layout tree and v3 "Nap × Oxblood" tokens (`1920x1080` virtual coordinate space). |
 | `render/` | `render.zig`, `shaders.zig`, `text.zig`, `textures.zig` | Velvet domain layer over [Kiln](https://github.com/0xBreadguy/kiln) `v1.0.0-rc.1` (`kiln.gfx.Renderer`, GLES 3.0 bindings, Clay `0.14`): translates Velvet custom Clay commands onto Kiln SDF primitives, `CustomPass`es, and the keyed ambient-backdrop `GpuViewport` (linear-light Gaussian blur cache), plus baked text metrics, the shared texture LRU, and the shader binary cache. |
 | `platform/` | `engine.zig`, `jni.zig`, `sim.zig`, `sim_real_art.zig` | Frame loop (Kiln `FramePacer` retained replay gated on `GlesRenderer.canReplayRetained()`), thin Android JNI entrypoints, and the headless Linux EGL capture driver. |
 

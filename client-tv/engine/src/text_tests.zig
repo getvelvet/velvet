@@ -916,3 +916,70 @@ test "playback episode tray season tabs use surrounding felt pill without lamp o
     try std.testing.expectEqual(@as(usize, 0), against_rects);
     while (app.popCommand()) |c| alloc.free(c);
 }
+
+test "D3-02: clampLines preserves trailing multi-byte UTF-8 letters near wrap boundaries" {
+    const ui_mod = @import("ui/ui.zig");
+    // Direct check: trailing bytes 0x80/0x94 (from '—' = E2 80 94) inside À/Ô/Д/р/一 must stay intact.
+    for ([_][]const u8{ "À", "Ô", "Д", "р", "一", "Привет мир", "Café À", "Hôtel Ô", "世界一" }) |s| {
+        const out = ui_mod.VelvetUi.trimClauseEnd(s);
+        try std.testing.expectEqualStrings(s, out);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+    }
+    try std.testing.expectEqualStrings("Café À", ui_mod.VelvetUi.trimClauseEnd("Café À — , "));
+    try std.testing.expectEqualStrings("мир", ui_mod.VelvetUi.trimClauseEnd("мир–—:"));
+
+    // Full clampLines wrap boundary check across Cyrillic, accented Latin, and CJK.
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+    for ([_][]const u8{
+        "Первая строка текста заканчивается на букву Д и продолжается длинным хвостом за границей",
+        "Короткий мир р и ещё много слов которые точно переполняют первую строку обзора",
+        "Un voyage vers le nord À et le grand hôtel Ô avec encore beaucoup de mots pour déborder",
+        "これは長い文章で境界の近くに文字 一 がありさらに後ろの言葉が続いて折り返されます",
+    }) |sample| {
+        const clamped = cpu.ui.clampLines(sample, text.FONT_ID_REGULAR, 23, 280.0, 1);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(clamped));
+        try std.testing.expect(std.mem.endsWith(u8, clamped, "…"));
+    }
+}
+
+test "D3-09: Saved footer hints never leak Continue Watching or History labels" {
+    const alloc = std.testing.allocator;
+    var app = core.AppState.init(alloc);
+    defer app.deinit();
+    const cpu = try CpuHarness.init(alloc, &app);
+    defer cpu.deinit();
+
+    // Leave Movies on Continue Watching, then open Saved with a movie card.
+    try app.setHomeJson("{\"brain_name\":\"b\",\"rails\":[{\"id\":\"continue-movies\",\"section\":\"movies\",\"title\":\"CW\",\"card_style\":\"landscape\",\"items\":[]}]}");
+    app.onDpad(.left);
+    const saved_idx = std.mem.findScalar(core.types.Section, app.drawerSections(), .saved) orelse return error.TestUnexpectedResult;
+    while (app.drawer_idx < saved_idx) app.onDpad(.down);
+    app.onDpad(.select);
+    try app.setFeedJson(
+        \\{"feed":"saved_all","title":"Saved","section":"saved","page":1,"has_more":false,"items":[
+        \\  {"id":"movie:1","kind":"movie","title":"Arrival","overview":""}
+        \\]}
+    , false);
+    app.onDpad(.down);
+    try std.testing.expectEqual(core.types.Section.saved, app.section);
+    try std.testing.expectEqual(core.types.FilterTab.continue_watching, app.tab);
+    try std.testing.expectEqual(core.types.FocusZone.content_grid, app.focus_zone);
+
+    var buf: [16][]const u8 = undefined;
+    const hints = hintTexts(cpu.commands(), &buf);
+    try std.testing.expect(hasText(hints, "Play"));
+    try std.testing.expect(!hasText(hints, "Resume"));
+    try std.testing.expect(hasText(hints, "Hold OK for details"));
+    try std.testing.expect(!hasText(hints, "Hold OK  Details · Remove"));
+
+    // Even if app.tab was left on .history, Saved must not advertise History removal.
+    app.tab = .history;
+    const hints2 = hintTexts(cpu.commands(), &buf);
+    try std.testing.expect(hasText(hints2, "Hold OK for details"));
+    try std.testing.expect(!hasText(hints2, "Hold OK  Details · Remove"));
+    while (app.popCommand()) |c| alloc.free(c);
+}

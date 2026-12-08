@@ -112,9 +112,9 @@ pub fn progress(r: *Cursor) Error!?types.WatchProgress {
     while (try r.field(Key, &obj)) |key| switch (key) {
         .season => out.season = try r.uint(u16, 65535),
         .episode => out.episode = try r.uint(u16, 65535),
-        .position_secs => out.position_secs = (try r.real()) orelse 0,
-        .duration_secs => out.duration_secs = try r.real(),
-        .percent => out.percent = (try r.real32()) orelse 0,
+        .position_secs => out.position_secs = types.sanitizePosSecs((try r.real()) orelse 0),
+        .duration_secs => out.duration_secs = if (try r.real()) |d| types.sanitizeDurSecs(d) else null,
+        .percent => out.percent = types.sanitizePercent((try r.real32()) orelse 0),
         .watched => out.watched = (try r.boolean()) orelse false,
         .last_played => {
             var scratch_buf: [64]u8 = undefined;
@@ -268,7 +268,7 @@ fn mediaItem(r: *Cursor, out: *types.MediaItem) Error!void {
     while (try r.field(Key, &obj)) |key| switch (key) {
         .kind => out.kind = try enumText(r, types.MediaKind, 6),
         .year => out.year = try r.uint(u16, 9999),
-        .rating => out.rating = try r.real32(),
+        .rating => out.rating = if (try r.real32()) |score| (if (std.math.isFinite(score) and score >= 0.0 and score <= 10.0) score else null) else null,
         .mdblist_score => out.mdblist_score = try r.uint(u8, 100),
         .runtime_mins => out.runtime_mins = try r.uint(u16, 65535),
         .palette => out.palette = try palette(r),
@@ -539,9 +539,9 @@ pub fn parseStreamResolveResponse(a: Allocator, bytes: []const u8) !types.Stream
             .request_id => out.request_id = try r.uint(u32, std.math.maxInt(u32)),
             .resolve_id => out.resolve_id = try r.uint(u64, std.math.maxInt(u64)),
             .unsolicited => out.unsolicited = try r.boolean(),
-            .resume_secs => out.resume_secs = try r.real(),
-            .duration_secs => out.duration_secs = try r.real(),
-            .percent => out.percent = try r.real32(),
+            .resume_secs => out.resume_secs = if (try r.real()) |v| (if (std.math.isFinite(v) and v >= 0.0) v else null) else null,
+            .duration_secs => out.duration_secs = if (try r.real()) |d| types.sanitizeDurSecs(d) else null,
+            .percent => out.percent = if (try r.real32()) |p| types.sanitizePercent(p) else null,
         }
     }
     try r.finish();
@@ -614,7 +614,7 @@ fn nextUp(r: *Cursor) Error!?types.NextUpEpisode {
         .season => out.season = (try r.uint(u16, 65535)) orelse 1,
         .episode => out.episode = (try r.uint(u16, 65535)) orelse 1,
         .title => out.title = try r.string(),
-        .resume_secs => out.resume_secs = (try r.real()) orelse 0,
+        .resume_secs => out.resume_secs = types.sanitizePosSecs((try r.real()) orelse 0),
         .is_resume => out.is_resume = (try r.boolean()) orelse false,
     };
     return out;

@@ -12,8 +12,9 @@ enum class AudioOutput(
     OPTICAL_SPDIF(
         "optical_spdif",
         "Optical SPDIF",
-        // AC-3 / DTS / PCM reach the soundbar untouched. AAC decodes to PCM. DD+ needs a
-        // TV-side downmix, so it ranks last; TrueHD and DTS-HD are deliberately unlisted.
+        // AC-3 / DTS / stereo (2.0) LPCM reach the soundbar untouched (multichannel LPCM is gated
+        // in TrackCatalog). AAC decodes to PCM. DD+ needs a TV-side downmix, so it ranks last;
+        // TrueHD and DTS-HD are deliberately unlisted.
         listOf("audio/ac3", "audio/vnd.dts", "audio/raw", "audio/mp4a-latm", "audio/eac3"),
     ),
     HDMI_EARC(
@@ -87,7 +88,7 @@ object DeviceProfiles {
      * @param device `Build.DEVICE`. Chromecast with Google TV reports MODEL "Chromecast" and
      *   DEVICE "sabrina", so both have to be checked.
      * @param audioOverride optional wire value, for a device wired differently than its preset.
-     * @param displayModes active and supported physical modes, probed only for unknown devices.
+     * @param displayModes active and supported physical modes, probed for HDMI dongles and unknown devices.
      */
     fun resolve(
         model: String,
@@ -99,32 +100,31 @@ object DeviceProfiles {
     ): VelvetDeviceProfile {
         val base = when {
             model.equals("AFTDCT31", ignoreCase = true) -> VelvetDeviceProfile(
-                deviceId, "Living Room Fire TV", "AFTDCT31", 3840, 2160,
+                deviceId, "Fire TV (AFTDCT31)", "AFTDCT31", 3840, 2160,
                 supportsHevc = true, supportsAv1 = true, supportsDolbyVision = true,
                 supportsHdr10 = true, audioOutput = AudioOutput.OPTICAL_SPDIF, maxBitrateMbps = 65,
             )
 
             model.equals("sabrina", ignoreCase = true) ||
-                device.equals("sabrina", ignoreCase = true) -> VelvetDeviceProfile(
-                deviceId, "Chromecast (sabrina)", "sabrina", 3840, 2160,
-                supportsHevc = true, supportsAv1 = false, supportsDolbyVision = true,
-                supportsHdr10 = true, audioOutput = AudioOutput.OPTICAL_SPDIF, maxBitrateMbps = 65,
-            )
+                device.equals("sabrina", ignoreCase = true) -> {
+                val resolution = highestResolution(displayModes(), fallback = DisplayResolution(3840, 2160))
+                VelvetDeviceProfile(
+                    deviceId, "Chromecast with Google TV", "sabrina", resolution.width, resolution.height,
+                    supportsHevc = true, supportsAv1 = false, supportsDolbyVision = true,
+                    supportsHdr10 = true, audioOutput = AudioOutput.STEREO_PCM,
+                    maxBitrateMbps = bitrateCapForHeight(resolution.height),
+                )
+            }
 
             else -> {
                 val codecs = probe()
                 val resolution = highestResolution(displayModes())
-                val bitrateMbps = when {
-                    resolution.height >= 2160 -> 65
-                    resolution.height >= 1080 -> 40
-                    else -> 25
-                }
                 VelvetDeviceProfile(
                     deviceId, "Velvet TV ($model)", model, resolution.width, resolution.height,
                     supportsHevc = codecs.hevc, supportsAv1 = codecs.av1,
                     supportsDolbyVision = codecs.dolbyVision, supportsHdr10 = codecs.hdr10,
                     // Stereo is the only output that is safe to assume on unknown hardware.
-                    audioOutput = AudioOutput.STEREO_PCM, maxBitrateMbps = bitrateMbps,
+                    audioOutput = AudioOutput.STEREO_PCM, maxBitrateMbps = bitrateCapForHeight(resolution.height),
                     hasHi10pHw = codecs.hi10pHw,
                 )
             }
@@ -133,14 +133,23 @@ object DeviceProfiles {
         return base.copy(audioOutput = override)
     }
 
-    private fun highestResolution(modes: List<DisplayResolution>): DisplayResolution =
+    private fun bitrateCapForHeight(height: Int): Int = when {
+        height >= 2160 -> 65
+        height >= 1080 -> 40
+        else -> 25
+    }
+
+    private fun highestResolution(
+        modes: List<DisplayResolution>,
+        fallback: DisplayResolution = DisplayResolution(1920, 1080),
+    ): DisplayResolution =
         modes.asSequence()
             .map { (width, height) -> DisplayResolution(maxOf(width, height), minOf(width, height)) }
-            // Accept TV modes from SD through 8K. Bogus or placeholder sizes use the legacy fallback.
+            // Accept TV modes from SD through 8K. Bogus or placeholder sizes use the fallback.
             .filter { it.width in 640..8192 && it.height in 480..4320 }
             // The Brain ranks streams by height. Keep both dimensions from the same mode.
             .maxWithOrNull(compareBy<DisplayResolution> { it.height }.thenBy { it.width })
-            ?: DisplayResolution(1920, 1080)
+            ?: fallback
 
     fun encodeCodecSupport(codecs: CodecSupport): Int =
         (if (codecs.hevc) 1 else 0) or

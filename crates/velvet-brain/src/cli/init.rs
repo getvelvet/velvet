@@ -1,3 +1,4 @@
+#[cfg(any(target_os = "macos", test))]
 use std::net::IpAddr;
 
 use anyhow::{Result, bail};
@@ -102,6 +103,7 @@ pub(super) fn advertise_urls(config: &BrainConfig) -> (String, Option<String>) {
     (lan_url, tailscale_url)
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn ip_url(ip: IpAddr, port: u16) -> String {
     format!("http://{}", std::net::SocketAddr::new(ip, port))
 }

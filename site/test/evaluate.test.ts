@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { classifyEmail, classifyUser, coAuthors, evaluate, maskEmail } from "../src/cla/evaluate.ts";
+import { classifyEmail, classifyUser, coAuthors, evaluate, maskEmail, sanitizeLabel } from "../src/cla/evaluate.ts";
 import type { GhUser, PullCommit } from "../src/github.ts";
 
 const OWNER = "0xBreadguy";
@@ -141,4 +141,35 @@ test("evaluate flags a bot-opened pull request even when a commit names an unsig
   const withSignedHuman = await run(devin, [commit(ada)], [1001]);
   assert.equal(withSignedHuman.conclusion, "action_required");
   assert.equal(withSignedHuman.agentOnly, true);
+});
+
+test("D5-03: numeric GitHub noreply address for the owner is exempt as owner (case-insensitive)", async () => {
+  assert.deepEqual(
+    classifyEmail("123456+0xBreadguy@users.noreply.github.com", "BREAD", true, OWNER),
+    { kind: "owner", login: OWNER },
+  );
+  assert.deepEqual(
+    classifyEmail("123456+0xbreadguy@users.noreply.github.com", "BREAD", true, OWNER),
+    { kind: "owner", login: OWNER },
+  );
+  // Zero ID is not a verified numeric ID; unmapped commit author (allowHumanNoreply=false) still fails closed.
+  assert.deepEqual(classifyEmail("0+0xBreadguy@users.noreply.github.com", "BREAD", true, OWNER), { kind: "legacy", login: "0xbreadguy" });
+  assert.equal(classifyEmail("123456+0xBreadguy@users.noreply.github.com", "BREAD", false, OWNER).kind, "unmapped");
+
+  const ada = person(1001, "ada");
+  const trailer = "Fix\n\nCo-authored-by: BREAD <123456+0xBreadguy@users.noreply.github.com>";
+  const res = await run(ada, [commit(ada, trailer)], [1001]);
+  assert.equal(res.conclusion, "success");
+  assert.deepEqual(res.unsigned, []);
+  assert.deepEqual(res.exempt, [OWNER]);
+});
+
+test("D5-02: untrusted author names and malformed email domains are sanitized before reaching public output", () => {
+  assert.equal(maskEmail("a@evil`[click](https://phish.test)`"), "an unrecognised address");
+  assert.equal(maskEmail("[x]@example.com"), "****@example.com");
+  const clean = sanitizeLabel("[Click](https://evil.test) ![](https://t.test/x) <img src=x> @0xBreadguy `code`\nnext");
+  assert.ok(!/[`<>[\]()!@\n\r]/.test(clean));
+  const ai = classifyEmail("noreply@anthropic.com", "[Phish](https://evil.test) @0xBreadguy `x`");
+  assert.equal(ai.kind, "agent");
+  if (ai.kind === "agent") assert.ok(!/[`<>[\]()!@]/.test(ai.label));
 });

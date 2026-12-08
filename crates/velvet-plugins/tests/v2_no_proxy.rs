@@ -54,11 +54,15 @@ fn v2_dispatches_bypass_environment_proxies() {
         assert_eq!(control.status(), 200);
         assert_eq!(hits.load(Ordering::SeqCst), 1, "the environment proxy must be live for this test to mean anything");
 
-        // The v2 path resolves the name itself (and `.invalid` never resolves).
+        // Both v2 (`send_no_redirect`) and v1 (`send`) resolve names themselves
+        // and never ride an environment proxy.
         let transport = ReqwestTransport::new().unwrap();
         let err = transport.send_no_redirect(request()).await.unwrap_err();
         assert!(!err.contains("SECRET"), "{err}");
         assert_eq!(hits.load(Ordering::SeqCst), 1, "a v2 dispatch reached the environment proxy: {err}");
+        let err_v1 = transport.send(request()).await.unwrap_err();
+        assert!(!err_v1.contains("SECRET"), "{err_v1}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "a v1 dispatch reached the environment proxy: {err_v1}");
         server.abort();
     });
 }

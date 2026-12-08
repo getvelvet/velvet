@@ -340,6 +340,9 @@ impl SubSyncService {
         headers: &[(String, String)],
     ) {
         let peer = canonical(peer);
+        if peer.is_none() {
+            return;
+        }
         let snapshot = StreamSnapshot {
             url: url.to_string(),
             id: velvet_artwork::sha256_hex(url.as_bytes()),
@@ -389,11 +392,12 @@ impl SubSyncService {
         peer: Peer,
         subtitle: LeasedSubtitle,
     ) -> Option<String> {
+        let peer = canonical(peer)?;
         let key = (info_hash.to_string(), file_key);
         let mut state = self.state.lock().unwrap();
         let stream = state
             .streams
-            .get(&(key.0.clone(), key.1, canonical(peer)))
+            .get(&(key.0.clone(), key.1, Some(peer)))
             .filter(|s| s.remembered.elapsed() < STREAM_TTL)?
             .clone();
         let id = lease_id()?;

@@ -127,6 +127,10 @@
     try { localStorage.setItem(key, value); } catch { /* private mode: not essential */ }
   }
 
+  function clearPreference(key) {
+    try { localStorage.removeItem(key); } catch { /* ignore */ }
+  }
+
   function readSession(key) {
     try { return sessionStorage.getItem(key); } catch { return null; }
   }
@@ -426,6 +430,57 @@
 
   /** Bearer token from the one-time pairing exchange; absent on open LAN brains. */
   let authToken = readPreference("velvet.token");
+  let pairingRequired = false;
+
+  function clearAuthToken(expectedToken = null) {
+    if (!authToken) return false;
+    if (expectedToken !== null && authToken !== expectedToken) return false;
+    authToken = null;
+    clearPreference("velvet.token");
+    return true;
+  }
+
+  /** Probe auth-exempt /api/v1/pairing (no bearer) to distinguish auth-enabled brains from open LAN. */
+  async function probeAuthRequired(signal) {
+    try {
+      const resp = await fetch("/api/v1/pairing", {
+        headers: { Accept: "application/json" },
+        signal,
+      });
+      if (!resp.ok) return false;
+      const info = await resp.json();
+      if (!info || typeof info !== "object") return false;
+      const code = typeof info.pair_code === "string" ? info.pair_code.trim() : "";
+      return code === "";
+    } catch {
+      return false;
+    }
+  }
+
+  function promptRepairing(notice = "This phone’s pairing was revoked or expired. Enter the 6-digit code shown on your TV.") {
+    pairingRequired = true;
+    abortPendingConnect();
+    clearTimeout(retryTimer);
+    retryTimer = 0;
+    clearSocketProbe();
+    setLinkState("pairing");
+    openPairing({ focusManual: true, notice });
+  }
+
+  async function recoverRejectedAuthToken() {
+    const requiresPairing = await probeAuthRequired();
+    if (authToken) return;
+    if (requiresPairing) {
+      if (socket) {
+        const previous = socket;
+        socket = null;
+        try { previous.close(); } catch { /* ignore */ }
+      }
+      promptRepairing();
+    } else if (!isLive() && !connecting) {
+      reconnect();
+    }
+  }
 
   /** Setup token is kept strictly in memory + sessionStorage, never localStorage. */
   let setupToken = readSession("velvet.setup_token");
@@ -564,6 +619,7 @@
         return { ok: false, error: "Brain did not return a pairing token." };
       }
       authToken = body.token;
+      pairingRequired = false;
       writePreference("velvet.token", authToken);
       return { ok: true };
     } catch {
@@ -594,6 +650,7 @@
     const combined = signals.length > 1 && AbortSignal.any ? AbortSignal.any(signals) : signals[0];
     const extra = body !== undefined ? { "Content-Type": "application/json" } : {};
     const headers = includeSetupToken ? setupHeaders(extra) : authHeaders({ Accept: "application/json", ...extra });
+    const sentToken = headers.Authorization ? authToken : null;
     const init = { method, signal: combined, headers };
     if (body !== undefined) init.body = JSON.stringify(body);
     const response = await fetch(path, init);
@@ -617,6 +674,9 @@
       err.detail = detail;
       err.body = data;
       err.codedMessage = monthlyLimit ? detail : null;
+      if (response.status === 401 && sentToken && !isSetupTokenError(err) && clearAuthToken(sentToken)) {
+        recoverRejectedAuthToken();
+      }
       throw err;
     }
     return data;
@@ -653,6 +713,7 @@
   }
 
   function reconnect() {
+    pairingRequired = false;
     clearTimeout(retryTimer);
     retryTimer = 0;
     clearSocketProbe();
@@ -681,6 +742,10 @@
     clearTimeout(retryTimer);
     retryTimer = 0;
     if (!networkUsable()) return;
+    if (pairingRequired && !authToken) {
+      setLinkState("pairing");
+      return;
+    }
     if (connecting || (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING))) return;
     setLinkState(everConnected ? "reconnecting" : "connecting");
 
@@ -692,16 +757,28 @@
       const url = new URL("/ws/remote", location.href);
       url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
       if (authToken) {
+        const sentToken = authToken;
         const response = await fetch("/api/v1/ws/ticket", {
           method: "POST",
           headers: authHeaders({ Accept: "application/json" }),
           signal: attempt.signal,
           redirect: "error",
         });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const { ticket } = await response.json();
-        if (typeof ticket !== "string" || !ticket) throw new Error("Missing WebSocket ticket");
-        url.searchParams.set("ticket", ticket);
+        if (response.status === 401) {
+          clearAuthToken(sentToken);
+          const requiresPairing = await probeAuthRequired(attempt.signal);
+          if (connecting !== attempt || !networkUsable()) return;
+          if (requiresPairing) {
+            promptRepairing();
+            return;
+          }
+          // Open-LAN brain rejected a stale bearer; fall through without a ticket.
+        } else {
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const { ticket } = await response.json();
+          if (typeof ticket !== "string" || !ticket) throw new Error("Missing WebSocket ticket");
+          url.searchParams.set("ticket", ticket);
+        }
       }
       if (connecting !== attempt || !networkUsable()) return;
       socketStartedAt = performance.now();
@@ -720,6 +797,7 @@
 
     next.addEventListener("open", () => {
       if (socket !== next) return;
+      pairingRequired = false;
       everConnected = true;
       retryMs = 500;
       lastMessageAt = performance.now();
@@ -749,6 +827,11 @@
       for (const device of devices.values()) {
         device.online = false;
         device.nowPlaying = null;
+      }
+      if (pairingRequired && !authToken) {
+        setLinkState("pairing");
+        render();
+        return;
       }
       setLinkState("reconnecting");
       render();
@@ -791,7 +874,7 @@
       return;
     }
     node.dataset.tv = "none";
-    setText(label, { connecting: "Connecting…", reconnecting: "Reconnecting…" }[state]);
+    setText(label, { connecting: "Connecting…", reconnecting: "Reconnecting…", pairing: "Pairing needed" }[state] || "Connecting…");
     if (state === "reconnecting") {
       scheduleAwayRecoveryHint();
     } else {
@@ -927,12 +1010,40 @@
         online: entry.online === true,
         // The brain decays a TV's audience at 4 AM and when it sleeps.
         audience: normalizeAudience(entry.audience),
+        ...(entry.profile && typeof entry.profile === "object" ? { profile: entry.profile } : {}),
+        ...(entry.telemetry && typeof entry.telemetry === "object" ? { telemetry: entry.telemetry } : {}),
         ...(typeof entry.screen === "string" ? { screen: entry.screen } : {}),
         ...(entry.online === true ? nowPlayingChanges(entry.device_id, entry.now_playing) : { nowPlaying: null }),
       });
+      if (Array.isArray(diagnosticsData?.devices)) {
+        const diagDev = diagnosticsData.devices.find((d) => d.device_id === entry.device_id);
+        if (diagDev) {
+          diagDev.name = entry.name || diagDev.name;
+          diagDev.model = entry.model || diagDev.model;
+          diagDev.online = entry.online === true;
+          if (entry.profile && typeof entry.profile === "object") diagDev.profile = entry.profile;
+          if (entry.telemetry && typeof entry.telemetry === "object") diagDev.telemetry = entry.telemetry;
+        } else {
+          diagnosticsData.devices.push({
+            device_id: entry.device_id,
+            name: entry.name || "TV",
+            model: entry.model || "",
+            online: entry.online === true,
+            ...(entry.profile && typeof entry.profile === "object" ? { profile: entry.profile } : {}),
+            ...(entry.telemetry && typeof entry.telemetry === "object" ? { telemetry: entry.telemetry } : {}),
+          });
+        }
+      }
     }
     for (const id of devices.keys()) if (!listed.has(id)) devices.delete(id);
+    if (Array.isArray(diagnosticsData?.devices)) {
+      diagnosticsData.devices = diagnosticsData.devices.filter((d) => !d?.device_id || listed.has(d.device_id));
+    }
     render();
+    if (setupSheet?.open) {
+      if (activeSetupTab === "prefs") renderPreferences();
+      else if (activeSetupTab === "diagnostics" && diagnosticsData) renderDiagnostics();
+    }
   }
 
   /* ---------- Sending ---------- */
@@ -6380,7 +6491,7 @@
     refreshPairQr(share.target);
   }
 
-  async function loadPairing() {
+  async function loadPairing({ keepManualOpen = false } = {}) {
     const request = ++pairingRequest;
     const [pairing, health] = await Promise.allSettled([getJson("/api/v1/pairing"), getJson("/health")]);
     if (request !== pairingRequest) return;
@@ -6416,7 +6527,7 @@
         );
         pairShare.hidden = false;
         pairShare.open = false;
-        pairManual.open = false;
+        pairManual.open = Boolean(keepManualOpen);
         renderPairAddPhone(info);
         renderPairAway(info);
       } else {
@@ -6464,16 +6575,28 @@
   }
   $("pair-input").addEventListener("input", updatePairSubmit);
 
-  $("open-pairing").addEventListener("click", () => {
-    haptic();
-    $("pair-feedback").hidden = true;
-    $("pair-manual").open = !isLive();
+  function openPairing({ focusManual = false, notice = "" } = {}) {
+    const feedback = $("pair-feedback");
+    if (notice) {
+      feedback.hidden = false;
+      feedback.dataset.state = "error";
+      setText(feedback, notice);
+    } else {
+      feedback.hidden = true;
+    }
+    $("pair-manual").open = focusManual || !isLive();
     $("pair-share").open = false;
     if ($("pair-away")) $("pair-away").open = false;
     $("brain-diagnostics").open = false;
     updatePairSubmit();
     openSheet($("pairing-sheet"));
-    loadPairing();
+    loadPairing({ keepManualOpen: focusManual });
+    if (focusManual) $("pair-input")?.focus?.({ preventScroll: true });
+  }
+
+  $("open-pairing").addEventListener("click", () => {
+    haptic();
+    openPairing();
   });
 
   $("pairing-sheet")?.addEventListener("close", () => {
@@ -10876,21 +10999,75 @@
   /* ---------- Live Diagnostics & TV Audio Tuning ---------- */
 
   function updateDeviceAudioSegmentInPlace(segment, selectedValue, busy) {
-    for (const btn of segment.querySelectorAll('[role="radio"]')) {
+    const radios = [...(segment.children || [])].filter((el) => el.getAttribute?.("role") === "radio");
+    let anyChecked = false;
+    for (const btn of radios) {
       const checked = btn.dataset.audioOutput === selectedValue;
+      if (checked) anyChecked = true;
       btn.setAttribute("aria-checked", String(checked));
       btn.tabIndex = checked ? 0 : -1;
       btn.disabled = busy;
     }
-    if (!segment.querySelector('[role="radio"][aria-checked="true"]')) {
-      const first = segment.querySelector('[role="radio"]');
-      if (first) first.tabIndex = 0;
+    if (!anyChecked && radios[0]) radios[0].tabIndex = 0;
+  }
+
+  function deviceAudioOutput(dev) {
+    return dev?.profile?.audio_output ?? dev?.telemetry?.audio_output ?? dev?.audio_output ?? null;
+  }
+
+  function knownTvDevices() {
+    const merged = new Map();
+    for (const d of devices.values()) {
+      merged.set(d.id, {
+        device_id: d.id,
+        name: d.name,
+        model: d.model,
+        online: d.online,
+        profile: d.profile,
+        telemetry: d.telemetry,
+      });
     }
+    for (const d of diagnosticsData?.devices || []) {
+      if (!d?.device_id) continue;
+      if (merged.has(d.device_id)) {
+        const live = merged.get(d.device_id);
+        if (!live.profile && d.profile) live.profile = d.profile;
+        if (!live.telemetry && d.telemetry) live.telemetry = d.telemetry;
+      } else if (!d.online) {
+        merged.set(d.device_id, d);
+      }
+    }
+    return [...merged.values()];
+  }
+
+  function segmentStillConnected(segment) {
+    if (!segment) return false;
+    if (typeof segment.isConnected === "boolean") return segment.isConnected;
+    const prefsList = $("prefs-tv-audio-list");
+    const diagContent = $("diag-content");
+    return Boolean(
+      (prefsList?.contains && prefsList.contains(segment))
+      || (diagContent?.contains && diagContent.contains(segment)),
+    );
+  }
+
+  function syncDeviceProfile(id, profile) {
+    if (!id || !profile || typeof profile !== "object") return;
+    const live = devices.get(id);
+    if (live) live.profile = { ...(live.profile || {}), ...profile };
+    const diagDev = diagnosticsData?.devices?.find((d) => d.device_id === id);
+    if (diagDev) diagDev.profile = { ...(diagDev.profile || {}), ...profile };
+  }
+
+  function refreshActiveAudioTabIfDetached(segment) {
+    if (segmentStillConnected(segment) || !setupSheet?.open) return;
+    if (activeSetupTab === "prefs") renderPreferences();
+    else if (activeSetupTab === "diagnostics" && diagnosticsData) renderDiagnostics();
   }
 
   async function updateDeviceAudioProfile(device, nextAudio, segment, feedbackNode) {
     const id = device.device_id;
-    const current = device.profile?.audio_output ?? device.telemetry?.audio_output ?? device.audio_output ?? null;
+    const current = deviceAudioOutput(device);
     if (deviceAudioBusy.has(id) || current === nextAudio) return;
 
     deviceAudioBusy.add(id);
@@ -10904,12 +11081,11 @@
         body: { audio_output: nextAudio },
         timeoutMs: 12000,
       });
-      if (updated && typeof updated === "object" && updated.audio_output) {
-        device.profile = updated;
-      } else {
-        if (!device.profile) device.profile = {};
-        device.profile.audio_output = nextAudio;
-      }
+      const resolvedProfile = updated && typeof updated === "object" && updated.audio_output
+        ? updated
+        : { ...(device.profile || {}), audio_output: nextAudio };
+      device.profile = resolvedProfile;
+      syncDeviceProfile(id, resolvedProfile);
       const label = AUDIO_PROFILES.find((p) => p.value === nextAudio)?.label || nextAudio;
       haptic(12);
       toast(`${device.name || "TV"} audio: ${label}`);
@@ -10918,6 +11094,7 @@
       feedbackNode.hidden = false;
       feedbackNode.replaceChildren(element("span", "", `Audio profile updated to ${label}.`));
     } catch (err) {
+      deviceAudioBusy.delete(id);
       updateDeviceAudioSegmentInPlace(segment, current, false);
       if (!requestSetupUnlock(err)) {
         const msg = err.detail || err.message || "Could not update audio profile.";
@@ -10927,12 +11104,13 @@
         feedbackNode.replaceChildren(element("span", "", msg));
         if (err.hint) feedbackNode.append(element("span", "slot-feedback-hint", err.hint));
       }
-      deviceAudioBusy.delete(id);
+      refreshActiveAudioTabIfDetached(segment);
       return;
     }
 
     deviceAudioBusy.delete(id);
     updateDeviceAudioSegmentInPlace(segment, nextAudio, false);
+    refreshActiveAudioTabIfDetached(segment);
   }
 
   /**
@@ -11413,6 +11591,13 @@
       ]);
       if (reqId !== diagnosticsReqId) return;
       diagnosticsData = data;
+      for (const dev of data?.devices || []) {
+        if (!dev?.device_id) continue;
+        const live = devices.get(dev.device_id);
+        if (!live) continue;
+        if (dev.profile && typeof dev.profile === "object") live.profile = dev.profile;
+        if (dev.telemetry && typeof dev.telemetry === "object") live.telemetry = dev.telemetry;
+      }
       lanTelemetryData = lanRes;
       if (probe) diagnosticsProbed = true;
       if (setupToken) setupTokenPromptReason = null;
@@ -11679,9 +11864,7 @@
     const tvSection = $("prefs-tv-audio-section");
     const tvList = $("prefs-tv-audio-list");
     if (tvSection && tvList) {
-      const knownTvs = diagnosticsData?.devices?.length
-        ? diagnosticsData.devices
-        : [...devices.values()].map((d) => ({ device_id: d.id, name: d.name, model: d.model, online: d.online, profile: d.profile }));
+      const knownTvs = knownTvDevices();
       tvSection.hidden = knownTvs.length === 0;
       if (knownTvs.length > 0) {
         tvList.replaceChildren(...knownTvs.map((dev) => {
@@ -11693,8 +11876,17 @@
           segment.setAttribute("role", "radiogroup");
           segment.setAttribute("aria-label", `${dev.name || "TV"} audio output`);
           const fb = element("div", "slot-feedback");
-          fb.hidden = true;
-          const currentAudio = dev.profile?.audio_output ?? dev.audio_output ?? null;
+          fb.setAttribute("role", "status");
+          const existingFb = deviceAudioFeedback.get(dev.device_id);
+          if (existingFb) {
+            fb.dataset.state = existingFb.state;
+            fb.append(element("span", "", existingFb.message));
+            if (existingFb.hint) fb.append(element("span", "slot-feedback-hint", existingFb.hint));
+          } else {
+            fb.hidden = true;
+          }
+          const currentAudio = deviceAudioOutput(dev);
+          const isBusy = deviceAudioBusy.has(dev.device_id);
           for (const opt of AUDIO_PROFILES) {
             const btn = element("button", "audio-option", opt.label);
             btn.type = "button";
@@ -11703,6 +11895,7 @@
             const checked = currentAudio === opt.value;
             btn.setAttribute("aria-checked", String(checked));
             btn.tabIndex = checked ? 0 : -1;
+            btn.disabled = isBusy;
             btn.addEventListener("click", () => {
               haptic();
               updateDeviceAudioProfile(dev, opt.value, segment, fb);
@@ -11780,7 +11973,7 @@
   $("setup-open-pairing")?.addEventListener("click", () => {
     haptic();
     setupSheet.close?.();
-    openPairing();
+    openPairing({ focusManual: true });
   });
 
   $("setup-banner-open").addEventListener("click", () => {
@@ -13056,19 +13249,81 @@
   }
 
   function parseVttTimestamp(raw) {
-    const parts = String(raw || "").trim().split(":");
+    const parts = String(raw || "").trim().replace(",", ".").split(":");
     if (parts.length !== 2 && parts.length !== 3) return null;
+    if (parts.some((p) => p === "")) return null;
     const nums = parts.map(Number);
     if (nums.some((n) => !Number.isFinite(n) || n < 0)) return null;
     return parts.length === 3 ? nums[0] * 3600 + nums[1] * 60 + nums[2] : nums[0] * 60 + nums[1];
   }
 
-  /** Parse WebVTT with optional `NOTE velvet from=... until=... complete=0|1` window header. */
+  function parseAssSubtitles(text) {
+    const cues = [];
+    const lines = text.split("\n");
+    let inEvents = false;
+    let startIdx = 1;
+    let endIdx = 2;
+    let textIdx = 9;
+    let hasSectionHeader = false;
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (/^\[[^\]]+\]$/.test(trimmed)) {
+        hasSectionHeader = true;
+        inEvents = trimmed.toLowerCase() === "[events]";
+        continue;
+      }
+      if (hasSectionHeader && !inEvents) continue;
+      if (/^format\s*:/i.test(trimmed)) {
+        const cols = trimmed.slice(trimmed.indexOf(":") + 1).split(",").map((c) => c.trim().toLowerCase());
+        const s = cols.indexOf("start");
+        const e = cols.indexOf("end");
+        const t = cols.indexOf("text");
+        if (s >= 0) startIdx = s;
+        if (e >= 0) endIdx = e;
+        if (t >= 0) textIdx = t;
+        continue;
+      }
+      if (!/^dialogue\s*:/i.test(trimmed)) continue;
+      const body = trimmed.slice(trimmed.indexOf(":") + 1).trimStart();
+      const fields = [];
+      let cursor = 0;
+      for (let i = 0; i < textIdx; i++) {
+        const comma = body.indexOf(",", cursor);
+        if (comma < 0) break;
+        fields.push(body.slice(cursor, comma).trim());
+        cursor = comma + 1;
+      }
+      if (fields.length < textIdx) continue;
+      const rawText = body.slice(cursor);
+      // Skip ASS vector drawing commands (`{\p1}...`) so shapes never render as coordinate text.
+      if (/\{[^}]*\\p[1-9]\b[^}]*\}/.test(rawText)) continue;
+      const start = parseVttTimestamp(fields[startIdx]);
+      const end = parseVttTimestamp(fields[endIdx]);
+      if (start === null || end === null || end <= start) continue;
+      const cleanText = rawText
+        .replace(/\{[^}]*\}/g, "")
+        .replace(/\\[Nn]/g, "\n")
+        .replace(/\\h/g, " ")
+        .split("\n")
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0)
+        .join("\n");
+      if (!cleanText) continue;
+      cues.push({ start, end, line: null, align: null, text: cleanText });
+    }
+    return { note: null, cues };
+  }
+
+  /** Parse WebVTT, SRT, or ASS/SSA with optional `NOTE velvet from=... until=... complete=0|1` window header. */
   function parseWebVtt(raw) {
-    const text = String(raw || "").replace(/\r\n?/g, "\n");
+    const text = String(raw || "").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+    if (/(?:^|\n)\s*\[Events\]/i.test(text) || /(?:^|\n)\s*Dialogue\s*:/i.test(text)) {
+      return parseAssSubtitles(text);
+    }
     let note = null;
     const cues = [];
-    const blocks = text.split(/\n{2,}/);
+    const blocks = text.split(/\n[ \t]*\n+/);
     for (const block of blocks) {
       const lines = block.split("\n").map((l) => l.trimEnd()).filter((l) => l.length > 0);
       if (!lines.length) continue;
@@ -13078,9 +13333,11 @@
           note = { from: Number(m[1]), until: Number(m[2]), complete: m[3] === "1" };
         }
       }
-      const arrowIdx = lines.findIndex((l) => l.includes(" --> "));
+      if (/^(?:NOTE|STYLE|REGION)(?:\s|$)/.test(lines[0].trim())) continue;
+      const arrowIdx = lines.findIndex((l) => l.includes("-->"));
       if (arrowIdx < 0) continue;
-      const [startRaw, rest] = lines[arrowIdx].split(" --> ");
+      const [startRaw, rest] = lines[arrowIdx].split(/\s*-->\s*/);
+      if (rest === undefined) continue;
       const [endRaw, ...settings] = rest.trim().split(/\s+/);
       const start = parseVttTimestamp(startRaw);
       const end = parseVttTimestamp(endRaw);
@@ -13094,7 +13351,7 @@
           const val = token.slice(5);
           if (val.endsWith("%")) {
             const pct = Number(val.slice(0, -1));
-            if (Number.isFinite(pct)) line = { value: pct, pct: true };
+            if (Number.isFinite(pct)) line = { value: Math.min(100, Math.max(0, pct)), pct: true };
           } else {
             const num = Number(val);
             if (Number.isFinite(num)) line = { value: num, pct: false };
@@ -13107,6 +13364,47 @@
       cues.push({ start, end, line, align, text: body });
     }
     return { note, cues };
+  }
+
+  function formatVttTimestamp(secs) {
+    const totalMs = Math.max(0, Math.round(secs * 1000));
+    const ms = totalMs % 1000;
+    const totalSecs = Math.floor(totalMs / 1000);
+    const s = totalSecs % 60;
+    const m = Math.floor(totalSecs / 60) % 60;
+    const h = Math.floor(totalSecs / 3600);
+    return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}.${String(ms).padStart(3, "0")}`;
+  }
+
+  function cuesToWebVtt(cues, offset = 0) {
+    const out = ["WEBVTT", ""];
+    for (const c of cues) {
+      const start = Math.max(0, c.start - offset);
+      const end = Math.max(0, c.end - offset);
+      if (end <= start) continue;
+      const settings = [];
+      if (c.line) settings.push(c.line.pct ? `line:${Math.min(100, Math.max(0, c.line.value))}%` : `line:${c.line.value}`);
+      if (c.align) settings.push(`align:${c.align}`);
+      out.push(`${formatVttTimestamp(start)} --> ${formatVttTimestamp(end)}${settings.length ? ` ${settings.join(" ")}` : ""}`);
+      out.push(c.text);
+      out.push("");
+    }
+    return out.join("\n");
+  }
+
+  function needsVttConversion(sub) {
+    const fmt = String(sub?.format || "").toLowerCase();
+    if (fmt && fmt !== "vtt" && fmt !== "webvtt") return true;
+    const raw = String(sub?.vtt_url || "");
+    const pathPart = raw.split("?")[0].toLowerCase();
+    return /\.(?:srt|ass|ssa)$/.test(pathPart) || (pathPart.startsWith("/api/v1/subtitles/file/") && !pathPart.endsWith(".vtt"));
+  }
+
+  function revokeSubBlobUrl() {
+    if (watch.subBlobUrl && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      try { URL.revokeObjectURL(watch.subBlobUrl); } catch { /* ignore */ }
+    }
+    watch.subBlobUrl = null;
   }
 
   function mergeCoveredRanges(ranges, from, until) {
@@ -13172,10 +13470,18 @@
     if (end <= start) return null;
     const cue = new globalThis.VTTCue(start, end, entry.text);
     if (entry.line) {
-      if (entry.line.pct) cue.snapToLines = false;
-      cue.line = entry.line.value;
+      try {
+        if (entry.line.pct) {
+          cue.snapToLines = false;
+          cue.line = Math.min(100, Math.max(0, entry.line.value));
+        } else {
+          cue.line = entry.line.value;
+        }
+      } catch { /* ignore browser-rejected cue line */ }
     }
-    if (entry.align) cue.align = entry.align;
+    if (entry.align) {
+      try { cue.align = entry.align; } catch { /* ignore browser-rejected cue align */ }
+    }
     return cue;
   }
 
@@ -13328,7 +13634,7 @@
       active &&
       watch.activeTrackEl &&
       watch.activeTrackEl.id === `watch-sub-${active.id}` &&
-      watch.activeTrackEl.src === nextUrl
+      (watch.activeTrackEl.dataset?.sourceUrl || watch.activeTrackEl.src) === nextUrl
     ) {
       applySubs();
       return;
@@ -13338,6 +13644,7 @@
       watch.activeTrackEl.remove?.();
       watch.activeTrackEl = null;
     }
+    revokeSubBlobUrl();
     for (const track of watchVideo.querySelectorAll?.("track") || []) {
       if (track.track) track.track.mode = "disabled";
       track.remove?.();
@@ -13346,17 +13653,37 @@
     // subtitle candidate lets Chrome's automatic track selector enable multiple English
     // tracks at once (e.g. SDH + regular), and real HTML5 TextTrack.id is "" for <track>.
     if (active) {
-      const track = document.createElement("track");
-      track.kind = "subtitles";
-      track.label = active.label || "Subtitles";
-      if (active.lang) track.srclang = active.lang;
-      track.id = `watch-sub-${active.id}`;
-      track.default = true;
-      track.src = nextUrl;
-      watchVideo.append(track);
-      watch.activeTrackEl = track;
+      const mountTrack = (srcUrl) => {
+        const track = document.createElement("track");
+        track.kind = "subtitles";
+        track.label = active.label || "Subtitles";
+        if (active.lang) track.srclang = active.lang;
+        track.id = `watch-sub-${active.id}`;
+        track.default = true;
+        if (track.dataset) track.dataset.sourceUrl = nextUrl;
+        track.src = srcUrl;
+        watchVideo.append(track);
+        watch.activeTrackEl = track;
+        applySubs();
+      };
+      if (needsVttConversion(active) && typeof Blob === "function" && typeof URL?.createObjectURL === "function") {
+        const gen = ++watch.subState.gen;
+        fetch(nextUrl, { credentials: "same-origin" })
+          .then((resp) => (resp.ok ? resp.text() : Promise.reject(new Error(`HTTP ${resp.status}`))))
+          .then((raw) => {
+            if (watch.subState.gen !== gen || watch.session?.sid !== session.sid || watch.subId !== active.id) return;
+            const vtt = cuesToWebVtt(parseWebVtt(raw).cues, watchOffset());
+            revokeSubBlobUrl();
+            watch.subBlobUrl = URL.createObjectURL(new Blob([vtt], { type: "text/vtt" }));
+            mountTrack(watch.subBlobUrl);
+          })
+          .catch(() => { /* subtitle fetch unavailable */ });
+        return;
+      }
+      mountTrack(nextUrl);
+    } else {
+      applySubs();
     }
-    applySubs();
   }
 
   function applySubs() {
@@ -13471,7 +13798,10 @@
         pause: () => pauseVideo(),
         seekbackward: (details) => seekBy(-(details?.seekOffset || currentSeekStepSecs())),
         seekforward: (details) => seekBy(details?.seekOffset || currentSeekStepSecs()),
-        seekto: (details) => seekTitle((Number(details?.seekTime) || 0) + watchOffset()),
+        seekto: (details) => {
+          const target = Number(details?.seekTime);
+          if (Number.isFinite(target)) seekTitle(target);
+        },
         stop: () => stopWatching(),
       };
       for (const [action, handler] of Object.entries(handlers)) {
@@ -13480,18 +13810,26 @@
     } catch { /* Media Session is a nicety */ }
   }
 
+  function syncMediaSessionPosition(duration = watchDuration(), position = titleTime()) {
+    const media = navigator.mediaSession;
+    if (!media || typeof media.setPositionState !== "function") return;
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    const clamped = Math.min(Math.max(0, Number(position) || 0), duration);
+    try {
+      media.setPositionState({
+        duration,
+        position: clamped,
+        playbackRate: Number(watchVideo?.playbackRate) || 1,
+      });
+    } catch { /* position outside the known duration */ }
+  }
+
   function setMediaSessionPlaybackState(state) {
     const media = navigator.mediaSession;
     if (!media) return;
     try {
       media.playbackState = state;
-      if (state === "playing" && typeof media.setPositionState === "function") {
-        const dur = watchDuration();
-        const pos = Math.min(Math.max(0, titleTime()), dur || 0);
-        if (Number.isFinite(dur) && dur > 0) {
-          media.setPositionState({ duration: dur, position: pos, playbackRate: Number(watchVideo?.playbackRate) || 1 });
-        }
-      }
+      if (state === "playing" || state === "paused") syncMediaSessionPosition();
     } catch { /* ignore unsupported position state */ }
   }
 
@@ -13501,6 +13839,7 @@
     try {
       media.playbackState = "none";
       media.metadata = null;
+      try { media.setPositionState?.(); } catch { /* ignore */ }
       for (const action of ["play", "pause", "seekbackward", "seekforward", "seekto", "stop"]) {
         try { media.setActionHandler(action, null); } catch { /* unsupported action */ }
       }
@@ -13950,6 +14289,7 @@
     clearTimeout(watch.holdTimer);
     detachMedia();
     resetScriptSubState();
+    revokeSubBlobUrl();
     releaseWakeLock();
     clearMediaSession();
     watch.session = null;
@@ -14343,6 +14683,38 @@
     openWatchSheet($("watch-subs-sheet"));
   }
 
+  function subtitleSearchRequestFor(session, prefLang, item = null) {
+    const mediaId = cleanString(session?.media_id) || "";
+    const season = Number.isInteger(session?.season) && session.season > 0 ? session.season : null;
+    const episode = Number.isInteger(session?.episode) && session.episode > 0 ? session.episode : null;
+    const itemKind = item?.kind === "movie" || item?.kind === "series" || item?.kind === "anime" ? item.kind : null;
+    const prefix = mediaId.split(":")[0].toLowerCase();
+    const kind = itemKind
+      || (prefix === "al" ? "anime" : (prefix === "tv" || prefix === "show" ? "series" : kindFor(mediaId, season)));
+    let imdbId = cleanString(session?.imdb_id) || cleanString(item?.ids?.imdb) || null;
+    let tmdbId = Number.isInteger(session?.tmdb_id) && session.tmdb_id > 0
+      ? session.tmdb_id
+      : (Number.isInteger(item?.ids?.tmdb) && item.ids.tmdb > 0 ? item.ids.tmdb : null);
+    if (!imdbId) {
+      const imdbMatch = /(?:^|:)(tt\d{5,})$/i.exec(mediaId);
+      if (imdbMatch) imdbId = imdbMatch[1].toLowerCase();
+    }
+    if (!tmdbId) {
+      const tmdbMatch = /^(?:movie|series|anime|tv|show)(?::tmdb)?:(\d+)$/i.exec(mediaId) || /^tmdb:(\d+)$/i.exec(mediaId);
+      if (tmdbMatch) {
+        const parsed = Number(tmdbMatch[1]);
+        if (Number.isSafeInteger(parsed) && parsed > 0) tmdbId = parsed;
+      }
+    }
+    const lang = cleanString(prefLang) || "en";
+    const body = { kind, languages: [lang] };
+    if (imdbId) body.imdb_id = imdbId;
+    if (tmdbId) body.tmdb_id = tmdbId;
+    if (kind !== "movie" && season !== null) body.season = season;
+    if (kind !== "movie" && episode !== null) body.episode = episode;
+    return body;
+  }
+
   async function searchOnlineSubtitles() {
     const session = watch.session;
     if (!session) return;
@@ -14354,13 +14726,15 @@
       ? playbackPrefs.subtitle_lang
       : (session.preferred_subtitle_lang || "en");
     try {
+      let body = subtitleSearchRequestFor(session, prefLang);
+      if (!body.imdb_id && !body.tmdb_id && session.media_id) {
+        const item = await getJson(`/api/v1/media/${encodeURIComponent(session.media_id)}`).catch(() => null);
+        if (watch.session?.sid !== session.sid) return;
+        body = subtitleSearchRequestFor(session, prefLang, item);
+      }
       const res = await apiJson("/api/v1/subtitles/search", {
         method: "POST",
-        body: {
-          media_id: session.media_id || undefined,
-          title: session.title || undefined,
-          language: prefLang,
-        },
+        body,
         includeSetupToken: false,
         timeoutMs: 20000,
       });
@@ -14374,14 +14748,21 @@
       let nextId = existing.reduce((max, s) => Math.max(max, Number(s?.id) || 0), 100);
       let added = 0;
       for (const item of found) {
-        const vttUrl = cleanString(item?.vtt_url) || cleanString(item?.url) || (cleanString(item?.filename) ? `/api/v1/subtitles/file/${encodeURIComponent(item.filename)}` : null);
-        if (!vttUrl || existing.some((s) => s.vtt_url === vttUrl)) continue;
+        let vttUrl = cleanString(item?.vtt_url) || cleanString(item?.url) || (cleanString(item?.filename) ? `/api/v1/subtitles/file/${encodeURIComponent(item.filename)}` : null);
+        if (!vttUrl) continue;
+        const syncId = cleanString(item?.sync_id);
+        if (syncId && !vttUrl.includes("sync=")) {
+          vttUrl = `${vttUrl}${vttUrl.includes("?") ? "&" : "?"}sync=${encodeURIComponent(syncId)}`;
+        }
+        if (existing.some((s) => s.vtt_url === vttUrl)) continue;
+        const lang = cleanString(item?.language) || cleanString(item?.lang) || prefLang;
         nextId += 1;
         existing.push({
           id: nextId,
-          label: cleanString(item.label) || languageName(item.lang || item.language) || "Online subtitle",
-          lang: cleanString(item.lang || item.language) || prefLang,
-          detail: cleanString(item.source) || "Online",
+          label: cleanString(item?.label) || cleanString(item?.language_name) || languageName(lang) || "Online subtitle",
+          lang,
+          detail: cleanString(item?.provider) || cleanString(item?.source) || "Online",
+          format: cleanString(item?.format)?.toLowerCase() || "",
           forced: item.forced === true,
           vtt_url: vttUrl,
         });
@@ -14687,12 +15068,7 @@
     const sleepLabel = sleepChipValue(watch.sleep, Date.now(), isMovieSession(watch.session));
     setText($("watch-sleep-value"), sleepLabel);
     setText($("watch-sleep-live"), sleepLabel !== "Off" ? sleepLabel : "");
-    const media = navigator.mediaSession;
-    if (media && typeof media.setPositionState === "function" && duration > 0) {
-      try {
-        media.setPositionState({ duration: Math.max(duration - watchOffset(), 0.1), position: Math.min(Math.max(0, position - watchOffset()), Math.max(duration - watchOffset(), 0.1)), playbackRate: 1 });
-      } catch { /* position outside the known duration */ }
-    }
+    syncMediaSessionPosition(duration, position);
   }
 
   function renderWatch() {
@@ -14756,9 +15132,11 @@
     const subs = session?.subtitles || [];
     const sub = subs.find((t) => t.id === watch.subId);
     const subsValue = sub ? sub.label : subs.length ? "Off" : "None";
+    const subsAvailable = Boolean(subs.length || session?.media_id);
     setText($("watch-subs-value"), subsValue);
     setAttr($("watch-subs"), "aria-label", `Subtitles: ${subsValue}`);
-    setAttr($("watch-subs"), "aria-disabled", String(!subs.length));
+    if (subsAvailable) $("watch-subs").removeAttribute("aria-disabled");
+    else setAttr($("watch-subs"), "aria-disabled", "true");
     const audioValue = audioChipValue(session);
     const audioOk = audioChoices(session);
     const nightState = session?.night_mix_available ? `. Late-night audio ${session?.night_mix ? "on" : "off"}` : "";
@@ -15316,7 +15694,16 @@
       watchHereTitle,
       refreshSessionInfo,
       parseWebVtt,
+      parseVttTimestamp,
+      cuesToWebVtt,
+      makeVttCue,
+      subtitleSearchRequestFor,
+      searchOnlineSubtitles,
       pokeSubtitles,
+      renderWatchTimes,
+      setMediaSession,
+      setMediaSessionPlaybackState,
+      clearMediaSession,
       get searchView() { return { query: searchView.query, ids: searchView.items.map((i) => i.id), hops: searchView.hops.map((h) => h.name) }; },
       mergeSearchResults,
       connectionChips,
@@ -15343,6 +15730,9 @@
       setActiveSetupTab,
       loadSetupStatus,
       loadPairing,
+      openPairing,
+      renderPreferences,
+      get authToken() { return authToken; },
       resolvePairShare,
       resolveAwayShare,
       buildAwaySpareHref,

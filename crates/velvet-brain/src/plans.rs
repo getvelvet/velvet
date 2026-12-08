@@ -308,9 +308,7 @@ fn sentence(raw: &str) -> String {
 }
 
 pub(crate) fn locality(principal: &Principal, headers: &HeaderMap) -> Locality {
-    let forwarded = ["forwarded", "x-forwarded-for", "x-real-ip", "tailscale-user-login"]
-        .iter()
-        .any(|h| headers.contains_key(*h));
+    let forwarded = crate::http::forwarded(headers);
     match principal.peer {
         Some(ip) if !forwarded && crate::preflight::peer_on_lan(ip) => Locality::Lan,
         Some(IpAddr::V4(v4)) if v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]) => Locality::Tailnet,
@@ -816,6 +814,7 @@ pub(crate) async fn commit_plan(
     body: Option<Json<CommitRequest>>,
 ) -> Response {
     let principal = caller(&state, access.as_ref(), connect.as_ref(), &headers);
+    let sync_peer = crate::http::direct_lan_sync_peer(&state, connect.as_ref(), &headers);
     let commit = body.map(|Json(b)| b).unwrap_or_default();
     let record = match readable_plan(&state, &principal, &plan_id).await {
         Ok((_, record)) => record,
@@ -830,7 +829,7 @@ pub(crate) async fn commit_plan(
     // dispatch, never a dispatch whose result nobody stores.
     let task = tokio::spawn({
         let state = state.clone();
-        async move { commit_and_dispatch(&state, principal, plan_id, commit, record).await }
+        async move { commit_and_dispatch(&state, principal, sync_peer, plan_id, commit, record).await }
     });
     match task.await {
         Ok(reply) => reply,
@@ -861,6 +860,7 @@ async fn readable_plan(state: &BrainState, principal: &Principal, plan_id: &str)
 async fn commit_and_dispatch(
     state: &Arc<BrainState>,
     principal: Principal,
+    sync_peer: Option<IpAddr>,
     plan_id: String,
     commit: CommitRequest,
     record: PlanRecord,
@@ -886,7 +886,7 @@ async fn commit_and_dispatch(
         .await;
     match decision {
         Ok(CommitDecision::Committed(plan)) => {
-            let response = dispatch(state, &principal, &plan, record).await;
+            let response = dispatch(state, &principal, sync_peer, &plan, record).await;
             drop(guard);
             Json(response).into_response()
         }
@@ -947,12 +947,13 @@ async fn replay(state: &Arc<BrainState>, plan: &StoredPlan) -> Response {
 async fn dispatch(
     state: &Arc<BrainState>,
     principal: &Principal,
+    sync_peer: Option<IpAddr>,
     plan: &StoredPlan,
     record: PlanRecord,
 ) -> CommitResponse {
     let command_id = plan.command_id.clone().unwrap_or_default();
     let (commit_state, watch) = match record.request.intent {
-        PlanIntent::Catch => match start_catch(state, principal, &record).await {
+        PlanIntent::Catch => match start_catch(state, principal, sync_peer, &record).await {
             Some(session) => (CommitState::Confirmed, Some(crate::watch::routes::full_wire(&session).await)),
             None => (CommitState::Stale, None),
         },
@@ -1033,7 +1034,12 @@ async fn dispatch(
 }
 
 /// Open the catching screen's session on the planned source.
-async fn start_catch(state: &Arc<BrainState>, principal: &Principal, record: &PlanRecord) -> Option<Arc<crate::watch::Session>> {
+async fn start_catch(
+    state: &Arc<BrainState>,
+    principal: &Principal,
+    sync_peer: Option<IpAddr>,
+    record: &PlanRecord,
+) -> Option<Arc<crate::watch::Session>> {
     let source = state.watch.source(record.source_id.as_deref()?)?;
     let screen = record.request.screen.clone().unwrap_or_default();
     let env = Env { ffmpeg: state.watch.ffmpeg().await.is_some(), locality: Locality::Remote };
@@ -1117,7 +1123,7 @@ async fn start_catch(state: &Arc<BrainState>, principal: &Principal, record: &Pl
             debrid_lease: None,
         })
         .ok()?;
-    session.set_sync_peer(principal.peer);
+    session.set_sync_peer(sync_peer);
     state.watch.spawn_reaper();
     state.watch.prewarm_auto_embedded_subtitle(&session);
     Some(session)

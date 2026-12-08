@@ -37,6 +37,8 @@ plugins/dist-test/
 *.wasm.tmp
 
 # --- Not needed by the brain image -------------------------------------------
+web-remote/*.test.*
+web-remote/**/*.test.*
 client-tv/
 # getvelvet.tv launch site (Cloudflare Worker). Never part of the brain image or tarballs.
 site/

@@ -852,9 +852,10 @@ test("Brain helpers compose Search HomeSnapshot, merge Discovery lanes, and adap
   })));
   assert.equal(composed.rails.length, 2);
   assert.equal(composed.rails[0].id, "continue");
+  assert.equal(composed.rails[1].id, "search");
   assert.equal(composed.rails[1].section, "search");
   assert.equal(composed.rails[1].items.length, 2);
-  assert.equal(composed.search_hops.length, 1);
+  assert.equal(composed.rails[1].entities.length, 1);
 
   const merged = JSON.parse(mergeDiscoveryPayloads(
     JSON.stringify({ categories: [{ id: "m1", section: "movies", group: "genres", label: "Sci-Fi" }] }),

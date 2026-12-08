@@ -7,9 +7,9 @@
   "use strict";
 
   var ABI = root.VELVET_ABI;
-  var CoreHost = root.VelvetCoreHost.CoreHost;
-  var BrainClient = root.VelvetBrain.BrainClient;
-  var CaptionsEngine = root.VelvetCaptions.CaptionsEngine;
+  var CoreHost = root.VelvetCoreHost && root.VelvetCoreHost.CoreHost;
+  var BrainClient = root.VelvetBrain && root.VelvetBrain.BrainClient;
+  var CaptionsEngine = root.VelvetCaptions && root.VelvetCaptions.CaptionsEngine;
   var StarfishPlayer = root.VelvetStarfishPlayer;
   var NavSounds = root.VelvetNavSounds;
 
@@ -167,6 +167,7 @@
     toastTimer: 0,
     activeSeriesTmdb: 0,
     activeWorkId: 0,
+    workSpines: Object.create(null),
     seriesGen: 0,
     playGen: 0,
     resolveSeq: 1,
@@ -277,7 +278,7 @@
     }
     var payload = {
       brain_url: state.brain.baseUrl || "",
-      brain_source: state.brainSourceManual ? "manual" : "discovered",
+      brain_source: state.brainSourceManual ? "explicit" : "discovered",
       brain_reachable: !!state.brain.connected,
       brain_socket_open: !!state.brain.wsConnected,
       device_name: prof.name || "LG webOS TV",
@@ -294,25 +295,138 @@
   }
 
   // ---------------- Outbound WebSocket `device_state` Telemetry ----------------
-  function pushWsDeviceState() {
-    if (!state.brain || !state.brain.wsConnected || !state.core) return;
-    var p = state.player;
+  function buildDeviceStatePayload(opts) {
+    var profile = opts.deviceProfile || {};
+    var p = opts.player || null;
     var active = !!(p && p.active);
     var v = p && p.video;
+    var screen = active ? "player" : (opts.isSearch ? "search" : "browse");
+    var nowPlaying = null;
+    if (active) {
+      nowPlaying = {
+        media_id: p.mediaId || "",
+        title: p.title || "",
+        subtitle: null,
+        position_secs: v && isFinite(v.currentTime) ? v.currentTime : 0,
+        duration_secs: v && isFinite(v.duration) ? v.duration : 0,
+        paused: v ? !!v.paused : false,
+        stream_badge: p.badge || ""
+      };
+      if (p.playbackId) nowPlaying.playback_id = p.playbackId;
+      if (p.season != null) nowPlaying.season = p.season;
+      if (p.episode != null) nowPlaying.episode = p.episode;
+    }
     var payload = {
       type: "device_state",
-      device_id: state.deviceProfile ? state.deviceProfile.device_id : "lg-webos-tv",
-      playing: active,
-      paused: active && v ? !!v.paused : false,
-      media_id: active ? (p.mediaId || "") : null,
-      title: active ? (p.title || "") : null,
-      season: active ? p.season : null,
-      episode: active ? p.episode : null,
-      playback_id: active ? (p.playbackId || null) : null,
-      position_secs: active && v && isFinite(v.currentTime) ? v.currentTime : 0,
-      duration_secs: active && v && isFinite(v.duration) ? v.duration : 0,
-      telemetry: active ? p.getTelemetry() : null
+      device_id: profile.device_id || "lg-webos-tv",
+      device_name: profile.name || "LG webOS TV",
+      screen: screen,
+      now_playing: nowPlaying
     };
+    if (active && typeof p.getTelemetry === "function") {
+      var rawTel = p.getTelemetry();
+      if (rawTel) {
+        payload.telemetry = {
+          video_codec: rawTel.video_codec || null,
+          audio_codec: rawTel.audio_codec || null,
+          audio_output: profile.audio_output || null,
+          width: rawTel.width > 0 ? rawTel.width : null,
+          height: rawTel.height > 0 ? rawTel.height : null,
+          dropped_frames: typeof rawTel.dropped_frames === "number" ? rawTel.dropped_frames : 0,
+          last_error: null,
+          updated_at: new Date().toISOString()
+        };
+      }
+    }
+    return payload;
+  }
+
+  function shouldYieldPlayhead(ev, myDeviceId, player) {
+    if (!ev || !player || !player.active) return false;
+    if (ev.owner_device && myDeviceId && ev.owner_device === myDeviceId) return false;
+    if (player.playbackId && ev.playback_id && ev.playback_id === player.playbackId) return false;
+    if (player.playbackId) {
+      if (ev.prev_playback_id) {
+        if (ev.prev_playback_id !== player.playbackId) return false;
+      } else if (ev.viewer_id) {
+        return false;
+      }
+    }
+    if (ev.media_id && player.mediaId && ev.media_id !== player.mediaId) return false;
+    return true;
+  }
+
+  function resolvePlaybackControlSeek(ev, currentSecs) {
+    if (!ev || typeof ev.seek_secs !== "number" || !isFinite(ev.seek_secs)) return null;
+    if (ev.relative === true) {
+      var base = typeof currentSecs === "number" && isFinite(currentSecs) ? currentSecs : 0;
+      return base + ev.seek_secs;
+    }
+    return ev.seek_secs;
+  }
+
+  function resolvePlaybackSeasonTarget(cmd, playbackQueueCtx, workSpines) {
+    if (!cmd) return null;
+    var sn = cmd.season || 1;
+    var mediaId = String(cmd.media_id || (playbackQueueCtx && playbackQueueCtx.series_id) || "");
+    var tmdbId = cmd.tmdb_id ? Number(cmd.tmdb_id) : 0;
+    if (!tmdbId && mediaId) {
+      var m = /^(?:series|tv|anime):(\d+)$/.exec(mediaId);
+      if (m) tmdbId = parseInt(m[1], 10);
+    }
+    if (tmdbId > 0) {
+      return { kind: "tmdb", tmdbId: tmdbId, season: sn, mediaId: mediaId };
+    }
+    var spineMap = workSpines && mediaId ? workSpines[mediaId] : null;
+    var spineEntry = spineMap ? spineMap[sn] : null;
+    var workId = cmd.work_id || (spineEntry && spineEntry.work_id) || 0;
+    var partName = (spineEntry && spineEntry.name) || null;
+    if (!workId && playbackQueueCtx && Array.isArray(playbackQueueCtx.seasons)) {
+      for (var i = 0; i < playbackQueueCtx.seasons.length; i++) {
+        var s = playbackQueueCtx.seasons[i];
+        if (s && s.season_number === sn && s.work_id > 0) {
+          workId = s.work_id;
+          if (!partName && s.name) partName = s.name;
+          break;
+        }
+      }
+    }
+    if (workId > 0) {
+      return { kind: "work", workId: workId, season: sn, mediaId: mediaId, partName: partName };
+    }
+    return null;
+  }
+
+  function rememberWorkSpine(mediaId, rawAdapted) {
+    if (!mediaId || !rawAdapted) return;
+    try {
+      var parsed = typeof rawAdapted === "string" ? JSON.parse(rawAdapted) : rawAdapted;
+      if (!parsed || !Array.isArray(parsed.seasons)) return;
+      var bySeason = Object.create(null);
+      for (var i = 0; i < parsed.seasons.length; i++) {
+        var s = parsed.seasons[i];
+        if (s && s.season_number > 0 && s.work_id > 0) {
+          bySeason[s.season_number] = { work_id: s.work_id, name: s.name || ("Part " + s.season_number) };
+        }
+      }
+      state.workSpines[mediaId] = bySeason;
+      if (parsed.item && parsed.item.id && parsed.item.id !== mediaId) {
+        state.workSpines[parsed.item.id] = bySeason;
+      }
+      if (parsed.item && parsed.item.work_id > 0) {
+        state.activeWorkId = parsed.item.work_id;
+      }
+    } catch (_) {}
+  }
+
+  function pushWsDeviceState() {
+    if (!state.brain || !state.brain.wsConnected || !state.core) return;
+    var isSearch = ABI && ABI.Section ? (state.core.u32("section") === ABI.Section.search) : false;
+    var payload = buildDeviceStatePayload({
+      deviceProfile: state.deviceProfile,
+      player: state.player,
+      isSearch: isSearch
+    });
     state.brain.sendWsEvent(payload);
     state.lastWsStateMs = Date.now();
   }
@@ -363,26 +477,17 @@
   }
 
   function computeResumeSecs(mediaId, season, episode, startFromBeginning) {
-    if (startFromBeginning) return { startSecs: 0, hadBookmark: hasResumableBookmark(mediaId, season, episode) };
     var meta = state.brain ? state.brain.getIndexedMedia(mediaId) : null;
+    var resumable = 0;
     if (meta && meta.progress && !meta.progress.watched) {
       var p = meta.progress;
       var matchEp = (season == null || p.season == null || p.season === season) &&
         (episode == null || p.episode == null || p.episode === episode);
       if (matchEp && p.position_secs > 30 && p.percent < 92) {
-        return { startSecs: p.position_secs, hadBookmark: true };
+        resumable = p.position_secs;
       }
     }
-    return { startSecs: 0, hadBookmark: false };
-  }
-
-  function hasResumableBookmark(mediaId, season, episode) {
-    var meta = state.brain ? state.brain.getIndexedMedia(mediaId) : null;
-    if (!meta || !meta.progress || meta.progress.watched) return false;
-    var p = meta.progress;
-    var matchEp = (season == null || p.season == null || p.season === season) &&
-      (episode == null || p.episode == null || p.episode === episode);
-    return matchEp && p.position_secs > 30 && p.percent < 92;
+    return { startSecs: startFromBeginning ? 0 : resumable, hadBookmark: resumable > 0 };
   }
 
   // ---------------- Episodic Playback Queue (Up Next, Skip Intro/Recap, Episode Tray, Post-Episode) ----------------
@@ -586,32 +691,54 @@
         break;
 
       case "load_work":
-        if (!brain.connected || !cmd.work_id) return;
-        state.activeWorkId = cmd.work_id;
+        if (!brain.connected || (!cmd.work_id && !cmd.media_id)) return;
+        state.activeWorkId = cmd.work_id || 0;
         state.activeSeriesTmdb = 0;
         state.seriesGen += 1;
-        (function (gen, wid, sn) {
-          brain.getWorkRaw(wid, sn)
+        (function (gen, wid, mid, fallbackTmdb) {
+          brain.getWorkRaw({ workId: wid, mediaId: mid })
             .then(function (raw) {
               if (gen !== state.seriesGen) return;
+              rememberWorkSpine(mid, raw);
               core.feed(FK.series, raw, 0);
               requestFrame();
             })
-            .catch(function () {
+            .catch(function (err) {
               if (gen !== state.seriesGen) return;
+              if (fallbackTmdb > 0 && err && err.status === 404) {
+                state.activeSeriesTmdb = fallbackTmdb;
+                brain.getSeriesRaw(fallbackTmdb)
+                  .then(function (raw) {
+                    if (gen !== state.seriesGen) return;
+                    core.feed(FK.series, raw, 0);
+                    requestFrame();
+                  })
+                  .catch(function () {
+                    if (gen !== state.seriesGen) return;
+                    core.feedFailed(FK.series);
+                    requestFrame();
+                  });
+                return;
+              }
               core.feedFailed(FK.series);
               requestFrame();
             });
-        })(state.seriesGen, cmd.work_id, cmd.season);
+        })(state.seriesGen, cmd.work_id || 0, cmd.media_id || "", cmd.tmdb_id || 0);
         break;
 
       case "load_work_season":
         if (!brain.connected) return;
-        var wid = cmd.work_id || state.activeWorkId;
-        if (!wid) return;
+        var wsSeason = cmd.season || 1;
+        var wsSpine = cmd.media_id && state.workSpines[cmd.media_id] ? state.workSpines[cmd.media_id][wsSeason] : null;
+        var wid = cmd.work_id || (wsSpine && wsSpine.work_id) || state.activeWorkId;
+        if (!wid) {
+          core.feedFailed(FK.series);
+          requestFrame();
+          return;
+        }
         state.seriesGen += 1;
-        (function (gen, id, sn) {
-          brain.getWorkSeasonRaw(id, sn || 1)
+        (function (gen, id, sn, rootMid, partName) {
+          brain.getWorkSeasonRaw(id, sn, rootMid, partName)
             .then(function (raw) {
               if (gen !== state.seriesGen) return;
               core.feed(FK.series, raw, 0);
@@ -622,19 +749,24 @@
               core.feedFailed(FK.series);
               requestFrame();
             });
-        })(state.seriesGen, wid, cmd.season);
+        })(state.seriesGen, wid, wsSeason, cmd.media_id || "", wsSpine && wsSpine.name);
         break;
 
       case "load_playback_season":
-        if (!brain.connected || !cmd.tmdb_id || !state.playbackQueueCtx) return;
-        brain.getSeasonRaw(cmd.tmdb_id, cmd.season || 1)
-          .then(function (raw) {
+        if (!brain.connected || !state.playbackQueueCtx) return;
+        var pbTarget = resolvePlaybackSeasonTarget(cmd, state.playbackQueueCtx, state.workSpines);
+        if (!pbTarget) return;
+        (function (target) {
+          var req = target.kind === "work"
+            ? brain.getWorkSeasonRaw(target.workId, target.season, target.mediaId, target.partName)
+            : brain.getSeasonRaw(target.tmdbId, target.season);
+          req.then(function (raw) {
             var parsed = JSON.parse(raw);
             if (parsed && Array.isArray(parsed.episodes)) {
-              updatePlaybackQueueFlag({ loaded_season: cmd.season || 1, episodes: parsed.episodes });
+              updatePlaybackQueueFlag({ loaded_season: target.season, episodes: parsed.episodes });
             }
-          })
-          .catch(function () {});
+          }).catch(function () {});
+        })(pbTarget);
         break;
 
       case "search":
@@ -790,7 +922,7 @@
         break;
 
       case "subtitle_timing":
-        state.player.setSubtitleTiming(cmd.action || "toggle");
+        state.player.setSubtitleTiming(typeof cmd.original === "boolean" ? cmd.original : (cmd.action || "toggle"));
         requestFrame();
         break;
 
@@ -931,7 +1063,8 @@
                   action: "remove",
                   ok: true,
                   media_id: mid,
-                  removed_rows: (res && res.removed_rows) || 1
+                  removal_id: (res && res.removal_id) || "",
+                  removed_rows: (res && typeof res.removed_rows === "number") ? res.removed_rows : 0
                 }), 0);
                 requestFrame();
               })
@@ -948,15 +1081,17 @@
         break;
 
       case "restore_history":
-        if (cmd.media_id && brain.connected) {
-          (function (mid) {
-            brain.restoreHistory(mid)
+        if (cmd.removal_id && brain.connected) {
+          (function (rid, mid) {
+            brain.restoreHistory(rid)
               .then(function (res) {
                 brain.clearResponseCache();
                 core.feed(FK.history_action, JSON.stringify({
                   action: "restore",
                   ok: true,
-                  media_id: mid,
+                  media_id: mid || (res && res.media_id) || "",
+                  removal_id: rid,
+                  restored_rows: (res && typeof res.restored_rows === "number") ? res.restored_rows : 0,
                   latest_progress: (res && res.latest_progress) || null
                 }), 0);
                 requestFrame();
@@ -965,11 +1100,12 @@
                 core.feed(FK.history_action, JSON.stringify({
                   action: "restore",
                   ok: false,
-                  media_id: mid
+                  media_id: mid || "",
+                  removal_id: rid
                 }), 0);
                 requestFrame();
               });
-          })(cmd.media_id);
+          })(cmd.removal_id, cmd.media_id || "");
         }
         break;
 
@@ -1057,7 +1193,7 @@
     var patch = {};
     if (cmd.default_mode) patch.sub_default = cmd.default_mode;
     if (cmd.lang) patch.sub_lang = cmd.lang;
-    if (typeof cmd.translate_foreign === "boolean") patch.sub_translate_foreign = cmd.translate_foreign;
+    if (typeof cmd.translate_foreign === "boolean") patch.translate_foreign = cmd.translate_foreign;
     if (cmd.style) patch.sub_style = cmd.style;
     if (cmd.opacity) patch.sub_opacity = cmd.opacity;
     if (cmd.color) patch.sub_color = cmd.color;
@@ -2893,9 +3029,20 @@
       if (!raw) return {};
       var parsed = JSON.parse(raw);
       if (!parsed || typeof parsed !== "object") return {};
+      var dirty = false;
       if (parsed.adaptive_color === true && !parsed.adaptive_color_v2) {
         parsed.adaptive_color = false;
         parsed.adaptive_color_v2 = true;
+        dirty = true;
+      }
+      if (typeof parsed.sub_translate_foreign === "boolean") {
+        if (typeof parsed.translate_foreign !== "boolean") {
+          parsed.translate_foreign = parsed.sub_translate_foreign;
+        }
+        delete parsed.sub_translate_foreign;
+        dirty = true;
+      }
+      if (dirty) {
         try { localStorage.setItem(LOCAL_TV_PREFS_KEY, JSON.stringify(parsed)); } catch (_) {}
       }
       return parsed;
@@ -2926,9 +3073,10 @@
     teal: "#1a5263"
   };
   (function () {
-    var keys = Object.keys(ABI.DyeId || {});
+    var dyeIds = (ABI && ABI.DyeId) || {};
+    var keys = Object.keys(dyeIds);
     for (var i = 0; i < keys.length; i++) {
-      DYE_NAMES[ABI.DyeId[keys[i]]] = keys[i];
+      DYE_NAMES[dyeIds[keys[i]]] = keys[i];
     }
     if (!DYE_NAMES.length) DYE_NAMES = ["oxblood", "bottle", "ochre", "rust", "teal"];
   })();
@@ -3676,10 +3824,15 @@
           pushWsDeviceState();
         });
       })
-      .catch(function () {
+      .catch(function (err) {
+        if (err && err.code === "CONNECT_SUPERSEDED") return;
         syncRuntimeToCore();
         $("setup-overlay").hidden = false;
-        if (msgEl) msgEl.textContent = "Could not reach Velvet Brain. Enter its address or scan your home network.";
+        if (msgEl) {
+          msgEl.textContent = (err && err.code === "IDENTITY_MISMATCH")
+            ? "Brain identity changed — refusing to connect to an unverified host."
+            : "Could not reach Velvet Brain. Enter its address or scan your home network.";
+        }
         $("setup-url").focus();
       });
   }
@@ -3737,9 +3890,9 @@
       else if (act === "pause") state.player.pause();
       else if (act === "toggle") state.player.togglePause();
       else if (act === "stop") state.player.stop(false);
-      else if (act === "seek" && typeof ev.secs === "number") {
-        var base = ev.relative && state.player.video ? (state.player.video.currentTime || 0) : 0;
-        state.player.seekTo(base + ev.secs);
+      else if (act === "seek") {
+        var seekTarget = resolvePlaybackControlSeek(ev, state.player.video ? state.player.video.currentTime : 0);
+        if (seekTarget !== null) state.player.seekTo(seekTarget);
       }
       requestFrame();
     } else if (kind === "play_pause") {
@@ -3771,7 +3924,7 @@
       var pp = {};
       if (ev.subtitle_default) pp.sub_default = ev.subtitle_default;
       if (ev.subtitle_lang) pp.sub_lang = ev.subtitle_lang;
-      if (typeof ev.subtitle_translate_foreign === "boolean") pp.sub_translate_foreign = ev.subtitle_translate_foreign;
+      if (typeof ev.subtitle_translate_foreign === "boolean") pp.translate_foreign = ev.subtitle_translate_foreign;
       if (ev.subtitle_style) pp.sub_style = ev.subtitle_style;
       if (ev.subtitle_opacity) pp.sub_opacity = ev.subtitle_opacity;
       if (ev.subtitle_color) pp.sub_color = ev.subtitle_color;
@@ -3795,7 +3948,8 @@
       }), 0);
       requestFrame();
     } else if (kind === "playhead_moved") {
-      if (state.player && state.player.active && ev.device_id && state.deviceProfile && ev.device_id !== state.deviceProfile.device_id) {
+      var myId = state.deviceProfile ? state.deviceProfile.device_id : "";
+      if (shouldYieldPlayhead(ev, myId, state.player)) {
         state.player.pause();
         showToast("Playback moved to another device");
         requestFrame();
@@ -3943,9 +4097,18 @@
     });
   }
 
-  if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", boot);
-  } else {
-    boot();
+  if (typeof module !== "undefined" && module.exports) {
+    module.exports = {
+      buildDeviceStatePayload: buildDeviceStatePayload,
+      shouldYieldPlayhead: shouldYieldPlayhead,
+      resolvePlaybackControlSeek: resolvePlaybackControlSeek,
+      resolvePlaybackSeasonTarget: resolvePlaybackSeasonTarget
+    };
+  } else if (typeof document !== "undefined") {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", boot);
+    } else {
+      boot();
+    }
   }
 })(typeof globalThis !== "undefined" ? globalThis : this);

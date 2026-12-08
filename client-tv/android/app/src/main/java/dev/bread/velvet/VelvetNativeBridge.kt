@@ -135,7 +135,9 @@ object VelvetNativeBridge {
 
     /** Optional directory for GLES 3.0 compiled shader binaries (`glProgramBinary`). Call before [nativeInit]. */
     external fun nativeSetShaderCacheDir(dirPath: String)
-    external fun nativeInit(width: Int, height: Int)
+
+    /** Initializes or rebuilds GL resources; returns `0` on success or a non-zero error code. */
+    external fun nativeInit(width: Int, height: Int): Int
 
     external fun nativeResize(width: Int, height: Int)
 

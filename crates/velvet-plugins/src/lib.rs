@@ -297,7 +297,14 @@ impl wit_http::Host for PluginState {
         self.call.meter.dispatched_untagged();
         let outbound = OutboundRequest { method, url, headers, body: req.body, timeout };
         let needles = &self.ctx.redactions;
-        let send = transport::RESPONSE_OBSERVER.scope(self.call.meter.clone(), self.ctx.transport.send(outbound));
+        // Credentialed requests never auto-follow redirects, preventing a 3xx
+        // hop from bypassing `credential_route_allowed` (matching v2).
+        let dispatched = if req.auth_slot.is_some() {
+            self.ctx.transport.send_no_redirect(outbound)
+        } else {
+            self.ctx.transport.send(outbound)
+        };
+        let send = transport::RESPONSE_OBSERVER.scope(self.call.meter.clone(), dispatched);
         let resp = match tokio::time::timeout(timeout + transport::TRANSPORT_GRACE, send).await {
             Ok(Ok(resp)) => resp,
             Ok(Err(e)) => return Err(policy::redact_str(&e, needles)),
@@ -737,7 +744,6 @@ impl Inner {
         allowed_hosts: Arc<Vec<String>>,
         call: CallContext,
     ) -> Store<PluginState> {
-        let abi = call.abi;
         let state = PluginState {
             plugin_id: plugin_id.to_string(),
             roles,
@@ -749,17 +755,22 @@ impl Inner {
         };
         let mut store = Store::new(&self.engine, state);
         store.limiter(|s| &mut s.limits);
-        // v2 lifts (import arguments and export results) are charged against
-        // a per-call allowance before the host allocates; v1 keeps Wasmtime's
-        // default so no existing v1 call changes behaviour.
-        if abi == Abi::V2 {
-            store.set_hostcall_fuel(v2::V2_LIFT_ALLOWANCE);
-        }
+        // Every guest lift (v1 and v2, import arguments and export results) is
+        // charged against a per-call allowance before the host allocates.
+        store.set_hostcall_fuel(v2::V2_LIFT_ALLOWANCE);
         // Yield back to the executor on every epoch tick so tokio timeouts
         // can cancel CPU-bound guests.
         store.set_epoch_deadline(1);
         store.epoch_deadline_async_yield_and_update(1);
         store
+    }
+
+    fn redact_error(&self, text: String) -> String {
+        let ctx = self.context();
+        cap_str(policy::redact_encoded_string(
+            policy::redact_string(text, &ctx.redactions),
+            &ctx.secret_values,
+        ))
     }
 
     fn plugin_store(&self, plugin: &LoadedPlugin) -> Store<PluginState> {
@@ -876,8 +887,8 @@ async fn with_timeout<T>(
     };
     match tokio::time::timeout(limit, guarded).await {
         Ok(Ok(Ok(v))) => Ok(v),
-        Ok(Ok(Err(e))) => Err(format!("{plugin_id}: {e}")),
-        Ok(Err(trap)) => Err(format!("{plugin_id}: trapped: {trap:#}")),
+        Ok(Ok(Err(e))) => Err(format!("{plugin_id}: {}", inner.redact_error(e))),
+        Ok(Err(trap)) => Err(format!("{plugin_id}: trapped: {}", inner.redact_error(format!("{trap:#}")))),
         Err(_) => Err(format!("{plugin_id}: timed out after {} ms", limit.as_millis())),
     }
 }
@@ -919,8 +930,8 @@ async fn with_exec_timeout<T>(
     };
     match exec_after_permit(&inner.call_permits, RESOLVE_QUEUE_WAIT, limit, run).await {
         Ok(Ok(Ok(v))) => Ok(v),
-        Ok(Ok(Err(e))) => Err(format!("{plugin_id}: {e}")),
-        Ok(Err(trap)) => Err(format!("{plugin_id}: trapped: {trap:#}")),
+        Ok(Ok(Err(e))) => Err(format!("{plugin_id}: {}", inner.redact_error(e))),
+        Ok(Err(trap)) => Err(format!("{plugin_id}: trapped: {}", inner.redact_error(format!("{trap:#}")))),
         Err(Exec::Busy) => Err(format!("{plugin_id}: busy: no call slot within {} ms", RESOLVE_QUEUE_WAIT.as_millis())),
         Err(Exec::TimedOut) => Err(format!("{plugin_id}: timed out after {} ms", limit.as_millis())),
     }
@@ -2467,7 +2478,8 @@ impl PluginHost {
                             errors.push(format!("{}: direct url too long", plugin.info.id));
                         }
                         Ok(stream) => {
-                            errors.push(format!("{}: invalid direct url '{}'", plugin.info.id, stream.direct_url))
+                            let redacted = self.inner.redact_error(stream.direct_url);
+                            errors.push(format!("{}: invalid direct url '{redacted}'", plugin.info.id));
                         }
                         Err(e) => errors.push(e),
                     }
@@ -3080,46 +3092,20 @@ impl Inner {
         let (kind, meta) = tokio::time::timeout(META_TIMEOUT, fut)
             .await
             .map_err(|_| anyhow!("meta() timed out"))?
-            .map_err(|e| anyhow!("meta() trapped: {e:#}"))?;
-        // The v2 metadata limits apply to v2 components only: every v1
-        // component that loaded before keeps loading the same way.
-        let v2 = kind.abi() == Abi::V2;
-        if meta.id.trim().is_empty() || meta.id.contains('/') || (v2 && meta.id.len() > 64) {
-            bail!("invalid plugin id '{}'", meta.id);
-        }
-
-        // Effective roles come from the implemented world, never from claims alone.
-        let world_roles = kind.world_roles();
-        let mut roles: Vec<String> = meta
-            .roles
-            .iter()
-            .filter(|r| world_roles.contains(&r.as_str()))
-            .cloned()
-            .collect();
-        if v2 {
-            roles.dedup();
-        }
-        if roles.is_empty() {
-            roles.push(world_roles[0].to_string());
-        }
-        let allowed_hosts: Vec<String> = meta
-            .allowed_hosts
-            .iter()
-            .take(if v2 { 64 } else { usize::MAX })
-            .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
-            .filter(|h| !h.is_empty() && h != "*" && !h.starts_with("*.*"))
-            .collect();
+            .map_err(|e| anyhow!("meta() trapped: {}", self.redact_error(format!("{e:#}"))))?;
+        let (id, name, version, roles, allowed_hosts) =
+            sanitize_plugin_meta(meta, kind.world_roles(), |s| self.redact_error(s))?;
 
         let trusted_curation = path.file_name().and_then(|n| n.to_str()) == Some("seadex.component.wasm")
-            && meta.id == "seadex"
+            && id == "seadex"
             && allowed_hosts.len() == 1
             && allowed_hosts[0] == "seadex.moe";
 
         Ok(LoadedPlugin {
             info: LoadedPluginInfo {
-                id: meta.id,
-                name: if v2 { cap_str(meta.name) } else { meta.name },
-                version: if v2 { cap_str(meta.version) } else { meta.version },
+                id,
+                name,
+                version,
                 roles: roles.clone(),
                 path: path.to_path_buf(),
                 abi: abi.as_str().to_string(),
@@ -3202,13 +3188,44 @@ fn select_unique_ids(loaded: Vec<LoadedPlugin>) -> Vec<LoadedPlugin> {
         .collect()
 }
 
+/// Validate and cap plugin metadata uniformly across v1 and v2 components.
+type SanitizedMeta = (String, String, String, Vec<String>, Vec<String>);
+
+fn sanitize_plugin_meta(
+    meta: wit_types::PluginMeta,
+    world_roles: &[&str],
+    redact: impl FnOnce(String) -> String,
+) -> Result<SanitizedMeta> {
+    if meta.id.trim().is_empty() || meta.id.contains('/') || meta.id.len() > 64 {
+        bail!("invalid plugin id '{}'", redact(meta.id));
+    }
+    let mut roles: Vec<String> = meta
+        .roles
+        .into_iter()
+        .take(8)
+        .filter(|r| world_roles.contains(&r.as_str()))
+        .collect();
+    roles.dedup();
+    if roles.is_empty() {
+        roles.push(world_roles[0].to_string());
+    }
+    let allowed_hosts: Vec<String> = meta
+        .allowed_hosts
+        .into_iter()
+        .take(64)
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| policy::valid_allowed_host_pattern(h))
+        .collect();
+    Ok((meta.id, cap_str(meta.name), cap_str(meta.version), roles, allowed_hosts))
+}
+
 /// v2 `plugin-meta` in the v1 shape (identical fields).
 fn v1_meta(meta: b2::wit_types::PluginMeta) -> wit_types::PluginMeta {
     wit_types::PluginMeta {
         id: meta.id,
         name: meta.name,
         version: meta.version,
-        roles: meta.roles.into_iter().take(8).collect(),
+        roles: meta.roles,
         allowed_hosts: meta.allowed_hosts,
     }
 }
@@ -4258,5 +4275,157 @@ mod tests {
         store.limiter(|l| l);
         let ok = wasmtime::Module::new(&engine, WASM_OK_MEM1_TAB10).unwrap();
         assert!(wasmtime::Instance::new(&mut store, &ok, &[]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn v1_credentialed_fetch_uses_no_redirect_while_unauth_uses_send() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct SpyTransport {
+            send_calls: Arc<AtomicUsize>,
+            no_redirect_calls: Arc<AtomicUsize>,
+        }
+        impl HttpTransport for SpyTransport {
+            fn send(&self, _req: OutboundRequest) -> futures::future::BoxFuture<'static, Result<OutboundResponse, String>> {
+                self.send_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(OutboundResponse { status: 200, headers: vec![], body: b"{}".to_vec() }) })
+            }
+            fn send_no_redirect(&self, _req: OutboundRequest) -> futures::future::BoxFuture<'static, Result<OutboundResponse, String>> {
+                self.no_redirect_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(OutboundResponse {
+                        status: 302,
+                        headers: vec![("location".into(), "https://api.real-debrid.com/rest/1.0/settings".into())],
+                        body: Vec::new(),
+                    })
+                })
+            }
+        }
+        let send_calls = Arc::new(AtomicUsize::new(0));
+        let no_redirect_calls = Arc::new(AtomicUsize::new(0));
+        let transport: Arc<dyn HttpTransport> = Arc::new(SpyTransport {
+            send_calls: send_calls.clone(),
+            no_redirect_calls: no_redirect_calls.clone(),
+        });
+        let secrets = SecretConfig {
+            realdebrid_api_key: Some("rd-secret-token-123456".into()),
+            ..Default::default()
+        };
+        let mut state = PluginState {
+            plugin_id: "realdebrid".into(),
+            roles: Arc::new(vec!["debrid".into()]),
+            allowed_hosts: Arc::new(vec!["api.real-debrid.com".into()]),
+            ctx: Arc::new(HostContext {
+                redactions: policy::redaction_needles(&secrets),
+                secret_values: policy::secret_values(&secrets),
+                secret_matcher: Arc::new(policy::SecretMatcher::new(
+                    &policy::redaction_needles(&secrets),
+                    &policy::secret_values(&secrets),
+                )),
+                secrets,
+                transport,
+                generation: 1,
+            }),
+            limits: plugin_store_limits(),
+            fetches: 0,
+            call: CallContext::v1(),
+        };
+        // Credentialed v1 request must dispatch via send_no_redirect so a 302 to
+        // a disallowed route (/rest/1.0/settings) is returned unfollowed.
+        let resp = wit_http::Host::fetch(
+            &mut state,
+            wit_http::Request {
+                method: "GET".into(),
+                url: "https://api.real-debrid.com/rest/1.0/user".into(),
+                headers: vec![],
+                body: None,
+                timeout_ms: 1000,
+                auth_slot: Some("realdebrid".into()),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status, 302);
+        assert_eq!(no_redirect_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(send_calls.load(Ordering::SeqCst), 0);
+
+        // Unauthenticated v1 request still dispatches via send.
+        let resp2 = wit_http::Host::fetch(
+            &mut state,
+            wit_http::Request {
+                method: "GET".into(),
+                url: "https://api.real-debrid.com/rest/1.0/time".into(),
+                headers: vec![],
+                body: None,
+                timeout_ms: 1000,
+                auth_slot: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp2.status, 200);
+        assert_eq!(send_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn v1_meta_caps_hostcall_fuel_and_error_redaction_match_v2() {
+        // sanitize_plugin_meta rejects >64-byte ids (with redaction), deduplicates
+        // roles, caps name/version/allowed_hosts, and strips single-label TLD wildcards.
+        let bad_meta = wit_types::PluginMeta {
+            id: format!("bad-secret-token-{}", "x".repeat(60)),
+            name: "n".into(),
+            version: "1".into(),
+            roles: vec![],
+            allowed_hosts: vec![],
+        };
+        let err = sanitize_plugin_meta(bad_meta, policy::DEBRID_ROLES, |s| {
+            s.replace("secret-token", "[redacted]")
+        })
+        .unwrap_err()
+        .to_string();
+        assert!(!err.contains("secret-token"), "{err}");
+
+        let mut hosts: Vec<String> = (0..80).map(|i| format!("h{i}.example.com")).collect();
+        hosts.insert(0, "*.com".into());
+        hosts.insert(1, "*.org".into());
+        let ok_meta = wit_types::PluginMeta {
+            id: "demo".into(),
+            name: "A".repeat(MAX_GUEST_STRING_BYTES + 100),
+            version: "V".repeat(MAX_GUEST_STRING_BYTES + 100),
+            roles: vec!["catalog".into(), "catalog".into(), "debrid".into()],
+            allowed_hosts: hosts,
+        };
+        let (id, name, version, roles, allowed_hosts) =
+            sanitize_plugin_meta(ok_meta, policy::CATALOG_ROLES, |s| s).unwrap();
+        assert_eq!(id, "demo");
+        assert_eq!(name.len(), MAX_GUEST_STRING_BYTES);
+        assert_eq!(version.len(), MAX_GUEST_STRING_BYTES);
+        assert_eq!(roles, vec!["catalog"]);
+        assert!(allowed_hosts.len() <= 64);
+        assert!(!allowed_hosts.iter().any(|h| h == "*.com" || h == "*.org"));
+
+        // v1 stores instantiate cleanly with hostcall fuel enabled, and
+        // Inner::redact_error scrubs literal + percent-encoded secrets.
+        let dir = std::env::temp_dir().join(format!(
+            "velvet-plugins-v1-parity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secrets = SecretConfig {
+            tmdb_api_key: Some("tmdb-super-secret-9999".into()),
+            ..Default::default()
+        };
+        let host = PluginHost::load_from_dir(&dir, secrets).await.unwrap();
+        let _store = host.inner.store("v1-test", Arc::new(vec![]), Arc::new(vec![]), CallContext::v1());
+        let scrubbed = host.inner.redact_error(
+            "guest failed with tmdb-super-secret-9999 and tmdb%2Dsuper%2Dsecret%2D9999".into(),
+        );
+        assert!(!scrubbed.contains("tmdb-super-secret-9999"), "{scrubbed}");
+        assert!(!scrubbed.contains("tmdb%2Dsuper"), "{scrubbed}");
+        assert!(scrubbed.contains("[redacted]"), "{scrubbed}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

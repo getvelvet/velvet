@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CLA_MARKDOWN, CLA_TEXT_SHA256 } from "../src/cla/text.ts";
 import { signToken } from "../src/crypto.ts";
-import { cookieHeader, cookiesFrom, createApp, csrfFrom, deliver, ORIGIN, pullEvent, SESSION_SECRET, sign, signIn, START, TURNSTILE_OK, user, bodyOf } from "./helpers.ts";
+import { cookieHeader, cookiesFrom, createApp, csrfFrom, deliver, ORIGIN, pullEvent, SESSION_SECRET, sign, signIn, START, TURNSTILE_NO_ACTION, TURNSTILE_OK, TURNSTILE_PROBE_OK, user, bodyOf } from "./helpers.ts";
 
 const ADA = user(1001, "ada");
 const GRACE = user(1002, "grace");
@@ -330,6 +330,9 @@ test("signing is refused when Turnstile fails, is missing, or cannot be reached"
   const { cookie } = await signIn(app, ADA);
   assert.equal((await sign(app, cookie, { "cf-turnstile-response": "wrong-token" })).status, 403);
   assert.equal((await sign(app, cookie, { "cf-turnstile-response": "" })).status, 403);
+  // D5-11: cross-action probe token or missing-action token is rejected on CLA sign.
+  assert.equal((await sign(app, cookie, { "cf-turnstile-response": TURNSTILE_PROBE_OK })).status, 403);
+  assert.equal((await sign(app, cookie, { "cf-turnstile-response": TURNSTILE_NO_ACTION })).status, 403);
   app.github.failures.push({ method: "POST", match: /siteverify/, status: 500 });
   const outage = await sign(app, cookie);
   assert.equal(outage.status, 403, "a Turnstile outage fails closed");

@@ -63,7 +63,7 @@ These are the design targets Velvet is engineered around (reference presets targ
 | `client-tv/engine` | Modular Zig + Clay + OpenGL ES 3.2 TV UI engine, build-time font atlas baker, shader binary cache, and headless Linux EGL simulator |
 | `client-tv/android` | Zero-GMS Kotlin + Media3 (`ExoPlayer`) Android TV / Fire TV host and native Projection Glass subtitle view |
 | `web-remote/` | Self-hosted zero-install mobile companion PWA (no build step, no external dependencies) |
-| `assets/brand/` | Master Parted Curtain SVG marks, wordmarks, poster, title card, and identity rules (`BRAND.md`) |
+| `assets/brand/` | Master Nap × Oxblood (v3) SVG marks, wordmarks, title card, and identity rules (`BRAND.md`) |
 | `skills/` | Agent setup playbook (`skills/velvet-setup/SKILL.md`) for guided Brain + TV installation |
 | `scripts/` | Full-stack build, Linux SSH deploy, ADB TV sideloading, tiered verification, and contract/hygiene checks |
 
@@ -109,7 +109,7 @@ The Brain omits query strings from request spans. Configure reverse proxies to o
 - **Zero UI coupling in `velvet-brain`:** The brain only exposes versioned `velvet-proto` HTTP and WebSocket contracts over LAN or Tailscale. A Zig/Clay TV client, a future Swift/Apple TV app, a desktop client, or a CLI can connect or swap in without changing brain, database, ranker, or plugin code.
 - **Modular TV engine (`client-tv/engine/src/`):**
   - `core/` — Renderer-agnostic TV state store, spatial D-pad navigator, spring physics, JSON parsers, and pure-Zig QR encoder (zero GL or Clay dependencies).
-  - `ui/` — Swappable Clay UI layout and Velvet v2 visual theme consuming `core/`.
+  - `ui/` — Swappable Clay UI layout and Velvet v3 visual theme consuming `core/`.
   - `render/` — OpenGL ES 3.2 / Desktop GL 3.3 renderer consuming Clay render commands, pre-baked font atlas, and GLES 3.0 shader binary cache.
   - `platform/` — Thin hosts (Android JNI bridge and Linux headless EGL capture simulator).
 - **Open plugin ecosystem:** Every catalog, scraper, and Debrid provider compiles to a standard WebAssembly Component targeting [`wit/velvet-provider.wit`](../wit/velvet-provider.wit), so new providers can be written in MoonBit, Rust, Go, or JS without recompiling the brain. See [Provider Plugins](PLUGINS.md). The one exception is user-configured Stremio addons (AIOStreams, Comet, MediaFusion, private Torrentio): their URLs are secrets, so a host-side client scrapes them next to the plugins. See [Custom Stremio addons](PLUGINS.md#custom-stremio-addons).
@@ -123,18 +123,19 @@ The Brain omits query strings from request spans. Configure reverse proxies to o
 - **Browser origin allowlist:** CORS and browser WebSocket upgrades only allow loopback, RFC1918 LAN, Tailscale CGNAT (`100.64.0.0/10`), and explicitly configured `lan_url` / `tailscale_url` origins — blocking public web pages running in a LAN browser from hitting the brain.
 - **Optional Bearer auth (`require_auth = true`):** Off by default for trusted home LANs; when enabled (via `velvet.toml` or `VELVET_REQUIRE_AUTH=1`), every API/WS route except the public/bootstrap routes (`/health`, `/api/v1`, `/api/v1/setup/status`, `/api/v1/pairing`, `/api/v1/pairing/exchange`, `/api/v1/identity/challenge`, `/remote*`, and `/api/v1/artwork/*`) and the self-authenticating WebSocket routes (`/api/v1/ws/ticket`, `/ws/remote`) requires a role-scoped Bearer token minted through the pairing exchange (or a 30-second single-use `/api/v1/ws/ticket` for browser WebSocket upgrades). TVs pin the Brain's P-256 identity fingerprint during enrollment and bind their bearer token to a single `device_id`.
 
-## Visual Direction — v2 "Projection Room x Monolith"
+## Visual Direction — v3 "Nap × Oxblood"
 
-Velvet's in-app TV and companion remote chrome uses warm mineral obsidian, warm ivory ink, and a single quiet champagne focus accent — zero neon, so films and artwork bring all the color.
+Velvet's TV and companion remote chrome pairs a 2AM OLED dark-room ground with the 5-dye OKLCH Swatch Book (anchored in **Velvet Oxblood** `#5C1420` for tactile felt surfaces) and Quiet Champagne (`#E9DABB`) strictly for subtle lamplight highlights — zero neon, so films and artwork bring all the color.
 
 | Token | Hex | Role |
 | :--- | :--- | :--- |
 | Mineral Obsidian | `#0A0908` | Primary OLED ground & canvas |
-| Smoked Espresso | `#12100E` | Elevated cards, sheets, drawer, subtitle glass |
-| Warm Basalt | `#1C1815` | Controls, buttons, and inputs |
+| Smoked Espresso | `#131110` | Elevated cards, sheets, drawer, subtitle glass |
+| Warm Basalt | `#1C1917` | Resting controls, buttons, and inputs |
+| Velvet Oxblood | `#5C1420` | Lead upholstery dye for brand & tactile felt surfaces |
 | Warm Ivory | `#F2EFEA` | Primary ink & display wordmark |
-| Body Ivory / Stone / Pewter | `#DCD6CC` / `#BDB6AB` / `#8E877D` | Synopsis, metadata, and secondary hints |
-| Quiet Champagne | `#E9DABB` | Primary accent and focus ring |
+| Stone / Pewter | `#B8B1A7` / `#888178` | Secondary and tertiary metadata |
+| Quiet Champagne | `#E9DABB` | Subtle lamplight highlights (focus rims, bevel sheen, scrub filaments) |
 
-- **Typography:** `Newsreader` for the lowercase `velvet` wordmark and editorial display headings; `Noto Sans` (`400` / `700`, plus `500` / `500 Italic` for Projection Glass captions) on the TV engine; bundled `Inter` (`web-remote/fonts/inter-variable.woff2`) with `Noto Sans` fallback on the Web Remote.
-- **Brand surfaces:** Theatrical Oxblood (`#5C1420`) is reserved strictly for brand surfaces (app icon, TV launcher banner, title card, teaser poster) — never in-app UI chrome. See [`assets/brand/BRAND.md`](../assets/brand/BRAND.md) for the **Parted Curtain** asset rules and [Brand Language](BRAND-LANGUAGE.md) for the unified visual, motion, and voice specification.
+- **Typography:** `Fraunces` Soft SemiBold (`SOFT=100`, `opsz=72`) for the lowercase `velvet` wordmark, display headlines, and editorial titles; `Plus Jakarta Sans` for UI controls and body copy; `JetBrains Mono` for telemetry, timestamps, and pair codes; `Noto Sans` for caption and CJK/script fallback.
+- **Brand surfaces:** See [`assets/brand/BRAND.md`](../assets/brand/BRAND.md) for the **Notched Swatch** asset rules and [Brand Language](BRAND-LANGUAGE.md) for the unified visual, motion, and voice specification.

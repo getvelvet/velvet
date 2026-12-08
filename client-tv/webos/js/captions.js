@@ -265,7 +265,7 @@
     }
   };
 
-  // Honor Zig's canonical `caption_safe_rect` (`{visible, left, top, right, bottom}` in 1920x1080 px).
+  // Honor Zig's canonical `caption_safe_rect` (`{left, top, right, bottom, osd_visible, hidden}` in 1920x1080 px).
   CaptionsEngine.prototype.setSafeRect = function (rect) {
     this._safeRect = rect || null;
     if (!this.container) return;
@@ -276,7 +276,7 @@
       this.container.style.visibility = "";
       return;
     }
-    this.container.style.visibility = rect.visible === false ? "hidden" : "";
+    this.container.style.visibility = rect.hidden === true ? "hidden" : "";
     if (typeof rect.left === "number" && isFinite(rect.left)) {
       this.container.style.left = Math.max(0, Math.round(rect.left)) + "px";
     }
