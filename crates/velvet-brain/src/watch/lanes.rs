@@ -64,6 +64,16 @@ impl SourceFacts {
         tv_audio_track: Option<&str>,
         is_anime: bool,
     ) -> Self {
+        Self::from_container_with_audio_hints(facts, sample_entry, tv_audio_track, is_anime, None)
+    }
+
+    pub fn from_container_with_audio_hints(
+        facts: &ContainerFacts,
+        sample_entry: Option<[u8; 4]>,
+        tv_audio_track: Option<&str>,
+        is_anime: bool,
+        preferred_audio_lang: Option<&str>,
+    ) -> Self {
         Self {
             container: facts.container,
             vcodec: facts.vcodec,
@@ -81,11 +91,17 @@ impl SourceFacts {
             size_bytes: facts.size_bytes,
             verified: true,
         }
-        .with_audio_hints(tv_audio_track, is_anime)
+        .with_audio_hints(tv_audio_track, is_anime, preferred_audio_lang)
     }
 
-    pub(crate) fn with_audio_hints(mut self, tv_audio_track: Option<&str>, is_anime: bool) -> Self {
+    pub(crate) fn with_audio_hints(
+        mut self,
+        tv_audio_track: Option<&str>,
+        is_anime: bool,
+        preferred_audio_lang: Option<&str>,
+    ) -> Self {
         let tv_lang = tv_audio_track.and_then(audio_track_label_lang);
+        let pref_lang = preferred_audio_lang.and_then(audio_lang_key);
         let tv_label = tv_audio_track.unwrap_or_default().to_ascii_lowercase();
         let tokens = || tv_label.split(|c: char| c.is_whitespace() || c == '·');
         let tv_codec = tokens().find_map(label_codec);
@@ -99,9 +115,11 @@ impl SourceFacts {
             .min_by_key(|(_, track)| {
                 let lang = track.lang.as_deref().and_then(audio_lang_key);
                 let matches_tv = tv_lang.is_some() && lang == tv_lang;
+                let matches_pref = pref_lang.is_some() && lang == pref_lang;
                 let priority = match lang.as_deref() {
                     _ if matches_tv => 0,
-                    Some("ja") if is_anime => 1,
+                    _ if matches_pref => 1,
+                    Some("ja") if is_anime && pref_lang.is_none() => 1,
                     Some("en") => 2,
                     _ => 3,
                 };
@@ -895,5 +913,30 @@ mod tests {
         );
         assert_eq!(tracks[0].lang.as_deref(), Some("en"));
         assert_eq!(tracks[2].codec.as_deref(), Some("ac3"));
+    }
+
+    #[test]
+    fn non_anime_foreign_film_prefers_original_language_over_english_default_track() {
+        // Dual-audio Japanese movie (e.g. Princess Mononoke, MediaKind::Movie): English is marked
+        // default as track 0, Japanese is track 1. Original-language preference must pick Japanese
+        // unless the user explicitly requested English or caught an English TV track.
+        let facts = ContainerFacts {
+            container: Container::Mkv,
+            audio_tracks: vec![
+                audio_track(Some("eng"), AudioCodec::Ac3, 6, true),
+                audio_track(Some("jpn"), AudioCodec::Dts, 6, false),
+            ],
+            ..Default::default()
+        };
+        let pick = |tv_label, is_anime, pref_lang| {
+            SourceFacts::from_container_with_audio_hints(&facts, None, tv_label, is_anime, pref_lang)
+                .main_audio
+                .unwrap()
+                .index
+        };
+        assert_eq!(pick(None, false, Some("ja")), 1, "Japanese original_language beats English default");
+        assert_eq!(pick(None, false, Some("en")), 0, "explicit English preference picks English");
+        assert_eq!(pick(Some("English · AC-3 5.1"), false, Some("ja")), 0, "active TV track wins on catch");
+        assert_eq!(pick(None, true, Some("en")), 0, "explicit English dub preference overrides anime default");
     }
 }

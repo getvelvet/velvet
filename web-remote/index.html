@@ -758,6 +758,51 @@
     <div class="sheet-body" id="setup-sheet-body">
       <section class="tab-panel" id="panel-prefs" role="tabpanel" aria-labelledby="tab-prefs">
         <div class="prefs-stack" id="prefs-content">
+          <section class="setup-section" aria-labelledby="prefs-appearance-heading">
+            <div class="setup-section-head">
+              <h3 class="setup-section-title" id="prefs-appearance-heading">Appearance</h3>
+              <span class="setup-section-sub">This device</span>
+            </div>
+            <div class="slot-card pref-card">
+              <div class="pref-row">
+                <div class="pref-copy">
+                  <span class="pref-title" id="pref-felt-label">Felt color</span>
+                  <span class="pref-desc" id="pref-felt-desc">Velvet Oxblood · Deep burgundy</span>
+                </div>
+                <div class="felt-swatches" id="pref-felt-dye" role="radiogroup" aria-labelledby="pref-felt-label">
+                  <button type="button" class="felt-swatch" role="radio" aria-checked="true" tabindex="0" data-felt="oxblood" aria-label="Velvet Oxblood">
+                    <span class="felt-swatch-tile" aria-hidden="true"><svg class="icon"><use href="#i-check"/></svg></span>
+                    <span class="felt-swatch-label">Oxblood</span>
+                  </button>
+                  <button type="button" class="felt-swatch" role="radio" aria-checked="false" tabindex="-1" data-felt="bottle" aria-label="Bottle Green">
+                    <span class="felt-swatch-tile" aria-hidden="true"><svg class="icon"><use href="#i-check"/></svg></span>
+                    <span class="felt-swatch-label">Bottle</span>
+                  </button>
+                  <button type="button" class="felt-swatch" role="radio" aria-checked="false" tabindex="-1" data-felt="ochre" aria-label="Warm Ochre">
+                    <span class="felt-swatch-tile" aria-hidden="true"><svg class="icon"><use href="#i-check"/></svg></span>
+                    <span class="felt-swatch-label">Ochre</span>
+                  </button>
+                  <button type="button" class="felt-swatch" role="radio" aria-checked="false" tabindex="-1" data-felt="rust" aria-label="Terracotta Rust">
+                    <span class="felt-swatch-tile" aria-hidden="true"><svg class="icon"><use href="#i-check"/></svg></span>
+                    <span class="felt-swatch-label">Rust</span>
+                  </button>
+                  <button type="button" class="felt-swatch" role="radio" aria-checked="false" tabindex="-1" data-felt="teal" aria-label="Deep Teal">
+                    <span class="felt-swatch-tile" aria-hidden="true"><svg class="icon"><use href="#i-check"/></svg></span>
+                    <span class="felt-swatch-label">Teal</span>
+                  </button>
+                </div>
+              </div>
+
+              <button type="button" class="watch-night pref-switch" id="pref-adaptive-color" role="switch" aria-checked="false">
+                <span class="watch-night-copy">
+                  <span class="watch-night-title">Adaptive color</span>
+                  <span class="watch-night-detail">Shift felt toward the playing film’s closest curated dye.</span>
+                </span>
+                <span class="watch-switch" aria-hidden="true"></span>
+              </button>
+            </div>
+          </section>
+
           <section class="setup-section" aria-labelledby="prefs-subs-heading">
             <div class="setup-section-head">
               <h3 class="setup-section-title" id="prefs-subs-heading">Subtitles</h3>

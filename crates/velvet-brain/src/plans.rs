@@ -95,6 +95,10 @@ pub(crate) struct CatchTrackHints {
     pub(crate) tv_audio_track: Option<String>,
     pub(crate) preferred_subtitle_lang: Option<String>,
     pub(crate) is_anime: bool,
+    /// Target audio language (e.g. `"ja"` for a Japanese film in Original mode) used
+    /// when selecting the initial audio track for Watch Here or unlabelled TV catches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) preferred_audio_lang: Option<String>,
 }
 
 impl CatchTrackHints {
@@ -103,12 +107,79 @@ impl CatchTrackHints {
             tv_audio_track: now.audio_track.clone(),
             preferred_subtitle_lang: now.subtitle_track.as_deref().and_then(lanes::track_label_lang),
             is_anime: is_anime_media(media_id) || is_anime_media(&now.media_id),
+            preferred_audio_lang: None,
         }
     }
 
     pub(crate) fn select_audio(&self, probed: &ProbedSource) -> SourceFacts {
-        probed.facts.clone().with_audio_hints(self.tv_audio_track.as_deref(), self.is_anime)
+        probed.facts.clone().with_audio_hints(
+            self.tv_audio_track.as_deref(),
+            self.is_anime,
+            self.preferred_audio_lang.as_deref(),
+        )
     }
+}
+
+/// Resolve the preferred audio language for Watch Here track selection from per-title
+/// `audio_mode`, household `PlaybackPrefs.audio_lang` (default `"original"`), and the
+/// title's authoritative `original_language` (e.g. `"ja"` for Japanese films).
+pub(crate) fn preferred_audio_lang_for(
+    audio_mode: Option<&str>,
+    prefs_audio_lang: &str,
+    original_language: Option<&str>,
+    is_anime: bool,
+) -> Option<String> {
+    let original = original_language
+        .and_then(crate::subtitles::normalize_lang_code)
+        .or_else(|| is_anime.then(|| "ja".to_string()));
+    let explicit_pref = match prefs_audio_lang.trim().to_ascii_lowercase().as_str() {
+        "" | "original" | "device_default" => None,
+        raw => crate::subtitles::normalize_lang_code(raw),
+    };
+    match audio_mode.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("sub" | "original") => original,
+        Some("dub") => explicit_pref.or_else(|| {
+            if original.as_deref() == Some("en") {
+                None
+            } else {
+                Some("en".to_string())
+            }
+        }),
+        _ => match prefs_audio_lang.trim().to_ascii_lowercase().as_str() {
+            "original" | "" => original,
+            "device_default" => None,
+            _ => explicit_pref,
+        },
+    }
+}
+
+pub(crate) async fn resolve_preferred_audio_lang(
+    state: &BrainState,
+    media_id: Option<&str>,
+    work_id: Option<i64>,
+    is_anime: bool,
+    audio_mode: Option<&str>,
+    resolved_original_language: Option<&str>,
+    prefs: &velvet_proto::PlaybackPrefs,
+) -> Option<String> {
+    let mut original = resolved_original_language
+        .and_then(crate::subtitles::normalize_lang_code);
+    if original.is_none()
+        && let Some(mid) = media_id
+        && !mid.is_empty()
+    {
+        original = state.original_language_for_media(mid).await;
+    }
+    if original.is_none()
+        && let Some(wid) = work_id
+        && let Ok(Some(work)) = state.db.get_work(wid).await
+    {
+        original = work
+            .original_lang
+            .as_deref()
+            .and_then(crate::subtitles::normalize_lang_code);
+    }
+    preferred_audio_lang_for(audio_mode, &prefs.audio_lang, original.as_deref(), is_anime)
 }
 
 pub(crate) fn is_anime_media(media_id: &str) -> bool {
@@ -536,7 +607,18 @@ async fn build_plan(state: &Arc<BrainState>, principal: &Principal, headers: &He
             let screen = request.screen.clone().unwrap_or_default();
             let env = Env { ffmpeg: state.watch.ffmpeg().await.is_some(), locality: locality(principal, headers) };
             let start = (np.position_secs - CATCH_REWIND_SECS).max(0.0);
-            let catch_tracks = CatchTrackHints::from_now_playing(&media_id, &np);
+            let mut catch_tracks = CatchTrackHints::from_now_playing(&media_id, &np);
+            let playback_prefs = crate::household::load_playback_prefs(state).await.unwrap_or_default();
+            catch_tracks.preferred_audio_lang = resolve_preferred_audio_lang(
+                state,
+                Some(&media_id),
+                crate::parse_work_id(&media_id),
+                catch_tracks.is_anime,
+                None,
+                None,
+                &playback_prefs,
+            )
+            .await;
             let (lane, truth, print, source_id) = match &source {
                 Some(source) => {
                     let (plan, source_id) =
@@ -956,10 +1038,28 @@ async fn start_catch(state: &Arc<BrainState>, principal: &Principal, record: &Pl
     let screen = record.request.screen.clone().unwrap_or_default();
     let env = Env { ffmpeg: state.watch.ffmpeg().await.is_some(), locality: Locality::Remote };
     let probed = probe_source(state, &source).await;
-    let catch_tracks = record.catch_tracks.clone().unwrap_or_else(|| CatchTrackHints {
-        is_anime: record.media_id.as_deref().is_some_and(is_anime_media),
-        ..Default::default()
-    });
+    let catch_tracks = match record.catch_tracks.clone() {
+        Some(tracks) => tracks,
+        None => {
+            let is_anime = record.media_id.as_deref().is_some_and(is_anime_media);
+            let playback_prefs = crate::household::load_playback_prefs(state).await.unwrap_or_default();
+            let preferred_audio_lang = resolve_preferred_audio_lang(
+                state,
+                record.media_id.as_deref(),
+                record.media_id.as_deref().and_then(crate::parse_work_id),
+                is_anime,
+                None,
+                None,
+                &playback_prefs,
+            )
+            .await;
+            CatchTrackHints {
+                is_anime,
+                preferred_audio_lang,
+                ..Default::default()
+            }
+        }
+    };
     let facts = probed.as_deref().map(|probe| catch_tracks.select_audio(probe));
     let plan = match &facts {
         Some(facts) => {
@@ -1216,5 +1316,22 @@ mod tests {
         let c = PlanRequest { to: Some("bedroom".into()), ..a.clone() };
         assert_eq!(payload_hash(&a), payload_hash(&b));
         assert_ne!(payload_hash(&a), payload_hash(&c));
+    }
+
+    #[test]
+    fn preferred_audio_lang_honors_original_language_for_movies_and_explicit_prefs() {
+        // Non-anime Japanese movie (e.g. Princess Mononoke) with default Original audio preference.
+        assert_eq!(preferred_audio_lang_for(None, "original", Some("ja"), false).as_deref(), Some("ja"));
+        assert_eq!(preferred_audio_lang_for(None, "original", Some("ko"), false).as_deref(), Some("ko"));
+        assert_eq!(preferred_audio_lang_for(None, "original", Some("en"), false).as_deref(), Some("en"));
+        // Explicit household audio language overrides Original.
+        assert_eq!(preferred_audio_lang_for(None, "en", Some("ja"), false).as_deref(), Some("en"));
+        assert_eq!(preferred_audio_lang_for(None, "ja", Some("en"), false).as_deref(), Some("ja"));
+        // Device default leaves selection to container/anime defaults.
+        assert_eq!(preferred_audio_lang_for(None, "device_default", Some("ja"), false), None);
+        // Per-title audio mode overrides household preference.
+        assert_eq!(preferred_audio_lang_for(Some("sub"), "en", Some("ja"), true).as_deref(), Some("ja"));
+        assert_eq!(preferred_audio_lang_for(Some("dub"), "original", Some("ja"), true).as_deref(), Some("en"));
+        assert_eq!(preferred_audio_lang_for(Some("dub"), "fr", Some("ja"), true).as_deref(), Some("fr"));
     }
 }

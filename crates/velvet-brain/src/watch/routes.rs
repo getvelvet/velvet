@@ -737,7 +737,18 @@ async fn start_watch(
             over_cap: bool,
         },
     }
+    let playback_prefs = crate::household::load_playback_prefs(&state).await.unwrap_or_default();
+    let resolve_pref_audio = match playback_prefs.audio_lang.trim().to_ascii_lowercase().as_str() {
+        "" | "original" | "device_default" => None,
+        raw => crate::subtitles::normalize_lang_code(raw),
+    };
+    let resolve_pref_sub = match playback_prefs.subtitle_lang.trim().to_ascii_lowercase().as_str() {
+        "" | "device_default" => None,
+        raw => crate::subtitles::normalize_lang_code(raw),
+    };
+
     let mut skipped_heavy_for_form = false;
+    let mut resolved_original_language: Option<String> = None;
     let choices: Vec<CandidateChoice> = if let Some(stream_id) = explicit_stream_id {
         let mut targets = vec![(wire_media_id.as_str(), wire_season, wire_episode)];
         if rewritten_part {
@@ -798,8 +809,8 @@ async fn start_watch(
             season: wire_season,
             episode: wire_episode,
             device_id: None,
-            preferred_audio_lang: None,
-            preferred_subtitle_lang: None,
+            preferred_audio_lang: resolve_pref_audio,
+            preferred_subtitle_lang: resolve_pref_sub,
             original_language: None,
             work_id: wire_work_id,
             unit: wire_episode.map(u32::from),
@@ -815,6 +826,7 @@ async fn start_watch(
                 return crate::http::api_error(StatusCode::BAD_GATEWAY, err).into_response();
             }
         };
+        resolved_original_language = resolved.original_language.clone();
         skipped_heavy_for_form = matches!(
             request.screen.form,
             Some(velvet_proto::ScreenForm::Phone | velvet_proto::ScreenForm::Tablet)
@@ -848,10 +860,22 @@ async fn start_watch(
         .into_response();
     }
 
+    let is_anime = kind == MediaKind::Anime || crate::plans::is_anime_media(&wire_media_id);
+    let preferred_audio_lang = crate::plans::resolve_preferred_audio_lang(
+        &state,
+        Some(&wire_media_id),
+        wire_work_id,
+        is_anime,
+        request.media.audio_mode.as_deref(),
+        resolved_original_language.as_deref(),
+        &playback_prefs,
+    )
+    .await;
     let track_hints = crate::plans::CatchTrackHints {
         tv_audio_track: None,
         preferred_subtitle_lang: None,
-        is_anime: kind == MediaKind::Anime || crate::plans::is_anime_media(&wire_media_id),
+        is_anime,
+        preferred_audio_lang,
     };
 
     struct PlannedCandidate {

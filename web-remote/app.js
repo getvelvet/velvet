@@ -1371,12 +1371,19 @@
   /* ---------- 5-Dye Film-Adaptive Swatch Book (Velvet v3 Nap x Oxblood) ---------- */
 
   const SWATCH_BOOK = Object.freeze({
-    oxblood: Object.freeze({ with: "#5c1420", against: "#3d0c15", sheen: "#7a1e2e", deep: "#24070d", ink: "#f5efea", muted: "#dec6ca", line: "#c45c6c", hue: 16.0 }),
-    rust:    Object.freeze({ with: "#8a321c", against: "#602011", sheen: "#ae4328", deep: "#381108", ink: "#faf2ee", muted: "#e2c0b6", line: "#d4694e", hue: 35.1 }),
-    ochre:   Object.freeze({ with: "#8f5614", against: "#673c0d", sheen: "#b36e1e", deep: "#3e2206", ink: "#faf5ec", muted: "#e5d0b4", line: "#cf8a36", hue: 63.6 }),
-    bottle:  Object.freeze({ with: "#245940", against: "#184332", sheen: "#337958", deep: "#0f2b1f", ink: "#f2f5f2", muted: "#b9d4c6", line: "#52a87e", hue: 160.5 }),
-    teal:    Object.freeze({ with: "#1a5263", against: "#113946", sheen: "#266e83", deep: "#0a232c", ink: "#eff5f7", muted: "#b3d0d9", line: "#499eb8", hue: 221.9 }),
+    oxblood: Object.freeze({ with: "#5c1420", against: "#3d0c15", sheen: "#7a1e2e", deep: "#24070d", ink: "#f5efea", muted: "#dec6ca", line: "#c45c6c", hue: 16.0, label: "Velvet Oxblood", detail: "Deep burgundy" }),
+    bottle:  Object.freeze({ with: "#245940", against: "#184332", sheen: "#337958", deep: "#0f2b1f", ink: "#f2f5f2", muted: "#b9d4c6", line: "#52a87e", hue: 160.5, label: "Bottle Green", detail: "Rich forest upholstery" }),
+    ochre:   Object.freeze({ with: "#8f5614", against: "#673c0d", sheen: "#b36e1e", deep: "#3e2206", ink: "#faf5ec", muted: "#e5d0b4", line: "#cf8a36", hue: 63.6, label: "Warm Ochre", detail: "Burnished warm ochre" }),
+    rust:    Object.freeze({ with: "#8a321c", against: "#602011", sheen: "#ae4328", deep: "#381108", ink: "#faf2ee", muted: "#e2c0b6", line: "#d4694e", hue: 35.1, label: "Terracotta Rust", detail: "Kiln-fired warm clay" }),
+    teal:    Object.freeze({ with: "#1a5263", against: "#113946", sheen: "#266e83", deep: "#0a232c", ink: "#eff5f7", muted: "#b3d0d9", line: "#499eb8", hue: 221.9, label: "Deep Teal", detail: "Midnight mineral teal" }),
   });
+
+  const FELT_PREF_KEY = "velvet.felt";
+  const ADAPTIVE_COLOR_KEY = "velvet.adaptiveColor";
+
+  function normalizeDye(dye) {
+    return Object.prototype.hasOwnProperty.call(SWATCH_BOOK, dye) ? dye : "oxblood";
+  }
 
   function oklchOf(rgb) {
     if (!Array.isArray(rgb) || rgb.length !== 3 || !rgb.every((v) => Number.isFinite(v))) return null;
@@ -1397,13 +1404,16 @@
   }
 
   /** Quantize a poster's focus_rgb into one of the five calibrated Velvet dyes. */
-  function swatchFor(rgb) {
-    if (!Array.isArray(rgb) || rgb.length !== 3 || !rgb.every((v) => Number.isFinite(v))) return "oxblood";
+  function swatchFor(rgb, fallback = "oxblood") {
+    const base = normalizeDye(fallback);
+    if (!Array.isArray(rgb) || rgb.length !== 3 || !rgb.every((v) => Number.isFinite(v))) return base;
     const [r, g, b] = rgb.map(Math.round);
-    // AdaptivePalette::default() champagne and legacy iris both resolve to Velvet Oxblood.
-    if ((r === 233 && g === 218 && b === 187) || (r === 139 && g === 124 && b === 255)) return "oxblood";
+    // AdaptivePalette::default() champagne, default oxblood sheen, and legacy iris resolve to the resting dye.
+    if ((r === 233 && g === 218 && b === 187)
+      || (r === 139 && g === 124 && b === 255)
+      || (r === 0x7a && g === 0x1e && b === 0x2e)) return base;
     const lch = oklchOf([r, g, b]);
-    if (!lch || lch.C < 0.06) return "oxblood";
+    if (!lch || lch.C < 0.06) return base;
     // Deep crimsons and violet/plum hues resolve cleanly to Velvet Oxblood rather than drifting to Rust or Teal.
     if (lch.h >= 265 || lch.h <= 28.5) return "oxblood";
     let best = "oxblood";
@@ -1419,15 +1429,41 @@
     return best;
   }
 
-  let activeDye = "oxblood";
+  let defaultFelt = normalizeDye(readPreference(FELT_PREF_KEY));
+  let adaptiveColor = readPreference(ADAPTIVE_COLOR_KEY) === "true";
+  let currentArtworkRgb = null;
+  let activeDye = defaultFelt;
   let dyeFallbackTimer = 0;
 
   function applyDye(dye) {
-    const next = Object.prototype.hasOwnProperty.call(SWATCH_BOOK, dye) ? dye : "oxblood";
+    const next = normalizeDye(dye);
     activeDye = next;
     const root = document.documentElement;
     if (root?.dataset) root.dataset.dye = next;
   }
+
+  function resolveCurrentDye() {
+    if (adaptiveColor && artworkFor && currentArtworkRgb) {
+      return swatchFor(currentArtworkRgb, defaultFelt);
+    }
+    return defaultFelt;
+  }
+
+  function setDefaultFelt(dye, { persist = true } = {}) {
+    defaultFelt = normalizeDye(dye);
+    if (persist) writePreference(FELT_PREF_KEY, defaultFelt);
+    applyDye(resolveCurrentDye());
+    if (typeof renderPreferences === "function") renderPreferences();
+  }
+
+  function setAdaptiveColor(enabled, { persist = true } = {}) {
+    adaptiveColor = Boolean(enabled);
+    if (persist) writePreference(ADAPTIVE_COLOR_KEY, String(adaptiveColor));
+    applyDye(resolveCurrentDye());
+    if (typeof renderPreferences === "function") renderPreferences();
+  }
+
+  applyDye(defaultFelt);
 
   function showArtwork(mediaId) {
     if (artworkFor === mediaId) return;
@@ -1440,7 +1476,8 @@
     if (readyArt) readyArt.hidden = true;
     app.style.removeProperty("--media-accent");
     if (!mediaId) {
-      applyDye("oxblood");
+      currentArtworkRgb = null;
+      applyDye(defaultFelt);
       return;
     }
 
@@ -1449,7 +1486,8 @@
       clearTimeout(dyeFallbackTimer);
       dyeFallbackTimer = 0;
       if (!item) {
-        applyDye("oxblood");
+        currentArtworkRgb = null;
+        applyDye(defaultFelt);
         return;
       }
       const url = artworkUrl(item.poster_path);
@@ -1464,7 +1502,8 @@
         };
         art.src = url;
       }
-      applyDye(swatchFor(item.palette?.focus_rgb));
+      currentArtworkRgb = item.palette?.focus_rgb ?? null;
+      applyDye(resolveCurrentDye());
     };
 
     const cached = cachedMedia(mediaId);
@@ -1472,10 +1511,13 @@
       apply(cached);
       return;
     }
-    // Hold the previous dye while the next title's palette resolves to prevent an Oxblood flash.
+    // Hold the previous dye while the next title's palette resolves to prevent a resting-dye flash.
     dyeFallbackTimer = setTimeout(() => {
       dyeFallbackTimer = 0;
-      if (artworkFor === mediaId) applyDye("oxblood");
+      if (artworkFor === mediaId) {
+        currentArtworkRgb = null;
+        applyDye(defaultFelt);
+      }
     }, 1200);
     getJson(`/api/v1/media/${encodeURIComponent(mediaId)}`)
       .then((body) => {
@@ -11287,6 +11329,23 @@
       radio.tabIndex = checked ? 0 : -1;
     }
 
+    // Appearance: Default felt & Adaptive color sync
+    const feltGroup = $("pref-felt-dye");
+    for (const radio of feltGroup?.children || []) {
+      const checked = radio.dataset?.felt === defaultFelt;
+      radio.setAttribute?.("aria-checked", String(checked));
+      radio.tabIndex = checked ? 0 : -1;
+    }
+    const feltSpec = SWATCH_BOOK[defaultFelt];
+    if (feltSpec) {
+      const adaptiveNote = adaptiveColor && activeDye !== defaultFelt ? " · Active when idle" : "";
+      setText($("pref-felt-desc"), `${feltSpec.label} · ${feltSpec.detail}${adaptiveNote}`);
+    }
+    const adaptiveSwitch = $("pref-adaptive-color");
+    if (adaptiveSwitch) {
+      adaptiveSwitch.setAttribute("aria-checked", String(adaptiveColor));
+    }
+
     // External player preference
     const extRow = $("pref-ext-player-row");
     const extList = $("pref-ext-player");
@@ -11416,8 +11475,19 @@
         applyPadMode(radio.dataset?.prefPad, { persist: true });
       });
     }
+    for (const radio of $("pref-felt-dye")?.children || []) {
+      radio.addEventListener("click", () => {
+        haptic();
+        setDefaultFelt(radio.dataset?.felt, { persist: true });
+      });
+    }
+    $("pref-adaptive-color")?.addEventListener("click", () => {
+      haptic();
+      setAdaptiveColor(!adaptiveColor, { persist: true });
+    });
     applySkipStepUi();
     applySubtitleAppearanceToStage();
+    renderPreferences();
   })();
 
   /* ---------- Setup & Diagnostics event wiring ---------- */
@@ -13339,6 +13409,7 @@
             ...(ids ? { ids } : {}),
             ...(native ? { work_id: target.workId } : {}),
             ...(native && positiveInt(target?.unit) ? { unit: target.unit } : {}),
+            ...(native && detail.workAudioMode ? { audio_mode: detail.workAudioMode } : {}),
           },
           screen: screenCaps(),
           ...(Number.isFinite(fields.start_secs) ? { start_secs: fields.start_secs } : {}),
@@ -14982,6 +15053,8 @@
       SWATCH_BOOK,
       oklchOf,
       swatchFor,
+      setDefaultFelt,
+      setAdaptiveColor,
       setSleep,
       applyPadMode,
       extractSetupTokenInput,
@@ -14998,7 +15071,7 @@
       visibleDevices,
       get playbackPrefsView() { return { ...playbackPrefs }; },
       get setupView() { return { activeTab: activeSetupTab, status: setupStatus, unlocked: setupSessionUnlocked() }; },
-      get dyeView() { return { dye: activeDye, swatch: SWATCH_BOOK[activeDye], herePreview, hereTabExpanded, padMode }; },
+      get dyeView() { return { dye: activeDye, defaultFelt, adaptiveColor, swatch: SWATCH_BOOK[activeDye], herePreview, hereTabExpanded, padMode }; },
       get wallView() { return { name: wall.conn?.name ?? null, ids: wall.items.map((i) => i.id), strip: wall.strip.map((c) => c.name), active: wall.active, origin: wall.origin.title, originKeys: [...wall.origin.keys] }; },
     });
     return;

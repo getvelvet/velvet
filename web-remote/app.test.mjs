@@ -157,6 +157,7 @@ function loadRemoteHelpers({ fetchImpl, href = "http://127.0.0.1:7420/remote", d
     fetch: fetchImpl || (async () => ({ ok: false, status: 500, json: async () => ({}) })),
     document: documentObj = {
       activeElement: null,
+      documentElement: noopEl(),
       getElementById: elementById,
       querySelector: () => noopEl(),
       querySelectorAll: () => [],
@@ -4080,16 +4081,17 @@ test("opt-in Wrestling: hidden with zero discovery calls while off, a fourth Bro
   const discoveryCalls = () => calls.filter((c) => c.url.startsWith("/api/v1/wrestling/discovery"));
   const radio = remote.elementById("browse-section-wrestling");
 
-  // The shipped markup hides the fourth radio; the 3-up control is untouched until it shows.
+  // The shipped markup hides Wrestling; the 4-up control stays Movies · Series · Anime · Saved until Wrestling shows (5-up).
   const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
   assert.match(html, /<button type="button" role="radio" aria-checked="false" tabindex="-1" data-section="wrestling" id="browse-section-wrestling" hidden>Wrestling<\/button>/);
   assert.match(html, /<section class="setup-library" id="setup-library"[^>]*hidden>/);
   const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
-  assert.match(css, /\.segmented \{[^}]*grid-template-columns: repeat\(3, 1fr\);/);
-  assert.match(css, /\.segmented::before \{[^}]*width: calc\(\(100% - 16px\) \/ 3\);/);
-  assert.ok(css.includes('.segmented:has(> [role="radio"]:nth-child(4):not([hidden])) { grid-template-columns: repeat(4, 1fr); }'));
-  assert.ok(css.includes('.segmented:has(> [role="radio"]:nth-child(4):not([hidden]))::before { width: calc((100% - 20px) / 4); }'));
-  assert.match(css, /\.segmented:has\(> \[role="radio"\]:nth-child\(4\):not\(\[hidden\]\)\[aria-checked="true"\]\)::before \{\s*transform: translateX\(calc\(300% \+ 12px\)\);/);
+  assert.match(css, /\.segmented \{[^}]*grid-template-columns: repeat\(4, minmax\(0, 1fr\)\);/);
+  assert.match(css, /\.segmented::before \{[^}]*width: calc\(\(100% - 20px\) \/ 4\);/);
+  assert.ok(css.includes('.segmented:has(> #browse-section-wrestling:not([hidden])) { grid-template-columns: repeat(5, minmax(0, 1fr)); }'));
+  assert.ok(css.includes('.segmented:has(> #browse-section-wrestling:not([hidden]))::before { width: calc((100% - 24px) / 5); }'));
+  assert.match(css, /\.segmented:has\(> #browse-section-wrestling:not\(\[hidden\]\)\[aria-checked="true"\]\)::before \{\s*transform: translateX\(calc\(300% \+ 12px\)\);/);
+  assert.match(css, /\.segmented:has\(> #browse-section-wrestling:not\(\[hidden\]\)\):has\(> \[data-section="saved"\]\[aria-checked="true"\]\)::before \{\s*transform: translateX\(calc\(400% \+ 16px\)\);/);
 
   // Off: hidden before and after the brain answers, and Browse never asks for Wrestling.
   assert.equal(radio.hidden, true);
@@ -5657,4 +5659,78 @@ test("Saved: Browse Saved section loads All/Movies/Series/Anime, Detail toggles 
   assert.equal(saveBtn.dataset.saved, "true");
   remote.socket.receive({ type: "saved_changed", media_id: "series:1399", canonical_key: "show:1399", saved: false });
   assert.equal([...grid.children].some((li) => li.dataset.id === "series:1399"), false);
+});
+
+test("Title Detail action row wraps cleanly without crushing icon+label buttons", () => {
+  const css = fs.readFileSync(path.join(HERE, "styles.css"), "utf8");
+  assert.match(css, /\.title-actions\s*\{[^}]*display:\s*flex;[^}]*flex-wrap:\s*wrap;/s);
+  assert.match(css, /\.title-actions\s*>\s*button\s*\{[^}]*flex:\s*1 1 auto;[^}]*overflow:\s*hidden;/s);
+  assert.doesNotMatch(css, /\.title-(?:sources|watched|saved)\s*\{[^}]*flex:\s*1 1 0;/);
+});
+
+test("Appearance felt color picker persists choice, stays steady with Adaptive off, and adapts when enabled", async () => {
+  const html = fs.readFileSync(path.join(HERE, "index.html"), "utf8");
+  for (const dye of ["oxblood", "bottle", "ochre", "rust", "teal"]) {
+    assert.ok(html.includes(`data-felt="${dye}"`), `missing felt swatch ${dye} in index.html`);
+  }
+
+  const routes = catchRoutes({
+    "GET /api/v1/media/movie%3A603": () => [200, {
+      id: "movie:603",
+      title: "The Matrix",
+      poster_path: null,
+      palette: { focus_rgb: [40, 152, 92] }, // emerald -> bottle
+    }],
+    "GET /api/v1/media/movie%3A1": () => [200, {
+      id: "movie:1",
+      title: "Neutral Film",
+      poster_path: null,
+      palette: { focus_rgb: [128, 128, 128] }, // neutral -> fallback to chosen defaultFelt
+    }],
+  });
+  const { remote } = watchRemote(routes);
+  const { api } = remote;
+  await api.connect();
+
+  // Defaults to Velvet Oxblood with Adaptive color off (matching TV).
+  assert.equal(api.dyeView.defaultFelt, "oxblood");
+  assert.equal(api.dyeView.adaptiveColor, false);
+  assert.equal(api.dyeView.dye, "oxblood");
+  assert.equal(remote.sandbox.document.documentElement.dataset.dye, "oxblood");
+
+  // Choosing Deep Teal updates document dye immediately and persists to localStorage.
+  api.setDefaultFelt("teal");
+  assert.equal(api.dyeView.defaultFelt, "teal");
+  assert.equal(api.dyeView.dye, "teal");
+  assert.equal(remote.sandbox.document.documentElement.dataset.dye, "teal");
+  assert.equal(remote.sandbox.localStorage.getItem("velvet.felt"), "teal");
+  assert.match(remote.elementById("pref-felt-desc").textContent, /Deep Teal/);
+
+  // While Adaptive color is off, playing a chromatic green film keeps the user's chosen Deep Teal.
+  remote.socket.receive({
+    type: "device_list",
+    devices: [{ ...TV, now_playing: { ...PLAYING, media_id: "movie:603", title: "The Matrix" } }],
+  });
+  await settle();
+  assert.equal(api.dyeView.dye, "teal");
+
+  // Enabling Adaptive color shifts to the playing film's Bottle Green swatch.
+  api.setAdaptiveColor(true);
+  assert.equal(api.dyeView.adaptiveColor, true);
+  assert.equal(remote.sandbox.localStorage.getItem("velvet.adaptiveColor"), "true");
+  assert.equal(api.dyeView.dye, "bottle");
+  assert.equal(remote.sandbox.document.documentElement.dataset.dye, "bottle");
+
+  // Neutral poster art falls back to the user's chosen Deep Teal (never hardcoded Oxblood).
+  remote.socket.receive({
+    type: "device_list",
+    devices: [{ ...TV, now_playing: { ...PLAYING, media_id: "movie:1", title: "Neutral Film" } }],
+  });
+  await settle();
+  assert.equal(api.dyeView.dye, "teal");
+
+  // Going idle also returns to Deep Teal.
+  remote.socket.receive({ type: "device_list", devices: [{ ...TV, now_playing: null }] });
+  await settle();
+  assert.equal(api.dyeView.dye, "teal");
 });

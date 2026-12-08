@@ -145,7 +145,29 @@ async fn get_or_init_entry(
 
     let probed = crate::plans::probe_source(state, &source).await;
     let cue_index = probed.as_ref().and_then(|p| p.cue_index.clone());
-    let facts = probed.as_ref().map(|p| &p.facts);
+    let is_anime = source
+        .media_id
+        .as_deref()
+        .is_some_and(crate::plans::is_anime_media);
+    let playback_prefs = crate::household::load_playback_prefs(state)
+        .await
+        .unwrap_or_default();
+    let preferred_audio_lang = crate::plans::resolve_preferred_audio_lang(
+        state,
+        source.media_id.as_deref(),
+        source.media_id.as_deref().and_then(crate::parse_work_id),
+        is_anime,
+        None,
+        None,
+        &playback_prefs,
+    )
+    .await;
+    let facts = probed.as_ref().map(|p| {
+        p.facts
+            .clone()
+            .with_audio_hints(None, is_anime, preferred_audio_lang.as_deref())
+    });
+    let facts = facts.as_ref();
     let duration_secs = facts.and_then(|f| f.duration_ms).map(|ms| ms as f64 / 1000.0);
     let audio_tracks = facts
         .map(|f| f.watch_audio_tracks())
