@@ -398,33 +398,42 @@ class MkvIgnitionDataSourceTest {
             repeat(50) {
                 val closes = AtomicInteger(0)
                 val openDone = CountDownLatch(1)
-                val pre = MkvIgnitionController.PreopenedRange("https://cdn.example/c.mkv", 2048L)
-                pre.start(
-                    stubHttpFactory({
-                        openDone.countDown()
-                        4096L
-                    }, closes),
-                    executor,
-                )
-                assertTrue(openDone.await(5, TimeUnit.SECONDS))
-                val gate = CountDownLatch(1)
-                var claimedDs: HttpDataSource? = null
-                val claimFuture = executor.submit {
-                    gate.await(5, TimeUnit.SECONDS)
-                    claimedDs = pre.claim("https://cdn.example/c.mkv", 2048L)?.first
+                val openExecutor = Executors.newSingleThreadExecutor()
+                try {
+                    val pre = MkvIgnitionController.PreopenedRange("https://cdn.example/c.mkv", 2048L)
+                    pre.start(
+                        stubHttpFactory({
+                            openDone.countDown()
+                            4096L
+                        }, closes),
+                        openExecutor,
+                    )
+                    assertTrue(openDone.await(5, TimeUnit.SECONDS))
+                    val gate = CountDownLatch(1)
+                    var claimedDs: HttpDataSource? = null
+                    val claimFuture = executor.submit {
+                        gate.await(5, TimeUnit.SECONDS)
+                        claimedDs = pre.claim("https://cdn.example/c.mkv", 2048L)?.first
+                    }
+                    val cancelFuture = executor.submit {
+                        gate.await(5, TimeUnit.SECONDS)
+                        pre.cancel()
+                    }
+                    gate.countDown()
+                    claimFuture.get(5, TimeUnit.SECONDS)
+                    cancelFuture.get(5, TimeUnit.SECONDS)
+                    // Wait for start()'s worker to finish releasing any HttpDataSource
+                    // that lost the race to cancel() while ds.open() was returning.
+                    openExecutor.shutdown()
+                    assertTrue(openExecutor.awaitTermination(5, TimeUnit.SECONDS))
+                    if (claimedDs != null) {
+                        assertEquals("cancel must not close a claimed HttpDataSource", 0, closes.get())
+                        claimedDs!!.close()
+                    }
+                    assertEquals("HttpDataSource must be closed exactly once", 1, closes.get())
+                } finally {
+                    openExecutor.shutdownNow()
                 }
-                val cancelFuture = executor.submit {
-                    gate.await(5, TimeUnit.SECONDS)
-                    pre.cancel()
-                }
-                gate.countDown()
-                claimFuture.get(5, TimeUnit.SECONDS)
-                cancelFuture.get(5, TimeUnit.SECONDS)
-                if (claimedDs != null) {
-                    assertEquals("cancel must not close a claimed HttpDataSource", 0, closes.get())
-                    claimedDs!!.close()
-                }
-                assertEquals("HttpDataSource must be closed exactly once", 1, closes.get())
             }
         } finally {
             executor.shutdownNow()
