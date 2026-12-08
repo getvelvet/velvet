@@ -116,6 +116,7 @@ pub(super) enum ReleaseSource {
     GitHub,
     Mirror(Url),
     #[cfg(test)]
+    #[cfg_attr(windows, allow(dead_code))]
     TestLoopback {
         api_base: Url,
         download_base: Url,
@@ -173,6 +174,7 @@ struct ResolvedRelease {
 pub(super) enum InstallKind {
     User,
     Docker,
+    #[cfg_attr(windows, allow(dead_code))]
     Package,
     CargoCheckout,
     Unmanaged,
