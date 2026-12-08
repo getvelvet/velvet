@@ -1,9 +1,11 @@
 // Velvet Windowed WebVTT Caption Engine for Direct-Play Smart TVs (LG webOS / Tizen).
+// - Strict ES5 / Chromium 68 safe.
 // - Parses NOTE velvet from= until= complete= windowed ranges & merges covered spans.
 // - Playback/track/seek generations + AbortController prevent stale overwrites.
 // - Overlap-aware active cue selection keeps top signs (line:6%) visible alongside dialogue.
-// - Zero innerHTML: renders italics and line breaks using safe DOM nodes.
-// - Supports all 4 Android TV Projection Glass styles (minimal default, glass, cinema, high_contrast).
+// - Zero innerHTML: renders <i>, <b>, <u>, [SFX] cues, and per-line spans safely.
+// - Supports all Android TV Projection Glass styles, opacity, color, size, position,
+//   speaker/SFX cues, Cue-Clock original timing toggle, and Zig caption_safe_rect.
 (function (root) {
   "use strict";
 
@@ -115,29 +117,51 @@
     return active;
   }
 
-  // Safe DOM renderer supporting <i>...</i> and newlines without ever touching innerHTML.
-  function renderCueTextInto(doc, el, rawText) {
+  function isSfxLine(text) {
+    var trimmed = String(text || "").replace(/<[^>]+>/g, "").trim();
+    if (!trimmed) return false;
+    return (/^\[.*\]$/.test(trimmed) || /^\(.*\)$/.test(trimmed) || /^♪.*♪$/.test(trimmed));
+  }
+
+  // Safe DOM renderer supporting <i>, <b>, <u>, [SFX] styling, and per-line spans (zero innerHTML).
+  function renderCueTextInto(doc, el, rawText, speakerSfx) {
     while (el.firstChild) el.removeChild(el.firstChild);
     var lines = String(rawText || "").split("\n");
     for (var li = 0; li < lines.length; li++) {
-      if (li > 0) el.appendChild(doc.createElement("br"));
-      var segs = lines[li].split(/(<\/?i>)/gi);
+      var lineText = lines[li];
+      var lineWrap = doc.createElement("div");
+      lineWrap.className = "caption-line-row";
+      var lineSpan = doc.createElement("span");
+      lineSpan.className = "caption-line" + (speakerSfx && isSfxLine(lineText) ? " caption-sfx" : "");
+
+      var segs = lineText.split(/(<\/?(?:i|b|u)>)/gi);
       var italic = false;
+      var bold = false;
+      var under = false;
       for (var si = 0; si < segs.length; si++) {
         var tok = segs[si];
         if (!tok) continue;
-        if (/^<i>$/i.test(tok)) { italic = true; continue; }
-        if (/^<\/i>$/i.test(tok)) { italic = false; continue; }
+        var low = tok.toLowerCase();
+        if (low === "<i>") { italic = true; continue; }
+        if (low === "</i>") { italic = false; continue; }
+        if (low === "<b>") { bold = true; continue; }
+        if (low === "</b>") { bold = false; continue; }
+        if (low === "<u>") { under = true; continue; }
+        if (low === "</u>") { under = false; continue; }
         var clean = tok.replace(/<[^>]+>/g, "");
         if (!clean) continue;
-        if (italic) {
-          var em = doc.createElement("em");
-          em.textContent = clean;
-          el.appendChild(em);
+        if (italic || bold || under) {
+          var node = doc.createElement(italic ? "em" : (bold ? "strong" : "span"));
+          if (bold && italic) node.style.fontWeight = "700";
+          if (under) node.style.textDecoration = "underline";
+          node.textContent = clean;
+          lineSpan.appendChild(node);
         } else {
-          el.appendChild(doc.createTextNode(clean));
+          lineSpan.appendChild(doc.createTextNode(clean));
         }
       }
+      lineWrap.appendChild(lineSpan);
+      el.appendChild(lineWrap);
     }
   }
 
@@ -151,6 +175,7 @@
     this.tracks = [];
     this.activeTrackId = null; // null = Off; number 0..N = track id
     this.userPinned = false;
+    this.useOriginalTiming = false;
     this.cues = [];
     this.covered = [];
     this.complete = false;
@@ -160,10 +185,29 @@
     this._abort = null;
     this._lastRenderedKey = "";
     this._lastPokeSec = -999;
-    this.style = "minimal";
-    this.size = "medium";
+
+    this.style = "cinema";
+    this.opacity = "default";
+    this.size = "default";
     this.color = "white";
+    this.position = "default";
+    this.streamStyling = "velvet";
+    this.speakerSfx = true;
+    this.defaultMode = "on";
+    this._safeRect = null;
+    this._applyAttrs();
   }
+
+  CaptionsEngine.prototype._applyAttrs = function () {
+    if (!this.container) return;
+    this.container.setAttribute("data-style", this.style);
+    this.container.setAttribute("data-opacity", this.opacity);
+    this.container.setAttribute("data-size", this.size);
+    this.container.setAttribute("data-color", this.color);
+    this.container.setAttribute("data-position", this.position);
+    this.container.setAttribute("data-stream-styling", this.streamStyling);
+    this.container.setAttribute("data-speaker-sfx", this.speakerSfx ? "on" : "off");
+  };
 
   CaptionsEngine.prototype.resetForPlayback = function () {
     this._playGen += 1;
@@ -172,10 +216,18 @@
     this.tracks = [];
     this.activeTrackId = null;
     this.userPinned = false;
+    this.useOriginalTiming = false;
     this.cues = [];
     this.covered = [];
     this.complete = false;
     this._lastPokeSec = -999;
+    this._safeRect = null;
+    if (this.container) {
+      this.container.style.left = "";
+      this.container.style.right = "";
+      this.container.style.bottom = "";
+      this.container.style.visibility = "";
+    }
     this._clearDom();
   };
 
@@ -187,15 +239,24 @@
     this._inFlight = null;
   };
 
-  CaptionsEngine.prototype.setAppearance = function (style, size, color) {
-    if (style) this.style = style;
-    if (size) this.size = size;
-    if (color) this.color = color;
-    if (this.container) {
-      this.container.setAttribute("data-style", this.style);
-      this.container.setAttribute("data-size", this.size);
-      this.container.setAttribute("data-color", this.color);
+  CaptionsEngine.prototype.setAppearance = function (styleOrObj, size, color) {
+    if (styleOrObj && typeof styleOrObj === "object") {
+      var o = styleOrObj;
+      if (o.style) this.style = o.style;
+      if (o.opacity) this.opacity = o.opacity;
+      if (o.size) this.size = o.size === "medium" ? "default" : o.size;
+      if (o.color) this.color = o.color;
+      if (o.position) this.position = o.position;
+      if (o.stream_styling) this.streamStyling = o.stream_styling;
+      if (typeof o.speaker_sfx === "boolean") this.speakerSfx = o.speaker_sfx;
+      if (o.default_mode) this.defaultMode = o.default_mode;
+    } else {
+      if (styleOrObj) this.style = styleOrObj;
+      if (size) this.size = size === "medium" ? "default" : size;
+      if (color) this.color = color;
     }
+    this._applyAttrs();
+    this._lastRenderedKey = "";
   };
 
   CaptionsEngine.prototype.setOsdLift = function (lifted) {
@@ -204,15 +265,66 @@
     }
   };
 
+  // Honor Zig's canonical `caption_safe_rect` (`{visible, left, top, right, bottom}` in 1920x1080 px).
+  CaptionsEngine.prototype.setSafeRect = function (rect) {
+    this._safeRect = rect || null;
+    if (!this.container) return;
+    if (!rect) {
+      this.container.style.left = "";
+      this.container.style.right = "";
+      this.container.style.bottom = "";
+      this.container.style.visibility = "";
+      return;
+    }
+    this.container.style.visibility = rect.visible === false ? "hidden" : "";
+    if (typeof rect.left === "number" && isFinite(rect.left)) {
+      this.container.style.left = Math.max(0, Math.round(rect.left)) + "px";
+    }
+    if (typeof rect.right === "number" && isFinite(rect.right)) {
+      var rightInset = Math.max(0, Math.round(1920 - rect.right));
+      this.container.style.right = rightInset + "px";
+    }
+    if (typeof rect.bottom === "number" && isFinite(rect.bottom)) {
+      var bottomInset = Math.max(0, Math.round(1080 - rect.bottom));
+      this.container.style.bottom = bottomInset + "px";
+    }
+  };
+
+  CaptionsEngine.prototype.setOriginalTiming = function (useOriginal, currentTimeSecs) {
+    var next = !!useOriginal;
+    if (next === this.useOriginalTiming) return Promise.resolve();
+    this.useOriginalTiming = next;
+    if (this.activeTrackId === null) return Promise.resolve();
+    return this.selectTrack(this.activeTrackId, currentTimeSecs, false);
+  };
+
   // Apply Brain /tracks manifest (handles both Phase 1 embedded and Phase 2 externals).
   // Honors auto_subtitle including id === 0 and explicit null, unless user pinned a choice.
   CaptionsEngine.prototype.applyManifest = function (manifest, currentTimeSecs) {
     if (!manifest) return;
     this.tracks = Array.isArray(manifest.subtitles) ? manifest.subtitles : [];
-    if (!this.userPinned && Object.prototype.hasOwnProperty.call(manifest, "auto_subtitle")) {
-      var nextAuto = manifest.auto_subtitle;
-      if (nextAuto !== this.activeTrackId) {
-        this.selectTrack(nextAuto, currentTimeSecs, false);
+    if (!this.userPinned) {
+      if (this.defaultMode === "off") {
+        if (this.activeTrackId !== null) this.selectTrack(null, currentTimeSecs, false);
+        return;
+      }
+      if (Object.prototype.hasOwnProperty.call(manifest, "auto_subtitle")) {
+        var nextAuto = manifest.auto_subtitle;
+        if (this.defaultMode === "forced_only" && nextAuto !== null) {
+          // Only auto-select forced/signs tracks when user chose Forced Only
+          var forcedId = null;
+          for (var i = 0; i < this.tracks.length; i++) {
+            var tr = this.tracks[i];
+            if (tr && (tr.forced || /forced|signs/i.test(String(tr.label || "")))) {
+              forcedId = tr.id;
+              break;
+            }
+          }
+          nextAuto = forcedId;
+        }
+        if (nextAuto !== this.activeTrackId) {
+          this.selectTrack(nextAuto, currentTimeSecs, false);
+        }
       }
     }
   };
@@ -234,7 +346,7 @@
     var numId = typeof trackId === "number" ? trackId : parseInt(String(trackId), 10);
     var found = null;
     for (var i = 0; i < this.tracks.length; i++) {
-      if (this.tracks[i].id === numId) {
+      if (this.tracks[i].id === numId || String(this.tracks[i].id) === String(trackId)) {
         found = this.tracks[i];
         break;
       }
@@ -278,9 +390,14 @@
     this._abort = ctrl;
     var self = this;
 
+    var vttUrl = track.vtt_url;
+    if (this.useOriginalTiming && vttUrl) {
+      vttUrl += (vttUrl.indexOf("?") >= 0 ? "&" : "?") + "original=1";
+    }
+
     var p = Promise.resolve()
       .then(function () {
-        return self.fetcher(track.vtt_url, reqFrom, ctrl ? ctrl.signal : undefined);
+        return self.fetcher(vttUrl, reqFrom, ctrl ? ctrl.signal : undefined);
       })
       .then(function (rawVtt) {
         if (playGen !== self._playGen || trackGen !== self._trackGen) return;
@@ -318,70 +435,64 @@
       seen[key] = true;
       combined.push(c);
     }
-    combined.sort(function (a, b) { return a.start - b.start || a.end - b.end; });
+    combined.sort(function (a, b) { return a.start - b.start; });
     if (combined.length > MAX_CUES_RETAINED) {
-      // Retain window closest to reqFrom so long movies never grow unboundedly on 1.2 GB TVs.
-      var keepFrom = Math.max(0, reqFrom - 120);
-      combined = combined.filter(function (c) { return c.end >= keepFrom; }).slice(0, MAX_CUES_RETAINED);
+      var anchor = typeof reqFrom === "number" ? reqFrom : 0;
+      var pruned = combined.filter(function (c) { return c.end >= anchor - 120; });
+      combined = pruned.length > MAX_CUES_RETAINED ? pruned.slice(0, MAX_CUES_RETAINED) : pruned;
     }
     this.cues = combined;
+    this._lastRenderedKey = "";
   };
 
   CaptionsEngine.prototype._clearDom = function () {
     this._lastRenderedKey = "";
     if (this.topEl) {
-      this.topEl.textContent = "";
+      while (this.topEl.firstChild) this.topEl.removeChild(this.topEl.firstChild);
       this.topEl.hidden = true;
     }
     if (this.bottomEl) {
-      this.bottomEl.textContent = "";
+      while (this.bottomEl.firstChild) this.bottomEl.removeChild(this.bottomEl.firstChild);
       this.bottomEl.hidden = true;
     }
   };
 
   CaptionsEngine.prototype.renderAt = function (t) {
-    if (this.activeTrackId === null) {
-      this._clearDom();
-      return { top: [], bottom: [] };
-    }
-    var active = activeCuesAt(this.cues, t);
-    var top = [];
-    var bottom = [];
+    var active = this.activeTrackId === null ? [] : activeCuesAt(this.cues, t);
+    var topLines = [];
+    var bottomLines = [];
     for (var i = 0; i < active.length; i++) {
-      if (active[i].top) top.push(active[i].text);
-      else bottom.push(active[i].text);
+      if (active[i].top) topLines.push(active[i].text);
+      else bottomLines.push(active[i].text);
     }
-    var key = top.join("\n") + "||" + bottom.join("\n");
+    var key = topLines.join("\n") + "\u0000" + bottomLines.join("\n");
     if (key !== this._lastRenderedKey) {
       this._lastRenderedKey = key;
-      var doc = this.container ? this.container.ownerDocument : null;
+      var doc = this.container ? this.container.ownerDocument : (typeof document !== "undefined" ? document : null);
       if (doc && this.topEl) {
-        if (top.length) {
-          renderCueTextInto(doc, this.topEl, top.join("\n"));
+        if (topLines.length) {
+          renderCueTextInto(doc, this.topEl, topLines.join("\n"), this.speakerSfx);
           this.topEl.hidden = false;
         } else {
-          this.topEl.textContent = "";
           this.topEl.hidden = true;
         }
       }
       if (doc && this.bottomEl) {
-        if (bottom.length) {
-          renderCueTextInto(doc, this.bottomEl, bottom.join("\n"));
+        if (bottomLines.length) {
+          renderCueTextInto(doc, this.bottomEl, bottomLines.join("\n"), this.speakerSfx);
           this.bottomEl.hidden = false;
         } else {
-          this.bottomEl.textContent = "";
           this.bottomEl.hidden = true;
         }
       }
     }
-    return { top: top, bottom: bottom };
+    return { top: topLines, bottom: bottomLines };
   };
 
   var exported = {
     CaptionsEngine: CaptionsEngine,
     parseWebVtt: parseWebVtt,
     mergeCoveredRanges: mergeCoveredRanges,
-    isTimeCovered: isTimeCovered,
     activeCuesAt: activeCuesAt
   };
   if (typeof module !== "undefined" && module.exports) {

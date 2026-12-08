@@ -70,6 +70,7 @@ pub const WasmCore = struct {
             .snapshots = snap.SnapshotTracker.init(allocator),
         };
         if ((flags & 1) != 0) self.state.reduced_motion = true;
+        if ((flags & 2) != 0) self.state.platform_webos = true;
         self.frame.syncFromState(&self.state);
         _ = self.snapshots.refresh(&self.state, &self.frame, ALL_REGIONS);
         self.dirty_mask = 0;

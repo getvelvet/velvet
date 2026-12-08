@@ -1,7 +1,6 @@
 // Velvet v3 (Nap × Oxblood) Interface Nav Sounds for LG webOS (48 kHz stereo WAV masters).
-// Numeric IDs match `VELVET_ABI.NavSound` / `client-tv/engine/src/core/types.zig::NavSound` 1:1.
-// Fires only when Zig core emits a non-zero pollNavSound() (D-pad focus changes only;
-// Magic Remote pointer hover stays silent).
+// Strict ES5 / Chromium 68 safe. Uses monotonic performance.now() and suspends AudioContext
+// cleanly when backgrounded so LG TV audio focus is never held.
 (function (root) {
   "use strict";
 
@@ -24,6 +23,13 @@
   var KALIMBA_RATES = [1.0000, 1.1892, 1.3348, 1.4983, 1.3348, 1.1892];
   var PIANO_RATES = [1.0000, 1.1225, 1.2599, 1.4983, 1.2599, 1.1225];
   var MELODIC_GAINS = [1.00, 0.98, 1.00, 0.97, 0.99, 0.98];
+
+  function monoNow() {
+    if (root.performance && typeof root.performance.now === "function") {
+      return root.performance.now();
+    }
+    return Date.now();
+  }
 
   function stepFor(soundId, stepIdx) {
     if (soundId === 6 || soundId === 10) {
@@ -60,20 +66,7 @@
     return this.ctx;
   };
 
-  NavSoundPlayer.prototype._playBuffer = function (soundId, buf) {
-    var now = Date.now();
-    if (now - this.lastAt < 35) return;
-    if (this.lastSoundId !== soundId) {
-      this.step = 0;
-      this.lastSoundId = soundId;
-    }
-    var st = stepFor(soundId, this.step++);
-    this.lastAt = now;
-    var ctx = this._ensureCtx();
-    if (!ctx) return;
-    if (ctx.state === "suspended") {
-      try { ctx.resume(); } catch (_) {}
-    }
+  NavSoundPlayer.prototype._startBuffer = function (ctx, buf, st) {
     try {
       var src = ctx.createBufferSource();
       var gain = ctx.createGain();
@@ -84,6 +77,30 @@
       gain.connect(ctx.destination);
       src.start(0);
     } catch (_) {}
+  };
+
+  NavSoundPlayer.prototype._playBuffer = function (soundId, buf) {
+    var self = this;
+    var now = monoNow();
+    if (now - this.lastAt < 35) return;
+    if (this.lastSoundId !== soundId) {
+      this.step = 0;
+      this.lastSoundId = soundId;
+    }
+    var st = stepFor(soundId, this.step++);
+    this.lastAt = now;
+    var ctx = this._ensureCtx();
+    if (!ctx) return;
+    if (ctx.state === "suspended" && typeof ctx.resume === "function") {
+      try {
+        var res = ctx.resume();
+        if (res && typeof res.then === "function") {
+          res.then(function () { self._startBuffer(ctx, buf, st); }).catch(function () {});
+          return;
+        }
+      } catch (_) {}
+    }
+    this._startBuffer(ctx, buf, st);
   };
 
   NavSoundPlayer.prototype._load = function (id) {
@@ -130,6 +147,18 @@
     }
     this.pendingId = 0;
     this._playBuffer(soundId, buf);
+  };
+
+  NavSoundPlayer.prototype.suspend = function () {
+    if (this.ctx && this.ctx.state === "running" && typeof this.ctx.suspend === "function") {
+      try { this.ctx.suspend(); } catch (_) {}
+    }
+  };
+
+  NavSoundPlayer.prototype.resume = function () {
+    if (this.ctx && this.ctx.state === "suspended" && typeof this.ctx.resume === "function") {
+      try { this.ctx.resume(); } catch (_) {}
+    }
   };
 
   root.VelvetNavSounds = new NavSoundPlayer();

@@ -1,12 +1,8 @@
 // Velvet for LG webOS — Path A2 Shell (Wasm32 Core + Retained 60fps Composited DOM).
+// Strict ES5 / Chromium 68 safe; zero innerHTML on Brain/metadata strings.
 // `state.zig` (compiled to velvet_core{_simd}.wasm) is the single source of truth for
-// focus, navigation, springs, WallClock Ends-at, Source Picker, OSD, Rail, and commands.
-// Zero innerHTML on Brain/metadata strings; modality-latched Magic Remote + D-pad hybrid.
-//
-// 60 fps contract for the D-pad hot path: a key frame never reads layout (the focus lamp is
-// placed from ABI.LAYOUT math), never rebuilds the wall (cards are reconciled per index),
-// writes each DOM sink only when its value changed, and keeps focused artwork (backdrop,
-// clearlogo) debounced and decoded off-screen ahead of the bounded poster prefetch queue.
+// focus, navigation, springs, WallClock Ends-at, 3-column Settings, Source Picker,
+// Resume Cue, OSD, Projectionist Rail, Episode Tray, Post-Episode Slate, and commands.
 (function (root) {
   "use strict";
 
@@ -17,7 +13,10 @@
   var StarfishPlayer = root.VelvetStarfishPlayer;
   var NavSounds = root.VelvetNavSounds;
 
-  // Every id below is a static node from index.html, so lookups are memoized for the frame loop.
+  var FLAG_REDUCED_MOTION = 1;
+  var FLAG_WEBOS_PLATFORM = 2;
+  var APP_VERSION = "0.2.0";
+
   var elCache = {};
   function $(id) {
     var el = elCache[id];
@@ -28,7 +27,6 @@
     return el;
   }
 
-  // Tunables for the scroll pipeline (swept with tests/scroll-burst.mjs; see README).
   var TUNE = {
     backdropDebounceMs: 160,
     backdropFadeMs: 280,
@@ -39,12 +37,9 @@
     settleEpsilonPx: 0.15
   };
 
-  // `.wall-track` content width (1920 - 2 * 88 px gutters); column pitch derives from it.
   var WALL_TRACK_W = 1744;
   var LAMP_PAD = 4;
 
-  // Write-through memos: a sink owned by one of these helpers is only ever written through
-  // it, so an unchanged value costs a property compare instead of a style/DOM write.
   var textMemo = {};
   var hiddenMemo = {};
   var transformMemo = {};
@@ -53,28 +48,32 @@
   function setText(id, text) {
     if (textMemo[id] !== text) {
       textMemo[id] = text;
-      $(id).textContent = text;
+      var el = $(id);
+      if (el) el.textContent = text;
     }
   }
 
   function setHidden(id, hidden) {
     if (hiddenMemo[id] !== hidden) {
       hiddenMemo[id] = hidden;
-      $(id).hidden = hidden;
+      var el = $(id);
+      if (el) el.hidden = hidden;
     }
   }
 
   function setTransform(id, value) {
     if (transformMemo[id] !== value) {
       transformMemo[id] = value;
-      $(id).style.transform = value;
+      var el = $(id);
+      if (el) el.style.transform = value;
     }
   }
 
   function setOpacity(id, value) {
     if (opacityMemo[id] !== value) {
       opacityMemo[id] = value;
-      $(id).style.opacity = value;
+      var el = $(id);
+      if (el) el.style.opacity = value;
     }
   }
 
@@ -88,6 +87,22 @@
     return h > 0 ? (h + ":" + mm + ":" + rr) : (m + ":" + rr);
   }
 
+  function fmtTapDelta(secs) {
+    if (!secs) return "";
+    var sign = secs > 0 ? "+" : "-";
+    var a = Math.abs(secs);
+    if (a >= 60 && a % 60 === 0) return sign + (a / 60) + "m";
+    if (a >= 60) return sign + Math.floor(a / 60) + "m " + (a % 60) + "s";
+    return sign + a + "s";
+  }
+
+  function fmtPairCode(code) {
+    var s = String(code || "").replace(/\s+/g, "");
+    if (s.length === 6) return s.slice(0, 3) + " " + s.slice(3);
+    if (s.length === 8) return s.slice(0, 4) + " " + s.slice(4);
+    return s;
+  }
+
   function clearEl(el) {
     while (el && el.firstChild) el.removeChild(el.firstChild);
   }
@@ -97,6 +112,36 @@
     if (cls) el.className = cls;
     if (text != null) el.textContent = String(text);
     return el;
+  }
+
+  function drawQrCanvas(canvas, qrObj) {
+    if (!canvas || !qrObj || !qrObj.size || !qrObj.bits) return false;
+    var ctx = canvas.getContext && canvas.getContext("2d");
+    if (!ctx) return false;
+    var size = qrObj.size;
+    var bits = qrObj.bits;
+    var w = canvas.width;
+    var h = canvas.height;
+    ctx.fillStyle = "#f2efea";
+    ctx.fillRect(0, 0, w, h);
+    var quiet = 2;
+    var total = size + quiet * 2;
+    var cell = Math.floor(Math.min(w, h) / total);
+    var offset = Math.floor((w - cell * total) / 2);
+    ctx.fillStyle = "#0a0908";
+    var idx = 0;
+    for (var y = 0; y < size; y++) {
+      for (var x = 0; x < size; x++) {
+        var nibIdx = idx >> 2;
+        var bitPos = 3 - (idx & 3);
+        var hexVal = parseInt(bits.charAt(nibIdx) || "0", 16);
+        if ((hexVal >> bitPos) & 1) {
+          ctx.fillRect(offset + (x + quiet) * cell, offset + (y + quiet) * cell, cell, cell);
+        }
+        idx += 1;
+      }
+    }
+    return true;
   }
 
   var state = {
@@ -118,15 +163,34 @@
     hoverTimer: 0,
     lastWheelMs: 0,
     lastClickMs: 0,
+    scrubRepeatCount: 0,
     toastTimer: 0,
     activeSeriesTmdb: 0,
+    activeWorkId: 0,
+    seriesGen: 0,
+    playGen: 0,
+    resolveSeq: 1,
+    resolvedSources: null,
+    fallbackQueue: [],
+    fallbackMeta: null,
+    fallbackBestPos: 0,
+    lastHomeRaw: "",
+    wrestlingEnabled: false,
+    brainSourceManual: false,
+    lastWsStateMs: 0,
+    wsStateTimer: 0,
+    playbackQueueCtx: null,
     _drawerKey: "",
     _drawerActiveKey: "",
     _browseTabKey: "",
     _browseStripKey: "",
     _hintsKey: "",
     _searchResKey: "",
-    // Retained wall: index -> card element / content signature / poster activation record.
+    _lastOsdCtrl: -1,
+    _lastRailTabKey: "",
+    _lastSettingsInspKey: "",
+    _pairingPrefetched: false,
+    // Retained wall
     gridCards: [],
     gridSigs: [],
     gridArt: [],
@@ -139,18 +203,28 @@
     lampSize: "",
     scrollY: NaN,
     settingsRowEls: [],
+    settingsOptEls: [],
     searchSeq: 0,
     searchTimer: 0,
-    searchAbort: null
+    searchAbort: null,
+    setupFocusIdx: 0
   };
 
-  function showToast(msg) {
+  function showToast(msg, persist) {
     var el = $("toast");
     if (!el || !msg) return;
     el.textContent = String(msg);
     el.hidden = false;
     if (state.toastTimer) clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(function () { el.hidden = true; }, 3400);
+    if (!persist) {
+      state.toastTimer = setTimeout(function () { el.hidden = true; }, 3400);
+    }
+  }
+
+  function hideToast() {
+    var el = $("toast");
+    if (state.toastTimer) { clearTimeout(state.toastTimer); state.toastTimer = 0; }
+    if (el) el.hidden = true;
   }
 
   function requestFrame() {
@@ -188,7 +262,239 @@
     }
   }
 
-  // ---------------- Command Executor (40+ canonical Zig commands) ----------------
+  // ---------------- Runtime Telemetry Sync into Zig Core ----------------
+  function syncRuntimeToCore() {
+    if (!state.core || !state.deviceProfile) return;
+    var prof = state.deviceProfile;
+    var meta = state.hwMeta || {};
+    var codecs = [];
+    if (prof.supports_hevc) codecs.push("HEVC");
+    if (prof.supports_av1) codecs.push("AV1");
+    if (prof.supports_hdr10) codecs.push("HDR10");
+    if (Array.isArray(prof.audio_decode)) {
+      if (prof.audio_decode.indexOf("eac3") >= 0) codecs.push("DD+");
+      else if (prof.audio_decode.indexOf("ac3") >= 0) codecs.push("AC-3");
+    }
+    var payload = {
+      brain_url: state.brain.baseUrl || "",
+      brain_source: state.brainSourceManual ? "manual" : "discovered",
+      brain_reachable: !!state.brain.connected,
+      brain_socket_open: !!state.brain.wsConnected,
+      device_name: prof.name || "LG webOS TV",
+      device_model: meta.model || prof.model || "LG webOS TV",
+      device_id: prof.device_id || "lg-webos-tv",
+      max_resolution: (prof.max_width || 1920) >= 3840 ? "4K UHD" : "1080p",
+      codecs: codecs.join(" · ") || "H.264 · AAC",
+      max_bitrate_mbps: prof.max_bitrate_mbps || 65,
+      app_version: APP_VERSION,
+      resolved_audio_output: meta.resolvedAudioOutput || prof.audio_output || "stereo_pcm"
+    };
+    state.core.feed(ABI.FeedKind.settings, JSON.stringify(payload), 0);
+    requestFrame();
+  }
+
+  // ---------------- Outbound WebSocket `device_state` Telemetry ----------------
+  function pushWsDeviceState() {
+    if (!state.brain || !state.brain.wsConnected || !state.core) return;
+    var p = state.player;
+    var active = !!(p && p.active);
+    var v = p && p.video;
+    var payload = {
+      type: "device_state",
+      device_id: state.deviceProfile ? state.deviceProfile.device_id : "lg-webos-tv",
+      playing: active,
+      paused: active && v ? !!v.paused : false,
+      media_id: active ? (p.mediaId || "") : null,
+      title: active ? (p.title || "") : null,
+      season: active ? p.season : null,
+      episode: active ? p.episode : null,
+      playback_id: active ? (p.playbackId || null) : null,
+      position_secs: active && v && isFinite(v.currentTime) ? v.currentTime : 0,
+      duration_secs: active && v && isFinite(v.duration) ? v.duration : 0,
+      telemetry: active ? p.getTelemetry() : null
+    };
+    state.brain.sendWsEvent(payload);
+    state.lastWsStateMs = Date.now();
+  }
+
+  function startWsStateHeartbeat() {
+    if (state.wsStateTimer) clearInterval(state.wsStateTimer);
+    state.wsStateTimer = setInterval(function () {
+      if (!state.brain || !state.brain.wsConnected) return;
+      var active = !!(state.player && state.player.active);
+      var interval = active ? 1000 : 10000;
+      if (Date.now() - state.lastWsStateMs >= interval) {
+        pushWsDeviceState();
+      }
+    }, 1000);
+  }
+
+  // ---------------- Stream Resolve Helpers & Multi-Source Fallback ----------------
+  function resolvePrefsForStream() {
+    var prefs = loadLocalTvPrefs();
+    var req = {};
+    if (prefs.audio_lang && prefs.audio_lang !== "original" && prefs.audio_lang !== "device_default") {
+      req.preferred_audio_lang = prefs.audio_lang;
+    }
+    if (prefs.sub_lang && prefs.sub_lang !== "device_default") {
+      req.preferred_subtitle_lang = prefs.sub_lang;
+    }
+    if (state.deviceProfile && state.deviceProfile.audio_output) {
+      req.audio_mode = state.deviceProfile.audio_output;
+    }
+    return req;
+  }
+
+  function pickAutoPlayCandidates(res) {
+    var cands = res && Array.isArray(res.candidates) ? res.candidates : [];
+    var out = [];
+    var seen = {};
+    function add(c) {
+      if (!c || !c.id || seen[c.id]) return;
+      if (c.veto_line || c.score === -2147483648) return;
+      seen[c.id] = true;
+      out.push(c);
+    }
+    if (res && res.auto_play) add(res.auto_play);
+    for (var i = 0; i < cands.length && out.length < 4; i++) {
+      add(cands[i]);
+    }
+    return out;
+  }
+
+  function computeResumeSecs(mediaId, season, episode, startFromBeginning) {
+    if (startFromBeginning) return { startSecs: 0, hadBookmark: hasResumableBookmark(mediaId, season, episode) };
+    var meta = state.brain ? state.brain.getIndexedMedia(mediaId) : null;
+    if (meta && meta.progress && !meta.progress.watched) {
+      var p = meta.progress;
+      var matchEp = (season == null || p.season == null || p.season === season) &&
+        (episode == null || p.episode == null || p.episode === episode);
+      if (matchEp && p.position_secs > 30 && p.percent < 92) {
+        return { startSecs: p.position_secs, hadBookmark: true };
+      }
+    }
+    return { startSecs: 0, hadBookmark: false };
+  }
+
+  function hasResumableBookmark(mediaId, season, episode) {
+    var meta = state.brain ? state.brain.getIndexedMedia(mediaId) : null;
+    if (!meta || !meta.progress || meta.progress.watched) return false;
+    var p = meta.progress;
+    var matchEp = (season == null || p.season == null || p.season === season) &&
+      (episode == null || p.episode == null || p.episode === episode);
+    return matchEp && p.position_secs > 30 && p.percent < 92;
+  }
+
+  // ---------------- Episodic Playback Queue (Up Next, Skip Intro/Recap, Episode Tray, Post-Episode) ----------------
+  function loadPlaybackQueueForEpisode(mediaId, season, episode, playbackId) {
+    var m = /^(?:series|tv|anime):(\d+)$/.exec(String(mediaId || ""));
+    if (!m || season == null || episode == null) {
+      state.playbackQueueCtx = null;
+      return;
+    }
+    var tmdbId = parseInt(m[1], 10);
+    var gen = state.playGen;
+    var isAnime = String(mediaId).indexOf("anime:") === 0 || String(mediaId).indexOf("al:") === 0;
+    Promise.all([
+      state.brain.getSeriesRaw(tmdbId, season).then(function (txt) { return JSON.parse(txt); }).catch(function () { return null; }),
+      state.brain.getSegments(mediaId, season, episode)
+    ]).then(function (parts) {
+      if (gen !== state.playGen || !state.player || !state.player.active) return;
+      var ser = parts[0];
+      var segResp = parts[1];
+      if (!ser) return;
+      var eps = Array.isArray(ser.episodes) ? ser.episodes : [];
+      var curEp = null;
+      var nextEp = null;
+      for (var i = 0; i < eps.length; i++) {
+        if (eps[i].season === season && eps[i].episode === episode) {
+          curEp = eps[i];
+          if (i + 1 < eps.length) nextEp = eps[i + 1];
+          break;
+        }
+      }
+      var segs = (segResp && Array.isArray(segResp.segments)) ? segResp.segments : [];
+      var payload = {
+        active: true,
+        series_id: mediaId,
+        show_title: (ser.item && ser.item.title) || state.player.title || "",
+        is_anime: isAnime,
+        current_season: season,
+        current_episode: episode,
+        episode_title: (curEp && curEp.title) || ("Episode " + episode),
+        credits_window_secs: 45,
+        credits_exact: false,
+        buffering: !!state.player.buffering,
+        ended: false,
+        segments: segs,
+        segments_settled: true,
+        seekable: true,
+        playback_id: playbackId || "",
+        current_still_path: (curEp && curEp.still_path) || null,
+        backdrop_path: (ser.item && ser.item.backdrop_path) || null,
+        seasons: Array.isArray(ser.seasons) ? ser.seasons : [],
+        loaded_season: season,
+        episodes: eps,
+        next_episode: nextEp ? {
+          season: nextEp.season,
+          episode: nextEp.episode,
+          title: nextEp.title || ("Episode " + nextEp.episode),
+          overview: nextEp.overview || "",
+          still_path: nextEp.still_path || null,
+          runtime_mins: nextEp.runtime_mins || null
+        } : null
+      };
+      state.playbackQueueCtx = payload;
+      state.core.feed(ABI.FeedKind.playback_queue, JSON.stringify(payload), 0);
+      requestFrame();
+    });
+  }
+
+  function updatePlaybackQueueFlag(patch) {
+    if (!state.playbackQueueCtx || !state.core) return;
+    for (var k in patch) {
+      if (Object.prototype.hasOwnProperty.call(patch, k)) {
+        state.playbackQueueCtx[k] = patch[k];
+      }
+    }
+    state.core.feed(ABI.FeedKind.playback_queue, JSON.stringify(state.playbackQueueCtx), 0);
+    requestFrame();
+  }
+
+  // ---------------- Detail Trailer Preview ----------------
+  function stopDetailTrailer() {
+    var vid = $("detail-trailer-video");
+    if (!vid) return;
+    try {
+      vid.pause();
+      vid.removeAttribute("src");
+      vid.load();
+    } catch (_) {}
+    vid.hidden = true;
+    setHidden("detail-trailer-caption", true);
+  }
+
+  function startDetailTrailer(cmd) {
+    var vid = $("detail-trailer-video");
+    if (!vid || !state.brain || !state.brain.connected) return;
+    var mediaId = cmd.media_id || "";
+    var m = /^(movie|series|tv|anime):(\d+)$/.exec(String(mediaId));
+    if (!m) return;
+    var muted = cmd.muted !== false;
+    state.brain.getTrailer(m[1], m[2]).then(function (info) {
+      if (!info || !info.stream_url || !root.VelvetBrain.isSafeHttpUrl(info.stream_url)) return;
+      if (state.core.u32("screen_mode") !== ABI.ScreenMode.detail) return;
+      vid.muted = muted;
+      vid.src = info.stream_url;
+      vid.hidden = false;
+      setText("detail-trailer-caption", muted ? "Official trailer · Muted" : "Official trailer");
+      setHidden("detail-trailer-caption", false);
+      var p = vid.play();
+      if (p && p.catch) p.catch(function () { stopDetailTrailer(); });
+    });
+  }
+
+  // ---------------- Command Executor (Complete Zig Command Parity) ----------------
   function drainAndExecuteCommands() {
     var cmds = state.core.drainCommands();
     for (var i = 0; i < cmds.length; i++) {
@@ -205,7 +511,6 @@
     switch (cmd.cmd) {
       case "load_feed":
         if (!brain.connected) return;
-        // `page` is 1-based; only an explicit `append` extends the wall (page 1 replaces it).
         brain.getFeedRaw(cmd.feed, cmd.page || 0)
           .then(function (raw) {
             core.feed(FK.feed, raw, cmd.append ? 1 : 0);
@@ -219,123 +524,237 @@
 
       case "load_discovery":
         if (!brain.connected) return;
-        brain.getDiscoveryRaw()
+        brain.getMergedDiscoveryRaw(state.wrestlingEnabled)
           .then(function (raw) { core.feed(FK.discovery, raw, 0); requestFrame(); })
           .catch(function () {});
         break;
 
+      case "refresh_home":
       case "load_home":
       case "refresh_library":
         if (!brain.connected) return;
-        brain.getHomeRaw()
-          .then(function (raw) { core.feed(FK.home, raw, 0); requestFrame(); })
-          .catch(function () {});
+        brain.clearResponseCache();
+        Promise.all([
+          brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(function (r) { core.feed(FK.discovery, r, 0); }).catch(function () {}),
+          brain.getHomeRaw().then(function (raw) { state.lastHomeRaw = raw; core.feed(FK.home, raw, 0); })
+        ]).then(function () {
+          showToast("Library refreshed");
+          requestFrame();
+        }).catch(function () {
+          showToast("Could not refresh library");
+        });
         break;
 
       case "load_series":
         if (!brain.connected || !cmd.tmdb_id) return;
         state.activeSeriesTmdb = cmd.tmdb_id;
-        brain.getSeriesRaw(cmd.tmdb_id, cmd.season)
-          .then(function (raw) { core.feed(FK.series, raw, 0); requestFrame(); })
-          .catch(function () { core.feedFailed(FK.series); requestFrame(); });
+        state.activeWorkId = 0;
+        state.seriesGen += 1;
+        (function (gen, tid, sn) {
+          brain.getSeriesRaw(tid, sn)
+            .then(function (raw) {
+              if (gen !== state.seriesGen) return;
+              core.feed(FK.series, raw, 0);
+              requestFrame();
+            })
+            .catch(function () {
+              if (gen !== state.seriesGen) return;
+              core.feedFailed(FK.series);
+              requestFrame();
+            });
+        })(state.seriesGen, cmd.tmdb_id, cmd.season);
         break;
 
       case "load_season":
         if (!brain.connected) return;
         var tid = cmd.tmdb_id || state.activeSeriesTmdb;
         if (!tid) return;
-        brain.getSeasonRaw(tid, cmd.season || 1)
-          .then(function (raw) { core.feed(FK.series, raw, 0); requestFrame(); })
-          .catch(function () { core.feedFailed(FK.series); requestFrame(); });
+        state.seriesGen += 1;
+        (function (gen, id, sn) {
+          brain.getSeasonRaw(id, sn || 1)
+            .then(function (raw) {
+              if (gen !== state.seriesGen) return;
+              core.feed(FK.series, raw, 0);
+              requestFrame();
+            })
+            .catch(function () {
+              if (gen !== state.seriesGen) return;
+              core.feedFailed(FK.series);
+              requestFrame();
+            });
+        })(state.seriesGen, tid, cmd.season);
+        break;
+
+      case "load_work":
+        if (!brain.connected || !cmd.work_id) return;
+        state.activeWorkId = cmd.work_id;
+        state.activeSeriesTmdb = 0;
+        state.seriesGen += 1;
+        (function (gen, wid, sn) {
+          brain.getWorkRaw(wid, sn)
+            .then(function (raw) {
+              if (gen !== state.seriesGen) return;
+              core.feed(FK.series, raw, 0);
+              requestFrame();
+            })
+            .catch(function () {
+              if (gen !== state.seriesGen) return;
+              core.feedFailed(FK.series);
+              requestFrame();
+            });
+        })(state.seriesGen, cmd.work_id, cmd.season);
+        break;
+
+      case "load_work_season":
+        if (!brain.connected) return;
+        var wid = cmd.work_id || state.activeWorkId;
+        if (!wid) return;
+        state.seriesGen += 1;
+        (function (gen, id, sn) {
+          brain.getWorkSeasonRaw(id, sn || 1)
+            .then(function (raw) {
+              if (gen !== state.seriesGen) return;
+              core.feed(FK.series, raw, 0);
+              requestFrame();
+            })
+            .catch(function () {
+              if (gen !== state.seriesGen) return;
+              core.feedFailed(FK.series);
+              requestFrame();
+            });
+        })(state.seriesGen, wid, cmd.season);
+        break;
+
+      case "load_playback_season":
+        if (!brain.connected || !cmd.tmdb_id || !state.playbackQueueCtx) return;
+        brain.getSeasonRaw(cmd.tmdb_id, cmd.season || 1)
+          .then(function (raw) {
+            var parsed = JSON.parse(raw);
+            if (parsed && Array.isArray(parsed.episodes)) {
+              updatePlaybackQueueFlag({ loaded_season: cmd.season || 1, episodes: parsed.episodes });
+            }
+          })
+          .catch(function () {});
         break;
 
       case "search":
         if (!brain.connected) return;
         var q = String(cmd.query || "").trim();
-        if (!q) return;
+        if (!q) {
+          cancelSearch();
+          var cleared = root.VelvetBrain.composeSearchHomeSnapshot(state.lastHomeRaw, "[]", null);
+          core.feed(FK.home, cleared, 0);
+          requestFrame();
+          return;
+        }
         runSearch(q);
         break;
 
       case "load_connections":
         if (!brain.connected || !cmd.media_id) return;
-        brain.getConnectionsRaw(cmd.media_id)
-          .then(function (raw) { core.feed(FK.connections, raw, 0); requestFrame(); })
-          .catch(function () {});
+        (function (mid) {
+          brain.getConnectionsRaw(mid)
+            .then(function (raw) {
+              var parsed = JSON.parse(raw);
+              var wrapped = Array.isArray(parsed)
+                ? JSON.stringify({ media_id: mid, connections: parsed })
+                : (parsed && !parsed.media_id ? JSON.stringify({ media_id: mid, connections: parsed.connections || [] }) : raw);
+              core.feed(FK.connections, wrapped, 0);
+              requestFrame();
+            })
+            .catch(function () {});
+        })(cmd.media_id);
         break;
 
+      case "open_connection":
       case "load_connection_wall":
         if (!brain.connected || !cmd.kind || !cmd.id) return;
-        brain.getConnectionWallRaw(cmd.kind, cmd.id)
-          .then(function (raw) { core.feed(FK.connection_wall, raw, 0); requestFrame(); })
-          .catch(function () {});
+        (function (kind, id, role) {
+          // Two-stage fetch matching Android: fast local catalog first, then enriched full wall.
+          brain.getConnectionWallRaw(kind, id, role, true)
+            .then(function (localRaw) {
+              core.feed(FK.connection_wall, localRaw, 0);
+              requestFrame();
+            })
+            .catch(function () {});
+          brain.getConnectionWallRaw(kind, id, role, false)
+            .then(function (fullRaw) {
+              core.feed(FK.connection_wall, fullRaw, 0);
+              requestFrame();
+            })
+            .catch(function () {});
+        })(cmd.kind, cmd.id, cmd.role);
         break;
 
       case "fetch_streams":
         if (!brain.connected) return;
-        brain.resolveStreamsRaw({
-          media_id: cmd.media_id,
-          season: cmd.season,
-          episode: cmd.episode
-        })
-          .then(function (raw) {
-            var parsed = JSON.parse(raw);
-            if (cmd.request_id) parsed.request_id = cmd.request_id;
-            core.feed(FK.streams, JSON.stringify(parsed), 0);
-            requestFrame();
-          })
-          .catch(function () {
-            core.feed(FK.streams, JSON.stringify({ candidates: [], request_id: cmd.request_id || 0 }), 0);
-            requestFrame();
-          });
+        (function (c) {
+          var prefs = resolvePrefsForStream();
+          var req = {
+            media_id: c.media_id,
+            season: c.season,
+            episode: c.episode,
+            season_is_spine: !!c.season_is_spine,
+            preferred_audio_lang: prefs.preferred_audio_lang,
+            preferred_subtitle_lang: prefs.preferred_subtitle_lang,
+            audio_mode: prefs.audio_mode
+          };
+          brain.resolveStreamsRaw(req)
+            .then(function (raw) {
+              var parsed = JSON.parse(raw);
+              var rid = ++state.resolveSeq;
+              if (c.request_id) parsed.request_id = c.request_id;
+              parsed.resolve_id = rid;
+              var meta = brain.getIndexedMedia(c.media_id);
+              state.resolvedSources = {
+                resolveId: rid,
+                mediaId: c.media_id,
+                season: c.season,
+                episode: c.episode,
+                title: (meta && meta.title) || "",
+                kind: (meta && meta.kind) || "movie",
+                overVideo: !!c.over_video,
+                candidates: Array.isArray(parsed.candidates) ? parsed.candidates : [],
+                autoPlay: parsed.auto_play || null
+              };
+              core.feed(FK.streams, JSON.stringify(parsed), 0);
+              requestFrame();
+            })
+            .catch(function () {
+              core.feed(FK.streams, JSON.stringify({ candidates: [], request_id: c.request_id || 0, failed: true }), 0);
+              requestFrame();
+            });
+        })(cmd);
         break;
 
       case "play_media":
+      case "play_next_episode":
         if (!brain.connected) return;
-        showToast("Selecting best stream…");
-        brain.resolveStreamsRaw({
-          media_id: cmd.media_id,
-          season: cmd.season,
-          episode: cmd.episode
-        })
-          .then(function (raw) {
-            var res = JSON.parse(raw);
-            var list = res && Array.isArray(res.candidates) ? res.candidates : [];
-            if (!list.length) {
-              showToast("No playable streams found");
-              return;
-            }
-            return launchStreamCandidate({
-              candidate: list[0],
-              mediaId: cmd.media_id,
-              season: cmd.season,
-              episode: cmd.episode,
-              title: cmd.title || "",
-              startSecs: cmd.start_secs || 0
-            });
-          })
-          .catch(function () { showToast("Could not resolve stream"); });
+        stopDetailTrailer();
+        startMediaPlayback(cmd);
         break;
 
       case "play_stream":
-        launchStreamCandidate({
-          streamId: cmd.stream_id,
-          directUrl: cmd.url,
-          mediaId: cmd.media_id,
-          season: cmd.season,
-          episode: cmd.episode,
-          title: cmd.title || "",
-          badge: cmd.badge || "",
-          startSecs: cmd.start_secs || 0
-        });
+        stopDetailTrailer();
+        startSpecificStream(cmd);
         break;
 
+      case "playback_toggle":
       case "toggle_pause":
         state.player.togglePause();
         requestFrame();
         break;
 
+      case "playback_play":
+        state.player.play();
+        requestFrame();
+        break;
+
       case "seek":
-        if (typeof cmd.position_secs === "number") {
+        if (typeof cmd.secs === "number") {
+          var base = cmd.relative && state.player.video ? (state.player.video.currentTime || 0) : 0;
+          state.player.seekTo(base + cmd.secs);
+        } else if (typeof cmd.position_secs === "number") {
           state.player.seekTo(cmd.position_secs);
         } else if (typeof cmd.delta_secs === "number" && state.player.video) {
           state.player.seekTo((state.player.video.currentTime || 0) + cmd.delta_secs);
@@ -345,12 +764,19 @@
 
       case "stop_playback":
       case "stop":
+        state.playGen += 1;
+        state.fallbackQueue = [];
+        state.playbackQueueCtx = null;
         state.player.stop(false);
+        hideToast();
+        if (brain.connected) {
+          brain.getHomeRaw().then(function (r) { state.lastHomeRaw = r; core.feed(FK.home, r, 0); requestFrame(); }).catch(function () {});
+        }
         requestFrame();
         break;
 
       case "select_subtitle":
-        state.player.selectSubtitle(cmd.off ? null : cmd.id);
+        state.player.selectSubtitle(cmd.off || cmd.id === "off" ? null : cmd.id);
         requestFrame();
         break;
 
@@ -360,17 +786,37 @@
         break;
 
       case "fetch_external_subtitles":
-        if (state.player.active && state.player.playbackId) {
-          state.player._loadDirectTracks(state.player.sessionGen, state.player.video.currentTime || 0);
-        }
+        state.player.fetchExternalSubtitles();
         break;
 
+      case "subtitle_timing":
+        state.player.setSubtitleTiming(cmd.action || "toggle");
+        requestFrame();
+        break;
+
+      case "set_video_fit":
+        state.player.setVideoFit(cmd.mode || cmd.fit || "fit", true);
+        requestFrame();
+        break;
+
+      case "caption_safe_rect":
+        if (state.captions) state.captions.setSafeRect(cmd);
+        break;
+
+      case "playback_overlay_state":
+        pushWsDeviceState();
+        break;
+
+      case "fetch_pairing":
       case "open_pairing":
       case "refresh_pairing":
         if (!brain.connected) return;
         brain.getPairingRaw()
           .then(function (raw) { core.feed(FK.pairing, raw, 0); requestFrame(); })
-          .catch(function () {});
+          .catch(function () {
+            core.feed(FK.pairing, JSON.stringify({ error: "unavailable" }), 0);
+            requestFrame();
+          });
         break;
 
       case "set_nav_sound":
@@ -381,33 +827,47 @@
         break;
 
       case "set_playback_settings":
-        saveLocalTvPrefs({
-          default_felt: cmd.default_felt || "oxblood",
-          adaptive_color: cmd.adaptive_color === true,
-          adaptive_color_v2: true,
-          trailer_sound: cmd.trailer_sound !== false,
-          reduced_motion: !!cmd.reduced_motion
-        });
+        handlePlaybackSettingsCmd(cmd);
+        break;
+
+      case "set_subtitle_settings":
+      case "set_subtitle_appearance":
+      case "set_subtitle_style":
+        handleSubtitleSettingsCmd(cmd);
         break;
 
       case "reset_settings":
-        resetLocalTvPrefs();
+        resetAllLocalSettings();
         break;
 
-      case "set_subtitle_appearance":
-      case "set_subtitle_style":
-        if (state.captions) {
-          state.captions.setAppearance(cmd.style, cmd.size, cmd.color);
+      case "set_lights_out":
+        if (brain.connected) {
+          brain.setLightsOut(cmd.mode === "off" ? null : cmd.mins).catch(function () {});
+        }
+        break;
+
+      case "set_wrestling_enabled":
+        state.wrestlingEnabled = !!cmd.enabled;
+        saveLocalTvPrefs({ wrestling_enabled: state.wrestlingEnabled });
+        if (brain.connected) {
+          brain.setWrestlingEnabled(state.wrestlingEnabled)
+            .then(function () {
+              return Promise.all([
+                brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(function (r) { core.feed(FK.discovery, r, 0); }).catch(function () {}),
+                brain.getHomeRaw().then(function (r) { state.lastHomeRaw = r; core.feed(FK.home, r, 0); }).catch(function () {})
+              ]);
+            })
+            .then(requestFrame, function () {});
         }
         break;
 
       case "set_saved":
-        if (cmd.media_id && typeof cmd.saved === "boolean" && state.brain && state.brain.setSaved) {
+        if (cmd.media_id && typeof cmd.saved === "boolean" && brain.setSaved) {
           (function (c) {
-            state.brain.setSaved(c.media_id, c.kind, c.title, c.saved, c.work_id)
+            brain.setSaved(c.media_id, c.kind, c.title, c.saved, c.work_id)
               .then(function (res) {
                 var ok = !!(res && res.ok !== false);
-                state.core.feed(ABI.FeedKind.history_action, JSON.stringify({
+                core.feed(FK.history_action, JSON.stringify({
                   action: "set_saved",
                   ok: ok,
                   media_id: c.media_id,
@@ -416,7 +876,7 @@
                 requestFrame();
               })
               .catch(function () {
-                state.core.feed(ABI.FeedKind.history_action, JSON.stringify({
+                core.feed(FK.history_action, JSON.stringify({
                   action: "set_saved",
                   ok: false,
                   media_id: c.media_id,
@@ -428,8 +888,129 @@
         }
         break;
 
+      case "mark_watched":
+        if (cmd.media_id && brain.connected) {
+          (function (c) {
+            brain.markWatched(c)
+              .then(function () {
+                brain.clearResponseCache();
+                core.feed(FK.history_action, JSON.stringify({
+                  action: "mark_watched",
+                  ok: true,
+                  media_id: c.media_id,
+                  season: c.season,
+                  episode: c.episode,
+                  watched: !!c.watched,
+                  scope: c.episode != null ? "episode" : (c.season != null ? "season" : "title")
+                }), 0);
+                requestFrame();
+              })
+              .catch(function () {
+                core.feed(FK.history_action, JSON.stringify({
+                  action: "mark_watched",
+                  ok: false,
+                  media_id: c.media_id,
+                  season: c.season,
+                  episode: c.episode,
+                  watched: !!c.watched,
+                  scope: c.episode != null ? "episode" : (c.season != null ? "season" : "title")
+                }), 0);
+                requestFrame();
+              });
+          })(cmd);
+        }
+        break;
+
+      case "remove_history":
+        if (cmd.media_id && brain.connected) {
+          (function (mid) {
+            brain.removeHistory(mid)
+              .then(function (res) {
+                brain.clearResponseCache();
+                core.feed(FK.history_action, JSON.stringify({
+                  action: "remove",
+                  ok: true,
+                  media_id: mid,
+                  removed_rows: (res && res.removed_rows) || 1
+                }), 0);
+                requestFrame();
+              })
+              .catch(function () {
+                core.feed(FK.history_action, JSON.stringify({
+                  action: "remove",
+                  ok: false,
+                  media_id: mid
+                }), 0);
+                requestFrame();
+              });
+          })(cmd.media_id);
+        }
+        break;
+
+      case "restore_history":
+        if (cmd.media_id && brain.connected) {
+          (function (mid) {
+            brain.restoreHistory(mid)
+              .then(function (res) {
+                brain.clearResponseCache();
+                core.feed(FK.history_action, JSON.stringify({
+                  action: "restore",
+                  ok: true,
+                  media_id: mid,
+                  latest_progress: (res && res.latest_progress) || null
+                }), 0);
+                requestFrame();
+              })
+              .catch(function () {
+                core.feed(FK.history_action, JSON.stringify({
+                  action: "restore",
+                  ok: false,
+                  media_id: mid
+                }), 0);
+                requestFrame();
+              });
+          })(cmd.media_id);
+        }
+        break;
+
+      case "clear_cache":
+        brain.clearCachedHome();
+        art.seen = {};
+        art.seenCount = 0;
+        showToast("Local cache cleared");
+        if (brain.connected) {
+          brain.getHomeRaw().then(function (r) { state.lastHomeRaw = r; core.feed(FK.home, r, 0); requestFrame(); }).catch(function () {});
+        }
+        break;
+
+      case "edit_brain_url":
+        var urlField = $("brain-url-input");
+        if (urlField) {
+          setHidden("brain-connect-panel", false);
+          urlField.focus();
+        }
+        break;
+
       case "reconnect_brain":
-        connectBrain(brain.baseUrl);
+        showToast("Reconnecting to Velvet Brain…");
+        if (brain.baseUrl) connectBrain(brain.baseUrl);
+        else discoverAndConnect();
+        break;
+
+      case "play_trailer":
+        startDetailTrailer(cmd);
+        break;
+
+      case "stop_trailer":
+        stopDetailTrailer();
+        break;
+
+      case "set_trailer_muted":
+        var tv = $("detail-trailer-video");
+        if (tv) {
+          tv.muted = !!cmd.muted;
+          if (!tv.hidden) setText("detail-trailer-caption", tv.muted ? "Official trailer · Muted" : "Official trailer");
+        }
         break;
 
       default:
@@ -437,9 +1018,309 @@
     }
   }
 
-  // ---------------- Search (latest query wins) ----------------
-  // A newer query aborts the in-flight request where AbortController exists; the sequence
-  // guard drops any stale response that still arrives (or on runtimes without abort).
+  function handlePlaybackSettingsCmd(cmd) {
+    var patch = {
+      audio_output: cmd.audio_output || "auto",
+      volume_leveling: !!cmd.volume_leveling,
+      audio_lang: cmd.audio_lang || "original",
+      seek_step_secs: cmd.seek_step_secs || 15,
+      instant_trailer: !!cmd.instant_trailer,
+      trailer_sound: cmd.trailer_sound !== false,
+      auto_play_next: cmd.auto_play_next !== false,
+      skip_segments: cmd.skip_segments || "ask",
+      match_frame_rate: !!cmd.match_frame_rate,
+      chapters_enabled: !!cmd.chapters_enabled,
+      default_felt: cmd.default_felt || "oxblood",
+      adaptive_color: cmd.adaptive_color === true,
+      adaptive_color_v2: true,
+      reduced_motion: !!cmd.reduced_motion
+    };
+    saveLocalTvPrefs(patch);
+    if (root.VelvetLuna && root.VelvetLuna.setAudioOverride) {
+      root.VelvetLuna.setAudioOverride(patch.audio_output);
+    }
+    if (state.deviceProfile) {
+      var resolved = patch.audio_output !== "auto"
+        ? patch.audio_output
+        : ((state.hwMeta && state.hwMeta.resolvedAudioOutput) || "stereo_pcm");
+      if (state.deviceProfile.audio_output !== resolved) {
+        state.deviceProfile.audio_output = resolved;
+        if (state.brain && state.brain.connected) {
+          state.brain.registerDevice().catch(function () {});
+        }
+      }
+    }
+    syncRuntimeToCore();
+  }
+
+  function handleSubtitleSettingsCmd(cmd) {
+    var patch = {};
+    if (cmd.default_mode) patch.sub_default = cmd.default_mode;
+    if (cmd.lang) patch.sub_lang = cmd.lang;
+    if (typeof cmd.translate_foreign === "boolean") patch.sub_translate_foreign = cmd.translate_foreign;
+    if (cmd.style) patch.sub_style = cmd.style;
+    if (cmd.opacity) patch.sub_opacity = cmd.opacity;
+    if (cmd.color) patch.sub_color = cmd.color;
+    if (cmd.size) patch.sub_size = cmd.size;
+    if (cmd.position) patch.sub_position = cmd.position;
+    if (cmd.stream_styling) patch.sub_stream_styling = cmd.stream_styling;
+    if (typeof cmd.speaker_sfx === "boolean") patch.sub_speaker_sfx = cmd.speaker_sfx;
+    if (typeof cmd.reduced_motion === "boolean") patch.reduced_motion = cmd.reduced_motion;
+    saveLocalTvPrefs(patch);
+    if (state.captions) {
+      state.captions.setAppearance({
+        style: cmd.style,
+        opacity: cmd.opacity,
+        color: cmd.color,
+        size: cmd.size,
+        position: cmd.position,
+        stream_styling: cmd.stream_styling,
+        speaker_sfx: cmd.speaker_sfx,
+        default_mode: cmd.default_mode
+      });
+    }
+    if (state.player && cmd.lang) {
+      state.player.setPreferredSubLang(cmd.lang);
+    }
+  }
+
+  function resetAllLocalSettings() {
+    resetLocalTvPrefs();
+    if (root.VelvetLuna && root.VelvetLuna.setAudioOverride) {
+      root.VelvetLuna.setAudioOverride("auto");
+    }
+    if (state.captions) {
+      state.captions.setAppearance({
+        style: "cinema",
+        opacity: "default",
+        color: "white",
+        size: "default",
+        position: "default",
+        stream_styling: "velvet",
+        speaker_sfx: true,
+        default_mode: "on"
+      });
+    }
+    if (state.brain && state.brain.connected) {
+      state.brain.getHouseholdPrefs().then(function (hp) {
+        if (hp && Object.prototype.hasOwnProperty.call(hp, "lights_out_mins")) {
+          state.core.feed(ABI.FeedKind.settings, JSON.stringify({ lights_out_mins: hp.lights_out_mins }), 0);
+          requestFrame();
+        }
+      }).catch(function () {});
+    }
+    showToast("Settings restored to defaults");
+  }
+
+  // ---------------- Playback Launching & Multi-Source Fallback ----------------
+  function startMediaPlayback(cmd) {
+    var gen = ++state.playGen;
+    var brain = state.brain;
+    var meta = brain.getIndexedMedia(cmd.media_id);
+    var resumeInfo = computeResumeSecs(cmd.media_id, cmd.season, cmd.episode, !!cmd.start_from_beginning);
+    var title = (meta && meta.title) || cmd.title || "";
+    var kind = (meta && meta.kind) || (cmd.season != null ? "series" : "movie");
+    var prefs = resolvePrefsForStream();
+
+    showToast("Finding the best stream…", true);
+    brain.resolveStreamsRaw({
+      media_id: cmd.media_id,
+      season: cmd.season,
+      episode: cmd.episode,
+      season_is_spine: !!cmd.season_is_spine,
+      preferred_audio_lang: prefs.preferred_audio_lang,
+      preferred_subtitle_lang: prefs.preferred_subtitle_lang,
+      audio_mode: prefs.audio_mode
+    }).then(function (raw) {
+      if (gen !== state.playGen) return;
+      var res = JSON.parse(raw);
+      var queue = pickAutoPlayCandidates(res);
+      if (!queue.length) {
+        hideToast();
+        // Open Source Picker so user can inspect vetoed/uncached candidates instead of failing silently
+        var rid = ++state.resolveSeq;
+        res.resolve_id = rid;
+        res.unsolicited = true;
+        state.resolvedSources = {
+          resolveId: rid,
+          mediaId: cmd.media_id,
+          season: cmd.season,
+          episode: cmd.episode,
+          title: title,
+          kind: kind,
+          candidates: Array.isArray(res.candidates) ? res.candidates : []
+        };
+        state.core.feed(ABI.FeedKind.streams, JSON.stringify(res), 0);
+        requestFrame();
+        return;
+      }
+      var first = queue.shift();
+      state.fallbackQueue = queue;
+      state.fallbackBestPos = resumeInfo.startSecs;
+      state.fallbackMeta = {
+        mediaId: cmd.media_id,
+        kind: kind,
+        season: cmd.season,
+        episode: cmd.episode,
+        title: title,
+        protectBookmark: !!cmd.start_from_beginning && resumeInfo.hadBookmark
+      };
+      return launchStreamCandidate({
+        gen: gen,
+        candidate: first,
+        mediaId: cmd.media_id,
+        kind: kind,
+        season: cmd.season,
+        episode: cmd.episode,
+        title: title,
+        startSecs: resumeInfo.startSecs,
+        protectBookmark: !!cmd.start_from_beginning && resumeInfo.hadBookmark
+      });
+    }).catch(function () {
+      if (gen === state.playGen) showToast("Could not resolve stream");
+    });
+  }
+
+  function startSpecificStream(cmd) {
+    var gen = ++state.playGen;
+    var src = state.resolvedSources;
+    var cand = null;
+    if (src && Array.isArray(src.candidates)) {
+      for (var i = 0; i < src.candidates.length; i++) {
+        if (src.candidates[i].id === cmd.stream_id) {
+          cand = src.candidates[i];
+          break;
+        }
+      }
+    }
+    var mediaId = (src && src.mediaId) || cmd.media_id || (state.player && state.player.mediaId) || "";
+    var season = (src && src.season != null) ? src.season : (cmd.season != null ? cmd.season : (state.player ? state.player.season : null));
+    var episode = (src && src.episode != null) ? src.episode : (cmd.episode != null ? cmd.episode : (state.player ? state.player.episode : null));
+    var title = (src && src.title) || cmd.title || (state.player && state.player.title) || "";
+    var kind = (src && src.kind) || (state.player && state.player.kind) || (season != null ? "series" : "movie");
+
+    // Preserve live playhead when switching source mid-playback; otherwise use resume/start_fresh
+    var startSecs = 0;
+    var protectBookmark = false;
+    if (state.player && state.player.active && state.player.video && state.player.mediaId === mediaId) {
+      startSecs = isFinite(state.player.video.currentTime) ? state.player.video.currentTime : 0;
+    } else {
+      var resInfo = computeResumeSecs(mediaId, season, episode, !!cmd.start_from_beginning);
+      startSecs = resInfo.startSecs;
+      protectBookmark = !!cmd.start_from_beginning && resInfo.hadBookmark;
+    }
+
+    state.fallbackQueue = [];
+    state.fallbackBestPos = startSecs;
+    state.fallbackMeta = { mediaId: mediaId, kind: kind, season: season, episode: episode, title: title, protectBookmark: protectBookmark };
+
+    showToast("Starting stream…", true);
+    launchStreamCandidate({
+      gen: gen,
+      candidate: cand,
+      streamId: cmd.stream_id,
+      directUrl: cmd.url || (cand && cand.direct_url),
+      mediaId: mediaId,
+      kind: kind,
+      season: season,
+      episode: episode,
+      title: title,
+      badge: cmd.badge || (cand && cand.print) || "",
+      startSecs: startSecs,
+      protectBookmark: protectBookmark
+    });
+  }
+
+  function launchStreamCandidate(opts) {
+    var brain = state.brain;
+    var gen = opts.gen || state.playGen;
+    var cand = opts.candidate || null;
+    var req = {
+      media_id: opts.mediaId,
+      season: opts.season,
+      episode: opts.episode,
+      stream_id: cand ? cand.id : opts.streamId
+    };
+    if (cand) {
+      req.candidate = cand;
+      if (cand.info_hash) req.info_hash = cand.info_hash;
+      if (cand.file_idx != null) req.file_idx = cand.file_idx;
+      if (cand.debrid_provider || cand.provider) req.provider = cand.debrid_provider || cand.provider;
+      if (cand.debrid_provider) req.debrid_provider = cand.debrid_provider;
+      if (cand.direct_url) req.direct_url = cand.direct_url;
+    } else if (opts.directUrl) {
+      req.direct_url = opts.directUrl;
+    }
+    if (opts.startSecs > 0) req.start_secs = opts.startSecs;
+    return brain.playStream(req)
+      .then(function (reply) {
+        // Stale or cancelled play: release minted lease immediately and abort
+        if (gen !== state.playGen) {
+          if (reply && reply.lease_id) brain.releaseStream(reply.lease_id);
+          return;
+        }
+        hideToast();
+        var url = (reply && (reply.lan_stream_url || reply.url || reply.direct_url || reply.stream_url)) ||
+          opts.directUrl || (cand && cand.direct_url);
+        if (!url) {
+          if (reply && reply.lease_id) brain.releaseStream(reply.lease_id);
+          return tryNextFallback(opts.startSecs || 0);
+        }
+        var title = opts.title || (reply && reply.title) || "";
+        var badge = opts.badge || (cand && cand.print) || "";
+        var playbackId = (reply && reply.playback_id) || "";
+        return state.player.start({
+          url: url,
+          playbackId: playbackId,
+          leaseId: reply && reply.lease_id ? reply.lease_id : null,
+          streamId: req.stream_id || "",
+          mediaId: opts.mediaId,
+          kind: opts.kind || "movie",
+          season: opts.season,
+          episode: opts.episode,
+          title: title,
+          badge: badge,
+          startSecs: opts.startSecs || 0,
+          protectBookmark: !!opts.protectBookmark,
+          isFallback: !!opts.isFallback
+        }).then(function () {
+          if (opts.season != null && opts.episode != null) {
+            loadPlaybackQueueForEpisode(opts.mediaId, opts.season, opts.episode, playbackId);
+          }
+          pushWsDeviceState();
+        });
+      })
+      .catch(function () {
+        if (gen !== state.playGen) return;
+        tryNextFallback(opts.startSecs || 0);
+      });
+  }
+
+  function tryNextFallback(currentPos) {
+    if (currentPos > state.fallbackBestPos) state.fallbackBestPos = currentPos;
+    if (state.fallbackQueue && state.fallbackQueue.length > 0 && state.fallbackMeta) {
+      var nextCand = state.fallbackQueue.shift();
+      var fm = state.fallbackMeta;
+      showToast("Switching to backup stream…");
+      launchStreamCandidate({
+        gen: state.playGen,
+        candidate: nextCand,
+        mediaId: fm.mediaId,
+        kind: fm.kind,
+        season: fm.season,
+        episode: fm.episode,
+        title: fm.title,
+        startSecs: state.fallbackBestPos,
+        protectBookmark: fm.protectBookmark,
+        isFallback: true
+      });
+      return true;
+    }
+    hideToast();
+    return false;
+  }
+
+  // ---------------- Search (latest query wins + Home rail preservation + Recall Hops) ----------------
   function cancelSearch() {
     state.searchSeq += 1;
     var ctl = state.searchAbort;
@@ -454,60 +1335,20 @@
     var seq = state.searchSeq;
     var ctl = typeof AbortController === "function" ? new AbortController() : null;
     state.searchAbort = ctl;
-    state.brain.searchRaw(q, ctl ? ctl.signal : undefined)
-      .then(function (raw) {
+    var sig = ctl ? ctl.signal : undefined;
+    Promise.all([
+      state.brain.searchRaw(q, sig),
+      state.brain.recallRaw(q, sig).catch(function () { return null; })
+    ])
+      .then(function (parts) {
         if (seq !== state.searchSeq) return;
         state.searchAbort = null;
-        state.core.feed(ABI.FeedKind.home, raw, 0);
+        var composed = root.VelvetBrain.composeSearchHomeSnapshot(state.lastHomeRaw, parts[0], parts[1]);
+        state.core.feed(ABI.FeedKind.home, composed, 0);
         requestFrame();
       })
       .catch(function () {
         if (seq === state.searchSeq) state.searchAbort = null;
-      });
-  }
-
-  function launchStreamCandidate(opts) {
-    var brain = state.brain;
-    var cand = opts.candidate || null;
-    var req = {
-      media_id: opts.mediaId,
-      season: opts.season,
-      episode: opts.episode,
-      stream_id: cand ? cand.id : opts.streamId
-    };
-    if (cand) {
-      req.candidate = cand;
-      if (cand.info_hash) req.info_hash = cand.info_hash;
-      if (cand.file_idx != null) req.file_idx = cand.file_idx;
-      if (cand.debrid_provider) req.debrid_provider = cand.debrid_provider;
-      if (cand.direct_url) req.direct_url = cand.direct_url;
-    } else if (opts.directUrl) {
-      req.direct_url = opts.directUrl;
-    }
-    if (opts.startSecs > 0) req.start_secs = opts.startSecs;
-    return brain.playStream(req)
-      .then(function (reply) {
-        var url = (reply && (reply.url || reply.stream_url)) || opts.directUrl || (opts.candidate && opts.candidate.direct_url);
-        if (!url) {
-          showToast("Stream did not provide a playable URL");
-          return;
-        }
-        var title = opts.title || (reply && reply.title) || "";
-        var badge = opts.badge || (opts.candidate && opts.candidate.print) || "";
-        return state.player.start({
-          url: url,
-          playbackId: reply && reply.playback_id ? reply.playback_id : "",
-          leaseId: reply && reply.lease_id ? reply.lease_id : null,
-          mediaId: opts.mediaId,
-          season: opts.season,
-          episode: opts.episode,
-          title: title,
-          badge: badge,
-          startSecs: opts.startSecs || 0
-        });
-      })
-      .catch(function () {
-        showToast("Could not start playback");
       });
   }
 
@@ -580,9 +1421,6 @@
     art.seenCount += 1;
   }
 
-  // Load `url` into the (currently invisible) `slot.el` and call `done(ok)` once it can be
-  // shown without a decode hitch. A newer call on the same slot supersedes the pending one,
-  // whose `done(false)` fires first so callers always see exactly one completion.
   function decodeArt(slot, url, done) {
     var img = slot.el;
     var token = ++slot.token;
@@ -606,7 +1444,6 @@
       try { pending = img.decode(); } catch (_) { pending = null; }
       if (pending && typeof pending.then === "function") {
         pending.then(function () { finish(true); }, function () {
-          // Rejects for a superseded src (ignored by token) or a broken image.
           finish(img.complete && img.naturalWidth > 0);
         });
         return;
@@ -617,8 +1454,6 @@
     img.src = url;
   }
 
-  // While focused artwork is decoding, speculative poster loads wait their turn. The
-  // deadline keeps a hung request from starving the queue forever.
   function holdPrefetch() {
     art.holds += 1;
     art.holdUntil = Date.now() + 1500;
@@ -644,7 +1479,6 @@
     }
   }
 
-  // Debounced: a D-pad burst only pays for the backdrop the viewer lands on.
   function requestBackdrop(path) {
     var url = path ? state.brain.resolveArtUrl(path, "backdrop") : "";
     if (url === art.bdWant) return;
@@ -656,8 +1490,6 @@
     }
     if (url === art.bdShown) return;
     var gen = art.bdGen;
-    // Nothing on screen yet: paint the first backdrop as soon as it decodes. Otherwise wait
-    // out the debounce and any crossfade still using the idle layer.
     var delay = art.bdShown ? Math.max(TUNE.backdropDebounceMs, art.bdFadeUntil - Date.now()) : 0;
     art.bdTimer = setTimeout(function () {
       art.bdTimer = 0;
@@ -680,7 +1512,6 @@
     holdPrefetch();
     decodeArt(slot, url, function (ok) {
       releasePrefetch();
-      // Stale generation, or the art failed: keep what is on screen rather than flash empty.
       if (gen !== art.bdGen || !ok) return;
       var prev = art.bdLive;
       if (prev >= 0) {
@@ -698,8 +1529,6 @@
     });
   }
 
-  // The hero shows the title text until the focused title's own clearlogo has decoded, so a
-  // burst never flashes the previous title's logo.
   function requestHeroLogo(path) {
     var url = path ? state.brain.resolveArtUrl(path, "clearlogo") : "";
     if (url === art.logoWant) return;
@@ -739,8 +1568,6 @@
     var img = rec.img;
     rec.state = 2;
     if (counted) {
-      // A prefetch slot is released on load, on error, or by the watchdog, whichever is
-      // first, so one hung request can never stall the queue.
       var open = true;
       var release = function () {
         if (!open) return;
@@ -777,9 +1604,6 @@
     }
   }
 
-  // Posters only start loading inside a window around the focused row: on-screen rows at
-  // once, the rows about to scroll in through the bounded queue (nearest first). A wall of
-  // 120 cards therefore never queues ~120 requests ahead of the focused backdrop.
   function updateArtWindow(focusIdx, force) {
     var recs = state.gridArt;
     var n = recs.length;
@@ -822,11 +1646,12 @@
     pumpArtQueue();
   }
 
+  // ---------------- Chrome & Drawer ----------------
   function renderChrome(c) {
     if (!c) return;
-    setText("section-label", c.section_label || "Movies");
     setText("clock-label", c.clock || "");
     setText("osd-clock", c.clock || "");
+    setText("drawer-brain-name", c.brain_name || state.brain.brainName || "Velvet Brain");
     requestBackdrop(c.backdrop);
 
     var items = c.drawer_items || [];
@@ -843,16 +1668,21 @@
     var FZ = ABI.FocusZone;
     if (structKey !== state._drawerKey) {
       clearEl(nav);
+      var sepInserted = false;
       for (i = 0; i < items.length; i++) {
         var d = items[i];
         var minor = d.id === ABI.Section.search || d.id === ABI.Section.settings;
+        if (minor && !sepInserted) {
+          sepInserted = true;
+          nav.appendChild(makeEl("div", "drawer-sep"));
+        }
         var el = makeEl("div", "drawer-item" + (minor ? " minor" : "") + (d.active ? " active" : ""), d.label);
         el.dataset.z = String(FZ.drawer);
         el.dataset.i = String(i);
         nav.appendChild(el);
       }
     } else {
-      var navKids = nav.children;
+      var navKids = nav.querySelectorAll(".drawer-item");
       for (i = 0; i < items.length && i < navKids.length; i++) {
         navKids[i].classList.toggle("active", !!items[i].active);
       }
@@ -861,8 +1691,7 @@
     state._drawerActiveKey = activeKey;
   }
 
-  // Hero meta is five retained value slots (each with its own "·" separator) instead of a
-  // rebuilt span list, so a focus move changes text nodes and nothing else.
+  // ---------------- Hero & Browse ----------------
   var heroMetaSlots = null;
 
   function fillHeroMeta(parts, endsAt) {
@@ -871,7 +1700,7 @@
       heroMetaSlots = [];
       var metaEl = $("hero-meta");
       clearEl(metaEl);
-      for (i = 0; i < 5; i++) {
+      for (i = 0; i < 6; i++) {
         var sep = makeEl("span", "hero-meta-sep", "·");
         var val = makeEl("span", "");
         sep.hidden = true;
@@ -907,8 +1736,6 @@
     }
   }
 
-  // Region.hero: the focused title. This (plus chrome's backdrop key) is all a wall focus
-  // move delivers, so it must stay a handful of text writes.
   function renderHero(h) {
     if (!h) return;
     var hero = h.item;
@@ -930,16 +1757,30 @@
       metaParts.push(hrs > 0 ? (hrs + "h " + mins + "m") : (mins + "m"));
     }
     if (hero.rating && hero.rating > 0.1) metaParts.push(hero.rating.toFixed(1));
+    if (h.up_next_label) metaParts.push(h.up_next_label);
+    else if (hero.print_ready) metaParts.push("4K ready");
     fillHeroMeta(metaParts, h.ends_at);
     setText("hero-overview", hero.overview || "");
   }
 
-  // Region.browse: tab bar, category strip and feed status. Never touches the cards.
+  function scrollCategoryStripTo(idx) {
+    var stripEl = $("category-strip");
+    if (!stripEl || !stripEl.children.length) return;
+    var child = stripEl.children[idx];
+    if (!child) return;
+    var wrapW = WALL_TRACK_W;
+    var rightEdge = child.offsetLeft + child.offsetWidth;
+    var shift = 0;
+    if (rightEdge > wrapW - 80) {
+      shift = Math.min(Math.max(0, stripEl.scrollWidth - wrapW), Math.max(0, child.offsetLeft - 140));
+    }
+    setTransform("category-strip", "translate3d(" + (-shift) + "px, 0, 0)");
+  }
+
   function renderBrowse(b) {
     if (!b) return;
     var FZ = ABI.FocusZone;
 
-    // 6-Tab Bar (only rebuilt when the tab list changes)
     var tabBar = $("tab-bar");
     var tabs = b.tabs || [];
     var tabKey = tabs.map(function (t) { return t.id + ":" + t.label; }).join("|");
@@ -960,7 +1801,7 @@
       }
     }
 
-    // Category Strip (only rebuilt when strip labels change)
+    var stripWrap = $("category-strip-wrap");
     var stripEl = $("category-strip");
     var vpEl = $("wall-viewport");
     var strip = b.strip || [];
@@ -969,7 +1810,7 @@
       state._browseStripKey = stripKey;
       clearEl(stripEl);
       if (strip.length > 0) {
-        stripEl.hidden = false;
+        stripWrap.hidden = false;
         vpEl.classList.add("has-strip");
         for (var si = 0; si < strip.length; si++) {
           var sw = makeEl("div", "strip-word" + (si === b.strip_idx ? " active" : ""), strip[si].label);
@@ -978,7 +1819,7 @@
           stripEl.appendChild(sw);
         }
       } else {
-        stripEl.hidden = true;
+        stripWrap.hidden = true;
         vpEl.classList.remove("has-strip");
       }
     } else if (strip.length > 0) {
@@ -987,11 +1828,11 @@
         stripKids[sj].classList.toggle("active", sj === b.strip_idx);
       }
     }
+    if (strip.length > 0) scrollCategoryStripTo(b.strip_idx || 0);
 
     updateWallEmpty();
   }
 
-  // Empty / loading copy depends on both the feed status (browse) and the card count (grid).
   function updateWallEmpty() {
     var b = state.snapshots.browse;
     if (!b) return;
@@ -1007,6 +1848,9 @@
     } else if (b.failed) {
       title = "Nothing came back";
       body = "Press OK to try again or check your Brain connection in Settings.";
+    } else if (b.tonight_lens === "ends_before" && b.lights_out_empty) {
+      title = b.lights_out_empty;
+      body = "Adjust Lights out in Settings › Playback for later screenings.";
     } else if (b.tab === ABI.FilterTab.continue_watching) {
       title = "Nothing in progress";
       body = "Start a film or episode and it will wait for you right here.";
@@ -1026,7 +1870,6 @@
 
     var artPath = landscape ? (it.landscape || it.backdrop || it.poster) : (it.poster || it.backdrop);
     var artUrl = state.brain.resolveArtUrl(artPath, landscape ? "backdrop" : "poster");
-    // state: 0 = not requested, 1 = queued for prefetch, 2 = src assigned
     var rec = { url: artUrl, img: null, state: 0 };
     if (artUrl) {
       var img = makeEl("img", "card-img");
@@ -1049,7 +1892,7 @@
       }
       card.appendChild(scrim);
     }
-    if (it.progress && it.progress.percent > 1 && it.progress.percent < 98) {
+    if (it.progress && !it.progress.watched && it.progress.percent > 1 && it.progress.percent < 98) {
       var pill = makeEl("div", "card-progress-pill");
       var fill = makeEl("div", "card-progress-fill");
       fill.style.transform = "scaleX(" + Math.min(1, Math.max(0, it.progress.percent / 100)).toFixed(3) + ")";
@@ -1061,11 +1904,8 @@
     state.gridArt[idx] = rec;
   }
 
-  // Region.grid: reconcile the wall per index. A card whose slim payload is unchanged keeps
-  // its DOM node (and its decoded poster); paging only appends; nothing is torn down for
-  // focus moves or loading flips because those never dirty this region.
   function renderGrid(g) {
-    if (!g) return; // Search / Settings: the wall is off screen, leave it as it was
+    if (!g) return;
     var items = g.items || [];
     var landscape = !!g.landscape;
     var grid = $("wall-grid");
@@ -1096,13 +1936,17 @@
       grid.removeChild(dead);
     }
     state.gridLandscape = landscape;
-    state.focusIdx = -1; // re-place the lamp against the new geometry on the next frame
+    state.focusIdx = -1;
     updateWallEmpty();
     updateArtWindow(state.core.u32("focused_index"), true);
   }
 
+  // ---------------- Detail ----------------
   function renderDetail(d) {
-    if (!d || !d.item) return;
+    if (!d || !d.item) {
+      stopDetailTrailer();
+      return;
+    }
     var FZ = ABI.FocusZone;
     var it = d.item;
     var logoWrap = $("detail-logo-wrap");
@@ -1121,11 +1965,28 @@
     if (it.certification) meta.push(it.certification);
     if (it.runtime_mins) meta.push(it.runtime_mins + " min");
     if (it.rating) meta.push(it.rating.toFixed(1));
-    if (it.genres && it.genres.length) meta.push(it.genres.slice(0, 3).join(", "));
     $("detail-meta").textContent = meta.join(" · ");
+
+    var progWrap = $("detail-progress");
+    if (it.progress && !it.progress.watched && it.progress.percent > 1 && it.progress.percent < 98) {
+      progWrap.hidden = false;
+      $("detail-progress-fill").style.transform = "scaleX(" + Math.min(1, Math.max(0, it.progress.percent / 100)).toFixed(3) + ")";
+      var pText = "Watched " + fmtTime(it.progress.pos);
+      if (it.progress.dur && it.progress.dur > it.progress.pos) {
+        pText += " · " + Math.max(1, Math.round((it.progress.dur - it.progress.pos) / 60)) + "m left";
+      }
+      $("detail-progress-label").textContent = pText;
+    } else if (it.progress && it.progress.watched) {
+      progWrap.hidden = false;
+      $("detail-progress-fill").style.transform = "scaleX(1)";
+      $("detail-progress-label").textContent = "Watched";
+    } else {
+      progWrap.hidden = true;
+    }
+
     $("detail-overview").textContent = it.overview || "";
 
-    var stageArt = it.backdrop || it.landscape || it.poster;
+    var stageArt = d.stage_art || it.backdrop || it.landscape || it.poster;
     var stageImg = $("detail-stage-img");
     if (stageArt) stageImg.src = state.brain.resolveArtUrl(stageArt, "backdrop");
 
@@ -1133,10 +1994,33 @@
     clearEl(actsEl);
     var acts = d.actions || [];
     for (var i = 0; i < acts.length; i++) {
-      var btn = makeEl("div", "action-btn", acts[i].label);
+      var fullRow = acts[i].id === "remove_history";
+      var btn = makeEl("div", "action-btn" + (fullRow ? " full-row" : ""), acts[i].label);
       btn.dataset.z = String(FZ.detail_actions);
       btn.dataset.i = String(i);
       actsEl.appendChild(btn);
+    }
+
+    var noteEl = $("detail-history-note");
+    if (d.history_error === "remove_failed") {
+      noteEl.textContent = "Couldn’t remove from History — press OK to try again.";
+      noteEl.hidden = false;
+    } else if (d.history_error === "restore_failed") {
+      noteEl.textContent = "Couldn’t restore History entry.";
+      noteEl.hidden = false;
+    } else if (d.history_state === "removed") {
+      noteEl.textContent = "Removed from History · Press OK on Undo Remove to restore.";
+      noteEl.hidden = false;
+    } else {
+      noteEl.hidden = true;
+    }
+
+    var genresEl = $("detail-genres");
+    if (it.genres && it.genres.length) {
+      genresEl.textContent = it.genres.slice(0, 4).join(" · ");
+      genresEl.hidden = false;
+    } else {
+      genresEl.hidden = true;
     }
 
     var connsEl = $("detail-connections");
@@ -1157,85 +2041,199 @@
     }
   }
 
+  // ---------------- Series & Episodes ----------------
   function renderSeries(s) {
     if (!s) return;
     var FZ = ABI.FocusZone;
-    $("series-title").textContent = s.item ? s.item.title : "";
-    $("series-meta").textContent = s.item && s.item.year ? String(s.item.year) : "";
+    var it = s.item;
+    if (it && it.clearlogo) {
+      $("series-clearlogo").src = state.brain.resolveArtUrl(it.clearlogo, "clearlogo");
+      setHidden("series-logo-wrap", false);
+      setHidden("series-title", true);
+    } else {
+      setHidden("series-logo-wrap", true);
+      setHidden("series-title", false);
+      $("series-title").textContent = it ? it.title : "";
+    }
+    var smeta = [];
+    if (it && it.year) smeta.push(String(it.year));
+    if (it && it.certification) smeta.push(it.certification);
+    if (it && it.rating) smeta.push(it.rating.toFixed(1));
+    if (s.seasons && s.seasons.length) smeta.push(s.seasons.length + (s.seasons.length === 1 ? " Season" : " Seasons"));
+    $("series-meta").textContent = smeta.join(" · ");
+    var ovEl = $("series-overview");
+    if (it && it.overview) {
+      ovEl.textContent = it.overview;
+      ovEl.hidden = false;
+    } else {
+      ovEl.hidden = true;
+    }
 
     var seasonsEl = $("series-seasons");
     clearEl(seasonsEl);
     var seasons = s.seasons || [];
-    for (var i = 0; i < seasons.length; i++) {
+    var activeSnIdx = typeof s.active_season_idx === "number" ? s.active_season_idx : s.season_idx;
+    // Windowed 4-row season list matching Android ui.zig
+    var winStart = 0;
+    if (seasons.length > 4) {
+      winStart = Math.max(0, Math.min(seasons.length - 4, s.season_idx - 1));
+    }
+    var winEnd = Math.min(seasons.length, winStart + 4);
+    for (var i = winStart; i < winEnd; i++) {
       var sn = seasons[i];
-      var row = makeEl("div", "season-row" + (i === s.season_idx ? " active" : ""));
+      var row = makeEl("div", "season-row" + (i === activeSnIdx ? " active" : ""));
       row.dataset.z = String(FZ.series_seasons);
       row.dataset.i = String(i);
       row.appendChild(makeEl("span", "season-name", sn.name || ("Season " + sn.number)));
-      row.appendChild(makeEl("span", "season-count", (sn.episode_count || 0) + " ep"));
+      var cnt = sn.watched_count > 0 && sn.episode_count > 0
+        ? (sn.watched_count + " of " + sn.episode_count)
+        : ((sn.episode_count || 0) + " ep");
+      row.appendChild(makeEl("span", "season-count", cnt));
       seasonsEl.appendChild(row);
+    }
+
+    var eps = s.episodes || [];
+    var activeSn = seasons[activeSnIdx];
+    $("series-ep-heading").textContent = activeSn
+      ? ((activeSn.name || ("Season " + activeSn.number)) + " · " + eps.length + " EPISODES")
+      : (eps.length + " EPISODES");
+
+    var saveChip = $("series-save-chip");
+    var markSnChip = $("series-mark-season-chip");
+    if (it) {
+      saveChip.textContent = it.saved ? "Saved" : "Save";
+      saveChip.hidden = false;
+    } else {
+      saveChip.hidden = true;
+    }
+    if (eps.length > 0) {
+      var allWatched = true;
+      for (var w = 0; w < eps.length; w++) {
+        if (!eps[w].watched) { allWatched = false; break; }
+      }
+      markSnChip.textContent = allWatched ? "Season watched" : "Mark season watched";
+      markSnChip.hidden = false;
+    } else {
+      markSnChip.hidden = true;
+    }
+
+    var statusEl = $("series-ep-status");
+    if (s.loading) {
+      statusEl.textContent = "Loading episodes…";
+      statusEl.hidden = false;
+    } else if (s.failed) {
+      statusEl.textContent = "Couldn’t load episodes — press OK to try again.";
+      statusEl.hidden = false;
+    } else if (!eps.length) {
+      statusEl.textContent = "No episodes listed yet.";
+      statusEl.hidden = false;
+    } else {
+      statusEl.hidden = true;
     }
 
     var epsEl = $("series-episodes");
     clearEl(epsEl);
-    var eps = s.episodes || [];
     for (var j = 0; j < eps.length; j++) {
       var ep = eps[j];
       var er = makeEl("div", "episode-row");
       er.dataset.z = String(FZ.series_episodes);
       er.dataset.i = String(j);
+      var stWrap = makeEl("div", "ep-still-wrap");
       if (ep.still) {
         var st = makeEl("img", "ep-still");
         st.alt = "";
         st.src = state.brain.resolveArtUrl(ep.still, "backdrop");
-        er.appendChild(st);
+        stWrap.appendChild(st);
       }
+      if (!ep.watched && ep.percent > 1 && ep.percent < 98) {
+        var pbar = makeEl("div", "ep-progress-bar");
+        var pfill = makeEl("div", "ep-progress-fill");
+        pfill.style.transform = "scaleX(" + Math.min(1, Math.max(0, ep.percent / 100)).toFixed(3) + ")";
+        pbar.appendChild(pfill);
+        stWrap.appendChild(pbar);
+      }
+      er.appendChild(stWrap);
+
       var info = makeEl("div", "ep-info");
-      var numText = "E" + ep.episode + (ep.runtime_mins ? (" · " + ep.runtime_mins + "m") : "") + (ep.watched ? " · Watched" : "");
-      info.appendChild(makeEl("div", "ep-num", numText));
+      var numParts = ["E" + ep.episode];
+      if (ep.runtime_mins) numParts.push(ep.runtime_mins + "m");
+      if (ep.rating) numParts.push("★ " + ep.rating.toFixed(1));
+      if (ep.watched) numParts.push("Watched");
+      info.appendChild(makeEl("div", "ep-num", numParts.join(" · ")));
       info.appendChild(makeEl("div", "ep-title", ep.title || ("Episode " + ep.episode)));
       if (ep.overview) info.appendChild(makeEl("div", "ep-overview", ep.overview));
       er.appendChild(info);
+
+      var markChip = makeEl("div", "ep-mark-chip", ep.watched ? "Watched" : "Mark watched");
+      er.appendChild(markChip);
       epsEl.appendChild(er);
     }
   }
 
+  // ---------------- Source Picker ----------------
   function renderPicker(p) {
     var modal = $("modal-picker");
     if (!p) { modal.hidden = true; return; }
     modal.hidden = false;
     var FZ = ABI.FocusZone;
     $("picker-title").textContent = p.title || "Select a stream";
-    $("picker-subtitle").textContent = p.loading ? "Searching cached prints…" : (p.subtitle || "");
+    var subText = p.loading
+      ? "Searching cached prints…"
+      : (p.failed ? "Could not resolve sources — press Back and try again." : (p.subtitle || ""));
+    if (!p.loading && !p.failed && p.candidates && p.candidates.length) {
+      subText = p.candidates.length + " sources" + (p.elapsed_ms ? (" · " + p.elapsed_ms + " ms") : "");
+    }
+    $("picker-subtitle").textContent = subText;
+
+    var cueEl = $("picker-inline-cue");
+    if (p.has_inline_cue) {
+      cueEl.hidden = false;
+      $("picker-cue-fresh").classList.toggle("active", !!p.start_fresh);
+      $("picker-cue-resume").classList.toggle("active", !p.start_fresh);
+      $("picker-cue-resume").textContent = "Resume · " + fmtTime(p.resume_pos || 0);
+      $("picker-cue-ends").textContent = p.resume_ends_at ? ("Ends at " + p.resume_ends_at) : "";
+    } else {
+      cueEl.hidden = true;
+    }
 
     var list = $("picker-list");
     clearEl(list);
     var cands = p.candidates || [];
     for (var i = 0; i < cands.length; i++) {
       var c = cands[i];
-      var row = makeEl("div", "picker-row" + (i === p.selected_idx ? " focused" : ""));
+      var row = makeEl("div", "picker-row" + (c.vetoed ? " vetoed" : "") + (i === p.selected_idx ? " focused" : ""));
       row.dataset.z = String(FZ.source_picker);
       row.dataset.i = String(i);
       var resLabel = c.res >= 2000 ? "4K" : (c.res > 0 ? (c.res + "p") : "HD");
       row.appendChild(makeEl("div", "picker-res", resLabel));
-      var specs = [c.hdr, c.codec, c.audio, c.channels, c.size].filter(Boolean).join(" · ") || c.title;
-      row.appendChild(makeEl("div", "picker-specs", specs));
+      var specParts = [];
+      if (c.is_remux) specParts.push("REMUX");
+      else if (c.is_webdl) specParts.push("WEB-DL");
+      if (c.hdr) specParts.push(c.hdr);
+      if (c.codec) specParts.push(c.codec);
+      if (c.audio) specParts.push(c.audio);
+      if (c.channels) specParts.push(c.channels);
+      if (c.size) specParts.push(c.size);
+      row.appendChild(makeEl("div", "picker-specs", specParts.join(" · ") || c.title));
+
       var truth = makeEl("div", "picker-truth");
-      truth.appendChild(makeEl("div", "picker-truth-top", (c.cached ? "Cached" : "Stream") + (c.provider ? (" · " + c.provider) : "")));
-      truth.appendChild(makeEl("div", "picker-truth-sub", c.optical_badge || ""));
+      var topText = c.vetoed
+        ? (c.veto_line || "Warning")
+        : ((c.cached ? "Cached" : (c.seeders > 0 ? (c.seeders + " seeders") : "Stream")) + (c.provider ? (" · " + c.provider) : ""));
+      var topCls = "picker-truth-top" + (c.vetoed ? " veto" : (c.cached ? " cached" : ""));
+      truth.appendChild(makeEl("div", topCls, topText));
+      var subLabel = (p.optical_room && c.optical_badge) ? c.optical_badge : (c.provenance || "");
+      truth.appendChild(makeEl("div", "picker-truth-sub", subLabel));
       row.appendChild(truth);
       list.appendChild(row);
     }
+
     var focused = cands[p.selected_idx];
     var printEl = $("picker-print");
-    if (focused && (focused.print || focused.title)) {
-      printEl.textContent = focused.print || focused.title;
-      printEl.hidden = false;
-    } else {
-      printEl.hidden = true;
-    }
+    printEl.textContent = focused ? (focused.print || focused.title || "") : "";
   }
 
+  // ---------------- Resume Cue & Pairing Overlays ----------------
   function renderOverlays(o) {
     if (!o) return;
     var FZ = ABI.FocusZone;
@@ -1243,14 +2241,24 @@
     if (o.resume) {
       rModal.hidden = false;
       $("resume-title").textContent = o.resume.title || "Resume watching?";
-      $("resume-subtitle").textContent = o.resume.subtitle || ("At " + fmtTime(o.resume.pos));
+      $("resume-subtitle").textContent = o.resume.resolving
+        ? ("Starting at " + fmtTime(o.resume.choice === 1 ? 0 : o.resume.pos) + " · Finding the best stream…")
+        : (o.resume.subtitle || ("Saved at " + fmtTime(o.resume.pos)));
+      $("resume-timeline-fill").style.transform = "scaleX(" + Math.min(1, Math.max(0, o.resume.frac || 0)).toFixed(3) + ")";
+      $("resume-ends-at").textContent = o.resume.ends_at ? ("Ends at " + o.resume.ends_at) : "";
+
+      // Canonical timeline order: LEFT = From Beginning (choice=1), RIGHT = Resume (choice=0)
       var rActs = $("resume-actions");
       clearEl(rActs);
-      var labels = ["Resume", "Start Fresh"];
-      for (var i = 0; i < labels.length; i++) {
-        var b = makeEl("div", "action-btn" + (o.resume.choice === i ? " focused" : ""), labels[i]);
+      var stops = [
+        { choice: 1, label: "From Beginning" },
+        { choice: 0, label: "Resume · " + fmtTime(o.resume.pos) }
+      ];
+      for (var i = 0; i < stops.length; i++) {
+        var st = stops[i];
+        var b = makeEl("div", "action-btn" + (o.resume.choice === st.choice ? " focused" : ""), st.label);
         b.dataset.z = String(FZ.resume_prompt);
-        b.dataset.i = String(i);
+        b.dataset.i = String(st.choice);
         rActs.appendChild(b);
       }
     } else {
@@ -1260,8 +2268,30 @@
     var pModal = $("modal-pairing");
     if (o.pairing) {
       pModal.hidden = false;
-      $("pairing-code").textContent = o.pairing.pair_code || (o.pairing.loading ? "…" : "Open Brain");
+      $("pairing-code").textContent = o.pairing.pair_code
+        ? fmtPairCode(o.pairing.pair_code)
+        : (o.pairing.loading ? "…" : "Open Brain");
       $("pairing-url").textContent = o.pairing.url || state.brain.baseUrl || "";
+      var altEl = $("pairing-alt-url");
+      if (o.pairing.tailscale_url && o.pairing.tailscale_url !== o.pairing.url) {
+        altEl.textContent = "Tailscale: " + o.pairing.tailscale_url;
+        altEl.hidden = false;
+      } else {
+        altEl.hidden = true;
+      }
+      var errEl = $("pairing-error");
+      if (o.pairing.load_failed) {
+        errEl.textContent = "Couldn’t fetch pairing code from Velvet Brain. Press Refresh to retry.";
+        errEl.hidden = false;
+      } else {
+        errEl.hidden = true;
+      }
+      var qrWrap = $("pairing-qr-wrap");
+      if (o.pairing.qr && drawQrCanvas($("pairing-qr-canvas"), o.pairing.qr)) {
+        qrWrap.hidden = false;
+      } else {
+        qrWrap.hidden = true;
+      }
       var pActs = $("pairing-actions");
       clearEl(pActs);
       var pLabels = ["Refresh", "Close"];
@@ -1276,136 +2306,350 @@
     }
   }
 
+  // ---------------- Playback OSD, Projectionist Rail, Episode Tray & Post-Episode Slate ----------------
   function renderPlayback(pb) {
     var layer = $("playback-layer");
     if (!pb) { layer.hidden = true; return; }
     layer.hidden = false;
     var FZ = ABI.FocusZone;
+
     $("osd-title").textContent = pb.title || "";
     $("osd-badge").textContent = pb.badge || "";
     $("osd-ends-at").textContent = pb.ends_at ? ("Ends at " + pb.ends_at) : "";
-    if (state.captions) state.captions.setAppearance(pb.sub_style, pb.sub_size, pb.sub_color);
+    $("house-lights-title").textContent = pb.title || "";
+    $("house-lights-meta").textContent = pb.badge || "";
+    setHidden("buffering-pill", !pb.buffering);
 
-    // OSD Control Pills
+    var tapEl = $("osd-tap-delta");
+    if (pb.tap_skip_secs) {
+      tapEl.textContent = fmtTapDelta(pb.tap_skip_secs);
+      tapEl.hidden = false;
+    } else {
+      tapEl.hidden = true;
+    }
+
+    if (state.captions) {
+      state.captions.setAppearance({
+        style: pb.sub_style,
+        opacity: pb.sub_opacity,
+        size: pb.sub_size,
+        color: pb.sub_color,
+        position: pb.sub_position,
+        stream_styling: pb.sub_stream_styling,
+        speaker_sfx: pb.sub_speaker_sfx
+      });
+    }
+
+    // All canonical OSD control pills: Pause/Resume(1), Subtitles(2), Audio(3), [Chapters(6)], Sources(4), Stop(5)
     var pills = $("osd-pills");
     clearEl(pills);
     var osdItems = [
-      { idx: 1, label: "Play / Pause" },
+      { idx: 1, label: pb.paused ? "Resume" : "Pause" },
       { idx: 2, label: "Subtitles · " + (pb.subtitle_label || "Off") },
-      { idx: 3, label: "Audio · " + (pb.audio_label || "Default") },
-      { idx: 4, label: "Sources" }
+      { idx: 3, label: "Audio · " + (pb.audio_label || "Default") }
     ];
-    var activeCtrl = state.core.u32("osd_control");
+    if (pb.has_chapters) osdItems.push({ idx: 6, label: "Chapters" });
+    osdItems.push({ idx: 4, label: "Sources" });
+    osdItems.push({ idx: 5, label: "Stop" });
+
+    var activeCtrl = typeof pb.osd_control === "number" ? pb.osd_control : state.core.u32("osd_control");
     for (var i = 0; i < osdItems.length; i++) {
       var pill = makeEl("div", "osd-pill" + (activeCtrl === osdItems[i].idx ? " focused" : ""), osdItems[i].label);
       pill.dataset.z = String(FZ.playback_osd);
       pill.dataset.i = String(osdItems[i].idx);
       pills.appendChild(pill);
     }
+    state._lastOsdCtrl = activeCtrl;
 
-    // Skip chip & Up Next
+    // Skip chip (clickable) & Skip Undo badge
     var skipEl = $("skip-chip");
-    if (pb.skip_kind) {
-      skipEl.textContent = pb.skip_kind === "recap" ? "Skip Recap" : "Skip Intro";
+    skipEl.dataset.z = String(FZ.playback_skip_segment);
+    skipEl.dataset.i = "0";
+    if (pb.skip_label) {
+      skipEl.textContent = pb.skip_label;
       skipEl.hidden = false;
     } else {
       skipEl.hidden = true;
     }
+    var undoEl = $("skip-undo-chip");
+    if (pb.skip_undo_label) {
+      undoEl.textContent = "OK · " + pb.skip_undo_label;
+      undoEl.hidden = false;
+    } else {
+      undoEl.hidden = true;
+    }
+
+    // Rich Up Next card (clickable)
     var unEl = $("up-next-card");
+    unEl.dataset.z = String(FZ.playback_up_next);
+    unEl.dataset.i = "0";
     if (pb.up_next) {
-      $("up-next-title").textContent = "S" + pb.up_next.season + " · E" + pb.up_next.episode;
-      $("up-next-countdown").textContent = "Starting in " + Math.max(0, pb.up_next.countdown) + "s";
+      var un = pb.up_next;
+      $("up-next-ep").textContent = "S" + un.season + " · E" + un.episode + (un.runtime_mins ? (" · " + un.runtime_mins + "m") : "");
+      $("up-next-title").textContent = un.title || ("Episode " + un.episode);
+      $("up-next-countdown").textContent = un.countdown_active
+        ? ("Play Next · " + Math.max(0, un.countdown) + "s · Back Dismiss")
+        : "OK Play Next · Back Dismiss";
+      var stillEl = $("up-next-still");
+      if (un.still) {
+        stillEl.src = state.brain.resolveArtUrl(un.still, "backdrop");
+        stillEl.hidden = false;
+      } else {
+        stillEl.hidden = true;
+      }
+      var frac = un.countdown_active ? Math.min(1, Math.max(0, 1 - (un.countdown / 8))) : 0;
+      $("up-next-bar-fill").style.transform = "scaleX(" + frac.toFixed(3) + ")";
       unEl.hidden = false;
     } else {
       unEl.hidden = true;
     }
 
-    // Projectionist Rail
+    // Projectionist Rail (exact Zig `pb.rail_rows` — zero index desync!)
     var railEl = $("rail");
     railEl.hidden = !pb.rail_open;
     if (pb.rail_open) {
+      var rHeader = $("rail-header");
       var rTabs = $("rail-tabs");
-      clearEl(rTabs);
-      var tabNames = ["Subtitles", "Audio", "Style"];
-      for (var t = 0; t < tabNames.length; t++) {
-        var rt = makeEl("div", "rail-tab" + (pb.rail_tab === t ? " active" : ""), tabNames[t]);
-        rt.dataset.z = String(FZ.playback_rail_tabs);
-        rt.dataset.i = String(t);
-        rTabs.appendChild(rt);
+      if (pb.rail_chapters) {
+        rHeader.hidden = false;
+        rTabs.hidden = true;
+      } else {
+        rHeader.hidden = true;
+        rTabs.hidden = false;
+        clearEl(rTabs);
+        var tabNames = ["Subtitles", "Audio", "Style"];
+        if (pb.has_video_fit) tabNames.push("Picture");
+        var fzNow = state.core.u32("focus_zone");
+        for (var t = 0; t < tabNames.length; t++) {
+          var tabCls = "rail-tab" + (pb.rail_tab === t ? " active" : "") +
+            (fzNow === FZ.playback_rail_tabs && pb.rail_tab === t ? " focused" : "");
+          var rt = makeEl("div", tabCls, tabNames[t]);
+          rt.dataset.z = String(FZ.playback_rail_tabs);
+          rt.dataset.i = String(t);
+          rTabs.appendChild(rt);
+        }
       }
       var rList = $("rail-list");
       clearEl(rList);
-      if (pb.rail_tab === 0) {
-        var offRow = makeEl("div", "rail-row" + (pb.rail_idx === 0 ? " focused" : ""));
-        offRow.dataset.z = String(FZ.playback_rail_list);
-        offRow.dataset.i = "0";
-        offRow.appendChild(makeEl("span", "rail-row-label", "Off"));
-        offRow.appendChild(makeEl("span", "rail-row-detail", pb.subtitle_label === "Off" ? "Active" : ""));
-        rList.appendChild(offRow);
-        var subs = pb.sub_tracks || [];
-        for (var s = 0; s < subs.length; s++) {
-          var sr = makeEl("div", "rail-row" + (pb.rail_idx === s + 1 ? " focused" : ""));
-          sr.dataset.z = String(FZ.playback_rail_list);
-          sr.dataset.i = String(s + 1);
-          sr.appendChild(makeEl("span", "rail-row-label", subs[s].label));
-          sr.appendChild(makeEl("span", "rail-row-detail", subs[s].selected ? "Active" : subs[s].detail));
-          rList.appendChild(sr);
-        }
-      } else if (pb.rail_tab === 1) {
-        var aud = pb.audio_tracks || [];
-        for (var a = 0; a < aud.length; a++) {
-          var ar = makeEl("div", "rail-row" + (pb.rail_idx === a ? " focused" : ""));
-          ar.dataset.z = String(FZ.playback_rail_list);
-          ar.dataset.i = String(a);
-          ar.appendChild(makeEl("span", "rail-row-label", aud[a].label));
-          ar.appendChild(makeEl("span", "rail-row-detail", aud[a].selected ? "Active" : aud[a].detail));
-          rList.appendChild(ar);
-        }
-      } else {
-        var styles = ["Minimal", "Glass", "Cinema", "High Contrast"];
-        for (var st = 0; st < styles.length; st++) {
-          var str = makeEl("div", "rail-row" + (pb.rail_idx === st ? " focused" : ""));
-          str.dataset.z = String(FZ.playback_rail_list);
-          str.dataset.i = String(st);
-          str.appendChild(makeEl("span", "rail-row-label", styles[st]));
-          rList.appendChild(str);
-        }
+      var rRows = pb.rail_rows || [];
+      var listFocused = state.core.u32("focus_zone") === FZ.playback_rail_list;
+      for (var ri = 0; ri < rRows.length; ri++) {
+        var rr = rRows[ri];
+        var cls = "rail-row" + (rr.tucked ? " tucked" : "") + (rr.active ? " active" : "") +
+          (listFocused && pb.rail_idx === ri ? " focused" : "");
+        var rowEl = makeEl("div", cls);
+        rowEl.dataset.z = String(FZ.playback_rail_list);
+        rowEl.dataset.i = String(ri);
+        rowEl.appendChild(makeEl("span", "rail-row-label", rr.label));
+        rowEl.appendChild(makeEl("span", "rail-row-detail", rr.detail || ""));
+        rList.appendChild(rowEl);
       }
+    }
+
+    // Episode Tray
+    var trayEl = $("episode-tray");
+    if (pb.tray) {
+      trayEl.hidden = false;
+      var tSeasons = $("tray-seasons");
+      clearEl(tSeasons);
+      var snList = pb.tray.seasons || [];
+      for (var si = 0; si < snList.length; si++) {
+        var sp = makeEl("div", "tray-season-pill" + (snList[si].number === pb.tray.loaded_season ? " active" : ""),
+          snList[si].name || ("Season " + snList[si].number));
+        sp.dataset.z = String(FZ.playback_tray_seasons);
+        sp.dataset.i = String(si);
+        tSeasons.appendChild(sp);
+      }
+      var tEps = $("tray-episodes");
+      clearEl(tEps);
+      var epList = pb.tray.episodes || [];
+      for (var ei = 0; ei < epList.length; ei++) {
+        var tep = epList[ei];
+        var card = makeEl("div", "tray-ep-card");
+        card.dataset.z = String(FZ.playback_tray_episodes);
+        card.dataset.i = String(ei);
+        if (tep.still) {
+          var im = makeEl("img", "tray-ep-still");
+          im.alt = "";
+          im.src = state.brain.resolveArtUrl(tep.still, "backdrop");
+          card.appendChild(im);
+        }
+        card.appendChild(makeEl("div", "tray-ep-meta", "E" + tep.episode + " · " + (tep.title || ("Episode " + tep.episode))));
+        tEps.appendChild(card);
+      }
+    } else {
+      trayEl.hidden = true;
+    }
+
+    // Post-Episode Slate
+    var postEl = $("post-episode-slate");
+    if (pb.post_episode) {
+      var pe = pb.post_episode;
+      postEl.hidden = false;
+      var pArt = pe.still || pe.backdrop;
+      if (pArt) $("post-ep-backdrop").src = state.brain.resolveArtUrl(pArt, "backdrop");
+      $("post-ep-eyebrow").textContent = pe.has_next ? "UP NEXT" : "EPISODE FINISHED";
+      $("post-ep-title").textContent = pe.has_next ? ("S" + pe.next_season + " · E" + pe.next_episode + " — " + pe.next_title) : pe.show_title;
+      $("post-ep-sub").textContent = pe.show_title + " · Finished S" + pe.completed_season + " · E" + pe.completed_episode;
+      $("post-ep-overview").textContent = pe.next_overview || "";
+      var pActs = $("post-ep-actions");
+      clearEl(pActs);
+      var acts = [];
+      if (pe.has_next) {
+        acts.push({ idx: 0, label: pe.countdown_active ? ("Play Next · " + Math.max(0, pe.countdown) + "s") : "Play Next Episode" });
+      }
+      acts.push({ idx: 1, label: "Episodes" });
+      acts.push({ idx: 2, label: "Back to Show" });
+      for (var pi = 0; pi < acts.length; pi++) {
+        var b = makeEl("div", "action-btn" + (pe.action_idx === acts[pi].idx ? " focused" : ""), acts[pi].label);
+        b.dataset.z = String(FZ.post_episode_actions);
+        b.dataset.i = String(acts[pi].idx);
+        pActs.appendChild(b);
+      }
+    } else {
+      postEl.hidden = true;
     }
   }
 
+  // ---------------- Settings: Canonical 3-Column Projection Room Monolith Ledger ----------------
   function renderSettings(st) {
     if (!st) return;
     var FZ = ABI.FocusZone;
+
+    // Column 1: Vertical Left Category Rail
     var tabsEl = $("settings-tabs");
     clearEl(tabsEl);
     var tabs = st.tabs || [];
     for (var i = 0; i < tabs.length; i++) {
-      var el = makeEl("div", "tab-item" + (tabs[i].id === st.tab ? " active" : ""), tabs[i].label);
+      var el = makeEl("div", "settings-tab-item" + (tabs[i].id === st.tab ? " active" : ""), tabs[i].label);
       el.dataset.z = String(FZ.settings_tabs);
       el.dataset.i = String(i);
       tabsEl.appendChild(el);
     }
+
+    // Column 2: Scrollable Rows (`FZ.content_grid` so Magic Remote clicks activate rows!)
     var rowsEl = $("settings-rows");
     clearEl(rowsEl);
     var rows = st.rows || [];
     var rowEls = [];
     var lastGroup = "";
     for (var r = 0; r < rows.length; r++) {
-      if (rows[r].group && rows[r].group !== lastGroup) {
-        lastGroup = rows[r].group;
+      var row = rows[r];
+      if (row.group && row.group !== lastGroup) {
+        lastGroup = row.group;
         rowsEl.appendChild(makeEl("div", "settings-group", lastGroup));
       }
-      var rowEl = makeEl("div", "settings-row");
-      rowEl.dataset.z = String(FZ.settings_options);
+      var rowCls = "settings-row" + (row.tucked ? " tucked" : "") + (row.armed ? " armed" : "");
+      var rowEl = makeEl("div", rowCls);
+      rowEl.dataset.z = String(FZ.content_grid);
       rowEl.dataset.i = String(r);
-      rowEl.appendChild(makeEl("span", "", rows[r].label));
-      rowEl.appendChild(makeEl("span", "settings-val", rows[r].value || ""));
+      rowEl.appendChild(makeEl("span", "", row.label));
+      if (row.kind === "toggle" && typeof row.toggled === "boolean") {
+        rowEl.appendChild(makeEl("span", "toggle-pill" + (row.toggled ? " on" : "")));
+      } else {
+        rowEl.appendChild(makeEl("span", "settings-val", row.value || ""));
+      }
       rowsEl.appendChild(rowEl);
       rowEls.push(rowEl);
     }
-    // Group headers sit between rows, so focus is resolved by row index, not child index.
     state.settingsRowEls = rowEls;
+
+    // Column 3: Contextual Open Inspector & Option Ladder (`FZ.settings_options`)
+    var insp = st.inspector || {};
+    setText("inspector-eyebrow", insp.eyebrow || "SETTINGS");
+    setText("inspector-title", insp.title || "");
+    setText("inspector-desc", insp.description || "");
+    setText("inspector-footer", insp.footer || "");
+
+    // Live 16:9 Subtitle Preview
+    var subPrevWrap = $("inspector-sub-preview");
+    if (insp.show_sub_preview && insp.sub_preview) {
+      var sp = insp.sub_preview;
+      var stage = $("sub-preview-stage");
+      stage.setAttribute("data-style", sp.style || "cinema");
+      stage.setAttribute("data-opacity", sp.opacity || "default");
+      stage.setAttribute("data-color", sp.color || "white");
+      stage.setAttribute("data-size", sp.size || "default");
+      stage.setAttribute("data-position", sp.position || "default");
+      $("sub-preview-sfx").classList.toggle("caption-sfx", !!sp.speaker_sfx);
+      $("sub-preview-meta").textContent = [sp.style, sp.color, sp.size, sp.position].join(" · ").toUpperCase();
+      subPrevWrap.hidden = false;
+    } else {
+      subPrevWrap.hidden = true;
+    }
+
+    // Interactive Option Ladder (`FZ.settings_options`)
+    var optWrap = $("inspector-options-wrap");
+    var optEl = $("inspector-options");
+    clearEl(optEl);
+    var opts = insp.options || [];
+    var optEls = [];
+    if (opts.length) {
+      optWrap.hidden = false;
+      for (var oi = 0; oi < opts.length; oi++) {
+        var o = opts[oi];
+        var item = makeEl("div", "option-item" + (o.active ? " active" : ""));
+        item.dataset.z = String(FZ.settings_options);
+        item.dataset.i = String(oi);
+        var left = makeEl("div", "option-left");
+        if (o.swatch) {
+          var sw = makeEl("span", "option-swatch");
+          sw.style.backgroundColor = o.swatch;
+          left.appendChild(sw);
+        }
+        left.appendChild(makeEl("span", "option-label", o.label));
+        item.appendChild(left);
+        if (o.detail) item.appendChild(makeEl("span", "option-detail", o.detail));
+        optEl.appendChild(item);
+        optEls.push(item);
+      }
+      // Keep focused option scrolled inside Column 3 wrap (especially for 15-item Lights Out ladder)
+      var optShift = Math.max(0, (st.option_idx || 0) - 5) * 60;
+      setTransform("inspector-options", "translate3d(0, " + (-optShift) + "px, 0)");
+    } else {
+      optWrap.hidden = true;
+    }
+    state.settingsOptEls = optEls;
+
+    // Spec Rows
+    var specsEl = $("inspector-specs");
+    clearEl(specsEl);
+    var specs = insp.specs || [];
+    if (specs.length) {
+      specsEl.hidden = false;
+      for (var si = 0; si < specs.length; si++) {
+        var srow = makeEl("div", "spec-row");
+        srow.appendChild(makeEl("span", "spec-label", specs[si].label));
+        srow.appendChild(makeEl("span", "spec-value" + (specs[si].accent ? " accent" : ""), specs[si].value));
+        specsEl.appendChild(srow);
+      }
+    } else {
+      specsEl.hidden = true;
+    }
+
+    // Inline QR Pedestal on Phone Remote & pairing row
+    var qrWrap = $("inspector-qr-wrap");
+    if (insp.show_pairing_qr) {
+      if (!insp.pairing_qr && !state._pairingPrefetched && state.brain.connected) {
+        state._pairingPrefetched = true;
+        state.brain.getPairingRaw().then(function (raw) {
+          state.core.feed(ABI.FeedKind.pairing, raw, 0);
+          requestFrame();
+        }).catch(function () {});
+      }
+      if (insp.pairing_qr && drawQrCanvas($("inspector-qr-canvas"), insp.pairing_qr)) {
+        qrWrap.hidden = false;
+        $("inspector-qr-meta").textContent = "Scan with your phone camera, or press OK for the full-screen pairing card.";
+      } else {
+        qrWrap.hidden = true;
+      }
+    } else {
+      qrWrap.hidden = true;
+    }
+
+    // Manual Brain URL & TV Enrollment Form (only on `brain_address` row)
+    var brainPanel = $("brain-connect-panel");
+    brainPanel.hidden = !insp.show_brain_form;
     var urlInput = $("brain-url-input");
     if (urlInput && !urlInput.value && state.brain.baseUrl) urlInput.value = state.brain.baseUrl;
     var bu = st.brain_update || {};
@@ -1415,36 +2659,22 @@
         ? ("Connected to " + state.brain.brainName + (bu.current ? (" v" + bu.current) : "") + (state.hwMeta ? (" · " + state.hwMeta.model) : ""))
         : "Not connected";
     }
-    // Quiet About notice: shown only when the core reports a newer Brain release.
+
+    // Quiet About Update Notice
     var updEl = $("inspector-update");
     if (updEl) {
       var latest = typeof bu.latest === "string" ? bu.latest : "";
-      updEl.hidden = !latest;
+      updEl.hidden = !latest || insp.row_id !== "about_velvet";
       if (latest) $("inspector-update-version").textContent = "v" + latest;
     }
   }
 
+  // ---------------- Search ----------------
   function renderSearch(sr) {
     if (!sr) return;
     var FZ = ABI.FocusZone;
     var inp = $("search-input");
     if (document.activeElement !== inp) inp.value = sr.query || "";
-
-    var filtEl = $("search-filters");
-    var f;
-    if (!filtEl.childNodes.length) {
-      var fLabels = ["All", "Movies", "TV Shows", "Anime"];
-      for (f = 0; f < fLabels.length; f++) {
-        var fp = makeEl("div", "filter-pill", fLabels[f]);
-        fp.dataset.z = String(FZ.search_filters);
-        fp.dataset.i = String(f);
-        filtEl.appendChild(fp);
-      }
-    }
-    var pills = filtEl.children;
-    for (f = 0; f < pills.length; f++) {
-      pills[f].classList.toggle("active", sr.filter === f);
-    }
 
     var kbEl = $("search-keyboard");
     if (!kbEl.childNodes.length) {
@@ -1464,9 +2694,51 @@
       }
     }
 
-    // This region also carries the keyboard cursor, so the result cards are only rebuilt
-    // when the results themselves change, not on every key move.
+    var filtEl = $("search-filters");
+    var f;
+    if (!filtEl.childNodes.length) {
+      var fLabels = ["All", "Movies", "TV Shows", "Anime"];
+      for (f = 0; f < fLabels.length; f++) {
+        var fp = makeEl("div", "filter-pill", fLabels[f]);
+        fp.dataset.z = String(FZ.search_filters);
+        fp.dataset.i = String(f);
+        filtEl.appendChild(fp);
+      }
+    }
+    var pills = filtEl.children;
+    for (f = 0; f < pills.length; f++) {
+      pills[f].classList.toggle("active", sr.filter === f);
+    }
+
+    // Entity Hops (`FZ.search_hops`)
+    var hopsWrap = $("search-hops-wrap");
+    var hopsEl = $("search-hops");
+    var hops = sr.hops || [];
+    clearEl(hopsEl);
+    if (hops.length) {
+      hopsWrap.hidden = false;
+      for (var hi = 0; hi < hops.length; hi++) {
+        var hc = makeEl("div", "search-hop-chip");
+        hc.dataset.z = String(FZ.search_hops);
+        hc.dataset.i = String(hi);
+        hc.appendChild(makeEl("span", "", hops[hi].name));
+        hc.appendChild(makeEl("span", "search-hop-role", hops[hi].role));
+        hopsEl.appendChild(hc);
+      }
+    } else {
+      hopsWrap.hidden = true;
+    }
+
     var results = sr.results || [];
+    var hdr = $("search-results-header");
+    if (!sr.query) {
+      hdr.textContent = "Start typing to search your library and catalogs";
+    } else if (!results.length) {
+      hdr.textContent = "No matches for “" + sr.query + "”";
+    } else {
+      hdr.textContent = (sr.total_count || results.length) + " results for “" + sr.query + "”";
+    }
+
     var i;
     var resKey = "";
     for (i = 0; i < results.length; i++) {
@@ -1491,49 +2763,117 @@
         img.src = url;
         sc.appendChild(img);
       }
+      if (!it.poster_has_title || !url) {
+        var scrim = makeEl("div", "card-title-scrim");
+        scrim.appendChild(makeEl("div", "card-title", it.title));
+        sc.appendChild(scrim);
+      }
       grid.appendChild(sc);
     }
   }
 
+  // ---------------- Connection Wall ----------------
   function renderWall(w) {
     if (!w) return;
     var FZ = ABI.FocusZone;
+    var eyebrow = $("wall-origin-eyebrow");
+    if (w.origin_title) {
+      eyebrow.textContent = (w.role ? (w.role + " · ") : "") + "FROM " + w.origin_title;
+      eyebrow.hidden = false;
+    } else if (w.role) {
+      eyebrow.textContent = w.role;
+      eyebrow.hidden = false;
+    } else {
+      eyebrow.hidden = true;
+    }
     $("wall-title").textContent = w.title || "";
+
+    var sibEl = $("wall-siblings");
+    clearEl(sibEl);
+    var strip = w.strip || [];
+    if (strip.length > 1) {
+      sibEl.hidden = false;
+      for (var si = 0; si < strip.length; si++) {
+        var chip = makeEl("div", "wall-sibling-chip" + (si === w.strip_active ? " active" : ""), strip[si].name);
+        chip.dataset.z = String(FZ.wall_siblings);
+        chip.dataset.i = String(si);
+        sibEl.appendChild(chip);
+      }
+    } else {
+      sibEl.hidden = true;
+    }
+
+    var emptyEl = $("wall-view-empty");
+    var items = w.items || [];
+    if (!w.has_data) {
+      emptyEl.textContent = "Gathering titles…";
+      emptyEl.hidden = false;
+    } else if (!items.length) {
+      emptyEl.textContent = "Nothing on this wall yet.";
+      emptyEl.hidden = false;
+    } else {
+      emptyEl.hidden = true;
+    }
+
     var container = $("wall-items");
     clearEl(container);
-    var items = w.items || [];
     for (var i = 0; i < items.length; i++) {
+      var it = items[i];
       var card = makeEl("div", "card-poster");
       card.dataset.z = String(FZ.wall_grid);
       card.dataset.i = String(i);
-      var url = state.brain.resolveArtUrl(items[i].poster || items[i].backdrop, "poster");
+      var url = state.brain.resolveArtUrl(it.poster || it.backdrop, "poster");
       if (url) {
         var img = makeEl("img", "card-img");
         img.alt = "";
         img.src = url;
         card.appendChild(img);
       }
+      if (!it.poster_has_title || !url) {
+        var scrim = makeEl("div", "card-title-scrim");
+        scrim.appendChild(makeEl("div", "card-title", it.title));
+        card.appendChild(scrim);
+      }
+      if (w.origin_id && it.id === w.origin_id) {
+        card.appendChild(makeEl("div", "wall-origin-dot"));
+      }
       container.appendChild(card);
     }
   }
 
+  // ---------------- Contextual Bottom Hints Bar ----------------
   function renderHints() {
     var fz = state.core.u32("focus_zone");
+    var sec = state.core.u32("section");
+    var sm = state.core.u32("screen_mode");
     var FZ = ABI.FocusZone;
-    var playing = !!(state.player && state.player.active);
-    var modeKey = playing ? "play" : (fz === FZ.content_grid ? "grid" : (fz === FZ.drawer ? "drawer" : "other"));
+    var SEC = ABI.Section;
+    var SM = ABI.ScreenMode;
+    var modeKey = sm + ":" + sec + ":" + fz;
     if (modeKey === state._hintsKey) return;
     state._hintsKey = modeKey;
 
     var bar = $("hints-bar");
     clearEl(bar);
-    var hints = [];
-    if (playing) {
-      hints = [["OK", "Pause / OSD"], ["Left / Right", "Seek"], ["Up", "Subtitles & Audio"], ["Back", "Stop"]];
+    var hints;
+    if (fz === FZ.drawer) {
+      hints = [["OK", "Open Section"], ["Right / Back", "Close Drawer"]];
+    } else if (sec === SEC.settings) {
+      if (fz === FZ.settings_tabs) hints = [["Up / Down", "Category"], ["Right / OK", "Settings"], ["Left / Back", "Sections"]];
+      else if (fz === FZ.settings_options) hints = [["Up / Down", "Choose Option"], ["Left / OK", "Done"]];
+      else hints = [["OK", "Toggle / Select"], ["Right", "Options"], ["Left / Back", "Categories"]];
+    } else if (sec === SEC.search) {
+      hints = [["OK", "Select"], ["Down", "Filters & People"], ["Right", "Results"], ["Back", "Keyboard / Drawer"]];
+    } else if (sm === SM.detail) {
+      hints = [["OK", "Select"], ["Right", "Connections"], ["Back", "Return"]];
+    } else if (sm === SM.series_detail) {
+      hints = [["OK", "Play Episode"], ["Right", "Mark Watched"], ["Left", "Seasons"], ["Back", "Return"]];
+    } else if (sm === SM.connection_wall) {
+      hints = [["OK", "Open Title"], ["Up", "Other Connections"], ["Back", "Return"]];
     } else if (fz === FZ.content_grid) {
       hints = [["OK", "Play / Episodes"], ["Hold OK", "Details"], ["Left", "Sections"], ["Back", "Tabs"]];
-    } else if (fz === FZ.drawer) {
-      hints = [["OK", "Open Section"], ["Right / Back", "Close Drawer"]];
+    } else if (fz === FZ.top_tabs || fz === FZ.category_strip) {
+      hints = [["Left / Right", "Switch"], ["Down", "Browse Wall"], ["Left", "Sections"]];
     } else {
       hints = [["OK", "Select"], ["Back", "Return"]];
     }
@@ -1583,7 +2923,7 @@
     bottle: "#245940",
     ochre: "#8f5614",
     rust: "#8a321c",
-    teal: "#1a5263",
+    teal: "#1a5263"
   };
   (function () {
     var keys = Object.keys(ABI.DyeId || {});
@@ -1595,10 +2935,7 @@
   var lastUiDye = "";
   var lastFloorColor = "";
 
-  // ---------------- FrameBlock Fast Path (Composite-Only Transforms/Opacity) ----------------
-  // Runs every animation frame. It reads the FrameBlock (plain typed-array loads) and never
-  // reads layout: the focus lamp is placed from the same grid constants the CSS is built on.
-  // `settled` is the last frame of an animation, where sub-epsilon springs snap to rest.
+  // ---------------- FrameBlock Fast Path (60 fps Composite-Only Transforms & Focus Sync) ----------------
   function applyFrameBlock(settled) {
     var c = state.core;
     var sm = c.u32("screen_mode");
@@ -1632,7 +2969,7 @@
       document.documentElement.classList.toggle("reduced-motion", reducedMotion);
     }
 
-    // View visibility
+    // View visibility & contextual Top Bar crumb
     var browsing = sm === SM.browse;
     var browseVisible = browsing && sec !== SEC.settings && sec !== SEC.search;
     setHidden("view-browse", !browseVisible);
@@ -1641,20 +2978,36 @@
     setHidden("view-wall", sm !== SM.connection_wall);
     setHidden("view-settings", !(browsing && sec === SEC.settings));
     setHidden("view-search", !(browsing && sec === SEC.search));
+    setHidden("drawer-edge-pull", !browseVisible || c.f32("drawer_t") > 0.01);
 
-    // Drawer slide transform
+    if (sm === SM.detail) {
+      setText("crumb-glyph", "←");
+      setText("section-label", (snaps.chrome && snaps.chrome.trail_back) || "Details");
+    } else if (sm === SM.connection_wall) {
+      setText("crumb-glyph", "←");
+      setText("section-label", (snaps.chrome && snaps.chrome.trail_back) || "Connections");
+    } else if (sm === SM.series_detail) {
+      setText("crumb-glyph", "←");
+      setText("section-label", "Episodes");
+    } else {
+      setText("crumb-glyph", "≡");
+      setText("section-label", (snaps.chrome && snaps.chrome.section_label) || "Movies");
+    }
+
+    // Drawer slide transform & scrim
     var dt = c.f32("drawer_t");
     var drawerHidden = dt <= 0.002;
     setHidden("drawer", drawerHidden);
+    setHidden("drawer-scrim", drawerHidden);
     if (!drawerHidden) {
       setTransform("drawer", "translate3d(" + (-450 * (1 - dt)).toFixed(1) + "px, 0, 0)");
+      setOpacity("drawer-scrim", dt.toFixed(3));
     }
 
-    // Wall scroll transform. Spring tails below the settle epsilon are invisible, so they
-    // are not committed until the final frame.
+    // Wall scroll transform
     var eps = TUNE.settleEpsilonPx;
     var scrollY = c.f32("grid_scroll_y");
-    if (settled || !(Math.abs(scrollY - state.scrollY) < eps)) {
+    if (browseVisible && (settled || !(Math.abs(scrollY - state.scrollY) < eps))) {
       state.scrollY = scrollY;
       setTransform("wall-track", "translate3d(0, " + (-scrollY).toFixed(1) + "px, 0)");
     }
@@ -1711,50 +3064,143 @@
       setHidden("wall-focus-lamp", true);
     }
 
-    // Update focus classes on non-grid zones (one class flip per zone, only when it moves)
-    syncZoneFocus("drawer-nav", fz === FZ.drawer, dIdx);
+    // Drawer focus (skipping `.drawer-sep` divider)
+    var drawerNav = $("drawer-nav");
+    if (drawerNav) {
+      var dItems = drawerNav.querySelectorAll(".drawer-item");
+      setZoneFocus("drawer-nav", fz === FZ.drawer ? (dItems[dIdx] || null) : null);
+    }
+
     syncZoneFocus("tab-bar", fz === FZ.top_tabs, c.u32("tab"));
-    if (snaps.browse) syncZoneFocus("category-strip", fz === FZ.category_strip, snaps.browse.strip_idx);
+    if (snaps.browse) {
+      syncZoneFocus("category-strip", fz === FZ.category_strip, snaps.browse.strip_idx);
+    }
     if (snaps.detail) {
       syncZoneFocus("detail-actions", fz === FZ.detail_actions, snaps.detail.action_idx);
       syncZoneFocus("detail-connections", fz === FZ.detail_connections, snaps.detail.conn_idx);
     }
     if (snaps.series) {
-      syncZoneFocus("series-seasons", fz === FZ.series_seasons, snaps.series.season_idx);
-      syncZoneFocus("series-episodes", fz === FZ.series_episodes, snaps.series.episode_idx);
+      var sSeasons = $("series-seasons");
+      var activeSeasonEl = null;
+      if (fz === FZ.series_seasons && sSeasons) {
+        for (var ss = 0; ss < sSeasons.children.length; ss++) {
+          if (parseInt(sSeasons.children[ss].dataset.i, 10) === snaps.series.season_idx) {
+            activeSeasonEl = sSeasons.children[ss];
+            break;
+          }
+        }
+      }
+      setZoneFocus("series-seasons", activeSeasonEl);
+      var epFocusMode = snaps.series.ep_focus || "row";
+      var epZone = fz === FZ.series_episodes;
+      syncZoneFocus("series-episodes", epZone && epFocusMode === "row", snaps.series.episode_idx);
+      $("series-save-chip").classList.toggle("focused", epZone && epFocusMode === "save_title");
+      $("series-mark-season-chip").classList.toggle("focused", epZone && epFocusMode === "mark_season");
+      var epRows = $("series-episodes").children;
+      for (var ei = 0; ei < epRows.length; ei++) {
+        var chip = epRows[ei].querySelector(".ep-mark-chip");
+        if (chip) chip.classList.toggle("focused", epZone && epFocusMode === "mark_episode" && ei === snaps.series.episode_idx);
+      }
       setTransform("series-episodes", "translate3d(0, " + (-c.f32("episode_scroll_y")).toFixed(1) + "px, 0)");
     }
+
+    // Settings 3-column focus + scroll transform
     if (snaps.settings) {
       syncZoneFocus("settings-tabs", fz === FZ.settings_tabs, snaps.settings.tab);
-      // Settings rows are the section's content grid; `settings_options` is the focused
-      // row's own choice list, so the row stays lit in both zones.
-      var rowLit = sec === SEC.settings && (fz === FZ.content_grid || fz === FZ.settings_options);
-      setZoneFocus("settings-rows", rowLit ? (state.settingsRowEls[snaps.settings.row_idx] || null) : null);
-    }
-    if (snaps.search) {
-      syncZoneFocus("search-filters", fz === FZ.search_filters, snaps.search.filter);
-      syncZoneFocus("search-keyboard", fz === FZ.search_keyboard, snaps.search.key_idx);
-      syncZoneFocus("search-grid", fz === FZ.search_results, fIdx);
+      var curRowEl = state.settingsRowEls[snaps.settings.row_idx] || null;
+      setZoneFocus("settings-rows", (sec === SEC.settings && fz === FZ.content_grid) ? curRowEl : null);
+      for (var sr = 0; sr < state.settingsRowEls.length; sr++) {
+        state.settingsRowEls[sr].classList.toggle("focused-dim", sec === SEC.settings && fz === FZ.settings_options && sr === snaps.settings.row_idx);
+      }
+      var curOptEl = state.settingsOptEls[snaps.settings.option_idx] || null;
+      setZoneFocus("inspector-options", (sec === SEC.settings && fz === FZ.settings_options) ? curOptEl : null);
+      setTransform("settings-rows", "translate3d(0, " + (-c.f32("settings_scroll_y")).toFixed(1) + "px, 0)");
     }
 
-    // Playback OSD alpha + scrub scaleX + Projectionist Rail slide
-    if (state.player && state.player.active) {
+    // Search focus + scroll transform
+    if (snaps.search && sec === SEC.search) {
+      syncZoneFocus("search-keyboard", fz === FZ.search_keyboard, snaps.search.key_idx);
+      syncZoneFocus("search-filters", fz === FZ.search_filters, snaps.search.filter);
+      syncZoneFocus("search-hops", fz === FZ.search_hops, snaps.search.hop_idx || 0);
+      syncZoneFocus("search-grid", fz === FZ.search_results, fIdx);
+      setTransform("search-grid", "translate3d(0, " + (-c.f32("grid_scroll_y")).toFixed(1) + "px, 0)");
+    }
+
+    // Connection Wall focus + scroll transform
+    if (snaps.wall && sm === SM.connection_wall) {
+      syncZoneFocus("wall-siblings", fz === FZ.wall_siblings, snaps.wall.strip_focus || 0);
+      syncZoneFocus("wall-items", fz === FZ.wall_grid, snaps.wall.focus_idx || 0);
+      setTransform("wall-items", "translate3d(0, " + (-c.f32("wall_scroll_y")).toFixed(1) + "px, 0)");
+    }
+
+    // Source Picker scroll transform
+    if (snaps.picker) {
+      setTransform("picker-list", "translate3d(0, " + (-c.f32("picker_scroll_y")).toFixed(1) + "px, 0)");
+    }
+
+    // Playback OSD alpha + live pill/scrub focus + scrub scaleX + Rail/Tray/House Lights/Credit Dark
+    if (state.player && (state.player.active || (snaps.playback && snaps.playback.post_episode))) {
       var osdA = c.f32("osd_alpha");
       setOpacity("osd", osdA.toFixed(3));
-      if (state.captions) state.captions.setOsdLift(osdA > 0.15);
+      if (state.captions && !state.captions._safeRect) state.captions.setOsdLift(osdA > 0.15);
+
       var pos = c.f32("playback_pos");
       var dur = c.f32("playback_dur");
       setText("osd-pos", fmtTime(pos));
       setText("osd-dur", fmtTime(dur));
       var frac = dur > 0 ? Math.min(1, Math.max(0, pos / dur)) : 0;
       setTransform("osd-scrub-fill", "scaleX(" + frac.toFixed(4) + ")");
+
+      // Live OSD control focus sync every frame (fixes frozen Left/Right pill highlight!)
+      var osdCtrl = c.u32("osd_control");
+      var osdZone = fz === FZ.playback_osd && osdA > 0.05;
+      var trackEl = $("osd-scrub-track");
+      if (trackEl) trackEl.classList.toggle("focused", osdZone && osdCtrl === 0);
+      var pillWrap = $("osd-pills");
+      if (pillWrap) {
+        var nextPill = null;
+        if (osdZone && osdCtrl > 0) {
+          for (var pi = 0; pi < pillWrap.children.length; pi++) {
+            if (parseInt(pillWrap.children[pi].dataset.i, 10) === osdCtrl) {
+              nextPill = pillWrap.children[pi];
+              break;
+            }
+          }
+        }
+        setZoneFocus("osd-pills", nextPill);
+      }
+
+      // Projectionist Rail slide + scroll + focus
       var rt = c.f32("rail_t");
       setTransform("rail", "translate3d(" + (600 * (1 - rt)).toFixed(1) + "px, 0, 0)");
+      if (snaps.playback && snaps.playback.rail_open) {
+        setTransform("rail-list", "translate3d(0, " + (-c.f32("rail_scroll_y")).toFixed(1) + "px, 0)");
+        syncZoneFocus("rail-tabs", fz === FZ.playback_rail_tabs, snaps.playback.rail_tab);
+        syncZoneFocus("rail-list", fz === FZ.playback_rail_list, snaps.playback.rail_idx);
+      }
+
+      // Episode Tray scroll + focus
+      if (snaps.playback && snaps.playback.tray) {
+        syncZoneFocus("tray-seasons", fz === FZ.playback_tray_seasons, snaps.playback.tray.season_idx);
+        syncZoneFocus("tray-episodes", fz === FZ.playback_tray_episodes, snaps.playback.tray.episode_idx);
+        setTransform("tray-episodes", "translate3d(" + (-c.f32("tray_scroll_x")).toFixed(1) + "px, 0, 0)");
+      }
+
+      // Credit Dark & House Lights (with gentle sinusoidal OLED burn-in drift)
+      var cd = c.f32("credit_dark");
+      setHidden("credit-dark-scrim", cd <= 0.01);
+      if (cd > 0.01) setOpacity("credit-dark-scrim", cd.toFixed(3));
+
+      var hv = c.f32("house_veil");
+      setHidden("house-lights", hv <= 0.01);
+      if (hv > 0.01) {
+        setOpacity("house-lights", hv.toFixed(3));
+        var driftT = Date.now() / 12000;
+        setTransform("house-lights-card", "translate3d(" + (Math.sin(driftT) * 18).toFixed(1) + "px, " + (Math.cos(driftT * 0.7) * 12).toFixed(1) + "px, 0)");
+      }
     }
   }
 
-  // Focus classes for the non-grid zones: each zone remembers its focused element, so a
-  // frame costs one identity compare per zone instead of a class toggle per child.
   var zoneFocus = {};
 
   function setZoneFocus(id, next) {
@@ -1771,10 +3217,53 @@
     setZoneFocus(id, active ? (parent.children[idx] || null) : null);
   }
 
-  // ---------------- D-Pad + Hold-OK + Media Keys + Modality-Latched Magic Remote ----------------
+  // ---------------- D-Pad + Hold-OK + Media Keys + Setup D-Pad + Modality-Latched Magic Remote ----------------
   function setInputMode(mode) {
     if (document.body.getAttribute("data-input") !== mode) {
       document.body.setAttribute("data-input", mode);
+    }
+  }
+
+  function cancelPendingOkHold() {
+    if (state.okHoldTimer) {
+      clearTimeout(state.okHoldTimer);
+      state.okHoldTimer = 0;
+    }
+    state.okHoldFired = false;
+  }
+
+  function isAtRootBack() {
+    var c = state.core;
+    if (!c) return true;
+    if (c.u32("overlay_mask") !== 0) return false;
+    if (c.u32("screen_mode") !== ABI.ScreenMode.browse) return false;
+    if (c.u32("section") !== ABI.Section.movies) return false;
+    return c.u32("focus_zone") === ABI.FocusZone.top_tabs;
+  }
+
+  function handleSetupKey(ev) {
+    var kc = ev.keyCode;
+    if (kc === 461 || kc === 27) {
+      ev.preventDefault();
+      if (root.VelvetLuna && root.VelvetLuna.platformBack) root.VelvetLuna.platformBack();
+      return;
+    }
+    var focusables = [$("setup-url")];
+    if (!$("setup-pair-row").hidden) focusables.push($("setup-code"));
+    focusables.push($("setup-connect-btn"), $("setup-discover-btn"));
+    var cur = focusables.indexOf(document.activeElement);
+    if (cur < 0) cur = 0;
+    if (kc === 40 || kc === 39) {
+      ev.preventDefault();
+      focusables[(cur + 1) % focusables.length].focus();
+    } else if (kc === 38 || kc === 37) {
+      ev.preventDefault();
+      focusables[(cur - 1 + focusables.length) % focusables.length].focus();
+    } else if (kc === 13) {
+      if (document.activeElement && document.activeElement.tagName === "INPUT") {
+        ev.preventDefault();
+        $("setup-connect-btn").click();
+      }
     }
   }
 
@@ -1783,26 +3272,49 @@
     var PK = ABI.PointerKind;
 
     document.addEventListener("keydown", function (ev) {
-      if (document.activeElement && (document.activeElement.tagName === "INPUT" || document.activeElement.tagName === "TEXTAREA")) {
-        if (ev.keyCode === 27 || ev.keyCode === 461) {
-          document.activeElement.blur();
-          ev.preventDefault();
-        }
-        return;
-      }
-      if (!$("setup-overlay").hidden) return;
-
-      setInputMode("dpad");
       var kc = ev.keyCode;
       var rep = !!ev.repeat;
 
-      // webOS Back = 461, Escape = 27, Backspace = 8
+      if (!$("setup-overlay").hidden) {
+        handleSetupKey(ev);
+        return;
+      }
+
+      if (document.activeElement && (document.activeElement.tagName === "INPUT" || document.activeElement.tagName === "TEXTAREA")) {
+        if (kc === 27 || kc === 461) {
+          document.activeElement.blur();
+          ev.preventDefault();
+        } else if (kc === 13) {
+          ev.preventDefault();
+          var actId = document.activeElement.id;
+          document.activeElement.blur();
+          if (actId === "brain-url-input") connectBrain($("brain-url-input").value);
+          else if (actId === "tv-pair-input") pairTv($("tv-pair-input").value);
+        }
+        return;
+      }
+
+      setInputMode("dpad");
+
+      // webOS Back = 461, Escape = 27, Backspace = 8 (ignore key repeat to prevent multi-layer bounce)
       if (kc === 461 || kc === 27 || kc === 8) {
         ev.preventDefault();
+        if (rep) return;
+        cancelPendingOkHold();
+        // Cancel any in-flight stream resolve cleanly
+        if (state.toastTimer === 0 && !$("toast").hidden && !state.player.active) {
+          state.playGen += 1;
+          hideToast();
+        }
+        if (isAtRootBack() && root.VelvetLuna && root.VelvetLuna.platformBack) {
+          root.VelvetLuna.platformBack();
+          return;
+        }
         state.core.dpad(DA.back, false);
         requestFrame();
         return;
       }
+
       if (kc === 38) { ev.preventDefault(); state.core.dpad(DA.up, rep); requestFrame(); return; }
       if (kc === 40) { ev.preventDefault(); state.core.dpad(DA.down, rep); requestFrame(); return; }
       if (kc === 37) { ev.preventDefault(); state.core.dpad(DA.left, rep); requestFrame(); return; }
@@ -1811,10 +3323,11 @@
       // OK / Enter with Hold-OK (550ms -> long_select = Details)
       if (kc === 13) {
         ev.preventDefault();
-        if (state.cursorVisible && Date.now() - state.lastClickMs < 80) return;
+        if (Date.now() - state.lastClickMs < 140) return;
         if (!rep) {
           state.okHoldFired = false;
           state.okHoldTimer = setTimeout(function () {
+            state.okHoldTimer = 0;
             state.okHoldFired = true;
             state.core.dpad(DA.long_select, false);
             requestFrame();
@@ -1823,18 +3336,72 @@
         return;
       }
 
-      // webOS media keys: Play=415, Pause=19, Stop=413, FF=417, RW=412
-      if (kc === 415 || kc === 19 || kc === 179) { ev.preventDefault(); state.core.dpad(DA.play_pause, false); requestFrame(); return; }
-      if (kc === 413) { ev.preventDefault(); state.player.stop(false); requestFrame(); return; }
-      if (kc === 417) { ev.preventDefault(); state.core.seekInput(1, rep); requestFrame(); return; }
-      if (kc === 412) { ev.preventDefault(); state.core.seekInput(-1, rep); requestFrame(); return; }
+      // LG webOS Media Keys: Play=415, Pause=19, Play/Pause=179, Stop=413, FF=417, RW=412, Next=425/33, Prev=424/34, Info=457, T=84
+      if (kc === 415) {
+        ev.preventDefault();
+        if (rep) return;
+        if (state.player && state.player.active) state.player.play();
+        else state.core.dpad(DA.play_pause, false);
+        requestFrame();
+        return;
+      }
+      if (kc === 19) {
+        ev.preventDefault();
+        if (rep) return;
+        if (state.player && state.player.active) state.player.pause();
+        else state.core.dpad(DA.play_pause, false);
+        requestFrame();
+        return;
+      }
+      if (kc === 179) {
+        ev.preventDefault();
+        if (rep) return;
+        state.core.dpad(DA.play_pause, false);
+        requestFrame();
+        return;
+      }
+      if (kc === 413) {
+        ev.preventDefault();
+        if (rep) return;
+        state.playGen += 1;
+        state.player.stop(false);
+        requestFrame();
+        return;
+      }
+      if (kc === 417 || kc === 412) {
+        ev.preventDefault();
+        if (rep) {
+          state.scrubRepeatCount += 1;
+          if (state.scrubRepeatCount % 5 !== 0) return;
+        } else {
+          state.scrubRepeatCount = 0;
+        }
+        state.core.seekInput(kc === 417 ? 1 : -1, rep);
+        requestFrame();
+        return;
+      }
+      if ((kc === 425 || kc === 176 || kc === 33) && DA.media_next !== undefined) {
+        ev.preventDefault();
+        if (!rep) { state.core.dpad(DA.media_next, false); requestFrame(); }
+        return;
+      }
+      if ((kc === 424 || kc === 177 || kc === 34) && DA.media_prev !== undefined) {
+        ev.preventDefault();
+        if (!rep) { state.core.dpad(DA.media_prev, false); requestFrame(); }
+        return;
+      }
+      if ((kc === 457 || kc === 84) && DA.trailer !== undefined) {
+        ev.preventDefault();
+        if (!rep) { state.core.dpad(DA.trailer, false); requestFrame(); }
+        return;
+      }
     });
 
     document.addEventListener("keyup", function (ev) {
       if (ev.keyCode === 13 && state.okHoldTimer) {
         clearTimeout(state.okHoldTimer);
         state.okHoldTimer = 0;
-        if (!state.okHoldFired) {
+        if (!state.okHoldFired && Date.now() - state.lastClickMs >= 140) {
           state.core.dpad(DA.select, false);
           requestFrame();
         }
@@ -1865,6 +3432,7 @@
 
     $("stage").addEventListener("mouseover", function (ev) {
       if (document.body.getAttribute("data-input") !== "pointer") return;
+      if (!$("setup-overlay").hidden) return;
       var node = findZoneTarget(ev.target);
       if (!node) return;
       if (state.hoverTimer) clearTimeout(state.hoverTimer);
@@ -1874,29 +3442,60 @@
     });
 
     $("stage").addEventListener("click", function (ev) {
+      if (!$("setup-overlay").hidden) return;
       var node = findZoneTarget(ev.target);
       if (!node) return;
       state.lastClickMs = Date.now();
+      cancelPendingOkHold();
       if (state.hoverTimer) { clearTimeout(state.hoverTimer); state.hoverTimer = 0; }
       if (state.core.pointer(PK.click, node.z, node.i)) requestFrame();
     });
 
+    // Click-to-seek on OSD scrub track
+    $("osd-scrub-track").addEventListener("click", function (ev) {
+      if (!state.player || !state.player.active || !state.player.video) return;
+      var dur = state.player.video.duration;
+      if (!isFinite(dur) || dur <= 0) return;
+      var rect = ev.currentTarget.getBoundingClientRect();
+      var frac = Math.min(1, Math.max(0, (ev.clientX - rect.left) / Math.max(1, rect.width)));
+      state.lastClickMs = Date.now();
+      state.player.seekTo(frac * dur);
+      requestFrame();
+    });
+
     document.addEventListener("wheel", function (ev) {
+      if (!$("setup-overlay").hidden) return;
+      if (document.activeElement && document.activeElement.tagName === "INPUT") return;
       var now = Date.now();
       if (now - state.lastWheelMs < 120) return;
       state.lastWheelMs = now;
       if (state.core.pointer(ev.deltaY > 0 ? PK.wheel_down : PK.wheel_up, 0, 0)) requestFrame();
     }, { passive: true });
 
-    // Drawer trigger crumb
+    // Top-bar crumb: Back on sub-screens, open Drawer on Browse
     $("drawer-trigger").addEventListener("click", function () {
-      state.core.dpad(ABI.DpadAction.left, false);
+      state.lastClickMs = Date.now();
+      var sm = state.core.u32("screen_mode");
+      if (sm !== ABI.ScreenMode.browse) {
+        state.core.dpad(DA.back, false);
+      } else {
+        // Open drawer reliably regardless of current column via long_select in Settings or repeated/direct open
+        if (state.core.u32("focus_zone") === ABI.FocusZone.drawer) {
+          state.core.dpad(DA.right, false);
+        } else {
+          state.core.dpad(DA.left, false);
+          if (state.core.u32("focus_zone") !== ABI.FocusZone.drawer) {
+            // Ensure drawer opens even when focused in col > 0
+            for (var g = 0; g < 6 && state.core.u32("focus_zone") !== ABI.FocusZone.drawer; g++) {
+              state.core.dpad(DA.left, false);
+            }
+          }
+        }
+      }
       requestFrame();
     });
 
     // Search system IME input bridge
-    // Typed search (IME / Magic Remote keyboard). The core's query text follows every
-    // committed keystroke; the Brain round-trip waits for a pause in typing.
     var searchInput = $("search-input");
     var composing = false;
     function onSearchInput() {
@@ -1909,6 +3508,11 @@
       }
       if (q.length < 2 || !state.brain.connected) {
         cancelSearch();
+        if (!q) {
+          var cleared = root.VelvetBrain.composeSearchHomeSnapshot(state.lastHomeRaw, "[]", null);
+          state.core.feed(ABI.FeedKind.home, cleared, 0);
+          requestFrame();
+        }
         return;
       }
       state.searchTimer = setTimeout(function () {
@@ -1922,16 +3526,17 @@
       onSearchInput();
     });
     searchInput.addEventListener("input", function (ev) {
-      // Mid-composition text (pinyin, kana, hangul jamo) is not a query yet.
       if (composing || ev.isComposing) return;
       onSearchInput();
     });
 
     // Settings & Setup Brain connection buttons
     $("btn-brain-connect").addEventListener("click", function () {
+      state.brainSourceManual = true;
       connectBrain($("brain-url-input").value);
     });
     $("btn-brain-discover").addEventListener("click", function () {
+      state.brainSourceManual = false;
       discoverAndConnect();
     });
     $("btn-tv-pair").addEventListener("click", function () {
@@ -1942,15 +3547,64 @@
       if (!$("setup-pair-row").hidden && code) {
         pairTv(code);
       } else {
+        state.brainSourceManual = true;
         connectBrain($("setup-url").value);
       }
     });
     $("setup-discover-btn").addEventListener("click", function () {
+      state.brainSourceManual = false;
       discoverAndConnect();
     });
 
+    // App lifecycle: webOSLaunch, webOSRelaunch, visibilitychange, blur, online, beforeunload
+    window.addEventListener("blur", function () {
+      cancelPendingOkHold();
+      if (state.hoverTimer) { clearTimeout(state.hoverTimer); state.hoverTimer = 0; }
+    });
+
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        cancelPendingOkHold();
+        if (state.hoverTimer) { clearTimeout(state.hoverTimer); state.hoverTimer = 0; }
+        if (state.lowRateTimer) { clearTimeout(state.lowRateTimer); state.lowRateTimer = 0; }
+        if (state.player && state.player.active) {
+          state.player.pause();
+          state.player._reportProgress(false, false, true);
+        }
+        stopDetailTrailer();
+        if (root.VelvetLuna && root.VelvetLuna.keepScreenOn) root.VelvetLuna.keepScreenOn(false);
+        if (NavSounds && NavSounds.suspend) NavSounds.suspend();
+      } else {
+        if (NavSounds && NavSounds.resume) NavSounds.resume();
+        if (state.brain && state.brain.connected && !state.brain.wsConnected) {
+          state.brain.connectWs();
+        }
+        requestFrame();
+      }
+    });
+
+    document.addEventListener("webOSLaunch", function () {
+      requestFrame();
+    });
+
+    document.addEventListener("webOSRelaunch", function () {
+      if (state.brain && state.brain.connected && !state.brain.wsConnected) {
+        state.brain.connectWs();
+      }
+      requestFrame();
+    });
+
+    window.addEventListener("online", function () {
+      if (state.brain && state.brain.baseUrl && !state.brain.connected) {
+        connectBrain(state.brain.baseUrl);
+      } else if (state.brain && state.brain.connected && !state.brain.wsConnected) {
+        state.brain.connectWs();
+      }
+    });
+
     window.addEventListener("beforeunload", function () {
-      if (state.player && state.player.active) state.player.stop(false);
+      if (root.VelvetLuna && root.VelvetLuna.keepScreenOn) root.VelvetLuna.keepScreenOn(false);
+      if (state.player && state.player.active) state.player.stop(false, false, true);
     });
   }
 
@@ -1966,8 +3620,6 @@
   }
 
   // ---------------- Brain release status (Settings › About) ----------------
-  // Deferred well past first paint and fed straight into the core; any failure clears the
-  // notice silently. Never on the startup critical path, never a toast.
   var BRAIN_UPDATE_DELAY_MS = 12000;
   var BRAIN_UPDATE_TIMEOUT_MS = 4000;
   var brainUpdateTimer = null;
@@ -1990,26 +3642,45 @@
     if (msgEl) msgEl.textContent = "Connecting to Velvet Brain…";
     return state.brain.connect(url, state.deviceProfile)
       .then(function (res) {
+        syncRuntimeToCore();
         if (res.needsPairing) {
           $("setup-overlay").hidden = false;
           $("setup-url").value = state.brain.baseUrl;
           $("setup-pair-row").hidden = false;
-          if (msgEl) msgEl.textContent = "Enter the 6-character TV pair code shown on your Velvet Brain.";
+          if (msgEl) msgEl.textContent = "Enter the 8-digit TV enrollment code shown on your Velvet Brain.";
+          $("setup-code").focus();
           return;
         }
         $("setup-overlay").hidden = true;
         $("setup-pair-row").hidden = true;
         return Promise.all([
-          state.brain.getDiscoveryRaw().then(function (r) { state.core.feed(ABI.FeedKind.discovery, r, 0); }).catch(function () {}),
-          state.brain.getHomeRaw().then(function (r) { state.core.feed(ABI.FeedKind.home, r, 0); })
+          state.brain.getHouseholdPrefs().then(function (hp) {
+            if (hp && Object.prototype.hasOwnProperty.call(hp, "lights_out_mins")) {
+              state.core.feed(ABI.FeedKind.settings, JSON.stringify({ lights_out_mins: hp.lights_out_mins }), 0);
+            }
+          }).catch(function () {}),
+          state.brain.getWrestlingSettings().then(function (ws) {
+            if (ws && typeof ws.enabled === "boolean") {
+              state.wrestlingEnabled = ws.enabled;
+              state.core.feed(ABI.FeedKind.settings, JSON.stringify({ wrestling_enabled: ws.enabled }), 0);
+            }
+          }).catch(function () {})
         ]).then(function () {
+          return Promise.all([
+            state.brain.getMergedDiscoveryRaw(state.wrestlingEnabled).then(function (r) { state.core.feed(ABI.FeedKind.discovery, r, 0); }).catch(function () {}),
+            state.brain.getHomeRaw().then(function (r) { state.lastHomeRaw = r; state.core.feed(ABI.FeedKind.home, r, 0); })
+          ]);
+        }).then(function () {
           requestFrame();
           scheduleBrainUpdateCheck();
+          pushWsDeviceState();
         });
       })
       .catch(function () {
+        syncRuntimeToCore();
         $("setup-overlay").hidden = false;
         if (msgEl) msgEl.textContent = "Could not reach Velvet Brain. Enter its address or scan your home network.";
+        $("setup-url").focus();
       });
   }
 
@@ -2020,15 +3691,20 @@
         return connectBrain(state.brain.baseUrl);
       })
       .catch(function () {
-        showToast("Pairing code was rejected");
+        showToast("Enrollment code was rejected");
       });
   }
 
   function discoverAndConnect() {
     var msgEl = $("setup-message");
     if (msgEl) msgEl.textContent = "Scanning your home network for Velvet Brain…";
-    var seedIp = state.hwMeta && state.hwMeta.ipAddress ? state.hwMeta.ipAddress : "192.168.1.1";
-    return state.brain.discoverLan(seedIp).then(function (found) {
+    var ipPromise = (state.hwMeta && state.hwMeta.ipAddress)
+      ? Promise.resolve(state.hwMeta.ipAddress)
+      : (root.VelvetLuna && root.VelvetLuna.getLocalIp ? root.VelvetLuna.getLocalIp().catch(function () { return ""; }) : Promise.resolve(""));
+
+    return ipPromise.then(function (seedIp) {
+      return state.brain.discoverLan(seedIp || "");
+    }).then(function (found) {
       if (found && found.url) {
         $("setup-url").value = found.url;
         $("brain-url-input").value = found.url;
@@ -2036,7 +3712,99 @@
       }
       $("setup-overlay").hidden = false;
       if (msgEl) msgEl.textContent = "No Velvet Brain found automatically. Enter its address below.";
+      $("setup-url").focus();
     });
+  }
+
+  // ---------------- Inbound WebSocket Events (Canonical `ev.type` Parity) ----------------
+  function handleWsEvent(ev) {
+    var kind = ev && (ev.type || ev.event);
+    if (!kind) return;
+    if (ev.target_device_id && state.deviceProfile && ev.target_device_id !== state.deviceProfile.device_id) {
+      return;
+    }
+    var FK = ABI.FeedKind;
+
+    if (kind === "dpad" && typeof ev.action === "string") {
+      var code = ABI.DpadAction[ev.action];
+      if (code !== undefined) {
+        state.core.dpad(code, !!ev.repeat);
+        requestFrame();
+      }
+    } else if (kind === "playback_control") {
+      var act = ev.action || "";
+      if (act === "play") state.player.play();
+      else if (act === "pause") state.player.pause();
+      else if (act === "toggle") state.player.togglePause();
+      else if (act === "stop") state.player.stop(false);
+      else if (act === "seek" && typeof ev.secs === "number") {
+        var base = ev.relative && state.player.video ? (state.player.video.currentTime || 0) : 0;
+        state.player.seekTo(base + ev.secs);
+      }
+      requestFrame();
+    } else if (kind === "play_pause") {
+      state.player.togglePause();
+      requestFrame();
+    } else if (kind === "stop") {
+      state.player.stop(false);
+      requestFrame();
+    } else if (kind === "play_media" && ev.media_id) {
+      startMediaPlayback(ev);
+    } else if (kind === "search_text" && typeof ev.query === "string") {
+      state.core.feed(FK.search_query, ev.query, 0);
+      if (ev.query.trim()) runSearch(ev.query.trim());
+      requestFrame();
+    } else if (kind === "wrestling_prefs" && typeof ev.enabled === "boolean") {
+      state.wrestlingEnabled = ev.enabled;
+      state.core.feed(FK.settings, JSON.stringify({ wrestling_enabled: ev.enabled }), 0);
+      if (state.brain.connected) {
+        state.brain.getMergedDiscoveryRaw(ev.enabled).then(function (r) { state.core.feed(FK.discovery, r, 0); requestFrame(); }).catch(function () {});
+      }
+      requestFrame();
+    } else if (kind === "household_prefs") {
+      var hp = {};
+      if (Object.prototype.hasOwnProperty.call(ev, "lights_out_mins")) hp.lights_out_mins = ev.lights_out_mins;
+      state.core.feed(FK.settings, JSON.stringify(hp), 0);
+      requestFrame();
+    } else if (kind === "playback_prefs") {
+      // Adopt household subtitle/audio/playback prefs without exposing hidden webOS toggles
+      var pp = {};
+      if (ev.subtitle_default) pp.sub_default = ev.subtitle_default;
+      if (ev.subtitle_lang) pp.sub_lang = ev.subtitle_lang;
+      if (typeof ev.subtitle_translate_foreign === "boolean") pp.sub_translate_foreign = ev.subtitle_translate_foreign;
+      if (ev.subtitle_style) pp.sub_style = ev.subtitle_style;
+      if (ev.subtitle_opacity) pp.sub_opacity = ev.subtitle_opacity;
+      if (ev.subtitle_color) pp.sub_color = ev.subtitle_color;
+      if (ev.subtitle_size) pp.sub_size = ev.subtitle_size;
+      if (ev.subtitle_position) pp.sub_position = ev.subtitle_position;
+      if (ev.subtitle_stream_styling) pp.sub_stream_styling = ev.subtitle_stream_styling;
+      if (typeof ev.subtitle_speaker_sfx === "boolean") pp.sub_speaker_sfx = ev.subtitle_speaker_sfx;
+      if (ev.audio_lang) pp.audio_lang = ev.audio_lang;
+      if (ev.seek_step_secs) pp.seek_step_secs = ev.seek_step_secs;
+      if (typeof ev.auto_play_next === "boolean") pp.auto_play_next = ev.auto_play_next;
+      if (ev.skip_segments) pp.skip_segments = ev.skip_segments;
+      if (typeof ev.chapters === "boolean") pp.chapters_enabled = ev.chapters;
+      state.core.feed(FK.settings, JSON.stringify(pp), 0);
+      requestFrame();
+    } else if (kind === "saved_changed" && typeof ev.media_id === "string" && typeof ev.saved === "boolean") {
+      state.core.feed(FK.history_action, JSON.stringify({
+        action: "external_saved",
+        ok: true,
+        media_id: ev.media_id,
+        saved: ev.saved
+      }), 0);
+      requestFrame();
+    } else if (kind === "playhead_moved") {
+      if (state.player && state.player.active && ev.device_id && state.deviceProfile && ev.device_id !== state.deviceProfile.device_id) {
+        state.player.pause();
+        showToast("Playback moved to another device");
+        requestFrame();
+      }
+    } else if (kind === "home_updated" || kind === "watch_progress" || kind === "watched_changed" || kind === "history_removed") {
+      if (state.brain.connected && !(state.player && state.player.active)) {
+        state.brain.getHomeRaw().then(function (r) { state.lastHomeRaw = r; state.core.feed(FK.home, r, 0); requestFrame(); }).catch(function () {});
+      }
+    }
   }
 
   function boot() {
@@ -2056,37 +3824,19 @@
     state.brain = brain;
     state.captions = captions;
 
-    brain.onEvent = function (ev) {
-      var kind = ev && (ev.type || ev.event);
-      if (!kind) return;
-      if (kind === "dpad" && typeof ev.action === "string") {
-        var code = ABI.DpadAction[ev.action];
-        if (code !== undefined) { state.core.dpad(code, false); requestFrame(); }
-      } else if (kind === "play_pause") {
-        state.player.togglePause();
-        requestFrame();
-      } else if (kind === "stop") {
-        state.player.stop(false);
-        requestFrame();
-      } else if (kind === "wrestling_prefs" || kind === "household_prefs") {
-        state.core.feed(ABI.FeedKind.settings, JSON.stringify(ev), 0);
-        requestFrame();
-      } else if (kind === "saved_changed" && typeof ev.media_id === "string" && typeof ev.saved === "boolean") {
-        state.core.feed(ABI.FeedKind.history_action, JSON.stringify({
-          action: "external_saved",
-          ok: true,
-          media_id: ev.media_id,
-          saved: ev.saved
-        }), 0);
-        requestFrame();
-      }
+    brain.onEvent = handleWsEvent;
+    brain.onStatus = function () {
+      syncRuntimeToCore();
     };
+
+    var tvPrefs = loadLocalTvPrefs();
+    var bootFlags = (tvPrefs.reduced_motion ? FLAG_REDUCED_MOTION : 0) | FLAG_WEBOS_PLATFORM;
 
     var hwPromise = root.VelvetLuna && root.VelvetLuna.probeHardware
       ? root.VelvetLuna.probeHardware().catch(function () { return null; })
       : Promise.resolve(null);
 
-    Promise.all([core.loadBrowser("wasm/", 0), hwPromise]).then(function (results) {
+    Promise.all([core.loadBrowser("wasm/", bootFlags), hwPromise]).then(function (results) {
       var hw = results[1];
       state.deviceProfile = hw ? hw.profile : {
         device_id: "lg-webos-tv",
@@ -2098,7 +3848,7 @@
         supports_av1: true,
         supports_dolby_vision: false,
         supports_hdr10: true,
-        audio_output: "tv_speaker",
+        audio_output: "stereo_pcm",
         max_bitrate_mbps: 65,
         device_class: "tv",
         containers: ["mkv", "mp4", "hls_fmp4", "webm"]
@@ -2116,17 +3866,58 @@
             document.body.classList.toggle("playing", !!st.active);
             $("starfish-video").hidden = !st.active;
           }
+          if (st.buffering !== undefined) {
+            updatePlaybackQueueFlag({ buffering: !!st.buffering });
+          }
+          if (root.VelvetLuna && root.VelvetLuna.keepScreenOn) {
+            var keep = !!(state.player && state.player.active && state.player.video && !state.player.video.paused);
+            root.VelvetLuna.keepScreenOn(keep);
+          }
+          pushWsDeviceState();
           requestFrame();
+        },
+        onPlaybackError: function (info) {
+          return tryNextFallback(info ? info.pos : 0);
+        },
+        onEnded: function () {
+          if (state.playbackQueueCtx) {
+            updatePlaybackQueueFlag({ ended: true });
+            return true;
+          }
+          return false;
         }
       });
 
       bindInput();
+      startWsStateHeartbeat();
 
-      // Hydrate persisted TV appearance & nav-sound preferences before first paint.
-      var tvPrefs = loadLocalTvPrefs();
-      if (Object.keys(tvPrefs).length > 0) {
-        core.feed(ABI.FeedKind.settings, JSON.stringify(tvPrefs), 0);
+      if (root.VelvetLuna && root.VelvetLuna.subscribeNetwork) {
+        root.VelvetLuna.subscribeNetwork(function (net) {
+          if (net && net.ipAddress && state.hwMeta) state.hwMeta.ipAddress = net.ipAddress;
+          if (net && net.online && brain.baseUrl && !brain.connected) {
+            connectBrain(brain.baseUrl);
+          }
+        });
       }
+
+      // Hydrate persisted TV preferences + hardware telemetry before first paint
+      if (Object.keys(tvPrefs).length > 0) {
+        if (typeof tvPrefs.wrestling_enabled === "boolean") state.wrestlingEnabled = tvPrefs.wrestling_enabled;
+        core.feed(ABI.FeedKind.settings, JSON.stringify(tvPrefs), 0);
+        captions.setAppearance({
+          style: tvPrefs.sub_style,
+          opacity: tvPrefs.sub_opacity,
+          color: tvPrefs.sub_color,
+          size: tvPrefs.sub_size,
+          position: tvPrefs.sub_position,
+          stream_styling: tvPrefs.sub_stream_styling,
+          speaker_sfx: tvPrefs.sub_speaker_sfx,
+          default_mode: tvPrefs.sub_default
+        });
+        if (tvPrefs.sub_lang) state.player.setPreferredSubLang(tvPrefs.sub_lang);
+      }
+      syncRuntimeToCore();
+
       if (NavSounds) {
         var bootSound = tvPrefs.nav_sound || "velvet_felt";
         var soundId = ABI.NavSound && ABI.NavSound[bootSound];
@@ -2136,6 +3927,7 @@
       // Instant boot paint from cached Home snapshot if available
       var cached = brain.getCachedHome();
       if (cached) {
+        state.lastHomeRaw = cached;
         core.feed(ABI.FeedKind.home, cached, 0);
       }
       requestFrame();

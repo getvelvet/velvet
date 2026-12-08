@@ -13,7 +13,14 @@ const repoRoot = path.resolve(webosDir, "../..");
 const ABI = require(path.join(webosDir, "js/abi_layout.js"));
 const { CoreHost } = require(path.join(webosDir, "js/core-host.js"));
 const { CaptionsEngine, parseWebVtt, mergeCoveredRanges, activeCuesAt } = require(path.join(webosDir, "js/captions.js"));
-const { normalizeBaseUrl, isSafeHttpUrl, buildStreamResolvePayload } = require(path.join(webosDir, "js/brain.js"));
+const {
+  normalizeBaseUrl,
+  isSafeHttpUrl,
+  buildStreamResolvePayload,
+  mergeDiscoveryPayloads,
+  composeSearchHomeSnapshot,
+  adaptWorkDetailToSeries,
+} = require(path.join(webosDir, "js/brain.js"));
 
 for (const wasmName of ["velvet_core.wasm", "velvet_core_simd.wasm"]) {
   test(`Wasm32 core (${wasmName}) instantiates, replays contract home/series/streams, and enforces pointer rules`, async () => {
@@ -669,7 +676,7 @@ test("ES5 lint catches the syntax Chromium 68 era shells must avoid", () => {
   }
 });
 
-for (const file of ["app.js", "brain.js", "core-host.js", "abi_layout.js"]) {
+for (const file of ["app.js", "brain.js", "core-host.js", "abi_layout.js", "luna.js", "captions.js", "nav-sounds.js", "player.js"]) {
   test(`js/${file} is ES5 / Chromium 68 safe (no let/const/arrows/?./??/spread/async)`, () => {
     const source = fs.readFileSync(path.join(webosDir, "js", file), "utf8");
     assert.deepEqual(es5Violations(source), []);
@@ -730,4 +737,194 @@ test("styles.css never leaves unfocused .action-btn:first-child highlighted and 
   } finally {
     if (typeof host.destroy === "function") host.destroy();
   }
+});
+
+test("Wasm32 core with webOS platform flag gates Starfish-unsupported settings, populates all row values, and supports 3-column pointer clicks", async () => {
+  const bytes = fs.readFileSync(path.join(webosDir, "wasm", "velvet_core.wasm"));
+  const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => -28800 });
+  // flags = 2 sets platform_webos = true
+  await host.loadFromBytes(bytes, 2);
+  const homeJson = fs.readFileSync(path.join(repoRoot, "testdata/contract/home.json"), "utf8");
+  assert.equal(host.feed(ABI.FeedKind.home, homeJson, 0), 0);
+  host.tick(0.016);
+
+  // Navigate to Settings via Drawer row 5
+  host.dpad(ABI.DpadAction.left, false);
+  for (let i = 0; i < 5; i++) host.dpad(ABI.DpadAction.down, false);
+  host.dpad(ABI.DpadAction.select, false);
+  host.tick(0.016);
+  assert.equal(host.u32("section"), ABI.Section.settings);
+
+  const readSettings = () => host.readSnapshot(1 << ABI.Region.settings).settings;
+
+  // Walk all 5 vertical tabs via settings_tabs and verify no gated rows appear and non-action rows have values + inspector
+  const seenTabs = [];
+  for (let t = 0; t < 5; t++) {
+    assert.equal(host.pointer(ABI.PointerKind.hover, ABI.FocusZone.settings_tabs, t), true);
+    host.tick(0.016);
+    const s = readSettings();
+    seenTabs.push(s.tab);
+    const ids = s.rows.map((r) => r.id);
+    assert.ok(!ids.includes("volume_leveling"), "webOS must hide volume_leveling");
+    assert.ok(!ids.includes("match_frame_rate"), "webOS must hide match_frame_rate");
+    assert.ok(s.inspector && typeof s.inspector.title === "string" && s.inspector.title.length > 0, `tab ${s.tab} must expose inspector`);
+    for (const row of s.rows) {
+      if (row.kind !== "action") {
+        assert.ok(typeof row.value === "string" && row.value.length > 0, `row ${row.id} on tab ${s.tab} must have a non-empty value`);
+      }
+    }
+  }
+  assert.deepEqual(seenTabs, [0, 1, 2, 3, 4]);
+
+  // Jump back to tab 0 (Audio) via pointer click on settings_tabs
+  assert.equal(host.pointer(ABI.PointerKind.click, ABI.FocusZone.settings_tabs, 0), true);
+  host.tick(0.016);
+  assert.equal(readSettings().tab, 0);
+
+  // Hover Column 2 row 0 (Audio Output) via content_grid and press Right to enter Column 3 option ladder
+  assert.equal(host.pointer(ABI.PointerKind.hover, ABI.FocusZone.content_grid, 0), true);
+  host.tick(0.016);
+  assert.equal(host.u32("focus_zone"), ABI.FocusZone.content_grid);
+  host.dpad(ABI.DpadAction.right, false);
+  host.tick(0.016);
+  assert.equal(host.u32("focus_zone"), ABI.FocusZone.settings_options);
+  assert.equal(readSettings().options_focused, true);
+
+  // Pointer click on Column 3 option 1 (Optical S/PDIF) applies it, emits set_playback_settings, and returns to content_grid
+  host.drainCommands();
+  assert.equal(host.pointer(ABI.PointerKind.click, ABI.FocusZone.settings_options, 1), true);
+  host.tick(0.016);
+  const cmds = host.drainCommands();
+  assert.ok(cmds.some((c) => c.cmd === "set_playback_settings" && c.audio_output === "optical_spdif"));
+  assert.equal(readSettings().rows[0].value, "Optical S/PDIF");
+  assert.equal(host.u32("focus_zone"), ABI.FocusZone.content_grid);
+});
+
+test("Wasm32 core emits Pairing QR matrix when pairing info is fed", async () => {
+  const bytes = fs.readFileSync(path.join(webosDir, "wasm", "velvet_core.wasm"));
+  const host = new CoreHost(ABI, { nowUnix: () => 1764806400, utcOffsetSecs: () => 0 });
+  await host.loadFromBytes(bytes, 2);
+  const homeJson = fs.readFileSync(path.join(repoRoot, "testdata/contract/home.json"), "utf8");
+  assert.equal(host.feed(ABI.FeedKind.home, homeJson, 0), 0);
+  host.tick(0.016);
+
+  assert.equal(host.feed(ABI.FeedKind.pairing, JSON.stringify({
+    pair_code: "123456",
+    remote_url: "http://192.168.1.50:7420/remote?pair=123456",
+    brain_name: "Living Room Brain",
+    lan_url: "http://192.168.1.50:7420",
+  }), 0), 0);
+  host.tick(0.016);
+
+  // Open Settings -> tab 3 (Remote) -> click phone_pairing row to open Pairing modal
+  host.dpad(ABI.DpadAction.left, false);
+  for (let i = 0; i < 5; i++) host.dpad(ABI.DpadAction.down, false);
+  host.dpad(ABI.DpadAction.select, false);
+  host.tick(0.016);
+  assert.equal(host.pointer(ABI.PointerKind.hover, ABI.FocusZone.settings_tabs, 3), true);
+  host.tick(0.016);
+  const s = host.readSnapshot(1 << ABI.Region.settings).settings;
+  const idx = s.rows.findIndex((r) => r.id === "phone_pairing");
+  assert.ok(idx >= 0, "Remote tab must expose phone_pairing row");
+  assert.ok(s.inspector && s.inspector.pairing_qr && s.inspector.pairing_qr.size >= 21, "inline inspector QR should render");
+  assert.equal(host.pointer(ABI.PointerKind.click, ABI.FocusZone.content_grid, idx), true);
+  host.tick(0.016);
+
+  const ov = host.readSnapshot(1 << ABI.Region.overlays).overlays;
+  assert.ok(ov.pairing !== null, "pairing modal should open");
+  assert.equal(ov.pairing.pair_code, "123456");
+  assert.ok(ov.pairing.qr && ov.pairing.qr.size >= 21, "QR matrix should be generated");
+  assert.equal(ov.pairing.qr.bits.length, Math.ceil((ov.pairing.qr.size * ov.pairing.qr.size) / 4));
+});
+
+test("Brain helpers compose Search HomeSnapshot, merge Discovery lanes, and adapt Anime WorkDetail", () => {
+  const existingHome = JSON.stringify({
+    brain_name: "Home Brain",
+    rails: [{ id: "continue", section: "home", title: "Continue Watching", card_style: "landscape", items: [{ id: "movie:1", kind: "movie", title: "Existing" }] }],
+  });
+  const composed = JSON.parse(composeSearchHomeSnapshot(existingHome, JSON.stringify({
+    results: [
+      { id: "movie:438631", kind: "movie", title: "Dune" },
+      { id: "series:1399", kind: "series", title: "Dune: Prophecy" },
+    ],
+  }), JSON.stringify({
+    connections: [{ kind: "person", id: "p:1", name: "Denis Villeneuve" }],
+  })));
+  assert.equal(composed.rails.length, 2);
+  assert.equal(composed.rails[0].id, "continue");
+  assert.equal(composed.rails[1].section, "search");
+  assert.equal(composed.rails[1].items.length, 2);
+  assert.equal(composed.search_hops.length, 1);
+
+  const merged = JSON.parse(mergeDiscoveryPayloads(
+    JSON.stringify({ categories: [{ id: "m1", section: "movies", group: "genres", label: "Sci-Fi" }] }),
+    JSON.stringify({ categories: [{ id: "a1", section: "anime", group: "genres", label: "Shonen" }] }),
+    JSON.stringify({ categories: [{ id: "w1", section: "wrestling", group: "lists", label: "PPV" }] })
+  ));
+  assert.equal(merged.categories.length, 3);
+
+  const adapted = JSON.parse(adaptWorkDetailToSeries(JSON.stringify({
+    work_id: 117,
+    active_work_id: 118,
+    item: { id: "al:117", kind: "anime", title: "Jujutsu Kaisen" },
+    spine: [
+      { work_id: 117, anilist_id: 113415, title: "Jujutsu Kaisen", label: "Season 1", episode_count: 24, watched_count: 24, rating: 8.6 },
+      { work_id: 118, anilist_id: 145064, title: "Jujutsu Kaisen Season 2", label: "Season 2", episode_count: 23, watched_count: 5, rating: 8.9 },
+    ],
+    units: [
+      { work_id: 118, unit: 1, title: "Hidden Inventory", overview: "", runtime_mins: 24, is_aired: true },
+    ],
+    total_units: 23,
+    next_up: { work_id: 118, unit: 6, title: "It's Like That", resume_secs: 0, is_resume: false },
+  }), null, "anime:95479"));
+  assert.equal(adapted.active_season, 2);
+  assert.equal(adapted.seasons.length, 2);
+  assert.equal(adapted.seasons[1].name, "Season 2");
+  assert.equal(adapted.episodes.length, 1);
+  assert.equal(adapted.episodes[0].episode, 1);
+  assert.equal(adapted.work_native, true);
+  assert.equal(adapted.request_media_id, "anime:95479");
+  assert.equal(adapted.next_up.season, 2);
+  assert.equal(adapted.next_up.episode, 6);
+});
+
+test("CaptionsEngine applies full 7-field appearance, safe rect, defaultMode, and original timing flag", async () => {
+  const fetchedUrls = [];
+  const engine = new CaptionsEngine({
+    fetcher: (url) => {
+      fetchedUrls.push(url);
+      return Promise.resolve("WEBVTT\nNOTE velvet from=0.000 until=60.000 complete=1\n\n00:00:01.000 --> 00:00:05.000\nHello\n");
+    },
+  });
+  engine.setAppearance({
+    size: "large",
+    style: "high_contrast",
+    color: "gold",
+    opacity: "solid",
+    position: "raised",
+    stream_styling: "as_authored",
+    speaker_sfx: false,
+    default_mode: "forced_only",
+  });
+  assert.equal(engine.size, "large");
+  assert.equal(engine.style, "high_contrast");
+  assert.equal(engine.color, "gold");
+  assert.equal(engine.opacity, "solid");
+  assert.equal(engine.position, "raised");
+  assert.equal(engine.streamStyling, "as_authored");
+  assert.equal(engine.speakerSfx, false);
+  assert.equal(engine.defaultMode, "forced_only");
+
+  // forced_only picks forced track, not regular dialogue track
+  engine.applyManifest({
+    auto_subtitle: 0,
+    subtitles: [
+      { id: 0, label: "English", forced: false, vtt_url: "/subs/0.vtt" },
+      { id: 1, label: "English (Forced)", forced: true, vtt_url: "/subs/1.vtt" },
+    ],
+  }, 2);
+  assert.equal(engine.activeTrackId, 1);
+
+  await engine.setOriginalTiming(true, 2);
+  assert.ok(fetchedUrls.some((u) => u.includes("original=1")), "original timing toggle should append original=1");
 });

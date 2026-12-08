@@ -60,9 +60,9 @@ fn zoneAllowedInActiveLayer(s: *const AppState, zone: types.FocusZone) bool {
         .series_detail => zone == .series_seasons or zone == .series_episodes,
         .connection_wall => zone == .wall_siblings or zone == .wall_grid,
         .browse => switch (s.section) {
-            .settings => zone == .settings_tabs or zone == .settings_options,
+            .settings => zone == .settings_tabs or zone == .content_grid or zone == .settings_options,
             .search => zone == .search_keyboard or zone == .search_filters or zone == .search_results or zone == .search_hops,
-            else => zone == .top_tabs or zone == .category_strip or zone == .content_grid or zone == .drawer,
+            else => zone == .top_tabs or zone == .category_strip or zone == .content_grid,
         },
     };
 }
@@ -93,6 +93,12 @@ pub fn handle(s: *AppState, kind: PointerKind, zone: types.FocusZone, index: usi
 
     if (kind == .click) {
         s.focus_from_pointer = false;
+        if (zone == .settings_options) {
+            const row = s.focusedSettingsRow();
+            if (row.optionCount() > 0) {
+                s.selectSettingsOption(row, index);
+            }
+        }
         s.dispatchDpad(.select, false);
     }
     return true;
@@ -142,6 +148,15 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             return true;
         },
         .content_grid, .search_results => {
+            if (zone == .content_grid and s.section == .settings) {
+                var buf: [state_mod.SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
+                const rows = s.settingsRows(&buf);
+                if (index >= rows.len) return false;
+                if (s.settings_idx != index) s.settings_reset_armed = false;
+                s.focus_zone = .content_grid;
+                s.settings_idx = index;
+                return true;
+            }
             const count = s.gridCount();
             if (index >= count) return false;
             const changed = s.focus_zone != zone or s.focused_item_idx != index;
@@ -165,11 +180,12 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             return true;
         },
         .settings_options => {
-            var buf: [state_mod.SETTINGS_MAX_ROWS]types.SettingsRowId = undefined;
-            const rows = s.settingsRows(&buf);
-            if (index >= rows.len) return false;
+            const row = s.focusedSettingsRow();
+            const count = row.optionCount();
+            if (count == 0 or index >= count) return false;
             s.focus_zone = .settings_options;
-            s.settings_idx = index;
+            s.settings_options_row = row;
+            s.settings_option_idx = index;
             return true;
         },
         .search_keyboard => {
@@ -186,7 +202,7 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             return true;
         },
         .search_hops => {
-            if (index >= 8) return false;
+            if (index >= s.searchHops().len) return false;
             s.focus_zone = .search_hops;
             s.search_hop_idx = index;
             return true;
@@ -267,7 +283,7 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             return true;
         },
         .playback_rail_list => {
-            if (index >= state_mod.RAIL_MAX_ROWS) return false;
+            if (index >= s.railCurrentRowCount()) return false;
             s.focus_zone = .playback_rail_list;
             s.playback_rail.selected_idx = index;
             return true;
@@ -281,13 +297,15 @@ fn applyHover(s: *AppState, zone: types.FocusZone, index: usize) bool {
             return true;
         },
         .playback_tray_seasons => {
-            if (index >= s.series.seasons.len) return false;
+            const count = if (s.playback_queue.payload) |*p| p.seasons.len else s.series.seasons.len;
+            if (index >= count) return false;
             s.focus_zone = .playback_tray_seasons;
             s.episode_tray.season_idx = index;
             return true;
         },
         .playback_tray_episodes => {
-            if (index >= s.series.episodes.len) return false;
+            const count = if (s.playback_queue.payload) |*p| p.episodes.len else s.series.episodes.len;
+            if (index >= count) return false;
             s.focus_zone = .playback_tray_episodes;
             s.episode_tray.episode_idx = index;
             return true;

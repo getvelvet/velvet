@@ -10,6 +10,7 @@ Before building `client-tv/webos`, a 4-model Architecture Council ran a hardware
 - **Zero-copy 4K HDR10 MKV direct play:** LG's Starfish `<video>` (`UMSExtension`) direct-plays raw 4K 10-bit HEVC/AV1/VP9 HDR10 + AC-3/E-AC-3 `.mkv` streams straight from Debrid with zero transcoding, enumerates & live-switches embedded MKV audio tracks via `video.audioTracks`, and runs with `#app` hidden (`display: none`) during playback for zero UI compositing cost.
 - **Projection Glass Captions:** Full CJK/UTF-8 WebVTT & SRT captions rendered in a top DOM layer synced to the media clock with transform-only lift when the OSD opens.
 - **Live Luna Hardware Probing:** Uses public `PalmServiceBridge` calls (`systemproperty/getSystemInfo`, `settings/getSystemSettings`, `config/getConfigs`) to auto-register an accurate `DeviceProfile` (4K, HEVC/AV1, HDR10, Dolby Vision presence, live sound output route).
+- **Platform-aware Settings (`FLAG_WEBOS_PLATFORM`):** `Match frame rate` (handled natively by LG Real Cinema; no app-level panel refresh API on webOS) and `Volume leveling` (Web Audio graph tapping breaks/mutes multichannel/HDR Starfish direct play on webOS 5+) are gated out on webOS while keeping household `playback_prefs` intact for Android TV clients.
 
 ## Package & Sideload
 

@@ -1151,6 +1151,7 @@ pub const AppState = struct {
     credit_dark: motion.Fade = .{},
 
     // Settings values (hydrated from Android SharedPreferences via `nativeSetSettingsJson`)
+    platform_webos: bool = false,
     audio_output: types.AudioOutputSetting = .auto,
     volume_leveling_enabled: bool = false,
     match_frame_rate: bool = false,
@@ -4980,8 +4981,10 @@ pub const AppState = struct {
             .audio => {
                 buf[n] = .audio_output;
                 n += 1;
-                buf[n] = .volume_leveling;
-                n += 1;
+                if (!self.platform_webos) {
+                    buf[n] = .volume_leveling;
+                    n += 1;
+                }
                 buf[n] = .audio_lang;
                 n += 1;
                 buf[n] = .nav_sound;
@@ -4996,8 +4999,10 @@ pub const AppState = struct {
                 n += 1;
                 buf[n] = .chapters;
                 n += 1;
-                buf[n] = .match_frame_rate;
-                n += 1;
+                if (!self.platform_webos) {
+                    buf[n] = .match_frame_rate;
+                    n += 1;
+                }
                 buf[n] = .instant_trailer;
                 n += 1;
                 buf[n] = .trailer_sound;
@@ -8263,7 +8268,7 @@ pub const AppState = struct {
         self.updatePlaybackRailScroll();
     }
 
-    fn railCurrentRowCount(self: *const AppState) usize {
+    pub fn railCurrentRowCount(self: *const AppState) usize {
         if (self.playback_rail.chapters) return self.playback_info.chapters.len;
         return switch (self.playback_rail.tab) {
             .subtitles => blk: {

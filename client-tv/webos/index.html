@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=1920, initial-scale=1.0, user-scalable=no">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' http: https: data:; media-src http: https:; connect-src 'self' http: https: ws: wss:; font-src 'self';">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-eval' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' http: https: data:; media-src http: https:; connect-src 'self' http: https: ws: wss:; font-src 'self';">
   <title>Velvet</title>
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -39,17 +39,17 @@
           </span>
           <span class="brand-sep" aria-hidden="true"></span>
           <button id="drawer-trigger" class="section-crumb" type="button" tabindex="-1">
-            <span class="crumb-bars" aria-hidden="true">&#8801;</span>
+            <span id="crumb-glyph" class="crumb-bars" aria-hidden="true">&#8801;</span>
             <span id="section-label">Movies</span>
           </button>
         </div>
         <div id="clock-label" class="top-clock"></div>
       </header>
 
-      <!-- Collapsed Drawer Edge Pull (4x64 at x=36) -->
+      <!-- Collapsed Drawer Edge Pull (4x64 at x=36, Browse only) -->
       <div id="drawer-edge-pull" class="drawer-edge-pull" aria-hidden="true"></div>
 
-      <!-- Browse View: 640px Hero + 6-Tab Bar at y=432 + Optional Strip + Wall -->
+      <!-- Browse View: Hero + 6-Tab Bar + Optional Strip + Wall -->
       <main id="view-browse" class="view view-browse">
         <section id="hero" class="hero">
           <div id="hero-logo-wrap" class="hero-logo-wrap" hidden>
@@ -61,7 +61,9 @@
         </section>
 
         <nav id="tab-bar" class="tab-bar" aria-label="Browse tabs"></nav>
-        <div id="category-strip" class="category-strip" hidden></div>
+        <div id="category-strip-wrap" class="category-strip-wrap" hidden>
+          <div id="category-strip" class="category-strip"></div>
+        </div>
 
         <div id="wall-viewport" class="wall-viewport">
           <div id="wall-track" class="wall-track">
@@ -72,10 +74,11 @@
             <h2 id="empty-title" class="empty-title"></h2>
             <p id="empty-body" class="empty-body"></p>
           </div>
+          <div class="wall-peek-fade" aria-hidden="true"></div>
         </div>
       </main>
 
-      <!-- Detail View (540px left column, 2-col 64px actions, Connections strip, 16:9 stage) -->
+      <!-- Detail View (560px left column + 1080px right column with 16:9 stage & Connections strip underneath) -->
       <section id="view-detail" class="view view-detail" hidden>
         <div class="detail-left">
           <div id="detail-logo-wrap" class="detail-logo-wrap" hidden>
@@ -83,63 +86,128 @@
           </div>
           <h1 id="detail-title" class="detail-title"></h1>
           <div id="detail-meta" class="detail-meta"></div>
+          <div id="detail-progress" class="detail-progress" hidden>
+            <div class="detail-progress-track"><div id="detail-progress-fill" class="detail-progress-fill"></div></div>
+            <div id="detail-progress-label" class="detail-progress-label"></div>
+          </div>
           <p id="detail-overview" class="detail-overview"></p>
           <div id="detail-actions" class="detail-actions"></div>
-          <div id="detail-connections" class="detail-connections" hidden></div>
+          <div id="detail-history-note" class="detail-history-note" hidden></div>
+          <div id="detail-genres" class="detail-genres" hidden></div>
         </div>
-        <div class="detail-stage">
-          <img id="detail-stage-img" class="detail-stage-img" alt="">
+        <div class="detail-right">
+          <div class="detail-stage">
+            <img id="detail-stage-img" class="detail-stage-img" alt="">
+            <video id="detail-trailer-video" class="detail-trailer-video" playsinline hidden></video>
+            <div id="detail-trailer-caption" class="detail-trailer-caption" hidden></div>
+          </div>
+          <div id="detail-connections" class="detail-connections" hidden></div>
         </div>
       </section>
 
-      <!-- Series View (left season stack + right expanding episode rows) -->
+      <!-- Series View (left season stack + right expanding episode rows & mark-watched chips) -->
       <section id="view-series" class="view view-series" hidden>
         <div class="series-left">
+          <div id="series-logo-wrap" class="series-logo-wrap" hidden>
+            <img id="series-clearlogo" class="series-clearlogo" alt="">
+          </div>
           <h1 id="series-title" class="series-title"></h1>
           <div id="series-meta" class="series-meta"></div>
+          <p id="series-overview" class="series-overview" hidden></p>
+          <div class="series-seasons-eyebrow">SEASONS</div>
           <div id="series-seasons" class="series-seasons"></div>
         </div>
         <div class="series-right">
-          <div id="series-episodes" class="series-episodes"></div>
+          <div class="series-ep-header">
+            <div id="series-ep-heading" class="series-ep-heading"></div>
+            <div class="series-ep-header-chips">
+              <div id="series-save-chip" class="series-header-chip" hidden>Save</div>
+              <div id="series-mark-season-chip" class="series-header-chip" hidden>Mark season watched</div>
+            </div>
+          </div>
+          <div id="series-ep-status" class="series-ep-status" hidden></div>
+          <div class="series-episodes-viewport">
+            <div id="series-episodes" class="series-episodes"></div>
+          </div>
         </div>
       </section>
 
-      <!-- Search View (on-screen 6x6 keyboard + optional IME input + 5-col results) -->
+      <!-- Search View (input -> 6x6 keyboard -> filters -> entity hops | scrollable 5-col results) -->
       <section id="view-search" class="view view-search" hidden>
         <div class="search-left">
           <div class="search-query-box">
             <input id="search-input" class="search-input" type="text" placeholder="Search films, shows, anime…" autocomplete="off">
           </div>
-          <div id="search-filters" class="search-filters"></div>
           <div id="search-keyboard" class="search-keyboard"></div>
+          <div id="search-filters" class="search-filters"></div>
+          <div id="search-hops-wrap" class="search-hops-wrap" hidden>
+            <div class="search-hops-eyebrow">PEOPLE &amp; COLLECTIONS</div>
+            <div id="search-hops" class="search-hops"></div>
+          </div>
         </div>
         <div class="search-right">
-          <div id="search-grid" class="search-grid"></div>
+          <div id="search-results-header" class="search-results-header"></div>
+          <div class="search-grid-viewport">
+            <div id="search-grid" class="search-grid"></div>
+          </div>
         </div>
       </section>
 
-      <!-- Settings View (5 canonical tabs + rows + right inspector) -->
+      <!-- Settings View (Canonical 3-Column Projection Room Monolith Ledger: Vertical Rail | Scrollable Rows | Contextual Inspector) -->
       <section id="view-settings" class="view view-settings" hidden>
-        <div id="settings-tabs" class="settings-tabs"></div>
-        <div class="settings-body">
-          <div id="settings-rows" class="settings-rows"></div>
+        <div class="settings-monolith">
+          <nav id="settings-tabs" class="settings-rail" aria-label="Settings categories"></nav>
+          <div class="settings-divider" aria-hidden="true"></div>
+          <div class="settings-rows-viewport">
+            <div id="settings-rows" class="settings-rows"></div>
+          </div>
+          <div class="settings-divider" aria-hidden="true"></div>
           <aside id="settings-inspector" class="settings-inspector">
-            <h2 id="inspector-title" class="inspector-title">Velvet Brain</h2>
+            <div id="inspector-eyebrow" class="inspector-eyebrow">SETTINGS</div>
+            <h2 id="inspector-title" class="inspector-title">Audio output</h2>
             <p id="inspector-desc" class="inspector-desc"></p>
-            <div class="inspector-form" id="brain-connect-panel">
+
+            <!-- Live 16:9 Projection Glass Subtitle Preview (Subtitles tab) -->
+            <div id="inspector-sub-preview" class="inspector-sub-preview" hidden>
+              <div id="sub-preview-stage" class="sub-preview-stage" data-style="cinema" data-opacity="default" data-color="white" data-size="default" data-position="default">
+                <div class="sub-preview-cues">
+                  <div class="caption-line-row"><span id="sub-preview-sfx" class="caption-line caption-sfx">[distant rain]</span></div>
+                  <div class="caption-line-row"><span class="caption-line">MARA: Leave the lamp burning tonight.</span></div>
+                </div>
+              </div>
+              <div id="sub-preview-meta" class="sub-preview-meta"></div>
+            </div>
+
+            <!-- Column 3 Interactive Option Ladder (`FZ.settings_options`) -->
+            <div id="inspector-options-wrap" class="inspector-options-wrap" hidden>
+              <div id="inspector-options" class="inspector-options"></div>
+            </div>
+
+            <!-- Read-only Spec Rows (Device & Codecs, About, Reconnect, Adaptive Color) -->
+            <div id="inspector-specs" class="inspector-specs" hidden></div>
+
+            <!-- Inline QR Pedestal (Phone Remote & pairing row) -->
+            <div id="inspector-qr-wrap" class="inspector-qr-wrap" hidden>
+              <div class="qr-pedestal"><canvas id="inspector-qr-canvas" width="216" height="216"></canvas></div>
+              <div id="inspector-qr-meta" class="inspector-qr-meta"></div>
+            </div>
+
+            <!-- Manual Brain Address & TV Enrollment Form (Brain address row) -->
+            <div class="inspector-form" id="brain-connect-panel" hidden>
               <label class="field-label" for="brain-url-input">BRAIN ADDRESS</label>
-              <input id="brain-url-input" class="text-field" type="text" placeholder="http://192.168.1.50:7420">
+              <input id="brain-url-input" class="text-field" type="text" placeholder="http://velvet.local:7420">
               <div class="field-actions">
-                <button id="btn-brain-connect" class="btn-ivory" type="button">Connect</button>
+                <button id="btn-brain-connect" class="btn-subtle" type="button">Connect</button>
                 <button id="btn-brain-discover" class="btn-subtle" type="button">Find on Network</button>
               </div>
-              <label class="field-label" for="tv-pair-input">TV PAIR CODE</label>
-              <input id="tv-pair-input" class="text-field" type="text" placeholder="6-character code">
+              <label class="field-label" for="tv-pair-input">TV ENROLLMENT CODE</label>
+              <input id="tv-pair-input" class="text-field" type="text" placeholder="8-digit TV code">
               <div class="field-actions">
                 <button id="btn-tv-pair" class="btn-subtle" type="button">Pair TV</button>
               </div>
               <div id="inspector-status" class="inspector-status"></div>
             </div>
+
             <div id="inspector-update" class="inspector-update" hidden>
               <div class="inspector-update-head">
                 <span class="inspector-update-kicker">UPDATE AVAILABLE</span>
@@ -147,17 +215,25 @@
               </div>
               <p class="inspector-update-hint">On the Brain host, run <code>velvet-brain update</code></p>
             </div>
+
+            <div id="inspector-footer" class="inspector-footer"></div>
           </aside>
         </div>
       </section>
 
       <!-- Connection Wall View -->
       <section id="view-wall" class="view view-wall" hidden>
+        <div id="wall-origin-eyebrow" class="wall-origin-eyebrow" hidden></div>
         <h1 id="wall-title" class="wall-view-title"></h1>
-        <div id="wall-items" class="wall-items"></div>
+        <div id="wall-siblings" class="wall-siblings" hidden></div>
+        <div id="wall-view-empty" class="series-ep-status" hidden></div>
+        <div class="wall-items-viewport">
+          <div id="wall-items" class="wall-items"></div>
+        </div>
       </section>
 
-      <!-- 450px Slide Drawer (opaque panel, translate3d driven by Wasm drawer_t) -->
+      <!-- Drawer backdrop scrim + 450px Slide Drawer -->
+      <div id="drawer-scrim" class="drawer-scrim" hidden></div>
       <aside id="drawer" class="drawer" hidden>
         <div class="drawer-brand" role="img" aria-label="Velvet">
           <svg class="brand-lockup-svg" viewBox="0 0 414 128" width="123" height="38" aria-hidden="true">
@@ -171,7 +247,14 @@
           </svg>
         </div>
         <nav id="drawer-nav" class="drawer-nav" aria-label="Sections"></nav>
+        <div id="drawer-footer" class="drawer-footer">
+          <div id="drawer-brain-name" class="drawer-brain-name">Velvet Brain</div>
+          <div class="drawer-footer-hint">OK Select · Right Close</div>
+        </div>
       </aside>
+
+      <!-- 10-foot Bottom Hints Line (inside #app so full-screen playback stays 100% clean) -->
+      <footer id="hints-bar" class="hints-bar"></footer>
     </div>
 
     <!-- Source Picker Modal -->
@@ -182,45 +265,87 @@
           <h2 id="picker-title" class="modal-title"></h2>
           <div id="picker-subtitle" class="modal-subtitle"></div>
         </div>
-        <div id="picker-list" class="picker-list"></div>
-        <div id="picker-print" class="picker-print" hidden></div>
+        <div id="picker-inline-cue" class="picker-inline-cue" hidden>
+          <span id="picker-cue-fresh" class="picker-cue-stop">From Beginning</span>
+          <span class="picker-cue-sep">·</span>
+          <span id="picker-cue-resume" class="picker-cue-stop">Resume</span>
+          <span id="picker-cue-ends" class="picker-cue-ends"></span>
+        </div>
+        <div class="picker-list-viewport">
+          <div id="picker-list" class="picker-list"></div>
+        </div>
+        <div id="picker-print" class="picker-print"></div>
+        <div id="picker-hints" class="picker-hints">Up/Down Choose · Left/Right Starting point · OK Play · Back Close</div>
       </div>
     </div>
 
-    <!-- Resume Cue Modal -->
+    <!-- Resume Cue Modal ("The Cue" — Left: From Beginning, Right: Resume) -->
     <div id="modal-resume" class="modal-scrim" hidden>
       <div class="modal-panel resume-panel">
         <div class="modal-eyebrow">THE CUE</div>
         <h2 id="resume-title" class="modal-title"></h2>
         <div id="resume-subtitle" class="modal-subtitle"></div>
+        <div class="resume-timeline-wrap">
+          <div class="resume-timeline-track"><div id="resume-timeline-fill" class="resume-timeline-fill"></div></div>
+          <div id="resume-ends-at" class="resume-ends-at"></div>
+        </div>
         <div id="resume-actions" class="resume-actions"></div>
       </div>
     </div>
 
-    <!-- Phone Pairing Modal -->
+    <!-- Phone Pairing Modal (Scannable QR Pedestal + Spaced Code) -->
     <div id="modal-pairing" class="modal-scrim" hidden>
       <div class="modal-panel pairing-panel">
         <div class="modal-eyebrow">COMPANION REMOTE</div>
         <h2 class="modal-title">Pair Phone Remote</h2>
-        <div id="pairing-code" class="pairing-code"></div>
-        <div id="pairing-url" class="pairing-url"></div>
+        <div class="pairing-body">
+          <div id="pairing-qr-wrap" class="qr-pedestal" hidden>
+            <canvas id="pairing-qr-canvas" width="280" height="280"></canvas>
+          </div>
+          <div class="pairing-info-col">
+            <div id="pairing-code" class="pairing-code"></div>
+            <div id="pairing-url" class="pairing-url"></div>
+            <div id="pairing-alt-url" class="pairing-alt-url" hidden></div>
+            <div id="pairing-error" class="pairing-error" hidden></div>
+          </div>
+        </div>
         <div class="resume-actions" id="pairing-actions"></div>
       </div>
     </div>
 
     <!-- Playback Overlay Layer (transparent over Starfish video plane) -->
     <div id="playback-layer" class="playback-layer" hidden>
-      <div id="captions-layer" class="captions-layer" data-style="minimal" data-size="medium" data-color="white">
+      <div id="credit-dark-scrim" class="credit-dark-scrim" hidden></div>
+
+      <!-- House Lights (25s pause editorial plate with gentle OLED drift) -->
+      <div id="house-lights" class="house-lights" hidden>
+        <div id="house-lights-card" class="house-lights-card">
+          <div class="modal-eyebrow">PAUSED</div>
+          <h2 id="house-lights-title" class="house-lights-title"></h2>
+          <div id="house-lights-meta" class="house-lights-meta"></div>
+          <div class="house-lights-hint">Press OK to resume</div>
+        </div>
+      </div>
+
+      <div id="captions-layer" class="captions-layer" data-style="cinema" data-opacity="default" data-size="default" data-color="white" data-position="default">
         <div id="caption-top" class="caption-slot caption-top" hidden></div>
         <div id="caption-bottom" class="caption-slot caption-bottom" hidden></div>
       </div>
 
+      <div id="buffering-pill" class="buffering-pill" hidden>Buffering…</div>
+
       <div id="skip-chip" class="skip-chip" hidden>Skip Intro</div>
+      <div id="skip-undo-chip" class="skip-undo-chip" hidden>OK · Watch Intro</div>
 
       <div id="up-next-card" class="up-next-card" hidden>
-        <div class="modal-eyebrow">UP NEXT</div>
-        <div id="up-next-title" class="up-next-title"></div>
-        <div id="up-next-countdown" class="up-next-countdown"></div>
+        <img id="up-next-still" class="up-next-still" alt="" hidden>
+        <div class="up-next-body">
+          <div class="modal-eyebrow">UP NEXT</div>
+          <div id="up-next-ep" class="up-next-ep"></div>
+          <div id="up-next-title" class="up-next-title"></div>
+          <div id="up-next-countdown" class="up-next-countdown"></div>
+          <div class="up-next-bar"><div id="up-next-bar-fill" class="up-next-bar-fill"></div></div>
+        </div>
       </div>
 
       <!-- Cinema OSD -->
@@ -236,6 +361,7 @@
           </div>
         </div>
         <div class="osd-bottom">
+          <div id="osd-tap-delta" class="osd-tap-delta" hidden></div>
           <div class="osd-times">
             <span id="osd-pos">0:00</span>
             <span id="osd-dur">0:00</span>
@@ -249,9 +375,33 @@
 
       <!-- 600px Projectionist Rail -->
       <aside id="rail" class="rail" hidden>
+        <div id="rail-header" class="rail-header" hidden>Chapters</div>
         <div id="rail-tabs" class="rail-tabs"></div>
-        <div id="rail-list" class="rail-list"></div>
+        <div class="rail-list-viewport">
+          <div id="rail-list" class="rail-list"></div>
+        </div>
       </aside>
+
+      <!-- Episode Tray (372px bottom slide-up during playback) -->
+      <div id="episode-tray" class="episode-tray" hidden>
+        <div id="tray-seasons" class="tray-seasons"></div>
+        <div class="tray-episodes-viewport">
+          <div id="tray-episodes" class="tray-episodes"></div>
+        </div>
+      </div>
+
+      <!-- Post-Episode Slate -->
+      <div id="post-episode-slate" class="post-episode-slate" hidden>
+        <img id="post-ep-backdrop" class="post-ep-backdrop" alt="">
+        <div class="post-ep-scrim"></div>
+        <div class="post-ep-content">
+          <div id="post-ep-eyebrow" class="modal-eyebrow">UP NEXT</div>
+          <h2 id="post-ep-title" class="post-ep-title"></h2>
+          <div id="post-ep-sub" class="post-ep-sub"></div>
+          <p id="post-ep-overview" class="post-ep-overview"></p>
+          <div id="post-ep-actions" class="resume-actions"></div>
+        </div>
+      </div>
     </div>
 
     <!-- First-run Setup / Reconnect Sheet -->
@@ -262,10 +412,10 @@
         <p id="setup-message" class="modal-subtitle">Searching your home network for Velvet Brain…</p>
         <div class="setup-fields">
           <label class="field-label" for="setup-url">BRAIN ADDRESS</label>
-          <input id="setup-url" class="text-field" type="text" placeholder="http://192.168.1.50:7420">
+          <input id="setup-url" class="text-field" type="text" placeholder="http://velvet.local:7420">
           <div id="setup-pair-row" hidden>
-            <label class="field-label" for="setup-code">TV PAIR CODE</label>
-            <input id="setup-code" class="text-field" type="text" placeholder="6-character code from Brain">
+            <label class="field-label" for="setup-code">TV ENROLLMENT CODE</label>
+            <input id="setup-code" class="text-field" type="text" placeholder="8-digit TV code from Brain">
           </div>
           <div class="field-actions">
             <button id="setup-connect-btn" class="btn-ivory" type="button">Connect</button>
@@ -274,9 +424,6 @@
         </div>
       </div>
     </div>
-
-    <!-- 10-foot Bottom Hints Line -->
-    <footer id="hints-bar" class="hints-bar"></footer>
 
     <!-- Quiet Toast -->
     <div id="toast" class="toast" hidden></div>

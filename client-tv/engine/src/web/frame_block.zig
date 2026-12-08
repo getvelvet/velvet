@@ -181,7 +181,7 @@ pub const FrameBlock = extern struct {
             18.0 / 255.0,                16.0 / 255.0,                14.0 / 255.0,
         };
 
-        self.playback_pos = s.playback.pos_secs;
+        self.playback_pos = s.playback.displayPosSecs(s.seek_step);
         self.playback_dur = s.playback.dur_secs;
         self.up_next_countdown = s.up_next_countdown_secs;
 

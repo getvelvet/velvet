@@ -30,12 +30,9 @@ function focusedId(host, snapshot, zone, section) {
     case "settings_tabs":
       return "settings.tab." + enumName(ABI.SettingsTab, snapshot.settings.tab);
     case "settings_options": {
-      // The webOS snapshot exposes the active choice through its rendered row value.
       const row = snapshot.settings.rows[snapshot.settings.row_idx];
-      assert.equal(row.id, "audio_output");
-      const option = ["Auto", "Optical S/PDIF", "HDMI eARC", "Stereo PCM"].indexOf(row.value);
-      assert.notEqual(option, -1);
-      return `settings.option.${row.id}.${option}`;
+      assert.equal(typeof snapshot.settings.option_idx, "number");
+      return `settings.option.${row.id}.${snapshot.settings.option_idx}`;
     }
     case "pairing_modal":
       return ["pairing.reload", "pairing.close"][snapshot.overlays.pairing.action_idx];
