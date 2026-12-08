@@ -14,6 +14,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use axum::http::StatusCode;
@@ -130,6 +131,7 @@ impl ArtifactFetcher for MockFetcher {
 struct TestBrain {
     _dir: TempDir,
     root: PathBuf,
+    #[cfg_attr(not(unix), allow(dead_code))]
     config_path: PathBuf,
     base_url: String,
     admin_token: String,
